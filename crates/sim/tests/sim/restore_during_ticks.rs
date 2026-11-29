@@ -1,4 +1,4 @@
-//! A restore polled between the engine's ticks (`lsr_sim::run::DuringFault`, D327): the
+//! A restore polled between the engine's ticks (`lsr_sim::run::DuringFault`, D330): the
 //! planner's replan after a planned file is compacted or deleted away runs against an engine
 //! that really compacts, and a restore that gives other pages than the same restore made when it
 //! began fails the run.

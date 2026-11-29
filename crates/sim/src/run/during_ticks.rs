@@ -1,4 +1,4 @@
-//! A restore polled between the engine's ticks (docs/decisions/D327.md).
+//! A restore polled between the engine's ticks (docs/decisions/D330.md).
 //!
 //! Every other restore the simulator makes runs to its end between two ticks, so the planner's
 //! claim for a replica that changes under it (a planned file gone to a compaction or to

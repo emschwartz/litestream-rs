@@ -133,7 +133,7 @@ pub const REQUIRED: &[&str] = &[
     "ladder.put.level.3",
     "ladder.delete_calls",
     "ladder.retention_lived",
-    // A restore polled between ticks (docs/decisions/D327.md): restores that end, and some that
+    // A restore polled between ticks (docs/decisions/D330.md): restores that end, and some that
     // were planned again where a planned file was compacted or deleted away.
     "restore.during.completed",
     "restore.during.replanned",
