@@ -406,9 +406,11 @@ fn held_above(inventory: &Inventory, txid: Txid) -> bool {
 /// uploads replace without a condition). The boot treats it as it treats a newest key that
 /// diverged: refused unless a takeover record covers the replica, else the staged files from
 /// it on go and a snapshot follows above the replica, so a stop for another writer survives
-/// a restart while the staged copy stands (`docs/decisions/D321.md`). Lengths only, from
-/// one listing of staging: no file is read, and the replica is asked nothing more. The
-/// newest key is [`judge_tail`]'s, which reads it. Only a staging that holds the replica's
+/// a restart while the staged copy stands (`docs/decisions/D321.md`). The lengths come from
+/// one listing of staging, and the replica is asked nothing more. Only a staged copy whose
+/// length differs is read, to see that it verifies whole: a torn one is local damage, not
+/// another writer's put (`docs/decisions/D329.md`). The newest key is [`judge_tail`]'s, which
+/// reads it. Only a staging that holds the replica's
 /// newest level-0 key is judged: one that ends below it is behind the replica (a backup put
 /// back, another database's staging), whose lengths say nothing about another writer, and
 /// the boot's page size and identity checks judge it.
@@ -433,15 +435,21 @@ pub(crate) async fn staged_replaced<L: Role>(
     {
         return Ok(None);
     }
-    Ok(staged
-        .iter()
-        .filter(|staged| staged.key.range().max() != judged)
-        .find(|staged| {
-            listed
+    let differs = staged.iter().filter(|staged| {
+        staged.key.range().max() != judged
+            && listed
                 .iter()
                 .any(|info| info.key == staged.key && info.size != staged.size)
-        })
-        .map(|staged| staged.key.range().min()))
+    });
+    for staged in differs {
+        // A staged copy that does not verify was torn on the local disk: like a torn newest
+        // copy (`judge_tail`), it says nothing about the replica's object. Only a whole copy
+        // at another length shows another writer's put.
+        if staged_verified(staging, &staged.key).await?.is_some() {
+            return Ok(Some(staged.key.range().min()));
+        }
+    }
+    Ok(None)
 }
 
 /// The size a listing shows for the level-0 file of `txid`, when it shows one.

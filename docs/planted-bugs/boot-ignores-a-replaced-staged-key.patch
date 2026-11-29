@@ -1,12 +1,12 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -430,7 +430,7 @@
-         .find(|staged| {
-             listed
+@@ -439,7 +439,7 @@
+         staged.key.range().max() != judged
+             && listed
                  .iter()
 -                .any(|info| info.key == staged.key && info.size != staged.size)
 +                .any(|info| info.key == staged.key && info.size != staged.size && false)
-         })
-         .map(|staged| staged.key.range().min()))
- }
+     });
+     for staged in differs {
+         // A staged copy that does not verify was torn on the local disk: like a torn newest
