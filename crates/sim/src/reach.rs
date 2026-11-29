@@ -116,7 +116,7 @@ pub const REQUIRED: &[&str] = &[
     "gray.pause.fired",
     "gray.pause.past_a_day",
     "gray.latency.tenfold",
-    // Maintenance on a compressed ladder (docs/decisions/D320.md): the run's compactions, up to
+    // Maintenance on a compressed ladder (docs/decisions/D326.md): the run's compactions, up to
     // level 3, and several retention passes happen inside the history, not behind a day's jump.
     "ladder.runs",
     "ladder.put.level.3",
