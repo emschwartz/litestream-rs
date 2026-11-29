@@ -212,6 +212,8 @@ classes! {
     // Undrawn: SecondWriter is the drawn form of these two.
     RemotePutUnrecognized = "Remote.PutUnrecognized", Undrawn;
     RemoteRemoveUnrecognized = "Remote.RemoveUnrecognized", Undrawn;
+    // Undrawn: scenarios only; Go's overwrite of an own id is not drawn yet.
+    RemotePutOverBelowNewest = "Remote.PutOverBelowNewest", Undrawn;
     // Undrawn: scenarios and recorded histories only; the generators do not draw it.
     RemoteRollBack = "Remote.RollBack", Undrawn;
     // Undrawn: weight 0 in the default and swarm mixes; `dropped_created_at` draws it.
@@ -390,6 +392,7 @@ impl Class {
     const fn of_remote(op: RemoteOp) -> Self {
         match op {
             RemoteOp::PutUnrecognized => Self::RemotePutUnrecognized,
+            RemoteOp::PutOverBelowNewest => Self::RemotePutOverBelowNewest,
             RemoteOp::RemoveUnrecognized => Self::RemoteRemoveUnrecognized,
             RemoteOp::RollBack => Self::RemoteRollBack,
             RemoteOp::DropCreatedAt => Self::RemoteDropCreatedAt,
@@ -653,6 +656,7 @@ pub fn required_keys() -> Vec<String> {
         [
             "liveness.judged",
             "ladder.retention_lived",
+            "liveness.judged.no_create_only",
             "tick_cost.judged",
             "wal_bound.judged",
             "barrier.judged",

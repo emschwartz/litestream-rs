@@ -180,7 +180,8 @@ const fn lists_allowed(event: &Event) -> bool {
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
         | Event::CheckingIdentity { .. }
-        | Event::StagingShort { .. } => false,
+        | Event::StagingShort { .. }
+        | Event::Replaced { .. } => false,
     }
 }
 
@@ -331,6 +332,7 @@ impl SendTurns {
                 Event::Booted { .. }
                 | Event::CheckingIdentity { .. }
                 | Event::StagingShort { .. }
+                | Event::Replaced { .. }
                 | Event::Synced { .. }
                 | Event::Checkpointed { .. }
                 | Event::Maintained { .. }

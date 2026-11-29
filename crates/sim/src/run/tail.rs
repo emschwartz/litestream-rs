@@ -29,7 +29,7 @@
 
 use std::time::Duration;
 
-use lsr_core::{Entropy, Event, FileKey};
+use lsr_core::{DegradedCause, Entropy, Event, FileKey};
 use lsr_ltx::Txid;
 
 use super::{Runner, Step};
@@ -334,6 +334,9 @@ impl Runner {
                 if self.replica_frontier() > before.newest(|key| self.held_at(key)) {
                     reached = true;
                     self.report.reach.bump("liveness.judged");
+                    if self.w.no_create_only {
+                        self.report.reach.bump("liveness.judged.no_create_only");
+                    }
                     within(Bound::CommitLagMillis, millis(waited), millis(bound))?;
                     // A fault in the window may have failed a checkpoint, a reader still open
                     // blocks the WAL's restart, and a backlog ahead of the commit means the file
@@ -387,8 +390,13 @@ impl Runner {
     }
 
     /// Whether a step ends the tail unjudged: a stop the run expects, or a task a persistent
-    /// cause the world still imposes keeps degraded.
+    /// cause the world still imposes keeps degraded. A store without conditional writes does
+    /// not: the engine replaces, as Go does, and goes on uploading while it reports the cause
+    /// (docs/decisions.md D79), so every commit must still reach the replica.
     fn tail_ends(&self, step: &Step, _event: Option<&Event>) -> Result<bool, Violation> {
+        if let Step::Degraded(cause @ DegradedCause::ConditionalWritesUnsupported) = step {
+            return self.degraded_expected(*cause).map(|()| false);
+        }
         self.ends_idle(step)
     }
 }

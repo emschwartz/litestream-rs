@@ -58,6 +58,7 @@ const fn retry_after(err: &MaintainError) -> Option<Duration> {
                 // A local store names no wait.
                 CompactError::Local(_)
                 | CompactError::InputVanished { .. }
+                | CompactError::InputReplaced { .. }
                 | CompactError::Input { .. }
                 | CompactError::Encode(_)
                 | CompactError::Inputs(_)

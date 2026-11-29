@@ -92,6 +92,19 @@ fn reencoded(
     edit: impl FnOnce(&mut lsr_ltx::HeaderFields),
     mut page: impl FnMut(&mut Vec<u8>),
 ) -> Option<Vec<u8>> {
+    reencoded_pages(bytes, edit, |pages| {
+        for (_, data) in pages {
+            page(data);
+        }
+    })
+}
+
+/// [`reencoded`], with `pages` given the whole list of pages in order to change.
+fn reencoded_pages(
+    bytes: &[u8],
+    edit: impl FnOnce(&mut lsr_ltx::HeaderFields),
+    pages_edit: impl FnOnce(&mut Vec<(PageNo, Vec<u8>)>),
+) -> Option<Vec<u8>> {
     use lsr_ltx::{Decoder, Encoder, Event, Header};
     let mut decoder = Decoder::new();
     let mut pages = Vec::new();
@@ -113,8 +126,8 @@ fn reencoded(
     let mut fields = header?.fields();
     edit(&mut fields);
     let mut encoder = Encoder::new(Vec::new(), Header::new(fields).ok()?).ok()?;
-    for (pgno, data) in &mut pages {
-        page(data);
+    pages_edit(&mut pages);
+    for (pgno, data) in &pages {
         encoder.write_page(*pgno, data).ok()?;
     }
     let (out, _) = encoder.finish(verified.trailer().post_apply()).ok()?;
@@ -296,6 +309,9 @@ pub struct World {
     /// Another writer's files and their sizes: no recorder saw them, but the
     /// engine may compact them.
     pub foreign_sizes: Vec<(FileKey, u64)>,
+    /// Objects another writer put over a key the engine had written, and their sizes
+    /// ([`Self::remote_put_over_below_newest`]): one stands while the key is listed at that size.
+    pub put_over: Vec<(FileKey, u64)>,
     /// Files the engine deleted as a repair, after they failed to verify.
     pub repaired: Vec<FileKey>,
     /// The replica's store has no conditional writes: every create-only commit is refused
@@ -467,6 +483,7 @@ impl World {
             foreign_removed: Vec::new(),
             foreign_put: Vec::new(),
             foreign_sizes: Vec::new(),
+            put_over: Vec::new(),
             repaired: Vec::new(),
             no_create_only: false,
             crash_entropy: SeededEntropy::new(seed.stream(5)),
@@ -1119,6 +1136,77 @@ impl World {
         self.foreign_sizes
             .push((key, u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
         Ok(Some((key, bytes)))
+    }
+
+    /// Puts another object under the level-0 key just below the replica's newest, as a writer
+    /// that puts without a condition (Go) does over a file this engine uploaded (the newest
+    /// key is one the uploader reads back by its bytes; this one no read looks at): the same transaction
+    /// with no WAL origin and one more page, a page the file left out, holding what the
+    /// database held there at that transaction. The object's length is another, so the engine
+    /// can see it; the state it restores is the same, so this op tests that the engine sees it
+    /// and leaves restores of another history to the judges that allow for one. `false` when
+    /// there are not two level-0 files or the file holds every page.
+    ///
+    /// # Errors
+    /// The store's error when it cannot list, read or write.
+    pub fn remote_put_over_below_newest(&mut self) -> Result<bool, StoreError> {
+        use lsr_core::{AsOfInside, MemSink, ObjectStore, RestoreOptions, RestoreTarget};
+        let Some(newest) = self.remote_level_zero()?.iter().rev().nth(1).copied() else {
+            return Ok(false);
+        };
+        let txid = newest.key.range().max();
+        let sink = MemSink::new();
+        let options = RestoreOptions {
+            as_of_inside: AsOfInside::TakeEarlier,
+        };
+        let target = RestoreTarget::Txid(txid);
+        if block_on(lsr_core::restore_with(
+            &self.remote_raw,
+            target,
+            options,
+            sink.clone(),
+        ))
+        .is_err()
+        {
+            return Ok(false);
+        }
+        let Some(db) = sink.published() else {
+            return Ok(false);
+        };
+        let old = read_all(&self.remote_raw, &newest.key)?;
+        let mut added = false;
+        let bytes = reencoded_pages(
+            &old,
+            |fields| fields.wal = None,
+            |pages| {
+                let missing = (1..=db.page_count()).find_map(|n| {
+                    let pgno = PageNo::new(n, db.page_size())?;
+                    (!pages.iter().any(|(held, _)| *held == pgno))
+                        .then(|| db.page(n).map(|data| (pgno, data)))
+                        .flatten()
+                });
+                if let Some(page) = missing {
+                    pages.push(page);
+                    pages.sort_by_key(|(pgno, _)| pgno.get());
+                    added = true;
+                }
+            },
+        );
+        let Some(bytes) = bytes.filter(|_| added) else {
+            return Ok(false);
+        };
+        let at = newest
+            .created_at()
+            .map_or_else(|| lsr_core::Clock::now(self.clock.as_ref()), |c| c.at());
+        let mut up = block_on(
+            self.remote_raw
+                .begin_upload(&newest.key, at, WriteMode::Replace),
+        )?;
+        block_on(lsr_core::Upload::write(&mut up, &bytes))?;
+        block_on(lsr_core::Upload::commit(up))?;
+        self.put_over
+            .push((newest.key, u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
+        Ok(true)
     }
 
     /// Whether replica `key` holds exactly `bytes`.

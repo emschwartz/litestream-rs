@@ -54,6 +54,8 @@ pub enum FaultKind {
     RemoteCorrupt,
     /// [`Fault::RemoteAheadOfLocal`].
     RemoteAheadOfLocal,
+    /// [`Fault::OwnFileReplaced`].
+    OwnFileReplaced,
     /// [`Fault::RemoteRegressed`].
     RemoteRegressed,
     /// [`Fault::StagedLost`].
@@ -102,7 +104,7 @@ pub enum FaultKind {
 
 impl FaultKind {
     /// Every fault, in the order of [`Fault`].
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::StoreTransient,
         Self::StoreThrottled,
         Self::StoreCredentials,
@@ -116,6 +118,7 @@ impl FaultKind {
         Self::StoreRefused,
         Self::RemoteCorrupt,
         Self::RemoteAheadOfLocal,
+        Self::OwnFileReplaced,
         Self::RemoteRegressed,
         Self::StagedLost,
         Self::LocalDiskFull,
@@ -167,6 +170,7 @@ impl From<&Fault> for FaultKind {
             Fault::StoreRefused => Self::StoreRefused,
             Fault::RemoteCorrupt => Self::RemoteCorrupt,
             Fault::RemoteAheadOfLocal => Self::RemoteAheadOfLocal,
+            Fault::OwnFileReplaced => Self::OwnFileReplaced,
             Fault::RemoteRegressed => Self::RemoteRegressed,
             Fault::StagedLost => Self::StagedLost,
             Fault::LocalDiskFull => Self::LocalDiskFull,
@@ -211,7 +215,7 @@ pub fn stop_of(kind: FaultKind) -> Option<StopCause> {
         FaultKind::StoreTls => Some(StopCause::StoreDenied(Denied::Tls)),
         FaultKind::StoreRefused => Some(StopCause::StoreRefused),
         FaultKind::RemoteCorrupt => Some(StopCause::RemoteCorrupt),
-        FaultKind::RemoteAheadOfLocal => Some(StopCause::OtherWriter),
+        FaultKind::RemoteAheadOfLocal | FaultKind::OwnFileReplaced => Some(StopCause::OtherWriter),
         FaultKind::RemoteRegressed => Some(StopCause::RemoteRegressed),
         FaultKind::PageSizeChanged => Some(StopCause::PageSizeChanged {
             was: page,
@@ -297,6 +301,7 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
             second_writer_between_whole_listings,
             super::foreign_file_while_down_stops,
         ],
+        FaultKind::OwnFileReplaced => &[go_puts_over_an_uploaded_file],
         FaultKind::RemoteRegressed => &[bucket_rolled_back, bucket_rolled_back_while_idle],
         FaultKind::StagedLost => &[staged_byte_flip_before_upload, meta_dir_deleted_mid_run],
         FaultKind::LocalDiskFull => &[disk_full_on_staging],
@@ -848,6 +853,32 @@ pub fn second_writer_mid_run() -> Scenario {
             vec![Op::Remote(RemoteOp::RemoveUnrecognized), Op::Restore],
         ],
         vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle],
+    );
+    s.check = Some(quiet_after_stop);
+    s
+}
+
+/// Issue #346: a writer that puts without a condition (Go) writes over a level-0 file this
+/// engine uploaded, below the newest, at another length, and writes nothing past it, so no
+/// file stands above the engine's position and the uploader's read-back of the newest key
+/// does not see it. The next maintenance listing shows the key at a length this
+/// process did not put, and the engine stops for another writer before it plans anything from
+/// that listing. Before, nothing judged a key the engine had written: it went on, and its
+/// next compaction took the other writer's file into level 1.
+#[must_use]
+pub fn go_puts_over_an_uploaded_file() -> Scenario {
+    let mut s = build(
+        "go_puts_over_an_uploaded_file",
+        vec![
+            live(),
+            steady(2),
+            vec![
+                Op::Remote(RemoteOp::PutOverBelowNewest),
+                Op::ClockJump(40_000),
+            ],
+            ticks(SETTLE),
+        ],
+        vec![Expect::Stopped(StopCause::OtherWriter)],
     );
     s.check = Some(quiet_after_stop);
     s

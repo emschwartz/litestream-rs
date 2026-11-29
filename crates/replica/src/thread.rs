@@ -600,6 +600,7 @@ impl Worker {
             | EngineEvent::Retrying { .. }
             | EngineEvent::WritesHeld { .. }
             | EngineEvent::StagingShort { .. }
+            | EngineEvent::Replaced { .. }
             | EngineEvent::Clamped(_) => false,
         };
         if !idle {
@@ -664,6 +665,7 @@ impl Worker {
             | EngineEvent::CheckpointDeferred { .. }
             | EngineEvent::TakeoverWanted(_)
             | EngineEvent::StagingShort { .. }
+            | EngineEvent::Replaced { .. }
             | EngineEvent::CheckingIdentity { .. } => {}
         }
     }

@@ -40,7 +40,8 @@ impl Runner {
                 | Event::Clamped(_)
                 | Event::TakeoverWanted(_)
                 | Event::CheckingIdentity { .. }
-                | Event::StagingShort { .. } => false,
+                | Event::StagingShort { .. }
+                | Event::Replaced { .. } => false,
             },
             TickEnd::Done(_) | TickEnd::Crashed { .. } => false,
         };

@@ -300,6 +300,11 @@ fn second_writer_between_whole_listings() {
 }
 
 #[test]
+fn go_puts_over_an_uploaded_file() {
+    run(scenario::go_puts_over_an_uploaded_file);
+}
+
+#[test]
 fn fault_drops_what_the_engine_remembers_of_the_replica() {
     run(scenario::fault_drops_what_the_engine_remembers_of_the_replica);
 }

@@ -212,6 +212,7 @@ fn input_fault(err: CompactError) -> (FileKey, InputFault) {
     match err {
         CompactError::Input { key, fault } => (key, fault),
         CompactError::InputVanished { .. }
+        | CompactError::InputReplaced { .. }
         | CompactError::Source(_)
         | CompactError::Local(_)
         | CompactError::Dest(_)

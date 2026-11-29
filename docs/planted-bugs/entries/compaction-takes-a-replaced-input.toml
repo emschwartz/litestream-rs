@@ -1,0 +1,8 @@
+# A level-1 compaction whose input this process put is listed at another length reads the
+# replica's object instead of failing, so another writer's file goes into this engine's
+# level 1 as its own.
+name = "compaction-takes-a-replaced-input"
+fix = "claude/other-writer-overwrite"
+package = "lsr-core"
+tests = ["maintain::tests::a_replica_object_of_another_size_than_was_sent_is_another_writers"]
+unaided_miss = "The swarm draws no writer that puts over a key the engine wrote: the scenario op that does it is undrawn until the second-writer actor lands, and a core unit test sets the input directly."

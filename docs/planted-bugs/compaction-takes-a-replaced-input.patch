@@ -1,0 +1,11 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+--- a/crates/core/src/maintain.rs
++++ b/crates/core/src/maintain.rs
+@@ -1293,6 +1293,7 @@
+         // put is another writer's, and neither copy goes into the output.
+         if let Some(put) = sent.get(&info.key).map(|token| token.len())
+             && put != info.size
++            && false
+         {
+             return Err(CompactError::InputReplaced {
+                 key: info.key,

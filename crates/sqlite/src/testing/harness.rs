@@ -785,6 +785,7 @@ impl<B: Backend> Rig<B> {
             | Event::Clamped(_)
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
+            | Event::Replaced { .. }
             // The rig runs no write gate.
             | Event::WritesHeld { .. } => {}
         }

@@ -770,6 +770,28 @@ fn the_newest_known_files_are_the_listed_and_the_remembered_ones_in_level_order(
     assert_eq!(keys, vec![key(1, 1, 1), key(5, 1, 1)]);
 }
 
+/// The files a pass listed are what the check for a file another writer put over reads:
+/// every listed file, and none that is only remembered.
+#[test]
+fn the_listed_files_are_the_listing_only() {
+    let cfg = defaults();
+    let store = store_of(&[file(0, 1, 1, T0), file(0, 2, 2, T0), file(1, 1, 1, T0)]);
+    let mut known = Remembered::default();
+    known.note(file(5, 1, 1, T0));
+    let plan = Plan {
+        active: vec![level(1)],
+        snapshot: false,
+        retention: false,
+    };
+    let tail = block_on(Tail::load(&store, &known, &cfg, plan, at(T0 + 1_000), None)).unwrap();
+    let keys: Vec<FileKey> = tail.listed_files().iter().map(|f| f.key).collect();
+    assert!(
+        keys.contains(&key(0, 1, 1)) && keys.contains(&key(0, 2, 2)),
+        "{keys:?}"
+    );
+    assert!(!keys.contains(&key(5, 1, 1)), "{keys:?}");
+}
+
 /// A pass whose plan did not ask for retention decides none, whatever level 0 holds.
 #[test]
 fn a_pass_that_did_not_plan_retention_deletes_nothing_from_level_zero() {
