@@ -116,6 +116,9 @@ pub const REQUIRED: &[&str] = &[
     "gray.pause.fired",
     "gray.pause.past_a_day",
     "gray.latency.tenfold",
+    // The healthy tail judging commits on a store without conditional writes, where the engine
+    // replaces and reports the cause as it goes on (a tail that ended on the report judged none).
+    "liveness.judged.no_create_only",
 ];
 
 /// States printed even at zero but not required of the fixed seed set, each
