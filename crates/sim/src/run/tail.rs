@@ -273,23 +273,11 @@ impl Runner {
     /// behind a job's slices ([`SLICES_AHEAD`]) and the two that sync and send it, and for
     /// each slice of what is pending the nine ticks a job leaves the send (eight of its slices
     /// and the send's own), each at a slice's price, and one second of the engine's waits.
-    /// A job that holds the tick for longer than its slice is what this catches.
+    /// A job that holds the tick for longer than its slice is what this catches. One tick of
+    /// the window may also open a job's inputs or boot, which the cost judge allows
+    /// [`BASE_REQUESTS`] requests on each store for beyond its puts, so that is added once.
     pub(super) fn lag_bound(&self, pending: u64) -> Duration {
-        let slice = self.limits().slice_bytes.max(1);
-        let profile = Profile::DEFAULT;
-        let bytes = slice
-            .saturating_mul(2)
-            .saturating_add(crate::budget::PER_FILE);
-        let per_slice = profile
-            .remote
-            .micros(crate::cost::REQUESTS_PER_PUT, bytes)
-            .saturating_add(profile.staging.micros(crate::cost::REQUESTS_PER_PUT, bytes));
-        let slices = pending.div_ceil(slice);
-        let ticks = SLICES_AHEAD
-            .saturating_add(2)
-            .saturating_add(slices.saturating_mul(SLICES_AHEAD.saturating_add(1)));
-        Duration::from_micros(per_slice.saturating_mul(ticks))
-            .saturating_add(Duration::from_secs(1))
+        lag_bound(self.limits().slice_bytes, pending)
     }
 
     pub(super) fn healthy_tail(&mut self) -> Result<(), Violation> {
@@ -410,5 +398,55 @@ impl Runner {
             return self.degraded_expected(*cause).map(|()| false);
         }
         self.ends_idle(step)
+    }
+}
+
+/// [`Runner::lag_bound`] for slices of `slice` bytes and `pending` bytes staged ahead.
+fn lag_bound(slice: u64, pending: u64) -> Duration {
+    let slice = slice.max(1);
+    let profile = Profile::DEFAULT;
+    let bytes = slice
+        .saturating_mul(2)
+        .saturating_add(crate::budget::PER_FILE);
+    let per_slice = profile
+        .remote
+        .micros(crate::cost::REQUESTS_PER_PUT, bytes)
+        .saturating_add(profile.staging.micros(crate::cost::REQUESTS_PER_PUT, bytes));
+    let slices = pending.div_ceil(slice);
+    let ticks = SLICES_AHEAD
+        .saturating_add(2)
+        .saturating_add(slices.saturating_mul(SLICES_AHEAD.saturating_add(1)));
+    let open = profile
+        .remote
+        .micros(crate::cost::BASE_REQUESTS, 0)
+        .saturating_add(profile.staging.micros(crate::cost::BASE_REQUESTS, 0));
+    Duration::from_micros(per_slice.saturating_mul(ticks).saturating_add(open))
+        .saturating_add(Duration::from_secs(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tick the cost judge allows (its base requests on each store, `cost::Allowance::requests`)
+    /// must fit the lag bound whatever the slice: the tick that opens a job's inputs is one
+    /// of the window's ticks. Without the term, a 256-byte slice's bound for a single 200-byte
+    /// commit was 1,797 ms and a tick that opened 216 small inputs took 2,254 ms.
+    #[test]
+    fn the_lag_bound_covers_one_tick_at_its_base_allowance() {
+        let profile = Profile::DEFAULT;
+        let base = Duration::from_micros(
+            profile
+                .remote
+                .micros(crate::cost::Allowance::requests(0, 0), 0)
+                .saturating_add(
+                    profile
+                        .staging
+                        .micros(crate::cost::Allowance::requests(0, 0), 0),
+                ),
+        );
+        for slice in [1, 256, 64 << 10, 1 << 20] {
+            assert!(lag_bound(slice, 200) >= base, "slice {slice}");
+        }
     }
 }
