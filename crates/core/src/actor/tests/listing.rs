@@ -280,6 +280,9 @@ fn an_hour_stays_within_the_bounds(hour: &Hour) {
         block_on(rig.remote.inner.delete(&[FileKey::new(level(1), range)])).unwrap();
         let key = FileKey::new(level(0), range);
         super::second_writer::put_whole(&rig.remote.inner, &key, &ltx_file(range, 3));
+        // The history was compacted behind the engine's back, so it still remembers its own
+        // put of this key; forgetting it keeps the file from reading as another writer's.
+        actor.engine.known.deleted(&[key]);
     }
     for n in 0..hour.backlog {
         rig.commit(n % 250 + 1);
@@ -287,9 +290,13 @@ fn an_hour_stays_within_the_bounds(hour: &Hour) {
     let (lists, entries) = (rig.remote.lists(), rig.remote.listed());
     let files = hour.files;
     for minute in 0..60 {
-        write_when(&mut rig, &mut actor, now + 1000, 60, |s| {
+        let seen = write_when(&mut rig, &mut actor, now + 1000, 60, |s| {
             (hour.writes)(minute * 60 + s)
         });
+        assert!(
+            seen.iter().all(|s| s.event.is_some()),
+            "the engine stopped in minute {minute}"
+        );
         now += 60_000;
         let (lists, entries) = (rig.remote.lists() - lists, rig.remote.listed() - entries);
         assert!(
