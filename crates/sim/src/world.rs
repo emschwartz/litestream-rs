@@ -1518,6 +1518,37 @@ impl World {
             })
     }
 
+    /// The model's database for the commit the replica's file for `txid` holds, by the
+    /// oracle's own map from files to commits.
+    ///
+    /// # Errors
+    /// A `BugFault` when the map refuses or names no commit for `txid`; the oracle reports
+    /// the first at its own check.
+    pub fn image_of(&self, txid: Txid) -> Result<std::rc::Rc<PageImage>, Violation> {
+        let mut exempt = self.remote_faults.rejected();
+        exempt.extend(self.remote_recorder.rejected());
+        exempt.extend(&self.repaired);
+        let damaged = self.remote_faults.damaged();
+        let ground = Ground {
+            staging: Some(&self.staging_recorder),
+            exempt: &exempt,
+            lost: &self.lost,
+            foreign: &self.foreign,
+            foreign_removed: &self.foreign_removed,
+            foreign_put: &self.foreign_put,
+            damaged: &damaged,
+            ..Ground::default()
+        };
+        let cover = crate::oracle::covers(&self.model, &self.remote_recorder, ground)?;
+        cover
+            .get(&txid)
+            .and_then(|commit| self.model.rec(*commit))
+            .map(|rec| std::rc::Rc::clone(&rec.image))
+            .ok_or_else(|| {
+                crate::oracle::bug_fault(format!("no commit known for transaction {}", txid.get()))
+            })
+    }
+
     /// Judges the replica, and retention's deletes against `retention`.
     ///
     /// # Errors

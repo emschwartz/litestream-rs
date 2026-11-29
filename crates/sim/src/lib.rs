@@ -34,6 +34,7 @@ pub mod exec;
 pub mod failstop;
 pub mod forcing;
 pub mod generate;
+pub mod go_judge;
 pub mod history;
 pub mod marks;
 pub mod memfs;
@@ -62,6 +63,7 @@ pub mod world;
 pub use clock::{ClockLaw, SimClock};
 pub use exec::{Polls, RunEnd, count_polls, run_until};
 pub use generate::{AfterRestart, AppAt, AppOp, EnvFault, Hold, Op, Target, Weights, history};
+pub use go_judge::{GoAnswer, GoJudge};
 pub use model::{CommitId, CommitRec, Model, PageImage, Recovery};
 pub use oracle::{
     Acked, Bound, Checked, Ground, Violation, Windows, bug_fault, check, check_with, within,

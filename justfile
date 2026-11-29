@@ -108,6 +108,12 @@ sim-soak seconds base=`date +%s`:
 sim-nightly $LSR_SIM_SECONDS="900" $LSR_SIM_DAY=`date -u +%Y%m%d`:
     env -u LSR_SIM_BASE_SEED LSR_SIM_COMMIT="$(git rev-parse HEAD)" LSR_SIM_TREE="$(git rev-parse HEAD:crates/sim)" LSR_SIM_REACH_OUT="${LSR_SIM_REACH_OUT:-$PWD/target/sim-reach.json}" cargo nextest run --profile long --cargo-profile sim -p lsr-sim --test sim -E 'test(=soak::rotating_seeds)' --run-ignored only --no-capture --locked
 
+# The night's rotating seeds again, each seed's final replica also restored by the pinned Go
+# (docs/decisions/D324.md): needs the Go builds (`just upstream`). Same seeds as sim-nightly for
+# the same date; the 20-minute limit of the compat tests (.config/nextest.toml) bounds the seconds.
+sim-go-nightly $LSR_SIM_SECONDS="600" $LSR_SIM_DAY=`date -u +%Y%m%d`:
+    env -u LSR_SIM_BASE_SEED cargo nextest run --profile long --cargo-profile sim -p lsr-compat --test compat -E 'test(=go_judge::live::go_restores_the_pages_the_model_holds)' --run-ignored all --no-capture --locked
+
 # The nightly's large-profile set (docs/decisions/D277.md): long histories and larger transactions
 # from the upper half of the night's seeds, one shard of n jobs: `just sim-long <seconds>
 # <YYYYMMDD> <i>/<n>`. Same rules as sim-nightly; a failing seed is printed last with its replay

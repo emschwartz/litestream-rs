@@ -30,6 +30,8 @@ mod final_snapshot;
 #[cfg(test)]
 mod fixed_seeds;
 #[cfg(test)]
+mod go_judge;
+#[cfg(test)]
 mod gray;
 #[cfg(test)]
 mod histories;
