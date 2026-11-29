@@ -275,6 +275,10 @@ pub const LEFT_TO_THE_SEEDS: &[(&str, &str)] = &[
         "every run ends with the healthy tail, whose commits are judged unless a stop or a persistent cause ends it first",
     ),
     (
+        "permanent.",
+        "the permanent-fault tail runs in three swarm seeds of four, when the engine is healthy after the idle check; permanent_tail::each_condition_meets_its_row holds each condition as a scenario",
+    ),
+    (
         "restore.during.",
         "a restore polled between ticks ends or plans again only in a run that draws the poll and compacts under it; restore_during_ticks::restores_that_live_across_compactions_give_what_they_began_with holds the scenario",
     ),

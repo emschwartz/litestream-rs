@@ -1,0 +1,143 @@
+//! The permanent-fault tail (docs/decisions/D331.md): each condition held through the tail's
+//! commits, with the outcome its row of the table requires, and a judge that fails when the
+//! engine does not show it.
+
+use lsr_core::{Response, Responses};
+use lsr_sim::ladder::Ladder;
+use lsr_sim::run::{Condition, Missed, run_ops};
+use lsr_sim::{Op, Opts, RunReport, Seed, Violation};
+
+/// Three levels at 2, 6 and 18 s, a snapshot every 36 s kept 36 s, level 0 kept 5 s and checked
+/// every second: retention passes come due inside the history (`ladder::ladder`).
+fn ladder() -> Ladder {
+    Ladder::new(
+        vec![2_000, 6_000, 18_000],
+        36_000,
+        36_000,
+        Some(5_000),
+        1_000,
+    )
+    .unwrap_or_else(|| panic!("the ladder is a schedule Maintenance::new accepts"))
+}
+
+/// Thirty bursts of a commit and four ticks.
+fn history() -> Vec<Op> {
+    (0..30)
+        .flat_map(|_| {
+            [
+                Op::Commit {
+                    pages: 1,
+                    grow: false,
+                },
+                Op::Tick,
+                Op::Tick,
+                Op::Tick,
+                Op::Tick,
+            ]
+        })
+        .collect()
+}
+
+fn run(conditions: &[Condition], seed: u64, opts: Opts) -> Result<RunReport, Violation> {
+    let opts = Opts {
+        ladder: Some(ladder()),
+        permanent: conditions.to_vec(),
+        ..opts
+    };
+    run_ops(Seed::new(seed), &history(), &opts).map_err(|failure| failure.violation)
+}
+
+fn name(condition: Condition) -> &'static str {
+    match condition {
+        Condition::DeletesDenied => "deletes_denied",
+        Condition::RequestsFail(_) => "requests_fail",
+        Condition::ReadersHeld => "readers_held",
+        Condition::StoreDown => "store_down",
+        Condition::UploadsHang => "uploads_hang",
+        Condition::CredentialsRevoked => "credentials_revoked",
+        Condition::DiskFull => "disk_full",
+    }
+}
+
+const ALL: [Condition; 7] = [
+    Condition::DeletesDenied,
+    Condition::RequestsFail(40),
+    Condition::ReadersHeld,
+    Condition::StoreDown,
+    Condition::UploadsHang,
+    Condition::CredentialsRevoked,
+    Condition::DiskFull,
+];
+
+/// Each condition held alone meets its row, and the healthy tail that follows judges the
+/// recovery.
+#[test]
+fn each_condition_meets_its_row() {
+    for condition in ALL {
+        for seed in 1..=3 {
+            let report = run(&[condition], seed, Opts::default())
+                .unwrap_or_else(|violation| panic!("{condition:?} seed {seed}: {violation}"));
+            let judged = format!("permanent.{}.judged", name(condition));
+            assert_eq!(report.reach.get(&judged), 1, "{condition:?} {seed}");
+            assert_eq!(report.reach.get("permanent.runs"), 1);
+        }
+    }
+}
+
+/// Without conditions there is no phase.
+#[test]
+fn no_conditions_no_phase() {
+    let report = run(&[], 1, Opts::default()).unwrap_or_else(|v| panic!("{v}"));
+    assert_eq!(report.reach.get("permanent.runs"), 0);
+}
+
+/// A refused delete is reported by the maintenance task as denied for permission, and nothing
+/// else degrades: over a history that lives retention some seeds refuse a delete in the phase.
+#[test]
+fn refused_deletes_are_reported_and_replication_goes_on() {
+    let (mut refused, mut reported) = (0, 0);
+    for seed in 1..=6 {
+        let report = run(&[Condition::DeletesDenied], seed, Opts::default())
+            .unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
+        refused += report.reach.get("permanent.deletes_denied.refused");
+        reported += report.reach.get("permanent.deletes_denied.reported");
+    }
+    assert!(refused > 0, "no delete came due in the phase");
+    assert_eq!(refused, reported);
+}
+
+/// The judge fails: an engine told to stop on a permission refusal stops at the first refused
+/// delete, where the row says it goes on.
+#[test]
+fn a_stop_on_a_refused_delete_fails_the_tail() {
+    let opts = Opts {
+        responses: Responses {
+            permission_denied: Response::Stop,
+            ..Responses::GO_LIKE
+        },
+        ..Opts::default()
+    };
+    let failed =
+        (1..=6).find_map(|seed| run(&[Condition::DeletesDenied], seed, opts.clone()).err());
+    assert!(
+        matches!(
+            failed,
+            Some(Violation::PermanentTail {
+                missed: Missed::Stopped(_)
+            })
+        ),
+        "{failed:?}"
+    );
+}
+
+/// A store that stays down for the whole phase is reported as a stall: some task says the
+/// store is transiently failing once eight failures in a row have passed.
+#[test]
+fn a_store_that_stays_down_is_reported_stalled() {
+    let report = run(&[Condition::StoreDown], 1, Opts::default()).unwrap_or_else(|v| panic!("{v}"));
+    assert!(
+        report.reach.get("degraded.Stalled") > 0,
+        "{:?}",
+        report.reach
+    );
+}

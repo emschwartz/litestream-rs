@@ -404,6 +404,14 @@ impl FaultHandle {
         }
     }
 
+    /// Drops every fault that has not fired: the one-shot ones the history left unmet, and any
+    /// that fail at a rate, so the world holds only what is placed afterwards.
+    pub fn cancel_pending(&self) {
+        for entry in &mut lock(&self.state).schedule {
+            entry.fired = true;
+        }
+    }
+
     /// Calls that hung ([`FaultShape::Hang`] and its kin).
     #[must_use]
     pub fn hung(&self) -> u32 {

@@ -681,6 +681,39 @@ pub struct Weights {
     /// (`run/during_ticks.rs`). Not an operation: it reads the replica and writes nothing. Drawn
     /// last in the swarm mix, in three seeds of four.
     pub restore_polls: u8,
+    /// The conditions the permanent-fault tail holds (`run/permanent.rs`), none in the default
+    /// mix; drawn in the swarm from a stream of their own.
+    pub permanent: Vec<crate::run::Condition>,
+}
+
+/// The conditions the permanent-fault tail holds, in three seeds of four: one of the seven drawn
+/// evenly, and with the two that leave replication running (deletes refused, a rate of failures)
+/// the readers held too in half of them. Never two that fail the same calls.
+fn draw_permanent(entropy: &SeededEntropy) -> Vec<crate::run::Condition> {
+    use crate::run::Condition;
+    if below(entropy, 4) == 0 {
+        return Vec::new();
+    }
+    let primary = match below(entropy, 7) {
+        0 => Condition::DeletesDenied,
+        1 => Condition::RequestsFail(
+            u16::try_from(below(entropy, 91).saturating_add(10)).unwrap_or(10),
+        ),
+        2 => Condition::ReadersHeld,
+        3 => Condition::StoreDown,
+        4 => Condition::UploadsHang,
+        5 => Condition::CredentialsRevoked,
+        _ => Condition::DiskFull,
+    };
+    let mut set = vec![primary];
+    if matches!(
+        primary,
+        Condition::DeletesDenied | Condition::RequestsFail(_)
+    ) && below(entropy, 2) == 0
+    {
+        set.push(Condition::ReadersHeld);
+    }
+    set
 }
 
 /// What the application does when it comes back after a restart, before the engine has looked
@@ -778,6 +811,7 @@ impl Default for Weights {
             latency_tail: false,
             size_scale: 1,
             ladder: None,
+            permanent: Vec::new(),
             restore_polls: 0,
         }
     }
@@ -925,6 +959,7 @@ impl Weights {
             latency_tail: false,
             size_scale: 1,
             ladder: None,
+            permanent: Vec::new(),
             restore_polls: 0,
         };
         // Each draw comes after the last, so every earlier one keeps its value.
@@ -1000,6 +1035,7 @@ impl Weights {
         } else {
             crate::ladder::Ladder::drawn(&entropy)
         };
+        mix.permanent = draw_permanent(&SeededEntropy::new(seed.stream(48)));
         // A restore polled one to three times before each tick in three seeds of four: few
         // enough that it lives across the ticks that compact.
         mix.restore_polls = if below(&entropy, 4) == 0 {

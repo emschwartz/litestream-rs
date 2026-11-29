@@ -38,6 +38,33 @@ use crate::oracle::{Bound, Violation, within};
 use crate::resources::{SLICES_AHEAD, TickStats};
 use crate::store::{RecorderCounts, RecorderEvent};
 
+/// What ends a tail step, and how it is judged: the healthy tail's, or the permanent-fault
+/// tail's under the conditions it imposes ([`super::permanent`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Rule {
+    Healthy,
+    Permanent(super::permanent::Imposed),
+}
+
+impl Rule {
+    /// Simulated time between two commits: with deletes refused, long enough for the whole
+    /// listing that decides a retention delete (up to 15 minutes, docs/decisions/D193.md) to
+    /// come due inside the commits.
+    fn gap(self) -> Duration {
+        match self {
+            Self::Permanent(imposed) if imposed.deletes_denied => DELETE_GAP,
+            Self::Permanent(_) | Self::Healthy => TAIL_GAP,
+        }
+    }
+}
+
+/// Ticks the permanent-fault tail takes after each commit that reached the replica, so the
+/// engine's maintenance has the turns the commit's own ticks leave it.
+const PERMANENT_IDLE_TICKS: u32 = 6;
+
+/// The gap between commits while deletes are refused: forty of them span twenty minutes.
+const DELETE_GAP: Duration = Duration::from_secs(30);
+
 /// The commits of the healthy tail.
 pub const TAIL_COMMITS: u32 = 40;
 
@@ -304,9 +331,32 @@ impl Runner {
             self.forcings.note_op(&crate::Op::RequestSnapshot);
             self.actor.request_snapshot();
         }
-        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let remote0 = self.w.remote_recorder.counts();
-        for _ in 0..TAIL_COMMITS {
+        if !self.tail_commits(TAIL_COMMITS, Rule::Healthy)? {
+            return Ok(());
+        }
+        let spent = crate::resources::delta(remote0, self.w.remote_recorder.counts());
+        // An upload still open (the snapshot the tail asked for, part-way) wasted nothing yet,
+        // and one the store refused for a key it holds from an earlier commit of the same
+        // upload (one that landed and answered with an error) is how the engine finds out.
+        let wasted = spent
+            .written_bytes
+            .saturating_sub(spent.committed_bytes)
+            .saturating_sub(spent.refused_held_bytes)
+            .saturating_sub(self.w.remote_recorder.open_bytes());
+        let open = self
+            .limits()
+            .slice_bytes
+            .saturating_add(crate::budget::PER_FILE);
+        within(Bound::WastedBytes, wasted, open)
+    }
+
+    /// `count` commits, each of which must reach the replica within the lag bound under
+    /// `rule`; false when a step ended the tail unjudged.
+    pub(super) fn tail_commits(&mut self, count: u32, rule: Rule) -> Result<bool, Violation> {
+        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let mut recovering = std::mem::take(&mut self.after_permanent);
+        for _ in 0..count {
             let frontier = self.replica_frontier();
             let mut before = Before::new(frontier, self.staged_digests());
             self.commit(TAIL_COMMIT_PAGES, false);
@@ -336,9 +386,12 @@ impl Runner {
                 pending = pending.max(self.pending(frontier));
                 let bound = self.lag_bound(pending);
                 let tick_began = self.now();
-                let faults0 = self.faults_fired();
+                let faults0 = self.faults_fired_under(rule);
                 let (step, stats) = self.step(None)?;
-                if self.faults_fired() != faults0 {
+                if matches!(rule, Rule::Permanent(_)) {
+                    self.note_permanent();
+                }
+                if self.faults_fired_under(rule) != faults0 {
                     // Something the world still imposes fired: the window starts again after
                     // it, and after the retry wait the engine announced for it, if any (the
                     // fault is the world's record; the wait is the engine's own signal).
@@ -352,9 +405,9 @@ impl Runner {
                     };
                     continue;
                 }
-                if self.tail_ends(&step, stats.event.as_ref())? {
+                if self.tail_ends(&step, stats.event.as_ref(), rule)? {
                     self.report.reach.bump("liveness.unarmed");
-                    return Ok(());
+                    return Ok(false);
                 }
                 // To the end of this tick's I/O, not past the wait the engine asked for after it.
                 let waited = Duration::from_millis(
@@ -377,7 +430,10 @@ impl Runner {
                     // A fault in the window may have failed a checkpoint, a reader still open
                     // blocks the WAL's restart, and a backlog ahead of the commit means the file
                     // that arrived is not its own: the bound is for a healthy WAL.
-                    if excused || backlog || !self.readers.is_empty() {
+                    let readers_held =
+                        matches!(rule, Rule::Permanent(imposed) if imposed.readers_held);
+                    if excused || backlog || !self.readers.is_empty() || readers_held || recovering
+                    {
                         self.report.reach.bump("wal_bound.excused");
                     } else {
                         self.report.reach.bump("wal_bound.judged");
@@ -398,27 +454,24 @@ impl Runner {
                     u64::from(TAIL_TICKS),
                 )?;
             }
-            self.w.clock.advance(TAIL_GAP);
+            recovering = false;
+            if matches!(rule, Rule::Permanent(_)) {
+                // The commit's own ticks leave the maintenance work (compactions, retention,
+                // the deletes a refusal is about) no turn; these give it one.
+                for _ in 0..PERMANENT_IDLE_TICKS {
+                    let (step, _) = self.step(None)?;
+                    self.note_permanent();
+                    self.tail_ends(&step, None, rule)?;
+                }
+            }
+            self.w.clock.advance(rule.gap());
         }
-        let spent = crate::resources::delta(remote0, self.w.remote_recorder.counts());
-        // An upload still open (the snapshot the tail asked for, part-way) wasted nothing yet,
-        // and one the store refused for a key it holds from an earlier commit of the same
-        // upload (one that landed and answered with an error) is how the engine finds out.
-        let wasted = spent
-            .written_bytes
-            .saturating_sub(spent.committed_bytes)
-            .saturating_sub(spent.refused_held_bytes)
-            .saturating_sub(self.w.remote_recorder.open_bytes());
-        let open = self
-            .limits()
-            .slice_bytes
-            .saturating_add(crate::budget::PER_FILE);
-        within(Bound::WastedBytes, wasted, open)
+        Ok(true)
     }
 
     /// Every injected fault that has fired so far, counted from the fault layers and the
     /// SQLite side, never from the engine's reports.
-    fn faults_fired(&self) -> (u64, u64, u64, usize) {
+    pub(super) fn faults_fired(&self) -> (u64, u64, u64, usize) {
         let (staging, remote) = self.fault_hits();
         let wire = self.remote_fired().all;
         let source = self.w.sqlite.taken_injections().len();
@@ -429,11 +482,33 @@ impl Runner {
     /// cause the world still imposes keeps degraded. A store without conditional writes does
     /// not: the engine replaces, as Go does, and goes on uploading while it reports the cause
     /// (docs/decisions.md D79), so every commit must still reach the replica.
-    fn tail_ends(&self, step: &Step, _event: Option<&Event>) -> Result<bool, Violation> {
+    fn tail_ends(
+        &self,
+        step: &Step,
+        _event: Option<&Event>,
+        rule: Rule,
+    ) -> Result<bool, Violation> {
+        if let Rule::Permanent(imposed) = rule {
+            return self.permanent_step(step, imposed).map(|()| false);
+        }
         if let Step::Degraded(cause @ DegradedCause::ConditionalWritesUnsupported) = step {
             return self.degraded_expected(*cause).map(|()| false);
         }
         self.ends_idle(step)
+    }
+
+    /// [`Self::faults_fired`] for the faults that can delay a commit under `rule`: with
+    /// deletes alone refused, a refused delete delays no upload, so it does not restart the
+    /// window.
+    fn faults_fired_under(&self, rule: Rule) -> (u64, u64, u64, usize) {
+        let (staging, remote, wire, source) = self.faults_fired();
+        match rule {
+            Rule::Permanent(imposed) if imposed.deletes_denied && !imposed.requests_fail => {
+                let deletes = self.denied_deletes();
+                (staging, remote.saturating_sub(deletes), wire, source)
+            }
+            Rule::Permanent(_) | Rule::Healthy => (staging, remote, wire, source),
+        }
     }
 }
 

@@ -28,8 +28,8 @@ use crate::generate::{
     AfterRestart, EnvFault, MetaOp, Op, RemoteOp, Target, WalOp, Weights, history,
 };
 use crate::oracle::{
-    Bound, SecondReads, Violation, Windows, bug_fault, judge_level_put, judge_put, judge_rereads,
-    within,
+    Bound, SecondReads, Violation, Windows, bug_fault, judge_level_put_own, judge_put,
+    judge_rereads, within,
 };
 use crate::reach::{Reach, variant};
 use crate::resources::{
@@ -276,6 +276,9 @@ pub struct Opts {
     pub write_gate: Option<lsr_core::IfReplicationStops>,
     /// The maintenance schedule, when not Go's defaults ([`Weights::ladder`]).
     pub ladder: Option<crate::ladder::Ladder>,
+    /// Conditions that never heal, held through the commits before the healthy tail and each
+    /// held to its row of the table ([`Weights::permanent`]); empty, the default, runs none.
+    pub permanent: Vec<Condition>,
     /// A restore is polled up to this many times before each tick, so it lives across the
     /// ticks that compact and delete under it ([`Weights::restore_polls`]); 0, the default,
     /// runs none.
@@ -529,6 +532,13 @@ struct Runner {
     /// The WAL's committed end, in frames, as the current operation began.
     op_began_at: u32,
     marks: crate::marks::FaultMarks,
+    /// The conditions of the permanent-fault tail ([`Opts::permanent`]).
+    permanent: Vec<Condition>,
+    /// What each task reported during the permanent-fault tail.
+    permanent_seen: Vec<(Task, DegradedCause)>,
+    /// The permanent-fault tail just ended: the healthy tail's first commit finds the WAL as the
+    /// held conditions left it, so only it is spared the WAL bound.
+    after_permanent: bool,
     /// A restore polled between ticks ([`Opts::restore_polls`]), when the run draws one.
     restoring: Option<during_ticks::Restoring>,
 }
@@ -585,6 +595,7 @@ impl Runner {
             runner.maintenance = ladder.maintenance().clone();
             runner.report.reach.bump("ladder.runs");
         }
+        runner.permanent.clone_from(&opts.permanent);
         runner.restoring = during_ticks::Restoring::new(seed, opts.restore_polls);
         runner.latency = opts
             .latency_tail
@@ -677,6 +688,9 @@ impl Runner {
             jumped: 0,
             fail_stop_seen: 0,
             staged_at_start: Vec::new(),
+            permanent: Vec::new(),
+            permanent_seen: Vec::new(),
+            after_permanent: false,
             restoring: None,
             puts_judged: 0,
             put_back: 0,
@@ -905,6 +919,26 @@ impl Runner {
         }
     }
 
+    /// Whether transactions `first` to `last` lie in the range another writer's put files or
+    /// the taint ([`crate::taint`]) cover: only a hole there is not shown to be the engine's.
+    fn foreign_range_holds(&self, first: u64, last: u64) -> bool {
+        let hole = Txid::new(first)
+            .zip(Txid::new(last))
+            .and_then(|(min, max)| lsr_ltx::TxidRange::new(min, max));
+        let Some(hole) = hole else {
+            return false;
+        };
+        self.w
+            .taint
+            .span(&self.w.remote_recorder)
+            .is_some_and(|span| span.touches(hole))
+            || self
+                .w
+                .go
+                .puts()
+                .any(|(key, _)| key.range().max() >= hole.min() && key.range().min() <= hole.max())
+    }
+
     /// Judges every put the replica took since the last call: a level-0 file is bytes an
     /// engine staged ([`judge_put`]), and a file at a level above leaves no hole the level
     /// below could have closed ([`judge_level_put`]).
@@ -915,7 +949,12 @@ impl Runner {
         for put in remote.iter().skip(self.puts_judged) {
             let judged = judge_put(&staging, &self.w.remote_raw, put)?;
             self.report.reach.bump(format!("witness.{judged:?}"));
-            let level = judge_level_put(&remote, held.as_deref().unwrap_or_default(), put)?;
+            let level = judge_level_put_own(
+                &remote,
+                held.as_deref().unwrap_or_default(),
+                put,
+                |first, last| self.foreign_range_holds(first, last),
+            )?;
             self.report.reach.bump(format!("levels.{level:?}"));
         }
         self.puts_judged = remote.len();
@@ -3072,6 +3111,7 @@ impl Runner {
             &self.w.go.puts().collect::<Vec<_>>(),
         )?;
         self.idle()?;
+        self.permanent_tail()?;
         self.healthy_tail()?;
         self.replica_page_size().map(drop)
     }
@@ -3254,6 +3294,7 @@ pub fn drawn_opts(weights: &Weights, opts: &Opts) -> Opts {
         no_create_only: weights.no_create_only,
         latency_tail: weights.latency_tail,
         ladder: weights.ladder.clone(),
+        permanent: weights.permanent.clone(),
         restore_polls: weights.restore_polls,
         ..opts.clone()
     }
@@ -3345,11 +3386,13 @@ mod fail_stop;
 mod hold;
 mod in_tick;
 mod marks;
+mod permanent;
 mod tail;
 mod verify;
 mod write_gate;
 
 pub use during_ticks::DuringFault;
+pub use permanent::{Condition, Missed};
 
 /// Whether a snapshot with this cause is the engine saying the history it had replicated may
 /// not continue: the database, its WAL or the staging directory went back or cannot be
