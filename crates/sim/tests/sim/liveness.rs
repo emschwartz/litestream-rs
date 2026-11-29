@@ -5,9 +5,10 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
+use lsr_core::StoreOp;
 use lsr_sim::cost::Profile;
 use lsr_sim::run::run_ops;
-use lsr_sim::{EnvFault, Op, Opts, RunReport, Seed};
+use lsr_sim::{EnvFault, FaultShape, Op, Opts, RunReport, Seed, Target};
 
 /// The large profile: 20,000 pages of 512 bytes (10 MiB), sent 64 KiB a tick.
 fn large() -> Opts {
@@ -119,6 +120,42 @@ fn the_wal_stays_near_the_passive_minimum_through_the_tail() {
     };
     assert!(
         report.reach.get("wal_bound.judged") >= 30,
+        "{:?}",
+        report.reach
+    );
+}
+
+/// On a store without conditional writes the engine replaces, as Go does, and reports the cause
+/// while it goes on (docs/decisions.md D79), so the healthy tail must still see each commit
+/// reach the replica. A tail that ended at the engine's report of the cause judged no commit in
+/// those runs (3 of the 44 swarm seeds that draw the store, in seeds 1 to 200). This history is
+/// the shrunk one: a staged file whose write failed its checksum, after which the process is
+/// killed (`kill_after_fault`), so the first refused write of the new process is in the tail.
+#[test]
+fn the_tail_judges_commits_on_a_store_without_conditional_writes() {
+    let ops = [Op::StoreFault {
+        target: Target::Staging,
+        op: StoreOp::Upload,
+        ahead: 1,
+        shape: FaultShape::ChecksumMismatch,
+    }];
+    let opts = Opts {
+        no_create_only: true,
+        kill_after_fault: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(1), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        report.reach.get("liveness.judged.no_create_only") >= 30,
+        "{:?}",
+        report.reach
+    );
+    assert_eq!(
+        report.reach.get("liveness.unarmed"),
+        0,
         "{:?}",
         report.reach
     );
