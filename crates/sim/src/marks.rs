@@ -652,6 +652,7 @@ pub fn required_keys() -> Vec<String> {
     keys.extend(
         [
             "liveness.judged",
+            "ladder.retention_lived",
             "tick_cost.judged",
             "wal_bound.judged",
             "barrier.judged",

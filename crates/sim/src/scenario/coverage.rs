@@ -275,6 +275,10 @@ pub const LEFT_TO_THE_SEEDS: &[(&str, &str)] = &[
         "every run ends with the healthy tail, whose commits are judged unless a stop or a persistent cause ends it first",
     ),
     (
+        "ladder.",
+        "a run on a compressed maintenance ladder lives three retention passes only when the swarm draws a ladder and the history runs long enough; ladder::a_compressed_ladder_lives_its_retention_in_seven_minutes holds the scenario",
+    ),
+    (
         "wal_bound.",
         "the healthy tail judges the WAL after each commit that reached the replica, unless a fault fired in its window or a reader is open",
     ),

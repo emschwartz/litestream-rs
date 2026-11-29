@@ -36,6 +36,8 @@ mod histories;
 #[cfg(test)]
 mod kill_after_fault;
 #[cfg(test)]
+mod ladder;
+#[cfg(test)]
 mod level_holes;
 #[cfg(test)]
 mod liveness;

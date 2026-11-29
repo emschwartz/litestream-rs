@@ -116,6 +116,12 @@ pub const REQUIRED: &[&str] = &[
     "gray.pause.fired",
     "gray.pause.past_a_day",
     "gray.latency.tenfold",
+    // Maintenance on a compressed ladder (docs/decisions/D320.md): the run's compactions, up to
+    // level 3, and several retention passes happen inside the history, not behind a day's jump.
+    "ladder.runs",
+    "ladder.put.level.3",
+    "ladder.delete_calls",
+    "ladder.retention_lived",
 ];
 
 /// States printed even at zero but not required of the fixed seed set, each

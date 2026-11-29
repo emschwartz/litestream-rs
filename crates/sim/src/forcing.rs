@@ -251,6 +251,8 @@ pub const fn noted_by_opts(opts: &crate::run::Opts) -> &'static [Forcing] {
         // The write gate refuses the application's commits, which never reach the engine, and
         // keeps the engine's checkpoints waiting: neither is a fault that forces a snapshot.
         write_gate: _,
+        // The engine's own configuration: a shorter schedule moves when jobs run, forces no fault.
+        ladder: _,
         lying_wal_sync,
     } = opts;
     if *lying_wal_sync {
