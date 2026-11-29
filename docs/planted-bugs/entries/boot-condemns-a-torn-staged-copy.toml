@@ -1,0 +1,7 @@
+# The boot judges staged level-0 keys below the replica's newest by length alone, so a staged copy
+# torn on the local disk reads as another writer's put and a restart stops for another writer.
+name = "boot-condemns-a-torn-staged-copy"
+fix = "claude/boot-staged-refusal"
+package = "lsr-core"
+tests = ["actor::tests::second_writer::a_restart_past_a_torn_staged_copy_below_the_newest_is_not_another_writer"]
+unaided = 300
