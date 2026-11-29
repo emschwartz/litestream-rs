@@ -161,10 +161,6 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "a tail commit not timed because another writer's files stand at the tip unresolved, which a fresh process took for its own (docs/decisions/D322.md)",
     ),
     (
-        "liveness.unreached_tainted",
-        "a tail that ended because a commit never reached a replica holding another writer's unresolved files; see docs/decisions/D322.md",
-    ),
-    (
         "permanent.store_down.judged",
         "one of seven conditions in three swarm seeds of four: none of the 64 fixed seeds draws it with an engine that is healthy at the start of the phase; the soak requires it",
     ),
