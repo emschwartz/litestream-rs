@@ -143,6 +143,12 @@ impl Shard {
         Ok(Self { index, count })
     }
 
+    /// How many shards the seeds are split between: the step from one seed of this shard to the next.
+    #[must_use]
+    pub fn count(self) -> u64 {
+        self.count
+    }
+
     /// The seeds this shard runs from `base`, in order, without end.
     pub fn seeds(self, base: u64) -> impl Iterator<Item = Seed> {
         (0..)
