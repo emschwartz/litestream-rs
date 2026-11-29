@@ -133,6 +133,10 @@ pub const REQUIRED: &[&str] = &[
     "ladder.put.level.3",
     "ladder.delete_calls",
     "ladder.retention_lived",
+    // A restore polled between ticks (docs/decisions/D330.md): restores that end, and some that
+    // were planned again where a planned file was compacted or deleted away.
+    "restore.during.completed",
+    "restore.during.replanned",
     // The healthy tail judging commits on a store without conditional writes, where the engine
     // replaces and reports the cause as it goes on (a tail that ended on the report judged none).
     "liveness.judged.no_create_only",
@@ -163,6 +167,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "permanent.store_down.judged",
         "one of seven conditions in three swarm seeds of four: none of the 64 fixed seeds draws it with an engine that is healthy at the start of the phase; the soak requires it",
+    ),
+    (
+        "restore.during.unstable",
+        "a restore whose planned files vanish on three attempts in a row: none in 300 swarm seeds, since the engine's compactions delete a few files a pass; the planner's own tests hold the refusal",
     ),
     (
         "check.asof.fallback",

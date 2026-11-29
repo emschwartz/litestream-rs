@@ -187,6 +187,15 @@ pub enum Violation {
         /// What was missed.
         missed: crate::run::Missed,
     },
+    /// A restore polled between the engine's ticks, while the engine compacts and deletes
+    /// under it, broke the contract (`run/during_ticks.rs`).
+    #[error("restoring {target:?} between ticks: {what}")]
+    RestoredDuringTicks {
+        /// What was restored.
+        target: RestoreTarget,
+        /// What it did.
+        what: crate::run::DuringFault,
+    },
     /// A replica key was put again with other bytes: an object is written
     /// once (retention may delete it), unless the replica lost it from
     /// outside, the store reported its first put failed, or a power loss cut

@@ -279,6 +279,10 @@ pub const LEFT_TO_THE_SEEDS: &[(&str, &str)] = &[
         "the permanent-fault tail runs in three swarm seeds of four, when the engine is healthy after the idle check; permanent_tail::each_condition_meets_its_row holds each condition as a scenario",
     ),
     (
+        "restore.during.",
+        "a restore polled between ticks ends or plans again only in a run that draws the poll and compacts under it; restore_during_ticks::restores_that_live_across_compactions_give_what_they_began_with holds the scenario",
+    ),
+    (
         "ladder.",
         "a run on a compressed maintenance ladder lives three retention passes only when the swarm draws a ladder and the history runs long enough; ladder::a_compressed_ladder_lives_its_retention_in_seven_minutes holds the scenario",
     ),

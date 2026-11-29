@@ -508,6 +508,7 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
         write_gate: _,
         ladder,
         permanent,
+        restore_polls,
         // A replay is a short explicit scenario; Go's verdict on its end is the nightly's.
         go: _,
     } = opts;
@@ -563,6 +564,9 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
     }
     if !permanent.is_empty() {
         out.push(format!("permanent: vec!{permanent:?}"));
+    }
+    if *restore_polls != 0 {
+        out.push(format!("restore_polls: {restore_polls}"));
     }
     if *judges != crate::run::Judges::default() {
         out.push(format!(

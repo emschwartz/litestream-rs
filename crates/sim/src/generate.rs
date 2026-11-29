@@ -677,6 +677,10 @@ pub struct Weights {
     /// against, when not Go's defaults (`crate::ladder`). Not an operation, for the same
     /// reason as `block_crash_law`; drawn last in the swarm mix, in two seeds of three.
     pub ladder: Option<crate::ladder::Ladder>,
+    /// How many times a restore of the replica is polled before each tick, up to; 0 runs none
+    /// (`run/during_ticks.rs`). Not an operation: it reads the replica and writes nothing. Drawn
+    /// last in the swarm mix, in three seeds of four.
+    pub restore_polls: u8,
     /// The conditions the permanent-fault tail holds (`run/permanent.rs`), none in the default
     /// mix; drawn in the swarm from a stream of their own.
     pub permanent: Vec<crate::run::Condition>,
@@ -808,6 +812,7 @@ impl Default for Weights {
             size_scale: 1,
             ladder: None,
             permanent: Vec::new(),
+            restore_polls: 0,
         }
     }
 }
@@ -955,6 +960,7 @@ impl Weights {
             size_scale: 1,
             ladder: None,
             permanent: Vec::new(),
+            restore_polls: 0,
         };
         // Each draw comes after the last, so every earlier one keeps its value.
         mix.second_writer = weight(false);
@@ -1030,6 +1036,13 @@ impl Weights {
             crate::ladder::Ladder::drawn(&entropy)
         };
         mix.permanent = draw_permanent(&SeededEntropy::new(seed.stream(48)));
+        // A restore polled one to three times before each tick in three seeds of four: few
+        // enough that it lives across the ticks that compact.
+        mix.restore_polls = if below(&entropy, 4) == 0 {
+            0
+        } else {
+            u8::try_from(below(&entropy, 3).saturating_add(1)).unwrap_or(1)
+        };
         mix
     }
 
