@@ -1,0 +1,365 @@
+//! A restore polled between the engine's ticks (docs/decisions/D327.md).
+//!
+//! Every other restore the simulator makes runs to its end between two ticks, so the planner's
+//! claim for a replica that changes under it (a planned file gone to a compaction or to
+//! retention is planned again, at most a few times, and then refused as unstable) never runs
+//! against an engine that compacts. Here the Runner owns one restore future over a yielding
+//! view of the raw replica, as the engine's own store yields, and polls it a drawn number of
+//! times before each tick, so a restore lives across the ticks that compact and delete what it
+//! planned.
+//!
+//! What is judged is fixed when the restore starts, by a restore of the same target that runs to
+//! its end then:
+//!
+//! - `Txid`: the pages must equal that restore's exactly, whatever compacted since.
+//! - `AsOf`: the same, unless the restore reports it took an earlier state because the instant
+//!   fell inside a file compacted since ([`lsr_core::Restored::inside_file`]); that answer is
+//!   held to the history judge's as-of bound alone.
+//! - `Latest`: a state the history holds, reached no earlier than the replica's newest
+//!   transaction at the start and no later than at the end.
+//!
+//! An error is allowed only as `Unstable`, or as a refusal of the plan (a gap, no snapshot, a
+//! target inside a compacted file) when the recorder shows a delete during the restore's life.
+//! A restore that meets a replica the harness itself edited or damaged is dropped and counted:
+//! those runs judge their own damage elsewhere. Not a fault law: an existing operation on a new
+//! schedule.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::task::{Context, Poll, Waker};
+
+use lsr_core::{
+    AsOfInside, Entropy, Level, MemSink, PlanOutcome, RestoreError, RestoreOptions, RestoreTarget,
+    Restored, SeededEntropy, restore_noting,
+};
+use lsr_history::Digest;
+use lsr_ltx::{Timestamp, Txid};
+use thiserror::Error;
+
+use super::Runner;
+use crate::oracle::{Violation, bug_fault};
+use crate::store::{RecorderEvent, YieldEachCall};
+
+/// A tick without a restore in flight starts one with odds one in this.
+const START_ONE_IN: u64 = 2;
+
+/// What a concurrent restore did that the contract does not allow.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum DuringFault {
+    /// The pages differ from a restore of the same fixed target made when this one began.
+    #[error("the pages differ from the same restore made when it began")]
+    Differs,
+    /// A `Latest` older than the replica's newest transaction when the restore began.
+    #[error("reached transaction {reached}, behind {start} at the start")]
+    Behind {
+        /// What it reached.
+        reached: u64,
+        /// The newest transaction when it began.
+        start: u64,
+    },
+    /// A `Latest` newer than the replica's newest transaction when the restore ended.
+    #[error("reached transaction {reached}, past {end} at the end")]
+    Ahead {
+        /// What it reached.
+        reached: u64,
+        /// The newest transaction when it ended.
+        end: u64,
+    },
+    /// A `Latest` that is no state the application ever committed.
+    #[error("the pages are no committed state")]
+    NotACommit,
+    /// An error no delete and no instability explains.
+    #[error("failed with {0}")]
+    Failed(String),
+}
+
+enum Expect {
+    /// A fixed target: the digest a restore gave at the start.
+    Fixed(Digest),
+    /// `Latest`: the digest and transaction it gave at the start.
+    Latest { digest: Digest, reached: Txid },
+}
+
+type Done = Result<Restored, RestoreError>;
+
+struct Active {
+    target: RestoreTarget,
+    expect: Expect,
+    sink: MemSink,
+    future: Pin<Box<dyn Future<Output = Done>>>,
+    replans: Arc<AtomicU32>,
+    /// The recorder's length when it began, to find the deletes of its life.
+    began: usize,
+    damaged: usize,
+}
+
+/// The Runner's concurrent restore: at most one in flight.
+pub(super) struct Restoring {
+    entropy: SeededEntropy,
+    max_polls: u64,
+    active: Option<Active>,
+    /// The harness edited the replica (an operator's delete, a rollback, a second writer): no
+    /// restore after it is judged here.
+    edited: bool,
+}
+
+impl Restoring {
+    pub(super) fn new(seed: crate::Seed, max_polls: u8) -> Option<Self> {
+        (max_polls > 0).then(|| Self {
+            entropy: SeededEntropy::new(seed.stream(47)),
+            max_polls: u64::from(max_polls),
+            active: None,
+            edited: false,
+        })
+    }
+}
+
+impl Runner {
+    /// The harness edits the replica itself from here on.
+    pub(super) fn replica_edited(&mut self) {
+        if let Some(restoring) = self.restoring.as_mut() {
+            restoring.edited = true;
+            restoring.active = None;
+        }
+    }
+
+    /// Before an engine tick: starts a restore when none is in flight, then polls the one that
+    /// is a drawn number of times, judging it if it ends.
+    pub(super) fn restore_between(&mut self) -> Result<(), Violation> {
+        let Some(mut state) = self.restoring.take() else {
+            return Ok(());
+        };
+        let out = self.poll_restore(&mut state);
+        self.restoring = Some(state);
+        out
+    }
+
+    fn poll_restore(&mut self, state: &mut Restoring) -> Result<(), Violation> {
+        if state.edited {
+            return Ok(());
+        }
+        if state.active.is_none() && state.entropy.below(START_ONE_IN) == 0 {
+            state.active = self.begin_restore(&state.entropy)?;
+        }
+        let polls = state.entropy.below(state.max_polls.saturating_add(1));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..polls {
+            let Some(active) = state.active.as_mut() else {
+                break;
+            };
+            if let Poll::Ready(done) = active.future.as_mut().poll(&mut cx)
+                && let Some(active) = state.active.take()
+            {
+                self.judge_restore(active, done)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Picks a target and fixes what it must give, from a restore that runs to its end now.
+    fn begin_restore(&mut self, entropy: &SeededEntropy) -> Result<Option<Active>, Violation> {
+        let files = crate::oracle::replica_files(&self.w.remote_raw);
+        let Some(newest) = crate::oracle::newest_of(&files) else {
+            return Ok(None);
+        };
+        let stamps: Vec<i64> = files
+            .iter()
+            .filter_map(lsr_core::FileInfo::created_at)
+            .map(|c| c.at().unix_millis())
+            .collect();
+        let target = match entropy.below(3) {
+            0 => RestoreTarget::Latest,
+            1 => Txid::new(entropy.below(newest.get()).saturating_add(1))
+                .map_or(RestoreTarget::Latest, RestoreTarget::Txid),
+            _ => {
+                let count = u64::try_from(stamps.len()).unwrap_or(u64::MAX);
+                let pick = usize::try_from(entropy.below(count)).unwrap_or(0);
+                stamps.get(pick).map_or(RestoreTarget::Latest, |at| {
+                    let offset = i64::try_from(entropy.below(2)).unwrap_or(0);
+                    RestoreTarget::AsOf(Timestamp::from_unix_millis(at.saturating_add(offset)))
+                })
+            }
+        };
+        let Ok((digest, reached)) = crate::history::restored_digest(&self.w.remote_raw, target)?
+        else {
+            self.report.reach.bump("restore.during.skipped");
+            return Ok(None);
+        };
+        let expect = match target {
+            RestoreTarget::Latest => Expect::Latest { digest, reached },
+            RestoreTarget::Txid(_) | RestoreTarget::AsOf(_) => Expect::Fixed(digest),
+        };
+        let sink = MemSink::new();
+        let replans = Arc::new(AtomicU32::new(0));
+        let noted = Arc::clone(&replans);
+        let store = YieldEachCall::new(self.w.remote_raw.clone());
+        let future_sink = sink.clone();
+        let future = Box::pin(async move {
+            let options = RestoreOptions {
+                as_of_inside: AsOfInside::TakeEarlier,
+            };
+            restore_noting(&store, target, options, future_sink, move |_| {
+                noted.fetch_add(1, Ordering::Relaxed);
+            })
+            .await
+        });
+        self.report.reach.bump("restore.during.started");
+        Ok(Some(Active {
+            target,
+            expect,
+            sink,
+            future,
+            replans,
+            began: self.w.remote_recorder.len(),
+            damaged: self.w.remote_faults.damaged().len(),
+        }))
+    }
+
+    fn judge_restore(&mut self, active: Active, done: Done) -> Result<(), Violation> {
+        let target = active.target;
+        let fault = |what| Violation::RestoredDuringTicks { target, what };
+        if active.replans.load(Ordering::Relaxed) > 0 {
+            self.report.reach.bump("restore.during.replanned");
+        }
+        if self.w.remote_faults.damaged().len() > active.damaged {
+            self.report.reach.bump("restore.during.unjudged");
+            return Ok(());
+        }
+        match done {
+            Ok(restored) => {
+                self.report.reach.bump("restore.during.completed");
+                let db = active
+                    .sink
+                    .published()
+                    .ok_or_else(|| bug_fault("restore returned without publishing"))?;
+                let digest = crate::history::database_digest(&db);
+                self.judge_content(&active, &restored, digest)
+            }
+            Err(err) => {
+                let deleted = self.w.remote_recorder.events().iter().skip(active.began).any(
+                    |event| matches!(event, RecorderEvent::Delete { keys, .. } if !keys.is_empty()),
+                );
+                match &err {
+                    RestoreError::Unstable { .. } => {
+                        self.report.reach.bump("restore.during.unstable");
+                        Ok(())
+                    }
+                    RestoreError::NoPlan(no) if deleted && refused_by_deletes(no.outcome()) => {
+                        self.report.reach.bump("restore.during.explained");
+                        Ok(())
+                    }
+                    RestoreError::File { key, .. }
+                        if self.w.remote_faults.damaged().contains(key) =>
+                    {
+                        self.report.reach.bump("restore.during.unjudged");
+                        Ok(())
+                    }
+                    RestoreError::Inventory(_)
+                    | RestoreError::NoPlan(_)
+                    | RestoreError::Store(_)
+                    | RestoreError::File { .. }
+                    | RestoreError::DatabaseChecksum { .. }
+                    | RestoreError::CreatedAtRepeated { .. }
+                    | RestoreError::Sink { .. }
+                    | RestoreError::Publish { .. } => {
+                        Err(fault(DuringFault::Failed(err.to_string())))
+                    }
+                }
+            }
+        }
+    }
+
+    fn judge_content(
+        &mut self,
+        active: &Active,
+        restored: &Restored,
+        digest: Digest,
+    ) -> Result<(), Violation> {
+        let target = active.target;
+        let fault = |what| Violation::RestoredDuringTicks { target, what };
+        match &active.expect {
+            Expect::Fixed(want) => {
+                if digest == *want {
+                    return Ok(());
+                }
+                let RestoreTarget::AsOf(at) = target else {
+                    return Err(fault(DuringFault::Differs));
+                };
+                if restored.inside_file().is_some() {
+                    self.report.reach.bump("restore.during.inside_file");
+                } else if self.commit_arrived_stamped_before(active.began, at) {
+                    self.report.reach.bump("restore.during.late_file");
+                } else {
+                    return Err(fault(DuringFault::Differs));
+                }
+                self.w
+                    .history
+                    .judge_as_of(at.unix_millis(), digest)
+                    .map_err(Violation::History)
+            }
+            Expect::Latest {
+                digest: began,
+                reached,
+            } => {
+                let got = restored.reached();
+                if got == *reached && digest != *began {
+                    return Err(fault(DuringFault::Differs));
+                }
+                if got < *reached {
+                    return Err(fault(DuringFault::Behind {
+                        reached: got.get(),
+                        start: reached.get(),
+                    }));
+                }
+                if let Ok((_, end)) =
+                    crate::history::restored_digest(&self.w.remote_raw, RestoreTarget::Latest)?
+                    && got > end
+                {
+                    return Err(fault(DuringFault::Ahead {
+                        reached: got.get(),
+                        end: end.get(),
+                    }));
+                }
+                if self.w.history.log().find(&digest).is_empty() {
+                    return Err(fault(DuringFault::NotACommit));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Runner {
+    /// Whether, since the recorder held `began` events, a level-0 or snapshot file was put whose
+    /// created-at time is not after `instant`: an upload that waited in staging, or a snapshot
+    /// stamped when it began, so an `AsOf` made before it landed may give an older state than
+    /// one made after (a compaction's output carries no commit the replica lacked).
+    fn commit_arrived_stamped_before(&self, began: usize, instant: Timestamp) -> bool {
+        self.w
+            .remote_recorder
+            .events()
+            .iter()
+            .skip(began)
+            .any(|event| {
+                matches!(event, RecorderEvent::Put { key, created_at, .. }
+                    if (key.level() == Level::ZERO || key.level() == Level::SNAPSHOT)
+                        && *created_at <= instant)
+            })
+    }
+}
+
+/// Plans a compaction or a delete can turn into a refusal for a target that had one.
+const fn refused_by_deletes(outcome: &PlanOutcome) -> bool {
+    match outcome {
+        PlanOutcome::Gap { .. }
+        | PlanOutcome::NoSnapshot { .. }
+        | PlanOutcome::InsideFile { .. } => true,
+        PlanOutcome::Plan(_)
+        | PlanOutcome::EmptyReplica
+        | PlanOutcome::BeyondNewest { .. }
+        | PlanOutcome::AsOfInsideFile { .. }
+        | PlanOutcome::MalformedSnapshot { .. } => false,
+    }
+}

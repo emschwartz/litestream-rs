@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/restore.rs b/crates/core/src/restore.rs
+index fa775b9b3..608dce60a 100644
+--- a/crates/core/src/restore.rs
++++ b/crates/core/src/restore.rs
+@@ -784,7 +784,7 @@ async fn attempt_tail<S: ObjectStore, K: DatabaseSink>(
+     } = resume;
+     let kept = applied.reaches();
+     let done = applied.files().len();
+-    let chain = match plan_after(&listing, applied, target).into_chain() {
++    let chain = match plan_after(&listing, applied, KeyTarget::Latest).into_chain() {
+         Ok(chain) => chain,
+         Err(outcome) => {
+             return Err(Abort::NoTail(Box::new(TailGone {
