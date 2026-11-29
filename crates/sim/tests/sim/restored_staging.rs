@@ -62,7 +62,10 @@ fn a_boot_refusal_after_staging_was_put_back_is_answered_by_trust_local_while_a_
 /// Staging emptied by an operation after the engine had already staged a snapshot of its own:
 /// the refusal of the replica's files through the engine's own first file has a cause, though
 /// staging holds a newer file than the replica's newest by the time of the refusal (seed
-/// 0x6b065161, reduced). The harness answers as `lsr trust-local` does.
+/// 0x6b065161, reduced). The harness answers as `lsr trust-local` does. Since the second writer
+/// draws from its own stream this history no longer reaches the refusal; it stays as a
+/// regression run, and `world::tests::a_replica_file_staging_does_not_hold_departs_from_staging`
+/// asks the judge's question directly.
 #[test]
 fn staging_emptied_by_an_operation_is_a_cause_for_a_refusal_after_a_newer_snapshot() {
     use lsr_core::{SourceOp, StoreError, StoreOp};

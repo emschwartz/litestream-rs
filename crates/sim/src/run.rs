@@ -1179,7 +1179,7 @@ impl Runner {
         let Some(tip) = refused.filter(|_| step == Step::Stopped(StopCause::OtherWriter)) else {
             return Ok(step);
         };
-        if self.foreign_stands(tip)? {
+        if self.foreign_stands()? {
             self.report.reach.bump("refusal.foreign");
             return Ok(step);
         }
@@ -1208,10 +1208,8 @@ impl Runner {
     }
 
     /// Whether a file another writer put is still listed, at any level, at the length it put,
-    /// or an object another writer put over a key the engine wrote is still listed at its size,
-    /// or `tip` lies in the unresolved range that writer's files taint: a file this engine
-    /// built from theirs (a compaction that took one as its own) is theirs too.
-    fn foreign_stands(&self, tip: lsr_ltx::Txid) -> Result<bool, Violation> {
+    /// or an object another writer put over a key the engine wrote is still listed at its size.
+    fn foreign_stands(&self) -> Result<bool, Violation> {
         let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
             .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
         let listed = held.files();
@@ -1220,13 +1218,7 @@ impl Runner {
                 .iter()
                 .any(|info| info.key == *key && info.size == *size)
         });
-        let tainted = self
-            .w
-            .taint
-            .span(&self.w.remote_recorder)
-            .is_some_and(|span| span.open() && span.holds(tip));
         Ok(put_over
-            || tainted
             || listed
                 .iter()
                 .any(|info| self.w.go.stands(&info.key, info.size)))
