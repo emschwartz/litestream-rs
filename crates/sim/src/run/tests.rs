@@ -120,8 +120,11 @@ fn a_backlog_staged_before_a_tail_commit_counts_as_before_it() {
             vec![20]
         }
     };
-    assert_eq!(before.newest(unchanged), lsr_ltx::Txid::new(2));
-    assert_eq!(before.newest(|_| Vec::new()), lsr_ltx::Txid::new(2));
+    assert_eq!(before.newest(unchanged, None), lsr_ltx::Txid::new(2));
+    assert_eq!(
+        before.newest(|_| Vec::new(), lsr_ltx::Txid::new(2)),
+        lsr_ltx::Txid::new(2)
+    );
 }
 
 /// A staged file the engine could not trust is written again under its name with the commit in
@@ -131,8 +134,8 @@ fn a_backlog_staged_before_a_tail_commit_counts_as_before_it() {
 fn a_staged_file_written_again_after_a_tail_commit_counts_as_after_it() {
     let one = lsr_ltx::Txid::new(1);
     let mut before = tail::Before::new(one, vec![(staged_key(2), 20)]);
-    assert_eq!(before.newest(|_| vec![20]), lsr_ltx::Txid::new(2));
-    assert_eq!(before.newest(|_| vec![20, 35]), one);
-    assert_eq!(before.newest(|_| vec![20]), one);
-    assert_eq!(before.newest(|_| Vec::new()), one);
+    assert_eq!(before.newest(|_| vec![20], None), lsr_ltx::Txid::new(2));
+    assert_eq!(before.newest(|_| vec![20, 35], None), one);
+    assert_eq!(before.newest(|_| vec![20], None), one);
+    assert_eq!(before.newest(|_| Vec::new(), None), one);
 }
