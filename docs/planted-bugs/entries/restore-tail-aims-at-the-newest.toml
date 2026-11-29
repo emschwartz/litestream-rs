@@ -1,0 +1,9 @@
+# A restore that plans again after a planned file was compacted away aimed the rest at the
+# replica's newest state instead of the first plan's target, so a Txid or AsOf restore that lived
+# across a compaction gave a later state than the one it was asked for (crates/core/src/restore.rs).
+name = "restore-tail-aims-at-the-newest"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["restore_during_ticks::restores_that_live_across_compactions_give_what_they_began_with"]
+unaided_miss = "A restore plans a tail again only when a file it planned is compacted away part-way, and only a Txid or AsOf restore shows the wrong aim; 11 of 300 mixed seeds replanned at all, so the swarm needs a precise coincidence; only the restore_during_ticks scenario holds it."

@@ -133,6 +133,10 @@ pub const REQUIRED: &[&str] = &[
     "ladder.put.level.3",
     "ladder.delete_calls",
     "ladder.retention_lived",
+    // A restore polled between ticks (docs/decisions/D330.md): restores that end, and some that
+    // were planned again where a planned file was compacted or deleted away.
+    "restore.during.completed",
+    "restore.during.replanned",
     // The healthy tail judging commits on a store without conditional writes, where the engine
     // replaces and reports the cause as it goes on (a tail that ended on the report judged none).
     "liveness.judged.no_create_only",
@@ -149,6 +153,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "liveness.excused_by_taint",
         "a tail commit not timed because another writer's files stand at the tip unresolved, which a fresh process took for its own (docs/decisions/D322.md)",
+    ),
+    (
+        "restore.during.unstable",
+        "a restore whose planned files vanish on three attempts in a row: none in 300 swarm seeds, since the engine's compactions delete a few files a pass; the planner's own tests hold the refusal",
     ),
     (
         "check.asof.fallback",

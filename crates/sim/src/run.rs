@@ -276,6 +276,10 @@ pub struct Opts {
     pub write_gate: Option<lsr_core::IfReplicationStops>,
     /// The maintenance schedule, when not Go's defaults ([`Weights::ladder`]).
     pub ladder: Option<crate::ladder::Ladder>,
+    /// A restore is polled up to this many times before each tick, so it lives across the
+    /// ticks that compact and delete under it ([`Weights::restore_polls`]); 0, the default,
+    /// runs none.
+    pub restore_polls: u8,
     /// Pinned Go restores a dump of the replica at the end of the run, and its pages are judged
     /// ([`crate::go_judge`]); `None`, the default, runs no process.
     pub go: Option<crate::go_judge::GoJudge>,
@@ -525,6 +529,8 @@ struct Runner {
     /// The WAL's committed end, in frames, as the current operation began.
     op_began_at: u32,
     marks: crate::marks::FaultMarks,
+    /// A restore polled between ticks ([`Opts::restore_polls`]), when the run draws one.
+    restoring: Option<during_ticks::Restoring>,
 }
 
 /// Whether a step on the WAL undoes an earlier one.
@@ -579,6 +585,7 @@ impl Runner {
             runner.maintenance = ladder.maintenance().clone();
             runner.report.reach.bump("ladder.runs");
         }
+        runner.restoring = during_ticks::Restoring::new(seed, opts.restore_polls);
         runner.latency = opts
             .latency_tail
             .then(|| SeededEntropy::new(seed.stream(43)));
@@ -670,6 +677,7 @@ impl Runner {
             jumped: 0,
             fail_stop_seen: 0,
             staged_at_start: Vec::new(),
+            restoring: None,
             puts_judged: 0,
             put_back: 0,
             saved_database: None,
@@ -999,6 +1007,7 @@ impl Runner {
     }
 
     fn step(&mut self, plan: Option<CrashPlan>) -> Result<(Step, TickStats), Violation> {
+        self.restore_between()?;
         let at = self.w.remote_recorder.len();
         let staged_at = self.w.staging_recorder.len();
         let newest_commit = self.w.model.newest_commit();
@@ -1948,6 +1957,7 @@ impl Runner {
     }
 
     fn second_writer_with(&mut self, ticks: u8, judged: bool) -> Result<(), Violation> {
+        self.replica_edited();
         self.w
             .go_start()
             .map_err(|err| bug_fault(format!("the second writer could not list: {err}")))?;
@@ -2224,6 +2234,7 @@ impl Runner {
     }
 
     fn remote(&mut self, op: RemoteOp) -> Result<(), Violation> {
+        self.replica_edited();
         let mut rolled_from = None;
         let done = match op {
             RemoteOp::PutUnrecognized => self.w.remote_put_unrecognized(),
@@ -3243,6 +3254,7 @@ pub fn drawn_opts(weights: &Weights, opts: &Opts) -> Opts {
         no_create_only: weights.no_create_only,
         latency_tail: weights.latency_tail,
         ladder: weights.ladder.clone(),
+        restore_polls: weights.restore_polls,
         ..opts.clone()
     }
 }
@@ -3328,6 +3340,7 @@ pub fn run_ops(seed: Seed, ops: &[Op], opts: &Opts) -> Result<RunReport, Failure
 
 mod after_restart;
 mod create_only;
+mod during_ticks;
 mod fail_stop;
 mod hold;
 mod in_tick;
@@ -3335,6 +3348,8 @@ mod marks;
 mod tail;
 mod verify;
 mod write_gate;
+
+pub use during_ticks::DuringFault;
 
 /// Whether a snapshot with this cause is the engine saying the history it had replicated may
 /// not continue: the database, its WAL or the staging directory went back or cannot be
