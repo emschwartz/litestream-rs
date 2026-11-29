@@ -37,7 +37,7 @@ pub enum LevelPut {
     NothingSkipped,
     /// It leaves a gap where the replica lost a file of this level from outside.
     LostOutside,
-    /// It leaves a hole while another writer's files stand beside this engine's.
+    /// It leaves a hole inside the range another writer's files or the taint cover.
     ForeignStands,
 }
 
@@ -115,22 +115,34 @@ pub fn judge_level_put(
     })
 }
 
-/// [judge_level_put] on a replica another writer (`foreign`) may share. Its files number from
-/// the same tip as this engine's, so an engine that skips a file of its own beside them is
-/// not shown to be wrong: a hole is excused while any of them stands, and counted apart.
+/// [judge_level_put] on a replica another writer may share. Its files number from the same
+/// tip as this engine's, so a hole whose transactions (`excuse` takes the first and last)
+/// lie in the range its files or the taint cover is not shown to be the engine's: it is
+/// excused and counted apart. A hole anywhere else still fails.
 ///
 /// # Errors
-/// As [judge_level_put], when no foreign file stands.
+/// As [judge_level_put], when the hole is not excused.
 pub fn judge_level_put_own(
     events: &[RecorderEvent],
     files: &[FileInfo],
     put: &RecorderEvent,
-    foreign: impl Fn(&FileInfo) -> bool,
+    excuse: impl Fn(u64, u64) -> bool,
 ) -> Result<LevelPut, Violation> {
-    match judge_level_put(events, files, put) {
-        Err(Violation::LevelHole { .. }) if files.iter().any(foreign) => {
-            Ok(LevelPut::ForeignStands)
-        }
-        other => other,
+    let judged = judge_level_put(events, files, put);
+    let (Err(Violation::LevelHole { .. }), RecorderEvent::Put { key, .. }) = (&judged, put) else {
+        return judged;
+    };
+    let level = key.level();
+    let min = key.range().min().get();
+    let end = files
+        .iter()
+        .filter(|file| file.key.level() == level && file.key.range().min().get() < min)
+        .map(|file| file.key.range().max().get())
+        .max()
+        .unwrap_or(0);
+    if excuse(end.saturating_add(1), min.saturating_sub(1)) {
+        Ok(LevelPut::ForeignStands)
+    } else {
+        judged
     }
 }

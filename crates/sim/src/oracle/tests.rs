@@ -395,20 +395,23 @@ fn only_a_file_lost_from_outside_excuses_a_gap() {
     ));
 }
 
-/// A hole is excused while another writer's file stands, and still fails without one.
+/// A hole is excused only where another writer's files or the taint cover its transactions:
+/// the same jump elsewhere still fails.
 #[test]
-fn a_hole_beside_another_writers_file_is_excused() {
+fn a_hole_is_excused_only_inside_the_foreign_range() {
     let (store, raw) = three_level_one_files();
     put(&store, 2, 5, 6, &ltx(5, 6, 1, 7, None));
     let events = store.log().events();
     let files = replica_files(&crate::remote::Bucket::Mem(raw));
     let last = events.last().unwrap();
+    // The hole is transactions 3 to 4.
     assert_eq!(
-        judge_level_put_own(&events, &files, last, |file| file.key == fkey(1, 3, 4)),
+        judge_level_put_own(&events, &files, last, |first, last| first <= 4 && last >= 3),
         Ok(LevelPut::ForeignStands)
     );
     assert!(matches!(
-        judge_level_put_own(&events, &files, last, |_| false),
+        judge_level_put_own(&events, &files, last, |first, last| first <= 20
+            && last >= 10),
         Err(Violation::LevelHole { .. })
     ));
 }

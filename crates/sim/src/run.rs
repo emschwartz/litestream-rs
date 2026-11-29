@@ -911,6 +911,26 @@ impl Runner {
         }
     }
 
+    /// Whether transactions `first` to `last` lie in the range another writer's put files or
+    /// the taint ([`crate::taint`]) cover: only a hole there is not shown to be the engine's.
+    fn foreign_range_holds(&self, first: u64, last: u64) -> bool {
+        let hole = Txid::new(first)
+            .zip(Txid::new(last))
+            .and_then(|(min, max)| lsr_ltx::TxidRange::new(min, max));
+        let Some(hole) = hole else {
+            return false;
+        };
+        self.w
+            .taint
+            .span(&self.w.remote_recorder)
+            .is_some_and(|span| span.touches(hole))
+            || self
+                .w
+                .go
+                .puts()
+                .any(|(key, _)| key.range().max() >= hole.min() && key.range().min() <= hole.max())
+    }
+
     /// Judges every put the replica took since the last call: a level-0 file is bytes an
     /// engine staged ([`judge_put`]), and a file at a level above leaves no hole the level
     /// below could have closed ([`judge_level_put`]).
@@ -921,10 +941,12 @@ impl Runner {
         for put in remote.iter().skip(self.puts_judged) {
             let judged = judge_put(&staging, &self.w.remote_raw, put)?;
             self.report.reach.bump(format!("witness.{judged:?}"));
-            let level =
-                judge_level_put_own(&remote, held.as_deref().unwrap_or_default(), put, |file| {
-                    self.w.go.stands(&file.key, file.size)
-                })?;
+            let level = judge_level_put_own(
+                &remote,
+                held.as_deref().unwrap_or_default(),
+                put,
+                |first, last| self.foreign_range_holds(first, last),
+            )?;
             self.report.reach.bump(format!("levels.{level:?}"));
         }
         self.puts_judged = remote.len();
