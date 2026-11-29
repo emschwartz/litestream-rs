@@ -151,10 +151,6 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "a tail commit not timed because another writer's files stand at the tip unresolved, which a fresh process took for its own (docs/decisions/D322.md)",
     ),
     (
-        "liveness.unreached_tainted",
-        "a tail that ended because a commit never reached a replica holding another writer's unresolved files; see docs/decisions/D322.md",
-    ),
-    (
         "check.asof.fallback",
         "an as-of with no file at or before it; needs a dropped created-at, weight 0 in the mixes",
     ),
