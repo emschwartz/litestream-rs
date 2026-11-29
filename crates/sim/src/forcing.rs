@@ -253,6 +253,9 @@ pub const fn noted_by_opts(opts: &crate::run::Opts) -> &'static [Forcing] {
         write_gate: _,
         // The engine's own configuration: a shorter schedule moves when jobs run, forces no fault.
         ladder: _,
+        // Conditions of the permanent-fault tail, which runs after every judge of the history
+        // and forces nothing the history's checks hear of.
+        permanent: _,
         // Go's restore at the end of a run reads the replica and writes nothing to it.
         go: _,
         lying_wal_sync,

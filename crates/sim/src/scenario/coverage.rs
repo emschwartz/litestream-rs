@@ -275,6 +275,10 @@ pub const LEFT_TO_THE_SEEDS: &[(&str, &str)] = &[
         "every run ends with the healthy tail, whose commits are judged unless a stop or a persistent cause ends it first",
     ),
     (
+        "permanent.",
+        "the permanent-fault tail runs in three swarm seeds of four, when the engine is healthy after the idle check; permanent_tail::each_condition_meets_its_row holds each condition as a scenario",
+    ),
+    (
         "ladder.",
         "a run on a compressed maintenance ladder lives three retention passes only when the swarm draws a ladder and the history runs long enough; ladder::a_compressed_ladder_lives_its_retention_in_seven_minutes holds the scenario",
     ),

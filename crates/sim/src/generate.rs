@@ -670,6 +670,39 @@ pub struct Weights {
     /// against, when not Go's defaults (`crate::ladder`). Not an operation, for the same
     /// reason as `block_crash_law`; drawn last in the swarm mix, in two seeds of three.
     pub ladder: Option<crate::ladder::Ladder>,
+    /// The conditions the permanent-fault tail holds (`run/permanent.rs`), none in the default
+    /// mix; drawn in the swarm from a stream of their own.
+    pub permanent: Vec<crate::run::Condition>,
+}
+
+/// The conditions the permanent-fault tail holds, in three seeds of four: one of the seven drawn
+/// evenly, and with the two that leave replication running (deletes refused, a rate of failures)
+/// the readers held too in half of them. Never two that fail the same calls.
+fn draw_permanent(entropy: &SeededEntropy) -> Vec<crate::run::Condition> {
+    use crate::run::Condition;
+    if below(entropy, 4) == 0 {
+        return Vec::new();
+    }
+    let primary = match below(entropy, 7) {
+        0 => Condition::DeletesDenied,
+        1 => Condition::RequestsFail(
+            u16::try_from(below(entropy, 91).saturating_add(10)).unwrap_or(10),
+        ),
+        2 => Condition::ReadersHeld,
+        3 => Condition::StoreDown,
+        4 => Condition::UploadsHang,
+        5 => Condition::CredentialsRevoked,
+        _ => Condition::DiskFull,
+    };
+    let mut set = vec![primary];
+    if matches!(
+        primary,
+        Condition::DeletesDenied | Condition::RequestsFail(_)
+    ) && below(entropy, 2) == 0
+    {
+        set.push(Condition::ReadersHeld);
+    }
+    set
 }
 
 /// What the application does when it comes back after a restart, before the engine has looked
@@ -767,6 +800,7 @@ impl Default for Weights {
             latency_tail: false,
             size_scale: 1,
             ladder: None,
+            permanent: Vec::new(),
         }
     }
 }
@@ -913,6 +947,7 @@ impl Weights {
             latency_tail: false,
             size_scale: 1,
             ladder: None,
+            permanent: Vec::new(),
         };
         // Each draw comes after the last, so every earlier one keeps its value.
         mix.second_writer = weight(false);
@@ -987,6 +1022,7 @@ impl Weights {
         } else {
             crate::ladder::Ladder::drawn(&entropy)
         };
+        mix.permanent = draw_permanent(&SeededEntropy::new(seed.stream(48)));
         mix
     }
 

@@ -276,6 +276,9 @@ pub struct Opts {
     pub write_gate: Option<lsr_core::IfReplicationStops>,
     /// The maintenance schedule, when not Go's defaults ([`Weights::ladder`]).
     pub ladder: Option<crate::ladder::Ladder>,
+    /// Conditions that never heal, held through the commits before the healthy tail and each
+    /// held to its row of the table ([`Weights::permanent`]); empty, the default, runs none.
+    pub permanent: Vec<Condition>,
     /// Pinned Go restores a dump of the replica at the end of the run, and its pages are judged
     /// ([`crate::go_judge`]); `None`, the default, runs no process.
     pub go: Option<crate::go_judge::GoJudge>,
@@ -517,6 +520,13 @@ struct Runner {
     /// The WAL's committed end, in frames, as the current operation began.
     op_began_at: u32,
     marks: crate::marks::FaultMarks,
+    /// The conditions of the permanent-fault tail ([`Opts::permanent`]).
+    permanent: Vec<Condition>,
+    /// What each task reported during the permanent-fault tail.
+    permanent_seen: Vec<(Task, DegradedCause)>,
+    /// The permanent-fault tail just ended: the healthy tail's first commit finds the WAL as the
+    /// held conditions left it, so only it is spared the WAL bound.
+    after_permanent: bool,
 }
 
 /// Whether a step on the WAL undoes an earlier one.
@@ -571,6 +581,7 @@ impl Runner {
             runner.maintenance = ladder.maintenance().clone();
             runner.report.reach.bump("ladder.runs");
         }
+        runner.permanent.clone_from(&opts.permanent);
         runner.latency = opts
             .latency_tail
             .then(|| SeededEntropy::new(seed.stream(43)));
@@ -659,6 +670,9 @@ impl Runner {
             jumped: 0,
             fail_stop_seen: 0,
             staged_at_start: Vec::new(),
+            permanent: Vec::new(),
+            permanent_seen: Vec::new(),
+            after_permanent: false,
             puts_judged: 0,
             put_back: 0,
             saved_database: None,
@@ -3023,6 +3037,7 @@ impl Runner {
             &self.w.foreign_sizes,
         )?;
         self.idle()?;
+        self.permanent_tail()?;
         self.healthy_tail()?;
         self.replica_page_size().map(drop)
     }
@@ -3205,6 +3220,7 @@ pub fn drawn_opts(weights: &Weights, opts: &Opts) -> Opts {
         no_create_only: weights.no_create_only,
         latency_tail: weights.latency_tail,
         ladder: weights.ladder.clone(),
+        permanent: weights.permanent.clone(),
         ..opts.clone()
     }
 }
@@ -3289,9 +3305,12 @@ mod fail_stop;
 mod hold;
 mod in_tick;
 mod marks;
+mod permanent;
 mod tail;
 mod verify;
 mod write_gate;
+
+pub use permanent::{Condition, Missed};
 
 /// Whether a snapshot with this cause is the engine saying the history it had replicated may
 /// not continue: the database, its WAL or the staging directory went back or cannot be

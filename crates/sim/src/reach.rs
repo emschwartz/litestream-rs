@@ -125,12 +125,26 @@ pub const REQUIRED: &[&str] = &[
     // The healthy tail judging commits on a store without conditional writes, where the engine
     // replaces and reports the cause as it goes on (a tail that ended on the report judged none).
     "liveness.judged.no_create_only",
+    // The permanent-fault tail (docs/decisions/D328.md): conditions that never heal, each held
+    // to its row of the table (store_down is drawn in too few of the fixed seeds, see below).
+    "permanent.runs",
+    "permanent.credentials_revoked.judged",
+    "permanent.deletes_denied.judged",
+    "permanent.deletes_denied.reported",
+    "permanent.disk_full.judged",
+    "permanent.readers_held.judged",
+    "permanent.requests_fail.judged",
+    "permanent.uploads_hang.judged",
 ];
 
 /// States printed even at zero but not required of the fixed seed set, each
 /// with the reason it is not: a key is required or it says why not. Each is a
 /// listed generator gap.
 pub const UNREQUIRED: &[(&str, &str)] = &[
+    (
+        "permanent.store_down.judged",
+        "one of seven conditions in three swarm seeds of four: none of the 64 fixed seeds draws it with an engine that is healthy at the start of the phase; the soak requires it",
+    ),
     (
         "check.asof.fallback",
         "an as-of with no file at or before it; needs a dropped created-at, weight 0 in the mixes",
