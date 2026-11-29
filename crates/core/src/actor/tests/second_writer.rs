@@ -312,6 +312,174 @@ fn a_divergence_from_a_replaced_staged_file_is_not_another_writer() {
     );
 }
 
+/// Puts a valid level-0 file for transaction `n` over whatever the replica holds there, as a
+/// writer that puts without a condition (Go) does. Returns the key and the length put.
+fn put_over(rig: &Rig, n: u64) -> (FileKey, u64) {
+    let key = FileKey::staged(Txid::new(n).unwrap());
+    (key, put_over_key(rig, key))
+}
+
+/// Puts a valid file of two pages of its own under `key`, whatever the replica holds there,
+/// so its length is not that of this engine's one-page files. Returns the length put.
+fn put_over_key(rig: &Rig, key: FileKey) -> u64 {
+    let header = Header::new(HeaderFields {
+        tracked: false,
+        page_size: PS,
+        commit: 3,
+        txids: key.range(),
+        timestamp: ts(T0),
+        pre_apply: None,
+        wal: None,
+        node_id: 0,
+    })
+    .unwrap();
+    let mut encoder = Encoder::new(Vec::new(), header).unwrap();
+    for page in 1..=2 {
+        let bytes: Vec<u8> = (0..PS.bytes())
+            .map(|at| u8::try_from(at % 251).unwrap())
+            .collect();
+        encoder.write_page(pg(page), &bytes).unwrap();
+    }
+    let bytes = encoder.finish(None).unwrap().0;
+    put_whole(&rig.remote.inner, &key, &bytes);
+    u64::try_from(bytes.len()).unwrap()
+}
+
+/// The listed length of replica `key`.
+fn listed_len(rig: &Rig, key: FileKey) -> u64 {
+    Rig::files(&rig.remote, key.level())
+        .iter()
+        .find(|info| info.key == key)
+        .unwrap()
+        .size
+}
+
+/// Issue #346: a Go replicator on the same prefix puts its own file over one this engine
+/// already uploaded (Go's puts take no condition, so the bucket cannot refuse it), and writes
+/// nothing past this engine's position. The defect: no listing judged a key this engine
+/// wrote, so the engine went on, and its next compaction took Go's file into level 1 as its
+/// own. Now the next maintenance listing shows the key at a length this process did not put,
+/// names it, and stops for another writer before it plans anything from that listing.
+#[test]
+fn a_running_engine_stops_when_another_writer_puts_over_its_file() {
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    rig.commit(2);
+    rig.settle(&mut actor, T0 + 10);
+    let ours = actor.engine.upload.confirmed().unwrap();
+    let key = FileKey::staged(ours);
+    let put = listed_len(&rig, key);
+    let (_, theirs) = put_over(&rig, ours.get());
+    assert_ne!(put, theirs, "the test needs another length");
+    let seen = rig.follow(&mut actor, super::listing_due(T0 + 10), 100);
+    assert_eq!(
+        seen.last(),
+        Some(&Tick::Stopped(StopCause::OtherWriter)),
+        "{seen:?}"
+    );
+    assert_eq!(rig.replaced, vec![(key, put, theirs)]);
+    assert!(
+        !seen.iter().any(|t| matches!(
+            event(t),
+            Some(Event::Maintained {
+                event: MaintainedEvent::Compacted(_),
+                ..
+            })
+        )),
+        "nothing was compacted from that listing: {seen:?}"
+    );
+}
+
+/// A whole listing judges the files this process put as the short pass does.
+#[test]
+fn a_whole_listing_sees_a_file_put_over_too() {
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    rig.commit(2);
+    rig.settle(&mut actor, T0 + 10);
+    let ours = actor.engine.upload.confirmed().unwrap();
+    put_over(&rig, ours.get());
+    actor.engine.maintain.remembered.owe_full();
+    let listing = rig.tick(&mut actor, super::listing_due(T0 + 10));
+    assert_eq!(listing, Tick::Stopped(StopCause::OtherWriter));
+    assert_eq!(rig.replaced.len(), 1);
+}
+
+/// A compaction output this engine wrote is judged too: Go's compaction writes its level-1
+/// outputs without a condition as well, and no staged copy or token stands for a level-1
+/// file, so only the listing's check sees it.
+#[test]
+fn a_running_engine_stops_when_another_writer_puts_over_its_compaction_output() {
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    rig.commit(2);
+    rig.settle(&mut actor, T0 + 10);
+    rig.follow(&mut actor, super::listing_due(T0 + 10), 100);
+    let ours = *Rig::files(&rig.remote, Level::new(1).unwrap())
+        .last()
+        .expect("a compaction ran");
+    let theirs = put_over_key(&rig, ours.key);
+    assert_ne!(ours.size, theirs, "the test needs another length");
+    actor.engine.maintain.remembered.owe_full();
+    // A commit wakes the engine, past wherever its own wakes took its clock.
+    rig.commit(3);
+    let seen = rig.follow(&mut actor, T0 + 3 * 86_400_000, 100);
+    assert_eq!(
+        seen.last(),
+        Some(&Tick::Stopped(StopCause::OtherWriter)),
+        "{seen:?}"
+    );
+    assert_eq!(rig.replaced, vec![(ours.key, ours.size, theirs)]);
+}
+
+/// The stop holds across a restart while the staged copy of the file put over stands, and
+/// the file need not be the replica's newest: the boot judges every staged key against the
+/// length the listing shows, not only the newest by its bytes. The defect: the boot read only
+/// the newest key, so a restart after the stop took Go's file as history and went on.
+#[test]
+fn a_restart_keeps_the_stop_for_a_file_put_over_below_the_newest() {
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    rig.commit(2);
+    rig.settle(&mut actor, T0 + 10);
+    let below = actor.engine.upload.confirmed().unwrap();
+    rig.commit(3);
+    rig.settle(&mut actor, T0 + 11);
+    let tip = actor.engine.upload.confirmed().unwrap();
+    assert!(tip > below);
+    assert!(
+        Rig::files(&rig.staging, Level::ZERO)
+            .iter()
+            .any(|info| info.key == FileKey::staged(below)),
+        "the staged copy is still there"
+    );
+    put_over(&rig, below.get());
+    let mut restarted = go_like_actor();
+    let seen = rig.follow(&mut restarted, T0 + 12, 20);
+    assert_eq!(
+        seen.last(),
+        Some(&Tick::Stopped(StopCause::OtherWriter)),
+        "{seen:?}"
+    );
+    assert_eq!(restarted.refused_through(), Some(tip));
+    // With a takeover record through the replica's newest transaction (`lsr trust-local`)
+    // the boot goes on: the staged files from the replaced key on go, and a snapshot follows
+    // above the replica.
+    rig.takeover = Some(crate::TakeoverRecord::through(tip));
+    let mut trusted = go_like_actor();
+    trusted.remember_takeover(crate::TakeoverRecord::through(tip));
+    let seen = rig.follow(&mut trusted, T0 + 13, 50);
+    assert!(
+        seen.iter()
+            .any(|t| matches!(event(t), Some(Event::Booted { cause: Some(_) }))),
+        "{seen:?}"
+    );
+}
+
 fn puts(seen: &[Tick]) -> Vec<FileKey> {
     seen.iter()
         .filter_map(|tick| match event(tick) {

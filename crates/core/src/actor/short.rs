@@ -75,6 +75,9 @@ impl Actor {
             Ok(tail) => tail,
             Err(fault) => return Err(Box::new(self.fault(Task::Maintenance, fault, now))),
         };
+        if let Some(tick) = self.listing_replaced(env.notice, tail.listed_files(), now) {
+            return Err(Box::new(tick));
+        }
         let listed = tail.newest_listed();
         if let Some(tick) = self.listing_untrusted(listed, now) {
             return Err(Box::new(tick));

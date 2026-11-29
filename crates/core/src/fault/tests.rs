@@ -124,6 +124,11 @@ policy_is!(
     persistent(DegradedCause::OtherWriter)
 );
 policy_is!(
+    a_replaced_own_file_is_another_writer,
+    Fault::OwnFileReplaced,
+    persistent(DegradedCause::OtherWriter)
+);
+policy_is!(
     remote_regressed_is_persistent,
     Fault::RemoteRegressed,
     persistent(DegradedCause::RemoteRegressed)
@@ -221,6 +226,7 @@ fn every_fault_has_a_named_policy_test() {
         | Fault::StoreRefused
         | Fault::RemoteCorrupt
         | Fault::RemoteAheadOfLocal
+        | Fault::OwnFileReplaced
         | Fault::RemoteRegressed
         | Fault::StagedLost
         | Fault::LocalDiskFull
@@ -403,7 +409,7 @@ fn a_persistent_cause_and_its_stop_cause_round_trip() {
 
 /// Every fault, pinned by the match in [`every_fault_has_a_named_policy_test`]'s spirit: the
 /// array's length breaks when a variant is added.
-pub(crate) fn every_fault() -> [Fault; 34] {
+pub(crate) fn every_fault() -> [Fault; 35] {
     [
         Fault::StoreTransient,
         Fault::StoreThrottled { retry_after: None },
@@ -418,6 +424,7 @@ pub(crate) fn every_fault() -> [Fault; 34] {
         Fault::StoreRefused,
         Fault::RemoteCorrupt,
         Fault::RemoteAheadOfLocal,
+        Fault::OwnFileReplaced,
         Fault::RemoteRegressed,
         Fault::StagedLost,
         Fault::LocalDiskFull,

@@ -1166,16 +1166,23 @@ impl Runner {
     }
 
     /// Whether a file another writer put, and the operator has not removed,
-    /// is still listed under its transaction.
+    /// is still listed under its transaction, or an object another writer put over a key the
+    /// engine wrote is still listed at its size.
     fn foreign_stands(&self) -> Result<bool, Violation> {
         let listed = self
             .w
             .remote_level_zero()
             .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
         let removed = |index: usize| self.w.foreign_removed.iter().any(|(at, _)| *at == index);
-        Ok(self.w.foreign.iter().enumerate().any(|(index, (txid, _))| {
-            !removed(index) && listed.iter().any(|info| info.key.range().max() == *txid)
-        }))
+        let put_over = self.w.put_over.iter().any(|(key, size)| {
+            listed
+                .iter()
+                .any(|info| info.key == *key && info.size == *size)
+        });
+        Ok(put_over
+            || self.w.foreign.iter().enumerate().any(|(index, (txid, _))| {
+                !removed(index) && listed.iter().any(|info| info.key.range().max() == *txid)
+            }))
     }
 
     /// The operator runs `lsr trust-local`: a takeover record through the
@@ -1278,7 +1285,8 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. } => Ok(Step::Ran),
+            | Event::StagingShort { .. }
+            | Event::Replaced { .. } => Ok(Step::Ran),
         }
     }
 
@@ -1325,7 +1333,8 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. } => return Ok(()),
+            | Event::StagingShort { .. }
+            | Event::Replaced { .. } => return Ok(()),
         };
         self.forcings
             .judge(CauseKind::from(cause), at_boot, &mut self.report.reach)?;
@@ -1372,7 +1381,8 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. } => {}
+            | Event::StagingShort { .. }
+            | Event::Replaced { .. } => {}
         }
     }
 
@@ -2169,6 +2179,7 @@ impl Runner {
         let mut rolled_from = None;
         let done = match op {
             RemoteOp::PutUnrecognized => self.w.remote_put_unrecognized(),
+            RemoteOp::PutOverBelowNewest => self.w.remote_put_over_below_newest(),
             RemoteOp::RemoveUnrecognized => {
                 let w = &self.w;
                 w.remote_level_zero().and_then(|files| {
@@ -3054,7 +3065,8 @@ fn capped(event: &Event, began: Timestamp, slack: u64) -> Result<(), Violation> 
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
         | Event::CheckingIdentity { .. }
-        | Event::StagingShort { .. } => return Ok(()),
+        | Event::StagingShort { .. }
+        | Event::Replaced { .. } => return Ok(()),
     };
     let cap = named.map_or(MAX_BACKOFF, |named| named.max(MAX_BACKOFF));
     let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);

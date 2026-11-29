@@ -122,6 +122,7 @@ use crate::checkpoint::{
     CheckpointConfig, CheckpointFailed, CheckpointOutcome, CheckpointState, Decision, Observed,
     Staged, after_checkpoint, after_sync, checkpoint, decide, lock_busy_wait, next_wake,
 };
+use crate::compact::CompactError;
 use crate::counts::{Counted, WorkCounts};
 use crate::created_at::{ResolvedCreatedAt, resolve_knowing};
 use crate::env::Clock;
@@ -368,6 +369,18 @@ pub enum Event {
         needed: u64,
         /// What the staging disk has free.
         free: u64,
+    },
+    /// A maintenance listing shows a level 0 to 8 file this process put under the same key at
+    /// another length: another writer put over it ([`Fault::OwnFileReplaced`], a stop for
+    /// another writer under the default responses). Never a tick's event: handed to
+    /// [`Env::notice`] before the tick reports the fault, so the log names the file.
+    Replaced {
+        /// The file put over.
+        key: FileKey,
+        /// The length this process's put was acknowledged at.
+        put: u64,
+        /// The length the listing shows.
+        listed: u64,
     },
 }
 
@@ -2599,6 +2612,9 @@ impl Actor {
             Err(fault) => return Some(self.fault(Task::Maintenance, fault, now)),
         };
         self.engine.maintain.empty.learn(&inventory, &levels);
+        if let Some(tick) = self.listing_replaced(env.notice, inventory.files(), now) {
+            return Some(tick);
+        }
         if let Some(tick) = self.listing_untrusted(inventory.newest(), now) {
             return Some(tick);
         }
@@ -2716,33 +2732,42 @@ impl Actor {
         now: Timestamp,
         created_at_read: u64,
     ) -> Tick {
-        let outcome = if let Some((inputs, level)) = job.merge() {
-            let (sent, guard) = (&self.engine.sent, self.guard());
-            // Boxed, as the merge's slices are below: a merge's futures are the deepest the
-            // replicator thread polls (`lsr_replica::stack`).
-            let begun = Box::pin(Merging::begin(
-                inputs,
-                level,
-                (env.staging, env.remote),
-                sent,
-                guard,
-            ));
-            match begun.await {
-                Ok(merging) => {
-                    let sliced = Box::new(Sliced::Merge(merging));
-                    self.engine.sliced = Some((job.clone(), sliced));
-                    return match self.sliced_unit(env, now, created_at_read).await {
-                        Some(tick) => tick,
-                        None => self.ran(Event::Sending { bytes: 0 }, now),
-                    };
+        let outcome =
+            if let Some((inputs, level)) = job.merge() {
+                let (sent, guard) = (&self.engine.sent, self.guard());
+                // Boxed, as the merge's slices are below: a merge's futures are the deepest the
+                // replicator thread polls (`lsr_replica::stack`).
+                let begun = Box::pin(Merging::begin(
+                    inputs,
+                    level,
+                    (env.staging, env.remote),
+                    sent,
+                    guard,
+                ));
+                match begun.await {
+                    Ok(merging) => {
+                        let sliced = Box::new(Sliced::Merge(merging));
+                        self.engine.sliced = Some((job.clone(), sliced));
+                        return match self.sliced_unit(env, now, created_at_read).await {
+                            Some(tick) => tick,
+                            None => self.ran(Event::Sending { bytes: 0 }, now),
+                        };
+                    }
+                    Err(outcome) => {
+                        if let Outcome::Failed(MaintainError::Compact(
+                            CompactError::InputReplaced { key, put, listed },
+                        )) = outcome
+                        {
+                            (env.notice)(&Event::Replaced { key, put, listed });
+                        }
+                        outcome
+                    }
                 }
-                Err(outcome) => outcome,
-            }
-        } else if let Job::Delete(delete) = job {
-            run_delete(delete, env.remote).await
-        } else {
-            return self.snapshot_job(env, job, now, created_at_read).await;
-        };
+            } else if let Job::Delete(delete) = job {
+                run_delete(delete, env.remote).await
+            } else {
+                return self.snapshot_job(env, job, now, created_at_read).await;
+            };
         self.job_ended(job, outcome, now, created_at_read)
     }
 
@@ -2791,6 +2816,27 @@ impl Actor {
         };
         self.maintained(now);
         self.ran_maintained(event, created_at_read, now)
+    }
+
+    /// What ends a maintenance tick before anything is planned from a listing that shows a level
+    /// 0 to 8 file this process put, under the same key at another length (`Known::replaced`):
+    /// another writer put over it. Go's uploads and compaction outputs replace without a
+    /// condition, so this is how a Go replicator on the same prefix shows itself when it takes
+    /// an id this engine already wrote, which create-only writes cannot refuse. The same length
+    /// with other bytes is not seen here (`docs/decisions/D321.md`).
+    fn listing_replaced<'a>(
+        &mut self,
+        notice: &mut dyn FnMut(&Event),
+        files: impl IntoIterator<Item = &'a FileInfo>,
+        now: Timestamp,
+    ) -> Option<Tick> {
+        let (listed, put) = self.engine.known.replaced(files)?;
+        notice(&Event::Replaced {
+            key: listed.key,
+            put,
+            listed: listed.size,
+        });
+        Some(self.fault(Task::Maintenance, Fault::OwnFileReplaced, now))
     }
 
     /// What ends a maintenance tick before anything is planned from a listing whose newest
@@ -3399,16 +3445,24 @@ async fn boot_listing<L: Role, R: Role>(
     // snapshot after it), not the uploader's (a stop), so the listing names no newest staged file.
     let start = UploadState::ListFirst { confirmed: None };
     let listed = crate::upload::list_step(start, staging, remote, Some(Txid::MAX)).await;
-    let (upload, diverged, empty) = match listed {
+    let (upload, diverged, empty, inventory) = match listed {
         Ok((
             Uploaded {
                 state,
                 did: Did::Diverged { confirmed: from },
             },
             empty,
-        )) => (state, Some(from), empty),
-        Ok((listed, empty)) => (listed.state, None, empty),
+            inventory,
+        )) => (state, Some(from), empty, inventory),
+        Ok((listed, empty, inventory)) => (listed.state, None, empty, inventory),
         Err(failed) => return Err(failed.fault.into()),
+    };
+    // A key below the newest that another writer put over is judged as a newest key that
+    // diverged is: from the lowest such key on.
+    let replaced = crate::upload::staged_replaced(staging, &inventory).await?;
+    let diverged = match (diverged, replaced) {
+        (Some(tail), Some(below)) => Some(tail.min(below)),
+        (one, other) => one.or(other),
     };
     Ok(Listed {
         upload,

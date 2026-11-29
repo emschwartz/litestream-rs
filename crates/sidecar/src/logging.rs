@@ -587,6 +587,15 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
             "staging disk has less free space than the database copy may need, copying anyway",
             vec![("needed", (*needed).into()), ("free", (*free).into())],
         ),
+        EngineEvent::Replaced { key, put, listed } => (
+            LogLevel::Warn,
+            "another writer replaced a file this replicator uploaded",
+            vec![
+                ("key", key.to_string().into()),
+                ("uploaded_bytes", (*put).into()),
+                ("listed_bytes", (*listed).into()),
+            ],
+        ),
         EngineEvent::TakeoverWanted(record) => (
             LogLevel::Info,
             "takeover record kept before dropping staged files",
