@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Refuses a commit whose subject `just commit-check` (and CI) would refuse, at commit time:
+# a pushed commit is never rewritten here, so a bad subject caught later costs a new branch.
+# `just spawn` points core.hooksPath at this directory.
+set -euo pipefail
+subject="$(grep -v '^#' "$1" | sed -n '/./{p;q;}')"
+exec "$(git rev-parse --show-toplevel)/scripts/check-subject.sh" "$subject"

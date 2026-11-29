@@ -38,23 +38,17 @@ test-release-opt:
     cargo nextest run --release -p lsr-core -p lsr-sim -p lsr-replica --features lsr-core/testing,lsr-core/verify,lsr-replica/rusqlite,lsr-replica/testing --locked
 
 # Commit subjects on this branch since `base` follow Conventional Commits (AGENTS.md).
-# The default base is local `main`, which `just spawn` branches from; without one, `origin/main`.
+# The default base is `origin/main`, which `just spawn` branches from; without one, local `main`.
 commit-check base="":
     #!/usr/bin/env bash
     set -euo pipefail
     base="{{base}}"
     if [ -z "$base" ]; then
-        if git rev-parse --verify --quiet main >/dev/null; then base=main; else base=origin/main; fi
+        if git rev-parse --verify --quiet origin/main >/dev/null; then base=origin/main; else base=main; fi
     fi
-    pattern='^(feat|fix|perf|refactor|test|docs|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: [^A-Z].{0,70}[^.]$'
     bad=0
     while IFS= read -r line; do
-        subject="${line#* }"
-        case "$subject" in Merge\ *) continue ;; esac
-        if [ "${#subject}" -gt 72 ] || ! printf '%s' "$subject" | grep -Eq "$pattern"; then
-            echo "commit-check: ${line%% *}: $subject" >&2
-            bad=1
-        fi
+        scripts/check-subject.sh "${line#* }" 2>/dev/null || { echo "commit-check: $line" >&2; bad=1; }
     done < <(git log --format='%h %s' "$base..HEAD")
     if [ "$bad" -ne 0 ]; then
         echo "commit-check: subjects must be 'type(scope): summary', at most 72 characters (see AGENTS.md)" >&2
@@ -251,7 +245,9 @@ mutants crate *args:
 
 # A branch in its own worktree under the main checkout's .worktrees/, off main's newest staged file.
 spawn name:
-    git -C "{{justfile_directory()}}" worktree add ".worktrees/{{name}}" -b "{{name}}" main
+    git -C "{{justfile_directory()}}" fetch --quiet origin main
+    git -C "{{justfile_directory()}}" worktree add ".worktrees/{{name}}" -b "claude/{{name}}" origin/main
+    git -C "{{justfile_directory()}}" config core.hooksPath scripts/hooks
 
 # The lsr-sqlite suite on the SQLite one libsqlite3-sys version bundles, with the rusqlite
 # release that pairs with it: `just sqlite-build 0.37.0 0.39.0`. CI runs it for every build the
