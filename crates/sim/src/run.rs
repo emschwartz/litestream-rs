@@ -268,6 +268,9 @@ pub struct Opts {
     /// The replicator holds the application's writes under this fail-stop setting
     /// (`run/write_gate.rs`); `None`, the default, runs no write gate.
     pub write_gate: Option<lsr_core::IfReplicationStops>,
+    /// Pinned Go restores a dump of the replica at the end of the run, and its pages are judged
+    /// ([`crate::go_judge`]); `None`, the default, runs no process.
+    pub go: Option<crate::go_judge::GoJudge>,
 }
 
 /// Which judges a run consults. Both by default; one alone measures what it catches unaided.
@@ -492,6 +495,8 @@ struct Runner {
     /// The forcings in effect, and the needless-snapshot and lost-restore-point checks.
     forcings: crate::forcing::Forcings,
     judges: Judges,
+    /// Go, asked about the replica at the end of the run.
+    go: Option<crate::go_judge::GoJudge>,
     /// What the app does after a restart, and its own log of commits.
     app: after_restart::App,
     /// The WAL's committed end, in frames, as the current operation began.
@@ -539,6 +544,7 @@ impl Runner {
         runner.responses = opts.responses;
         runner.retention = opts.retention;
         runner.judges = opts.judges;
+        runner.go.clone_from(&opts.go);
         runner.app.set(opts.after_restart);
         runner.w.set_clock_law(opts.clock_law);
         runner.overlap = opts.overlap.then(|| SeededEntropy::new(seed.stream(21)));
@@ -644,6 +650,7 @@ impl Runner {
             settling: false,
             forcings: crate::forcing::Forcings::new(),
             judges: Judges::default(),
+            go: None,
             app: after_restart::App::new(seed),
             op_began_at: 0,
             marks: crate::marks::FaultMarks::new(),
@@ -1166,16 +1173,23 @@ impl Runner {
     }
 
     /// Whether a file another writer put, and the operator has not removed,
-    /// is still listed under its transaction.
+    /// is still listed under its transaction, or an object another writer put over a key the
+    /// engine wrote is still listed at its size.
     fn foreign_stands(&self) -> Result<bool, Violation> {
         let listed = self
             .w
             .remote_level_zero()
             .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
         let removed = |index: usize| self.w.foreign_removed.iter().any(|(at, _)| *at == index);
-        Ok(self.w.foreign.iter().enumerate().any(|(index, (txid, _))| {
-            !removed(index) && listed.iter().any(|info| info.key.range().max() == *txid)
-        }))
+        let put_over = self.w.put_over.iter().any(|(key, size)| {
+            listed
+                .iter()
+                .any(|info| info.key == *key && info.size == *size)
+        });
+        Ok(put_over
+            || self.w.foreign.iter().enumerate().any(|(index, (txid, _))| {
+                !removed(index) && listed.iter().any(|info| info.key.range().max() == *txid)
+            }))
     }
 
     /// The operator runs `lsr trust-local`: a takeover record through the
@@ -1278,7 +1292,8 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. } => Ok(Step::Ran),
+            | Event::StagingShort { .. }
+            | Event::Replaced { .. } => Ok(Step::Ran),
         }
     }
 
@@ -1325,7 +1340,8 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. } => return Ok(()),
+            | Event::StagingShort { .. }
+            | Event::Replaced { .. } => return Ok(()),
         };
         self.forcings
             .judge(CauseKind::from(cause), at_boot, &mut self.report.reach)?;
@@ -1372,7 +1388,8 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. } => {}
+            | Event::StagingShort { .. }
+            | Event::Replaced { .. } => {}
         }
     }
 
@@ -2169,6 +2186,7 @@ impl Runner {
         let mut rolled_from = None;
         let done = match op {
             RemoteOp::PutUnrecognized => self.w.remote_put_unrecognized(),
+            RemoteOp::PutOverBelowNewest => self.w.remote_put_over_below_newest(),
             RemoteOp::RemoveUnrecognized => {
                 let w = &self.w;
                 w.remote_level_zero().and_then(|files| {
@@ -2898,6 +2916,19 @@ impl Runner {
         }
     }
 
+    /// Pinned Go's restore of the replica at the end of the run, when the run has one to ask.
+    fn judge_go(&mut self) -> Result<(), Violation> {
+        let Some(go) = &self.go else {
+            return Ok(());
+        };
+        let mark = match crate::go_judge::judge(&self.w, go)? {
+            crate::go_judge::Judged::Agreed(_) => crate::go_judge::JUDGED_MARK,
+            crate::go_judge::Judged::Unjudged(why) => why.mark(),
+        };
+        self.report.reach.bump(mark);
+        Ok(())
+    }
+
     fn model_diverged(&self) -> Violation {
         bug_fault(crate::oracle::MODEL_DIVERGED)
     }
@@ -2925,6 +2956,7 @@ impl Runner {
         self.w.sqlite.heal_injections();
         self.drain()?;
         self.restore_all()?;
+        self.judge_go()?;
         memory(
             self.w.remote_recorder.counts(),
             self.w.staging_recorder.counts(),
@@ -3054,7 +3086,8 @@ fn capped(event: &Event, began: Timestamp, slack: u64) -> Result<(), Violation> 
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
         | Event::CheckingIdentity { .. }
-        | Event::StagingShort { .. } => return Ok(()),
+        | Event::StagingShort { .. }
+        | Event::Replaced { .. } => return Ok(()),
     };
     let cap = named.map_or(MAX_BACKOFF, |named| named.max(MAX_BACKOFF));
     let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);

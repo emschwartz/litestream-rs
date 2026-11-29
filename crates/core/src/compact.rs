@@ -256,6 +256,18 @@ pub enum CompactError {
         /// The missing input.
         key: FileKey,
     },
+    /// A level-0 input this process put is listed at another length than its put was
+    /// acknowledged at: another writer put over it, and its bytes are not this engine's to
+    /// compact (`docs/decisions/D321.md`).
+    #[error("input {key} was replaced by another writer: put at {put} bytes, listed at {listed}")]
+    InputReplaced {
+        /// The replaced input.
+        key: FileKey,
+        /// The length this process's put was acknowledged at.
+        put: u64,
+        /// The length the listing shows.
+        listed: u64,
+    },
     /// Reading an input failed in some other way.
     #[error("reading an input: {0}")]
     Source(#[source] StoreError),

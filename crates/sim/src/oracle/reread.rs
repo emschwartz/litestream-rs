@@ -70,6 +70,7 @@ const fn blames_replica(fault: &Fault) -> bool {
         | Fault::StoreRefused
         | Fault::RemoteCorrupt
         | Fault::RemoteAheadOfLocal
+        | Fault::OwnFileReplaced
         | Fault::RemoteRegressed
         | Fault::CreateOnlyUnsupported => true,
         Fault::StagedLost

@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1162,10 +1162,8 @@
+@@ -1313,10 +1313,8 @@
+         }
          if let Some(token) = sent.get(&info.key) {
-             // The listed size is the replica's: an object another hand replaced with one of
-             // another length is read from the replica, as is a staged copy that changed.
+             // A staged copy that changed is read from the replica.
 -            if token.ends_as(info.size, &ours) {
 -                continue;
 -            }

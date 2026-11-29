@@ -36,6 +36,8 @@ mod fixtures;
 #[cfg(test)]
 mod go_compacts_levels;
 #[cfg(test)]
+mod go_judge;
+#[cfg(test)]
 mod handover;
 #[cfg(test)]
 mod layout;

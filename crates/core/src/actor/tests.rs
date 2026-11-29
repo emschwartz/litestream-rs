@@ -463,6 +463,10 @@ struct Rig {
     /// Whole-database copies that said they may not fit ([`Event::StagingShort`], told through
     /// [`Env::notice`]): the bytes the copy can take and the bytes free.
     short: Vec<(u64, u64)>,
+    /// Files a listing showed at another length than this process put them
+    /// ([`Event::Replaced`], told through [`Env::notice`]): the key, the length put and the
+    /// length listed.
+    replaced: Vec<(FileKey, u64, u64)>,
 }
 
 impl Rig {
@@ -490,6 +494,7 @@ impl Rig {
             takeover: None,
             announced: Vec::new(),
             short: Vec::new(),
+            replaced: Vec::new(),
         };
         rig.commit(1);
         rig
@@ -502,6 +507,7 @@ impl Rig {
     fn tick(&mut self, actor: &mut Actor, now: i64) -> Tick {
         let announced = &mut self.announced;
         let short = &mut self.short;
+        let replaced = &mut self.replaced;
         let env = Env {
             wal: &mut self.wal,
             db: &mut self.db,
@@ -515,6 +521,9 @@ impl Rig {
                 }
                 if let Event::StagingShort { needed, free } = event {
                     short.push((*needed, *free));
+                }
+                if let Event::Replaced { key, put, listed } = event {
+                    replaced.push((*key, *put, *listed));
                 }
             },
         };

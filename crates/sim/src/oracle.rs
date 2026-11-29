@@ -136,6 +136,23 @@ impl fmt::Display for Bound {
     }
 }
 
+/// How Go's restore of a replica the contract plans went wrong.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum GoDisagreement {
+    /// Go refused: its status and the tail of its output.
+    #[error("it refused: {detail}")]
+    Refused {
+        /// What Go said.
+        detail: String,
+    },
+    /// Go restored a database that differs from the model's, from this page on.
+    #[error("it restored another database from page {page}")]
+    DiffersAt {
+        /// The first page that differs, or one past the shorter database when the sizes do.
+        page: u32,
+    },
+}
+
 /// A property the run broke.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum Violation {
@@ -469,6 +486,15 @@ pub enum Violation {
     UnexpectedDegraded {
         /// The cause the engine reported.
         cause: lsr_core::DegradedCause,
+    },
+    /// Pinned Go restored the replica's `Latest` otherwise than the contract plans
+    /// ([`crate::go_judge`]).
+    #[error("Go restoring the replica's latest, transaction {reached}: {answer}")]
+    GoDisagrees {
+        /// The transaction the contract plans `Latest` to reach.
+        reached: u64,
+        /// What Go did instead.
+        answer: GoDisagreement,
     },
     /// The engine reported its own bug, or the oracle could not decide.
     #[error("bug fault: {context}")]

@@ -740,6 +740,11 @@ impl Tail {
         self.baseline
     }
 
+    /// The listed files only: what the replaced-file check judges, never a remembered record.
+    pub(crate) fn listed_files(&self) -> &[FileInfo] {
+        self.listed.files()
+    }
+
     /// The newest transaction among the listed files only: what the second-writer and the
     /// regression checks compare, never a remembered record.
     pub(crate) fn newest_listed(&self) -> Option<Txid> {

@@ -1244,6 +1244,7 @@ async fn judge<R: Role>(
             err @ (CompactError::Source(_)
             | CompactError::Local(_)
             | CompactError::Dest(_)
+            | CompactError::InputReplaced { .. }
             | CompactError::Input { .. }
             | CompactError::Encode(_)
             | CompactError::SnapshotLevel { .. }
@@ -1272,7 +1273,8 @@ const _: () = assert!(matches!(TRAILER_LEN.checked_add(1), Some(17)));
 /// the bytes, and the store acknowledged the put (`docs/decisions/D236.md`). A file with no
 /// token (a process before this one staged and sent it, or the put's answer was lost) costs
 /// one read of 17 bytes from the replica, where an object that is gone is
-/// [`CompactError::InputVanished`].
+/// [`CompactError::InputVanished`]. A listed length other than the one a token holds is
+/// another writer's object put over this process's own: [`CompactError::InputReplaced`].
 ///
 /// That replica read is the one request here Go does not make. Go merges any
 /// local level-0 file that opens (`compactor.go:139-147`, `LocalFileOpener`),
@@ -1287,6 +1289,17 @@ async fn local_is_replica<L: Role, R: Role>(
 ) -> Result<bool, CompactError> {
     let trailer = u64::try_from(TRAILER_LEN).unwrap_or(u64::MAX);
     for info in inputs.files() {
+        // The listed size is the replica's: an object of another length than this process
+        // put is another writer's, and neither copy goes into the output.
+        if let Some(put) = sent.get(&info.key).map(|token| token.len())
+            && put != info.size
+        {
+            return Err(CompactError::InputReplaced {
+                key: info.key,
+                put,
+                listed: info.size,
+            });
+        }
         let Some(at) = info.size.checked_sub(trailer) else {
             return Ok(false);
         };
@@ -1299,8 +1312,7 @@ async fn local_is_replica<L: Role, R: Role>(
             return Ok(false);
         }
         if let Some(token) = sent.get(&info.key) {
-            // The listed size is the replica's: an object another hand replaced with one of
-            // another length is read from the replica, as is a staged copy that changed.
+            // A staged copy that changed is read from the replica.
             if token.ends_as(info.size, &ours) {
                 continue;
             }
