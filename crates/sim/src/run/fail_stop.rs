@@ -117,7 +117,9 @@ impl Runner {
 
     /// When the replica changed while the judge thinks something is off it, restores
     /// `Latest` and compares it with the model's newest image. A restore that fails says the
-    /// replica may not hold everything: the judge stays behind, which only makes it lenient.
+    /// replica may not hold everything: the judge stays behind, which only makes it lenient. So
+    /// does a restore that reached a transaction another writer's files taint: the newest state
+    /// may be that writer's copy, which the engine cannot count as its own (`crate::taint`).
     fn fail_stop_caught_up(&mut self) -> Result<(), Violation> {
         let len = self.w.remote_recorder.len();
         if !self.fail_stop.behind() || len == self.fail_stop_seen {
@@ -125,8 +127,10 @@ impl Runner {
         }
         self.fail_stop_seen = len;
         let want = image_digest(&self.w.model.newest_image());
-        if let Ok((got, _)) = restored_digest(&self.w.remote_raw, RestoreTarget::Latest)?
+        let span = self.w.taint.span(&self.w.remote_recorder);
+        if let Ok((got, reached)) = restored_digest(&self.w.remote_raw, RestoreTarget::Latest)?
             && got == want
+            && !span.is_some_and(|span| span.holds(reached))
         {
             self.fail_stop.caught_up(want);
         }

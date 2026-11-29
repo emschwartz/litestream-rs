@@ -62,6 +62,17 @@ pub const REQUIRED: &[&str] = &[
     // Another writer: OtherWriterMissed (ledger: maintenance-another-writer).
     "remote.second_writer",
     "stop.OtherWriter",
+    // The Go-shaped writer (crate::go_writer) and the range its files taint (crate::taint):
+    // it puts over ids this engine wrote, at another length and at the same one, and merges
+    // both writers' files; restores inside the range are sound, refused or wrong, and outside
+    // it judged at full strictness. A night with no wrong restore cannot express issue #346.
+    "second_writer.overwrote_own_id",
+    "second_writer.same_size_unseen",
+    "second_writer.compacted_mixed",
+    "second_writer.tainted.sound",
+    "second_writer.tainted.refused",
+    "second_writer.tainted.wrong",
+    "second_writer.clean_judged",
     // Compaction levels and retention deletes the planner and the retention oracle judge;
     // level 9 is the snapshot level.
     "put.level.1",
@@ -122,6 +133,18 @@ pub const REQUIRED: &[&str] = &[
 /// with the reason it is not: a key is required or it says why not. Each is a
 /// listed generator gap.
 pub const UNREQUIRED: &[(&str, &str)] = &[
+    (
+        "second_writer.tainted.wrong_unsignalled",
+        "a wrong restore inside another writer's range before the engine owed its stop, or one it could never see (a same-length put, a file an earlier process put): counted, not failed (docs/decisions/D321.md)",
+    ),
+    (
+        "liveness.excused_by_taint",
+        "a tail commit not timed because another writer's files stand at the tip unresolved, which a fresh process took for its own (docs/decisions/D322.md)",
+    ),
+    (
+        "liveness.unreached_tainted",
+        "a tail that ended because a commit never reached a replica holding another writer's unresolved files; see docs/decisions/D322.md",
+    ),
     (
         "check.asof.fallback",
         "an as-of with no file at or before it; needs a dropped created-at, weight 0 in the mixes",

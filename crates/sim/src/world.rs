@@ -105,7 +105,29 @@ fn reencoded_pages(
     edit: impl FnOnce(&mut lsr_ltx::HeaderFields),
     pages_edit: impl FnOnce(&mut Vec<(PageNo, Vec<u8>)>),
 ) -> Option<Vec<u8>> {
-    use lsr_ltx::{Decoder, Encoder, Event, Header};
+    let Decoded {
+        mut fields,
+        mut pages,
+        post_apply,
+    } = decoded(bytes)?;
+    edit(&mut fields);
+    pages_edit(&mut pages);
+    encoded(fields, &pages, post_apply)
+}
+
+/// A whole LTX file, decoded and verified.
+pub(crate) struct Decoded {
+    /// Its header.
+    pub fields: lsr_ltx::HeaderFields,
+    /// Its pages, in file order.
+    pub pages: Vec<(PageNo, Vec<u8>)>,
+    /// The trailer's checksum after it applies.
+    pub post_apply: Option<lsr_ltx::DbChecksum>,
+}
+
+/// `bytes` decoded, when they are one whole file that verifies.
+pub(crate) fn decoded(bytes: &[u8]) -> Option<Decoded> {
+    use lsr_ltx::{Decoder, Event};
     let mut decoder = Decoder::new();
     let mut pages = Vec::new();
     let mut header = None;
@@ -123,14 +145,25 @@ fn reencoded_pages(
         rest = rest.get(used..)?;
     }
     let verified = decoder.finish().ok()?;
-    let mut fields = header?.fields();
-    edit(&mut fields);
+    Some(Decoded {
+        fields: header?.fields(),
+        pages,
+        post_apply: verified.trailer().post_apply(),
+    })
+}
+
+/// One LTX file of `pages` under `fields`.
+pub(crate) fn encoded(
+    fields: lsr_ltx::HeaderFields,
+    pages: &[(PageNo, Vec<u8>)],
+    post_apply: Option<lsr_ltx::DbChecksum>,
+) -> Option<Vec<u8>> {
+    use lsr_ltx::{Encoder, Header};
     let mut encoder = Encoder::new(Vec::new(), Header::new(fields).ok()?).ok()?;
-    pages_edit(&mut pages);
-    for (pgno, data) in &pages {
+    for (pgno, data) in pages {
         encoder.write_page(*pgno, data).ok()?;
     }
-    let (out, _) = encoder.finish(verified.trailer().post_apply()).ok()?;
+    let (out, _) = encoder.finish(post_apply).ok()?;
     Some(out)
 }
 
@@ -154,7 +187,10 @@ fn flip_byte_from(bytes: &mut [u8], from: usize) {
     }
 }
 
-fn read_all(store: &impl lsr_core::ObjectStore, key: &FileKey) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn read_all(
+    store: &impl lsr_core::ObjectStore,
+    key: &FileKey,
+) -> Result<Vec<u8>, StoreError> {
     use lsr_core::ReadLen;
     let Some(chunk) = ReadLen::new(1 << 20) else {
         return Ok(Vec::new());
@@ -295,20 +331,10 @@ pub struct World {
     pub lost: BTreeSet<Txid>,
     /// Power losses whose recovery brought back a commit an earlier loss took.
     pub resurrected: u32,
-    /// Files another writer put: its transaction, and the one it copied.
-    pub foreign: Vec<(Txid, Txid)>,
-    /// Another writer's file the operator removed, by its index in
-    /// [`Self::foreign`], with the replica recorder's length then: a file
-    /// compacted after it cannot hold its pages. The index, not the
-    /// transaction, names the file: one id can be put, removed and put again
-    /// with no recorder event between.
-    pub foreign_removed: Vec<(usize, usize)>,
-    /// Another writer's files, with the replica recorder's length when each
-    /// was put.
-    pub foreign_put: Vec<(Txid, usize)>,
-    /// Another writer's files and their sizes: no recorder saw them, but the
-    /// engine may compact them.
-    pub foreign_sizes: Vec<(FileKey, u64)>,
+    /// The other writer ([`crate::go_writer`]): its files bypass the replica's recorder.
+    pub go: crate::go_writer::GoWriter,
+    /// The transactions its files taint, and what the judges found there.
+    pub taint: crate::taint::Taint,
     /// Objects another writer put over a key the engine had written, and their sizes
     /// ([`Self::remote_put_over_below_newest`]): one stands while the key is listed at that size.
     pub put_over: Vec<(FileKey, u64)>,
@@ -479,10 +505,8 @@ impl World {
             history,
             lost: BTreeSet::new(),
             resurrected: 0,
-            foreign: Vec::new(),
-            foreign_removed: Vec::new(),
-            foreign_put: Vec::new(),
-            foreign_sizes: Vec::new(),
+            go: crate::go_writer::GoWriter::default(),
+            taint: crate::taint::Taint::default(),
             put_over: Vec::new(),
             repaired: Vec::new(),
             no_create_only: false,
@@ -1101,23 +1125,13 @@ impl World {
     /// # Errors
     /// The store's error when it cannot list or write.
     pub fn remote_put_unrecognized(&mut self) -> Result<bool, StoreError> {
-        self.remote_put_foreign().map(|put| put.is_some())
-    }
-
-    /// [`Self::remote_put_unrecognized`], returning the key and bytes put.
-    ///
-    /// # Errors
-    /// The store's error when it cannot list or write.
-    pub fn remote_put_foreign(&mut self) -> Result<Option<(FileKey, Vec<u8>)>, StoreError> {
-        use lsr_core::ObjectStore;
         use lsr_ltx::TxidRange;
         let Some(newest) = self.remote_level_zero()?.last().map(|f| f.key) else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(next) = newest.range().max().next() else {
-            return Ok(None);
+            return Ok(false);
         };
-        let key = FileKey::staged(next);
         // Another writer's file is a sound one: the same pages under the next
         // transaction, from a WAL that is not this database's, so it names no
         // origin in it and the live WAL cannot vouch for it.
@@ -1125,17 +1139,11 @@ impl World {
             fields.txids = TxidRange::single(next);
             fields.wal = None;
         }) else {
-            return Ok(None);
+            return Ok(false);
         };
         let at = lsr_core::Clock::now(self.clock.as_ref());
-        let mut up = block_on(self.remote_raw.begin_upload(&key, at, WriteMode::Replace))?;
-        block_on(lsr_core::Upload::write(&mut up, &bytes))?;
-        block_on(lsr_core::Upload::commit(up))?;
-        self.foreign.push((next, newest.range().max()));
-        self.foreign_put.push((next, self.remote_recorder.len()));
-        self.foreign_sizes
-            .push((key, u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
-        Ok(Some((key, bytes)))
+        self.go_commit(FileKey::staged(next), bytes, at)?;
+        Ok(true)
     }
 
     /// Puts another object under the level-0 key just below the replica's newest, as a writer
@@ -1533,9 +1541,7 @@ impl World {
             staging: Some(&self.staging_recorder),
             exempt: &exempt,
             lost: &self.lost,
-            foreign: &self.foreign,
-            foreign_removed: &self.foreign_removed,
-            foreign_put: &self.foreign_put,
+            taint: Some(&self.taint),
             damaged: &damaged,
             ..Ground::default()
         };
@@ -1572,9 +1578,7 @@ impl World {
             retention,
             exempt: &exempt,
             lost: &self.lost,
-            foreign: &self.foreign,
-            foreign_removed: &self.foreign_removed,
-            foreign_put: &self.foreign_put,
+            taint: Some(&self.taint),
             damaged: &damaged,
         };
         check_with(

@@ -417,6 +417,8 @@ const fn remote(remote: RemoteOp) -> &'static str {
     match remote {
         RemoteOp::PutUnrecognized => "RemoteOp::PutUnrecognized",
         RemoteOp::PutOverBelowNewest => "RemoteOp::PutOverBelowNewest",
+        RemoteOp::GoStart => "RemoteOp::GoStart",
+        RemoteOp::GoPut => "RemoteOp::GoPut",
         RemoteOp::RemoveUnrecognized => "RemoteOp::RemoveUnrecognized",
         RemoteOp::RollBack => "RemoteOp::RollBack",
         RemoteOp::DropCreatedAt => "RemoteOp::DropCreatedAt",

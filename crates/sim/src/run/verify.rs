@@ -112,9 +112,7 @@ impl Runner {
     fn truth(&self, live: &LivePages) -> Result<Option<Truth>, Violation> {
         let ground = crate::oracle::Ground {
             lost: &self.w.lost,
-            foreign: &self.w.foreign,
-            foreign_removed: &self.w.foreign_removed,
-            foreign_put: &self.w.foreign_put,
+            taint: Some(&self.w.taint),
             ..crate::oracle::Ground::default()
         };
         // The oracle's own map from the replica's files to the commits they hold, by each

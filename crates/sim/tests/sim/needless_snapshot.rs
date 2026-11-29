@@ -123,7 +123,8 @@ fn a_rollback_that_empties_the_replica_justifies_a_first_sync() {
 /// restarts the WAL before the engine stages the rest; that commit's frames are only in the
 /// database file now, and the engine snapshots for `GenerationChanged`. The judge takes that
 /// snapshot as needed, not as one a running engine's read lock rules out. (Shrunk from a mixed
-/// campaign run; the second writer stops the first engine, so the boot is a fresh process's.)
+/// campaign run, where the second writer stopped the first engine; a restart makes the boot a fresh
+/// process's the same way.)
 #[test]
 fn a_restart_after_a_boot_behind_the_committed_end_justifies_a_snapshot() {
     let ops = [
@@ -133,7 +134,7 @@ fn a_restart_after_a_boot_behind_the_committed_end_justifies_a_snapshot() {
         Op::Shrink { pages: 1 },
         Op::Crash(CrashKind::Power),
         Op::OtherProcessCheckpoint(lsr_sim::OtherProcessMode::Restart),
-        Op::SecondWriter { ticks: 7 },
+        Op::Restart,
         Op::Tick,
         Op::Commit {
             pages: 3,

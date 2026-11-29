@@ -214,6 +214,8 @@ classes! {
     RemoteRemoveUnrecognized = "Remote.RemoveUnrecognized", Undrawn;
     // Undrawn: scenarios only; Go's overwrite of an own id is not drawn yet.
     RemotePutOverBelowNewest = "Remote.PutOverBelowNewest", Undrawn;
+    RemoteGoStart = "Remote.GoStart", Undrawn;
+    RemoteGoPut = "Remote.GoPut", Undrawn;
     // Undrawn: scenarios and recorded histories only; the generators do not draw it.
     RemoteRollBack = "Remote.RollBack", Undrawn;
     // Undrawn: weight 0 in the default and swarm mixes; `dropped_created_at` draws it.
@@ -257,10 +259,6 @@ classes! {
 /// exercises, not a pass.
 pub const EXEMPT: &[(&str, &str)] = &[
     // Lasting faults no restore is judged during.
-    (
-        "fault.SecondWriter.judged_during",
-        "the other writer's ticks run with no restore judged; a finding",
-    ),
     (
         "fault.WalDamage.TearHeader.judged_during",
         "drawn WAL damage is not judged while in place; Hold.Wal judges this shape",
@@ -393,6 +391,8 @@ impl Class {
         match op {
             RemoteOp::PutUnrecognized => Self::RemotePutUnrecognized,
             RemoteOp::PutOverBelowNewest => Self::RemotePutOverBelowNewest,
+            RemoteOp::GoStart => Self::RemoteGoStart,
+            RemoteOp::GoPut => Self::RemoteGoPut,
             RemoteOp::RemoveUnrecognized => Self::RemoteRemoveUnrecognized,
             RemoteOp::RollBack => Self::RemoteRollBack,
             RemoteOp::DropCreatedAt => Self::RemoteDropCreatedAt,

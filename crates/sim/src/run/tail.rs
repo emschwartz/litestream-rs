@@ -301,6 +301,21 @@ impl Runner {
             let mut excused = false;
             let mut reached = false;
             let mut pending = 0;
+            // Another writer's files at the tip, which a fresh process took for its own
+            // (`docs/decisions/D321.md`, the misses the owner accepted), move the frontier the
+            // bound counts from: the lag is not judged then, and counted apart.
+            let tainted = self
+                .w
+                .taint
+                .span(&self.w.remote_recorder)
+                .is_some_and(crate::taint::Span::open);
+            let lag = |waited: Duration, bound: Duration| {
+                if tainted {
+                    Ok(())
+                } else {
+                    within(Bound::CommitLagMillis, millis(waited), millis(bound))
+                }
+            };
             for _ in 0..TAIL_TICKS {
                 pending = pending.max(self.pending(frontier));
                 let bound = self.lag_bound(pending);
@@ -333,8 +348,12 @@ impl Runner {
                 .saturating_add(Profile::DEFAULT.tick(&stats.remote, &stats.staging));
                 if self.replica_frontier() > before.newest(|key| self.held_at(key)) {
                     reached = true;
-                    self.report.reach.bump("liveness.judged");
-                    within(Bound::CommitLagMillis, millis(waited), millis(bound))?;
+                    self.report.reach.bump(if tainted {
+                        "liveness.excused_by_taint"
+                    } else {
+                        "liveness.judged"
+                    });
+                    lag(waited, bound)?;
                     // A fault in the window may have failed a checkpoint, a reader still open
                     // blocks the WAL's restart, and a backlog ahead of the commit means the file
                     // that arrived is not its own: the bound is for a healthy WAL.
@@ -350,7 +369,13 @@ impl Runner {
                     }
                     break;
                 }
-                within(Bound::CommitLagMillis, millis(waited), millis(bound))?;
+                lag(waited, bound)?;
+            }
+            if !reached && tainted {
+                // The hang this excuses is reported apart (the PR that added the other writer
+                // names the seed): the tail ends here rather than run its budget out per commit.
+                self.report.reach.bump("liveness.unreached_tainted");
+                return Ok(());
             }
             if !reached {
                 within(

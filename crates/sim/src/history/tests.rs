@@ -42,6 +42,7 @@ fn a_restore_of_a_state_adopted_from_damage_fails() {
             NOW,
             &[],
             Ask::default(),
+            None,
         )
         .unwrap();
     history.adopted_corruption(&model);
@@ -51,6 +52,7 @@ fn a_restore_of_a_state_adopted_from_damage_fails() {
             NOW,
             &[],
             Ask::default(),
+            None,
         )
         .unwrap_err();
     assert!(
