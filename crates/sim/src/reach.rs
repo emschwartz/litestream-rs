@@ -155,10 +155,6 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "a tail commit not timed because another writer's files stand at the tip unresolved, which a fresh process took for its own (docs/decisions/D322.md)",
     ),
     (
-        "liveness.unreached_tainted",
-        "a tail that ended because a commit never reached a replica holding another writer's unresolved files; see docs/decisions/D322.md",
-    ),
-    (
         "restore.during.unstable",
         "a restore whose planned files vanish on three attempts in a row: none in 300 swarm seeds, since the engine's compactions delete a few files a pass; the planner's own tests hold the refusal",
     ),

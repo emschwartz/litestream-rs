@@ -85,10 +85,26 @@ impl Before {
 
     /// The newest transaction the commit is not in, given the digests staging and the bucket
     /// hold at a name now (`held`). A staged file whose name holds other bytes now was written
-    /// again, the commit with it, and from then on says nothing of what came before.
-    pub(super) fn newest(&mut self, held: impl Fn(&FileKey) -> Vec<u64>) -> Option<Txid> {
-        self.staged
-            .retain(|(key, digest)| held(key).iter().all(|now| now == digest));
+    /// again, the commit with it, and from then on says nothing of what came before. So does one
+    /// held nowhere now that the replica (`replica`, its newest id) has not reached: a takeover
+    /// deletes the staged files past the replica's tip and sends their pages again under lower
+    /// ids, the commit among them. One held nowhere under the replica's newest id went up and was
+    /// compacted away, and still counts.
+    pub(super) fn newest(
+        &mut self,
+        held: impl Fn(&FileKey) -> Vec<u64>,
+        replica: Option<Txid>,
+    ) -> Option<Txid> {
+        self.staged.retain(|(key, digest)| {
+            let now = held(key);
+            if now.is_empty() {
+                // Sent and covered since (a compaction took its file off the bucket), or
+                // deleted unsent.
+                replica >= Some(key.range().max())
+            } else {
+                now.iter().all(|now| now == digest)
+            }
+        });
         self.staged
             .iter()
             .map(|(key, _)| key.range().max())
@@ -346,7 +362,8 @@ impl Runner {
                         .unwrap_or(0),
                 )
                 .saturating_add(Profile::DEFAULT.tick(&stats.remote, &stats.staging));
-                if self.replica_frontier() > before.newest(|key| self.held_at(key)) {
+                let replica = self.replica_frontier();
+                if replica > before.newest(|key| self.held_at(key), replica) {
                     reached = true;
                     if tainted {
                         self.report.reach.bump("liveness.excused_by_taint");
@@ -373,12 +390,6 @@ impl Runner {
                     break;
                 }
                 lag(waited, bound)?;
-            }
-            if !reached && tainted {
-                // The hang this excuses is reported apart (the PR that added the other writer
-                // names the seed): the tail ends here rather than run its budget out per commit.
-                self.report.reach.bump("liveness.unreached_tainted");
-                return Ok(());
             }
             if !reached {
                 within(
@@ -452,6 +463,32 @@ fn lag_bound(slice: u64, pending: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn staged(txid: u64) -> FileKey {
+        FileKey::staged(Txid::new(txid).unwrap())
+    }
+
+    /// A staged file that is held nowhere now, past the replica's newest id, was deleted without
+    /// being sent (a takeover rebuilds the files past the replica's tip under lower ids), so its
+    /// id says nothing of what came before a commit: one that stays, unchanged, or that the
+    /// replica covers, still does.
+    #[test]
+    fn a_staged_file_held_nowhere_no_longer_counts_as_before() {
+        let (kept, gone) = (staged(0x6e), staged(0x69));
+        let mut before = Before::new(Txid::new(0x66), vec![(kept, 7), (gone, 8)]);
+        let held = |key: &FileKey| if *key == kept { vec![7] } else { Vec::new() };
+        assert_eq!(before.newest(held, Txid::new(0x68)), Txid::new(0x6e));
+        let mut before = Before::new(Txid::new(0x66), vec![(gone, 8)]);
+        assert_eq!(
+            before.newest(|_| Vec::new(), Txid::new(0x68)),
+            Txid::new(0x66)
+        );
+        let mut before = Before::new(Txid::new(0x66), vec![(gone, 8)]);
+        assert_eq!(
+            before.newest(|_| Vec::new(), Txid::new(0x69)),
+            Txid::new(0x69)
+        );
+    }
 
     /// A tick the cost judge allows (its base requests on each store, `cost::Allowance::requests`)
     /// must fit the lag bound whatever the slice: the tick that opens a job's inputs is one
