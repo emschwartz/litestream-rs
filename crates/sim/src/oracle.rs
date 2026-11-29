@@ -180,6 +180,13 @@ pub enum Violation {
         /// What was restored.
         target: RestoreTarget,
     },
+    /// A condition of the permanent-fault tail did not show its row's outcome
+    /// (`run/permanent.rs`).
+    #[error("the permanent-fault tail: {missed:?}")]
+    PermanentTail {
+        /// What was missed.
+        missed: crate::run::Missed,
+    },
     /// A replica key was put again with other bytes: an object is written
     /// once (retention may delete it), unless the replica lost it from
     /// outside, the store reported its first put failed, or a power loss cut
@@ -967,7 +974,7 @@ mod reread;
 mod retention;
 mod witness;
 
-pub use levels::{LevelPut, judge_level_put};
+pub use levels::{LevelPut, judge_level_put, judge_level_put_own};
 pub use reread::{SecondReads, judge_rereads};
 pub use retention::Windows;
 pub use witness::{Judged, judge_put};

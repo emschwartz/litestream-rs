@@ -37,6 +37,8 @@ pub enum LevelPut {
     NothingSkipped,
     /// It leaves a gap where the replica lost a file of this level from outside.
     LostOutside,
+    /// It leaves a hole while another writer's files stand beside this engine's.
+    ForeignStands,
 }
 
 fn name(key: &FileKey) -> String {
@@ -111,4 +113,24 @@ pub fn judge_level_put(
         key: name(key),
         skipped: name(&skipped.key),
     })
+}
+
+/// [judge_level_put] on a replica another writer (`foreign`) may share. Its files number from
+/// the same tip as this engine's, so an engine that skips a file of its own beside them is
+/// not shown to be wrong: a hole is excused while any of them stands, and counted apart.
+///
+/// # Errors
+/// As [judge_level_put], when no foreign file stands.
+pub fn judge_level_put_own(
+    events: &[RecorderEvent],
+    files: &[FileInfo],
+    put: &RecorderEvent,
+    foreign: impl Fn(&FileInfo) -> bool,
+) -> Result<LevelPut, Violation> {
+    match judge_level_put(events, files, put) {
+        Err(Violation::LevelHole { .. }) if files.iter().any(foreign) => {
+            Ok(LevelPut::ForeignStands)
+        }
+        other => other,
+    }
 }

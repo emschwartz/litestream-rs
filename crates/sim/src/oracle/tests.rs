@@ -395,6 +395,24 @@ fn only_a_file_lost_from_outside_excuses_a_gap() {
     ));
 }
 
+/// A hole is excused while another writer's file stands, and still fails without one.
+#[test]
+fn a_hole_beside_another_writers_file_is_excused() {
+    let (store, raw) = three_level_one_files();
+    put(&store, 2, 5, 6, &ltx(5, 6, 1, 7, None));
+    let events = store.log().events();
+    let files = replica_files(&crate::remote::Bucket::Mem(raw));
+    let last = events.last().unwrap();
+    assert_eq!(
+        judge_level_put_own(&events, &files, last, |file| file.key == fkey(1, 3, 4)),
+        Ok(LevelPut::ForeignStands)
+    );
+    assert!(matches!(
+        judge_level_put_own(&events, &files, last, |_| false),
+        Err(Violation::LevelHole { .. })
+    ));
+}
+
 /// A file the replica no longer holds is not judged: a later tick's delete took it.
 #[test]
 fn a_put_the_replica_no_longer_holds_is_skipped() {

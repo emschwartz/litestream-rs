@@ -507,6 +507,7 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
         sqlite: _,
         write_gate: _,
         ladder,
+        permanent,
         // A replay is a short explicit scenario; Go's verdict on its end is the nightly's.
         go: _,
     } = opts;
@@ -559,6 +560,9 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
             "ladder: Some({}.expect(\"a drawn ladder\"))",
             ladder.source()
         ));
+    }
+    if !permanent.is_empty() {
+        out.push(format!("permanent: vec!{permanent:?}"));
     }
     if *judges != crate::run::Judges::default() {
         out.push(format!(

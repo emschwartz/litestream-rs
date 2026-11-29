@@ -1,4 +1,5 @@
 diff --git a/crates/sim/src/run/tail.rs b/crates/sim/src/run/tail.rs
+index bd51de216..bb533b9bc 100644
 --- a/crates/sim/src/run/tail.rs
 +++ b/crates/sim/src/run/tail.rs
 @@ -29,7 +29,7 @@
@@ -10,13 +11,13 @@ diff --git a/crates/sim/src/run/tail.rs b/crates/sim/src/run/tail.rs
  use lsr_ltx::Txid;
  
  use super::{Runner, Step};
-@@ -406,9 +406,6 @@
-     /// not: the engine replaces, as Go does, and goes on uploading while it reports the cause
-     /// (docs/decisions.md D79), so every commit must still reach the replica.
-     fn tail_ends(&self, step: &Step, _event: Option<&Event>) -> Result<bool, Violation> {
+@@ -455,9 +455,6 @@ impl Runner {
+         if let Rule::Permanent(imposed) = rule {
+             return self.permanent_step(step, imposed).map(|()| false);
+         }
 -        if let Step::Degraded(cause @ DegradedCause::ConditionalWritesUnsupported) = step {
 -            return self.degraded_expected(*cause).map(|()| false);
 -        }
          self.ends_idle(step)
      }
- }
+ 

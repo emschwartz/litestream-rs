@@ -32,7 +32,7 @@ use crate::store::HeldFault;
 
 use super::{Runner, small};
 
-const ALL_OPS: [StoreOp; 4] = [
+pub(super) const ALL_OPS: [StoreOp; 4] = [
     StoreOp::List,
     StoreOp::Read,
     StoreOp::Upload,
@@ -157,7 +157,7 @@ impl ObjectStore for View {
 }
 
 /// What a hold put in place, so it can be lifted.
-enum Placed {
+pub(super) enum Placed {
     Remote(Vec<HeldFault>),
     Staging(HeldFault),
     Readers(Vec<ReaderId>),
@@ -335,7 +335,7 @@ impl Runner {
         }))
     }
 
-    fn place(&mut self, hold: Hold) -> Option<Placed> {
+    pub(super) fn place(&mut self, hold: Hold) -> Option<Placed> {
         match hold {
             Hold::StoreDown(op) => Some(Placed::Remote(vec![
                 self.w.remote_faults.hold(op, held_error(op, false)),
@@ -412,7 +412,7 @@ impl Runner {
         }
     }
 
-    fn lift(&mut self, placed: Option<Placed>) {
+    pub(super) fn lift(&mut self, placed: Option<Placed>) {
         match placed {
             None => {}
             Some(Placed::Remote(held)) => {
