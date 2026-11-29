@@ -236,6 +236,41 @@ fn a_power_loss_tick_drops_unsynced_staged_files() {
     assert!(w.volatile.volatile().is_empty());
 }
 
+/// The refusal judge's question (`Runner::after_refusal`): a replica file whose staged copy is
+/// gone departs from staging, as one whose staged copy holds other bytes does; one staging
+/// holds byte for byte does not.
+#[test]
+fn a_replica_file_staging_does_not_hold_departs_from_staging() {
+    fn put<S: ObjectStore>(store: &S, key: &FileKey, bytes: &[u8]) {
+        use lsr_core::Upload;
+        let at = lsr_ltx::Timestamp::from_unix_millis(1);
+        let mut up = block_on(store.begin_upload(key, at, WriteMode::Replace)).unwrap();
+        block_on(up.write(bytes)).unwrap();
+        block_on(up.commit()).unwrap();
+    }
+    let w = world();
+    let same = crate::testkit::fkey(0, 1, 1);
+    let gone = crate::testkit::fkey(0, 2, 2);
+    let other = crate::testkit::fkey(0, 3, 3);
+    let bytes = |txid| crate::testkit::ltx(txid, txid, 1, 1, None);
+    put(&w.remote_raw, &same, &bytes(1));
+    put(&w.staging_raw, &same, &bytes(1));
+    put(&w.remote_raw, &gone, &bytes(2));
+    put(&w.remote_raw, &other, &bytes(3));
+    put(
+        &w.staging_raw,
+        &other,
+        &crate::testkit::ltx(3, 3, 2, 1, None),
+    );
+    assert!(!w.staging_departs_from_remote(same).unwrap());
+    assert!(w.staging_departs_from_remote(gone).unwrap());
+    assert!(w.staging_departs_from_remote(other).unwrap());
+    assert!(
+        !w.staging_departs_from_remote(crate::testkit::fkey(0, 4, 4))
+            .unwrap()
+    );
+}
+
 #[test]
 fn wipe_staging_removes_every_file() {
     let w = world();

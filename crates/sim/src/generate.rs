@@ -484,6 +484,13 @@ pub enum RemoteOp {
     /// just below the newest, which this engine uploaded: the same transaction and state, one
     /// page more, so the object's length is another. Only scenarios use it.
     PutOverBelowNewest,
+    /// The Go-shaped writer of [`Op::SecondWriter`] starts on this bucket and puts nothing yet:
+    /// it numbers from the newest file listed now. Only scenarios use it.
+    GoStart,
+    /// That writer puts one level-0 file: the pages changed since its last put (all of them at
+    /// its first), under the next id it numbered, whoever wrote that id since. Only scenarios
+    /// use it.
+    GoPut,
     /// The operator removes the newest level-0 file, which is what
     /// [`RemoteOp::PutUnrecognized`] put when it ran last.
     RemoveUnrecognized,

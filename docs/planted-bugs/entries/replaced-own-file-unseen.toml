@@ -6,4 +6,4 @@ name = "replaced-own-file-unseen"
 fix = "claude/other-writer-overwrite"
 package = "lsr-core"
 tests = ["actor::tests::second_writer::a_running_engine_stops_when_another_writer_puts_over_its_compaction_output"]
-unaided_miss = "The swarm draws no writer that puts over a key the engine wrote: the scenario op that does it is undrawn until the second-writer actor lands, and a core unit test sets the input directly."
+unaided_miss = "The swarm's Go-shaped writer (docs/decisions/D322.md) puts over ids the engine wrote, but none of 150 swarm seeds from 1000001 found this plant: the other paths (a staged copy, an upload's read-back) stop the engine first in the histories it draws, and a core unit test sets the input directly."

@@ -51,7 +51,7 @@ pub(crate) fn image_digest(image: &PageImage) -> Digest {
     Digest::of_pages(size, pages.iter().map(|p| p.as_slice()))
 }
 
-fn database_digest(db: &Database) -> Digest {
+pub(crate) fn database_digest(db: &Database) -> Digest {
     let pages: Vec<Vec<u8>> = (1..=db.page_count())
         .filter_map(|pgno| db.page(pgno))
         .collect();
@@ -84,33 +84,43 @@ pub(crate) fn restored_digest<S: lsr_core::ObjectStore>(
 }
 
 /// What a restore came to, by content.
+#[derive(PartialEq, Eq)]
 enum Restored {
-    Content(Digest),
+    /// What it built, and the transaction it reached.
+    Content(Digest, Txid),
     /// The planner refused, or the restore stopped on a damaged object: the oracle's to judge.
     Unjudged,
+    /// The restore refused a file inside another writer's range ([`crate::taint`]).
+    TaintRefused,
 }
 
 fn restore(
     remote: &crate::remote::Bucket,
     target: RestoreTarget,
     damaged: &[FileKey],
+    taint: Option<crate::taint::Span>,
 ) -> Result<Restored, Violation> {
     let sink = MemSink::new();
     let options = RestoreOptions {
         as_of_inside: AsOfInside::TakeEarlier,
     };
-    match block_on(restore_with(remote, target, options, sink.clone())) {
-        Ok(_) => {}
+    let reached = match block_on(restore_with(remote, target, options, sink.clone())) {
+        Ok(done) => done.reached(),
         Err(RestoreError::NoPlan(_)) => return Ok(Restored::Unjudged),
         Err(RestoreError::File { key, .. }) if damaged.contains(&key) => {
             return Ok(Restored::Unjudged);
         }
+        Err(RestoreError::File { key, .. })
+            if taint.is_some_and(|span| span.touches(key.range())) =>
+        {
+            return Ok(Restored::TaintRefused);
+        }
         Err(other) => return Err(bug_fault(format!("restore {target:?}: {other}"))),
-    }
+    };
     let db = sink
         .published()
         .ok_or_else(|| bug_fault("restore returned without publishing"))?;
-    Ok(Restored::Content(database_digest(&db)))
+    Ok(Restored::Content(database_digest(&db), reached))
 }
 
 /// What one judgment covers.
@@ -121,6 +131,9 @@ pub struct Ask {
     /// A drain just finished: `Latest` must be the local head.
     pub drained: bool,
 }
+
+/// The transactions another writer's files taint, with its counts ([`crate::taint`]).
+pub type Tainted<'a> = Option<(&'a crate::taint::Taint, crate::taint::Span)>;
 
 /// The log, the judge, and which node each model commit is.
 #[derive(Debug)]
@@ -217,6 +230,7 @@ impl History {
         now: Timestamp,
         damaged: &[FileKey],
         ask: Ask,
+        taint: Tainted<'_>,
     ) -> Result<(), Violation> {
         self.log.note_time(now.unix_millis());
         let files = crate::oracle::replica_files(remote);
@@ -224,10 +238,10 @@ impl History {
             return Ok(());
         };
         if ask.sweep {
-            self.sweep(remote, newest, damaged)?;
-            self.boundaries(remote, &files, damaged)?;
+            self.sweep(remote, newest, damaged, taint)?;
+            self.boundaries(remote, &files, damaged, taint)?;
         }
-        if let Restored::Content(digest) = self.restored(remote, RestoreTarget::Latest, damaged)? {
+        if let Some(digest) = self.clean(remote, RestoreTarget::Latest, damaged, taint)? {
             self.judge
                 .latest(&self.log, digest)
                 .map_err(Violation::History)?;
@@ -243,7 +257,7 @@ impl History {
             let offset = i64::try_from(self.rng.below(span.saturating_add(2))).unwrap_or(0);
             let instant = self.first.saturating_add(offset);
             let target = RestoreTarget::AsOf(Timestamp::from_unix_millis(instant));
-            if let Restored::Content(digest) = self.restored(remote, target, damaged)? {
+            if let Some(digest) = self.clean(remote, target, damaged, taint)? {
                 self.judge
                     .as_of(&self.log, instant, digest, None)
                     .map_err(Violation::History)?;
@@ -252,12 +266,48 @@ impl History {
         Ok(())
     }
 
+    /// A restore of `target` the judge holds to the log: `None` when the planner refused it,
+    /// it stopped on a damaged object, or it lies inside another writer's range, where it is
+    /// counted by content alone ([`crate::taint`]).
+    fn clean(
+        &mut self,
+        remote: &crate::remote::Bucket,
+        target: RestoreTarget,
+        damaged: &[FileKey],
+        taint: Tainted<'_>,
+    ) -> Result<Option<Digest>, Violation> {
+        let restored = self.restored(remote, target, damaged, taint.map(|(_, span)| span))?;
+        let Restored::Content(digest, reached) = restored else {
+            if let Some((taint, span)) = taint
+                && (restored == Restored::TaintRefused || span.holds_target(target, None))
+            {
+                taint.judge(span, crate::taint::Verdict::Refused);
+            }
+            return Ok(None);
+        };
+        let Some((taint, span)) = taint else {
+            return Ok(Some(digest));
+        };
+        if !span.holds_target(target, Some(reached)) {
+            taint.clean();
+            return Ok(Some(digest));
+        }
+        let verdict = if self.log.find(&digest).is_empty() {
+            crate::taint::Verdict::Wrong
+        } else {
+            crate::taint::Verdict::Sound
+        };
+        taint.judge(span, verdict);
+        Ok(None)
+    }
+
     /// `AsOf` one millisecond after each of the newest created-at times the store recorded.
     fn boundaries(
         &mut self,
         remote: &crate::remote::Bucket,
         files: &[lsr_core::FileInfo],
         damaged: &[FileKey],
+        taint: Tainted<'_>,
     ) -> Result<(), Violation> {
         let mut stamps: Vec<i64> = files
             .iter()
@@ -270,7 +320,7 @@ impl History {
         for instant in stamps.into_iter().take(BOUNDARIES) {
             let instant = instant.saturating_add(1);
             let target = RestoreTarget::AsOf(Timestamp::from_unix_millis(instant));
-            if let Restored::Content(digest) = self.restored(remote, target, damaged)? {
+            if let Some(digest) = self.clean(remote, target, damaged, taint)? {
                 self.judge
                     .as_of(&self.log, instant, digest, None)
                     .map_err(Violation::History)?;
@@ -284,9 +334,10 @@ impl History {
         remote: &crate::remote::Bucket,
         target: RestoreTarget,
         damaged: &[FileKey],
+        taint: Option<crate::taint::Span>,
     ) -> Result<Restored, Violation> {
-        let restored = restore(remote, target, damaged)?;
-        if let Restored::Content(digest) = restored
+        let restored = restore(remote, target, damaged, taint)?;
+        if let Restored::Content(digest, _) = restored
             && self.corrupt.contains(&digest)
         {
             return Err(Violation::CorruptionRestored { target });
@@ -302,12 +353,11 @@ impl History {
         remote: &crate::remote::Bucket,
         newest: Txid,
         damaged: &[FileKey],
+        taint: Tainted<'_>,
     ) -> Result<(), Violation> {
         let mut points = Vec::new();
         for txid in (1..=newest.get()).filter_map(Txid::new) {
-            if let Restored::Content(digest) =
-                self.restored(remote, RestoreTarget::Txid(txid), damaged)?
-            {
+            if let Some(digest) = self.clean(remote, RestoreTarget::Txid(txid), damaged, taint)? {
                 points.push((txid.get(), digest, false));
             }
         }

@@ -64,7 +64,7 @@ fn stagings(staging: &RecorderLog) -> Stagings {
 pub fn stamps(
     remote: &RecorderLog,
     staging: &RecorderLog,
-    foreign: &[(Txid, Txid)],
+    taint: Option<crate::taint::Span>,
 ) -> Result<u32, Violation> {
     let staged = stagings(staging);
     let mut judged = 0_u32;
@@ -79,11 +79,9 @@ pub fn stamps(
         else {
             continue;
         };
-        // Another writer stamped its own file; the engine only copies it.
-        if foreign
-            .iter()
-            .any(|(theirs, _)| *theirs == key.range().max())
-        {
+        // Another writer stamped its own files, and a file the engine compacted from one of
+        // them carries its stamp.
+        if taint.is_some_and(|span| span.holds(key.range().max())) {
             continue;
         }
         let within = |(at, high): &(Timestamp, Timestamp)| *at <= created_at && created_at <= *high;
@@ -120,8 +118,11 @@ pub struct Judge<'a> {
     pub lost: &'a BTreeSet<Txid>,
     /// Objects the store damaged as it published them.
     pub damaged: &'a [FileKey],
-    /// Transactions another writer put a file for.
-    pub foreign: &'a [(Txid, Txid)],
+    /// The transactions another writer's files taint, with its counts.
+    pub taint: Option<(&'a crate::taint::Taint, crate::taint::Span)>,
+    /// The digest of every state the application committed, taken once when a restore inside
+    /// the tainted range needs it.
+    pub nodes: std::cell::OnceCell<BTreeSet<lsr_history::Digest>>,
 }
 
 /// The instants worth asking about: just before, at and just after each
@@ -237,7 +238,7 @@ impl Judge<'_> {
             return Ok(());
         };
         // Another writer's file carries its own time, not a staging's.
-        if self.foreign.iter().any(|(theirs, _)| *theirs == reached) {
+        if self.taint.is_some_and(|(_, span)| span.holds(reached)) {
             return Ok(());
         }
         let first = stagings(staging)
@@ -267,6 +268,12 @@ impl Judge<'_> {
         let target = RestoreTarget::Txid(txid);
         let expected = contract::txid(self.files, reach, txid);
         let got = self.restore(target)?;
+        if let Some((taint, span)) = self.taint.filter(|(_, span)| span.holds(txid))
+            && matches!(got, Answer::Refused(_))
+        {
+            taint.judge(span, crate::taint::Verdict::Refused);
+            return Ok(());
+        }
         if !contract::allows(&expected, self.files, &got) {
             return Err(Violation::WrongAnswer {
                 target,
@@ -350,6 +357,18 @@ impl Judge<'_> {
         }
     }
 
+    /// Whether `db` is a state the application committed.
+    fn is_node(&self, db: &lsr_core::Database) -> bool {
+        let nodes = self.nodes.get_or_init(|| {
+            self.model
+                .commits()
+                .iter()
+                .map(|rec| crate::history::image_digest(&rec.image))
+                .collect()
+        });
+        nodes.contains(&crate::history::database_digest(db))
+    }
+
     /// Restores `target`, taking the earlier state when an instant falls
     /// inside a file, and compares a database it builds with the model.
     pub fn restore(&self, target: RestoreTarget) -> Result<Answer, Violation> {
@@ -357,7 +376,16 @@ impl Judge<'_> {
         let options = RestoreOptions {
             as_of_inside: AsOfInside::TakeEarlier,
         };
-        let done = match block_on(restore_with(self.remote, target, options, sink.clone())) {
+        let restored = block_on(restore_with(self.remote, target, options, sink.clone()));
+        // A file another writer put may not follow the engine's chain (another page size,
+        // say): the restore's typed refusal of it is counted as one inside the range.
+        if let Err(RestoreError::File { key, .. }) = &restored
+            && let Some((taint, span)) = self.taint.filter(|(_, span)| span.touches(key.range()))
+        {
+            taint.judge(span, crate::taint::Verdict::Refused);
+            return Ok(Answer::Unreadable(*key));
+        }
+        let done = match restored {
             Ok(done) => done,
             Err(RestoreError::NoPlan(no)) => return Ok(Answer::Refused(no.outcome().clone())),
             Err(RestoreError::File { key, .. }) if self.damaged.contains(&key) => {
@@ -366,6 +394,24 @@ impl Judge<'_> {
             Err(other) => return Err(bug_fault(format!("restore {target:?}: {other}"))),
         };
         let reached = done.reached();
+        if let Some((taint, span)) = self.taint {
+            if span.holds_target(target, Some(reached)) {
+                let db = sink
+                    .published()
+                    .ok_or_else(|| bug_fault("restore returned without publishing"))?;
+                let verdict = if self.is_node(&db) {
+                    crate::taint::Verdict::Sound
+                } else {
+                    crate::taint::Verdict::Wrong
+                };
+                taint.judge(span, verdict);
+                return Ok(Answer::Reached {
+                    txid: reached,
+                    inside: done.inside_file(),
+                });
+            }
+            taint.clean();
+        }
         let commit = self
             .cover
             .get(&reached)

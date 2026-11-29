@@ -152,10 +152,7 @@ pub fn judge(w: &World, go: &GoJudge) -> Result<Judged, Violation> {
     let Some(newest) = newest_of(&files) else {
         return Ok(Judged::Unjudged(Unjudged::Empty));
     };
-    if files
-        .iter()
-        .any(|file| w.foreign_sizes.iter().any(|(key, _)| *key == file.key))
-    {
+    if files.iter().any(|file| w.go.stands(&file.key, file.size)) {
         return Ok(Judged::Unjudged(Unjudged::Foreign));
     }
     let damaged = w.remote_faults.damaged();

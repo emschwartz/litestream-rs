@@ -655,7 +655,7 @@ pub(crate) fn covers(
     ground: Ground<'_>,
 ) -> Result<BTreeMap<Txid, CommitId>, Violation> {
     let mut cover: BTreeMap<Txid, CommitId> = BTreeMap::new();
-    let mut replaced: BTreeMap<Txid, usize> = BTreeMap::new();
+    let span = ground.taint.and_then(|taint| taint.span(recorder));
     for (at, event) in recorder.events().iter().enumerate() {
         let RecorderEvent::Put {
             key,
@@ -667,6 +667,12 @@ pub(crate) fn covers(
             continue;
         };
         let max = key.range().max();
+        // Another writer may have put over what the engine put under a tainted id, or the
+        // engine compacted another writer's file into it: what the replica holds there is
+        // judged by content alone (`crate::taint`).
+        if span.is_some_and(|span| span.holds(max)) {
+            continue;
+        }
         // A snapshot taken against an empty WAL names the header and no frames.
         let commit = match origin.filter(|origin| origin.size() > 0) {
             Some(origin) => {
@@ -692,15 +698,10 @@ pub(crate) fn covers(
                 if key.level().get() == 0 {
                     noted.or(known)
                 } else {
-                    foreign_cover(ground, &cover, &replaced, max, at)
-                        .or(known)
-                        .or(noted)
+                    known.or(noted)
                 }
             }
         };
-        if key.level().get() == 0 {
-            replaced.insert(max, at);
-        }
         let Some(commit) = commit else { continue };
         match cover.get(&max) {
             // A put the store reported failed or wrong may be put again from
@@ -719,18 +720,6 @@ pub(crate) fn covers(
             Some(_) | None => {
                 cover.insert(max, commit);
             }
-        }
-    }
-    // Another writer's file holds the pages of the file it copied, so its
-    // transaction is that file's commit wherever it was compacted into. While
-    // it still stands (no removal, no level-0 put of the engine's own since),
-    // it is the file a restore of its id reads, whatever an earlier put of
-    // that id (rolled back since) held.
-    for (theirs, copied) in ground.foreign {
-        if let Some(standing) = foreign_cover(ground, &cover, &replaced, *theirs, usize::MAX) {
-            cover.insert(*theirs, standing);
-        } else if let Some(commit) = cover.get(copied).copied() {
-            cover.entry(*theirs).or_insert(commit);
         }
     }
     // A commit a power loss cut, or an id the replica lost, no longer orders
@@ -796,37 +785,6 @@ fn reusable(model: &Model, ground: Ground<'_>, txid: Txid, first: CommitId, at: 
     ground.lost.contains(&txid) || model.cut_by(first, at)
 }
 
-/// The commit a file compacted through `txid` at recorder position `at`
-/// holds when another writer's file stood at `txid` then. Another writer's
-/// put bypasses the recorder; the simulator puts one only above everything
-/// the replica holds, so a compacted file inside its window (from its newest
-/// put until the operator removed it or the engine put its own level-0 file
-/// there) was built from it, whatever a rolled-back file once held there.
-fn foreign_cover(
-    ground: Ground<'_>,
-    cover: &BTreeMap<Txid, CommitId>,
-    replaced: &BTreeMap<Txid, usize>,
-    txid: Txid,
-    at: usize,
-) -> Option<CommitId> {
-    let (index, ((_, copied), (_, put))) = ground
-        .foreign
-        .iter()
-        .zip(ground.foreign_put)
-        .enumerate()
-        .rfind(|(_, ((theirs, _), (_, when)))| *theirs == txid && *when <= at)?;
-    // Recorder lengths cannot order a removal against a later put of the same
-    // id when nothing was recorded between them; the put's index can.
-    let removed = ground
-        .foreign_removed
-        .iter()
-        .any(|(which, when)| *which == index && *when <= at);
-    if removed || replaced.get(&txid).is_some_and(|when| when >= put) {
-        return None;
-    }
-    cover.get(copied).copied()
-}
-
 /// A later transaction id never covers an earlier commit, among the ids
 /// `off_branch` does not set aside.
 fn increasing(
@@ -880,18 +838,11 @@ pub struct Ground<'a> {
     /// Transactions taken from the replica for good from outside (a bucket
     /// rollback): a gap over one of them is the loss, not a bug.
     pub lost: &'a BTreeSet<Txid>,
-    /// Files another writer put: its transaction, and the transaction whose
-    /// file's pages it holds.
-    pub foreign: &'a [(Txid, Txid)],
+    /// The transactions another writer's files taint ([`crate::taint`]).
+    pub taint: Option<&'a crate::taint::Taint>,
     /// Objects the store damaged as it published them: a restore may stop on
     /// one with a typed error.
     pub damaged: &'a [FileKey],
-    /// Another writer's files the operator removed, by index in
-    /// [`Self::foreign`], with the replica recorder's length at the removal.
-    pub foreign_removed: &'a [(usize, usize)],
-    /// Another writer's files, with the replica recorder's length when each
-    /// was put.
-    pub foreign_put: &'a [(Txid, usize)],
 }
 
 /// Nothing lost.
@@ -905,10 +856,8 @@ impl Default for Ground<'_> {
             retention: None,
             exempt: &[],
             lost: &NONE_LOST,
-            foreign: &[],
+            taint: None,
             damaged: &[],
-            foreign_removed: &[],
-            foreign_put: &[],
         }
     }
 }
@@ -952,7 +901,10 @@ pub fn check_with(
         staging: ground.staging,
         lost: ground.lost,
         damaged: ground.damaged,
-        foreign: ground.foreign,
+        taint: ground
+            .taint
+            .and_then(|taint| taint.span(recorder).map(|span| (taint, span))),
+        nodes: std::cell::OnceCell::new(),
     };
     let oldest = files
         .iter()
@@ -984,7 +936,8 @@ pub fn check_with(
     }
     out.latest = Some(latest);
     if let Some(staging) = ground.staging {
-        out.stamps = as_of::stamps(recorder, staging, ground.foreign)?;
+        let span = ground.taint.and_then(|taint| taint.span(recorder));
+        out.stamps = as_of::stamps(recorder, staging, span)?;
     }
     if let Some(windows) = ground.retention {
         out.deletes = retention::deletes(recorder, windows, ground.exempt)?;

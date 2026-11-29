@@ -366,6 +366,14 @@ struct Runner {
     // Every read of the replica lies: a [`Hold::LyingReads`] is in place.
     reads_lying: bool,
     rng: SeededEntropy,
+    // The other writer's draws (`crate::go_writer`): its own stream, so a run without it draws
+    // the same as before.
+    go_rng: SeededEntropy,
+    // What the running engine was told it put, for what another writer's put over it owes.
+    engine_known: crate::go_writer::EngineKnown,
+    // The running engine was up when the other writer started, and has not booted since: each
+    // of its whole listings owes the stop (`Runner::judge_go_owed`).
+    go_watch: bool,
     // Where an in-tick commit lands under the each-read clock law.
     sites: SeededEntropy,
     // What each step of an overlapping hold does ([`Opts::overlap`]); its own stream, so the
@@ -597,6 +605,9 @@ impl Runner {
             w,
             actor: Actor::new(actor_config()),
             rng: SeededEntropy::new(seed.stream(11)),
+            go_rng: SeededEntropy::new(seed.stream(27)),
+            engine_known: crate::go_writer::EngineKnown::default(),
+            go_watch: false,
             denials_seen: (0, 0, 0),
             rereads_judged: SecondReads::default(),
             denials_unbooted: true,
@@ -682,6 +693,8 @@ impl Runner {
     }
 
     fn reboot(&mut self) {
+        self.engine_known.forget();
+        self.go_watch = false;
         self.barrier.process_died();
         self.fail_stop.started();
         self.staged_at_start = self.w.staged_level_zero();
@@ -996,6 +1009,7 @@ impl Runner {
         let began = self.now();
         let hits0 = self.fault_hits();
         let hung0 = self.w.remote_faults.hung();
+        let read_faults0 = self.remote_read_faults();
         let booting = !self.actor.booted();
         if booting {
             // What this boot attempt finds staged now, files a store outage left in a local
@@ -1087,6 +1101,7 @@ impl Runner {
         if in_tick.is_some_and(|(_, from)| self.w.staging_recorder.len() <= from) {
             self.turns.committed();
         }
+        self.judge_go_owed(&step, &stats, read_faults0, booting)?;
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
@@ -1192,24 +1207,21 @@ impl Runner {
         Ok(Step::Crashed)
     }
 
-    /// Whether a file another writer put, and the operator has not removed,
-    /// is still listed under its transaction, or an object another writer put over a key the
-    /// engine wrote is still listed at its size.
+    /// Whether a file another writer put is still listed, at any level, at the length it put,
+    /// or an object another writer put over a key the engine wrote is still listed at its size.
     fn foreign_stands(&self) -> Result<bool, Violation> {
-        let listed = self
-            .w
-            .remote_level_zero()
+        let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
             .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
-        let removed = |index: usize| self.w.foreign_removed.iter().any(|(at, _)| *at == index);
+        let listed = held.files();
         let put_over = self.w.put_over.iter().any(|(key, size)| {
             listed
                 .iter()
                 .any(|info| info.key == *key && info.size == *size)
         });
         Ok(put_over
-            || self.w.foreign.iter().enumerate().any(|(index, (txid, _))| {
-                !removed(index) && listed.iter().any(|info| info.key.range().max() == *txid)
-            }))
+            || listed
+                .iter()
+                .any(|info| self.w.go.stands(&info.key, info.size)))
     }
 
     /// The operator runs `lsr trust-local`: a takeover record through the
@@ -1228,6 +1240,9 @@ impl Runner {
     /// history judge requires before a rewind explains going back.
     fn stopped(&mut self, cause: StopCause) -> Step {
         self.report.reach.bump(format!("stop.{}", variant(&cause)));
+        if cause == StopCause::OtherWriter {
+            self.w.taint.signal();
+        }
         if stop_reports_loss(cause) {
             self.w.history.signal();
         }
@@ -1272,6 +1287,14 @@ impl Runner {
         self.note_recovered();
         if let Event::Uploaded(did) = event {
             self.w.acked.on_did(did);
+        }
+        if let Event::Uploaded(lsr_core::Did::Put(info))
+        | Event::Maintained {
+            event: lsr_core::MaintainedEvent::Compacted(info),
+            ..
+        } = event
+        {
+            self.engine_known.put(info, self.w.remote_recorder.len());
         }
         if matches!(event, Event::Idle) && matches!(next, Next::Now) {
             self.report.spins = self.report.spins.saturating_add(1);
@@ -1910,91 +1933,44 @@ impl Runner {
         }
     }
 
-    /// Another writer's file sits on the replica for `ticks` ticks; then the
-    /// operator removes it, if it still holds that writer's bytes, and starts
-    /// the engine again. The engine may have listed it, so nothing it
-    /// acknowledged before the removal is held against `Latest`.
+    /// The other writer ([`crate::go_writer`]) runs beside the engine for `ticks` ticks, then
+    /// stops; an engine that stopped for it is restarted by a supervisor, then resolved by the
+    /// operator (`lsr trust-local` and a restart). Its files stay: nothing removes what it
+    /// put, and restores inside its range are held to [`crate::taint`].
     fn second_writer(&mut self, ticks: u8) -> Result<(), Violation> {
         self.second_writer_with(ticks, false)
     }
 
-    /// [`Self::second_writer`], with the replica judged as the other writer's file appears and
-    /// at the end of the ticks, while it stands ([`crate::generate::Hold::SecondWriter`]).
+    /// [`Self::second_writer`], with the replica judged also as the other writer starts
+    /// ([`crate::generate::Hold::SecondWriter`]).
     fn second_writer_judged(&mut self, ticks: u8) -> Result<(), Violation> {
         self.second_writer_with(ticks, true)
     }
 
     fn second_writer_with(&mut self, ticks: u8, judged: bool) -> Result<(), Violation> {
-        if !self.second_writer_has_room()? {
-            return Ok(());
-        }
-        let put = self
-            .w
-            .remote_put_foreign()
-            .map_err(|err| bug_fault(format!("the second writer's put failed: {err}")))?;
-        let Some((key, bytes)) = put else {
-            return Ok(());
-        };
-        self.second_writer_stands(key, bytes, ticks, judged)
-    }
-
-    /// Whether another writer's file can stand past everything this engine
-    /// and the replica hold. A file at or below what this engine has staged
-    /// collides with one of its own transactions (after a bucket rollback,
-    /// say): telling the two writers apart needs writer identity on the
-    /// replica, which the engine does not have, so the step puts nothing then.
-    fn second_writer_has_room(&self) -> Result<bool, Violation> {
-        let ours = self
-            .w
-            .newest_staged()
-            .map_err(|err| bug_fault(format!("listing staging failed: {err}")))?
-            .map(|info| info.key.range().max())
-            .max(self.actor.staged());
-        let theirs = self
-            .w
-            .remote_level_zero()
-            .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?
-            .last()
-            .and_then(|info| info.key.range().max().next());
-        // Likewise one at or below what any level of the replica already holds.
-        let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
-            .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?
-            .newest();
-        Ok(theirs.is_some_and(|theirs| Some(theirs) > ours.max(held)))
-    }
-
-    /// Runs `ticks` ticks while the other writer's file `key` stands, then
-    /// removes it.
-    fn second_writer_stands(
-        &mut self,
-        key: lsr_core::FileKey,
-        bytes: Vec<u8>,
-        ticks: u8,
-        judged: bool,
-    ) -> Result<(), Violation> {
+        self.w
+            .go_start()
+            .map_err(|err| bug_fault(format!("the second writer could not list: {err}")))?;
         self.report.reach.bump("remote.second_writer");
         self.expect(StopCause::OtherWriter);
-        // Only an engine that was running when the file appeared, and has not
-        // booted since, owes the stop: a boot takes a replica ahead as history.
-        let mut watching = self.actor.booted();
+        // Only an engine that was running when the writer started, and has not booted since,
+        // owes the stop: a boot's listing is recovery's to judge.
+        self.go_watch = self.actor.booted();
         let mut stopped_here = false;
+        // Go syncs as it opens the database, so the first turn puts; after a put no listing can
+        // tell from the engine's own, the next turn is one it can.
+        let mut owe_put = true;
         for at in 0..ticks {
-            // Once as the file appears, and again at the end: the engine may stop on it at the
-            // first tick, which ends the loop.
             if judged && at == 0 {
                 self.judge_held(crate::generate::Hold::SecondWriter, None)?;
             }
-            watching &= self.actor.booted();
-            let lists = self.w.remote_recorder.counts().lists;
-            let read_faults = self.remote_read_faults();
+            owe_put = self.go_turn(owe_put)?;
             let step = self.step(None)?.0;
-            let stopped = step == Step::Stopped(StopCause::OtherWriter);
-            // A tick that found files this engine confirmed gone forgot what it
-            // believed of the replica and relists before anything else, which
-            // judges the other writer's file then: it planned nothing from this
-            // listing.
-            let relisting = step == Step::Degraded(DegradedCause::RemoteRegressed);
             match step {
+                Step::Stopped(StopCause::OtherWriter) => {
+                    stopped_here = true;
+                    break;
+                }
                 Step::Stopped(cause) if self.stop_expected(cause) => {}
                 Step::Stopped(cause) => {
                     return Err(bug_fault(format!("the engine stopped: {cause:?}")));
@@ -2002,71 +1978,138 @@ impl Runner {
                 Step::Degraded(cause) => self.degraded_expected(cause)?,
                 Step::Ran | Step::Drained(_) | Step::Crashed => {}
             }
-            if stopped {
-                stopped_here = true;
-                break;
-            }
-            // A process the kill-after-fault law ended in this tick owes no stop for it: what it
-            // listed died with it, and the next boot is recovery's to judge.
-            if step == Step::Crashed {
-                watching = false;
-                continue;
-            }
-            // A running engine that listed the replica in this tick while the
-            // other writer's file stood past its own position holds the proof
-            // of another writer: it must stop. A boot's listing is recovery's to
-            // judge, and an engine already at that transaction replaces the
-            // file with its own upload (no writer identity can tell them apart).
-            // A whole listing is one call per level at least; a listing cut
-            // short by a fault showed the engine nothing.
-            let levels = u64::try_from(lsr_core::Level::ALL.len()).unwrap_or(u64::MAX);
-            let listed = self.w.remote_recorder.counts().lists.saturating_sub(lists) >= levels
-                && self.remote_read_faults() == read_faults;
-            let theirs = self.w.remote_holds(key, &bytes).map_err(|err| {
-                bug_fault(format!("reading the second writer's file failed: {err}"))
-            })?;
-            // Confirming the other writer's object (it stands over a staged
-            // file of the same id) and snapshotting above it is not behind.
-            let ours = self.actor.staged().max(self.actor.replicated());
-            let behind = ours < Some(key.range().max());
-            if watching && listed && theirs && behind && !relisting {
-                return Err(Violation::OtherWriterMissed {
-                    key: key.to_string(),
-                });
-            }
         }
+        // Restores are judged while the other writer's files stand, every time.
         if judged {
             self.judge_held(crate::generate::Hold::SecondWriter, None)?;
+        } else {
+            self.restore_all()?;
         }
-        if stopped_here {
-            self.restart_while_stopped(key, &bytes)?;
+        if stopped_here && self.restart_while_stopped()? {
+            self.resolve_other_writer()?;
         }
-        self.remove_foreign(key, &bytes)
+        Ok(())
     }
 
+    /// One tick's turn of the other writer: half the ticks nothing (Go writes only when the
+    /// database changed, and may be quiet for long stretches), else a put, now and then a
+    /// compaction, and rarely a put over an engine file at its length. Returns whether the next
+    /// turn owes a put.
+    fn go_turn(&mut self, owe_put: bool) -> Result<bool, Violation> {
+        let failed =
+            |err: lsr_core::StoreError| bug_fault(format!("the second writer's put failed: {err}"));
+        if !owe_put && self.go_rng.below(2) == 0 {
+            self.report.reach.bump("second_writer.quiet");
+            return Ok(false);
+        }
+        let draw = if owe_put { 2 } else { self.go_rng.below(8) };
+        if draw == 0 && self.w.go_same_size().map_err(failed)? {
+            self.report.reach.bump("second_writer.same_size_unseen");
+            return Ok(true);
+        }
+        if draw == 1 && self.w.go_compact().map_err(failed)? {
+            self.report.reach.bump("second_writer.compacted");
+            return Ok(owe_put);
+        }
+        match self.w.go_put().map_err(failed)? {
+            Some(_) => {
+                self.report.reach.bump("second_writer.put");
+                Ok(false)
+            }
+            None => Ok(owe_put),
+        }
+    }
+
+    /// The deadline for the stop another writer owes: a running engine that was up when the
+    /// other writer started and completed a whole listing in this tick, which showed a file of
+    /// that writer's it can tell from its own, stopped in this tick. A boot's listing is
+    /// recovery's to judge, a crashed tick's died with it, a listing a fault cut short showed
+    /// nothing, and a tick that found files this engine confirmed gone relists before it plans
+    /// anything.
+    fn judge_go_owed(
+        &self,
+        step: &Step,
+        stats: &TickStats,
+        read_faults: u32,
+        booting: bool,
+    ) -> Result<(), Violation> {
+        let levels = u64::try_from(lsr_core::Level::ALL.len()).unwrap_or(u64::MAX);
+        let skipped = matches!(
+            step,
+            Step::Stopped(_) | Step::Crashed | Step::Degraded(DegradedCause::RemoteRegressed)
+        );
+        if !self.go_watch
+            || booting
+            || skipped
+            || stats.remote.lists < levels
+            || self.remote_read_faults() != read_faults
+        {
+            return Ok(());
+        }
+        match self.go_owed()? {
+            Some(key) => Err(Violation::OtherWriterMissed {
+                key: key.to_string(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// A file the other writer put that the running engine's last whole listing must have
+    /// stopped it for: one standing as it was put, either past everything the engine staged
+    /// or confirmed (no writer identity tells it from the engine's own at an id the engine
+    /// already holds), or over a key the engine remembers putting at another length.
+    fn go_owed(&self) -> Result<Option<lsr_core::FileKey>, Violation> {
+        let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
+            .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
+        let ours = self.actor.staged().max(self.actor.replicated());
+        Ok(held.files().iter().find_map(|info| {
+            if !self.w.go.stands(&info.key, info.size) {
+                return None;
+            }
+            let past =
+                info.key.level() == lsr_core::Level::ZERO && ours < Some(info.key.range().max());
+            let over = self
+                .engine_known
+                .owes(&info.key, info.size, &self.w.remote_recorder);
+            (past || over).then_some(info.key)
+        }))
+    }
+
+    /// The operator resolves a stop for another writer: with that writer stopped, it runs
+    /// `lsr trust-local` and starts the engine again, whose first snapshot ends the range the
+    /// writer's files taint.
+    fn resolve_other_writer(&mut self) -> Result<(), Violation> {
+        self.trust_local()?;
+        self.w.taint.resolve(self.w.remote_recorder.len());
+        self.report.reach.bump("second_writer.resolved");
+        self.restart(CrashKind::Process);
+        Ok(())
+    }
+
+    /// Whether the engine stopped for another writer again.
+    ///
     /// A supervisor restarts an engine that stopped for another writer while
     /// that writer's file still stands: the boot refuses replica files nothing
     /// vouches for, so it must stop again, never boot and snapshot above the
     /// file.
-    fn restart_while_stopped(
-        &mut self,
-        key: lsr_core::FileKey,
-        bytes: &[u8],
-    ) -> Result<(), Violation> {
+    fn restart_while_stopped(&mut self) -> Result<bool, Violation> {
         self.restart(CrashKind::Process);
         for _ in 0..SETTLE_AFTER_RESTART {
             let (step, stats) = self.step(None)?;
-            let theirs = self.w.remote_holds(key, bytes).map_err(|err| {
-                bug_fault(format!("reading the second writer's file failed: {err}"))
-            })?;
-            // As for a running engine: one whose boot staged that transaction
-            // itself replaces the file with its own (a torn object beside a
-            // staged copy that verifies), which is not building above it.
+            // A boot that took a level-0 file the other writer put past everything it staged
+            // or confirmed as history built above another writer.
             let ours = self.actor.staged().max(self.actor.replicated());
-            let behind = ours < Some(key.range().max());
-            if theirs && behind && matches!(stats.event, Some(Event::Booted { .. })) {
+            let listed = self
+                .w
+                .remote_level_zero()
+                .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
+            let theirs = listed.iter().find(|info| {
+                self.w.go.stands(&info.key, info.size) && ours < Some(info.key.range().max())
+            });
+            if let Some(info) = theirs.filter(|_| matches!(stats.event, Some(Event::Booted { .. })))
+            {
                 return Err(Violation::OtherWriterMissed {
-                    key: key.to_string(),
+                    key: info.key.to_string(),
                 });
             }
             match step {
@@ -2074,9 +2117,9 @@ impl Runner {
                     self.report
                         .reach
                         .bump("remote.second_writer_restart_stopped");
-                    return Ok(());
+                    return Ok(true);
                 }
-                Step::Stopped(cause) if self.stop_expected(cause) => return Ok(()),
+                Step::Stopped(cause) if self.stop_expected(cause) => return Ok(false),
                 Step::Stopped(cause) => {
                     return Err(bug_fault(format!("the engine stopped: {cause:?}")));
                 }
@@ -2084,7 +2127,7 @@ impl Runner {
                 Step::Ran | Step::Drained(_) | Step::Crashed => {}
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn remote_read_faults(&self) -> u32 {
@@ -2096,28 +2139,6 @@ impl Runner {
             .filter(|(op, _, _)| *op == lsr_core::StoreOp::Read)
             .fold(0_u32, |sum, (_, _, hits)| sum.saturating_add(*hits));
         object.saturating_add(self.http_read_faults())
-    }
-
-    /// The operator removes the other writer's newest file if it still holds
-    /// `bytes`, and restarts the engine.
-    fn remove_foreign(&mut self, key: lsr_core::FileKey, bytes: &[u8]) -> Result<(), Violation> {
-        let removed = self
-            .w
-            .remote_remove_if(key, bytes)
-            .map_err(|err| bug_fault(format!("removing the second writer's file failed: {err}")))?;
-        // A boot may have taken the file as history and built on it; the
-        // operator's removal then takes that transaction for good.
-        if removed {
-            self.w.lost.insert(key.range().max());
-            let index = self.w.foreign.len().saturating_sub(1);
-            self.w
-                .foreign_removed
-                .push((index, self.w.remote_recorder.len()));
-            self.w.acked.forget_from(key.range().max());
-        }
-        self.w.crash(CrashKind::Process);
-        self.crashed(CrashKind::Process);
-        Ok(())
     }
 
     /// Another application connection commits: its own pages, never growing the database, and
@@ -2207,6 +2228,16 @@ impl Runner {
         let done = match op {
             RemoteOp::PutUnrecognized => self.w.remote_put_unrecognized(),
             RemoteOp::PutOverBelowNewest => self.w.remote_put_over_below_newest(),
+            RemoteOp::GoStart => {
+                self.w
+                    .go_start()
+                    .map_err(|err| bug_fault(format!("the second writer could not list: {err}")))?;
+                self.report.reach.bump("remote.second_writer");
+                self.expect(StopCause::OtherWriter);
+                self.go_watch = self.actor.booted();
+                Ok(true)
+            }
+            RemoteOp::GoPut => self.w.go_put().map(|key| key.is_some()),
             RemoteOp::RemoveUnrecognized => {
                 let w = &self.w;
                 w.remote_level_zero().and_then(|files| {
@@ -2371,7 +2402,14 @@ impl Runner {
         self.marks.judged();
         let damaged = self.w.remote_faults.damaged();
         let now = self.now();
-        self.w.history.judge(&self.w.remote_raw, now, &damaged, ask)
+        let taint = self
+            .w
+            .taint
+            .span(&self.w.remote_recorder)
+            .map(|span| (&self.w.taint, span));
+        self.w
+            .history
+            .judge(&self.w.remote_raw, now, &damaged, ask, taint)
     }
 
     /// After a drain that finished: `Latest` is the local head, unless a bucket rollback
@@ -3020,7 +3058,7 @@ impl Runner {
             self.w.remote_recorder.counts(),
             spent,
             &self.w.lost,
-            &self.w.foreign_sizes,
+            &self.w.go.puts().collect::<Vec<_>>(),
         )?;
         self.idle()?;
         self.healthy_tail()?;
@@ -3268,6 +3306,11 @@ pub fn run_ops(seed: Seed, ops: &[Op], opts: &Opts) -> Result<RunReport, Failure
     runner.tally_stores();
     runner.tally_parts();
     runner.w.history.tally(&mut runner.report.reach);
+    runner.w.taint.tally(&mut runner.report.reach);
+    let go = &runner.w.go;
+    let reach = &mut runner.report.reach;
+    reach.add("second_writer.overwrote_own_id", go.overwrote_own_id);
+    reach.add("second_writer.compacted_mixed", go.compacted_mixed);
     runner.report.app_checkpoints = runner.app_seen();
     runner.report.app_autocheckpoints = runner.w.sqlite.app_autocheckpoints();
     if opts.record {

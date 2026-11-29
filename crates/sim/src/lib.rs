@@ -35,6 +35,7 @@ pub mod failstop;
 pub mod forcing;
 pub mod generate;
 pub mod go_judge;
+pub mod go_writer;
 pub mod history;
 pub mod ladder;
 pub mod marks;
@@ -57,6 +58,7 @@ pub mod sqlite;
 pub mod staging;
 pub mod store;
 pub mod structured;
+pub mod taint;
 #[cfg(test)]
 mod testkit;
 pub mod world;

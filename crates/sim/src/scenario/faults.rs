@@ -301,7 +301,10 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
             second_writer_between_whole_listings,
             super::foreign_file_while_down_stops,
         ],
-        FaultKind::OwnFileReplaced => &[go_puts_over_an_uploaded_file],
+        FaultKind::OwnFileReplaced => &[
+            go_puts_over_an_uploaded_file,
+            go_puts_another_state_under_an_id_this_engine_wrote,
+        ],
         FaultKind::RemoteRegressed => &[bucket_rolled_back, bucket_rolled_back_while_idle],
         FaultKind::StagedLost => &[staged_byte_flip_before_upload, meta_dir_deleted_mid_run],
         FaultKind::LocalDiskFull => &[disk_full_on_staging],
@@ -876,6 +879,31 @@ pub fn go_puts_over_an_uploaded_file() -> Scenario {
                 Op::Remote(RemoteOp::PutOverBelowNewest),
                 Op::ClockJump(40_000),
             ],
+            ticks(SETTLE),
+        ],
+        vec![Expect::Stopped(StopCause::OtherWriter)],
+    );
+    s.check = Some(quiet_after_stop);
+    s
+}
+
+/// Issue #346 as Go makes it: a Go replicator starts on the bucket and numbers its next file
+/// from the tip it lists; this engine then uploads two commits, the first under that id; Go
+/// puts its file under the same id, holding every page of the newest state, so the object
+/// has another length and another database than this engine's file at that id. No file stands
+/// past the engine's position. The engine's next whole listing must stop it for another
+/// writer, and the run judges that deadline at every tick (`Violation::OtherWriterMissed`).
+/// Before, nothing judged a key the engine had written and it went on.
+#[must_use]
+pub fn go_puts_another_state_under_an_id_this_engine_wrote() -> Scenario {
+    let mut s = build(
+        "go_puts_another_state_under_an_id_this_engine_wrote",
+        vec![
+            live(),
+            steady(1),
+            vec![Op::Remote(RemoteOp::GoStart)],
+            steady(2),
+            vec![Op::Remote(RemoteOp::GoPut), Op::ClockJump(40_000)],
             ticks(SETTLE),
         ],
         vec![Expect::Stopped(StopCause::OtherWriter)],

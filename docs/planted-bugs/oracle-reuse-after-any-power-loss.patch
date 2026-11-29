@@ -1,8 +1,8 @@
 diff --git a/crates/sim/src/oracle.rs b/crates/sim/src/oracle.rs
-index 62fb34d..c707ca0 100644
+index 47bb5c85f..324c97ac8 100644
 --- a/crates/sim/src/oracle.rs
 +++ b/crates/sim/src/oracle.rs
-@@ -488,7 +488,7 @@ fn covers(
+@@ -782,7 +782,7 @@ fn write_once(model: &Model, recorder: &RecorderLog, ground: Ground<'_>) -> Resu
  /// `first` to a power loss before then, so nothing still holds what the id first named. Any
  /// other reuse is the engine's.
  fn reusable(model: &Model, ground: Ground<'_>, txid: Txid, first: CommitId, at: usize) -> bool {
@@ -10,4 +10,4 @@ index 62fb34d..c707ca0 100644
 +    ground.lost.contains(&txid) || model.cut_by(first, at) || model.rewound()
  }
  
- /// The commit a file compacted through `txid` at recorder position `at`
+ /// A later transaction id never covers an earlier commit, among the ids
