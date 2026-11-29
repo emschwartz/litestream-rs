@@ -139,7 +139,7 @@ Workspace, lint set, CI, pinned Go binaries. Settle what the research left unver
 - Verify before use: a file's checksum, and its header level and TXID range against its key (level 9 must be a snapshot), are checked before any page from it is applied or merged. Go's follow path writes pages first and verifies after.
 - Compat harness, direction Go to Rust, across the matrix; golden fixtures from synthetic databases only.
 **Exit:** Rust restore is page-identical to Go restore for every matrix version at Latest, Txid and AsOf targets; a gap is reported as `Gap` in all three modes; decoders survive a 24-hour fuzz run; `verify` and a full Rust restore of a production-sized replica match a Go restore at the same TXID. Function-length checkpoint (decision D5): list every function with exactly one caller; if many exist only to satisfy the 70-line lint, raise the limit.
-**Value alone:** an independent verifier for existing Litestream backups (upstream restore defaults to no integrity check and exits 0 on corrupt output).
+**Value alone:** an independent verifier for existing Litestream backups (upstream restore exits 0 on a corrupt file; `lsr` verifies every file, and keeps Go's `-integrity-check none` default while the docs recommend `quick`, D323).
 
 ### Phase 2: writing (sans-IO core, simulator, compaction)
 - Core state machine: `recover`, sync planning from a `WalSource` (incremental from a cursor, the pages the database grew by that no scanned WAL frame holds (grown pages), from the database file, snapshot from page 1), checkpoint `decide()`, upload sequencing, level compaction, snapshot schedule, retention.
