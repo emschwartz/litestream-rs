@@ -1,0 +1,12 @@
+diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
+--- a/crates/sim/src/run.rs
++++ b/crates/sim/src/run.rs
+@@ -690,7 +690,7 @@
+         self.actor = Actor::new(ActorConfig {
+             responses: self.responses,
+             max_unreplicated_age: lsr_core::MaxUnreplicatedAge::DEFAULT,
+-            maintenance: self.maintenance.clone().with_retention(self.retention),
++            maintenance: base.maintenance.clone().with_retention(self.retention),
+             checkpoint: CheckpointConfig {
+                 truncate_pages: self.truncate_pages.or(base.checkpoint.truncate_pages),
+                 ..base.checkpoint

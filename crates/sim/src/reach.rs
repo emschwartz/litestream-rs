@@ -116,6 +116,12 @@ pub const REQUIRED: &[&str] = &[
     "gray.pause.fired",
     "gray.pause.past_a_day",
     "gray.latency.tenfold",
+    // Maintenance on a compressed ladder (docs/decisions/D326.md): the run's compactions, up to
+    // level 3, and several retention passes happen inside the history, not behind a day's jump.
+    "ladder.runs",
+    "ladder.put.level.3",
+    "ladder.delete_calls",
+    "ladder.retention_lived",
     // The healthy tail judging commits on a store without conditional writes, where the engine
     // replaces and reports the cause as it goes on (a tail that ended on the report judged none).
     "liveness.judged.no_create_only",

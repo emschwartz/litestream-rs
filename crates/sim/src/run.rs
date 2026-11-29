@@ -43,8 +43,14 @@ use crate::world::{CrashPlan, StagedCopy, StagedEditError, TickEnd, World};
 
 /// Ticks a drain may take before it counts as stuck.
 const DRAIN_TICKS: u32 = 10_000;
-/// Ticks after a boot that may pass before the engine is idle.
+/// Ticks after a boot that may pass before the engine is idle, once its own wake-ups are
+/// counted ([`Runner::settle_ticks`]).
 const SETTLE_TICKS: u32 = 200;
+/// The longest a covered level-0 file can wait, once old enough, for the whole listing that
+/// deletes it: the engine lists the whole replica at least this often
+/// (`docs/decisions/D193.md`), and until then it checks retention every check interval
+/// without finding it deletable.
+const WHOLE_LISTING_MILLIS: u64 = 15 * 60 * 1_000;
 /// What a tick that reports Idle but asks for another at once costs in virtual
 /// time: the driver's loop is not free, and the retry waits it spins through
 /// last seconds (a retry wait answers `Idle` with `Next::Now`).
@@ -268,6 +274,8 @@ pub struct Opts {
     /// The replicator holds the application's writes under this fail-stop setting
     /// (`run/write_gate.rs`); `None`, the default, runs no write gate.
     pub write_gate: Option<lsr_core::IfReplicationStops>,
+    /// The maintenance schedule, when not Go's defaults ([`Weights::ladder`]).
+    pub ladder: Option<crate::ladder::Ladder>,
     /// Pinned Go restores a dump of the replica at the end of the run, and its pages are judged
     /// ([`crate::go_judge`]); `None`, the default, runs no process.
     pub go: Option<crate::go_judge::GoJudge>,
@@ -325,6 +333,10 @@ fn windows(maintenance: &Maintenance) -> Windows {
     }
 }
 
+/// Delete calls to the replica that make a run on a compressed ladder one that lived its
+/// retention: more than one pass, so the second works on what the first left.
+const LIVED_RETENTION_PASSES: u64 = 3;
+
 /// What one actor step came to.
 #[derive(PartialEq, Eq)]
 enum Step {
@@ -367,6 +379,9 @@ struct Runner {
     slice_bytes: Option<NonZeroU64>,
     // The prices each tick's I/O moves the clock by, when it does ([`Opts::cost`]).
     cost: Option<crate::cost::Profile>,
+    // The maintenance schedule every boot runs and the retention oracle judges against
+    // ([`Opts::ladder`]).
+    maintenance: Maintenance,
     // What this boot may still spend past a tick's bound (`crate::cost::Spare`).
     spare: crate::cost::Spare,
     // Each replica request's latency factor is drawn from this stream, when the run has a
@@ -552,6 +567,10 @@ impl Runner {
         runner.truncate_pages = opts.truncate_pages;
         runner.slice_bytes = opts.slice_bytes;
         runner.cost = opts.cost;
+        if let Some(ladder) = &opts.ladder {
+            runner.maintenance = ladder.maintenance().clone();
+            runner.report.reach.bump("ladder.runs");
+        }
         runner.latency = opts
             .latency_tail
             .then(|| SeededEntropy::new(seed.stream(43)));
@@ -590,6 +609,7 @@ impl Runner {
             truncate_pages: None,
             slice_bytes: None,
             cost: None,
+            maintenance: Maintenance::go_default(),
             spare: crate::cost::Spare::default(),
             latency: None,
             slow_staging: None,
@@ -677,7 +697,7 @@ impl Runner {
         self.actor = Actor::new(ActorConfig {
             responses: self.responses,
             max_unreplicated_age: lsr_core::MaxUnreplicatedAge::DEFAULT,
-            maintenance: base.maintenance.clone().with_retention(self.retention),
+            maintenance: self.maintenance.clone().with_retention(self.retention),
             checkpoint: CheckpointConfig {
                 truncate_pages: self.truncate_pages.or(base.checkpoint.truncate_pages),
                 ..base.checkpoint
@@ -2424,7 +2444,7 @@ impl Runner {
         let oracle = self
             .judges
             .oracle
-            .then(|| self.w.check(Some(windows(&actor_config().maintenance))));
+            .then(|| self.w.check(Some(windows(&self.maintenance))));
         let history = self.judge_history(crate::history::Ask {
             sweep: true,
             drained: false,
@@ -2790,7 +2810,8 @@ impl Runner {
         // for a part is part of the same sending (the store wakes a real driver when the part
         // lands), so it counts as a slice too (docs/decisions/D284.md).
         let (mut ticks, mut slices) = (0_u32, 0_u32);
-        while ticks < SETTLE_TICKS && slices < DRAIN_TICKS {
+        let settle_ticks = self.settle_ticks();
+        while ticks < settle_ticks && slices < DRAIN_TICKS {
             let spins = self.report.spins;
             let (step, stats) = self.step(None)?;
             if self.ends_idle(&step)? {
@@ -2825,6 +2846,23 @@ impl Runner {
             window.add(&stats);
         }
         window.check()
+    }
+
+    /// The ticks an idle engine may take to go quiet: [`SETTLE_TICKS`] and, while the schedule
+    /// has it check retention often, the checks it makes while level 0 ages and before the
+    /// whole listing that settles what the short ones could not
+    /// ([`WHOLE_LISTING_MILLIS`]). Go's defaults add 10.
+    fn settle_ticks(&self) -> u32 {
+        let every = self.maintenance.retention_check_every().millis().max(1);
+        let aging = match self.maintenance.l0_retention() {
+            lsr_core::L0Retention::After(window) => {
+                u64::try_from(window.as_millis()).unwrap_or(u64::MAX)
+            }
+            lsr_core::L0Retention::Keep => 0,
+        };
+        let wait = WHOLE_LISTING_MILLIS.saturating_add(aging);
+        let checks = u32::try_from(wait.div_ceil(every)).unwrap_or(u32::MAX);
+        SETTLE_TICKS.saturating_add(checks)
     }
 
     /// Whether a step ends the idle check: an expected stop, or a task the
@@ -3039,15 +3077,29 @@ impl Runner {
             "batch.staging_calls",
             u64::from(self.w.staging_faults.batched()),
         );
+        // Under a compressed ladder, the compactions and retention deletes a run lived
+        // (`crate::ladder`): the same events, counted again beside the run's own.
+        let laddered = reach.get("ladder.runs") > 0;
+        let mut deletes = 0_u64;
         for event in self.w.remote_recorder.events() {
             match event {
                 crate::RecorderEvent::Put { key, .. } => {
                     reach.bump(format!("put.level.{}", key.level().get()));
+                    if laddered {
+                        reach.bump(format!("ladder.put.level.{}", key.level().get()));
+                    }
                 }
                 crate::RecorderEvent::Delete { keys, .. } => {
                     reach.bump("delete.calls");
                     reach.add("delete.keys", u64::try_from(keys.len()).unwrap_or(u64::MAX));
+                    deletes = deletes.saturating_add(1);
                 }
+            }
+        }
+        if laddered {
+            reach.add("ladder.delete_calls", deletes);
+            if deletes >= LIVED_RETENTION_PASSES {
+                reach.bump("ladder.retention_lived");
             }
         }
         for (target, faults) in [
@@ -3152,6 +3204,7 @@ pub fn drawn_opts(weights: &Weights, opts: &Opts) -> Opts {
         remote_parts: weights.remote_parts,
         no_create_only: weights.no_create_only,
         latency_tail: weights.latency_tail,
+        ladder: weights.ladder.clone(),
         ..opts.clone()
     }
 }
