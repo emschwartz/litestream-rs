@@ -310,7 +310,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
         })),
         (UploadPlan::List, _) => list_step(state, staging, remote, newest_staged)
             .await
-            .map(|(listed, _)| Some(listed)),
+            .map(|(listed, _, _)| Some(listed)),
         (UploadPlan::Upload(_), Some(sending)) => {
             let stores = (staging, remote);
             put_step(state, stores, sending, newest_staged, (in_flight, budget)).await
@@ -334,14 +334,15 @@ pub(crate) fn inventory_fault<R: Role>(err: &InventoryError) -> Fault {
     }
 }
 
-/// The uploader's listing of every level, and what it showed of which levels 1 to 8 are
-/// empty (the boot keeps that for maintenance, `EmptyLevels`).
+/// The uploader's listing of every level, what it showed of which levels 1 to 8 are
+/// empty (the boot keeps that for maintenance, `EmptyLevels`), and the listing itself (the
+/// boot judges its staged copies against it, [`staged_replaced`]).
 pub(crate) async fn list_step<L: Role, S: Role>(
     state: UploadState,
     staging: &L,
     remote: &S,
     newest_staged: Option<Txid>,
-) -> Result<(Uploaded, EmptyLevels), UploadFailed> {
+) -> Result<(Uploaded, EmptyLevels, Inventory), UploadFailed> {
     let starts = Level::ALL.map(ListAt::first);
     let inventory = Inventory::load_from(remote, &starts)
         .await
@@ -375,7 +376,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
                 }
                 TailVerdict::Replace => tail.prev().max(confirmed),
                 TailVerdict::Diverged => {
-                    return Ok((diverged(tail), empty));
+                    return Ok((diverged(tail), empty, inventory));
                 }
             }
         }
@@ -387,6 +388,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
             did: Did::Listed { newest: known },
         },
         empty,
+        inventory,
     ))
 }
 
@@ -397,6 +399,49 @@ fn held_above(inventory: &Inventory, txid: Txid) -> bool {
         .files()
         .iter()
         .any(|info| info.key.level() != Level::ZERO && info.key.range().contains(txid))
+}
+
+/// The first level-0 key other than `judged` that `inventory` lists at another length than the
+/// staged copy under the same key: another writer put over a file this engine uploaded (Go's
+/// uploads replace without a condition). The boot treats it as it treats a newest key that
+/// diverged: refused unless a takeover record covers the replica, else the staged files from
+/// it on go and a snapshot follows above the replica, so a stop for another writer survives
+/// a restart while the staged copy stands (`docs/decisions/D321.md`). Lengths only, from
+/// one listing of staging: no file is read, and the replica is asked nothing more. The
+/// newest key is [`judge_tail`]'s, which reads it. Only a staging that holds the replica's
+/// newest level-0 key is judged: one that ends below it is behind the replica (a backup put
+/// back, another database's staging), whose lengths say nothing about another writer, and
+/// the boot's page size and identity checks judge it.
+pub(crate) async fn staged_replaced<L: Role>(
+    staging: &L,
+    inventory: &Inventory,
+) -> Result<Option<Txid>, Fault> {
+    let Some(judged) = inventory
+        .newest()
+        .filter(|newest| listed_size(inventory, *newest).is_some())
+    else {
+        return Ok(None);
+    };
+    let listed = inventory.level(Level::ZERO);
+    let staged = Inventory::load_from(staging, &[ListAt::first(Level::ZERO)])
+        .await
+        .map_err(|err| inventory_fault::<L>(&err))?;
+    let staged = staged.level(Level::ZERO);
+    if !staged
+        .iter()
+        .any(|file| file.key == FileKey::staged(judged))
+    {
+        return Ok(None);
+    }
+    Ok(staged
+        .iter()
+        .filter(|staged| staged.key.range().max() != judged)
+        .find(|staged| {
+            listed
+                .iter()
+                .any(|info| info.key == staged.key && info.size != staged.size)
+        })
+        .map(|staged| staged.key.range().min()))
 }
 
 /// The size a listing shows for the level-0 file of `txid`, when it shows one.
@@ -865,7 +910,7 @@ async fn taken<L: Role, S: Role>(
         return Ok(Some(already));
     }
     // The relist judges the refused key from a fresh listing and a byte compare.
-    let (listed, _) = list_step(list_first(state), staging, remote, newest_staged).await?;
+    let (listed, _, _) = list_step(list_first(state), staging, remote, newest_staged).await?;
     // The bucket just refused the key as taken, yet the listing ends below it: a listing that
     // hides the newest file. Taken as it stands, it would plan the same key again, and the
     // refusal, the read-back and the relist would repeat with no wait inside one tick (issue

@@ -1,0 +1,9 @@
+# A maintenance listing no longer judges the files this process put by their listed length, so
+# a file another writer put over (Go's unconditional put, issue #346) goes unseen while no
+# token or staged copy stands for it: a level-1 output, or a level-0 file whose staged copy
+# was pruned.
+name = "replaced-own-file-unseen"
+fix = "claude/other-writer-overwrite"
+package = "lsr-core"
+tests = ["actor::tests::second_writer::a_running_engine_stops_when_another_writer_puts_over_its_compaction_output"]
+unaided_miss = "The swarm draws no writer that puts over a key the engine wrote: the scenario op that does it is undrawn until the second-writer actor lands, and a core unit test sets the input directly."

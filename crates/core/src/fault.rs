@@ -87,6 +87,11 @@ pub enum Fault {
     RemoteCorrupt,
     /// The replica is ahead of this database mid-run: another writer.
     RemoteAheadOfLocal,
+    /// A level 0 to 8 file this process put is listed at another length: another writer put
+    /// over it. Go's uploads replace whatever the key holds, so one transaction then has two
+    /// contents in the bucket, and a compaction must not take the replaced file as this
+    /// engine's (`docs/decisions/D321.md`).
+    OwnFileReplaced,
     /// The replica's newest transaction went backwards mid-run.
     RemoteRegressed,
     /// A staged level-0 file is missing or fails verification. Staged files
@@ -596,6 +601,7 @@ impl Stall {
             | Fault::StoreRefused
             | Fault::RemoteCorrupt
             | Fault::RemoteAheadOfLocal
+            | Fault::OwnFileReplaced
             | Fault::RemoteRegressed
             | Fault::PageSizeChanged { .. }
             | Fault::WalCorruptBelowCommitted
@@ -899,7 +905,9 @@ pub const fn policy(fault: &Fault) -> Policy {
         Fault::StoreDenied(why) => Policy::Persistent(DegradedCause::StoreDenied(*why)),
         Fault::StoreRefused => Policy::Persistent(DegradedCause::StoreRefused),
         Fault::RemoteCorrupt => Policy::Persistent(DegradedCause::RemoteCorrupt),
-        Fault::RemoteAheadOfLocal => Policy::Persistent(DegradedCause::OtherWriter),
+        Fault::RemoteAheadOfLocal | Fault::OwnFileReplaced => {
+            Policy::Persistent(DegradedCause::OtherWriter)
+        }
         Fault::RemoteRegressed => Policy::Persistent(DegradedCause::RemoteRegressed),
         Fault::WalCorruptBelowCommitted => Policy::Persistent(DegradedCause::WalCorrupt),
         Fault::WalTruncatedBelowCommitted => Policy::Persistent(DegradedCause::WalTruncated),
@@ -1085,6 +1093,7 @@ impl Fault {
     pub(crate) fn from_compact(err: &CompactError) -> Self {
         match err {
             CompactError::InputVanished { .. } => Self::RemoteObjectMissing,
+            CompactError::InputReplaced { .. } => Self::OwnFileReplaced,
             CompactError::Source(err) | CompactError::Dest(err) => Self::from_remote(err),
             CompactError::Local(err) => Self::from_staging(err),
             CompactError::Input { .. } | CompactError::Encode(_) => Self::RemoteCorrupt,
@@ -1110,6 +1119,7 @@ impl Fault {
             | Self::StoreRefused
             | Self::RemoteCorrupt
             | Self::RemoteAheadOfLocal
+            | Self::OwnFileReplaced
             | Self::RemoteRegressed
             | Self::StagedLost
             | Self::LocalDiskFull

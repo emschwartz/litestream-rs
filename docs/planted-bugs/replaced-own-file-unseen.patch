@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/created_at.rs b/crates/core/src/created_at.rs
+--- a/crates/core/src/created_at.rs
++++ b/crates/core/src/created_at.rs
+@@ -108,7 +108,7 @@
+         files: impl IntoIterator<Item = &'a FileInfo>,
+     ) -> Option<(FileInfo, u64)> {
+         files.into_iter().find_map(|info| {
+-            if info.key.level().is_snapshot() {
++            if info.key.level().is_snapshot() || info.size > 0 {
+                 return None;
+             }
+             let known = self

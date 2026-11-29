@@ -97,6 +97,28 @@ impl Known {
         }
     }
 
+    /// The first of the listed `files` at level 0 to 8 that this process put under the same
+    /// key at another length, with the length its put was acknowledged at: another writer put
+    /// over it (`Fault::OwnFileReplaced`). A snapshot is not judged, since this engine replaces
+    /// its own snapshots. The same length with other bytes passes: a listing carries no
+    /// more, and reading every file back would cost a request per file Go does not make
+    /// (`docs/decisions/D321.md`).
+    pub(crate) fn replaced<'a>(
+        &self,
+        files: impl IntoIterator<Item = &'a FileInfo>,
+    ) -> Option<(FileInfo, u64)> {
+        files.into_iter().find_map(|info| {
+            if info.key.level().is_snapshot() {
+                return None;
+            }
+            let known = self
+                .levels
+                .get(&info.key.level())?
+                .get(&info.key.range().max())?;
+            (known.key == info.key && known.size != info.size).then_some((*info, known.size))
+        })
+    }
+
     /// Forgets the files among `keys`: they were deleted from the replica.
     pub(crate) fn deleted(&mut self, keys: &[FileKey]) {
         for key in keys {

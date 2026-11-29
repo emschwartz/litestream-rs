@@ -1,14 +1,16 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 3de7a1617..f2b217cbf 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -3407,6 +3407,9 @@ async fn boot_listing<L: Role, R: Role>(
-             empty,
-         )) => (state, Some(from), empty),
-         Ok((listed, empty)) => (listed.state, None, empty),
-+        Err(failed) if failed.fault == Fault::StoreDenied(Denied::Permission) => {
-+            (UploadState::ListFirst { confirmed: None }, None, Default::default())
-+        }
+@@ -3455,6 +3455,12 @@
+             inventory,
+         )) => (state, Some(from), empty, inventory),
+         Ok((listed, empty, inventory)) => (listed.state, None, empty, inventory),
++        Err(failed) if failed.fault == Fault::StoreDenied(Denied::Permission) => (
++            UploadState::ListFirst { confirmed: None },
++            None,
++            Default::default(),
++            Inventory::default(),
++        ),
          Err(failed) => return Err(failed.fault.into()),
      };
-     Ok(Listed {
+     // A key below the newest that another writer put over is judged as a newest key that

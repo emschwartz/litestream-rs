@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -430,7 +430,7 @@
+         .find(|staged| {
+             listed
+                 .iter()
+-                .any(|info| info.key == staged.key && info.size != staged.size)
++                .any(|info| info.key == staged.key && info.size != staged.size && false)
+         })
+         .map(|staged| staged.key.range().min()))
+ }

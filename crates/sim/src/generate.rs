@@ -480,6 +480,10 @@ pub enum RemoteOp {
     /// Another writer puts a level-0 file one transaction past the newest:
     /// the newest file's pages under the next transaction.
     PutUnrecognized,
+    /// A writer that puts without a condition (Go) writes its own file under the level-0 key
+    /// just below the newest, which this engine uploaded: the same transaction and state, one
+    /// page more, so the object's length is another. Only scenarios use it.
+    PutOverBelowNewest,
     /// The operator removes the newest level-0 file, which is what
     /// [`RemoteOp::PutUnrecognized`] put when it ran last.
     RemoveUnrecognized,

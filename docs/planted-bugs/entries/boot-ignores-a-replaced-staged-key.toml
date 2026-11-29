@@ -1,0 +1,8 @@
+# The boot judges only the replica's newest level-0 key against its staged copy, so a restart
+# after a stop for a file another writer put over below the newest takes that file as history
+# and goes on.
+name = "boot-ignores-a-replaced-staged-key"
+fix = "claude/other-writer-overwrite"
+package = "lsr-core"
+tests = ["actor::tests::second_writer::a_restart_keeps_the_stop_for_a_file_put_over_below_the_newest"]
+unaided_miss = "The swarm draws no writer that puts over a key the engine wrote: the scenario op that does it is undrawn until the second-writer actor lands, and a core unit test sets the input directly."

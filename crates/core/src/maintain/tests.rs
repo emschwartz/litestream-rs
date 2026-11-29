@@ -1985,11 +1985,14 @@ fn a_staged_copy_that_changed_since_it_was_sent_is_not_compacted_from() {
     assert_eq!(whole(&replica, &job.output_key()), level_one_of_three());
 }
 
-/// A replica object of another length than the file this process sent is not that file
-/// (another hand wrote the key since): the listing shows it, and level 1 is built from
-/// what the replica holds, not from the staged copy.
+/// A replica object of another length than the file this process sent is not that file:
+/// another writer put over the key since (Go's uploads replace without a condition, issue
+/// #346). Neither copy goes into level 1, the replica's bytes being another history's: the
+/// compaction fails as another writer's, nothing is written, and the replaced key is named.
+/// Before, level 1 was built from the replica's object, and the other writer's file became
+/// part of this engine's history.
 #[test]
-fn a_replica_object_of_another_size_than_was_sent_is_read_from_the_replica() {
+fn a_replica_object_of_another_size_than_was_sent_is_another_writers() {
     let (local, replica) = (MemStore::new(), MemStore::new());
     three_l0(&local, &replica);
     let sent = sent_of(&local, &[1, 2, 3]);
@@ -2014,8 +2017,21 @@ fn a_replica_object_of_another_size_than_was_sent_is_read_from_the_replica() {
         &sent,
         WriteMode::New,
     ));
-    assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
-    assert_ne!(whole(&replica, &job.output_key()), level_one_of_three());
+    let replaced = |err: &MaintainError| {
+        matches!(
+            err,
+            MaintainError::Compact(CompactError::InputReplaced { key: k, put, listed })
+                if *k == key(0, 3, 3)
+                    && *put == u64::try_from(whole(&local, &key(0, 3, 3)).len()).unwrap()
+                    && *listed == u64::try_from(longer.len()).unwrap()
+        )
+    };
+    assert!(
+        matches!(&out, Outcome::Failed(err) if replaced(err)),
+        "{out:?}"
+    );
+    assert_eq!(failed_fault(&out), Fault::OwnFileReplaced);
+    assert!(listed(&replica, 1).is_empty(), "no output was written");
 }
 
 #[test]
