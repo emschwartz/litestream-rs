@@ -6,4 +6,4 @@ package = "lsr-sim"
 test_bin = "sim"
 patch = "stall-never-reported-sim"
 tests = ["permanent_tail::a_store_that_stays_down_is_reported_stalled"]
-unaided_miss = "PLACEHOLDER"
+unaided = 50
