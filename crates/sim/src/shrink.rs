@@ -506,6 +506,8 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
         judges,
         sqlite: _,
         write_gate: _,
+        // A replay is a short explicit scenario; Go's verdict on its end is the nightly's.
+        go: _,
     } = opts;
     let mut out = Vec::new();
     for (name, on) in [
