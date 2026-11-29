@@ -673,6 +673,10 @@ pub struct Weights {
     /// the draws are the same at any scale. 1 in every mix; [`Weights::with_large_sizes`] sets
     /// the large profile's (`docs/decisions/D277.md`).
     pub size_scale: u8,
+    /// The maintenance schedule the run's engine follows and its retention oracle judges
+    /// against, when not Go's defaults (`crate::ladder`). Not an operation, for the same
+    /// reason as `block_crash_law`; drawn last in the swarm mix, in two seeds of three.
+    pub ladder: Option<crate::ladder::Ladder>,
 }
 
 /// What the application does when it comes back after a restart, before the engine has looked
@@ -769,6 +773,7 @@ impl Default for Weights {
             gray: 0,
             latency_tail: false,
             size_scale: 1,
+            ladder: None,
         }
     }
 }
@@ -914,6 +919,7 @@ impl Weights {
             gray: 0,
             latency_tail: false,
             size_scale: 1,
+            ladder: None,
         };
         // Each draw comes after the last, so every earlier one keeps its value.
         mix.second_writer = weight(false);
@@ -981,6 +987,13 @@ impl Weights {
             u32::try_from(below(&entropy, 30).saturating_add(1)).unwrap_or(1)
         };
         mix.latency_tail = below(&entropy, 2) == 0;
+        // Go's defaults in a third of the swarm; in the rest a ladder compressed so that
+        // compactions, snapshots and retention come due inside the history.
+        mix.ladder = if below(&entropy, 3) == 0 {
+            None
+        } else {
+            crate::ladder::Ladder::drawn(&entropy)
+        };
         mix
     }
 

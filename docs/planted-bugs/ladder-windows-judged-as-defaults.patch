@@ -1,0 +1,12 @@
+diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
+--- a/crates/sim/src/run.rs
++++ b/crates/sim/src/run.rs
+@@ -2426,7 +2426,7 @@
+         let oracle = self
+             .judges
+             .oracle
+-            .then(|| self.w.check(Some(windows(&self.maintenance))));
++            .then(|| self.w.check(Some(windows(&actor_config().maintenance))));
+         let history = self.judge_history(crate::history::Ask {
+             sweep: true,
+             drained: false,

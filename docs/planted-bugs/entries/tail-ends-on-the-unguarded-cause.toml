@@ -1,0 +1,9 @@
+# The healthy tail ended unjudged at the engine's report that the store has no conditional
+# writes, though the engine replaces and goes on uploading (D79): no commit of the tail was held
+# to reach the replica in those runs (crates/sim/src/run/tail.rs).
+name = "tail-ends-on-the-unguarded-cause"
+fix = "claude/sim-tail-judges"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["liveness::the_tail_judges_commits_on_a_store_without_conditional_writes"]
+unaided_miss = "The swarm passes a blind tail; only the named test's floor on liveness.judged.no_create_only, or the required mark over many seeds, fails it."

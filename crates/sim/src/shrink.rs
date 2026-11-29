@@ -506,6 +506,7 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
         judges,
         sqlite: _,
         write_gate: _,
+        ladder,
         // A replay is a short explicit scenario; Go's verdict on its end is the nightly's.
         go: _,
     } = opts;
@@ -551,6 +552,12 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
         out.push(format!(
             "remote_parts: lsr_sim::remote::Parts::new({}, {})",
             parts.part, parts.lanes
+        ));
+    }
+    if let Some(ladder) = ladder {
+        out.push(format!(
+            "ladder: Some({}.expect(\"a drawn ladder\"))",
+            ladder.source()
         ));
     }
     if *judges != crate::run::Judges::default() {

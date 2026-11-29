@@ -1,0 +1,8 @@
+# The retention oracle judges a run on a compressed ladder against Go default windows, not the
+# ladder own (crates/sim/src/run.rs).
+name = "ladder-windows-judged-as-defaults"
+fix = "claude/sim-lived-time"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["ladder::a_compressed_ladder_lives_its_retention_in_seven_minutes"]
+unaided_miss = "A retention oracle judging a compressed ladder against Go windows is satisfied by deletes later than they were due; only a named scenario with deletes inside the history shows it."
