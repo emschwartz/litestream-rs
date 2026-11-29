@@ -34,10 +34,69 @@ const STEPS: u32 = 300;
 /// The large profile's step count (`docs/decisions/D277.md`).
 const LONG_STEPS: u32 = 5_000;
 
-/// The replay line of a soak run: the soak sets the nightly's laws, so its replay must too.
+/// The replay line of a soak run: the soak runs the swarm mix with the nightly's laws, and replay
+/// runs `Weights::mixed` unless told otherwise, so its replay must say both.
 fn replay(seed: Seed, steps: u32) -> String {
-    format!("LSR_SIM_NIGHTLY_LAWS=1 {}", replay_line(seed, Some(steps)))
+    format!(
+        "LSR_SIM_SWARM=1 LSR_SIM_NIGHTLY_LAWS=1 {}",
+        replay_line(seed, Some(steps))
+    )
 }
+
+/// The commit under test (`LSR_SIM_COMMIT`): a seed replays only at its commit.
+fn commit() -> String {
+    std::env::var("LSR_SIM_COMMIT").unwrap_or_default()
+}
+
+/// The seeds a soak ran: where it started, the last it ran, the step between them (a shard's
+/// seed count) and how many ran.
+struct Span {
+    first: Seed,
+    last: Option<Seed>,
+    stride: u64,
+    ran: u64,
+}
+
+impl Span {
+    /// The soak's record line (docs: simulation-testing skill, the record line): the commit and the
+    /// generator's tree (`LSR_SIM_TREE`, the whole sim crate's hash), the mix, the seeds and steps.
+    fn line(&self, mix: &str, steps: u32) -> String {
+        format!(
+            "soak @{} (sim tree {}), {} seeds x {steps} steps, mix: {mix}, seeds 0x{} to {} stride {}",
+            commit(),
+            std::env::var("LSR_SIM_TREE").unwrap_or_default(),
+            self.ran,
+            self.first,
+            self.last
+                .map_or_else(|| "none".to_owned(), |seed| format!("0x{seed}")),
+            self.stride,
+        )
+    }
+
+    /// Prints the record line and appends it to the job summary when CI gives one.
+    fn announce(&self, mix: &str, steps: u32, gate: Option<&lsr_sim::marks::Gate>) {
+        use std::io::Write;
+        let line = self.line(mix, steps);
+        let verdict = gate.map_or(String::new(), |gate| {
+            format!(
+                ", marks gate {}",
+                if gate.passed() { "passed" } else { "FAILED" }
+            )
+        });
+        println!("{line}{verdict}");
+        if let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY")
+            && let Ok(mut summary) = std::fs::OpenOptions::new().append(true).open(path)
+        {
+            writeln!(summary, "{line}{verdict}\n").expect("the job summary is writable");
+        }
+    }
+}
+
+/// The mix of the rotating set, as the record line and the reach file name it.
+const MIX: &str = "swarm + nightly laws";
+
+/// The mix of the large profile.
+const LONG_MIX: &str = "swarm + nightly laws + large sizes";
 
 /// The base seed: `LSR_SIM_DAY` (a UTC date, `YYYYMMDD`) names a night's
 /// range, else `LSR_SIM_BASE_SEED` is the seed itself.
@@ -65,8 +124,14 @@ fn rotating_seeds() {
         .expect("LSR_SIM_SECONDS is a number");
     let until = Instant::now() + Duration::from_secs(seconds);
     let mut failed = Vec::new();
-    let mut ran = 0_u64;
+    let mut span = Span {
+        first: Seed::new(base),
+        last: None,
+        stride: 1,
+        ran: 0,
+    };
     let mut reach = Reach::default();
+    println!("{}", span.line(MIX, STEPS));
     // The marks a thousand random seeds do not reliably reach, from short explicit histories.
     let mut unreached = Vec::new();
     for scenario in coverage() {
@@ -84,7 +149,7 @@ fn rotating_seeds() {
         }
         let seed = Seed::new(n);
         println!("{}", replay(seed, STEPS));
-        let weights = Weights::mixed(seed).with_nightly_laws(seed);
+        let weights = Weights::swarm(seed).with_nightly_laws(seed);
         let outcome = run(seed, STEPS, &weights);
         if let Ok(report) = &outcome {
             reach.merge(&report.reach);
@@ -93,12 +158,17 @@ fn rotating_seeds() {
             println!("{failure}");
             failed.push(failure);
         }
-        ran += 1;
+        span.last = Some(seed);
+        span.ran += 1;
     }
-    println!("ran {ran} seeds from {base}, {} failed", failed.len());
+    println!(
+        "ran {} seeds from {base}, {} failed",
+        span.ran,
+        failed.len()
+    );
     // Last, so the failures are the end of a log that named every seed.
     for failure in &failed {
-        println!("FAILED {failure}");
+        println!("FAILED @{} {failure}", commit());
     }
     let lines: Vec<String> = failed
         .iter()
@@ -108,7 +178,8 @@ fn rotating_seeds() {
     println!("gate zeros: {:?}", gate.zeros);
     println!("gate stale exemptions: {:?}", gate.stale);
     println!("gate undrawn classes drawn: {:?}", gate.drawn_undrawn);
-    write_reach("live", STEPS, base, ran, &reach, Some(&gate));
+    span.announce(MIX, STEPS, Some(&gate));
+    write_reach("live", MIX, STEPS, &span, &reach, Some(&gate));
     assert!(failed.is_empty(), "failing seeds:\n{}", lines.join("\n"));
     assert!(
         unreached.is_empty(),
@@ -150,15 +221,21 @@ fn long_seeds() {
         .expect("LSR_SIM_SECONDS is a number");
     let until = Instant::now() + Duration::from_secs(seconds);
     let mut failed = Vec::new();
-    let mut ran = 0_u64;
+    let mut span = Span {
+        first: shard.seeds(base).next().unwrap_or_else(|| Seed::new(base)),
+        last: None,
+        stride: shard.count(),
+        ran: 0,
+    };
     let mut reach = Reach::default();
+    println!("{}", span.line(LONG_MIX, LONG_STEPS));
     for seed in shard.seeds(base) {
         if Instant::now() >= until {
             break;
         }
         println!("{}", replay_long(seed));
         let started = Instant::now();
-        let weights = Weights::mixed(seed)
+        let weights = Weights::swarm(seed)
             .with_nightly_laws(seed)
             .with_large_sizes();
         match run(seed, LONG_STEPS, &weights) {
@@ -169,31 +246,35 @@ fn long_seeds() {
             }
         }
         println!("took {:.1} s", started.elapsed().as_secs_f64());
-        ran += 1;
+        span.last = Some(seed);
+        span.ran += 1;
     }
     println!(
-        "ran {ran} seeds of {shard:?} from {base}, {} failed",
+        "ran {} seeds of {shard:?} from {base}, {} failed",
+        span.ran,
         failed.len()
     );
     for failure in &failed {
-        println!("FAILED {failure}");
+        println!("FAILED @{} {failure}", commit());
     }
     let lines: Vec<String> = failed
         .iter()
         .map(|failure| replay_long(failure.seed))
         .collect();
-    write_reach("live-large", LONG_STEPS, base, ran, &reach, None);
+    span.announce(LONG_MIX, LONG_STEPS, None);
+    write_reach("live-large", LONG_MIX, LONG_STEPS, &span, &reach, None);
     assert!(failed.is_empty(), "failing seeds:\n{}", lines.join("\n"));
 }
 
 /// Writes the summed reach where `LSR_SIM_REACH_OUT` names: the commit
-/// (`LSR_SIM_COMMIT`), the profile, the seeds run and every key, so nights can be
-/// compared; with the gate's verdict when the soak has one.
+/// (`LSR_SIM_COMMIT`), the sim crate's tree hash (`LSR_SIM_TREE`), the mix, the seeds run and
+/// every key, so nights can be compared: two nights sample one distribution only when the tree
+/// hash and the mix match. With the gate's verdict when the soak has one.
 fn write_reach(
     profile: &str,
+    mix: &str,
     steps: u32,
-    base: u64,
-    ran: u64,
+    span: &Span,
     reach: &Reach,
     gate: Option<&lsr_sim::marks::Gate>,
 ) {
@@ -211,12 +292,16 @@ fn write_reach(
         .map(|(key, n)| (key.clone(), reach.get(&key).max(n).into()))
         .collect();
     let out = serde_json::json!({
-        "commit": std::env::var("LSR_SIM_COMMIT").unwrap_or_default(),
-        "generator": profile,
+        "commit": commit(),
+        "sim_tree": std::env::var("LSR_SIM_TREE").unwrap_or_default(),
+        "profile": profile,
+        "mix": mix,
         "steps": steps,
-        "base_seed": base,
+        "first_seed": format!("0x{}", span.first),
+        "last_seed": span.last.map(|seed| format!("0x{seed}")),
+        "stride": span.stride,
         "shard": std::env::var("LSR_SIM_SHARD").unwrap_or_default(),
-        "seeds_run": ran,
+        "seeds_run": span.ran,
         "gate": gate.map(|gate| serde_json::json!({
             "passed": gate.passed(),
             "zeros": gate.zeros,
