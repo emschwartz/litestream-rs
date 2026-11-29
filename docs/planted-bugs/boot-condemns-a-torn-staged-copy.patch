@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -445,7 +445,7 @@
+         // A staged copy that does not verify was torn on the local disk: like a torn newest
+         // copy (`judge_tail`), it says nothing about the replica's object. Only a whole copy
+         // at another length shows another writer's put.
+-        if staged_verified(staging, &staged.key).await?.is_some() {
++        if staged_verified(staging, &staged.key).await?.is_some() || true {
+             return Ok(Some(staged.key.range().min()));
+         }
+     }

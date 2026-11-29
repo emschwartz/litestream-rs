@@ -480,6 +480,34 @@ fn a_restart_keeps_the_stop_for_a_file_put_over_below_the_newest() {
     );
 }
 
+/// A staged copy below the newest that is torn (cut short on the local disk) differs in length
+/// from the replica's object, but says nothing about the replica: the boot reads it, finds it
+/// does not verify, and goes on, as it does for a torn newest staged copy. The defect: the boot
+/// judged lengths alone, so local damage to an old staged file read as another writer's put and
+/// stopped the engine.
+#[test]
+fn a_restart_past_a_torn_staged_copy_below_the_newest_is_not_another_writer() {
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    rig.commit(2);
+    rig.settle(&mut actor, T0 + 10);
+    let below = FileKey::staged(actor.engine.upload.confirmed().unwrap());
+    rig.commit(3);
+    rig.settle(&mut actor, T0 + 11);
+    let mut torn = read_whole(&rig.staging.inner, &below);
+    assert!(!torn.is_empty(), "the staged copy is still there");
+    torn.truncate(torn.len() / 2);
+    put_whole(&rig.staging.inner, &below, &torn);
+    let mut restarted = go_like_actor();
+    let seen = rig.follow(&mut restarted, T0 + 12, 20);
+    assert!(
+        !seen.iter().any(|t| matches!(t, Tick::Stopped(_))),
+        "{seen:?}"
+    );
+    assert_eq!(restarted.refused_through(), None);
+}
+
 fn puts(seen: &[Tick]) -> Vec<FileKey> {
     seen.iter()
         .filter_map(|tick| match event(tick) {
