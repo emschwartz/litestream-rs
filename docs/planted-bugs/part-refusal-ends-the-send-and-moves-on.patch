@@ -1,0 +1,21 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index 935cb39ce..ec60ee94c 100644
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -872,7 +872,15 @@ fn settle_put(
+         Ok(info) => Ok(put_done(key, info)),
+         // A rejected write deletes nothing: the refusal says nothing about what the key holds
+         // (module doc), and the retry writes it again either way.
+-        Err(PutError::Before(fault) | PutError::Rejected(fault)) => Err(fail(state, fault)),
++        Err(PutError::Before(fault) | PutError::Rejected(fault)) => {
++            if matches!(fault, Fault::StoreDenied(_)) {
++                return Ok(Uploaded {
++                    state: UploadState::At(Some(key.range().max())),
++                    did: Did::Nothing,
++                });
++            }
++            Err(fail(state, fault))
++        }
+         Err(PutError::Commit(fault)) => Err(fail(list_first(state), fault)),
+         // Only a `New` write is refused; a refused `Replace` is a store that
+         // broke its contract, and a listing finds out what it holds.
