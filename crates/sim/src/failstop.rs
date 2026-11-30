@@ -187,9 +187,15 @@ impl FailStopJudge {
 
     /// A restore of the replica's `Latest` is the model's newest image, `newest`. Ignored while
     /// an upload's answer is in doubt, and while that image is not one commit's alone.
-    pub fn caught_up(&mut self, newest: lsr_history::Digest) {
+    ///
+    /// Not while the engine has something owed (`owed`): a snapshot for a finding of commits
+    /// ([`finds_commits`]), or a staged file the replica lacks. The replica's image can equal
+    /// the database's while the engine cannot tell whether those hold commits (a power loss took
+    /// the commits of a staged file out of the database, so both images lack them), and its
+    /// clock rightly runs until they land. An equal image does not say the engine owes nothing.
+    pub fn caught_up(&mut self, newest: lsr_history::Digest, owed: bool) {
         let alone = self.images.iter().filter(|image| **image == newest).count() <= 1;
-        if !self.doubt && alone {
+        if !self.doubt && alone && !owed {
             self.since = None;
             self.images.clear();
             self.cleared = Some(0);
@@ -401,6 +407,27 @@ impl FailStopJudge {
     }
 }
 
+/// Whether a snapshot the engine owes for `cause` is for a finding of commits the staged files
+/// lack (the database's first copy, a replica ahead or behind, a rewind, staged files deleted), as
+/// against a doubt about continuity alone, which says nothing about commits.
+#[must_use]
+pub const fn finds_commits(cause: lsr_core::SnapshotCause) -> bool {
+    use lsr_core::SnapshotCause as C;
+    match cause {
+        C::FirstSync
+        | C::BehindRemote { .. }
+        | C::LocalRewound { .. }
+        | C::StagedUnverified { .. }
+        | C::AheadOfReplica { .. } => true,
+        C::OperatorRequested
+        | C::GenerationChanged
+        | C::WalMissing
+        | C::PrevFrameMismatch
+        | C::LastPageMismatch
+        | C::NewestStagedFileUnreadable => false,
+    }
+}
+
 /// Whether a degraded task's failure can keep a commit off the replica.
 #[must_use]
 pub const fn data_path(task: Task) -> bool {
@@ -571,7 +598,7 @@ mod tests {
         judge
             .judge(age_trip(0), tick(700_000, true), BOUND, true, true)
             .unwrap();
-        judge.caught_up(lsr_history::Digest::genesis());
+        judge.caught_up(lsr_history::Digest::genesis(), false);
         for _ in 0..=CLEAR_TICKS {
             judge.saw(tick(700_000, false));
             judge.engine_clock(Some(ts(0)));
@@ -592,12 +619,26 @@ mod tests {
     fn caught_up() -> FailStopJudge {
         let image = lsr_history::Digest::genesis();
         let mut judge = FailStopJudge::starting(ts(0), image);
-        judge.caught_up(image);
+        judge.caught_up(image, false);
         judge
     }
 
     fn age_trip(since: i64) -> Option<Trip> {
         Some(Trip::UnreplicatedTooLong { since: ts(since) })
+    }
+
+    /// An equal image does not clear the judge while a snapshot for a finding of commits is owed.
+    #[test]
+    fn an_equal_image_clears_nothing_while_a_snapshot_is_owed_for_commits() {
+        let image = lsr_history::Digest::genesis();
+        let mut owed = FailStopJudge::starting(ts(0), image);
+        owed.caught_up(image, true);
+        assert!(owed.behind(), "a snapshot owed holds the judge behind");
+        let mut free = FailStopJudge::starting(ts(0), image);
+        free.caught_up(image, false);
+        assert!(!free.behind());
+        assert!(finds_commits(lsr_core::SnapshotCause::FirstSync));
+        assert!(!finds_commits(lsr_core::SnapshotCause::WalMissing));
     }
 
     /// Committed frames the engine never read, with nothing staged waiting: excused, counted.
