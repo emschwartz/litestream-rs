@@ -56,6 +56,8 @@ mod parts;
 #[cfg(test)]
 mod permanent_tail;
 #[cfg(test)]
+mod remote_corrupt;
+#[cfg(test)]
 mod remote_s3;
 #[cfg(test)]
 mod replay;
