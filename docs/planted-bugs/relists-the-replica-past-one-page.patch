@@ -1,0 +1,15 @@
+diff --git a/crates/core/src/inventory.rs b/crates/core/src/inventory.rs
+index 85101e4ae..10135b7f7 100644
+--- a/crates/core/src/inventory.rs
++++ b/crates/core/src/inventory.rs
+@@ -382,6 +382,10 @@ impl Listing {
+                 rest.push(at);
+             }
+         }
++        if round.iter().any(|at| at.after.is_some()) {
++            let firsts: Vec<ListAt> = Level::ALL.into_iter().map(ListAt::first).collect();
++            drop(store.list_many(&firsts, SCAN_PAGE).await);
++        }
+         let pages = store.list_many(&round, SCAN_PAGE).await;
+         for (at, page) in round.iter().zip(pages) {
+             let page = page?;

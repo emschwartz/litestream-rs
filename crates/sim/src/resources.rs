@@ -39,11 +39,13 @@ pub const LIST_CALLS_PER_TICK: u64 = 30;
 
 /// Listing calls one tick may make, given per level the most files the replica held there at
 /// any point of the tick: each of the three passes of [`LIST_CALLS_PER_TICK`] lists a level in
-/// as many calls as it has pages of [`PageLimit::MAX`] keys, never fewer than one. A level of
-/// more than 1000 files (a long run's level 0) takes two (`docs/decisions/D360.md`).
+/// as many calls as it has pages, never fewer than one. A page is the engine's full-scan page,
+/// one key short of [`PageLimit::MAX`] (`lsr_core`'s inventory asks 999 so a store that proves
+/// "more follows" with one key past the page fills one request), so a level of 1000 files or
+/// more (a long run's level 0) takes two (`docs/decisions/D360.md`).
 #[must_use]
 pub fn list_calls(files_per_level: impl IntoIterator<Item = u64>) -> u64 {
-    let page = u64::from(PageLimit::MAX_RAW);
+    let page = u64::from(PageLimit::MAX_RAW.saturating_sub(1));
     files_per_level
         .into_iter()
         .fold(LIST_CALLS_PER_TICK, |sum, files| {
