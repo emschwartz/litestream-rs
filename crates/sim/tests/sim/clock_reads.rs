@@ -10,6 +10,10 @@
 //! the fixed tree. The run below is the shortest of them, seed 0x681, recorded as its operations
 //! so a later generator cannot lose it.
 
+use std::num::NonZeroU64;
+
+use lsr_sim::generate::Hold;
+use lsr_sim::remote::Parts;
 use lsr_sim::run::run_ops;
 use lsr_sim::{ClockLaw, Op, Opts, Seed};
 
@@ -105,4 +109,41 @@ fn a_commit_before_the_barrier_is_not_stamped_before_it() {
     if let Err(failure) = run_ops(Seed::new(0x552), &ops, &opts) {
         panic!("{}", failure.violation);
     }
+}
+
+/// Uploads refused while the app commits leave a backlog of small files that the S3 store sends
+/// in 64-byte parts on two lanes, and the store has no conditional writes, so the reboot before
+/// the healthy tail ends the idle check early with the backlog still staged. The tail's first
+/// commit waits behind it for about 180 ticks, most of them waiting for parts, and under the
+/// each-read law every tick's clock reads add 1 to 40 ms each. The lag bound priced the ticks'
+/// I/O and counted none of that: the commit took 8,623 ms against a bound of 8,583 (nightly
+/// soak seed 0x0000126d6974da11 failed the same way). The bound now counts what the law added,
+/// for the ticks the window is owed (docs/decisions/D362.md).
+#[test]
+fn a_backlog_sent_in_parts_reaches_the_replica_within_the_lag_bound() {
+    let ops = [
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 160,
+        },
+    ];
+    let opts = Opts {
+        clock_law: ClockLaw::EachRead,
+        remote_s3: true,
+        no_create_only: true,
+        remote_parts: Parts::new(64, 2),
+        slice_bytes: NonZeroU64::new(1024),
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{}", failure.violation));
+    assert!(
+        report.reach.get("parts.tick_waited") >= 100,
+        "the tail's commit waited behind a backlog sent in parts"
+    );
 }
