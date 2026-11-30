@@ -1327,7 +1327,10 @@ impl Runner {
         // A wait runs from the engine's own last reading, which under
         // `ClockLaw::EachRead` is later than the tick's first, and after a step
         // back may be ahead of the wall by half the step.
-        if self.slew.is_some_and(|(held, _)| self.now() > held) {
+        if self
+            .slew
+            .is_some_and(|(held, slack)| slew_over(held, slack, self.now()))
+        {
             self.slew = None;
         }
         let slack = self.slew.map_or(0, |(_, slack)| slack);
@@ -3221,6 +3224,18 @@ impl Runner {
         }
         self.tally_marks();
     }
+}
+
+/// Whether the engine's time has rejoined the wall clock after a step back that left it
+/// `slack` (half the step) ahead once the wall reached `held`, the latest reading from before
+/// the step. Engine time then closes the gap at half the wall's rate, so the lead is still
+/// `slack` as the wall passes `held` and is gone only after the wall has run another step
+/// (twice `slack`) past it (`lsr_core::actor::clock`).
+fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
+    let rejoins = held
+        .unix_millis()
+        .saturating_add(i64::try_from(slack.saturating_mul(2)).unwrap_or(i64::MAX));
+    now.unix_millis() > rejoins
 }
 
 /// Every retry wait is capped: a persistent fault's at [`MAX_BACKOFF`], a
