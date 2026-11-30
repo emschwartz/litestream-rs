@@ -232,11 +232,11 @@ fn a_compaction_and_a_snapshot_are_logged_as_go_logs_them() {
     let compacted = MaintainedEvent::Compacted(info(1, 2, 0x1a, 9693));
     assert_eq!(
         run(LogFormat::Text, compacted.clone()),
-        "time=1970-01-01T00:00:00.000Z level=INFO msg=\"compaction complete\" system=store db=app.db level=1 txid.min=0000000000000002 txid.max=000000000000001a size=9693\n"
+        "time=1970-01-01T00:00:00.000Z level=INFO msg=\"compaction complete\" system=store db=app.db ltx_level=1 txid.min=0000000000000002 txid.max=000000000000001a size=9693\n"
     );
     assert_eq!(
         run(LogFormat::Json, compacted),
-        "{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"INFO\",\"msg\":\"compaction complete\",\"system\":\"store\",\"db\":\"app.db\",\"level\":1,\"txid\":{\"min\":\"0000000000000002\",\"max\":\"000000000000001a\"},\"size\":9693}\n"
+        "{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"INFO\",\"msg\":\"compaction complete\",\"system\":\"store\",\"db\":\"app.db\",\"ltx_level\":1,\"txid\":{\"min\":\"0000000000000002\",\"max\":\"000000000000001a\"},\"size\":9693}\n"
     );
     let snapshot = MaintainedEvent::Snapshot(info(9, 1, 7, 28231));
     assert_eq!(
@@ -245,6 +245,39 @@ fn a_compaction_and_a_snapshot_are_logged_as_go_logs_them() {
     );
     // The other maintenance steps stay below info.
     assert_eq!(run(LogFormat::Text, MaintainedEvent::Deleted(3)), "");
+}
+
+/// No line repeats a key: a reader that keeps the last of two `level` keys reads a compaction's
+/// level as the line's severity. Go since 47fd85f names the compaction level `ltx_level` and the
+/// start line's configured level `log_level`. Every line written goes through this check
+/// (`Logger::log`), so a test that logs a repeated key fails.
+#[test]
+fn no_line_repeats_a_key() {
+    assert!(keys_unique(&[
+        ("system", "store".into()),
+        ("ltx_level", 1_u64.into()),
+        ("txid.min", "1".into()),
+        ("txid.max", "2".into()),
+        ("size", 3_u64.into()),
+    ]));
+    for repeated in [
+        vec![("level", Value::from(1_u64))],
+        vec![("time", Value::from("t"))],
+        vec![("msg", Value::from("m"))],
+        vec![("db", Value::from("a")), ("db", Value::from("b"))],
+        vec![("txid", Value::from("1")), ("txid.min", Value::from("1"))],
+        vec![
+            ("txid.min", Value::from("1")),
+            ("size", Value::from(1_u64)),
+            ("txid.max", Value::from("2")),
+        ],
+        vec![
+            ("txid.min", Value::from("1")),
+            ("txid.min", Value::from("2")),
+        ],
+    ] {
+        assert!(!keys_unique(&repeated), "{repeated:?}");
+    }
 }
 
 /// A group's keys (`txid.min`) are slog's text spelling; the JSON handler nests them.

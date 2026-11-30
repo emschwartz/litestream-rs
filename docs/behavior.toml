@@ -2253,12 +2253,12 @@ notes = "Go's version is its release tag, or `(development build)`"
 [[row]]
 table = "Config and startup"
 id = "CFG-50"
-circumstance = "A snapshot or a compaction finishes. Go logs `snapshot complete` (`txid`, `size`) or `compaction complete` (`level`, `txid.min`, `txid.max`, `size`) at info level, after `system=store db=<name>`, and a deploy script may grep for either"
-response = "the same message, level and attribute names, in the text and the JSON log formats (the JSON handler nests `txid` as a group). Go's reasons for a snapshot are the `reason` of a debug `sync` line and not messages; this daemon keeps its own `replica position recovered; snapshot required` and `snapshot required` lines (docs/differences-from-go.md)"
+circumstance = "A snapshot or a compaction finishes. Go logs `snapshot complete` (`txid`, `size`) or `compaction complete` (`ltx_level`, `txid.min`, `txid.max`, `size`; v0.5.18 and earlier write `level`, a second key beside the severity) at info level, after `system=store db=<name>`, and a deploy script may grep for either"
+response = "the same message, level and attribute names as Go since 47fd85f (`ltx_level`), in the text and the JSON log formats (the JSON handler nests `txid` as a group). No line repeats a key, `time`, `level` and `msg` included; the start line names the configured level `log_level`, as Go does since then. Go's reasons for a snapshot are the `reason` of a debug `sync` line and not messages; this daemon keeps its own `replica position recovered; snapshot required` and `snapshot required` lines (docs/differences-from-go.md)"
 signal = "an info log line"
-at_risk = "None. A script that greps Go's snapshot reasons finds nothing"
+at_risk = "None. A script that greps Go's snapshot reasons finds nothing, and one that reads `level` for v0.5.18's compaction level reads the severity"
 recovery = "n/a"
-detected_by = "sidecar::`logging::tests::a_compaction_and_a_snapshot_are_logged_as_go_logs_them`, sidecar::`logging::tests::json_nests_a_group_and_closes_it_before_the_next_key`, sidecar::`logging::tests::the_boot_lines_keep_their_wording`, cli::`crash_loop::a_crash_loop_with_writes_and_wal_restarts_stays_bounded`; plant::`maintenance-lines-not-go-s`"
+detected_by = "sidecar::`logging::tests::a_compaction_and_a_snapshot_are_logged_as_go_logs_them`, sidecar::`logging::tests::no_line_repeats_a_key`, sidecar::`logging::tests::json_nests_a_group_and_closes_it_before_the_next_key`, sidecar::`logging::tests::the_boot_lines_keep_their_wording`, cli::`crash_loop::a_crash_loop_with_writes_and_wal_restarts_stays_bounded`; plant::`maintenance-lines-not-go-s`"
 notes = "Go names the compaction of level 9 a snapshot; the level-9 files here are the same files"
 
 [[row]]
