@@ -58,6 +58,8 @@ mod marks;
 #[cfg(test)]
 mod needless_snapshot;
 #[cfg(test)]
+mod paged_boot;
+#[cfg(test)]
 mod parts;
 #[cfg(test)]
 mod permanent_tail;

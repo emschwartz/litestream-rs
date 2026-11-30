@@ -198,7 +198,7 @@ fn namespace(store: &FsStore<MemFs>) -> Result<Namespace, StoreError> {
         kind: std::io::ErrorKind::InvalidInput,
     })?;
     for level in Level::ALL {
-        for info in block_on(store.list(level, None, PageLimit::MAX))?.files {
+        for info in block_on(crate::store::list_whole(store, level))?.files {
             let mut bytes = Vec::new();
             loop {
                 let offset = u64::try_from(bytes.len()).unwrap_or(u64::MAX);

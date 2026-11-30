@@ -881,9 +881,9 @@ impl World {
     /// # Errors
     /// The store's error when it cannot list or delete.
     pub fn wipe_staging(&self) -> Result<(), StoreError> {
-        use lsr_core::{Level, ObjectStore, PageLimit};
+        use lsr_core::{Level, ObjectStore};
         for level in Level::ALL {
-            let listing = block_on(self.staging_raw.list(level, None, PageLimit::MAX))?;
+            let listing = block_on(crate::store::list_whole(&self.staging_raw, level))?;
             let keys: Vec<FileKey> = listing.files.iter().map(|f| f.key).collect();
             if !keys.is_empty() {
                 block_on(self.staging_raw.delete(&keys))?;
@@ -922,8 +922,8 @@ impl World {
     /// # Errors
     /// The store's error when it cannot list.
     pub fn newest_staged(&self) -> Result<Option<FileInfo>, StoreError> {
-        use lsr_core::{Level, ObjectStore, PageLimit};
-        let listing = block_on(self.staging_raw.list(Level::ZERO, None, PageLimit::MAX))?;
+        use lsr_core::Level;
+        let listing = block_on(crate::store::list_whole(&self.staging_raw, Level::ZERO))?;
         Ok(listing.files.last().copied())
     }
 
@@ -960,8 +960,8 @@ impl World {
     /// The level-0 files in staging; none when it cannot be listed.
     #[must_use]
     pub fn staged_level_zero(&self) -> Vec<FileKey> {
-        use lsr_core::{Level, ObjectStore, PageLimit};
-        block_on(self.staging_raw.list(Level::ZERO, None, PageLimit::MAX))
+        use lsr_core::Level;
+        block_on(crate::store::list_whole(&self.staging_raw, Level::ZERO))
             .map(|listing| listing.files.iter().map(|file| file.key).collect())
             .unwrap_or_default()
     }
@@ -973,7 +973,7 @@ impl World {
     /// with, so it counts it as a commit (`crate::failstop::FailStopJudge::unplaced`).
     #[must_use]
     pub fn unplaced_staged(&self, left: &[FileKey]) -> Option<Timestamp> {
-        use lsr_core::{Level, ObjectStore, PageLimit};
+        use lsr_core::Level;
         let header = |store: &dyn Fn(&FileKey) -> Result<Vec<u8>, StoreError>, key: &FileKey| {
             store(key).ok().and_then(|bytes| {
                 bytes
@@ -982,7 +982,7 @@ impl World {
             })
         };
         let tip = self.remote_newest()?;
-        let staged = block_on(self.staging_raw.list(Level::ZERO, None, PageLimit::MAX))
+        let staged = block_on(crate::store::list_whole(&self.staging_raw, Level::ZERO))
             .ok()?
             .files;
         let first = staged
@@ -993,7 +993,7 @@ impl World {
             return None;
         }
         let mine = header(&|key| read_all(&self.staging_raw, key), &first.key)?;
-        let theirs = block_on(self.remote_raw.list(Level::ZERO, None, PageLimit::MAX))
+        let theirs = block_on(crate::store::list_whole(&self.remote_raw, Level::ZERO))
             .ok()?
             .files
             .into_iter()
@@ -1009,10 +1009,10 @@ impl World {
     /// around the wrappers; `None` when the replica is empty or cannot list.
     #[must_use]
     pub fn remote_newest(&self) -> Option<u64> {
-        use lsr_core::{Level, ObjectStore, PageLimit};
+        use lsr_core::Level;
         Level::ALL
             .into_iter()
-            .filter_map(|level| block_on(self.remote_raw.list(level, None, PageLimit::MAX)).ok())
+            .filter_map(|level| block_on(crate::store::list_whole(&self.remote_raw, level)).ok())
             .flat_map(|listing| listing.files)
             .map(|file| file.key.range().max().get())
             .max()
@@ -1022,10 +1022,10 @@ impl World {
     /// of its whole state could read.
     #[must_use]
     pub fn remote_file_count(&self) -> u64 {
-        use lsr_core::{Level, ObjectStore, PageLimit};
+        use lsr_core::Level;
         Level::ALL
             .into_iter()
-            .filter_map(|level| block_on(self.remote_raw.list(level, None, PageLimit::MAX)).ok())
+            .filter_map(|level| block_on(crate::store::list_whole(&self.remote_raw, level)).ok())
             .map(|listing| u64::try_from(listing.files.len()).unwrap_or(u64::MAX))
             .fold(0, u64::saturating_add)
     }
@@ -1034,12 +1034,40 @@ impl World {
     /// restore to `txid` has a file to end on.
     #[must_use]
     pub fn remote_ends_at(&self, txid: u64) -> bool {
-        use lsr_core::{Level, ObjectStore, PageLimit};
+        use lsr_core::Level;
         Level::ALL
             .into_iter()
-            .filter_map(|level| block_on(self.remote_raw.list(level, None, PageLimit::MAX)).ok())
+            .filter_map(|level| block_on(crate::store::list_whole(&self.remote_raw, level)).ok())
             .flat_map(|listing| listing.files)
             .any(|file| file.key.range().max().get() == txid)
+    }
+
+    /// Per level, the most files the replica held there since remote recorder event `since`:
+    /// what it holds now plus what was deleted from it since, read around the wrappers. Files
+    /// put since only add to the count, so it is high, never low.
+    ///
+    /// # Errors
+    /// The store's error when it cannot list.
+    pub fn remote_level_peaks(&self, since: usize) -> Result<Vec<u64>, StoreError> {
+        use lsr_core::Level;
+        let events = self.remote_recorder.events();
+        let deleted: Vec<FileKey> = events
+            .iter()
+            .skip(since)
+            .flat_map(|event| match event {
+                crate::RecorderEvent::Delete { keys, .. } => keys.clone(),
+                crate::RecorderEvent::Put { .. } => Vec::new(),
+            })
+            .collect();
+        let mut peaks = Vec::new();
+        for level in Level::ALL {
+            let now = block_on(crate::store::list_whole(&self.remote_raw, level))?
+                .files
+                .len();
+            let gone = deleted.iter().filter(|key| key.level() == level).count();
+            peaks.push(u64::try_from(now.saturating_add(gone)).unwrap_or(u64::MAX));
+        }
+        Ok(peaks)
     }
 
     /// Every level-0 file on the replica, oldest first, read around the
@@ -1048,8 +1076,8 @@ impl World {
     /// # Errors
     /// The store's error when it cannot list.
     pub fn remote_level_zero(&self) -> Result<Vec<FileInfo>, StoreError> {
-        use lsr_core::{Level, ObjectStore, PageLimit};
-        let listing = block_on(self.remote_raw.list(Level::ZERO, None, PageLimit::MAX))?;
+        use lsr_core::Level;
+        let listing = block_on(crate::store::list_whole(&self.remote_raw, Level::ZERO))?;
         Ok(listing.files)
     }
 
@@ -1060,10 +1088,10 @@ impl World {
     /// # Errors
     /// The store's error when it cannot list or delete.
     pub fn remote_roll_back(&mut self) -> Result<Option<Txid>, StoreError> {
-        use lsr_core::{Level, ObjectStore, PageLimit};
+        use lsr_core::Level;
         let mut files = Vec::new();
         for level in Level::ALL {
-            files.extend(block_on(self.remote_raw.list(level, None, PageLimit::MAX))?.files);
+            files.extend(block_on(crate::store::list_whole(&self.remote_raw, level))?.files);
         }
         let Some(newest) = files.iter().map(|f| f.key.range().max()).max() else {
             return Ok(None);
@@ -1099,10 +1127,10 @@ impl World {
     /// # Errors
     /// The store's error when it cannot list.
     pub fn remote_drop_created_at(&mut self) -> Result<bool, StoreError> {
-        use lsr_core::{CreatedAtSource, Level, ObjectStore, PageLimit};
+        use lsr_core::{CreatedAtSource, Level};
         let mut files = Vec::new();
         for level in Level::ALL.into_iter().filter(|level| !level.is_snapshot()) {
-            files.extend(block_on(self.remote_raw.list(level, None, PageLimit::MAX))?.files);
+            files.extend(block_on(crate::store::list_whole(&self.remote_raw, level))?.files);
         }
         let newest = files
             .iter()
@@ -1351,10 +1379,10 @@ impl World {
     /// # Errors
     /// The store's error when it cannot list.
     pub fn staged_files(&self) -> Result<Vec<FileInfo>, StoreError> {
-        use lsr_core::{Level, ObjectStore, PageLimit};
+        use lsr_core::Level;
         let mut files = Vec::new();
         for level in Level::ALL {
-            files.extend(block_on(self.staging_raw.list(level, None, PageLimit::MAX))?.files);
+            files.extend(block_on(crate::store::list_whole(&self.staging_raw, level))?.files);
         }
         Ok(files)
     }
@@ -1367,9 +1395,9 @@ impl World {
     /// # Errors
     /// The store's error when it cannot list or read.
     pub fn newest_engine_staged(&self, since: usize) -> Result<Option<FileInfo>, StoreError> {
-        use lsr_core::{Level, ObjectStore, PageLimit};
+        use lsr_core::Level;
         let puts = self.engine_puts(since);
-        let listing = block_on(self.staging_raw.list(Level::ZERO, None, PageLimit::MAX))?;
+        let listing = block_on(crate::store::list_whole(&self.staging_raw, Level::ZERO))?;
         for info in listing.files.iter().rev() {
             let bytes = read_all(&self.staging_raw, &info.key)?;
             if puts.contains(&(info.key, crate::store::content_digest(&bytes))) {

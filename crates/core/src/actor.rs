@@ -1686,13 +1686,29 @@ impl Actor {
             Err(_) => env.wal.len().ok().flatten().map_or(0, WalFileLen::bytes),
         };
         let confirmed = self.engine.upload.confirmed();
-        let count = match env.staging.list(Level::ZERO, None, PageLimit::MAX).await {
-            Ok(listing) => listing
-                .files
-                .iter()
-                .filter(|info| Some(info.key.range().min()) > confirmed)
-                .count(),
-            Err(_) => {
+        // Every page: a long outage stages more files than one page lists, and the first page
+        // alone would count low.
+        let mut pages = crate::upload::StagedPages::from(None);
+        let mut listed = Some(0_usize);
+        loop {
+            match pages.next(env.staging).await {
+                Ok(Some(files)) => {
+                    let past = files
+                        .iter()
+                        .filter(|info| Some(info.key.range().min()) > confirmed)
+                        .count();
+                    listed = listed.map(|count| count.saturating_add(past));
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    listed = None;
+                    break;
+                }
+            }
+        }
+        let count = match listed {
+            Some(count) => count,
+            None => {
                 let staged = self.staged().map_or(0, Txid::get);
                 let confirmed = confirmed.map_or(0, Txid::get);
                 usize::try_from(staged.saturating_sub(confirmed)).unwrap_or(usize::MAX)
