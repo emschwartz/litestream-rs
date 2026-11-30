@@ -43,8 +43,10 @@
 //! **Reads of the replica that lie.** While `Hold::LyingReads` holds, every read the engine
 //! makes of the replica returns a flipped byte, so it cannot confirm that its newest upload
 //! landed: it dates that file from its stamp, and an age trip over a replica the simulator knows
-//! is whole is correct while the lie lasts. Only an age trip, only during the hold; the trip
-//! clears once reads are honest (a trip lingers for `CLEAR_TICKS` after the catch-up).
+//! is whole is correct while the lie lasts. Only an age trip. After the hold the belief stands
+//! until the engine confirms what the replica held on the lie's last tick, not until reads are
+//! honest: ticks that only retry or fail teach it nothing (`docs/decisions/D365.md`). So an age
+//! trip dated no later than that tick is excused, and counted on its own, until then.
 //!
 //! **A staged file an earlier life left that the boot cannot place.** A restart forgets which
 //! pending staged files hold no commit. The boot finds one again by comparing it with the staged
@@ -94,10 +96,15 @@ pub struct FailStopJudge {
     /// it cannot do while it still dates them, whatever the replica holds (the engine cannot
     /// tell a vacuum that rewrote identical pages from a lost commit).
     engine_since: Option<Timestamp>,
-    /// Whether the tick before the last one ran while every read of the replica lied.
-    lied_before: bool,
     /// Whether the last tick ran while every read of the replica lied.
     lied_last: bool,
+    /// The replica's newest transaction as the last tick under lying reads saw it, when the
+    /// engine had not confirmed it, and that tick's time; kept until the engine confirms it. A
+    /// boot under the lie finds the replica's newest file unreadable and takes the staged copy
+    /// as not uploaded, dated by its stamp: that belief stands until an honest upload step
+    /// confirms the file, not until the hold ends, and honest ticks that only retry, wait or
+    /// fail teach the engine nothing.
+    lie_hid: Option<(u64, Timestamp)>,
     /// The header stamp of a pending staged file an earlier life left that the boot cannot
     /// place against the replica (`Self::unplaced`).
     unplaced: Option<Timestamp>,
@@ -138,6 +145,8 @@ pub struct Excused {
     pub unread_wal: u64,
     /// While every read of the replica lied.
     pub lying_reads: u64,
+    /// On the clock's start lying reads left the engine, held since with no honest look.
+    pub lie_hid: u64,
     /// On a pending staged file an earlier life left that the boot could not place.
     pub unplaced_file: u64,
 }
@@ -237,7 +246,6 @@ impl FailStopJudge {
 
     /// Takes in what a tick showed.
     pub fn saw(&mut self, tick: TickSeen) {
-        self.lied_before = self.lied_last;
         self.lied_last = tick.reads_lying;
         self.cleared = self.cleared.map(|ticks| ticks.saturating_add(1));
         if tick.fault_fired || tick.reported_failure {
@@ -324,8 +332,12 @@ impl FailStopJudge {
                     self.excused.unread_wal = self.excused.unread_wal.saturating_add(1);
                     Ok(())
                 }
-                Err(_) if age_trip && (tick.reads_lying || self.dated_by_lying_reads()) => {
+                Err(_) if age_trip && tick.reads_lying => {
                     self.excused.lying_reads = self.excused.lying_reads.saturating_add(1);
+                    Ok(())
+                }
+                Err(_) if self.dated_by_lying_reads(trip) => {
+                    self.excused.lie_hid = self.excused.lie_hid.saturating_add(1);
                     Ok(())
                 }
                 Err(_) if self.unplaced_file(trip) => {
@@ -342,13 +354,15 @@ impl FailStopJudge {
         judged
     }
 
-    /// Whether the engine's clock was armed by what lying reads told it: the tick before ran with
-    /// every read lying, and the engine's clock starts earlier than the judge's own (the engine
-    /// dates a pending staged file from its stamp, which a restart keeps, when a listing hid the
-    /// replica's copy). The engine has had no honest read since to learn better.
-    fn dated_by_lying_reads(&self) -> bool {
-        self.lied_before
-            && matches!((self.engine_since, self.since), (Some(engine), Some((judge, _))) if engine < judge)
+    /// Whether `trip` is an age trip that files the lie hid from the engine can explain
+    /// (`Self::lie_hid`): the engine has not yet confirmed what the replica held when the lie
+    /// last held, and the clock's start is no later than that, so a staged file it still counts
+    /// as not uploaded can date it.
+    fn dated_by_lying_reads(&self, trip: Option<Trip>) -> bool {
+        matches!(
+            (trip, self.lie_hid),
+            (Some(Trip::UnreplicatedTooLong { since }), Some((_, lied))) if since <= lied
+        )
     }
 
     /// Whether `trip` is the age trip the judge accepted on the last tick, still over commits
@@ -366,6 +380,17 @@ impl FailStopJudge {
     /// Tells the judge where the engine's own clock starts after a tick, when it runs.
     pub const fn engine_clock(&mut self, since: Option<Timestamp>) {
         self.engine_since = since;
+    }
+
+    /// After a tick at `at`: the replica's newest transaction (`replica`, read only on a tick
+    /// whose reads lied) and the newest the engine has confirmed (`confirmed`).
+    pub fn confirmed(&mut self, replica: Option<u64>, confirmed: Option<u64>, at: Timestamp) {
+        let hid = if self.lied_last {
+            replica.map(|newest| (newest, at))
+        } else {
+            self.lie_hid
+        };
+        self.lie_hid = hid.filter(|(newest, _)| confirmed < Some(*newest));
     }
 
     fn judge_now(
@@ -751,6 +776,51 @@ mod tests {
                 .judge(age_trip(1_000), tick(700_000, false), BOUND, true, false)
                 .is_err()
         );
+    }
+
+    /// What a boot under lying reads could not confirm stands after the hold, on honest ticks
+    /// that only retry or fail: an age trip dated no later than the lie's last tick is excused
+    /// until the engine confirms the replica's newest transaction as of then. Once it has, or
+    /// for a start after the lie, the trip is judged as usual.
+    #[test]
+    fn a_trip_on_a_file_lying_reads_hid_stands_until_the_engine_confirms_it() {
+        let lied = |judge: &mut FailStopJudge| {
+            judge.saw(TickSeen {
+                reads_lying: true,
+                ..tick(2_000, false)
+            });
+            judge.confirmed(Some(5), Some(4), ts(2_000));
+        };
+        let mut judge = caught_up();
+        lied(&mut judge);
+        for at in [3_000, 700_000] {
+            judge.saw(tick(at, false));
+            judge.confirmed(None, Some(4), ts(at));
+        }
+        judge
+            .judge(age_trip(1_000), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().lie_hid, 1);
+
+        let mut after = caught_up();
+        lied(&mut after);
+        after.saw(tick(3_000, false));
+        after.confirmed(None, Some(4), ts(3_000));
+        let later = after.judge(age_trip(2_500), tick(700_000, false), BOUND, true, false);
+        assert!(
+            matches!(later, Err(Violation::FalseTrip { .. })),
+            "{later:?}"
+        );
+
+        let mut confirmed = caught_up();
+        lied(&mut confirmed);
+        confirmed.saw(tick(3_000, false));
+        confirmed.confirmed(None, Some(5), ts(3_000));
+        confirmed.saw(tick(700_000, false));
+        confirmed.confirmed(None, Some(4), ts(700_000));
+        let got = confirmed.judge(age_trip(1_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(got, Err(Violation::FalseTrip { .. })), "{got:?}");
+        assert_eq!(confirmed.excused(), Excused::default());
     }
 
     /// An age trip dated by a pending staged file an earlier life left that the boot could not

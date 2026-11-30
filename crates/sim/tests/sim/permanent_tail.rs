@@ -4,6 +4,7 @@
 
 use lsr_core::{Response, Responses};
 use lsr_sim::ladder::Ladder;
+use lsr_sim::remote::Parts;
 use lsr_sim::run::{Condition, Missed, run_ops};
 use lsr_sim::{Op, Opts, RunReport, Seed, Violation};
 
@@ -160,4 +161,30 @@ fn a_commit_under_failing_requests_publishes_on_a_clean_attempt() {
         published > 0,
         "no attempt with every request answered was judged"
     );
+}
+
+/// The same with the replica on the S3 store sending in parts: an attempt that lists and begins
+/// its put leaves the upload open past the tick for its parts' answers, and is judged where the
+/// put ends, not taken for one that ended on its listing (docs/decisions/D361.md). The judge must
+/// have seen a clean attempt left sending and one publish.
+#[test]
+fn a_clean_attempt_whose_put_waits_for_its_parts_is_judged_where_the_put_ends() {
+    let opts = Opts {
+        remote_s3: true,
+        remote_parts: Parts::new(64, 1),
+        ..Opts::default()
+    };
+    let (mut sending, mut published) = (0, 0);
+    for seed in 1..=2 {
+        let report = run(
+            &[Condition::RequestsFail(100), Condition::ReadersHeld],
+            seed,
+            opts.clone(),
+        )
+        .unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
+        sending += report.reach.get("liveness.clean_attempt_sending");
+        published += report.reach.get("liveness.clean_attempt_published");
+    }
+    assert!(sending > 0, "no clean attempt was left sending");
+    assert!(published > 0, "no clean attempt was judged to publish");
 }
