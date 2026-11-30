@@ -170,20 +170,25 @@ impl Runner {
     /// vacuum's, one inside a tick), dated at the start of the operation that made it: never
     /// later than the commit, so the age the judge measures is never short.
     pub(super) fn fail_stop_commits(&mut self) {
-        let commits = self.w.model.commits().len();
-        if commits == self.fail_stop_commits {
-            return;
-        }
-        self.fail_stop_commits = commits;
         let at = self.op_began;
-        let after = image_digest(&self.w.model.newest_image());
-        let before = std::mem::replace(&mut self.fail_stop_image, after);
-        self.fail_stop.committed(
-            at,
-            at.unix_millis().saturating_sub(self.jumped),
-            before,
-            after,
-        );
+        let new = self
+            .w
+            .model
+            .commits()
+            .get(self.fail_stop_commits..)
+            .unwrap_or_default();
+        // One at a time: a batch whose commits rewrite one image would count as a single change.
+        for commit in new {
+            let after = image_digest(&commit.image);
+            let before = std::mem::replace(&mut self.fail_stop_image, after);
+            self.fail_stop.committed(
+                at,
+                at.unix_millis().saturating_sub(self.jumped),
+                before,
+                after,
+            );
+        }
+        self.fail_stop_commits = self.w.model.commits().len();
     }
 
     /// The bound the engines of this run are built with.
