@@ -24,6 +24,8 @@ mod empty_replica_boot;
 #[cfg(test)]
 mod failstop;
 #[cfg(test)]
+mod failstop_rewound;
+#[cfg(test)]
 mod faults;
 mod final_retention;
 mod final_snapshot;

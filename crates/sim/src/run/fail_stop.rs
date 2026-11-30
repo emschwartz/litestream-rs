@@ -132,7 +132,12 @@ impl Runner {
             && got == want
             && !span.is_some_and(|span| span.holds(reached))
         {
-            self.fail_stop.caught_up(want);
+            let owed = self
+                .actor
+                .pending_snapshot()
+                .is_some_and(crate::failstop::finds_commits)
+                || !self.nothing_staged_waits();
+            self.fail_stop.caught_up(want, owed);
         }
         Ok(())
     }
