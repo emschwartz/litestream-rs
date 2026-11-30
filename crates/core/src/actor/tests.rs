@@ -149,6 +149,8 @@ struct Counting {
     /// While set, every upload begun is refused as a dropped connection: a replica that
     /// keeps the engine's staged files from leaving.
     refuse_uploads: Arc<AtomicBool>,
+    /// Uploads that may begin before every later one is refused, as `refuse_uploads` does.
+    uploads_before_refusal: Arc<std::sync::Mutex<Option<u32>>>,
     /// While set, every upload begun moves this clock on by the duration first: a call that
     /// hangs until the store client's deadline.
     hangs_uploads: Arc<std::sync::Mutex<Option<Hang>>>,
@@ -409,7 +411,17 @@ impl ObjectStore for Counting {
         if let Some((clock, by)) = self.hangs_uploads.lock().unwrap().as_ref() {
             clock.advance(*by);
         }
-        let refused = self.refuse_uploads.load(Ordering::SeqCst);
+        let refused = self.refuse_uploads.load(Ordering::SeqCst) || {
+            let mut left = self.uploads_before_refusal.lock().unwrap();
+            match left.as_mut() {
+                Some(0) => true,
+                Some(n) => {
+                    *n = n.saturating_sub(1);
+                    false
+                }
+                None => false,
+            }
+        };
         let begun = self.inner.begin_sized_upload(key, created_at, mode, len);
         let created = self.commit_says_created.then_some(created_at);
         let flights = Arc::clone(&self.flights);
@@ -952,6 +964,42 @@ fn retry_backs_off_per_task() {
     assert!(
         matches!(event(&third), Some(Event::Uploaded(_))),
         "{third:?}"
+    );
+}
+
+/// An upload tick that put files and then failed has not failed twice in a row: the store
+/// answered the files before it, so the wait is the first failure's and not the doubled one a
+/// backlog under a store that fails some requests would otherwise be held to for every tick.
+#[test]
+fn a_failure_after_progress_waits_as_a_first_failure() {
+    let (mut rig, mut actor) = caught_up();
+    rig.remote.refuse_uploads.store(true, Ordering::SeqCst);
+    rig.commit(2);
+    assert_eq!(
+        event(&rig.tick(&mut actor, T0 + 10)),
+        Some(&Event::Synced { files: 1 })
+    );
+    let first = rig.tick(&mut actor, T0 + 10);
+    assert!(
+        matches!(event(&first), Some(Event::Retrying { until, .. }) if *until == ts(T0 + 1_010)),
+        "{first:?}"
+    );
+    for n in [3, 4] {
+        rig.commit(n);
+        rig.tick(&mut actor, T0 + 20);
+    }
+    rig.remote.refuse_uploads.store(false, Ordering::SeqCst);
+    *rig.remote.uploads_before_refusal.lock().unwrap() = Some(1);
+    let second = rig.tick(&mut actor, T0 + 1_010);
+    assert!(
+        matches!(event(&second), Some(Event::Retrying { until, .. }) if *until == ts(T0 + 2_010)),
+        "{second:?}"
+    );
+    assert!(
+        Rig::files(&rig.remote, Level::ZERO)
+            .iter()
+            .any(|info| info.key.range().max() >= Txid::new(2).unwrap()),
+        "the tick put a file before it failed"
     );
 }
 

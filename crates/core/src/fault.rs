@@ -32,7 +32,7 @@
 //!
 //! A [`Policy::Retry`] fault that keeps failing one task is a degraded state too: at the
 //! [`STALLED_AFTER`]th failure in a row the task is degraded as [`DegradedCause::Stalled`],
-//! naming the fault, and it keeps retrying on the same wait. A stall is not configurable and
+//! naming the fault, and it keeps retrying on the same wait. An upload tick that put files before it failed breaks the run: the failure is the first of a new one. A stall is not configurable and
 //! never stops the engine; it exists so that health never says healthy while a full disk,
 //! a refusing store or the application's readers keep replication from moving. A wait that
 //! a maintenance level keeps does not stall: maintenance blocks no write's way to the replica.
