@@ -1,0 +1,43 @@
+//! A part of a multipart upload refused while the engine's tick moves on: the refusal is the
+//! engine's to report when it next polls the upload, or is overtaken by a stop it reports
+//! instead (`docs/decisions/D340.md`).
+
+use lsr_sim::generate::{DenialCode, HttpFault, HttpShape, Op};
+use lsr_sim::remote::Parts;
+use lsr_sim::run::run_ops;
+use lsr_sim::{Opts, Seed};
+
+/// The part's request is refused inside a tick that ends with the upload still sending; another
+/// writer then stops the engine before it polls that upload again. The stop is the report.
+#[test]
+fn a_part_refused_in_flight_is_overtaken_by_a_stop_not_misreported() {
+    let ops = [
+        Op::Shutdown,
+        Op::Tick,
+        Op::Tick,
+        Op::Commit {
+            pages: 0,
+            grow: true,
+        },
+        Op::HttpFault(HttpFault::Denied(
+            HttpShape::UploadPart,
+            DenialCode::KmsDisabled,
+        )),
+        Op::SecondWriter { ticks: 2 },
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        remote_parts: Parts::new(256, 1),
+
+        ..Opts::default()
+    };
+    // Which tick the part meets the fault in is the seed's draw: several seeds, none may fail.
+    let failed: Vec<String> = (1..=64)
+        .filter_map(|n| {
+            run_ops(Seed::new(n), &ops, &opts)
+                .err()
+                .map(|failure| format!("seed {n}: {failure}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}

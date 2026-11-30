@@ -207,6 +207,7 @@ impl Runner {
     /// # Errors
     /// [`Violation::DenialMisreported`].
     pub(super) fn judge_denials(&mut self, ended: &TickEnd<Tick>) -> Result<(), Violation> {
+        self.judge_carried_denial(ended)?;
         let Some(owed) = self.owed_denials() else {
             return Ok(());
         };
@@ -265,6 +266,29 @@ impl Runner {
             self.report.reach.bump("http_fault.denial_read_ahead");
             return Ok(());
         }
+        // A part's request is sent while the upload goes on: its refusal reaches the engine when
+        // the upload is next polled, which this tick, ending with the upload still sending, has
+        // not done. The refusal stays owed.
+        if owed.parts_only
+            && !failed
+            && matches!(
+                ended,
+                TickEnd::Done(Tick::Ran {
+                    event: Event::Sending { .. },
+                    ..
+                })
+            )
+        {
+            self.report.reach.bump("http_fault.denial_in_flight");
+            self.denial_in_flight = Some(first);
+            return Ok(());
+        }
+        // A stop that ends the tick while the part was in flight is the report: the engine took
+        // the stop before it polled the upload, and the next upload meets the refusal afresh.
+        if owed.parts_only && matches!(ended, TickEnd::Done(Tick::Stopped(_))) {
+            self.report.reach.bump("http_fault.denial_overtaken");
+            return Ok(());
+        }
         // Requests sent as one batch can meet several refusals; the engine reports the first.
         if owed
             .kinds
@@ -278,6 +302,42 @@ impl Runner {
             expected: first,
             got: format!("{reported:?}"),
         })
+    }
+
+    /// A part's refusal carried from an earlier tick ends when the engine reports it, when a stop
+    /// or a crash overtakes it (the stop is the report, and the next upload meets the refusal
+    /// afresh), and is wrong when the engine publishes a file instead: the refused part belongs
+    /// to the upload that file would have completed.
+    ///
+    /// # Errors
+    /// [`Violation::DenialMisreported`].
+    fn judge_carried_denial(&mut self, ended: &TickEnd<Tick>) -> Result<(), Violation> {
+        let Some(carried) = self.denial_in_flight else {
+            return Ok(());
+        };
+        let reported = Task::ALL.iter().any(|task| {
+            self.actor
+                .degraded(*task)
+                .is_some_and(|degraded| degraded.cause == DegradedCause::StoreDenied(carried))
+        });
+        match ended {
+            _ if reported => self.report.reach.bump("http_fault.denial_reported_later"),
+            TickEnd::Done(Tick::Stopped(_)) | TickEnd::Crashed { .. } => {
+                self.report.reach.bump("http_fault.denial_overtaken");
+            }
+            TickEnd::Done(Tick::Ran {
+                event: Event::Uploaded(lsr_core::Did::Put(_)),
+                ..
+            }) => {
+                return Err(Violation::DenialMisreported {
+                    expected: carried,
+                    got: "a file published over the refused part".to_owned(),
+                });
+            }
+            TickEnd::Done(_) => return Ok(()),
+        }
+        self.denial_in_flight = None;
+        Ok(())
     }
 
     /// The refusals met since [`Self::denials_baseline`], and moves the baseline past them.
@@ -333,8 +393,19 @@ impl Runner {
         if kinds.is_empty() && swept == 0 {
             return None;
         }
+        let parts_only = !denials.is_empty()
+            && denials.iter().all(|fault| {
+                matches!(
+                    fault,
+                    Fault::Status {
+                        on: Shape::UploadPart,
+                        ..
+                    }
+                )
+            });
         Some(Owed {
             first: kinds.first().copied(),
+            parts_only,
             sweep: swept,
             kinds,
             may_drop,
@@ -397,6 +468,8 @@ struct Owed {
     kinds: Vec<Denied>,
     may_drop: bool,
     masked: bool,
+    /// Every refusal was of a part request, whose answer the engine meets at its next poll.
+    parts_only: bool,
 }
 
 #[cfg(test)]
