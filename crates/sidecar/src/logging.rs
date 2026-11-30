@@ -589,7 +589,7 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
         ),
         EngineEvent::Replaced { key, put, listed } => (
             LogLevel::Warn,
-            "another writer replaced a file this replicator uploaded",
+            "another replicator overwrote a file this one uploaded; stop the other",
             vec![
                 ("key", key.to_string().into()),
                 ("uploaded_bytes", (*put).into()),
