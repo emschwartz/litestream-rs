@@ -5,6 +5,7 @@
 use super::*;
 use crate::actor::lag::BOOT_UNDECIDED_BOUND;
 use crate::failstop::{MaxUnreplicatedAge, Trip};
+use crate::source::{CheckpointEffect, CheckpointScript};
 use crate::store::Denied;
 
 const BOUND: i64 = 600_000;
@@ -964,4 +965,52 @@ fn a_file_that_changes_nothing_on_top_of_a_commit_keeps_the_commit_dated() {
     rig.tick(&mut actor, T0 + 20);
     assert!(actor.staged() > actor.replicated());
     assert_eq!(actor.unreplicated_since(), Some(since));
+}
+
+/// A caught-up engine whose own checkpoint just wrote its bump frame, which no tick has synced.
+fn after_its_own_bump() -> (Rig, Actor) {
+    let mut rig = Rig::new();
+    let mut config = go_like();
+    config.checkpoint.interval = Some(Duration::from_secs(60));
+    let mut actor = Actor::new(config);
+    rig.settle(&mut actor, T0);
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    // A PASSIVE that restarts nothing leaves the frame behind the synced position.
+    rig.ck.script(CheckpointScript {
+        busy: false,
+        effect: CheckpointEffect::Nothing,
+    });
+    let tick = rig.tick(&mut actor, T0 + 61_000);
+    assert!(
+        matches!(event(&tick), Some(Event::Checkpointed { .. })),
+        "{tick:?}"
+    );
+    (rig, actor)
+}
+
+/// The frame the engine's own checkpoint writes holds no commit of the application's. A pause
+/// past the bound between that checkpoint and the tick that would sync it, then a failed sync,
+/// must not trip: the replica holds every commit.
+#[test]
+fn the_engines_own_bump_frame_is_not_lag_across_a_long_pause() {
+    let (mut rig, mut actor) = after_its_own_bump();
+    staging_down(&rig);
+    let seen = drive(
+        &mut rig,
+        &mut actor,
+        T0 + 61_000 + 2 * BOUND,
+        T0 + 61_000 + 3 * BOUND,
+    );
+    assert_eq!(actor.unreplicated_since(), None, "{seen:?}");
+    assert_eq!(first_trip(&seen), None, "{seen:?}");
+}
+
+/// A commit that lands after the bump frame is still lag.
+#[test]
+fn a_commit_after_the_engines_own_bump_frame_is_lag() {
+    let (mut rig, mut actor) = after_its_own_bump();
+    rig.commit(3);
+    staging_down(&rig);
+    let seen = drive(&mut rig, &mut actor, T0 + 62_000, T0 + 62_000 + 2 * BOUND);
+    assert!(first_trip(&seen).is_some(), "{seen:?}");
 }
