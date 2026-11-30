@@ -1005,6 +1005,38 @@ fn the_engines_own_bump_frame_is_not_lag_across_a_long_pause() {
     assert_eq!(first_trip(&seen), None, "{seen:?}");
 }
 
+/// Only a PASSIVE that restarted nothing proves the frame at the WAL's end is the engine's own.
+/// A PASSIVE overtaken at its bump by another writer does not: a commit of the application's
+/// that lands while it runs, at whichever wal-index read of the tick, is dated at once.
+#[test]
+fn a_commit_landing_during_an_overtaken_passive_is_dated() {
+    let mut checkpointed = 0;
+    for read in 1..=6 {
+        let mut rig = Rig::new();
+        let mut config = go_like();
+        config.checkpoint.interval = Some(Duration::from_secs(60));
+        let mut actor = Actor::new(config);
+        rig.settle(&mut actor, T0);
+        commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+        rig.ck.inject(SourceOp::BumpSeq, SourceError::Busy);
+        rig.wal
+            .append_tx_before_read(read, &[(pg(1), vec![9; PS.bytes()])], nz(3));
+        let tick = rig.tick(&mut actor, T0 + 61_000);
+        // A commit that lands before the checkpoint's own reads makes it a fault instead.
+        if matches!(event(&tick), Some(Event::Checkpointed { .. })) {
+            checkpointed += 1;
+            assert!(
+                actor.unreplicated_since().is_some(),
+                "read {read}: {tick:?}"
+            );
+        }
+    }
+    assert!(
+        checkpointed >= 4,
+        "the checkpoint ran in {checkpointed} cases"
+    );
+}
+
 /// A commit that lands after the bump frame is still lag.
 #[test]
 fn a_commit_after_the_engines_own_bump_frame_is_lag() {
