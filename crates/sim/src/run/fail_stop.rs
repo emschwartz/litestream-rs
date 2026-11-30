@@ -95,6 +95,23 @@ impl Runner {
             && self.w.sqlite.mx_frame() > 0
             && self.nothing_staged_waits();
         self.fail_stop.engine_clock(self.actor.unreplicated_since());
+        // The replica's newest is listed only while reads lie: after the lie, what the engine
+        // has confirmed is all the judge needs.
+        let replica = self.reads_lying.then(|| self.w.remote_newest()).flatten();
+        let confirmed = self.actor.replicated().map(lsr_ltx::Txid::get);
+        self.fail_stop.confirmed(replica, confirmed, settled);
+        let rewound = |cause: Option<lsr_core::SnapshotCause>| {
+            matches!(cause, Some(lsr_core::SnapshotCause::LocalRewound { .. }))
+        };
+        let booted_rewound = matches!(
+            ended,
+            TickEnd::Done(Tick::Ran { event: Event::Booted { cause }, .. }) if rewound(*cause)
+        );
+        self.fail_stop.rewind(
+            booted_rewound || rewound(self.actor.pending_snapshot()),
+            || self.w.newest_staged_stamp(),
+            confirmed,
+        );
         // Read only when it can matter: an age trip over a replica the judge sees whole.
         let unplaced = (matches!(trip, Some(lsr_core::Trip::UnreplicatedTooLong { .. }))
             && !self.fail_stop.behind())
@@ -117,8 +134,14 @@ impl Runner {
         if now.lying_reads > was.lying_reads {
             self.report.reach.bump("failstop.excused.lying_reads");
         }
+        if now.lie_hid > was.lie_hid {
+            self.report.reach.bump("failstop.excused.lie_hid");
+        }
         if now.unplaced_file > was.unplaced_file {
             self.report.reach.bump("failstop.excused.unplaced_file");
+        }
+        if now.rewind_snapshot > was.rewind_snapshot {
+            self.report.reach.bump("failstop.excused.rewind_snapshot");
         }
     }
 

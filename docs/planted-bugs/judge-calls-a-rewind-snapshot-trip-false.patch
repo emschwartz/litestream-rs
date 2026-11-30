@@ -1,0 +1,17 @@
+diff --git a/crates/sim/src/failstop.rs b/crates/sim/src/failstop.rs
+index e434703c1..26e873eab 100644
+--- a/crates/sim/src/failstop.rs
++++ b/crates/sim/src/failstop.rs
+@@ -419,10 +419,8 @@ impl FailStopJudge {
+     /// Whether `trip` is an age trip dated at the stamp of a snapshot staged for a rewind of the
+     /// local database that the engine has not yet confirmed (`Self::rewind`).
+     fn dated_by_rewind_snapshot(&self, trip: Option<Trip>) -> bool {
+-        matches!(
+-            (trip, self.rewind),
+-            (Some(Trip::UnreplicatedTooLong { since }), Rewind::Staged { stamp, .. }) if since == stamp
+-        )
++        let _ = (trip, self.rewind);
++        false
+     }
+ 
+     /// Whether `trip` is the age trip the judge accepted on the last tick, still over commits
