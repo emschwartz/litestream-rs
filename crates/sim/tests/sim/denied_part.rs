@@ -76,3 +76,41 @@ fn a_part_refused_in_flight_is_overtaken_by_a_stop_not_misreported() {
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// A restart leaves an upload of the old file in flight; the next tick plans another file and the
+/// engine ends the send it had (`take_for`), publishing the new one. A part of the ended upload
+/// meeting the refusal in that tick is nothing the engine owes a report of
+/// (`docs/decisions/D357.md`).
+#[test]
+fn a_part_refused_for_an_upload_the_engine_ended_is_not_owed() {
+    let ops = [
+        Op::Shutdown,
+        Op::Tick,
+        Op::Tick,
+        Op::Commit {
+            pages: 0,
+            grow: true,
+        },
+        Op::HttpFault(HttpFault::Denied(
+            HttpShape::UploadPart,
+            DenialCode::KmsDisabled,
+        )),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        remote_parts: Parts::new(256, 1),
+        ..Opts::default()
+    };
+    let failed: Vec<String> = (1..=64)
+        .filter_map(|n| {
+            run_ops(Seed::new(n), &ops, &opts)
+                .err()
+                .map(|failure| format!("seed {n}: {failure}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
