@@ -1,0 +1,12 @@
+# An engine that lists the replica after a failed commit, begins the put, and at its next question
+# abandons the upload its parts were sending and fails the attempt itself (D361): with the replica
+# on the S3 store sending in parts, a put whose every request was answered outlives its listing's
+# tick, and the permanent-fault tail's attempt judge must follow it to where it ends, not take the
+# listing for the whole attempt, nor the abandon for bad luck.
+name = "answered-put-abandoned-after-a-listing"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["permanent_tail::a_clean_attempt_whose_put_waits_for_its_parts_is_judged_where_the_put_ends"]
+# The swarm first fails on it at seed 13 from base 1,000,001 (D299's rule: min(300, max(4 x 13, 50))).
+unaided = 52
