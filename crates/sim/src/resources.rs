@@ -9,7 +9,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use lsr_core::{
-    Barrier, CheckpointMode, CheckpointRun, Checkpointer, Event, ReadLockHold, SourceError,
+    Barrier, CheckpointMode, CheckpointRun, Checkpointer, Event, PageLimit, ReadLockHold,
+    SourceError,
 };
 use lsr_ltx::Timestamp;
 
@@ -35,6 +36,21 @@ pub const WRITE_CHUNK_LIMIT: u64 = (1 << 20) + (1 << 16);
 /// size's prefix, and the identity check's restore, which makes one attempt and lists once
 /// (`docs/decisions/D176.md`). Every other boot makes two (the first two).
 pub const LIST_CALLS_PER_TICK: u64 = 30;
+
+/// Listing calls one tick may make, given per level the most files the replica held there at
+/// any point of the tick: each of the three passes of [`LIST_CALLS_PER_TICK`] lists a level in
+/// as many calls as it has pages of [`PageLimit::MAX`] keys, never fewer than one. A level of
+/// more than 1000 files (a long run's level 0) takes two (`docs/decisions/D360.md`).
+#[must_use]
+pub fn list_calls(files_per_level: impl IntoIterator<Item = u64>) -> u64 {
+    let page = u64::from(PageLimit::MAX_RAW);
+    files_per_level
+        .into_iter()
+        .fold(LIST_CALLS_PER_TICK, |sum, files| {
+            let pages_past_first = files.saturating_sub(1).checked_div(page).unwrap_or(0);
+            sum.saturating_add(pages_past_first.saturating_mul(3))
+        })
+}
 
 /// What the checkpointer was asked, by mode.
 #[derive(Clone, Debug, Default)]
@@ -136,6 +152,8 @@ pub struct Limits {
     /// The most bytes of staged files one tick may read for the replica
     /// (`UploadConfig::bytes_per_tick`).
     pub slice_bytes: u64,
+    /// The most listing calls one tick may make ([`list_calls`]).
+    pub list_calls: u64,
 }
 
 /// `after - before`, field by field, for the counters (the maxima stay).
@@ -208,7 +226,7 @@ pub fn per_tick(stats: &TickStats, limits: Limits) -> Result<(), Violation> {
         stats.staging.written_bytes,
         limits.staged_bytes,
     )?;
-    within(Bound::ListCalls, stats.remote.lists, LIST_CALLS_PER_TICK)?;
+    within(Bound::ListCalls, stats.remote.lists, limits.list_calls)?;
     // Every tick, whatever it ended in: a job that hands the replica more than a slice in one
     // tick (a compaction or a snapshot run whole) holds every other task off meanwhile.
     let slice = limits.slice_bytes.saturating_add(HELD_HEADER);

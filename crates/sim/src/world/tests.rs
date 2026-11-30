@@ -441,3 +441,24 @@ fn no_simulator_read_of_a_level_stops_at_its_first_page() {
         "first-page-only listings in {one_page:?}"
     );
 }
+
+/// The most files a level held during a tick counts what the tick deleted from it: a listing
+/// made before the delete paged over them.
+#[test]
+fn level_peaks_count_files_deleted_since() {
+    let w = world();
+    for n in 1..=3 {
+        crate::testkit::put(
+            &w.remote_raw,
+            0,
+            n,
+            n,
+            &crate::testkit::ltx(n, n, 1, 1, None),
+        );
+    }
+    let since = w.remote_recorder.len();
+    block_on(w.remote.delete(&[crate::testkit::fkey(0, 1, 1)])).unwrap();
+    let peaks = w.remote_level_peaks(since).unwrap();
+    assert_eq!(peaks.first(), Some(&3));
+    assert_eq!(peaks.iter().skip(1).sum::<u64>(), 0);
+}

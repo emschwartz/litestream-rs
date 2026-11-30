@@ -1031,6 +1031,34 @@ impl World {
             .any(|file| file.key.range().max().get() == txid)
     }
 
+    /// Per level, the most files the replica held there since remote recorder event `since`:
+    /// what it holds now plus what was deleted from it since, read around the wrappers. Files
+    /// put since only add to the count, so it is high, never low.
+    ///
+    /// # Errors
+    /// The store's error when it cannot list.
+    pub fn remote_level_peaks(&self, since: usize) -> Result<Vec<u64>, StoreError> {
+        use lsr_core::Level;
+        let events = self.remote_recorder.events();
+        let deleted: Vec<FileKey> = events
+            .iter()
+            .skip(since)
+            .flat_map(|event| match event {
+                crate::RecorderEvent::Delete { keys, .. } => keys.clone(),
+                crate::RecorderEvent::Put { .. } => Vec::new(),
+            })
+            .collect();
+        let mut peaks = Vec::new();
+        for level in Level::ALL {
+            let now = block_on(crate::store::list_whole(&self.remote_raw, level))?
+                .files
+                .len();
+            let gone = deleted.iter().filter(|key| key.level() == level).count();
+            peaks.push(u64::try_from(now.saturating_add(gone)).unwrap_or(u64::MAX));
+        }
+        Ok(peaks)
+    }
+
     /// Every level-0 file on the replica, oldest first, read around the
     /// wrappers.
     ///

@@ -781,6 +781,7 @@ impl Runner {
         Limits {
             staged_bytes: SYNC_CAP.saturating_add(tx).max(db).saturating_add(4096),
             slice_bytes: slice.get(),
+            list_calls: crate::resources::LIST_CALLS_PER_TICK,
         }
     }
 
@@ -1145,7 +1146,16 @@ impl Runner {
                 .saturating_sub(passive0),
             checkpoints: self.tally.total().saturating_sub(total0),
         };
-        per_tick(&stats, self.limits())?;
+        let mut limits = self.limits();
+        // Only a tick over the one-page bound pays for the listings that widen it.
+        if stats.remote.lists > limits.list_calls {
+            let peaks = self
+                .w
+                .remote_level_peaks(at)
+                .map_err(|e| bug_fault(e.to_string()))?;
+            limits.list_calls = crate::resources::list_calls(peaks);
+        }
+        per_tick(&stats, limits)?;
         self.judge_tick_cost(&stats, (at, staged_at))?;
         let replica_fired = self.remote_fired().all > fired0.0.all;
         let reach = &mut self.report.reach;

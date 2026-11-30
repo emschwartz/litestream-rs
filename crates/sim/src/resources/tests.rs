@@ -18,6 +18,7 @@ fn stats(event: Option<Event>) -> TickStats {
 const LIMITS: Limits = Limits {
     staged_bytes: 100,
     slice_bytes: 1000,
+    list_calls: LIST_CALLS_PER_TICK,
 };
 
 #[test]
@@ -251,4 +252,22 @@ fn slices_during_a_retry_wait_are_excused_and_counted() {
     assert!(turns.tick(sending().as_ref(), at(18), &mut reach).is_err());
     turns.tick(None, at(19), &mut reach).unwrap();
     assert_eq!(reach.get("send.then_the_process_ended"), 1);
+}
+
+/// Each of a tick's three passes lists a level in one call per page of 1000 keys: a level of
+/// 1001 files costs each pass a second call, so a boot over a long run's level 0 makes 33.
+#[test]
+fn the_listing_bound_grows_by_three_for_each_page_past_the_first() {
+    assert_eq!(list_calls([0; 10]), LIST_CALLS_PER_TICK);
+    assert_eq!(list_calls([1000, 5, 0]), LIST_CALLS_PER_TICK);
+    assert_eq!(list_calls([1001, 5, 0]), LIST_CALLS_PER_TICK + 3);
+    assert_eq!(list_calls([2001, 1001]), LIST_CALLS_PER_TICK + 9);
+    let mut s = stats(None);
+    s.remote.lists = LIST_CALLS_PER_TICK + 3;
+    let wide = Limits {
+        list_calls: list_calls([1138]),
+        ..LIMITS
+    };
+    per_tick(&s, wide).unwrap();
+    assert!(per_tick(&s, LIMITS).is_err());
 }
