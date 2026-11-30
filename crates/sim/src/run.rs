@@ -1733,7 +1733,7 @@ impl Runner {
     }
 
     /// A drain that says it finished names a transaction that covers every
-    /// staged level-0 file and that the replica's newest level-0 file reaches:
+    /// staged level-0 file and that the replica's newest level-0 file of the engine's reaches:
     /// nothing staged was left behind.
     fn drained(&self, txid: Option<Txid>) -> Result<(), Violation> {
         // A staging backup put back under a running engine holds files it
@@ -1743,10 +1743,17 @@ impl Runner {
             .newest_engine_staged(self.put_back)
             .map_err(|e| bug_fault(e.to_string()))?;
         let staged = staged.map(|file| file.key.range().max());
+        // Another writer's file past the drained transaction is not the engine's to have sent,
+        // and the engine learns of it only at its next listing, which a drain does not make.
         let remote = self
             .w
             .remote_level_zero()
             .map_err(|e| bug_fault(e.to_string()))?
+            .iter()
+            .filter(|file| {
+                let foreign = self.w.go.stands(&file.key, file.size);
+                !(foreign && Some(file.key.range().max()) > txid)
+            })
             .last()
             .map(|file| file.key.range().max());
         // A bucket rollback can take the drained file after the engine

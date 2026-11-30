@@ -8,7 +8,7 @@ index bd51de216..bb533b9bc 100644
  
 -use lsr_core::{DegradedCause, Entropy, Event, FileKey};
 +use lsr_core::{Entropy, Event, FileKey};
- use lsr_ltx::Txid;
+ use lsr_ltx::{Timestamp, Txid};
  
  use super::{Runner, Step};
 @@ -455,9 +455,6 @@ impl Runner {

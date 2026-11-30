@@ -16,6 +16,8 @@ mod create_only;
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
+mod drain_foreign;
+#[cfg(test)]
 mod dropped_created_at;
 #[cfg(test)]
 mod empty_replica_boot;
@@ -23,6 +25,8 @@ mod empty_replica_boot;
 #[cfg(test)]
 #[cfg(test)]
 mod failstop;
+#[cfg(test)]
+mod failstop_rewound;
 #[cfg(test)]
 mod faults;
 mod final_retention;
