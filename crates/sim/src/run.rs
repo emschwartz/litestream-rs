@@ -1944,14 +1944,26 @@ impl Runner {
         }
         // An object a size mismatch left short and a delete could not remove
         // is real damage in the replica, as a corrupted publish is.
-        let damaged =
-            cause == StopCause::RemoteCorrupt && !self.w.remote_faults.damaged().is_empty();
         self.allow_stop
-            || damaged
+            || (cause == StopCause::RemoteCorrupt && self.remote_damage_stands())
             || self
                 .expected
                 .iter()
                 .any(|want| std::mem::discriminant(want) == std::mem::discriminant(&cause))
+    }
+
+    /// Whether an object the store left short or changed (a size mismatch on a replace, a
+    /// corrupted publish) is still on the replica. The engine reads such a key only when
+    /// maintenance merges across it, so its `RemoteCorrupt` then is a true report of damage the
+    /// run itself made, however long after the fault, and not a bug. A damaged key that is gone
+    /// from the replica excuses nothing.
+    fn remote_damage_stands(&self) -> bool {
+        let damaged = self.w.remote_faults.damaged();
+        self.w
+            .remote_raw
+            .stored()
+            .iter()
+            .any(|info| damaged.contains(&info.key))
     }
 
     fn expect(&mut self, cause: StopCause) {
