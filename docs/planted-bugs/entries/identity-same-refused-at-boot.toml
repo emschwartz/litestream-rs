@@ -1,0 +1,10 @@
+# A boot whose identity check proves the local database is the replica's state (Identity::Same)
+# stops for another writer anyway. The other-writer judge excuses a boot above a foreign file only
+# on that proof (docs/decisions/D347.md), so the scenario also asserts the engine took the identity
+# path: a first-sync boot, a snapshot after it, and no stop for another writer after it.
+name = "identity-same-refused-at-boot"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["listed_foreign::a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file"]
+unaided_miss = "Its decision (boot judgment, read verdict, identity or counter rule, metric) needs one precise read fault or history at one decision point; the swarm's random faults do not line up on it within its seeds, and a sim scenario sets the input directly."

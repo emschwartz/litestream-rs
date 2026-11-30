@@ -2175,7 +2175,8 @@ impl Runner {
         for _ in 0..SETTLE_AFTER_RESTART {
             let (step, stats) = self.step(None)?;
             // A boot that took a level-0 file the other writer put past everything it staged
-            // or confirmed as history built above another writer.
+            // or confirmed as history built above another writer, unless the boot proved the
+            // local database is the replica's state (`Runner::local_is_replica`).
             let ours = self.actor.staged().max(self.actor.replicated());
             let listed = self
                 .w
@@ -2185,6 +2186,7 @@ impl Runner {
                 self.w.go.stands(&info.key, info.size) && ours < Some(info.key.range().max())
             });
             if let Some(info) = theirs.filter(|_| matches!(stats.event, Some(Event::Booted { .. })))
+                && !self.local_is_replica()?
             {
                 return Err(Violation::OtherWriterMissed {
                     key: info.key.to_string(),
@@ -2206,6 +2208,24 @@ impl Runner {
             }
         }
         Ok(false)
+    }
+
+    /// Whether the database the app sees holds, page for page, what a restore of the replica's
+    /// newest transaction builds. A boot with a brand-new meta directory builds above replica
+    /// files nothing local vouches for exactly when it proves this (`docs/decisions/D170.md`),
+    /// and then the replica holds nothing the database did not write, so no stop is owed
+    /// (`docs/decisions/D347.md`). The judge's earlier belief, that a foreign file past the
+    /// boot's empty staged position is always one the boot built above, ignored that proof.
+    fn local_is_replica(&self) -> Result<bool, Violation> {
+        let Ok((replica, _)) =
+            crate::history::restored_digest(&self.w.remote_raw, lsr_core::RestoreTarget::Latest)?
+        else {
+            return Ok(false);
+        };
+        let image = self.w.sqlite.image();
+        let size = self.w.sqlite.page_size().bytes();
+        let page_size = u32::try_from(size).unwrap_or(u32::MAX);
+        Ok(replica == lsr_history::Digest::of_pages(page_size, image.chunks(size.max(1))))
     }
 
     fn remote_read_faults(&self) -> u32 {
