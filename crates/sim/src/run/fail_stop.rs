@@ -20,7 +20,14 @@ impl Runner {
         fired0: (Fired, Fired),
         ended: &TickEnd<Tick>,
     ) -> Result<(), Violation> {
-        self.fail_stop_commits();
+        let checkpointed = matches!(
+            ended,
+            TickEnd::Done(Tick::Ran {
+                event: Event::Checkpointed { .. },
+                ..
+            })
+        );
+        self.fail_stop_commits(checkpointed);
         let (remote, staging) = (self.remote_fired(), fired(&self.w.staging_faults));
         let reported_failure = match ended {
             TickEnd::Done(Tick::Ran { event, .. }) => match event {
@@ -169,7 +176,15 @@ impl Runner {
     /// Tells the judge of every commit the model gained since it last looked (the app's, a
     /// vacuum's, one inside a tick), dated at the start of the operation that made it: never
     /// later than the commit, so the age the judge measures is never short.
-    pub(super) fn fail_stop_commits(&mut self) {
+    ///
+    /// Not the engine's own commits made in a checkpoint's tick (`checkpointed`), when they leave
+    /// the image as it was: the checkpoint's write to restart the WAL changes no page, and the
+    /// same tick stages the seal as a file that changes none (D81). Counted, it would date lag
+    /// the replica can never clear while the store refuses uploads, since the judge only looks
+    /// at the replica when it changes (D355). An app commit that rewrites the same bytes, and an
+    /// engine commit made elsewhere (a drain), is still counted: the engine counts frames it
+    /// has not staged, and a table that lacks page 1 counts its bump as a change.
+    pub(super) fn fail_stop_commits(&mut self, checkpointed: bool) {
         let at = self.op_began;
         let new = self
             .w
@@ -181,6 +196,9 @@ impl Runner {
         for commit in new {
             let after = image_digest(&commit.image);
             let before = std::mem::replace(&mut self.fail_stop_image, after);
+            if checkpointed && commit.engine && before == after {
+                continue;
+            }
             self.fail_stop.committed(
                 at,
                 at.unix_millis().saturating_sub(self.jumped),

@@ -52,7 +52,7 @@ impl Runner {
             self.w.sqlite.arm_app_in_tick(when, armed);
         }
         let ticked = self.tick();
-        self.in_tick_pages = 0;
+        self.in_tick_frames = 0;
         ticked?;
         let ran = self.w.take_app_in_tick();
         let outcome = if ran.is_some() { "ran" } else { "missed" };
@@ -91,7 +91,7 @@ impl Runner {
             let added = self.all_pages(new_size).into_iter();
             all.extend(added.filter(|(page, _)| page.get() > size));
         }
-        self.in_tick_pages = u64::try_from(all.len()).unwrap_or(u64::MAX);
+        self.in_tick_frames = self.commit_frames(&all);
         self.w.arm_app_commit_in_tick(all, new_size);
     }
 

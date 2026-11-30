@@ -14,6 +14,8 @@ mod crash_law;
 #[cfg(test)]
 mod create_only;
 #[cfg(test)]
+mod denied_part;
+#[cfg(test)]
 mod differential;
 #[cfg(test)]
 mod drain_foreign;
@@ -47,6 +49,8 @@ mod kill_after_fault;
 mod ladder;
 #[cfg(test)]
 mod level_holes;
+#[cfg(test)]
+mod listed_foreign;
 #[cfg(test)]
 mod liveness;
 #[cfg(test)]
@@ -94,3 +98,5 @@ mod tally;
 mod unaided;
 #[cfg(test)]
 mod verify;
+#[cfg(test)]
+mod write_barrier;

@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index a6d64432b..1dd9bc4c0 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -3769,7 +3769,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
+                 let read = (committed, page_size);
+                 let local = identity::local_against_replica(env.wal, reader, read, env.db, check)?;
+                 match local {
+-                    Identity::Same => (None, None),
++                    Identity::Same => (Some(tip), None),
+                     Identity::Ahead => (None, Some(tip)),
+                     Identity::Other => (Some(tip), None),
+                 }

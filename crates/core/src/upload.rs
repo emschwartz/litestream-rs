@@ -274,6 +274,7 @@ pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
             state,
             (staging, remote),
             newest_staged,
+            None,
             with,
             (&mut in_flight, &mut budget),
         );
@@ -294,6 +295,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
     state: UploadState,
     (staging, remote): (&L, &S),
     newest_staged: Option<Txid>,
+    vouched: Option<Txid>,
     (witnesses, mode): (&Witnesses, WriteMode),
     (in_flight, budget): (&mut InFlight, &mut u64),
 ) -> Result<Option<Uploaded>, UploadFailed> {
@@ -308,7 +310,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             state,
             did: Did::Nothing,
         })),
-        (UploadPlan::List, _) => list_step(state, staging, remote, newest_staged)
+        (UploadPlan::List, _) => list_step(state, staging, remote, newest_staged, vouched)
             .await
             .map(|(listed, _, _)| Some(listed)),
         (UploadPlan::Upload(_), Some(sending)) => {
@@ -342,6 +344,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
     staging: &L,
     remote: &S,
     newest_staged: Option<Txid>,
+    vouched: Option<Txid>,
 ) -> Result<(Uploaded, EmptyLevels, Inventory), UploadFailed> {
     let starts = Level::ALL.map(ListAt::first);
     let inventory = Inventory::load_from(remote, &starts)
@@ -373,6 +376,15 @@ pub(crate) async fn list_step<L: Role, S: Role>(
                 // already holds it: an end the boot cannot prove, so it stops.
                 TailVerdict::Replace if held_above(&inventory, tail) => {
                     return Err(fail(state, Fault::RemoteCorrupt));
+                }
+                // An id one of this engine's own drops vouched for holds its own earlier upload,
+                // whose bytes no staged file holds any more (the drop deleted them, and the
+                // file staged at the id since has others). Two reads that failed say the read
+                // lied or the object rotted, never that the staged file is what it was cut
+                // from, so the object stands and the staged files go, as for a divergence
+                // (`docs/decisions/D351.md`).
+                TailVerdict::Replace if Some(tail) <= vouched => {
+                    return Ok((diverged(tail), empty, inventory));
                 }
                 TailVerdict::Replace => tail.prev().max(confirmed),
                 TailVerdict::Diverged => {
@@ -918,7 +930,7 @@ async fn taken<L: Role, S: Role>(
         return Ok(Some(already));
     }
     // The relist judges the refused key from a fresh listing and a byte compare.
-    let (listed, _, _) = list_step(list_first(state), staging, remote, newest_staged).await?;
+    let (listed, _, _) = list_step(list_first(state), staging, remote, newest_staged, None).await?;
     // The bucket just refused the key as taken, yet the listing ends below it: a listing that
     // hides the newest file. Taken as it stands, it would plan the same key again, and the
     // refusal, the read-back and the relist would repeat with no wait inside one tick (issue

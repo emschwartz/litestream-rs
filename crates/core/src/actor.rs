@@ -2184,7 +2184,8 @@ impl Actor {
             Ok(done) => done.run,
             Err(failed) => failed.run,
         };
-        self.kept.app.ours(env.wal.committed().ok(), run);
+        let after = env.wal.committed().ok();
+        self.kept.app.ours(after, run);
         let skips = self.engine.lock_busy.take();
         let done = match done {
             Ok(done) => done,
@@ -2217,6 +2218,14 @@ impl Actor {
             | CheckpointOutcome::Restarted
             | CheckpointOutcome::Truncated => false,
         };
+        if mode == CheckpointMode::Passive
+            && matches!(
+                done.outcome,
+                CheckpointOutcome::Busy | CheckpointOutcome::NotRestarted
+            )
+        {
+            self.note_own_frame(after.map(|read| read.end()));
+        }
         self.ran(Event::Checkpointed { mode, busy }, now)
     }
 
@@ -2298,6 +2307,7 @@ impl Actor {
                 self.engine.upload,
                 (env.staging, env.remote),
                 bound,
+                self.engine.dropped_through,
                 with,
                 (&mut self.engine.in_flight, &mut budget),
             )
@@ -3453,7 +3463,7 @@ async fn boot_listing<L: Role, R: Role>(
     // At boot a replica ahead of the local newest staged file is `recover`'s to judge (a
     // snapshot after it), not the uploader's (a stop), so the listing names no newest staged file.
     let start = UploadState::ListFirst { confirmed: None };
-    let listed = crate::upload::list_step(start, staging, remote, Some(Txid::MAX)).await;
+    let listed = crate::upload::list_step(start, staging, remote, Some(Txid::MAX), None).await;
     let (upload, diverged, empty, inventory) = match listed {
         Ok((
             Uploaded {
