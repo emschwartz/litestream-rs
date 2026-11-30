@@ -1,17 +1,17 @@
 diff --git a/crates/sim/src/run/tail.rs b/crates/sim/src/run/tail.rs
-index bd51de216..bb533b9bc 100644
+index 260033138..022447ab4 100644
 --- a/crates/sim/src/run/tail.rs
 +++ b/crates/sim/src/run/tail.rs
 @@ -29,7 +29,7 @@
  
  use std::time::Duration;
  
--use lsr_core::{DegradedCause, Entropy, Event, FileKey};
-+use lsr_core::{Entropy, Event, FileKey};
+-use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey};
++use lsr_core::{Did, Entropy, Event, FileKey};
  use lsr_ltx::{Timestamp, Txid};
  
  use super::{Runner, Step};
-@@ -455,9 +455,6 @@ impl Runner {
+@@ -565,9 +565,6 @@ impl Runner {
          if let Rule::Permanent(imposed) = rule {
              return self.permanent_step(step, imposed).map(|()| false);
          }

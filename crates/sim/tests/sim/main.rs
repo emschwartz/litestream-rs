@@ -14,6 +14,8 @@ mod crash_law;
 #[cfg(test)]
 mod create_only;
 #[cfg(test)]
+mod denied_part;
+#[cfg(test)]
 mod differential;
 #[cfg(test)]
 mod drain_foreign;
@@ -57,6 +59,8 @@ mod needless_snapshot;
 mod parts;
 #[cfg(test)]
 mod permanent_tail;
+#[cfg(test)]
+mod remote_corrupt;
 #[cfg(test)]
 mod remote_s3;
 #[cfg(test)]

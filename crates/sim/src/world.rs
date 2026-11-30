@@ -770,7 +770,7 @@ impl World {
             });
             if !seen && !self.newest_ends_at(commit) {
                 let size = self.model.newest_image().db_size();
-                self.model.commit(&[], size, commit, at);
+                self.model.engine_commit(size, commit, at);
                 self.log_history();
             }
         }

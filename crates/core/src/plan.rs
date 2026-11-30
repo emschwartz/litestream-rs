@@ -628,25 +628,23 @@ fn inside_the_base(listed: Listed<'_>, target: RestoreTarget) -> Option<PlanOutc
     )
 }
 
-/// The nearest-ending usable file among [`linking`] ones: the file the target
-/// falls inside. The caller supplies the files that link to the chain, because
-/// the file must link: otherwise a hole lies between, and finer files would
-/// not help. Every usable linking file ends past [`requested`]: one ending at or
-/// before it would be eligible, so it would be the base (the eligible start
-/// that ends last) or the sweep would have extended the chain with it.
+/// The nearest-ending usable file among [`linking`] ones that ends past [`requested`]: the
+/// file the target falls inside. The caller supplies the files that link to the chain, because
+/// the file must link: otherwise a hole lies between, and finer files would not help. A
+/// linking file ending at or before [`requested`] is no answer: planned from the start it
+/// would be the base or the sweep would have extended the chain with it, and after a kept
+/// part ([`plan_after`]) it is a snapshot, which links to anything (it starts at transaction 1)
+/// and can extend nothing.
 fn inside_file<'a>(
     linking: impl Iterator<Item = &'a FileInfo>,
     requested: Txid,
 ) -> Option<PlanOutcome> {
     linking
-        .filter(|i| is_usable_beyond(i))
+        .filter(|i| is_usable_beyond(i) && i.key.range().max() > requested)
         .min_by_key(|i| (i.key.range().max(), Reverse(i.key.level()), i.key))
-        .map(|file| {
-            debug_assert!(file.key.range().max() > requested, "{file:?}");
-            PlanOutcome::InsideFile {
-                requested,
-                file: file.key,
-            }
+        .map(|file| PlanOutcome::InsideFile {
+            requested,
+            file: file.key,
         })
 }
 
