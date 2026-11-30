@@ -9,5 +9,5 @@ index 96ef45a36..32cf066ec 100644
 -                "compaction complete",
 +                "compaction finished",
                  vec![
-                     ("level", u64::from(info.key.level().get()).into()),
+                     ("ltx_level", u64::from(info.key.level().get()).into()),
                      ("txid.min", range.min().to_string().into()),
