@@ -219,7 +219,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplicateShutdown" = { counterpart = ["lsr-cli::cli::daemon::two_databases_from_one_config_drain_on_sigterm_and_restore", "lsr-cli::cli::daemon::a_second_signal_cuts_the_drain", "lsr-cli::cli::sidecar::a_signal_is_forwarded_and_the_drain_waits_for_the_child", "lsr-cli::cli::sidecar::a_child_that_ignores_the_signal_is_killed_at_the_deadline", "lsr-cli::cli::sidecar::a_child_dying_by_a_signal_is_clean_in_a_shutdown_and_exits_1_outside_one", "lsr-cli::cli::sidecar::a_child_failing_after_the_forwarded_signal_exits_1"] }
 "TestShutdownExecHelper" = { counterpart = ["lsr-cli::cli::sidecar::exec_child", "lsr-cli::cli::sidecar::the_child_runs_after_the_read_lock_and_its_exit_drains_then_exits_0_or_1_as_go"] }
 "TestShutdownTimeoutConfig" = { reason = "`shutdown-timeout` has no effect in v1, which bounds shutdown by `shutdown-sync-timeout` alone: any value is accepted with one warning (lsr-config::config::classes::no_effect_knobs_warn_once_each), and the deadline is lsr-config::config::map::shutdown_sync_timeout_is_the_drain_grace_and_the_shared_deadline." }
-"TestReplicateCLI_StartupLogNoDuplicateLevelKey" = { missing = "a log line that names an LTX level does not use slog's reserved `level` key for it (#594, upstream #1659)" }
+"TestReplicateCLI_StartupLogNoDuplicateLevelKey" = { counterpart = "lsr-sidecar::logging::tests::no_line_repeats_a_key" }
 
 ["litestream/cmd/litestream/main_test.go"]
 "TestConfig_DefaultValues" = { counterpart = "lsr-config::config::go::an_empty_file_has_go_defaults" }
@@ -852,7 +852,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestFindReservedSlogKeys_GroupedReplicaLogger" = { reason = "Go-only: a check over Go's own source for log calls that use a key slog reserves. The Rust daemon writes its log lines through its own slog format, whose keys its tests name." }
 "TestFindReservedSlogKeys_PositiveAndNegative" = { reason = "Go-only: a check over Go's own source for log calls that use a key slog reserves. The Rust daemon writes its log lines through its own slog format, whose keys its tests name." }
 "TestLogCalls_NoReservedSlogKeys" = { reason = "Go-only: a check over Go's own source for log calls that use a key slog reserves. The Rust daemon writes its log lines through its own slog format, whose keys its tests name." }
-"TestStore_CompactDB_LogNoDuplicateLevelKey" = { missing = "the `compaction complete` line names the LTX level by Go's new key (#594, upstream #1659)" }
+"TestStore_CompactDB_LogNoDuplicateLevelKey" = { counterpart = ["lsr-sidecar::logging::tests::a_compaction_and_a_snapshot_are_logged_as_go_logs_them", "lsr-sidecar::logging::tests::no_line_repeats_a_key"] }
 
 ["litestream/oss/replica_client_test.go"]
 "TestDeleteResultError" = { reason = "@backend-oss" }
