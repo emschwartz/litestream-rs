@@ -2,6 +2,8 @@ use lsr_core::conformance::block_on;
 use lsr_core::{MemStore, ObjectStore};
 use lsr_ltx::PageNo;
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::model::{Model, PageImage};
 use crate::sqlite::AppCommit;
@@ -423,4 +425,114 @@ fn a_put_the_replica_no_longer_holds_is_skipped() {
     put(&store, 2, 5, 6, &ltx(5, 6, 1, 7, None));
     block_on(raw.delete(&[fkey(2, 5, 6)])).unwrap();
     assert_eq!(judged(&store.log(), &raw), Ok(LevelPut::Skipped));
+}
+
+/// The replica offers two chains to transaction 3: the three level-0 files, or one file of
+/// level 1 that holds all of them, which is the one the planner picks. The level-0 file for 3
+/// is replaced behind the recorder's back with `bytes`, a file no restore above ever reads.
+fn two_chains(bytes: Option<Vec<u8>>) -> Fixture {
+    let f = fixture();
+    put(&f.store, 1, 1, 3, &ltx(1, 3, 1, 12, None));
+    if let Some(bytes) = bytes {
+        put(&f.raw, 0, 3, 3, &bytes);
+    }
+    f
+}
+
+#[test]
+fn every_chain_of_a_faithful_replica_restores_alike() {
+    let f = two_chains(None);
+    let done = run(&f, &Acked::new()).unwrap();
+    assert_eq!(
+        done.chain_choice, 1,
+        "the planner had two chains to pick from"
+    );
+    assert!(done.chains >= 2, "{done:?}");
+    assert_eq!(done.chain_files, 4, "every file lies on a chain");
+}
+
+/// Canary: a level-0 file the planner passes over, with other pages than its commit, fails
+/// the check; every other judge passes the replica.
+#[test]
+fn a_chain_with_one_file_swapped_fails() {
+    let f = two_chains(Some(ltx(3, 3, 1, 99, Some(origin(3, 3)))));
+    let got = run(&f, &Acked::new()).unwrap_err();
+    let Violation::PathDependent { chain, end, answer } = got else {
+        panic!("expected a path-dependent restore, got {got:?}");
+    };
+    assert_eq!(end, 3);
+    assert!(chain.contains("0:3-3"), "{chain}");
+    assert_eq!(answer, PathAnswer::DiffersAt { page: 1 });
+}
+
+/// A chain whose file the restore cannot read fails with the restore's words.
+#[test]
+fn a_chain_the_restore_cannot_read_fails() {
+    let f = two_chains(Some(b"not an ltx file".to_vec()));
+    let got = run(&f, &Acked::new()).unwrap_err();
+    assert!(
+        matches!(
+            got,
+            Violation::PathDependent {
+                answer: PathAnswer::Failed { .. },
+                ..
+            }
+        ),
+        "{got:?}"
+    );
+}
+
+/// A file put before its id was put again for another commit is stale, and only that file.
+#[test]
+fn only_a_file_put_before_the_reuse_is_stale() {
+    let f = two_chains(None);
+    let files = replica_files(&crate::remote::Bucket::Mem(f.raw.clone()));
+    // The recorder holds the puts of 1-1, 2-2, 3-3 and then 1-3, at positions 0 to 3.
+    let at = |took: usize| BTreeMap::from([(txid(3), took)]);
+    let stale = |took: usize| paths::stale_files(&f.recorder, &at(took), &files);
+    assert!(stale(0).is_empty(), "nothing was put before position 0");
+    assert_eq!(
+        stale(3),
+        BTreeSet::from([fkey(0, 3, 3)]),
+        "1-3 was put at 3, 3-3 before it"
+    );
+    assert_eq!(stale(4), BTreeSet::from([fkey(0, 3, 3), fkey(1, 1, 3)]));
+    assert!(
+        paths::stale_files(&f.recorder, &BTreeMap::new(), &files).is_empty(),
+        "no reuse, nothing is stale"
+    );
+}
+
+/// The exemption is the file's: with the swapped file marked stale the chains that avoid it
+/// are still restored and judged, and the swapped file's chain is not.
+#[test]
+fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
+    let f = two_chains(Some(ltx(3, 3, 1, 99, Some(origin(3, 3)))));
+    let (cover, reused) = covers_with_reuse(&f.model, &f.recorder, Ground::default()).unwrap();
+    assert!(reused.is_empty(), "nothing was put twice");
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let files = replica_files(&remote);
+    let judge = |stale: &BTreeSet<FileKey>| {
+        let lost = BTreeSet::new();
+        let judge = as_of::Judge {
+            remote: &remote,
+            files: &files,
+            model: &f.model,
+            cover: &cover,
+            stale,
+            staging: None,
+            lost: &lost,
+            damaged: &[],
+            taint: None,
+            nodes: std::cell::OnceCell::new(),
+        };
+        let mut out = Checked::default();
+        judge.paths(txid(3), &mut out).map(|()| out)
+    };
+    assert!(
+        judge(&BTreeSet::new()).is_err(),
+        "the swapped file is judged"
+    );
+    let out = judge(&BTreeSet::from([fkey(0, 3, 3)])).unwrap();
+    assert_eq!(out.chains, 1, "the level-1 file's chain alone is left");
 }

@@ -112,6 +112,9 @@ pub struct Judge<'a> {
     pub model: &'a Model,
     /// Which commit each transaction covers.
     pub cover: &'a BTreeMap<Txid, CommitId>,
+    /// The files put before an id they hold was put again for another commit
+    /// ([`super::paths::stale_files`]).
+    pub stale: &'a BTreeSet<FileKey>,
     /// The staging recorder, when the run kept one with a clock.
     pub staging: Option<&'a RecorderLog>,
     /// Transactions a bucket rollback took for good.
