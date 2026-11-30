@@ -13,8 +13,10 @@
 //!
 //! - `Txid`: the pages must equal that restore's exactly, whatever compacted since.
 //! - `AsOf`: the same, unless the restore reports it took an earlier state because the instant
-//!   fell inside a file compacted since ([`lsr_core::Restored::inside_file`]); that answer is
-//!   held to the history judge's as-of bound alone.
+//!   fell inside a file compacted since ([`lsr_core::Restored::inside_file`]), or the run put a
+//!   file stamped no later than the instant during the restore's life, or the run's level-0
+//!   stamps run backwards across the instant (`Runner::stamps_straddle`, docs/decisions/D338.md);
+//!   those answers are held to the history judge's as-of bound alone.
 //! - `Latest`: a state the history holds, reached no earlier than the replica's newest
 //!   transaction at the start and no later than at the end.
 //!
@@ -291,6 +293,8 @@ impl Runner {
                     self.report.reach.bump("restore.during.inside_file");
                 } else if self.commit_arrived_stamped_before(active.began, at) {
                     self.report.reach.bump("restore.during.late_file");
+                } else if self.stamps_straddle(at, restored.reached()) {
+                    self.report.reach.bump("restore.during.backwards_stamps");
                 } else {
                     return Err(fault(DuringFault::Differs));
                 }
@@ -347,6 +351,43 @@ impl Runner {
                     if (key.level() == Level::ZERO || key.level() == Level::SNAPSHOT)
                         && *created_at <= instant)
             })
+    }
+}
+
+impl Runner {
+    /// Whether the level-0 files put in this run carry created-at times that run backwards
+    /// across `instant`: a transaction `a` stamped after it and a later transaction `b`
+    /// stamped at or before it (the clock stepped back across a restart, and the first file
+    /// after it was stamped from the earlier time), with the restore having reached `a`.
+    ///
+    /// The judge believed an `AsOf` instant picks the same chain from any listing that holds
+    /// the transactions it names. That holds only while stamps rise with transactions. A
+    /// compaction stamps its output with its newest input's time (here and in Go), so folding
+    /// `a` and `b` into one file makes `a` eligible by `b`'s stamp, and the restore then
+    /// reaches past `a` while the same restore over the level-0 files stopped before it. Both
+    /// answers are what the contract says of the stamps the listing held; the history judge's
+    /// as-of bound still holds the pages.
+    fn stamps_straddle(&self, instant: Timestamp, reached: Txid) -> bool {
+        let mut after: Option<Txid> = None;
+        let mut before: Vec<Txid> = Vec::new();
+        for event in self.w.remote_recorder.events() {
+            let RecorderEvent::Put {
+                key, created_at, ..
+            } = event
+            else {
+                continue;
+            };
+            if key.level() != Level::ZERO {
+                continue;
+            }
+            let txid = key.range().max();
+            if created_at > instant {
+                after = Some(after.map_or(txid, |held| held.min(txid)));
+            } else {
+                before.push(txid);
+            }
+        }
+        after.is_some_and(|a| a <= reached && before.iter().any(|b| *b > a))
     }
 }
 
