@@ -1,0 +1,11 @@
+# A date carried for staged frames survives the replica's catch-up, so a later young commit
+# inherits it: the judge, which clears at the caught-up image, must call that a false trip.
+name = "failstop-carried-date-outlives-replication-sim"
+patch = "failstop-carried-date-outlives-replication"
+fix = "claude/failstop-young"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "failstop_young::a_young_commit_after_a_long_caught_up_stretch_never_trips",
+]
+unaided_miss = "Fail-stop needs an outage or doubt held past the age bound with the write gate in play, a scenario longer than the swarm's draw; only the named failstop scenarios and lag tests reach it."

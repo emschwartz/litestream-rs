@@ -156,7 +156,9 @@ impl FailStopJudge {
     }
 
     /// The app committed at `at` (`true_at` with steps taken out), taking the database from the
-    /// image `before` to `after`.
+    /// image `before` to `after`. One call per commit: a batch folded into one call hides the
+    /// commits whose pages rewrite an image the replica already holds, which the replica still
+    /// lacks as transactions.
     pub fn committed(
         &mut self,
         at: Timestamp,
@@ -166,6 +168,11 @@ impl FailStopJudge {
     ) {
         if self.since.is_none() {
             self.images.clear();
+        }
+        // The image the replica may hold stands in the list whatever cleared it last: a reset
+        // by [`Self::replica_changed_outside`] keeps the clock running and leaves no image, and
+        // a commit that rewrites it would then be the only entry, an image seen once.
+        if self.images.is_empty() {
             self.images.push(before);
         }
         // The engine dates each commit by its own clock's stamp and takes the oldest, so after a
@@ -175,6 +182,10 @@ impl FailStopJudge {
         let (wall, true_since) = self.since.unwrap_or((at, true_at));
         self.since = Some((wall.min(at), true_since));
         self.images.push(after);
+        debug_assert!(
+            self.images.len() >= 2,
+            "a commit leaves its before and after images"
+        );
     }
 
     /// Something outside the engine changed the replica (a rollback, an operator's delete,
@@ -625,6 +636,34 @@ mod tests {
 
     fn age_trip(since: i64) -> Option<Trip> {
         Some(Trip::UnreplicatedTooLong { since: ts(since) })
+    }
+
+    /// Commits that rewrite the very image the replica holds still lack on the replica, and the
+    /// engine counts their frames: an equal restored image after a reset of the judge's list does
+    /// not say the replica holds them.
+    #[test]
+    fn commits_that_rewrite_the_replicas_image_keep_the_judge_behind() {
+        let image = lsr_history::Digest::genesis();
+        let mut judge = caught_up();
+        judge.replica_changed_outside();
+        judge.committed(ts(4_000), 4_000, image, image);
+        judge.caught_up(image, false);
+        assert!(judge.behind());
+    }
+
+    /// The counterpart: after a reset by an outside change, a commit that does change the image
+    /// is still judged caught up when the replica shows that image, so a clock the engine keeps
+    /// running is a false trip.
+    #[test]
+    fn a_commit_that_changes_the_image_clears_the_judge_once_the_replica_shows_it() {
+        let before = lsr_history::Digest::genesis();
+        let after = lsr_history::Digest::link(1, &before, b"changed");
+        let mut judge = caught_up();
+        judge.replica_changed_outside();
+        judge.committed(ts(4_000), 4_000, before, after);
+        assert!(judge.behind());
+        judge.caught_up(after, false);
+        assert!(!judge.behind());
     }
 
     /// An equal image does not clear the judge while a snapshot for a finding of commits is owed.

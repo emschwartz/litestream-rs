@@ -185,29 +185,28 @@ impl Runner {
     /// engine commit made elsewhere (a drain), is still counted: the engine counts frames it
     /// has not staged, and a table that lacks page 1 counts its bump as a change.
     pub(super) fn fail_stop_commits(&mut self, checkpointed: bool) {
-        let commits = self.w.model.commits().len();
-        if commits == self.fail_stop_commits {
-            return;
-        }
-        let first = std::mem::replace(&mut self.fail_stop_commits, commits);
         let at = self.op_began;
-        let after = image_digest(&self.w.model.newest_image());
-        let before = std::mem::replace(&mut self.fail_stop_image, after);
-        let engine_only = self
+        let new = self
             .w
             .model
             .commits()
-            .get(first..)
-            .is_some_and(|new| new.iter().all(|rec| rec.engine));
-        if checkpointed && engine_only && before == after {
-            return;
+            .get(self.fail_stop_commits..)
+            .unwrap_or_default();
+        // One at a time: a batch whose commits rewrite one image would count as a single change.
+        for commit in new {
+            let after = image_digest(&commit.image);
+            let before = std::mem::replace(&mut self.fail_stop_image, after);
+            if checkpointed && commit.engine && before == after {
+                continue;
+            }
+            self.fail_stop.committed(
+                at,
+                at.unix_millis().saturating_sub(self.jumped),
+                before,
+                after,
+            );
         }
-        self.fail_stop.committed(
-            at,
-            at.unix_millis().saturating_sub(self.jumped),
-            before,
-            after,
-        );
+        self.fail_stop_commits = self.w.model.commits().len();
     }
 
     /// The bound the engines of this run are built with.
