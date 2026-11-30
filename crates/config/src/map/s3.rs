@@ -230,7 +230,7 @@ fn read_query(
         }
         "caFile" | "ca-file" if !value.is_empty() => {
             return Err(not_in_litestream_rs(
-                "a CA file of the replica's own; to trust a private CA, use SSL_CERT_FILE or SSL_CERT_DIR on Linux, or the system's certificate store on macOS and Windows",
+                "add the CA to the system's certificate store instead; on Linux, SSL_CERT_FILE or SSL_CERT_DIR, when set, is read in place of that store",
             ));
         }
         "partSize" | "part-size" => match value.parse::<u64>() {

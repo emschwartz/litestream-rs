@@ -123,7 +123,7 @@ use Rule::{Implemented, NoEffect};
 /// Go's `ca-file` (added after 3e0fdc0): not built until someone asks for it (#595,
 /// docs/decisions/D373.md). The refusal says how to trust a private CA today, through the roots
 /// the store already reads (`lsr_store_s3`'s trust module doc).
-const CA_FILE: &str = "a CA file of the replica's own (to trust a private CA, use SSL_CERT_FILE or SSL_CERT_DIR on Linux, or the system's certificate store on macOS and Windows)";
+const CA_FILE: &str = "a CA file in the config (add the CA to the system's certificate store instead; on Linux, SSL_CERT_FILE or SSL_CERT_DIR, when set, is read in place of that store)";
 
 const fn off_only(name: &'static str, read: Read, at: OffValue, feature: &'static str) -> Key {
     key(name, read, Rule::OffOnly(at, feature))
