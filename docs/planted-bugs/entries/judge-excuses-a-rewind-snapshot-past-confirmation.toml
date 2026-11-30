@@ -1,0 +1,8 @@
+# The fail-stop judge keeps excusing an age trip dated at a rewind snapshot's stamp after the
+# engine has confirmed that snapshot: a false trip from an engine that uploaded the snapshot but
+# kept dating lag from it would pass (docs/decisions/D366.md).
+name = "judge-excuses-a-rewind-snapshot-past-confirmation"
+fix = "plant"
+package = "lsr-sim"
+tests = ["failstop::tests::a_trip_on_a_snapshot_for_a_rewind_stands_until_the_engine_confirms_it"]
+unaided_miss = "A checker plant: it makes the judge more lenient, so no engine history fails under it; only the judge's own unit test, which feeds a confirmation after the snapshot, sees the exemption outlive it."

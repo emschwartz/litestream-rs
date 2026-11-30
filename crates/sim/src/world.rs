@@ -946,6 +946,17 @@ impl World {
         staged.is_some() && staged != self.model.newest_commit()
     }
 
+    /// The newest level-0 file in staging: its transaction and header stamp, the date the engine
+    /// gives it while the replica lacks it. `None` when staging is empty or cannot be read.
+    #[must_use]
+    pub fn newest_staged_stamp(&self) -> Option<(u64, Timestamp)> {
+        let newest = self.newest_staged().ok()??;
+        let bytes = self.read_staged(&newest.key).ok()?;
+        let header =
+            lsr_ltx::Header::decode(bytes.first_chunk::<{ lsr_ltx::HEADER_LEN }>()?).ok()?;
+        Some((newest.key.range().max().get(), header.fields().timestamp))
+    }
+
     /// The level-0 files in staging; none when it cannot be listed.
     #[must_use]
     pub fn staged_level_zero(&self) -> Vec<FileKey> {
