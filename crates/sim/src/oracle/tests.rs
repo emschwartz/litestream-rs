@@ -512,6 +512,7 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
     assert!(reused.is_empty(), "nothing was put twice");
     let remote = crate::remote::Bucket::Mem(f.raw.clone());
     let files = replica_files(&remote);
+    let restores = crate::restores::Restores::default();
     let judge = |stale: &BTreeSet<FileKey>| {
         let lost = BTreeSet::new();
         let judge = as_of::Judge {
@@ -525,6 +526,7 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
             damaged: &[],
             taint: None,
             nodes: std::cell::OnceCell::new(),
+            restores: &restores,
         };
         let mut out = Checked::default();
         judge.paths(txid(3), &mut out).map(|()| out)

@@ -2524,9 +2524,14 @@ impl Runner {
             .taint
             .span(&self.w.remote_recorder)
             .map(|span| (&self.w.taint, span));
-        self.w
-            .history
-            .judge(&self.w.remote_raw, now, &damaged, ask, taint)
+        self.w.history.judge(
+            &self.w.restores,
+            &self.w.remote_raw,
+            now,
+            &damaged,
+            ask,
+            taint,
+        )
     }
 
     /// After a drain that finished: `Latest` is the local head, unless a bucket rollback
@@ -3439,6 +3444,7 @@ pub fn run_ops(seed: Seed, ops: &[Op], opts: &Opts) -> Result<RunReport, Failure
     runner.tally_stores();
     runner.tally_parts();
     runner.w.history.tally(&mut runner.report.reach);
+    runner.w.restores.tally(&mut runner.report.reach);
     runner.w.taint.tally(&mut runner.report.reach);
     let go = &runner.w.go;
     let reach = &mut runner.report.reach;

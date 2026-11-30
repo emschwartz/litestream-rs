@@ -38,6 +38,7 @@ fn a_restore_of_a_state_adopted_from_damage_fails() {
     // Adopted as plain truth, the damaged state passes as a node: the hole.
     history
         .judge(
+            &crate::restores::Restores::default(),
             &crate::remote::Bucket::Mem(remote.clone()),
             NOW,
             &[],
@@ -48,6 +49,7 @@ fn a_restore_of_a_state_adopted_from_damage_fails() {
     history.adopted_corruption(&model);
     let got = history
         .judge(
+            &crate::restores::Restores::default(),
             &crate::remote::Bucket::Mem(remote.clone()),
             NOW,
             &[],

@@ -253,3 +253,38 @@ proptest! {
         prop_assert_eq!(unique.len(), found.chains.len());
     }
 }
+/// [`Reach::over`] by its definition: every end some chain of files reaches, found by
+/// extending every end found with every file until nothing new is found.
+fn reach_by_definition(files: &[FileInfo]) -> BTreeSet<Txid> {
+    let mut ends: BTreeSet<Txid> = files
+        .iter()
+        .filter(|f| usable(f) && begins_at_one(f))
+        .map(|f| f.key.range().max())
+        .collect();
+    loop {
+        let found: Vec<Txid> = files
+            .iter()
+            .filter(|f| usable(f) && !f.key.level().is_snapshot())
+            .filter(|f| {
+                ends.iter()
+                    .any(|end| links(f.key.range().min(), Some(*end)) && f.key.range().max() > *end)
+            })
+            .map(|f| f.key.range().max())
+            .filter(|max| !ends.contains(max))
+            .collect();
+        if found.is_empty() {
+            return ends;
+        }
+        ends.extend(found);
+    }
+}
+
+proptest! {
+    /// The reach, found in one ascending pass, is the reach by definition.
+    #[test]
+    fn the_reach_is_every_end_a_chain_reaches(files in arbitrary_files()) {
+        let got = Reach::over(&files, |_| true);
+        let want = reach_by_definition(&files);
+        prop_assert_eq!(got.0, want);
+    }
+}

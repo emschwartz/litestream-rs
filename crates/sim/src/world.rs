@@ -327,6 +327,9 @@ pub struct World {
     pub acked: Acked,
     /// The commit log and the content judge (`lsr-history`).
     pub history: History,
+    /// The restores an oracle check's two judges share, kept between checks
+    /// ([`crate::restores`]).
+    pub restores: crate::restores::Restores,
     /// Transactions a bucket rollback took from the replica for good.
     pub lost: BTreeSet<Txid>,
     /// Power losses whose recovery brought back a commit an earlier loss took.
@@ -503,6 +506,7 @@ impl World {
             model,
             acked: Acked::new(),
             history,
+            restores: crate::restores::Restores::default(),
             lost: BTreeSet::new(),
             resurrected: 0,
             go: crate::go_writer::GoWriter::default(),
@@ -1619,14 +1623,18 @@ impl World {
             lost: &self.lost,
             taint: Some(&self.taint),
             damaged: &damaged,
+            restores: Some(&self.restores),
         };
-        check_with(
+        self.restores.begin(&self.remote_raw);
+        let checked = check_with(
             &self.model,
             &self.remote_recorder,
             &self.remote_raw,
             &self.acked,
             ground,
-        )
+        );
+        self.restores.end();
+        checked
     }
 }
 

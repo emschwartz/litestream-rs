@@ -22,11 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lsr_core::conformance::block_on;
-use lsr_core::{
-    AsOfInside, CreatedAtSource, FileInfo, FileKey, MemSink, PlanOutcome, RestoreError,
-    RestoreOptions, RestoreTarget, restore_with,
-};
+use lsr_core::{CreatedAtSource, FileInfo, FileKey, PlanOutcome, RestoreError, RestoreTarget};
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{Checked, Violation, bug_fault, first_diff};
@@ -126,6 +122,8 @@ pub struct Judge<'a> {
     /// The digest of every state the application committed, taken once when a restore inside
     /// the tainted range needs it.
     pub nodes: std::cell::OnceCell<BTreeSet<lsr_history::Digest>>,
+    /// The restores the check shares with the history judge ([`crate::restores`]).
+    pub restores: &'a crate::restores::Restores,
 }
 
 /// The instants worth asking about: just before, at and just after each
@@ -360,26 +358,22 @@ impl Judge<'_> {
         }
     }
 
-    /// Whether `db` is a state the application committed.
-    fn is_node(&self, db: &lsr_core::Database) -> bool {
+    /// Whether the state `digest` names is one the application committed.
+    fn is_node(&self, digest: lsr_history::Digest) -> bool {
         let nodes = self.nodes.get_or_init(|| {
             self.model
                 .commits()
                 .iter()
-                .map(|rec| crate::history::image_digest(&rec.image))
+                .map(|rec| self.restores.image(rec))
                 .collect()
         });
-        nodes.contains(&crate::history::database_digest(db))
+        nodes.contains(&digest)
     }
 
     /// Restores `target`, taking the earlier state when an instant falls
     /// inside a file, and compares a database it builds with the model.
     pub fn restore(&self, target: RestoreTarget) -> Result<Answer, Violation> {
-        let sink = MemSink::new();
-        let options = RestoreOptions {
-            as_of_inside: AsOfInside::TakeEarlier,
-        };
-        let restored = block_on(restore_with(self.remote, target, options, sink.clone()));
+        let restored = self.restores.restore(self.remote, target)?;
         // A file another writer put may not follow the engine's chain (another page size,
         // say): the restore's typed refusal of it is counted as one inside the range.
         if let Err(RestoreError::File { key, .. }) = &restored
@@ -396,13 +390,10 @@ impl Judge<'_> {
             }
             Err(other) => return Err(bug_fault(format!("restore {target:?}: {other}"))),
         };
-        let reached = done.reached();
+        let reached = done.reached;
         if let Some((taint, span)) = self.taint {
             if span.holds_target(target, Some(reached)) {
-                let db = sink
-                    .published()
-                    .ok_or_else(|| bug_fault("restore returned without publishing"))?;
-                let verdict = if self.is_node(&db) {
+                let verdict = if self.is_node(done.digest) {
                     crate::taint::Verdict::Sound
                 } else {
                     crate::taint::Verdict::Wrong
@@ -410,7 +401,7 @@ impl Judge<'_> {
                 taint.judge(span, verdict);
                 return Ok(Answer::Reached {
                     txid: reached,
-                    inside: done.inside_file(),
+                    inside: done.inside,
                 });
             }
             taint.clean();
@@ -422,10 +413,13 @@ impl Judge<'_> {
             .ok_or_else(|| {
                 bug_fault(format!("no commit known for transaction {}", reached.get()))
             })?;
-        let db = sink
-            .published()
-            .ok_or_else(|| bug_fault("restore returned without publishing"))?;
-        if let Some(page) = first_diff(&commit.image, &db) {
+        // Equal digests are equal images. Unequal ones are compared page by page, on a database
+        // the restore builds again, to name the first page that differs; an image that differs
+        // only in what the comparison ignores (the page size) passes, as it always has.
+        if done.digest != self.restores.image(commit)
+            && let Ok((_, db)) = crate::restores::run(self.remote, target)?
+            && let Some(page) = first_diff(&commit.image, &db)
+        {
             return Err(Violation::RestoreMismatch {
                 target,
                 commit: commit.id,
@@ -434,7 +428,7 @@ impl Judge<'_> {
         }
         Ok(Answer::Reached {
             txid: reached,
-            inside: done.inside_file(),
+            inside: done.inside,
         })
     }
 }
