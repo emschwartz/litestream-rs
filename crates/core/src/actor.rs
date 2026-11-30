@@ -2345,7 +2345,16 @@ impl Actor {
                     self.set_upload(uploaded.state);
                     last = uploaded.did;
                 }
-                Err(failed) => return Some(self.upload_failed(env, failed, plan, now).await),
+                Err(failed) => {
+                    // The store answered the files this tick already put, so what fails now is
+                    // the first failure in a row, not one more of a run that moved nothing: a
+                    // backlog under a store that fails some requests keeps its pace
+                    // (`docs/decisions/D336.md`).
+                    if matches!(last, Did::Put(_) | Did::AlreadyPut(_)) {
+                        self.upload_succeeded();
+                    }
+                    return Some(self.upload_failed(env, failed, plan, now).await);
+                }
             }
             if matches!(last, Did::Put(_) | Did::AlreadyPut(_)) {
                 self.kept.suspect_staged = None;
