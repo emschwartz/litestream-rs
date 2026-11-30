@@ -280,12 +280,12 @@ impl Runner {
             )
         {
             self.report.reach.bump("http_fault.denial_in_flight");
-            self.denial_in_flight = Some(first);
+            self.denial_in_flight.extend(owed.kinds.iter().copied());
             return Ok(());
         }
         // A stop that ends the tick while the part was in flight is the report: the engine took
         // the stop before it polled the upload, and the next upload meets the refusal afresh.
-        if owed.parts_only && matches!(ended, TickEnd::Done(Tick::Stopped(_))) {
+        if owed.parts_only && stops_for_an_operator(ended) {
             self.report.reach.bump("http_fault.denial_overtaken");
             return Ok(());
         }
@@ -312,17 +312,21 @@ impl Runner {
     /// # Errors
     /// [`Violation::DenialMisreported`].
     fn judge_carried_denial(&mut self, ended: &TickEnd<Tick>) -> Result<(), Violation> {
-        let Some(carried) = self.denial_in_flight else {
+        let Some(&carried) = self.denial_in_flight.first() else {
             return Ok(());
         };
+        // Refusals carried from several ticks: the engine reports one, as it does for a batch.
         let reported = Task::ALL.iter().any(|task| {
-            self.actor
-                .degraded(*task)
-                .is_some_and(|degraded| degraded.cause == DegradedCause::StoreDenied(carried))
+            self.actor.degraded(*task).is_some_and(|degraded| {
+                self.denial_in_flight
+                    .iter()
+                    .any(|why| degraded.cause == DegradedCause::StoreDenied(*why))
+            })
         });
         match ended {
             _ if reported => self.report.reach.bump("http_fault.denial_reported_later"),
-            TickEnd::Done(Tick::Stopped(_)) | TickEnd::Crashed { .. } => {
+            TickEnd::Crashed { .. } => self.report.reach.bump("http_fault.denial_overtaken"),
+            _ if stops_for_an_operator(ended) => {
                 self.report.reach.bump("http_fault.denial_overtaken");
             }
             TickEnd::Done(Tick::Ran {
@@ -336,8 +340,25 @@ impl Runner {
             }
             TickEnd::Done(_) => return Ok(()),
         }
-        self.denial_in_flight = None;
+        self.denial_in_flight.clear();
         Ok(())
+    }
+
+    /// At the end of a history, after every fault healed and the engine drained, no refusal may
+    /// still be carried: an engine that dropped it without a report, a stop or a publish over
+    /// it would otherwise pass for ever (the judge waits for one of those three).
+    ///
+    /// # Errors
+    /// [`Violation::DenialMisreported`].
+    pub(super) fn denial_unresolved(&self) -> Result<(), Violation> {
+        match self.denial_in_flight.first() {
+            Some(&expected) => Err(Violation::DenialMisreported {
+                expected,
+                got: "nothing: a refused part was never reported, overtaken or published over"
+                    .to_owned(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// The refusals met since [`Self::denials_baseline`], and moves the baseline past them.
@@ -458,6 +479,17 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
         | DegradedCause::Bug
         | DegradedCause::Stalled(_) => false,
     }
+}
+
+/// Whether a tick ended in a stop that tells an operator what to fix: the stop is itself the
+/// report that overtakes a refusal still in flight. The shutdown deadline and a bug tell an
+/// operator nothing of a refused part, and a finished drain is no stop at all.
+fn stops_for_an_operator(ended: &TickEnd<Tick>) -> bool {
+    matches!(
+        ended,
+        TickEnd::Done(Tick::Stopped(cause))
+            if !matches!(cause, lsr_core::StopCause::Shutdown | lsr_core::StopCause::Bug)
+    )
 }
 
 /// The refusals one tick met, as [`Runner::judge_denials`] weighs them.
