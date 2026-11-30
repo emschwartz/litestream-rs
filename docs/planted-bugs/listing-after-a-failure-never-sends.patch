@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index c3135532d..3530dbe67 100644
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -351,6 +351,9 @@ pub(crate) async fn list_step<L: Role, S: Role>(
+     empty.learn(&inventory, &starts);
+     let confirmed = state.confirmed();
+     let newest = inventory.newest();
++    if matches!(state, UploadState::ListFirst { .. }) && newest < newest_staged {
++        return Err(fail(state, Fault::StoreTransient));
++    }
+     if newest > newest_staged {
+         return Err(fail(state, Fault::RemoteAheadOfLocal));
+     }

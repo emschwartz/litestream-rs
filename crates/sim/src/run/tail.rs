@@ -29,7 +29,7 @@
 
 use std::time::Duration;
 
-use lsr_core::{DegradedCause, Entropy, Event, FileKey};
+use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey};
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
@@ -47,13 +47,19 @@ pub(super) enum Rule {
 }
 
 impl Rule {
-    /// Ticks a commit may take to reach the replica: a rate of failing requests makes the number
-    /// of attempts it needs a matter of luck, and the budget counts attempts, not seconds.
+    /// Ticks a commit may take to reach the replica. Under a rate of failing requests the number
+    /// of attempts it needs is a matter of luck, so [`Self::counts_attempts`] judges it and the
+    /// ticks are only a backstop for an engine that never attempts.
     const fn ticks(self) -> u32 {
         match self {
             Self::Permanent(imposed) if imposed.requests_fail => RATE_TAIL_TICKS,
             Self::Permanent(_) | Self::Healthy => TAIL_TICKS,
         }
+    }
+
+    /// Whether a commit's wait is judged in the engine's attempts rather than in ticks.
+    const fn counts_attempts(self) -> bool {
+        matches!(self, Self::Permanent(imposed) if imposed.requests_fail)
     }
 
     /// Simulated time between two commits: with deletes refused, long enough for the whole
@@ -393,6 +399,8 @@ impl Runner {
             let mut excused = false;
             let mut reached = false;
             let mut pending = 0;
+            // The engine's own attempts at the commit.
+            let mut attempts = 0_u32;
             // Another writer's files at the tip, which a fresh process took for its own
             // (`docs/decisions/D321.md`, the misses the owner accepted), move the frontier the
             // bound counts from: the lag is not judged then, and counted apart.
@@ -409,13 +417,57 @@ impl Runner {
                 }
             };
             for _ in 0..rule.ticks() {
-                pending = pending.max(self.pending(frontier));
+                let owed = self.pending(frontier);
+                pending = pending.max(owed);
                 let bound = self.lag_bound(pending);
                 let tick_began = self.now();
                 let faults0 = self.faults_fired_under(rule);
                 let (step, stats) = self.step(None)?;
                 if matches!(rule, Rule::Permanent(_)) {
                     self.note_permanent();
+                }
+                if rule.counts_attempts() {
+                    let faulted = self.faults_fired_under(rule) != faults0;
+                    // An attempt is a tick that listed the replica with a staged file waiting
+                    // to go up, whichever task's: a failed one leaves no event of the upload
+                    // task alone, so another task's attempts may be counted, never missed.
+                    let counted = stats.remote.lists > 0
+                        && owed > 0
+                        && !matches!(stats.event, Some(Event::Maintained { .. }));
+                    if counted {
+                        attempts = attempts.saturating_add(1);
+                        within(
+                            Bound::DrainAttempts,
+                            u64::from(attempts),
+                            u64::from(RATE_TAIL_ATTEMPTS),
+                        )?;
+                    }
+                    // The attempt was whole when no fault fired in it, and the engine's step then
+                    // listed and sent a file or part of one: ending on a listing, on nothing or on
+                    // a fault of its own with a file staged is an attempt that answered every
+                    // request and published nothing, the livelock the attempts budget would
+                    // otherwise take for bad luck.
+                    if counted && !faulted {
+                        let published = matches!(
+                            stats.event,
+                            Some(Event::Uploaded(
+                                Did::Put(_) | Did::AlreadyPut(_) | Did::Diverged { .. }
+                            ))
+                        );
+                        if published {
+                            self.report.reach.bump("liveness.clean_attempt_published");
+                        }
+                        let stuck = matches!(
+                            stats.event,
+                            Some(
+                                Event::Uploaded(Did::Listed { .. } | Did::Nothing)
+                                    | Event::Idle
+                                    | Event::Retrying { .. }
+                                    | Event::Degraded { .. }
+                            )
+                        );
+                        within(Bound::CleanAttemptsUnpublished, u64::from(stuck), 0)?;
+                    }
                 }
                 if self.faults_fired_under(rule) != faults0 {
                     // Something the world still imposes fired: the window starts again after
