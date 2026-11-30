@@ -45,6 +45,7 @@ mod kill_after_fault;
 mod ladder;
 #[cfg(test)]
 mod level_holes;
+#[cfg(test)]
 mod listed_foreign;
 #[cfg(test)]
 mod liveness;
