@@ -147,8 +147,8 @@ func lsrDump(path string) lsrDumpOut {
 			return lsrDumpOut{Error: err.Error(), DBs: []lsrDumpDB{}, Config: out.Config}
 		}
 		for _, db := range dbs {
-			// The one field check DB.Open makes before it touches a file (db.go:872 at
-			// 3e0fdc0); replicate's start fails on it.
+			// The one field check DB.Open makes before it touches a file (db.go:873 at
+			// d642746); replicate's start fails on it.
 			if db.MinCheckpointPageN <= 0 {
 				return lsrDumpOut{Error: "minimum checkpoint page count required", DBs: []lsrDumpDB{}, Config: out.Config}
 			}

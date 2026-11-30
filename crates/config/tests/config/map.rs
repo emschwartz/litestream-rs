@@ -621,6 +621,18 @@ fn s3_refusals() {
         s3_refusal("      url: s3://b/p?storageClass=GLACIER\n"),
         ReplicaProblem::QueryNotInV1 { .. }
     ));
+    for name in ["caFile", "ca-file"] {
+        let refusal = s3_refusal(&format!("      url: s3://b/p?{name}=/ca.pem\n"));
+        assert!(
+            matches!(&refusal, ReplicaProblem::QueryNotInV1 { name: n, .. } if n == name),
+            "{refusal:?}"
+        );
+        let shown = refusal.to_string();
+        for words in [name, "SSL_CERT_FILE", "SSL_CERT_DIR", "certificate store"] {
+            assert!(shown.contains(words), "{words} in {shown}");
+        }
+    }
+    planned("dbs:\n  - path: /data/app.db\n    replica:\n      url: s3://b/p?caFile=\n");
     assert!(matches!(
         s3_refusal("      url: s3://b/p?forcePathstyle=true\n"),
         ReplicaProblem::QueryUnknown { .. }

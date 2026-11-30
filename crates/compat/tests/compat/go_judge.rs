@@ -1,7 +1,7 @@
 //! Pinned Go as the independent judge of the simulator's replicas (`docs/decisions/D324.md`).
 //!
 //! The simulator's oracle decodes the replica with the code under test. Here a run's bucket is
-//! dumped in Go's file layout at the end of the run and the pinned Go (3e0fdc0) restores
+//! dumped in Go's file layout at the end of the run and the pinned Go (d642746) restores
 //! `Latest` from it; the pages must be the model's for the transaction the contract plans. Which
 //! replicas are put to Go is `lsr_sim::go_judge`'s rule. Go never sees an `AsOf` or a `-txid`:
 //! its semantics differ from ours there (`docs/differences-from-go.md`).

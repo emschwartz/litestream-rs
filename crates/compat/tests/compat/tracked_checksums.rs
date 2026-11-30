@@ -8,7 +8,10 @@
 //! - a mixed chain: an untracked snapshot and incremental file, then a tracked one, as a replica
 //!   would hold if a writer that tracks took over from one that does not.
 //!
-//! The results are D2's evidence for rollback to Go, recorded there.
+//! At 041a8c3 Go's compactor refused both with "post-apply checksum not allowed", the evidence
+//! D2 records for not tracking: released Go, through v0.5.18, still has that compactor, so
+//! rollback to a release needs untracked files. The pinned d642746 compacts both (upstream
+//! #1666), which these tests now show.
 
 #![expect(
     clippy::arithmetic_side_effects,
@@ -172,49 +175,39 @@ fn go_restore(dir: &Path) -> Restored {
     )
 }
 
-/// Every file tracked: Go restores the chain, and Go's compactor refuses it, because it forces
-/// `NoChecksum` on its output while copying the last input's post-apply checksum.
-#[test]
-#[ignore = "runs the pinned Go binaries; just compat"]
-fn go_restores_a_tracked_chain_and_cannot_compact_it() {
+/// Restores the chain under Go, compacts level 0 into level 1 with Go's compactor, then
+/// restores again from the level-1 file alone.
+fn go_restores_compacts_and_restores_the_compacted_file(tracked: [bool; 3]) {
     let dir = tempfile::tempdir().unwrap();
-    let pages = replica(dir.path(), [true, true, true]);
+    let pages = replica(dir.path(), tracked);
+    assert_eq!(go_restore(dir.path()), Restored::Pages(pages.clone()));
+    assert_eq!(go_compact(dir.path()), None);
+    let ltx = dir.path().join("replica").join("ltx");
+    let level1 = std::fs::read_dir(ltx.join("1")).unwrap().count();
+    assert_eq!(level1, 1, "one level-1 file");
+    std::fs::remove_dir_all(ltx.join("0")).unwrap();
+    std::fs::remove_file(dir.path().join("restored.db")).unwrap();
     assert_eq!(go_restore(dir.path()), Restored::Pages(pages));
-    let compacted = go_compact(dir.path());
-    assert!(
-        compacted
-            .as_ref()
-            .is_some_and(|e| e.contains("post-apply checksum not allowed")),
-        "{compacted:?}"
-    );
-    let level1 = dir.path().join("replica").join("ltx").join("1");
-    let left = std::fs::read_dir(&level1).map_or(0, |d| d.count());
-    assert_eq!(left, 0, "a refused compaction leaves no level-1 file");
 }
 
-/// Untracked files, then a tracked one: Go restores the chain, and Go's compactor refuses it
-/// for the tracked last input, as above.
+/// Every file tracked: Go restores the chain, and Go's compactor merges it into a file Go
+/// restores (upstream #1666; before it, Go refused with "post-apply checksum not allowed").
 #[test]
 #[ignore = "runs the pinned Go binaries; just compat"]
-fn go_restores_untracked_then_tracked_and_cannot_compact_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let pages = replica(dir.path(), [false, false, true]);
-    assert_eq!(go_restore(dir.path()), Restored::Pages(pages));
-    let compacted = go_compact(dir.path());
-    assert!(
-        compacted
-            .as_ref()
-            .is_some_and(|e| e.contains("post-apply checksum not allowed")),
-        "{compacted:?}"
-    );
+fn go_restores_and_compacts_a_tracked_chain() {
+    go_restores_compacts_and_restores_the_compacted_file([true, true, true]);
+}
+
+/// Untracked files, then a tracked one: as above, Go's compactor writes an untracked file.
+#[test]
+#[ignore = "runs the pinned Go binaries; just compat"]
+fn go_restores_and_compacts_untracked_then_tracked() {
+    go_restores_compacts_and_restores_the_compacted_file([false, false, true]);
 }
 
 /// The control: every file untracked, as litestream-rs writes them, compacts and restores.
 #[test]
 #[ignore = "runs the pinned Go binaries; just compat"]
 fn go_compacts_and_restores_an_untracked_chain() {
-    let dir = tempfile::tempdir().unwrap();
-    let pages = replica(dir.path(), [false, false, false]);
-    assert_eq!(go_compact(dir.path()), None);
-    assert_eq!(go_restore(dir.path()), Restored::Pages(pages));
+    go_restores_compacts_and_restores_the_compacted_file([false, false, false]);
 }
