@@ -1166,3 +1166,23 @@ fn a_chain_of_the_base_alone_has_no_whole_copy_candidate() {
     };
     assert_eq!(chain.whole_candidate(), None);
 }
+
+/// A rest planned after a kept part names the file the target falls inside, never a snapshot
+/// that ends at the target: the snapshot links to anything (it starts at transaction 1) but
+/// cannot extend the applied files, and a restore plans it afresh as a base. The writer's
+/// retention can leave exactly this listing under a restore in flight
+/// (`docs/decisions/D342.md`).
+#[test]
+fn a_rest_whose_target_is_a_snapshots_end_names_the_file_it_falls_inside() {
+    let applied = plan(&inv(&[at(9, 1, 2), at(0, 3, 3)]), KeyTarget::Latest)
+        .into_chain()
+        .unwrap();
+    let listing = inv(&[at(9, 1, 5), at(1, 4, 9)]);
+    assert_eq!(
+        plan_after(&listing, applied, KeyTarget::Txid(txid(5))),
+        PlanOutcome::InsideFile {
+            requested: txid(5),
+            file: key(1, 4, 9),
+        }
+    );
+}
