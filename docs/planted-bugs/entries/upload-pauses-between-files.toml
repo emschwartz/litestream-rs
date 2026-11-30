@@ -1,0 +1,10 @@
+# The upload task holds itself a quarter second after every put, so a backlog goes up a file at a
+# time with a pause between files. Under the each-read clock law the pause passes in ticks whose
+# clock steps the lag bound counts only for the ticks a commit's window is owed
+# (docs/decisions/D362.md): counting every tick's steps would excuse it.
+name = "upload-pauses-between-files"
+fix = "claude/lag-clock-law"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["clock_reads::a_backlog_sent_in_parts_reaches_the_replica_within_the_lag_bound"]
+unaided_miss = "A pause between files fails only a commit that waits behind a backlog sent in parts under the each-read law, and the swarm rarely starts its healthy tail with one (one nightly soak seed in about 1,700 did): 1,000 seeds from the fixed base found none."

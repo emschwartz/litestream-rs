@@ -84,6 +84,9 @@ pub struct SimClock {
     pause: Mutex<Option<(u8, u64)>>,
     // Pauses that fired since the clock was made.
     paused: Mutex<u32>,
+    // Milliseconds the each-read law's steps moved the driver on at the ends of ticks, since
+    // the clock was made.
+    stepped: Mutex<u64>,
 }
 
 impl SimClock {
@@ -106,6 +109,7 @@ impl SimClock {
             stall,
             pause: Mutex::new(None),
             paused: Mutex::new(0),
+            stepped: Mutex::new(0),
         }
     }
 
@@ -125,6 +129,14 @@ impl SimClock {
         *self.paused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Milliseconds the each-read law's steps have moved the driver on so far, past where the
+    /// tick began and what it stalled: time that passed only because the code under test read
+    /// its clock. Always zero under [`ClockLaw::PerTick`].
+    #[must_use]
+    pub fn stepped(&self) -> u64 {
+        *self.stepped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The law it moves by.
     #[must_use]
     pub const fn law(&self) -> ClockLaw {
@@ -142,6 +154,12 @@ impl SimClock {
         *self.pause.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let stalled = self.stalled_now();
         self.stall.take();
+        if let Some(last) = last {
+            let law = u64::try_from(last.unix_millis().saturating_sub(stalled.unix_millis()))
+                .unwrap_or(0);
+            let mut stepped = self.stepped.lock().unwrap_or_else(PoisonError::into_inner);
+            *stepped = stepped.saturating_add(law);
+        }
         let end = last.map_or(stalled, |last| last.max(stalled));
         if end > self.driver.now() {
             self.driver.set(end);

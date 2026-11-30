@@ -15,7 +15,10 @@
 //! trust (its fsync failed) is no transaction: the engine writes it again under the same name
 //! from the WAL as it stands, the commit among it, as Go keeps a transaction's number until its
 //! sync succeeds. Once staging or the bucket holds other bytes at its name it stops counting
-//! as before the commit ([`Before`]). Each must within [`Runner::lag_bound`] of simulated time.
+//! as before the commit ([`Before`]). Each must within [`Runner::lag_bound`] of simulated time,
+//! plus what the each-read clock law added in the window's ticks ([`crate::SimClock::stepped`])
+//! for at most the ticks the window is owed ([`Runner::stepped_ticks`], docs/decisions/D362.md):
+//! time that passed only because the code read its clock, which one reading per tick never shows.
 //! And the tail may hand no more bytes to uploads the store never takes than one file in
 //! flight: a job that restarts from scratch with nothing failing wastes a slice each time.
 //!
@@ -230,7 +233,7 @@ impl Runner {
         Allowance {
             slice: limits.slice_bytes,
             staged: limits.staged_bytes,
-            part: self.part_bytes,
+            part: self.parts.map(|parts| parts.part.get()),
         }
     }
 
@@ -328,16 +331,39 @@ impl Runner {
             .collect()
     }
 
-    /// The bytes of staged level-0 files newer than `frontier`: what must reach the replica
+    /// The sizes of staged level-0 files newer than `frontier`: what must reach the replica
     /// before a commit staged after them can.
-    fn pending(&self, frontier: Option<Txid>) -> u64 {
+    fn pending_sizes(&self, frontier: Option<Txid>) -> Vec<u64> {
         self.w
             .staged_files()
             .unwrap_or_default()
             .iter()
             .filter(|info| info.key.level() == lsr_core::Level::ZERO)
             .filter(|info| frontier.is_none_or(|f| info.key.range().max() > f))
-            .fold(0_u64, |sum, info| sum.saturating_add(info.size))
+            .map(|info| info.size)
+            .collect()
+    }
+
+    /// The bytes of [`Self::pending_sizes`].
+    fn pending(&self, frontier: Option<Txid>) -> u64 {
+        self.pending_sizes(frontier)
+            .into_iter()
+            .fold(0_u64, u64::saturating_add)
+    }
+
+    /// The ticks of a commit's window whose clock-law steps the lag bound counts, with
+    /// `pending` bytes staged ahead of `frontier`: the ticks [`lag_bound`] prices, and for each
+    /// of those files sent in parts, a tick for each round of parts its lanes take (the parts
+    /// land at the engine's next question, `docs/decisions/D233.md`).
+    fn stepped_ticks(&self, pending: u64, frontier: Option<Txid>) -> u64 {
+        let rounds = self.parts.map_or(0, |parts| {
+            let lanes = u64::try_from(parts.lanes.get()).unwrap_or(u64::MAX);
+            self.pending_sizes(frontier)
+                .into_iter()
+                .map(|size| size.div_ceil(parts.part.get()).div_ceil(lanes))
+                .fold(0_u64, u64::saturating_add)
+        });
+        priced_ticks(self.limits().slice_bytes, pending).saturating_add(rounds)
     }
 
     /// Simulated time one of the tail's commits may take to reach the replica with `pending`
@@ -400,6 +426,9 @@ impl Runner {
             let mut excused = false;
             let mut reached = false;
             let mut pending = 0;
+            // What the each-read clock law added in the window's ticks so far, and in how many
+            // of them: counted into the bound for at most the ticks the window is owed.
+            let (mut stepped, mut stepped_ticks) = (Duration::ZERO, 0_u64);
             // The engine's own attempts at the commit.
             let mut attempts = 0_u32;
             // The upload a clean attempt left open for its parts' answers: the attempt goes on.
@@ -422,8 +451,10 @@ impl Runner {
             for _ in 0..rule.ticks() {
                 let owed = self.pending(frontier);
                 pending = pending.max(owed);
-                let bound = self.lag_bound(pending);
+                let bound = self.lag_bound(pending).saturating_add(stepped);
+                let owed_ticks = self.stepped_ticks(pending, frontier);
                 let tick_began = self.now();
+                let stepped0 = self.w.sim_clock.stepped();
                 let faults0 = self.faults_fired_under(rule);
                 let opened = self.w.remote_recorder.next_open();
                 let (step, stats) = self.step(None)?;
@@ -464,6 +495,7 @@ impl Runner {
                     self.report.reach.bump("liveness.excused_by_fault");
                     excused = true;
                     began = window_start(began, stats.event.as_ref(), self.now());
+                    (stepped, stepped_ticks) = (Duration::ZERO, 0);
                     continue;
                 }
                 if self.tail_ends(&step, stats.event.as_ref(), rule)? {
@@ -507,6 +539,14 @@ impl Runner {
                     break;
                 }
                 lag(waited, bound)?;
+                // The tick's own steps come after the instant `waited` counts to; the next tick's
+                // wait holds them. A tick before the window opened (a retry wait still running)
+                // is not in it.
+                if tick_began >= began && stepped_ticks < owed_ticks {
+                    let law = self.w.sim_clock.stepped().saturating_sub(stepped0);
+                    stepped = stepped.saturating_add(Duration::from_millis(law));
+                    stepped_ticks = stepped_ticks.saturating_add(1);
+                }
             }
             if !reached {
                 within(
@@ -629,6 +669,14 @@ fn window_start(began: Timestamp, event: Option<&Event>, now: Timestamp) -> Time
     announced.max(now).max(began)
 }
 
+/// The ticks [`lag_bound`] prices for slices of `slice` bytes and `pending` bytes staged ahead.
+fn priced_ticks(slice: u64, pending: u64) -> u64 {
+    let slices = pending.div_ceil(slice.max(1));
+    SLICES_AHEAD
+        .saturating_add(2)
+        .saturating_add(slices.saturating_mul(SLICES_AHEAD.saturating_add(1)))
+}
+
 /// [`Runner::lag_bound`] for slices of `slice` bytes and `pending` bytes staged ahead.
 fn lag_bound(slice: u64, pending: u64) -> Duration {
     let slice = slice.max(1);
@@ -640,10 +688,7 @@ fn lag_bound(slice: u64, pending: u64) -> Duration {
         .remote
         .micros(crate::cost::REQUESTS_PER_PUT, bytes)
         .saturating_add(profile.staging.micros(crate::cost::REQUESTS_PER_PUT, bytes));
-    let slices = pending.div_ceil(slice);
-    let ticks = SLICES_AHEAD
-        .saturating_add(2)
-        .saturating_add(slices.saturating_mul(SLICES_AHEAD.saturating_add(1)));
+    let ticks = priced_ticks(slice, pending);
     let open = profile
         .remote
         .micros(crate::cost::BASE_REQUESTS, 0)

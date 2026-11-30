@@ -128,3 +128,27 @@ fn a_pause_past_the_ticks_reads_is_dropped() {
     }
     assert_eq!(sim.paused(), 0);
 }
+
+/// What the each-read law added is counted apart from what the tick stalled, and per tick: the
+/// lag bound counts it (`crate::run::tail`). Under one reading per tick it is nothing.
+#[test]
+fn stepped_counts_only_the_time_the_law_added() {
+    let (driver, _, sim, stall) = stalled(ClockLaw::EachRead);
+    stall.add(100);
+    let last = (0..5).map(|_| sim.now()).last().unwrap();
+    sim.settle();
+    let law = u64::try_from(last.unix_millis() - 1_100).unwrap();
+    assert!((5..=5 * MAX_STEP_MS).contains(&law), "{law}");
+    assert_eq!(sim.stepped(), law);
+    assert_eq!(driver.now(), last);
+    // A tick that stalled past its last read added nothing of the law's.
+    sim.now();
+    stall.add(1_000);
+    sim.settle();
+    assert_eq!(sim.stepped(), law);
+    let (_, _, per_tick, stall) = stalled(ClockLaw::PerTick);
+    stall.add(100);
+    per_tick.now();
+    per_tick.settle();
+    assert_eq!(per_tick.stepped(), 0);
+}
