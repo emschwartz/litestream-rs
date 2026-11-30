@@ -1,0 +1,10 @@
+# An engine that lists the replica after a failed commit, with every request answered, and then
+# fails the attempt itself (D345): a commit under a rate of failing requests has a chance of
+# success at every attempt and never wins. The permanent-fault tail's attempt judge must see an
+# attempt that answered every request and published nothing, not take it for bad luck.
+name = "listing-after-a-failure-never-sends"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["permanent_tail::a_commit_under_failing_requests_publishes_on_a_clean_attempt"]
+unaided_miss = "The plant bites only after a commit failed with the replica not yet holding the file, then at the next listing; one history in the swarm's seeds meets it, and the final drain's tick limit, not the tail's judge, ends it first."

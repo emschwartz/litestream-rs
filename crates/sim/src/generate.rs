@@ -686,6 +686,10 @@ pub struct Weights {
     pub permanent: Vec<crate::run::Condition>,
 }
 
+/// The least and the most requests in a thousand the drawn rate of failures fails.
+pub(crate) const MIN_FAIL_PER_MILLE: u16 = 10;
+pub(crate) const MAX_FAIL_PER_MILLE: u16 = 100;
+
 /// The conditions the permanent-fault tail holds, in three seeds of four: one of the seven drawn
 /// evenly, and with the two that leave replication running (deletes refused, a rate of failures)
 /// the readers held too in half of them. Never two that fail the same calls.
@@ -697,7 +701,15 @@ fn draw_permanent(entropy: &SeededEntropy) -> Vec<crate::run::Condition> {
     let primary = match below(entropy, 7) {
         0 => Condition::DeletesDenied,
         1 => Condition::RequestsFail(
-            u16::try_from(below(entropy, 91).saturating_add(10)).unwrap_or(10),
+            u16::try_from(
+                below(
+                    entropy,
+                    u64::from(MAX_FAIL_PER_MILLE.saturating_sub(MIN_FAIL_PER_MILLE))
+                        .saturating_add(1),
+                )
+                .saturating_add(u64::from(MIN_FAIL_PER_MILLE)),
+            )
+            .unwrap_or(MIN_FAIL_PER_MILLE),
         ),
         2 => Condition::ReadersHeld,
         3 => Condition::StoreDown,
