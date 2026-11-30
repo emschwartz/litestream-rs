@@ -1283,6 +1283,30 @@ impl RecorderLog {
         lock(&self.state).counts
     }
 
+    /// The id the next upload to begin takes: every upload begun after this reading has one at
+    /// or above it.
+    #[must_use]
+    pub fn next_open(&self) -> u64 {
+        lock(&self.state).next_open
+    }
+
+    /// The newest upload begun at or after `from` (a [`Self::next_open`] reading) that is still
+    /// open: begun, and neither committed, aborted nor dropped.
+    #[must_use]
+    pub fn open_from(&self, from: u64) -> Option<u64> {
+        lock(&self.state)
+            .open
+            .range(from..)
+            .next_back()
+            .map(|(id, _)| *id)
+    }
+
+    /// Whether the upload `id` is still open.
+    #[must_use]
+    pub fn is_open(&self, id: u64) -> bool {
+        lock(&self.state).open.contains_key(&id)
+    }
+
     /// The bytes written to uploads still open: begun, and neither committed, aborted nor
     /// dropped. Part of `written_bytes` less `committed_bytes` that is not yet wasted.
     #[must_use]

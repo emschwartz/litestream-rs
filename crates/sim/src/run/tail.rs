@@ -402,6 +402,8 @@ impl Runner {
             let mut pending = 0;
             // The engine's own attempts at the commit.
             let mut attempts = 0_u32;
+            // The upload a clean attempt left open for its parts' answers: the attempt goes on.
+            let mut sending = None;
             // Another writer's files at the tip, which a fresh process took for its own
             // (`docs/decisions/D321.md`, the misses the owner accepted), move the frontier the
             // bound counts from: the lag is not judged then, and counted apart.
@@ -423,6 +425,7 @@ impl Runner {
                 let bound = self.lag_bound(pending);
                 let tick_began = self.now();
                 let faults0 = self.faults_fired_under(rule);
+                let opened = self.w.remote_recorder.next_open();
                 let (step, stats) = self.step(None)?;
                 if matches!(rule, Rule::Permanent(_)) {
                     self.note_permanent();
@@ -443,31 +446,15 @@ impl Runner {
                             u64::from(RATE_TAIL_ATTEMPTS),
                         )?;
                     }
-                    // The attempt was whole when no fault fired in it, and the engine's step then
-                    // listed and sent a file or part of one: ending on a listing, on nothing or on
-                    // a fault of its own with a file staged is an attempt that answered every
-                    // request and published nothing, the livelock the attempts budget would
-                    // otherwise take for bad luck.
-                    if counted && !faulted {
-                        let published = matches!(
-                            stats.event,
-                            Some(Event::Uploaded(
-                                Did::Put(_) | Did::AlreadyPut(_) | Did::Diverged { .. }
-                            ))
-                        );
-                        if published {
-                            self.report.reach.bump("liveness.clean_attempt_published");
-                        }
-                        let stuck = matches!(
-                            stats.event,
-                            Some(
-                                Event::Uploaded(Did::Listed { .. } | Did::Nothing)
-                                    | Event::Idle
-                                    | Event::Retrying { .. }
-                                    | Event::Degraded { .. }
-                            )
-                        );
-                        within(Bound::CleanAttemptsUnpublished, u64::from(stuck), 0)?;
+                    if faulted {
+                        sending = None;
+                    } else if counted || sending.is_some() {
+                        let own = if counted {
+                            self.w.remote_recorder.open_from(opened)
+                        } else {
+                            sending
+                        };
+                        sending = self.judge_clean_attempt(stats.event.as_ref(), own)?;
                     }
                 }
                 if self.faults_fired_under(rule) != faults0 {
@@ -570,6 +557,48 @@ impl Runner {
             return self.degraded_expected(*cause).map(|()| false);
         }
         self.ends_idle(step)
+    }
+
+    /// One tick of an attempt in which no fault fired (`docs/decisions/D345.md`): it listed with a
+    /// file staged, or it is a later tick of an attempt whose upload `own` was left open. The
+    /// attempt must publish: ending on a listing, on nothing or on a fault of its own with no
+    /// upload of its own open is an attempt that answered every request and published nothing,
+    /// the livelock the attempts budget would otherwise take for bad luck. An upload still open
+    /// at the end of the tick is a put whose parts are not yet answered (the S3 store sending in
+    /// parts, `docs/decisions/D233.md`): the attempt goes on into the ticks that wait for them
+    /// and is judged where the upload ends (`docs/decisions/D361.md`). Returns the upload when
+    /// it is still open.
+    fn judge_clean_attempt(
+        &mut self,
+        event: Option<&Event>,
+        own: Option<u64>,
+    ) -> Result<Option<u64>, Violation> {
+        let published = matches!(
+            event,
+            Some(Event::Uploaded(
+                Did::Put(_) | Did::AlreadyPut(_) | Did::Diverged { .. }
+            ))
+        );
+        if published {
+            self.report.reach.bump("liveness.clean_attempt_published");
+            return Ok(None);
+        }
+        let open = own.filter(|id| self.w.remote_recorder.is_open(*id));
+        if open.is_some() {
+            self.report.reach.bump("liveness.clean_attempt_sending");
+            return Ok(open);
+        }
+        let stuck = matches!(
+            event,
+            Some(
+                Event::Uploaded(Did::Listed { .. } | Did::Nothing)
+                    | Event::Idle
+                    | Event::Retrying { .. }
+                    | Event::Degraded { .. }
+            )
+        );
+        within(Bound::CleanAttemptsUnpublished, u64::from(stuck), 0)?;
+        Ok(None)
     }
 
     /// [`Self::faults_fired`] for the faults that can delay a commit under `rule`: with
