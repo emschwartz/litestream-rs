@@ -352,7 +352,11 @@ impl Runner {
                         .degraded(*task)
                         .is_some_and(|d| d.cause == *cause && imposed.allows(*task, *cause))
                 });
-                if allowed {
+                // Damage the run itself left on the replica stays there, and maintenance reports it
+                // whenever it next merges across the key: no condition of the table causes or
+                // clears that, so the table does not list it (docs/decisions/D343.md).
+                let damage = *cause == DegradedCause::RemoteCorrupt && self.remote_damage_stands();
+                if allowed || damage {
                     Ok(())
                 } else {
                     Err(Violation::UnexpectedDegraded { cause: *cause })

@@ -173,6 +173,9 @@ pub struct CommitRec {
     /// How many recorder events existed when it was made, so a file put earlier
     /// cannot be taken to cover it.
     pub at: usize,
+    /// The engine made it, not the app: a checkpoint's bump of page 1, which rewrites the page
+    /// as it is.
+    pub engine: bool,
 }
 
 /// Where a staged file's WAL range ends: its generation and the byte offset.
@@ -253,6 +256,7 @@ impl Model {
             durable: true,
             branch: 0,
             at: 0,
+            engine: false,
         };
         Self {
             initial,
@@ -291,6 +295,7 @@ impl Model {
             durable,
             branch: self.branch,
             at,
+            engine: false,
         });
         self.lineage.push(id);
         id
@@ -307,6 +312,15 @@ impl Model {
     ) -> CommitId {
         let image = self.newest_image().child(pages, db_size);
         self.push(image, app, at, false)
+    }
+
+    /// Records a commit the engine made itself, which changes no page ([`World::sync_model_at`]).
+    pub fn engine_commit(&mut self, db_size: u32, app: AppCommit, at: usize) -> CommitId {
+        let id = self.commit(&[], db_size, app, at);
+        if let Some(rec) = self.commits.get_mut(id.index()) {
+            rec.engine = true;
+        }
+        id
     }
 
     /// Records a VACUUM: a whole new image, written to the database file by a

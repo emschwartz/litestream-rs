@@ -367,6 +367,10 @@ struct Runner {
     /// Whether the engine had not booted when the refusal judge last took its baseline:
     /// the phase in which the start-up sweep of open uploads runs.
     denials_unbooted: bool,
+    /// A refusal of a part that was still in flight when its tick ended, which the engine learns
+    /// of when it next polls the upload (`docs/decisions/D233.md`, D340): owed a report, or
+    /// overtaken by a stop or a crash.
+    denial_in_flight: Vec<lsr_core::Denied>,
     // What each task stood degraded with when the refusal judge's tick began: a standing
     // degradation says nothing of a request refused after it.
     degraded_before: Vec<(lsr_core::Task, lsr_core::Degraded)>,
@@ -421,9 +425,9 @@ struct Runner {
     last_polls: u32,
     staging_seen: usize,
     max_tx_pages: u64,
-    /// Pages of the application's commit armed inside the tick running now, which lands before
-    /// the tick's own commits are counted in `max_tx_pages`.
-    in_tick_pages: u64,
+    /// Frames the application's commit armed inside the tick running now adds to the WAL
+    /// (`Self::commit_frames`).
+    in_tick_frames: u64,
     report: RunReport,
     trace: bool,
     /// The last tick waits on a WAL change alone: no timer is pending.
@@ -629,6 +633,7 @@ impl Runner {
             denials_seen: (0, 0, 0),
             rereads_judged: SecondReads::default(),
             denials_unbooted: true,
+            denial_in_flight: Vec::new(),
             degraded_before: Vec::new(),
             reads_lying: false,
             sites: SeededEntropy::new(seed.stream(19)),
@@ -653,7 +658,7 @@ impl Runner {
             last_polls: 4,
             staging_seen: 0,
             max_tx_pages: 1,
-            in_tick_pages: 0,
+            in_tick_frames: 0,
             report: RunReport::default(),
             trace: false,
             quiet: false,
@@ -715,6 +720,8 @@ impl Runner {
     }
 
     fn reboot(&mut self) {
+        // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
+        self.denial_in_flight.clear();
         self.engine_known.forget();
         self.go_watch = false;
         self.barrier.process_died();
@@ -1327,7 +1334,10 @@ impl Runner {
         // A wait runs from the engine's own last reading, which under
         // `ClockLaw::EachRead` is later than the tick's first, and after a step
         // back may be ahead of the wall by half the step.
-        if self.slew.is_some_and(|(held, _)| self.now() > held) {
+        if self
+            .slew
+            .is_some_and(|(held, slack)| slew_over(held, slack, self.now()))
+        {
             self.slew = None;
         }
         let slack = self.slew.map_or(0, |(_, slack)| slack);
@@ -1793,11 +1803,19 @@ impl Runner {
         self.report
             .reach
             .bump(format!("in_tick.{}", variant(&site)));
-        self.in_tick_pages = u64::try_from(all.len()).unwrap_or(u64::MAX);
+        self.in_tick_frames = self.commit_frames(&all);
         self.w.arm_commit_in_tick(all, size, site);
         let ticked = self.tick();
-        self.in_tick_pages = 0;
+        self.in_tick_frames = 0;
         ticked
+    }
+
+    /// The frames a commit of `all` (the spilled pages first) adds to the WAL past the
+    /// committed end: the frames the spill already wrote there, which the commit does not
+    /// reuse, and one for every page of the transaction (SQLite writes a page again that it
+    /// spilled and then changed).
+    fn commit_frames(&self, all: &[(PageNo, Vec<u8>)]) -> u64 {
+        u64::try_from(all.len().saturating_add(self.spilled.len())).unwrap_or(u64::MAX)
     }
 
     fn page_bytes(&self, fill: u32, created_at: u64) -> Vec<u8> {
@@ -1941,14 +1959,26 @@ impl Runner {
         }
         // An object a size mismatch left short and a delete could not remove
         // is real damage in the replica, as a corrupted publish is.
-        let damaged =
-            cause == StopCause::RemoteCorrupt && !self.w.remote_faults.damaged().is_empty();
         self.allow_stop
-            || damaged
+            || (cause == StopCause::RemoteCorrupt && self.remote_damage_stands())
             || self
                 .expected
                 .iter()
                 .any(|want| std::mem::discriminant(want) == std::mem::discriminant(&cause))
+    }
+
+    /// Whether an object the store left short or changed (a size mismatch on a replace, a
+    /// corrupted publish) is still on the replica. The engine reads such a key only when
+    /// maintenance merges across it, so its `RemoteCorrupt` then is a true report of damage the
+    /// run itself made, however long after the fault, and not a bug. A damaged key that is gone
+    /// from the replica excuses nothing.
+    fn remote_damage_stands(&self) -> bool {
+        let damaged = self.w.remote_faults.damaged();
+        self.w
+            .remote_raw
+            .stored()
+            .iter()
+            .any(|info| damaged.contains(&info.key))
     }
 
     fn expect(&mut self, cause: StopCause) {
@@ -2153,7 +2183,8 @@ impl Runner {
         for _ in 0..SETTLE_AFTER_RESTART {
             let (step, stats) = self.step(None)?;
             // A boot that took a level-0 file the other writer put past everything it staged
-            // or confirmed as history built above another writer.
+            // or confirmed as history built above another writer, unless the boot proved the
+            // local database is the replica's state (`Runner::local_is_replica`).
             let ours = self.actor.staged().max(self.actor.replicated());
             let listed = self
                 .w
@@ -2163,6 +2194,7 @@ impl Runner {
                 self.w.go.stands(&info.key, info.size) && ours < Some(info.key.range().max())
             });
             if let Some(info) = theirs.filter(|_| matches!(stats.event, Some(Event::Booted { .. })))
+                && !self.local_is_replica()?
             {
                 return Err(Violation::OtherWriterMissed {
                     key: info.key.to_string(),
@@ -2184,6 +2216,24 @@ impl Runner {
             }
         }
         Ok(false)
+    }
+
+    /// Whether the database the app sees holds, page for page, what a restore of the replica's
+    /// newest transaction builds. A boot with a brand-new meta directory builds above replica
+    /// files nothing local vouches for exactly when it proves this (`docs/decisions/D170.md`),
+    /// and then the replica holds nothing the database did not write, so no stop is owed
+    /// (`docs/decisions/D347.md`). The judge's earlier belief, that a foreign file past the
+    /// boot's empty staged position is always one the boot built above, ignored that proof.
+    fn local_is_replica(&self) -> Result<bool, Violation> {
+        let Ok((replica, _)) =
+            crate::history::restored_digest(&self.w.remote_raw, lsr_core::RestoreTarget::Latest)?
+        else {
+            return Ok(false);
+        };
+        let image = self.w.sqlite.image();
+        let size = self.w.sqlite.page_size().bytes();
+        let page_size = u32::try_from(size).unwrap_or(u32::MAX);
+        Ok(replica == lsr_history::Digest::of_pages(page_size, image.chunks(size.max(1))))
     }
 
     fn remote_read_faults(&self) -> u32 {
@@ -2443,7 +2493,7 @@ impl Runner {
         if let Some(leaked) = self.leaked.take() {
             return Err(leaked);
         }
-        self.fail_stop_commits();
+        self.fail_stop_commits(false);
         self.after_restart();
         self.recovery_agrees()?;
         if self.judges.history && self.w.history.draw() {
@@ -3088,6 +3138,7 @@ impl Runner {
         // world's, not the engine's.
         self.w.sqlite.heal_injections();
         self.drain()?;
+        self.denial_unresolved()?;
         self.restore_all()?;
         self.judge_go()?;
         memory(
@@ -3209,6 +3260,18 @@ impl Runner {
         }
         self.tally_marks();
     }
+}
+
+/// Whether the engine's time has rejoined the wall clock after a step back that left it
+/// `slack` (half the step) ahead once the wall reached `held`, the latest reading from before
+/// the step. Engine time then closes the gap at half the wall's rate, so the lead is still
+/// `slack` as the wall passes `held` and is gone only after the wall has run another step
+/// (twice `slack`) past it (`lsr_core::actor::clock`).
+fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
+    let rejoins = held
+        .unix_millis()
+        .saturating_add(i64::try_from(slack.saturating_mul(2)).unwrap_or(i64::MAX));
+    now.unix_millis() > rejoins
 }
 
 /// Every retry wait is capped: a persistent fault's at [`MAX_BACKOFF`], a

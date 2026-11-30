@@ -2184,7 +2184,8 @@ impl Actor {
             Ok(done) => done.run,
             Err(failed) => failed.run,
         };
-        self.kept.app.ours(env.wal.committed().ok(), run);
+        let after = env.wal.committed().ok();
+        self.kept.app.ours(after, run);
         let skips = self.engine.lock_busy.take();
         let done = match done {
             Ok(done) => done,
@@ -2217,6 +2218,14 @@ impl Actor {
             | CheckpointOutcome::Restarted
             | CheckpointOutcome::Truncated => false,
         };
+        if mode == CheckpointMode::Passive
+            && matches!(
+                done.outcome,
+                CheckpointOutcome::Busy | CheckpointOutcome::NotRestarted
+            )
+        {
+            self.note_own_frame(after.map(|read| read.end()));
+        }
         self.ran(Event::Checkpointed { mode, busy }, now)
     }
 
