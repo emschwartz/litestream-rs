@@ -187,6 +187,22 @@ fn a_short_outage_never_trips() {
     assert_eq!(first_trip(&report), None, "{:?}", report.trips);
 }
 
+/// A commit that follows a long caught-up stretch starts its own clock: an outage younger than
+/// the bound over it never trips, whatever the engine saw before. The judge of the run clears at
+/// the caught-up image and calls a clock the engine kept running a false trip.
+#[test]
+fn a_young_commit_after_a_long_caught_up_stretch_never_trips() {
+    let mut ops = vec![commit()];
+    ops.extend(ticks(30));
+    ops.push(down(StoreOp::Upload, timeout(StoreOp::Upload)));
+    ops.push(commit());
+    ops.extend(ticks(4));
+    ops.push(Op::Heal);
+    ops.extend(ticks(40));
+    let report = run(&ops);
+    assert_eq!(first_trip(&report), None, "{:?}", report.trips);
+}
+
 /// Throttling with a long `retry_after`, healed inside the bound, never trips.
 #[test]
 fn throttling_inside_the_bound_never_trips() {

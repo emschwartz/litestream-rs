@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/failstop.rs b/crates/core/src/failstop.rs
+index 5381d488a..07c0dca76 100644
+--- a/crates/core/src/failstop.rs
++++ b/crates/core/src/failstop.rs
+@@ -394,8 +394,7 @@ impl Lag {
+         }
+         // Gone once the replica holds the file, or nothing pending holds a commit.
+         self.carried = self.carried.filter(|(txid, _)| {
+-            seen.pending.is_some_and(|pending| pending >= *txid)
+-                && seen.replicated.is_none_or(|replicated| replicated < *txid)
++            seen.pending.is_some_and(|pending| pending >= *txid) || seen.replicated.is_some()
+         });
+         match (seen.ahead, self.unstaged) {
+             (Some(mark), None) => {

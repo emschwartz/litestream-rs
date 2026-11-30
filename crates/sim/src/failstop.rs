@@ -651,6 +651,21 @@ mod tests {
         assert!(judge.behind());
     }
 
+    /// The counterpart: after a reset by an outside change, a commit that does change the image
+    /// is still judged caught up when the replica shows that image, so a clock the engine keeps
+    /// running is a false trip.
+    #[test]
+    fn a_commit_that_changes_the_image_clears_the_judge_once_the_replica_shows_it() {
+        let before = lsr_history::Digest::genesis();
+        let after = lsr_history::Digest::link(1, &before, b"changed");
+        let mut judge = caught_up();
+        judge.replica_changed_outside();
+        judge.committed(ts(4_000), 4_000, before, after);
+        assert!(judge.behind());
+        judge.caught_up(after, false);
+        assert!(!judge.behind());
+    }
+
     /// An equal image does not clear the judge while a snapshot for a finding of commits is owed.
     #[test]
     fn an_equal_image_clears_nothing_while_a_snapshot_is_owed_for_commits() {
