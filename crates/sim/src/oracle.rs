@@ -935,6 +935,9 @@ pub struct Ground<'a> {
     /// Objects the store damaged as it published them: a restore may stop on
     /// one with a typed error.
     pub damaged: &'a [FileKey],
+    /// The restores the check shares with the history judge ([`crate::restores`]); without
+    /// them every restore runs.
+    pub restores: Option<&'a crate::restores::Restores>,
 }
 
 /// Nothing lost.
@@ -950,6 +953,7 @@ impl Default for Ground<'_> {
             lost: &NONE_LOST,
             taint: None,
             damaged: &[],
+            restores: None,
         }
     }
 }
@@ -986,6 +990,7 @@ pub fn check_with(
     let files = held.as_slice();
     let mut out = Checked::default();
     let stale = paths::stale_files(recorder, &reused, files);
+    let unshared = crate::restores::Restores::default();
     let judge = as_of::Judge {
         remote,
         files,
@@ -999,6 +1004,7 @@ pub fn check_with(
             .taint
             .and_then(|taint| taint.span(recorder).map(|span| (taint, span))),
         nodes: std::cell::OnceCell::new(),
+        restores: ground.restores.unwrap_or(&unshared),
     };
     let oldest = files
         .iter()

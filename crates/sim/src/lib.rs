@@ -48,6 +48,7 @@ pub mod record;
 pub mod recovery;
 pub mod remote;
 pub mod resources;
+pub mod restores;
 pub mod run;
 pub mod scenario;
 pub mod seed;

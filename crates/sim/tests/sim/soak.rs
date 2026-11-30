@@ -6,9 +6,11 @@
 //! so each night runs seeds no other night does and any night is rerun from
 //! its date. Every seed's replay line is printed before the run, so a hang or
 //! a crash of the process still names its seed, and every failure is printed
-//! again at the end with its replay line. A failing seed belongs in the fixed
-//! set once the bug is fixed, as its list of operations: replayed by seed, it
-//! would stop reproducing the bug the next time the generator changes.
+//! again at the end with its replay line. The time is checked between seeds; a seed still
+//! running when half the time again has passed fails the soak by name (`OVERRAN`), before the
+//! CI job's own timeout would cancel it with nothing said (docs/decisions/D371.md). A failing
+//! seed belongs in the fixed set once the bug is fixed, as its list of operations: replayed by
+//! seed, it would stop reproducing the bug the next time the generator changes.
 //!
 //! The soak is also accountable for what it reached: every passing seed's
 //! reach is summed, written as JSON to `LSR_SIM_REACH_OUT` when it is set
@@ -27,7 +29,9 @@
 use std::time::{Duration, Instant};
 
 use lsr_sim::scenario::coverage;
-use lsr_sim::{Reach, Seed, Shard, Weights, long_base, nightly_base, replay_line, run};
+use lsr_sim::{
+    Failure, Reach, RunReport, Seed, Shard, Weights, long_base, nightly_base, replay_line, run,
+};
 
 const STEPS: u32 = 300;
 
@@ -92,6 +96,42 @@ impl Span {
     }
 }
 
+/// Runs `seed` on a thread of its own and waits for it until `deadline`. `None` when it is
+/// still running then: the soak names the seed and fails, instead of running on until the CI
+/// job's own timeout cancels it with no word of which seed or why (docs/decisions/D371.md).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the soak's deadline is wall-clock; each run uses simulated time"
+)]
+fn watched(
+    seed: Seed,
+    steps: u32,
+    weights: Weights,
+    deadline: Instant,
+) -> Option<Result<RunReport, Failure>> {
+    let (done, outcome) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        // The receiver is gone only once the soak has given up on this seed: nothing to tell.
+        if done.send(run(seed, steps, &weights)).is_err() {}
+    });
+    match outcome.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(outcome) => Some(outcome),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("seed 0x{seed} panicked: {}", replay(seed, steps))
+        }
+    }
+}
+
+/// How long past its budget a soak waits for the seed under way: half the budget again. CI's
+/// jobs leave more than that before their own timeout (the 1200 s long shard in a 40-minute job,
+/// the 900 s nightly in a 45-minute one), so a seed that overruns fails here, by name.
+fn deadline(until: Instant, seconds: u64) -> Instant {
+    until
+        .checked_add(Duration::from_secs(seconds / 2))
+        .unwrap_or(until)
+}
+
 /// The mix of the rotating set, as the record line and the reach file name it.
 const MIX: &str = "swarm + nightly laws";
 
@@ -143,6 +183,7 @@ fn rotating_seeds() {
             }
         }
     }
+    let mut overran = None;
     for n in base.. {
         if Instant::now() >= until {
             break;
@@ -150,7 +191,13 @@ fn rotating_seeds() {
         let seed = Seed::new(n);
         println!("{}", replay(seed, STEPS));
         let weights = Weights::swarm(seed).with_nightly_laws(seed);
-        let outcome = run(seed, STEPS, &weights);
+        let Some(outcome) = watched(seed, STEPS, weights, deadline(until, seconds)) else {
+            println!(
+                "OVERRAN: seed 0x{seed} is still running past the soak's budget and half again"
+            );
+            overran = Some(seed);
+            break;
+        };
         if let Ok(report) = &outcome {
             reach.merge(&report.reach);
         }
@@ -173,6 +220,7 @@ fn rotating_seeds() {
     let lines: Vec<String> = failed
         .iter()
         .map(|failure| replay(failure.seed, failure.steps))
+        .chain(overran.map(|seed| format!("{} (overran the budget)", replay(seed, STEPS))))
         .collect();
     let gate = lsr_sim::marks::gate(&reach);
     println!("gate zeros: {:?}", gate.zeros);
@@ -180,7 +228,7 @@ fn rotating_seeds() {
     println!("gate undrawn classes drawn: {:?}", gate.drawn_undrawn);
     span.announce(MIX, STEPS, Some(&gate));
     write_reach("live", MIX, STEPS, &span, &reach, Some(&gate));
-    assert!(failed.is_empty(), "failing seeds:\n{}", lines.join("\n"));
+    assert!(lines.is_empty(), "failing seeds:\n{}", lines.join("\n"));
     assert!(
         unreached.is_empty(),
         "coverage scenarios that no longer reach their marks:\n{}",
@@ -229,6 +277,7 @@ fn long_seeds() {
     };
     let mut reach = Reach::default();
     println!("{}", span.line(LONG_MIX, LONG_STEPS));
+    let mut overran = None;
     for seed in shard.seeds(base) {
         if Instant::now() >= until {
             break;
@@ -238,7 +287,15 @@ fn long_seeds() {
         let weights = Weights::swarm(seed)
             .with_nightly_laws(seed)
             .with_large_sizes();
-        match run(seed, LONG_STEPS, &weights) {
+        let Some(outcome) = watched(seed, LONG_STEPS, weights, deadline(until, seconds)) else {
+            println!(
+                "OVERRAN: seed 0x{seed} is still running after {:.1} s, past the soak's budget and half again",
+                started.elapsed().as_secs_f64()
+            );
+            overran = Some(seed);
+            break;
+        };
+        match outcome {
             Ok(report) => reach.merge(&report.reach),
             Err(failure) => {
                 println!("{failure}");
@@ -260,10 +317,11 @@ fn long_seeds() {
     let lines: Vec<String> = failed
         .iter()
         .map(|failure| replay_long(failure.seed))
+        .chain(overran.map(|seed| format!("{} (overran the budget)", replay_long(seed))))
         .collect();
     span.announce(LONG_MIX, LONG_STEPS, None);
     write_reach("live-large", LONG_MIX, LONG_STEPS, &span, &reach, None);
-    assert!(failed.is_empty(), "failing seeds:\n{}", lines.join("\n"));
+    assert!(lines.is_empty(), "failing seeds:\n{}", lines.join("\n"));
 }
 
 /// Writes the summed reach where `LSR_SIM_REACH_OUT` names: the commit

@@ -117,14 +117,26 @@ impl Reach {
             .filter(|f| begins_at_one(f))
             .map(|f| f.key.range().max())
             .collect();
-        let mut frontier: Vec<Txid> = ends.iter().copied().collect();
-        while let Some(end) = frontier.pop() {
-            for file in admitted.iter().filter(|f| !f.key.level().is_snapshot()) {
-                let range = file.key.range();
-                if links(range.min(), Some(end)) && range.max() > end && ends.insert(range.max()) {
-                    frontier.push(range.max());
+        // The ends are met in ascending order, and every end found lies past the one it was
+        // found from. A file is looked at once, at the first end it links to: there it passes
+        // that end and adds its own, or it passes no later end either.
+        let mut extending: Vec<&FileInfo> = admitted
+            .into_iter()
+            .filter(|f| !f.key.level().is_snapshot())
+            .collect();
+        extending.sort_by_key(|f| f.key.range().min());
+        let mut unseen = extending.into_iter().peekable();
+        let mut at = ends.first().copied();
+        while let Some(end) = at {
+            while let Some(file) = unseen.next_if(|f| links(f.key.range().min(), Some(end))) {
+                if file.key.range().max() > end {
+                    ends.insert(file.key.range().max());
                 }
             }
+            at = ends
+                .range((std::ops::Bound::Excluded(end), std::ops::Bound::Unbounded))
+                .next()
+                .copied();
         }
         Self(ends)
     }

@@ -16,6 +16,10 @@
 //!   too early, which a random instant almost never lands on;
 //! - after a drain that finished, `Latest` is the local head (lag bound 0).
 //!
+//! The sweep shares its restores with the oracle's ([`crate::restores`]): a transaction whose
+//! listed files and bytes are unchanged since an earlier sweep gets the answer the engine gave
+//! then.
+//!
 //! What it may not judge: a restore that stops on an object the store damaged, or that the
 //! planner refuses, is counted and left to the oracle. A bucket rollback or an operator's
 //! delete of the newest file is a regression the run caused itself, so it is excused once, and
@@ -23,10 +27,8 @@
 //! it ([`History::signal`], under [`Signals::Required`]): the driver's record alone never
 //! explains a `Latest` that went back.
 
-use lsr_core::conformance::block_on;
 use lsr_core::{
-    AsOfInside, CreatedAtSource, Database, Entropy, FileKey, MemSink, RestoreError, RestoreOptions,
-    RestoreTarget, SeededEntropy, restore_with,
+    CreatedAtSource, Database, Entropy, FileKey, RestoreError, RestoreTarget, SeededEntropy,
 };
 use lsr_history::{AheadMode, Counts, Digest, Judge, Log, NodeId, Signals};
 use lsr_ltx::{Timestamp, Txid};
@@ -34,6 +36,7 @@ use lsr_ltx::{Timestamp, Txid};
 use crate::model::{Model, PageImage};
 use crate::oracle::{Violation, bug_fault};
 use crate::reach::Reach;
+use crate::restores::Restores;
 
 /// One step in this many judges the replica at random.
 pub const ONE_IN: u64 = 8;
@@ -69,18 +72,7 @@ pub(crate) fn restored_digest<S: lsr_core::ObjectStore>(
     store: &S,
     target: RestoreTarget,
 ) -> Result<Result<(Digest, Txid), RestoreError>, Violation> {
-    let sink = MemSink::new();
-    let options = RestoreOptions {
-        as_of_inside: AsOfInside::TakeEarlier,
-    };
-    let restored = match block_on(restore_with(store, target, options, sink.clone())) {
-        Ok(restored) => restored,
-        Err(err) => return Ok(Err(err)),
-    };
-    let db = sink
-        .published()
-        .ok_or_else(|| bug_fault("restore returned without publishing"))?;
-    Ok(Ok((database_digest(&db), restored.reached())))
+    Ok(crate::restores::run(store, target)?.map(|(built, _)| (built.digest, built.reached)))
 }
 
 /// What a restore came to, by content.
@@ -95,17 +87,14 @@ enum Restored {
 }
 
 fn restore(
+    restores: &Restores,
     remote: &crate::remote::Bucket,
     target: RestoreTarget,
     damaged: &[FileKey],
     taint: Option<crate::taint::Span>,
 ) -> Result<Restored, Violation> {
-    let sink = MemSink::new();
-    let options = RestoreOptions {
-        as_of_inside: AsOfInside::TakeEarlier,
-    };
-    let reached = match block_on(restore_with(remote, target, options, sink.clone())) {
-        Ok(done) => done.reached(),
+    let built = match restores.restore(remote, target)? {
+        Ok(built) => built,
         Err(RestoreError::NoPlan(_)) => return Ok(Restored::Unjudged),
         Err(RestoreError::File { key, .. }) if damaged.contains(&key) => {
             return Ok(Restored::Unjudged);
@@ -117,10 +106,7 @@ fn restore(
         }
         Err(other) => return Err(bug_fault(format!("restore {target:?}: {other}"))),
     };
-    let db = sink
-        .published()
-        .ok_or_else(|| bug_fault("restore returned without publishing"))?;
-    Ok(Restored::Content(database_digest(&db), reached))
+    Ok(Restored::Content(built.digest, built.reached))
 }
 
 /// What one judgment covers.
@@ -226,6 +212,7 @@ impl History {
     /// that failed in a way the oracle would also call a bug.
     pub fn judge(
         &mut self,
+        restores: &Restores,
         remote: &crate::remote::Bucket,
         now: Timestamp,
         damaged: &[FileKey],
@@ -238,10 +225,13 @@ impl History {
             return Ok(());
         };
         if ask.sweep {
-            self.sweep(remote, newest, damaged, taint)?;
-            self.boundaries(remote, &files, damaged, taint)?;
+            restores.begin(remote);
+            let swept = self.sweep(restores, remote, newest, damaged, taint);
+            restores.end();
+            swept?;
+            self.boundaries(restores, remote, &files, damaged, taint)?;
         }
-        if let Some(digest) = self.clean(remote, RestoreTarget::Latest, damaged, taint)? {
+        if let Some(digest) = self.clean(restores, remote, RestoreTarget::Latest, damaged, taint)? {
             self.judge
                 .latest(&self.log, digest)
                 .map_err(Violation::History)?;
@@ -257,7 +247,7 @@ impl History {
             let offset = i64::try_from(self.rng.below(span.saturating_add(2))).unwrap_or(0);
             let instant = self.first.saturating_add(offset);
             let target = RestoreTarget::AsOf(Timestamp::from_unix_millis(instant));
-            if let Some(digest) = self.clean(remote, target, damaged, taint)? {
+            if let Some(digest) = self.clean(restores, remote, target, damaged, taint)? {
                 self.judge
                     .as_of(&self.log, instant, digest, None)
                     .map_err(Violation::History)?;
@@ -271,12 +261,19 @@ impl History {
     /// counted by content alone ([`crate::taint`]).
     fn clean(
         &mut self,
+        restores: &Restores,
         remote: &crate::remote::Bucket,
         target: RestoreTarget,
         damaged: &[FileKey],
         taint: Tainted<'_>,
     ) -> Result<Option<Digest>, Violation> {
-        let restored = self.restored(remote, target, damaged, taint.map(|(_, span)| span))?;
+        let restored = self.restored(
+            restores,
+            remote,
+            target,
+            damaged,
+            taint.map(|(_, span)| span),
+        )?;
         let Restored::Content(digest, reached) = restored else {
             if let Some((taint, span)) = taint
                 && (restored == Restored::TaintRefused || span.holds_target(target, None))
@@ -304,6 +301,7 @@ impl History {
     /// `AsOf` one millisecond after each of the newest created-at times the store recorded.
     fn boundaries(
         &mut self,
+        restores: &Restores,
         remote: &crate::remote::Bucket,
         files: &[lsr_core::FileInfo],
         damaged: &[FileKey],
@@ -320,7 +318,7 @@ impl History {
         for instant in stamps.into_iter().take(BOUNDARIES) {
             let instant = instant.saturating_add(1);
             let target = RestoreTarget::AsOf(Timestamp::from_unix_millis(instant));
-            if let Some(digest) = self.clean(remote, target, damaged, taint)? {
+            if let Some(digest) = self.clean(restores, remote, target, damaged, taint)? {
                 self.judge
                     .as_of(&self.log, instant, digest, None)
                     .map_err(Violation::History)?;
@@ -331,12 +329,13 @@ impl History {
 
     fn restored(
         &mut self,
+        restores: &Restores,
         remote: &crate::remote::Bucket,
         target: RestoreTarget,
         damaged: &[FileKey],
         taint: Option<crate::taint::Span>,
     ) -> Result<Restored, Violation> {
-        let restored = restore(remote, target, damaged, taint)?;
+        let restored = restore(restores, remote, target, damaged, taint)?;
         if let Restored::Content(digest, _) = restored
             && self.corrupt.contains(&digest)
         {
@@ -350,6 +349,7 @@ impl History {
 
     fn sweep(
         &mut self,
+        restores: &Restores,
         remote: &crate::remote::Bucket,
         newest: Txid,
         damaged: &[FileKey],
@@ -357,7 +357,9 @@ impl History {
     ) -> Result<(), Violation> {
         let mut points = Vec::new();
         for txid in (1..=newest.get()).filter_map(Txid::new) {
-            if let Some(digest) = self.clean(remote, RestoreTarget::Txid(txid), damaged, taint)? {
+            if let Some(digest) =
+                self.clean(restores, remote, RestoreTarget::Txid(txid), damaged, taint)?
+            {
                 points.push((txid.get(), digest, false));
             }
         }

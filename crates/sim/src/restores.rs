@@ -1,0 +1,233 @@
+//! The restores an oracle check runs, shared by its two judges and kept from one check to the
+//! next.
+//!
+//! At every check the oracle and the history judge each restore every transaction from 1 to
+//! the newest (the sweep), and every restore applies its whole chain. With N level-0 files a
+//! sweep applies about N²/2 files, twice, and a run checks every few steps, so a seed whose
+//! compaction fell behind spent hours applying the same files to the same databases
+//! (docs/decisions/D370.md).
+//!
+//! A `Txid` restore is a function of the files the replica lists that end at or before its
+//! transaction, and of their bytes: the planner's plan to a transaction reads only the files
+//! that end at or before it (a later file is not eligible, and the plan is the chain that
+//! reaches the transaction exactly), the restore then reads only the plan's files, and it reads
+//! no clock and draws no entropy, while the raw bucket the judges restore from injects no fault.
+//! So each judge's sweep lists the replica once, as the restore does, and fingerprints, for every
+//! transaction, every listed file that ends at or before it (key, size and content digest),
+//! one prefix at a time. A restore whose fingerprint is one the engine already answered gives
+//! that answer; every transaction is still asked for and judged at every check, and what is
+//! skipped is applying a chain already applied to bytes that have not changed.
+//! `restores::tests` holds the planner to that locality. Only answers that built a database are
+//! kept: a refusal or a failed read runs the restore again. An answer no sweep asked for since
+//! the one before is dropped, so the kept answers number at most two sweeps' worth.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+
+use lsr_core::conformance::block_on;
+use lsr_core::{
+    AsOfInside, Database, FileKey, Inventory, MemSink, ObjectStore, RestoreError, RestoreOptions,
+    RestoreTarget, restore_with,
+};
+use lsr_history::Digest;
+use lsr_ltx::Txid;
+use sha2::{Digest as _, Sha256};
+
+use crate::model::{CommitId, CommitRec};
+use crate::oracle::{Violation, bug_fault};
+use crate::remote::Bucket;
+
+/// What a restore built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Built {
+    /// The database it built, digested as the history judge digests one.
+    pub digest: Digest,
+    /// The transaction it reached.
+    pub reached: Txid,
+    /// The file an instant fell inside, when it took the state before it.
+    pub inside: Option<FileKey>,
+}
+
+/// A transaction and the fingerprint of every listed file that ends at or before it: each
+/// file's key, size and content digest.
+type Key = (Txid, [u8; 32]);
+
+/// The answers kept, and the check that may reuse them.
+#[derive(Default)]
+pub struct Restores {
+    state: RefCell<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// For the sweep under way, the fingerprint of the listed files that end at or before
+    /// each transaction a file ends at; `None` from a file that could not be read on. Empty
+    /// between sweeps, when nothing is reused.
+    prefixes: BTreeMap<Txid, Option<[u8; 32]>>,
+    /// Answers the sweep under way asked for.
+    asked: HashMap<Key, Built>,
+    /// Answers the sweep before asked for.
+    before: HashMap<Key, Built>,
+    /// Each commit's image digest: a commit's image never changes.
+    images: HashMap<CommitId, Digest>,
+    /// Restores run, and answers reused.
+    ran: u64,
+    reused: u64,
+}
+
+impl std::fmt::Debug for Restores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (ran, reused) = self.counts();
+        f.debug_struct("Restores")
+            .field("ran", &ran)
+            .field("reused", &reused)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Restores {
+    /// A sweep begins: it lists `remote` once, as a restore does, fingerprints the listing,
+    /// and may reuse what the sweep before asked for.
+    pub fn begin(&self, remote: &Bucket) {
+        let mut state = self.state.borrow_mut();
+        state.before = std::mem::take(&mut state.asked);
+        state.prefixes.clear();
+        // A listing that fails reuses nothing: every restore runs and meets the failure itself.
+        let Ok(listed) = block_on(Inventory::load(remote)) else {
+            return;
+        };
+        let mut files: Vec<_> = listed.files().iter().collect();
+        files.sort_by_key(|file| (file.key.range().max(), file.key));
+        let landed = remote.landed();
+        let mut hash = Some(Sha256::new());
+        for file in files {
+            if let Some(hash) = hash.as_mut() {
+                hash.update([file.key.level().get()]);
+                hash.update(file.key.range().min().get().to_be_bytes());
+                hash.update(file.key.range().max().get().to_be_bytes());
+                hash.update(file.size.to_be_bytes());
+            }
+            hash = hash.zip(landed(&file.key)).map(|(mut hash, content)| {
+                hash.update(content.to_be_bytes());
+                hash
+            });
+            let prefix = hash.clone().map(|hash| hash.finalize().into());
+            state.prefixes.insert(file.key.range().max(), prefix);
+        }
+    }
+
+    /// The sweep ended: the store may change from now on.
+    pub fn end(&self) {
+        self.state.borrow_mut().prefixes.clear();
+    }
+
+    /// Restores `target` from `remote`, or gives the answer a restore of the same chain over
+    /// the same bytes gave.
+    ///
+    /// # Errors
+    /// The restore's own error, untouched, inside; a bug fault for a restore that returned
+    /// without publishing.
+    pub fn restore(
+        &self,
+        remote: &Bucket,
+        target: RestoreTarget,
+    ) -> Result<Result<Built, RestoreError>, Violation> {
+        let key = match target {
+            RestoreTarget::Txid(txid) => self.key(txid),
+            RestoreTarget::Latest | RestoreTarget::AsOf(_) => None,
+        };
+        if let Some(key) = key
+            && let Some(built) = self.reuse(key)
+        {
+            return Ok(Ok(built));
+        }
+        let (built, _) = match run(remote, target)? {
+            Ok(done) => done,
+            Err(err) => return Ok(Err(err)),
+        };
+        let mut state = self.state.borrow_mut();
+        state.ran = state.ran.saturating_add(1);
+        if let Some(key) = key {
+            state.asked.insert(key, built);
+        }
+        Ok(Ok(built))
+    }
+
+    /// The digest of `commit`'s image.
+    pub fn image(&self, commit: &CommitRec) -> Digest {
+        *self
+            .state
+            .borrow_mut()
+            .images
+            .entry(commit.id)
+            .or_insert_with(|| crate::history::image_digest(&commit.image))
+    }
+
+    /// Adds the restores run and the answers reused to `reach`.
+    pub fn tally(&self, reach: &mut crate::reach::Reach) {
+        let (ran, reused) = self.counts();
+        reach.add("restores.ran", ran);
+        reach.add("restores.reused", reused);
+    }
+
+    /// Restores run, and answers reused.
+    #[must_use]
+    pub fn counts(&self) -> (u64, u64) {
+        let state = self.state.borrow();
+        (state.ran, state.reused)
+    }
+
+    fn reuse(&self, key: Key) -> Option<Built> {
+        let mut state = self.state.borrow_mut();
+        let built = match state.asked.get(&key) {
+            Some(built) => *built,
+            None => {
+                let built = state.before.remove(&key)?;
+                state.asked.insert(key, built);
+                built
+            }
+        };
+        state.reused = state.reused.saturating_add(1);
+        Some(built)
+    }
+
+    /// The fingerprint of the files listed at the sweep's start that end at or before `txid`:
+    /// `None` between sweeps, before the first file ends, or past a file that could not be read.
+    fn key(&self, txid: Txid) -> Option<Key> {
+        let state = self.state.borrow();
+        let (_, prefix) = state.prefixes.range(..=txid).next_back()?;
+        prefix.map(|prefix| (txid, prefix))
+    }
+}
+
+/// Restores `target` from `remote`, taking the earlier state when an instant falls inside a
+/// file, and digests what it built.
+///
+/// # Errors
+/// The restore's own error, untouched, inside; a bug fault for a restore that returned without
+/// publishing.
+pub fn run<S: ObjectStore>(
+    store: &S,
+    target: RestoreTarget,
+) -> Result<Result<(Built, Database), RestoreError>, Violation> {
+    let sink = MemSink::new();
+    let options = RestoreOptions {
+        as_of_inside: AsOfInside::TakeEarlier,
+    };
+    let done = match block_on(restore_with(store, target, options, sink.clone())) {
+        Ok(done) => done,
+        Err(err) => return Ok(Err(err)),
+    };
+    let db = sink
+        .published()
+        .ok_or_else(|| bug_fault("restore returned without publishing"))?;
+    let built = Built {
+        digest: crate::history::database_digest(&db),
+        reached: done.reached(),
+        inside: done.inside_file(),
+    };
+    Ok(Ok((built, db)))
+}
+
+#[cfg(test)]
+mod tests;
