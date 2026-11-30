@@ -189,6 +189,7 @@ impl Runner {
         if let Some(wire) = self.w.remote_raw.wire() {
             let (fired_now, refused, others) = self.denial_counts(wire);
             self.denials_seen = (fired_now.len(), refused, others);
+            self.requests_seen = wire.requests().len();
         }
     }
 
@@ -281,6 +282,27 @@ impl Runner {
         {
             self.report.reach.bump("http_fault.denial_in_flight");
             self.denial_in_flight.extend(owed.kinds.iter().copied());
+            return Ok(());
+        }
+        // The engine ends a send in flight whenever the file it plans next is another (`take_for`
+        // in `upload.rs`), so a tick that publishes a file while a part of another upload was
+        // refused has no refusal to report: the refused upload was over before its answer
+        // mattered, and the next upload of that size meets the refusal afresh. What the judge
+        // saw is that every part request of the tick belonged to another file than the one
+        // published.
+        if owed.parts_only
+            && !failed
+            && let TickEnd::Done(Tick::Ran {
+                event: Event::Uploaded(lsr_core::Did::Put(info)),
+                ..
+            }) = ended
+            && !owed.part_paths.is_empty()
+            && owed
+                .part_paths
+                .iter()
+                .all(|path| !path.ends_with(&info.key.to_string()))
+        {
+            self.report.reach.bump("http_fault.denial_ended_upload");
             return Ok(());
         }
         // A stop that ends the tick while the part was in flight is the report: the engine took
@@ -414,6 +436,14 @@ impl Runner {
         if kinds.is_empty() && swept == 0 {
             return None;
         }
+        let part_paths: Vec<String> = wire
+            .requests()
+            .get(self.requests_seen..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.shape == Some(Shape::UploadPart))
+            .map(|request| request.path.clone())
+            .collect();
         let parts_only = !denials.is_empty()
             && denials.iter().all(|fault| {
                 matches!(
@@ -427,6 +457,7 @@ impl Runner {
         Some(Owed {
             first: kinds.first().copied(),
             parts_only,
+            part_paths,
             sweep: swept,
             kinds,
             may_drop,
@@ -502,6 +533,8 @@ struct Owed {
     masked: bool,
     /// Every refusal was of a part request, whose answer the engine meets at its next poll.
     parts_only: bool,
+    /// The paths of the part requests the tick sent: which uploads they belonged to.
+    part_paths: Vec<String>,
 }
 
 #[cfg(test)]

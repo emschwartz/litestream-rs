@@ -371,6 +371,8 @@ struct Runner {
     /// of when it next polls the upload (`docs/decisions/D233.md`, D340): owed a report, or
     /// overtaken by a stop or a crash.
     denial_in_flight: Vec<lsr_core::Denied>,
+    /// How many requests the S3 wire had seen when the refusal judge's tick began.
+    requests_seen: usize,
     // What each task stood degraded with when the refusal judge's tick began: a standing
     // degradation says nothing of a request refused after it.
     degraded_before: Vec<(lsr_core::Task, lsr_core::Degraded)>,
@@ -634,6 +636,7 @@ impl Runner {
             rereads_judged: SecondReads::default(),
             denials_unbooted: true,
             denial_in_flight: Vec::new(),
+            requests_seen: 0,
             degraded_before: Vec::new(),
             reads_lying: false,
             sites: SeededEntropy::new(seed.stream(19)),
