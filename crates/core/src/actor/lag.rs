@@ -127,6 +127,10 @@ impl Actor {
             self.kept.quiet.retain(|txid| *txid > replicated);
         }
         let end = wal.committed().ok().map(|read| read.end());
+        // The bump frame is gone from the picture once the WAL ends anywhere else.
+        if end.is_some_and(|end| self.kept.own_frame != Some(mark_of(end))) {
+            self.kept.own_frame = None;
+        }
         self.note_doubt_baseline(end);
         let seen = self.observed(end);
         let bound = self.kept.cfg.max_unreplicated_age;
@@ -169,7 +173,8 @@ impl Actor {
             )
         });
         Observed {
-            ahead,
+            // The engine's own bump frame is no commit; marks past it are.
+            ahead: ahead.filter(|mark| self.kept.own_frame != Some(*mark)),
             synced,
             staged: self.staged(),
             pending: self.newest_pending_with_commits(),
@@ -247,6 +252,18 @@ impl Actor {
     /// may already run for its frames while they were unstaged; they were never lag.
     pub(super) fn note_quiet_file(&mut self, key: FileKey) {
         self.kept.quiet.insert(key.range().max());
+    }
+
+    /// Notes where the WAL ended just after a PASSIVE checkpoint of the engine's own that
+    /// restarted nothing: the checkpoint ran on a proof that every frame was synced, so the one
+    /// frame past the synced position is its bump frame, which holds no commit of the
+    /// application's (D81: a commit that changes no page is not lag). Without this the clock
+    /// dates that frame at the checkpoint and a pause past the bound before the tick that syncs
+    /// it, with that sync failing, trips over a replica that holds every commit. A commit
+    /// that landed between the bump and this read would be missed until a sync stages it: a
+    /// late trip, never a false one.
+    pub(super) fn note_own_frame(&mut self, after: Option<CommittedEnd>) {
+        self.kept.own_frame = after.map(mark_of);
     }
 
     /// Takes the quiet files a boot found among the pending ones.
