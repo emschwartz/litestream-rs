@@ -47,6 +47,15 @@ pub(super) enum Rule {
 }
 
 impl Rule {
+    /// Ticks a commit may take to reach the replica: a rate of failing requests makes the number
+    /// of attempts it needs a matter of luck, and the budget counts attempts, not seconds.
+    const fn ticks(self) -> u32 {
+        match self {
+            Self::Permanent(imposed) if imposed.requests_fail => RATE_TAIL_TICKS,
+            Self::Permanent(_) | Self::Healthy => TAIL_TICKS,
+        }
+    }
+
     /// Simulated time between two commits: with deletes refused, long enough for the whole
     /// listing that decides a retention delete (up to 15 minutes, docs/decisions/D193.md) to
     /// come due inside the commits.
@@ -84,9 +93,22 @@ pub fn wal_bound() -> u32 {
         .saturating_add(1)
 }
 
-/// Ticks one of the tail's commits may take to reach the replica before the run gives up on
-/// it, whatever the clock says: a backstop for an engine that ticks without time passing.
+/// Ticks (one simulated second each) one of the tail's commits may take to reach the replica
+/// before the run gives up on it: a backstop for an engine that ticks without making progress.
 const TAIL_TICKS: u32 = 2_000;
+
+/// Attempts a commit may need under a rate of failing requests before the run gives up on it.
+/// Once a task stalls it tries every [`lsr_core::MAX_BACKOFF`] (300 s), and an attempt reaches the
+/// replica only if every request in it succeeds: a listing of the ten levels, then a put
+/// ([`crate::cost::REQUESTS_PER_PUT`] requests). At the worst rate the generator draws (a tenth
+/// of requests) that is 0.9^14, about 1 in 4, so [`TAIL_TICKS`] allowed six attempts and a
+/// correct engine missed them in about 1 run in 5 that had stalled. Sixty attempts miss in
+/// about 1 in 10^7
+/// (docs/decisions/D345.md).
+const RATE_TAIL_ATTEMPTS: u32 = 60;
+
+/// [`RATE_TAIL_ATTEMPTS`] attempts at the longest retry wait, in ticks.
+const RATE_TAIL_TICKS: u32 = RATE_TAIL_ATTEMPTS * 300;
 
 fn puts_since(events: &[RecorderEvent], from: usize) -> u64 {
     let puts = events
@@ -386,7 +408,7 @@ impl Runner {
                     within(Bound::CommitLagMillis, millis(waited), millis(bound))
                 }
             };
-            for _ in 0..TAIL_TICKS {
+            for _ in 0..rule.ticks() {
                 pending = pending.max(self.pending(frontier));
                 let bound = self.lag_bound(pending);
                 let tick_began = self.now();
@@ -449,8 +471,8 @@ impl Runner {
             if !reached {
                 within(
                     Bound::DrainTicks,
-                    u64::from(TAIL_TICKS).saturating_add(1),
-                    u64::from(TAIL_TICKS),
+                    u64::from(rule.ticks()).saturating_add(1),
+                    u64::from(rule.ticks()),
                 )?;
             }
             recovering = false;
@@ -614,6 +636,28 @@ mod tests {
         let held = window_start(at(0), Some(&retrying), at(1_000));
         assert_eq!(window_start(held, None, at(18_000)), at(64_000));
         assert_eq!(window_start(held, None, at(70_000)), at(70_000));
+    }
+
+    /// The attempts budget of a rate-of-failures tail leaves a correct engine, retrying at the cap
+    /// with every request of an attempt failing at the worst drawn rate, a miss of under one run
+    /// in a million. The arithmetic of [`RATE_TAIL_ATTEMPTS`] rests on the retry cap and the
+    /// ticks being a second each.
+    #[test]
+    fn the_rate_budget_leaves_a_correct_engine_a_negligible_miss() {
+        assert_eq!(lsr_core::MAX_BACKOFF, Duration::from_secs(300));
+        assert_eq!(RATE_TAIL_TICKS, RATE_TAIL_ATTEMPTS * 300);
+        let requests = i32::try_from(lsr_core::Level::ALL.len())
+            .unwrap_or(i32::MAX)
+            .saturating_add(i32::try_from(crate::cost::REQUESTS_PER_PUT).unwrap_or(i32::MAX));
+        let worst = f64::from(crate::generate::MAX_FAIL_PER_MILLE) / 1000.0;
+        let success = (1.0 - worst).powi(requests);
+        let miss = |attempts: u32| (1.0 - success).powi(i32::try_from(attempts).unwrap_or(0));
+        assert!(
+            miss(RATE_TAIL_ATTEMPTS) < 1e-6,
+            "{}",
+            miss(RATE_TAIL_ATTEMPTS)
+        );
+        assert!(miss(TAIL_TICKS / 300) > 0.1, "the old budget was too short");
     }
 
     /// A tick the cost judge allows (its base requests on each store, `cost::Allowance::requests`)
