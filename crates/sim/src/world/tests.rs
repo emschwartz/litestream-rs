@@ -363,3 +363,81 @@ fn a_flipped_staged_byte_never_leaves_another_encoding_of_the_same_file() {
         "no byte of this file flips to another encoding of it"
     );
 }
+
+/// A long run holds more level-0 files than one listing page answers (1000 keys): the
+/// simulator's reads of the replica and of staging see past the first page. Before they
+/// followed the cursor, a judge held the replica behind at its thousandth file and reported a
+/// drain that had sent everything as one that left files behind.
+#[test]
+fn reads_of_the_replica_and_staging_see_past_the_first_page() {
+    let w = world();
+    let past_one_page: u64 = u64::from(PageLimit::MAX_RAW) + 2;
+    for n in 1..=past_one_page {
+        let bytes = crate::testkit::ltx(n, n, 1, 1, None);
+        crate::testkit::put(&w.remote_raw, 0, n, n, &bytes);
+        crate::testkit::put(&w.staging_raw, 0, n, n, &bytes);
+    }
+    let remote = w.remote_level_zero().unwrap();
+    assert_eq!(remote.len(), usize::try_from(past_one_page).unwrap());
+    assert_eq!(
+        remote.last().map(|file| file.key.range().max().get()),
+        Some(past_one_page)
+    );
+    assert_eq!(w.remote_newest(), Some(past_one_page));
+    assert_eq!(w.remote_file_count(), past_one_page);
+    assert!(w.remote_ends_at(past_one_page));
+    assert_eq!(
+        w.newest_staged()
+            .unwrap()
+            .map(|file| file.key.range().max().get()),
+        Some(past_one_page)
+    );
+    assert_eq!(
+        w.staged_level_zero().len(),
+        usize::try_from(past_one_page).unwrap()
+    );
+    w.wipe_staging().unwrap();
+    assert!(w.staged_files().unwrap().is_empty());
+}
+
+/// Every read the simulator makes of a whole level goes through `crate::store::list_whole`: a
+/// lone `list(level, None, PageLimit::MAX)` reads only the first page and drops the rest
+/// without a word. Unit tests over a handful of files are exempt.
+#[test]
+fn no_simulator_read_of_a_level_stops_at_its_first_page() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name != "tests") {
+                    walk(&path, out);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && path.file_name().is_some_and(|name| name != "tests.rs")
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    assert!(files.len() > 20, "found {} source files", files.len());
+    let one_page: Vec<_> = files
+        .iter()
+        .filter(|path| {
+            let text: String = std::fs::read_to_string(path)
+                .unwrap()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            text.contains(",None,PageLimit::MAX)")
+        })
+        .collect();
+    assert!(
+        one_page.is_empty(),
+        "first-page-only listings in {one_page:?}"
+    );
+}

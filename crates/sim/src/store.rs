@@ -1888,10 +1888,36 @@ impl VolatileHandle {
     }
 }
 
+/// Every file `store` holds at `level`, ascending by key: the listing followed page by page
+/// to its end. The simulator reads a store's whole level through this, never one
+/// [`ObjectStore::list`] call, which answers at most [`PageLimit::MAX`] keys: a long run holds
+/// more level-0 files than that, and a judge that saw only the first page would hold the
+/// replica behind at its thousandth file (`docs/decisions/D358.md`).
+///
+/// # Errors
+/// The store's error when a page cannot be listed; a listing whose cursor does not move forward
+/// fails as a transient list error, as no store the simulator builds pages that way.
+pub async fn list_whole<S: ObjectStore>(store: &S, level: Level) -> Result<Listing, StoreError> {
+    let mut whole = Listing::empty();
+    let mut at = Some(ListAt::first(level));
+    while let Some(here) = at {
+        let page = store.list(here.level, here.after, PageLimit::MAX).await?;
+        whole.files.extend(page.files);
+        whole.skipped = whole.skipped.saturating_add(page.skipped);
+        at = here
+            .following(page.next)
+            .map_err(|_stalled: lsr_core::ListingStalled| StoreError::Transient {
+                op: StoreOp::List,
+                kind: std::io::ErrorKind::InvalidData,
+            })?;
+    }
+    Ok(whole)
+}
+
 /// What `key`'s directory entry holds in `store` now, read before an unlink: its bytes and
 /// created-at time, or nothing when there is no such file.
 async fn entry_of<S: ObjectStore>(store: &S, key: &FileKey) -> Result<Durable, StoreError> {
-    let listing = store.list(key.level(), None, PageLimit::MAX).await?;
+    let listing = list_whole(store, key.level()).await?;
     let Some(info) = listing.files.iter().find(|f| f.key == *key) else {
         return Ok(None);
     };
