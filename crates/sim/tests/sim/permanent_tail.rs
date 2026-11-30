@@ -141,3 +141,23 @@ fn a_store_that_stays_down_is_reported_stalled() {
         report.reach
     );
 }
+/// A rate of failing requests is judged in the engine's attempts: a commit reaches the replica
+/// within the attempts budget, and the judge saw an attempt with every request answered publish
+/// (docs/decisions/D345.md). Each seed draws the faults again, so none may fail.
+#[test]
+fn a_commit_under_failing_requests_publishes_on_a_clean_attempt() {
+    let mut published = 0;
+    for seed in 1..=8 {
+        let report = run(
+            &[Condition::RequestsFail(100), Condition::ReadersHeld],
+            seed,
+            Opts::default(),
+        )
+        .unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
+        published += report.reach.get("liveness.clean_attempt_published");
+    }
+    assert!(
+        published > 0,
+        "no attempt with every request answered was judged"
+    );
+}

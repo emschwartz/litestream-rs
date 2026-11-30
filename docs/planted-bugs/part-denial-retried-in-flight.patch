@@ -1,0 +1,16 @@
+diff --git a/crates/store-s3/src/multipart.rs b/crates/store-s3/src/multipart.rs
+index d1c1584fc..4fc659ddd 100644
+--- a/crates/store-s3/src/multipart.rs
++++ b/crates/store-s3/src/multipart.rs
+@@ -91,9 +91,9 @@ pub(crate) fn part_retry_wait(failures: u32, err: &StoreError) -> Option<Duratio
+         return None;
+     }
+     match retry_class(err) {
+-        Class::Retry => Some(PART_RETRY.bound(failures)),
++        Class::Retry | Class::Permanent => Some(PART_RETRY.bound(failures)),
+         Class::RetryAfter(wait) if wait <= PART_RETRY.cap => Some(wait),
+-        Class::RetryAfter(_) | Class::Missing | Class::Permanent => None,
++        Class::RetryAfter(_) | Class::Missing => None,
+     }
+ }
+ 

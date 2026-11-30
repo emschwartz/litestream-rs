@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use lsr_core::{Denied, StoreError, StoreOp, Trip};
 use lsr_ltx::Timestamp;
-use lsr_sim::generate::MetaOp;
 use lsr_sim::run::run_ops;
 use lsr_sim::{ClockLaw, FaultShape, Op, Opts, RunReport, Seed, Target};
 
@@ -310,24 +309,31 @@ fn trip_times_are_engine_times() {
 }
 
 /// A checkpoint's file that changes no page is not a commit, even after a day-long clock step: the
-/// replica holds every commit, so the engine must not trip for age (D81).
+/// replica holds every commit, so the engine must not trip for age (D81). The commit lands, the
+/// store then refuses every upload, and the idle checkpoint seals the WAL into a staged file the
+/// replica never gets before the step. The judge must hold the engine to this: that waiting file
+/// ends on the state the replica already holds, so it is not work the engine owes.
 #[test]
 fn a_checkpoint_file_that_changes_no_page_does_not_trip_after_a_day_long_step() {
-    let ops = [
+    let mut ops = vec![
         Op::Tick,
         Op::Commit {
             pages: 4,
             grow: false,
         },
         Op::CommitInTick { pages: 3 },
-        Op::Meta(MetaOp::FlipNewestByte),
-        Op::ClockJump(93_600_000),
     ];
+    // The commit's file lands; the idle checkpoint (the sixth tick after) stages its seal.
+    ops.extend(ticks(3));
+    ops.push(down(StoreOp::Upload, timeout(StoreOp::Upload)));
+    ops.extend(ticks(6));
+    ops.push(Op::ClockJump(93_600_000));
+    ops.extend(ticks(3));
     let opts = Opts {
         clock_law: ClockLaw::EachRead,
         ..Opts::default()
     };
-    if let Err(failure) = run_ops(Seed::new(0x8ef), &ops, &opts) {
+    if let Err(failure) = run_ops(Seed::new(0x115), &ops, &opts) {
         panic!("step {}: {}", failure.step, failure.violation);
     }
 }

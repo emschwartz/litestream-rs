@@ -29,7 +29,7 @@
 
 use std::time::Duration;
 
-use lsr_core::{DegradedCause, Entropy, Event, FileKey};
+use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey};
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
@@ -47,6 +47,21 @@ pub(super) enum Rule {
 }
 
 impl Rule {
+    /// Ticks a commit may take to reach the replica. Under a rate of failing requests the number
+    /// of attempts it needs is a matter of luck, so [`Self::counts_attempts`] judges it and the
+    /// ticks are only a backstop for an engine that never attempts.
+    const fn ticks(self) -> u32 {
+        match self {
+            Self::Permanent(imposed) if imposed.requests_fail => RATE_TAIL_TICKS,
+            Self::Permanent(_) | Self::Healthy => TAIL_TICKS,
+        }
+    }
+
+    /// Whether a commit's wait is judged in the engine's attempts rather than in ticks.
+    const fn counts_attempts(self) -> bool {
+        matches!(self, Self::Permanent(imposed) if imposed.requests_fail)
+    }
+
     /// Simulated time between two commits: with deletes refused, long enough for the whole
     /// listing that decides a retention delete (up to 15 minutes, docs/decisions/D193.md) to
     /// come due inside the commits.
@@ -84,9 +99,22 @@ pub fn wal_bound() -> u32 {
         .saturating_add(1)
 }
 
-/// Ticks one of the tail's commits may take to reach the replica before the run gives up on
-/// it, whatever the clock says: a backstop for an engine that ticks without time passing.
+/// Ticks (one simulated second each) one of the tail's commits may take to reach the replica
+/// before the run gives up on it: a backstop for an engine that ticks without making progress.
 const TAIL_TICKS: u32 = 2_000;
+
+/// Attempts a commit may need under a rate of failing requests before the run gives up on it.
+/// Once a task stalls it tries every [`lsr_core::MAX_BACKOFF`] (300 s), and an attempt reaches the
+/// replica only if every request in it succeeds: a listing of the ten levels, then a put
+/// ([`crate::cost::REQUESTS_PER_PUT`] requests). At the worst rate the generator draws (a tenth
+/// of requests) that is 0.9^14, about 1 in 4, so [`TAIL_TICKS`] allowed six attempts and a
+/// correct engine missed them in about 1 run in 5 that had stalled. Sixty attempts miss in
+/// about 1 in 10^7
+/// (docs/decisions/D345.md).
+const RATE_TAIL_ATTEMPTS: u32 = 60;
+
+/// [`RATE_TAIL_ATTEMPTS`] attempts at the longest retry wait, in ticks.
+const RATE_TAIL_TICKS: u32 = RATE_TAIL_ATTEMPTS * 300;
 
 fn puts_since(events: &[RecorderEvent], from: usize) -> u64 {
     let puts = events
@@ -372,6 +400,8 @@ impl Runner {
             let mut excused = false;
             let mut reached = false;
             let mut pending = 0;
+            // The engine's own attempts at the commit.
+            let mut attempts = 0_u32;
             // Another writer's files at the tip, which a fresh process took for its own
             // (`docs/decisions/D321.md`, the misses the owner accepted), move the frontier the
             // bound counts from: the lag is not judged then, and counted apart.
@@ -387,14 +417,58 @@ impl Runner {
                     within(Bound::CommitLagMillis, millis(waited), millis(bound))
                 }
             };
-            for _ in 0..TAIL_TICKS {
-                pending = pending.max(self.pending(frontier));
+            for _ in 0..rule.ticks() {
+                let owed = self.pending(frontier);
+                pending = pending.max(owed);
                 let bound = self.lag_bound(pending);
                 let tick_began = self.now();
                 let faults0 = self.faults_fired_under(rule);
                 let (step, stats) = self.step(None)?;
                 if matches!(rule, Rule::Permanent(_)) {
                     self.note_permanent();
+                }
+                if rule.counts_attempts() {
+                    let faulted = self.faults_fired_under(rule) != faults0;
+                    // An attempt is a tick that listed the replica with a staged file waiting
+                    // to go up, whichever task's: a failed one leaves no event of the upload
+                    // task alone, so another task's attempts may be counted, never missed.
+                    let counted = stats.remote.lists > 0
+                        && owed > 0
+                        && !matches!(stats.event, Some(Event::Maintained { .. }));
+                    if counted {
+                        attempts = attempts.saturating_add(1);
+                        within(
+                            Bound::DrainAttempts,
+                            u64::from(attempts),
+                            u64::from(RATE_TAIL_ATTEMPTS),
+                        )?;
+                    }
+                    // The attempt was whole when no fault fired in it, and the engine's step then
+                    // listed and sent a file or part of one: ending on a listing, on nothing or on
+                    // a fault of its own with a file staged is an attempt that answered every
+                    // request and published nothing, the livelock the attempts budget would
+                    // otherwise take for bad luck.
+                    if counted && !faulted {
+                        let published = matches!(
+                            stats.event,
+                            Some(Event::Uploaded(
+                                Did::Put(_) | Did::AlreadyPut(_) | Did::Diverged { .. }
+                            ))
+                        );
+                        if published {
+                            self.report.reach.bump("liveness.clean_attempt_published");
+                        }
+                        let stuck = matches!(
+                            stats.event,
+                            Some(
+                                Event::Uploaded(Did::Listed { .. } | Did::Nothing)
+                                    | Event::Idle
+                                    | Event::Retrying { .. }
+                                    | Event::Degraded { .. }
+                            )
+                        );
+                        within(Bound::CleanAttemptsUnpublished, u64::from(stuck), 0)?;
+                    }
                 }
                 if self.faults_fired_under(rule) != faults0 {
                     // Something the world still imposes fired: the window starts again after
@@ -450,8 +524,8 @@ impl Runner {
             if !reached {
                 within(
                     Bound::DrainTicks,
-                    u64::from(TAIL_TICKS).saturating_add(1),
-                    u64::from(TAIL_TICKS),
+                    u64::from(rule.ticks()).saturating_add(1),
+                    u64::from(rule.ticks()),
                 )?;
             }
             recovering = false;
@@ -615,6 +689,28 @@ mod tests {
         let held = window_start(at(0), Some(&retrying), at(1_000));
         assert_eq!(window_start(held, None, at(18_000)), at(64_000));
         assert_eq!(window_start(held, None, at(70_000)), at(70_000));
+    }
+
+    /// The attempts budget of a rate-of-failures tail leaves a correct engine, retrying at the cap
+    /// with every request of an attempt failing at the worst drawn rate, a miss of under one run
+    /// in a million. The arithmetic of [`RATE_TAIL_ATTEMPTS`] rests on the retry cap and the
+    /// ticks being a second each.
+    #[test]
+    fn the_rate_budget_leaves_a_correct_engine_a_negligible_miss() {
+        assert_eq!(lsr_core::MAX_BACKOFF, Duration::from_secs(300));
+        assert_eq!(RATE_TAIL_TICKS, RATE_TAIL_ATTEMPTS * 300);
+        let requests = i32::try_from(lsr_core::Level::ALL.len())
+            .unwrap_or(i32::MAX)
+            .saturating_add(i32::try_from(crate::cost::REQUESTS_PER_PUT).unwrap_or(i32::MAX));
+        let worst = f64::from(crate::generate::MAX_FAIL_PER_MILLE) / 1000.0;
+        let success = (1.0 - worst).powi(requests);
+        let miss = |attempts: u32| (1.0 - success).powi(i32::try_from(attempts).unwrap_or(0));
+        assert!(
+            miss(RATE_TAIL_ATTEMPTS) < 1e-6,
+            "{}",
+            miss(RATE_TAIL_ATTEMPTS)
+        );
+        assert!(miss(TAIL_TICKS / 300) > 0.1, "the old budget was too short");
     }
 
     /// A tick the cost judge allows (its base requests on each store, `cost::Allowance::requests`)
