@@ -415,8 +415,8 @@ struct Runner {
     barrier: crate::barrier::BarrierWatch,
     // The healthy tail is running (`run::tail`): every tick is charged.
     tail: bool,
-    // The S3 replica's part size, when it sends in parts ([`Opts::remote_parts`]).
-    part_bytes: Option<u64>,
+    // How the S3 replica sends in parts, when it does ([`Opts::remote_parts`]).
+    parts: Option<crate::remote::Parts>,
     turns: SendTurns,
     spilled: Vec<(PageNo, Vec<u8>)>,
     /// A freshly started driver has not seen the WAL yet, so it ticks once more
@@ -606,10 +606,7 @@ impl Runner {
         runner.latency = opts
             .latency_tail
             .then(|| SeededEntropy::new(seed.stream(43)));
-        runner.part_bytes = opts
-            .remote_parts
-            .filter(|_| opts.remote_s3)
-            .map(|parts| parts.part.get());
+        runner.parts = opts.remote_parts.filter(|_| opts.remote_s3);
         runner.write_gate = write_gate::WriteGate::new(opts.write_gate);
         if opts.no_create_only {
             runner.refuse_create_only();
@@ -652,7 +649,7 @@ impl Runner {
             slow_staging: None,
             barrier: crate::barrier::BarrierWatch::default(),
             tail: false,
-            part_bytes: None,
+            parts: None,
             turns: SendTurns::default(),
             spilled: Vec::new(),
             unwatched: true,

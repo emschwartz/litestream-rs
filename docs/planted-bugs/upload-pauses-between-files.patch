@@ -1,0 +1,17 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 6fcbc5481..a961786d2 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -2383,6 +2383,12 @@ impl Actor {
+         if self.engine.in_flight.sent().is_some() {
+             self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
+         }
++        if matches!(last, Did::Put(_)) {
++            self.kept
++                .tasks
++                .get_mut(Task::Upload)
++                .hold(now.saturating_add(Duration::from_millis(250)));
++        }
+         Some(self.ran(Event::Uploaded(last), now))
+     }
+ 
