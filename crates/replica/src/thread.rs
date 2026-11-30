@@ -50,8 +50,8 @@ use std::sync::Arc;
 
 use lsr_core::{
     Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent, Level,
-    ObjectStore, PageLimit, Phase as EnginePhase, Response, StopCause, TakeoverRecord, Task, Tick,
-    Unfinished, WalSource, WhyBlocked, blocks_writes, retry_wait,
+    ListAt, ObjectStore, PageLimit, Phase as EnginePhase, Response, StopCause, TakeoverRecord,
+    Task, Tick, Unfinished, WalSource, WhyBlocked, blocks_writes, retry_wait,
 };
 use lsr_ltx::{Timestamp, Txid};
 use lsr_sqlite::{DatabaseFile, Sqlite, WriteGate};
@@ -951,15 +951,23 @@ impl Worker {
     fn counted_high(&self) -> Unfinished {
         let kept = self.progress.left;
         let confirmed = self.progress.replicated.map(|(txid, _)| txid);
-        let listed = block_on(self.staging.list(Level::ZERO, None, PageLimit::MAX));
-        let staged = listed.map_or(0, |listing| {
-            let past = listing
+        // Every page: a long outage stages more files than one page lists, and the first page
+        // alone would count low. A page that cannot be listed ends the count where it is.
+        let mut staged = 0_u32;
+        let mut at = Some(ListAt::first(Level::ZERO));
+        while let Some(here) = at {
+            let Ok(page) = block_on(self.staging.list(here.level, here.after, PageLimit::MAX))
+            else {
+                break;
+            };
+            let past = page
                 .files
                 .iter()
                 .filter(|info| Some(info.key.range().max()) > confirmed)
                 .count();
-            u32::try_from(past).unwrap_or(u32::MAX)
-        });
+            staged = staged.saturating_add(u32::try_from(past).unwrap_or(u32::MAX));
+            at = here.following(page.next).ok().flatten();
+        }
         Unfinished {
             unsynced_wal_bytes: kept.unsynced_wal_bytes.max(self.wal_len()),
             staged_not_uploaded: kept.staged_not_uploaded.max(staged),

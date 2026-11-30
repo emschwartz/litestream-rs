@@ -1521,6 +1521,38 @@ fn drain_deadline_stops() {
     );
 }
 
+/// A deadline that leaves more staged files than one listing page holds counts every one of
+/// them, never only the first page's: the count is what an operator is told was left behind.
+#[test]
+fn a_deadline_counts_staged_files_past_the_first_page() {
+    let (mut rig, mut actor) = caught_up();
+    let past_one_page = u64::from(PageLimit::MAX_RAW) + 2;
+    for n in 100..100 + past_one_page {
+        let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(n).unwrap()));
+        block_on(async {
+            let mut up = rig
+                .staging
+                .inner
+                .begin_upload(&key, ts(T0), WriteMode::Replace)
+                .await
+                .unwrap();
+            up.write(b"x").await.unwrap();
+            up.commit().await.unwrap();
+        });
+    }
+    rig.commit(2);
+    actor.begin_shutdown(ts(T0 + 10));
+    let tick = rig.tick(&mut actor, T0 + 10);
+    assert!(
+        matches!(
+            tick,
+            Tick::DeadlineReached(Unfinished { staged_not_uploaded, .. })
+                if u64::from(staged_not_uploaded) == past_one_page
+        ),
+        "{tick:?}"
+    );
+}
+
 /// A zero deadline with a commit not yet synced ends at once, counting the
 /// commit's WAL bytes, and retries nothing (Go's `TestDB_Close_SyncRetry`,
 /// zero timeout).

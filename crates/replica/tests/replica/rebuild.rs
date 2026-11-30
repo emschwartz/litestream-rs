@@ -108,10 +108,11 @@ fn a_panic_keeps_what_is_left_in_health_and_the_deadline_report() {
 
 /// The deadline report while a fresh engine waits counts every staged file past the
 /// newest transaction the replica held, the one staged in the tick that panicked among
-/// them, and none the replica already holds.
+/// them, and none the replica already holds, past the first listing page as well.
 #[test]
 fn a_deadline_report_after_a_panic_counts_the_staged_files_past_the_replica() {
-    use lsr_core::{Level, ObjectStore as _, PageLimit};
+    use lsr_core::{FileKey, Level, ObjectStore as _, PageLimit, Upload as _, WriteMode};
+    use lsr_ltx::{Timestamp, Txid, TxidRange};
     let site = Site::new();
     let faulty = site.faulty();
     let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
@@ -170,6 +171,21 @@ fn a_deadline_report_after_a_panic_counts_the_staged_files_past_the_replica() {
         listed.files.len() > past,
         "nothing the replica holds is staged"
     );
+    // A long outage stages more files than one listing page holds: the count reads every page.
+    let extra = u64::from(PageLimit::MAX_RAW) + 1;
+    let staging = lsr_store_fs::FsStore::new(&meta);
+    for n in 1_000_000..1_000_000 + extra {
+        let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(n).unwrap()));
+        lsr_replica::block_on(async {
+            let mut up = staging
+                .begin_upload(&key, Timestamp::from_unix_millis(0), WriteMode::Replace)
+                .await
+                .unwrap();
+            up.write(b"x").await.unwrap();
+            up.commit().await.unwrap();
+        });
+    }
+    let past = past + usize::try_from(extra).unwrap();
     let stop = replicator.stop(Duration::from_secs(5));
     clock.advance(Duration::from_secs(5));
     let stopped = ended(stop);
