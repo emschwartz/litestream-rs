@@ -90,3 +90,5 @@ mod tally;
 mod unaided;
 #[cfg(test)]
 mod verify;
+#[cfg(test)]
+mod write_barrier;
