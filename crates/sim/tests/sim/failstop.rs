@@ -666,3 +666,67 @@ fn a_trip_dated_by_lying_reads_stands_on_the_first_honest_tick() {
         panic!("{failure}");
     }
 }
+
+/// A boot while every read of the replica lies cannot read the replica's newest file, so the
+/// engine takes the staged copy as not yet uploaded and dates it from its stamp. Once the lie
+/// ends the engine sends the file again, but the read that would show it the replica's copy is
+/// refused, and after the clock steps past the bound its age trip comes on a later honest tick,
+/// not the first. The judge excuses it until the engine confirms what the replica held when the
+/// lie last held. Shrunk from a soak failure; the holds before the lie set up the staged files.
+#[test]
+fn a_trip_on_a_file_lying_reads_hid_stands_past_the_hold() {
+    use lsr_sim::generate::{AppAt, AppOp, DenialCode, Hold, HttpFault, HttpShape};
+    let ops = [
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 189,
+        },
+        Op::Hold {
+            hold: Hold::ReadersHeld,
+            ticks: 102,
+        },
+        Op::Hold {
+            hold: Hold::SlowStaging(448),
+            ticks: 4,
+        },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 1,
+                grow: true,
+            },
+        },
+        Op::Hold {
+            hold: Hold::StoreDown(StoreOp::List),
+            ticks: 30,
+        },
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 61,
+        },
+        Op::ClockJump(730_826),
+        Op::HttpFault(HttpFault::Denied(HttpShape::Get, DenialCode::KmsDisabled)),
+        Op::Hold {
+            hold: Hold::SecondWriter,
+            ticks: 163,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        lying_wal_sync: true,
+        overlap: true,
+        staging_fs: true,
+        remote_s3: true,
+        slice_bytes: std::num::NonZeroU64::new(256),
+        remote_parts: lsr_sim::remote::Parts::new(64, 2),
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x0000_126d_6974_d9ae), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("step {}: {}", failure.step, failure.violation));
+    assert!(
+        report.reach.get("failstop.excused.lie_hid") > 0,
+        "no age trip was judged on the start the lie left"
+    );
+}

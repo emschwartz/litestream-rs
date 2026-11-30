@@ -1,0 +1,8 @@
+# The fail-stop judge keeps excusing an age trip on a file lying reads hid after the engine has
+# confirmed the replica's newest file as of the lie's last tick: a false trip from an engine that
+# confirmed the file but kept dating lag from its stamp would pass (docs/decisions/D365.md).
+name = "judge-excuses-a-lie-past-confirmation"
+fix = "plant"
+package = "lsr-sim"
+tests = ["failstop::tests::a_trip_on_a_file_lying_reads_hid_stands_until_the_engine_confirms_it"]
+unaided_miss = "A checker plant: it makes the judge more lenient, so no engine history fails under it; only the judge's own unit test, which feeds a confirmation after the lie, sees the exemption outlive it."
