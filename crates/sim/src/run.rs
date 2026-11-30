@@ -2458,7 +2458,7 @@ impl Runner {
         if let Some(leaked) = self.leaked.take() {
             return Err(leaked);
         }
-        self.fail_stop_commits();
+        self.fail_stop_commits(false);
         self.after_restart();
         self.recovery_agrees()?;
         if self.judges.history && self.w.history.draw() {
