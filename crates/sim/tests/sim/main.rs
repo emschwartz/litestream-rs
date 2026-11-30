@@ -14,6 +14,8 @@ mod crash_law;
 #[cfg(test)]
 mod create_only;
 #[cfg(test)]
+mod denied_part;
+#[cfg(test)]
 mod differential;
 #[cfg(test)]
 mod drain_foreign;

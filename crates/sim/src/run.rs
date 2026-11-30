@@ -367,6 +367,10 @@ struct Runner {
     /// Whether the engine had not booted when the refusal judge last took its baseline:
     /// the phase in which the start-up sweep of open uploads runs.
     denials_unbooted: bool,
+    /// A refusal of a part that was still in flight when its tick ended, which the engine learns
+    /// of when it next polls the upload (`docs/decisions/D233.md`, D340): owed a report, or
+    /// overtaken by a stop or a crash.
+    denial_in_flight: Vec<lsr_core::Denied>,
     // What each task stood degraded with when the refusal judge's tick began: a standing
     // degradation says nothing of a request refused after it.
     degraded_before: Vec<(lsr_core::Task, lsr_core::Degraded)>,
@@ -629,6 +633,7 @@ impl Runner {
             denials_seen: (0, 0, 0),
             rereads_judged: SecondReads::default(),
             denials_unbooted: true,
+            denial_in_flight: Vec::new(),
             degraded_before: Vec::new(),
             reads_lying: false,
             sites: SeededEntropy::new(seed.stream(19)),
@@ -715,6 +720,8 @@ impl Runner {
     }
 
     fn reboot(&mut self) {
+        // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
+        self.denial_in_flight.clear();
         self.engine_known.forget();
         self.go_watch = false;
         self.barrier.process_died();
@@ -3103,6 +3110,7 @@ impl Runner {
         // world's, not the engine's.
         self.w.sqlite.heal_injections();
         self.drain()?;
+        self.denial_unresolved()?;
         self.restore_all()?;
         self.judge_go()?;
         memory(

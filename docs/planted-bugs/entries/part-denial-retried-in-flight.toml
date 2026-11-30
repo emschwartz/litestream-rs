@@ -1,0 +1,11 @@
+# A refused upload part is retried like a transient failure, so the refusal an operator must fix is
+# swallowed and the upload publishes a file over the refused part with no report.
+name = "part-denial-retried-in-flight"
+fix = "claude/denied-part-in-flight"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "denied_part::a_part_refused_in_flight_is_reported_at_the_next_poll_never_published_over",
+    "denied_part::a_part_refused_in_flight_is_overtaken_by_a_stop_not_misreported",
+]
+unaided_miss = "Needs a refused part request in a multipart upload and one more tick before the engine polls it; not measured against the swarm, so a miss is assumed until a nightly run says otherwise."
