@@ -139,3 +139,21 @@ fn a_staged_file_written_again_after_a_tail_commit_counts_as_after_it() {
     assert_eq!(before.newest(|_| vec![20], None), one);
     assert_eq!(before.newest(|_| Vec::new(), None), one);
 }
+
+/// After a step back of 36 s, engine time leads the wall by half the step as the wall passes the
+/// reading from before the step, and rejoins it only a full step later: the judge's allowance
+/// for the lead must outlast the first moment.
+#[test]
+fn the_slew_allowance_outlasts_the_wall_passing_the_pre_step_reading() {
+    let at = Timestamp::from_unix_millis;
+    let (held, slack) = (at(1_000_000), 18_000);
+    assert!(
+        !slew_over(held, slack, at(1_000_001)),
+        "engine time leads still"
+    );
+    assert!(
+        !slew_over(held, slack, at(1_036_000)),
+        "until the wall has run a step on"
+    );
+    assert!(slew_over(held, slack, at(1_036_001)), "and not after");
+}
