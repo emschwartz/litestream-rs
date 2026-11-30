@@ -63,9 +63,12 @@ fn a_boot_over_two_pages_of_level_zero_lists_each_page_once_a_pass() {
     let most = report
         .seen
         .iter()
-        .filter_map(|seen| match seen {
-            lsr_sim::run::Seen::Tick { remote_lists, .. } => Some(*remote_lists),
-            _ => None,
+        .filter_map(|seen| {
+            if let lsr_sim::run::Seen::Tick { remote_lists, .. } = seen {
+                Some(*remote_lists)
+            } else {
+                None
+            }
         })
         .max();
     // One whole listing over ten levels with level 0 in two pages is eleven calls.
