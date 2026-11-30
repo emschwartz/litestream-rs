@@ -266,7 +266,10 @@ fn listen(log: &Logger, target: &http::Target, board: &Board) {
 fn announce(log: &Logger, level: LogLevel, loaded: &Loaded, plan: &Plan) {
     let fields = [
         ("version", env!("CARGO_PKG_VERSION").into()),
-        ("level", format!("{level:?}").to_ascii_uppercase().into()),
+        (
+            "log_level",
+            format!("{level:?}").to_ascii_uppercase().into(),
+        ),
     ];
     log.info("litestream-rs", &fields);
     for warning in &loaded.report.warnings {

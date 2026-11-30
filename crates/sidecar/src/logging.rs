@@ -141,6 +141,7 @@ impl Logger {
     /// Writes one line if `level` is enabled. A write that fails is dropped: there
     /// is nowhere else to say so, and replication must not stop for it.
     pub(crate) fn log(&self, level: LogLevel, msg: &str, fields: &[(&str, Value)]) {
+        debug_assert!(keys_unique(fields), "a repeated log key: {fields:?}");
         if rank(level) < rank(self.level) {
             return;
         }
@@ -173,6 +174,35 @@ impl Logger {
     pub(crate) fn error(&self, msg: &str, fields: &[(&str, Value)]) {
         self.log(LogLevel::Error, msg, fields);
     }
+}
+
+/// Whether every key of a line is its own, `time`, `level` and `msg` included. slog writes a
+/// repeated key twice, and a reader that keeps the last one loses the first: a compaction's
+/// `level=1` once hid the line's severity. A group's keys (`txid.min`, `txid.max`) share one
+/// top-level name only when they are consecutive, as the JSON handler nests them.
+fn keys_unique(fields: &[(&str, Value)]) -> bool {
+    let mut seen = vec!["time", "level", "msg"];
+    let mut open = None;
+    for (at, (key, _)) in fields.iter().enumerate() {
+        if fields
+            .iter()
+            .skip(at.saturating_add(1))
+            .any(|(other, _)| other == key)
+        {
+            return false;
+        }
+        let group = key.split_once('.').map(|(group, _)| group);
+        if group.is_some() && group == open {
+            continue;
+        }
+        let top = group.unwrap_or(key);
+        if seen.contains(&top) {
+            return false;
+        }
+        seen.push(top);
+        open = group;
+    }
+    true
 }
 
 fn needs_quoting(text: &str) -> bool {
@@ -481,7 +511,7 @@ fn store_line(event: &MaintainedEvent) -> Option<(&'static str, Vec<(&'static st
             (
                 "compaction complete",
                 vec![
-                    ("level", u64::from(info.key.level().get()).into()),
+                    ("ltx_level", u64::from(info.key.level().get()).into()),
                     ("txid.min", range.min().to_string().into()),
                     ("txid.max", range.max().to_string().into()),
                     ("size", info.size.into()),
