@@ -29,7 +29,7 @@
 //!   degraded data-path task on that tick);
 //! - refused at boot: a store refusal fired in this life, and this life has not booted.
 //!
-//! Three exemptions, each excused and counted on its own ([`Excused`]), so a generator change that
+//! Four exemptions, each excused and counted on its own ([`Excused`]), so a generator change that
 //! makes any of them common shows.
 //!
 //! **Committed WAL frames the engine never read.** The engine is judged on
@@ -56,6 +56,14 @@
 //! simulator knows the replica holds every commit, only for the first pending file, when this
 //! life found it in staging at its start, no staged file stands before it, and its WAL salts are
 //! not those of the replica's file at the replica's newest transaction (or there is none).
+//!
+//! **A snapshot taken for a rewind of the local database.** After a power loss took synced WAL
+//! frames, the boot owes a snapshot (`LocalRewound`) and empties the page checksum table first:
+//! the database may lack pages the table holds. With nothing to compare the snapshot's pages
+//! with, the engine counts it as a commit dated by its stamp, though it may hold exactly what the
+//! replica holds (the lost frames changed nothing) (`docs/decisions/D366.md`). Only an age trip
+//! dated at that snapshot's header stamp, and only until the engine confirms the snapshot's
+//! transaction on the replica.
 
 use std::time::Duration;
 
@@ -112,6 +120,21 @@ pub struct FailStopJudge {
     /// replica may hold what the engine cannot know it holds, so a restore that finds
     /// everything there does not count as caught up.
     doubt: bool,
+    /// Where the engine stands with a snapshot owed for a rewind of the local database.
+    rewind: Rewind,
+}
+
+/// A snapshot owed for a rewind of the local database (`LocalRewound`), as far as the judge
+/// follows it: owed, then staged and not yet confirmed on the replica.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Rewind {
+    /// None owed or waiting.
+    #[default]
+    None,
+    /// The engine owes it.
+    Owed,
+    /// Staged as `txid`, stamped `stamp`; the engine has not confirmed `txid`.
+    Staged { txid: u64, stamp: Timestamp },
 }
 
 /// Ticks an accepted age trip may take to clear once the replica is whole again: the engine
@@ -149,6 +172,8 @@ pub struct Excused {
     pub lie_hid: u64,
     /// On a pending staged file an earlier life left that the boot could not place.
     pub unplaced_file: u64,
+    /// On a snapshot staged for a rewind of the local database, not yet confirmed.
+    pub rewind_snapshot: u64,
 }
 
 impl FailStopJudge {
@@ -344,6 +369,10 @@ impl FailStopJudge {
                     self.excused.unplaced_file = self.excused.unplaced_file.saturating_add(1);
                     Ok(())
                 }
+                Err(_) if self.dated_by_rewind_snapshot(trip) => {
+                    self.excused.rewind_snapshot = self.excused.rewind_snapshot.saturating_add(1);
+                    Ok(())
+                }
                 verdict => verdict,
             }
         };
@@ -362,6 +391,37 @@ impl FailStopJudge {
         matches!(
             (trip, self.lie_hid),
             (Some(Trip::UnreplicatedTooLong { since }), Some((_, lied))) if since <= lied
+        )
+    }
+
+    /// After a tick: whether the engine owes a snapshot for a rewind of the local database
+    /// (`owed`), the newest staged file's transaction and header stamp (`newest_staged`, asked
+    /// only on the tick the owed snapshot stops being owed: that tick staged it), and the newest
+    /// transaction the engine has confirmed on the replica.
+    pub fn rewind(
+        &mut self,
+        owed: bool,
+        newest_staged: impl FnOnce() -> Option<(u64, Timestamp)>,
+        confirmed: Option<u64>,
+    ) {
+        self.rewind = if owed {
+            Rewind::Owed
+        } else {
+            match self.rewind {
+                Rewind::Owed => newest_staged()
+                    .map_or(Rewind::None, |(txid, stamp)| Rewind::Staged { txid, stamp }),
+                Rewind::Staged { txid, .. } if confirmed >= Some(txid) => Rewind::None,
+                kept @ (Rewind::None | Rewind::Staged { .. }) => kept,
+            }
+        };
+    }
+
+    /// Whether `trip` is an age trip dated at the stamp of a snapshot staged for a rewind of the
+    /// local database that the engine has not yet confirmed (`Self::rewind`).
+    fn dated_by_rewind_snapshot(&self, trip: Option<Trip>) -> bool {
+        matches!(
+            (trip, self.rewind),
+            (Some(Trip::UnreplicatedTooLong { since }), Rewind::Staged { stamp, .. }) if since == stamp
         )
     }
 
@@ -818,6 +878,41 @@ mod tests {
         confirmed.confirmed(None, Some(5), ts(3_000));
         confirmed.saw(tick(700_000, false));
         confirmed.confirmed(None, Some(4), ts(700_000));
+        let got = confirmed.judge(age_trip(1_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(got, Err(Violation::FalseTrip { .. })), "{got:?}");
+        assert_eq!(confirmed.excused(), Excused::default());
+    }
+
+    /// A snapshot staged for a rewind of the local database is dated by its stamp until the engine
+    /// confirms it: an age trip at that stamp is excused and counted. While the snapshot is only
+    /// owed, at any other start, or once the engine has confirmed it, the trip is judged as usual.
+    #[test]
+    fn a_trip_on_a_snapshot_for_a_rewind_stands_until_the_engine_confirms_it() {
+        let staged = || Some((7, ts(1_000)));
+        let mut judge = caught_up();
+        judge.rewind(true, || panic!("asked while owed"), Some(6));
+        let owed = judge.judge(age_trip(1_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(owed, Err(Violation::FalseTrip { .. })), "{owed:?}");
+        judge.rewind(false, staged, Some(6));
+        judge.rewind(false, || panic!("asked once staged"), Some(6));
+        judge
+            .judge(age_trip(1_000), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().rewind_snapshot, 1);
+
+        let mut other = caught_up();
+        other.rewind(true, staged, Some(6));
+        other.rewind(false, staged, Some(6));
+        let later = other.judge(age_trip(2_000), tick(700_000, false), BOUND, true, false);
+        assert!(
+            matches!(later, Err(Violation::FalseTrip { .. })),
+            "{later:?}"
+        );
+
+        let mut confirmed = caught_up();
+        confirmed.rewind(true, staged, Some(6));
+        confirmed.rewind(false, staged, Some(6));
+        confirmed.rewind(false, staged, Some(7));
         let got = confirmed.judge(age_trip(1_000), tick(700_000, false), BOUND, true, false);
         assert!(matches!(got, Err(Violation::FalseTrip { .. })), "{got:?}");
         assert_eq!(confirmed.excused(), Excused::default());

@@ -730,3 +730,73 @@ fn a_trip_on_a_file_lying_reads_hid_stands_past_the_hold() {
         "no age trip was judged on the start the lie left"
     );
 }
+
+/// A power loss while every read of the replica lied took the WAL's one synced frame, which
+/// changed no page, so the boot after it owed a snapshot for the rewind (`LocalRewound`) and
+/// staged one identical to the replica's newest. The boot empties the page checksum table before
+/// such a snapshot, so the engine has nothing to compare it with and dates it by its stamp; once
+/// it had confirmed the file before it, a day's clock step and a failed upload tripped the age
+/// bound. Correct by what the engine can know, false by what the simulator knows: the judge
+/// excuses an age trip dated at that snapshot's stamp until the engine confirms it
+/// (docs/decisions/D366.md).
+#[test]
+fn a_trip_on_a_snapshot_for_a_rewind_stands_until_it_is_confirmed() {
+    use lsr_sim::generate::{AppAt, AppOp, Hold};
+    let ops: Vec<Op> = [
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 189,
+        },
+        Op::Hold {
+            hold: Hold::ReadersHeld,
+            ticks: 102,
+        },
+        Op::Hold {
+            hold: Hold::SlowStaging(448),
+            ticks: 4,
+        },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 1,
+                grow: true,
+            },
+        },
+        Op::Hold {
+            hold: Hold::StoreDown(StoreOp::List),
+            ticks: 30,
+        },
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 61,
+        },
+        Op::ClockJump(730_826),
+    ]
+    .into_iter()
+    .chain(ticks(8))
+    .chain([
+        Op::ClockJump(93_600_000),
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        commit(),
+    ])
+    .chain(ticks(6))
+    .collect();
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        lying_wal_sync: true,
+        overlap: true,
+        staging_fs: true,
+        remote_s3: true,
+        slice_bytes: std::num::NonZeroU64::new(256),
+        remote_parts: lsr_sim::remote::Parts::new(64, 2),
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x0000_126d_6974_d9ae), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("step {}: {}", failure.step, failure.violation));
+    assert!(
+        report.reach.get("failstop.excused.rewind_snapshot") > 0,
+        "no age trip was judged on the rewind's snapshot"
+    );
+}

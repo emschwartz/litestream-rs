@@ -100,6 +100,18 @@ impl Runner {
         let replica = self.reads_lying.then(|| self.w.remote_newest()).flatten();
         let confirmed = self.actor.replicated().map(lsr_ltx::Txid::get);
         self.fail_stop.confirmed(replica, confirmed, settled);
+        let rewound = |cause: Option<lsr_core::SnapshotCause>| {
+            matches!(cause, Some(lsr_core::SnapshotCause::LocalRewound { .. }))
+        };
+        let booted_rewound = matches!(
+            ended,
+            TickEnd::Done(Tick::Ran { event: Event::Booted { cause }, .. }) if rewound(*cause)
+        );
+        self.fail_stop.rewind(
+            booted_rewound || rewound(self.actor.pending_snapshot()),
+            || self.w.newest_staged_stamp(),
+            confirmed,
+        );
         // Read only when it can matter: an age trip over a replica the judge sees whole.
         let unplaced = (matches!(trip, Some(lsr_core::Trip::UnreplicatedTooLong { .. }))
             && !self.fail_stop.behind())
@@ -127,6 +139,9 @@ impl Runner {
         }
         if now.unplaced_file > was.unplaced_file {
             self.report.reach.bump("failstop.excused.unplaced_file");
+        }
+        if now.rewind_snapshot > was.rewind_snapshot {
+            self.report.reach.bump("failstop.excused.rewind_snapshot");
         }
     }
 
