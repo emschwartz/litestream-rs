@@ -30,7 +30,7 @@
 use std::time::Duration;
 
 use lsr_core::{DegradedCause, Entropy, Event, FileKey};
-use lsr_ltx::Txid;
+use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
 use crate::cost::{Allowance, Link, Profile, Spare};
@@ -397,12 +397,7 @@ impl Runner {
                     // fault is the world's record; the wait is the engine's own signal).
                     self.report.reach.bump("liveness.excused_by_fault");
                     excused = true;
-                    began = match stats.event {
-                        Some(Event::Retrying { until, .. } | Event::Degraded { until, .. }) => {
-                            until.max(self.now())
-                        }
-                        _ => self.now(),
-                    };
+                    began = window_start(began, stats.event.as_ref(), self.now());
                     continue;
                 }
                 if self.tail_ends(&step, stats.event.as_ref(), rule)? {
@@ -512,6 +507,19 @@ impl Runner {
     }
 }
 
+/// Where the commit's window starts again after a tick in which a fault fired: at the later of the
+/// wait the engine announced for it and the wait already running. Each task keeps its own
+/// wait, so a fault of another task, with a shorter wait, announced after the upload's long
+/// one (the doubling backoff of a store that keeps failing) does not bring the upload back
+/// any sooner; the window ends only when the longest wait does.
+fn window_start(began: Timestamp, event: Option<&Event>, now: Timestamp) -> Timestamp {
+    let announced = match event {
+        Some(Event::Retrying { until, .. } | Event::Degraded { until, .. }) => *until,
+        _ => now,
+    };
+    announced.max(now).max(began)
+}
+
 /// [`Runner::lag_bound`] for slices of `slice` bytes and `pending` bytes staged ahead.
 fn lag_bound(slice: u64, pending: u64) -> Duration {
     let slice = slice.max(1);
@@ -563,6 +571,29 @@ mod tests {
             before.newest(|_| Vec::new(), Txid::new(0x69)),
             Txid::new(0x69)
         );
+    }
+
+    /// Two tasks fail in a row: the upload's second wait is its long doubling one, then the
+    /// maintenance level's wait is short. The window starts again at the long one; counting
+    /// from the short one judged a commit the engine was still owed 50 seconds for.
+    #[test]
+    fn a_later_fault_with_a_shorter_wait_leaves_the_window_at_the_longer_wait() {
+        let at = |millis: i64| Timestamp::from_unix_millis(1_700_000_000_000 + millis);
+        let retrying = |millis| Event::Retrying {
+            fault: lsr_core::Fault::StoreTransient,
+            until: at(millis),
+        };
+        let now = at(1_000);
+        let began = window_start(at(0), Some(&retrying(64_000)), now);
+        assert_eq!(began, at(64_000));
+        assert_eq!(
+            window_start(began, Some(&retrying(10_000)), now),
+            at(64_000)
+        );
+        assert_eq!(window_start(began, Some(&Event::Idle), now), at(64_000));
+        // A wait that ended, or no wait: the window starts now, never earlier than it began.
+        assert_eq!(window_start(at(0), Some(&retrying(500)), now), now);
+        assert_eq!(window_start(at(0), None, now), now);
     }
 
     /// A tick the cost judge allows (its base requests on each store, `cost::Allowance::requests`)
