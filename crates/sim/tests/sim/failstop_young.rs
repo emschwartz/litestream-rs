@@ -34,8 +34,15 @@ fn a_young_commit_after_a_long_caught_up_stretch_never_trips() {
     ops.extend(std::iter::repeat_n(Op::Tick, 4));
     ops.push(Op::Heal);
     ops.extend(std::iter::repeat_n(Op::Tick, 40));
-    // The run's own judge fails it on a false trip.
-    if let Err(failure) = run_ops(Seed::new(0x115), &ops, &Opts::default()) {
-        panic!("{}\n{}", failure.violation, failure.message(failure.steps));
+    match run_ops(Seed::new(0x115), &ops, &Opts::default()) {
+        Ok(report) => {
+            let trips: Vec<_> = report
+                .trips
+                .iter()
+                .filter(|(_, trip)| trip.is_some())
+                .collect();
+            assert!(trips.is_empty(), "{trips:?}");
+        }
+        Err(failure) => panic!("{}\n{}", failure.violation, failure.message(failure.steps)),
     }
 }
