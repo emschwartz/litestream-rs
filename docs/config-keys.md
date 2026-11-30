@@ -50,6 +50,7 @@ Generated from `crates/config/src/keys.rs` by `crates/config/src/keys/table.rs`;
 | `require-content-md5` | No effect: litestream-rs checks every upload by its signed SHA-256. |
 | `put-object-content-md5` | No effect: litestream-rs checks every upload by its signed SHA-256. |
 | `skip-verify` | No effect: litestream-rs always verifies TLS certificates. |
+| `ca-file` | Not supported (a CA file in the config (add the CA to the system's certificate store instead; on Linux, SSL_CERT_FILE or SSL_CERT_DIR, when set, is read in place of that store)). Accepted at empty; any other value is refused. |
 | `storage-class` | Not supported (an S3 storage class). Accepted at empty; any other value is refused. |
 | `part-size` | The store: the `S3Config` multipart part size. |
 | `concurrency` | The store: how many multipart parts are in flight. |

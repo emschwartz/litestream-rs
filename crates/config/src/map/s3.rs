@@ -12,8 +12,8 @@
 //! URL (Go ignores it, which would quietly use other credentials).
 //!
 //! **Query.** `endpoint`, `region`, `forcePathStyle` (and `force-path-style`),
-//! `partSize` (`part-size`) and `concurrency` are honoured; `skipVerify=true` and
-//! a `storageClass` are refused; the signing and MD5 keys are accepted with a
+//! `partSize` (`part-size`) and `concurrency` are honoured; `skipVerify=true`,
+//! a `storageClass` and a `caFile` (`ca-file`) are refused; the signing and MD5 keys are accepted with a
 //! note, since they change nothing in litestream-rs. `concurrency` is Go's multipart-parts
 //! setting: the parts of one upload in flight. Zero leaves the default (5,
 //! R2 2). Reads, listings and creation-time HEADs have fixed limits and no key. A key Go does not read is refused.
@@ -228,6 +228,11 @@ fn read_query(
         "storageClass" | "storage-class" if !value.is_empty() => {
             return Err(not_in_litestream_rs("an S3 storage class"));
         }
+        "caFile" | "ca-file" if !value.is_empty() => {
+            return Err(not_in_litestream_rs(
+                "add the CA to the system's certificate store instead; on Linux, SSL_CERT_FILE or SSL_CERT_DIR, when set, is read in place of that store",
+            ));
+        }
         "partSize" | "part-size" => match value.parse::<u64>() {
             Ok(bytes) if bytes > 0 => out.part_size = Some(bytes),
             Ok(_) | Err(_) => {
@@ -256,7 +261,7 @@ fn read_query(
             }
         },
         "endpoint" | "region" | "forcePathStyle" | "force-path-style" | "skipVerify"
-        | "storageClass" | "storage-class" => {}
+        | "storageClass" | "storage-class" | "caFile" | "ca-file" => {}
         other => {
             let name = other.to_owned();
             return Err(ReplicaProblem::QueryUnknown { name });
