@@ -30,6 +30,8 @@ mod failstop;
 #[cfg(test)]
 mod failstop_rewound;
 #[cfg(test)]
+mod failstop_young;
+#[cfg(test)]
 mod faults;
 mod final_retention;
 mod final_snapshot;
