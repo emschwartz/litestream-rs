@@ -106,7 +106,7 @@ sim-nightly $LSR_SIM_SECONDS="900" $LSR_SIM_DAY=`date -u +%Y%m%d`:
 # (docs/decisions/D324.md): needs the Go builds (`just upstream`). Same seeds as sim-nightly for
 # the same date; the 20-minute limit of the compat tests (.config/nextest.toml) bounds the seconds.
 sim-go-nightly $LSR_SIM_SECONDS="600" $LSR_SIM_DAY=`date -u +%Y%m%d`:
-    env -u LSR_SIM_BASE_SEED cargo nextest run --profile long --cargo-profile sim -p lsr-compat --test compat -E 'test(=go_judge::live::go_restores_the_pages_the_model_holds)' --run-ignored all --no-capture --locked
+    env -u LSR_SIM_BASE_SEED cargo nextest run --profile long --cargo-profile sim -p lsr-compat --test compat -E 'test(=go_judge::go_restores_the_pages_the_model_holds)' --run-ignored all --no-capture --locked
 
 # The nightly's large-profile set (docs/decisions/D277.md): long histories and larger transactions
 # from the upper half of the night's seeds, one shard of n jobs: `just sim-long <seconds>

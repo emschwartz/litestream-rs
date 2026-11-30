@@ -97,3 +97,35 @@ fn a_crate_s_own_clippy_settings_hold_every_root_setting() {
         "root clippy.toml settings a crate's own clippy.toml lacks: {missing:#?}"
     );
 }
+
+/// A test in a `mod live` runs once per build in `LSR_COMPAT_VERSIONS`, and `just compat-live`
+/// builds only those. One that asks for a fixed build (`go_binary`, `GoVersion::`) finds it
+/// missing in the scheduled per-tag jobs, so it sits outside the module and `just compat` runs
+/// it once, over every pinned build.
+#[test]
+fn a_live_module_asks_only_for_the_builds_under_test() {
+    let dir = workspace_root().join("crates/compat/tests/compat");
+    let (mut modules, mut offenders) = (0, Vec::new());
+    for entry in fs::read_dir(&dir).expect("read the compat tests") {
+        let path = entry.expect("read a test file entry").path();
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("read a test file");
+        let Some((_, live)) = text.split_once("\nmod live {") else {
+            continue;
+        };
+        modules += 1;
+        for fixed in ["go_binary(", "GoVersion::"] {
+            if live.contains(fixed) {
+                offenders.push(format!("{} uses {fixed}", path.display()));
+            }
+        }
+    }
+    // Eight files have one today; a walk that found none checked nothing.
+    assert!(modules >= 5, "only {modules} files have a live module");
+    assert!(
+        offenders.is_empty(),
+        "fixed builds in a live module: {offenders:#?}"
+    );
+}
