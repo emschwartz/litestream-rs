@@ -153,6 +153,29 @@ pub enum GoDisagreement {
     },
 }
 
+/// How restoring one chain of the replica alone went wrong ([`Violation::PathDependent`]).
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum PathAnswer {
+    /// The restore refused or failed: what it said.
+    #[error("it failed: {detail}")]
+    Failed {
+        /// The restore's error.
+        detail: String,
+    },
+    /// The restore ended at another transaction than the chain's end.
+    #[error("it reached transaction {reached}")]
+    Reached {
+        /// Where it ended.
+        reached: u64,
+    },
+    /// The restore built a database that differs from the model's, from this page on.
+    #[error("it built another database from page {page}")]
+    DiffersAt {
+        /// The first page that differs, or one past the shorter database when the sizes do.
+        page: u32,
+    },
+}
+
 /// A property the run broke.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum Violation {
@@ -512,6 +535,18 @@ pub enum Violation {
         /// What Go did instead.
         answer: GoDisagreement,
     },
+    /// A chain of files the contract allows, alone in a store, did not restore to the pages
+    /// the model holds for its end: what the replica restores to depends on which files the
+    /// planner picks ([`crate::contract::chains`]).
+    #[error("restoring the chain {chain} alone, which ends at transaction {end}: {answer}")]
+    PathDependent {
+        /// The chain's files, in order.
+        chain: String,
+        /// Where it ends.
+        end: u64,
+        /// What the restore did instead.
+        answer: PathAnswer,
+    },
     /// The engine reported its own bug, or the oracle could not decide.
     #[error("bug fault: {context}")]
     BugFault {
@@ -637,6 +672,12 @@ pub struct Checked {
     pub lost: u32,
     /// Restores that stopped on a file the store damaged.
     pub damaged: u32,
+    /// Chains restored alone to `Latest`'s transaction ([`crate::contract::chains`]).
+    pub chains: u32,
+    /// Files those chains held, counted once each.
+    pub chain_files: u32,
+    /// Replicas that offered more than one chain: the planner had a choice to force.
+    pub chain_choice: u32,
 }
 
 impl Checked {
@@ -657,6 +698,9 @@ impl Checked {
         reach.add("check.deletes", u64::from(self.deletes));
         reach.add("check.lost", u64::from(self.lost));
         reach.add("check.damaged", u64::from(self.damaged));
+        reach.add("check.paths.chains", u64::from(self.chains));
+        reach.add("check.paths.files", u64::from(self.chain_files));
+        reach.add("check.paths.choice", u64::from(self.chain_choice));
     }
 }
 
@@ -670,6 +714,24 @@ pub(crate) fn covers(
     recorder: &RecorderLog,
     ground: Ground<'_>,
 ) -> Result<BTreeMap<Txid, CommitId>, Violation> {
+    covers_with_reuse(model, recorder, ground).map(|(cover, _)| cover)
+}
+
+/// Each id put again for another commit and excused, with the recorder position of the put that
+/// took it over ([`covers_with_reuse`]).
+pub(crate) type Reused = BTreeMap<Txid, usize>;
+
+/// [`covers`], and each id that was put again for another commit and excused (a power loss cut
+/// the first commit, the replica lost the id from outside, or the store reported a put failed),
+/// with the recorder position of the put that took it over: a file put before that holds the
+/// id's earlier commit, so the path-independence check leaves out such a file
+/// ([`paths::stale_files`]), and only that.
+pub(crate) fn covers_with_reuse(
+    model: &Model,
+    recorder: &RecorderLog,
+    ground: Ground<'_>,
+) -> Result<(BTreeMap<Txid, CommitId>, Reused), Violation> {
+    let mut reused = BTreeMap::new();
     let mut cover: BTreeMap<Txid, CommitId> = BTreeMap::new();
     let span = ground.taint.and_then(|taint| taint.span(recorder));
     for (at, event) in recorder.events().iter().enumerate() {
@@ -733,7 +795,13 @@ pub(crate) fn covers(
                     second: commit,
                 });
             }
-            Some(_) | None => {
+            Some(first) => {
+                if *first != commit {
+                    reused.insert(max, at);
+                }
+                cover.insert(max, commit);
+            }
+            None => {
                 cover.insert(max, commit);
             }
         }
@@ -743,7 +811,7 @@ pub(crate) fn covers(
     increasing(&cover, |txid, commit| {
         ground.lost.contains(&txid) || model.cut_by(commit, usize::MAX)
     })?;
-    Ok(cover)
+    Ok((cover, reused))
 }
 
 /// Every replica key holds one byte string for good (TigerBeetle's grid
@@ -904,16 +972,18 @@ pub fn check_with(
     acked: &Acked,
     ground: Ground<'_>,
 ) -> Result<Checked, Violation> {
-    let cover = covers(model, recorder, ground)?;
+    let (cover, reused) = covers_with_reuse(model, recorder, ground)?;
     write_once(model, recorder, ground)?;
     let held = replica_files(remote);
     let files = held.as_slice();
     let mut out = Checked::default();
+    let stale = paths::stale_files(recorder, &reused, files);
     let judge = as_of::Judge {
         remote,
         files,
         model,
         cover: &cover,
+        stale: &stale,
         staging: ground.staging,
         lost: ground.lost,
         damaged: ground.damaged,
@@ -959,6 +1029,7 @@ pub fn check_with(
         out.deletes = retention::deletes(recorder, windows, ground.exempt)?;
     }
     judge.all(latest, &mut out)?;
+    judge.paths(latest, &mut out)?;
     Ok(out)
 }
 
@@ -979,6 +1050,7 @@ pub fn newest_of(files: &[FileInfo]) -> Option<Txid> {
 mod as_of;
 mod levels;
 pub mod lost_restore_points;
+mod paths;
 mod reread;
 mod retention;
 mod witness;

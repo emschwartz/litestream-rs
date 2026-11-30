@@ -302,5 +302,7 @@ impl fmt::Display for Answer {
     }
 }
 
+pub mod chains;
+
 #[cfg(test)]
 mod tests;

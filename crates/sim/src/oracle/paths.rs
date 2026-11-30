@@ -1,0 +1,181 @@
+//! Path independence: every chain the contract allows restores the same database.
+//!
+//! The planner picks one chain among the replica's files. The files of the others are
+//! never read by the restores above, so a compacted file whose pages are wrong, or one the
+//! planner always passes over, is judged only by luck. Here a chain
+//! ([`crate::contract::chains::minimal`]) is copied alone into a fresh `MemStore`, where
+//! the planner has one choice, and restored to `Latest`: the pages must be the model's for the
+//! chain's end, whichever files led there (`docs/decisions/D332.md`).
+//!
+//! Left out, and counted by nothing: a file the store damaged, one inside another writer's
+//! range (judged by content in [`crate::taint`]), and a stale one: a file put before an id it
+//! holds was put again for another commit, which the oracle excused
+//! ([`super::covers_with_reuse`]). The exemption is scoped to those files: every chain that
+//! avoids them is still restored, and every file put after the reuse is judged.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use lsr_core::conformance::block_on;
+use lsr_core::{
+    FileInfo, FileKey, MemSink, MemStore, ObjectStore, ReadLen, RestoreError, RestoreOptions,
+    RestoreTarget, Upload, WriteMode, restore_with,
+};
+use lsr_ltx::{Timestamp, Txid};
+
+use super::as_of::Judge;
+use super::{Checked, PathAnswer, Violation, bug_fault, first_diff};
+use crate::contract::chains::minimal;
+use crate::store::{RecorderEvent, RecorderLog};
+
+/// The files in `files` last put before an id they hold was put again for another commit
+/// (`reused`: each such id with the recorder position of the put that took it over). What such
+/// a file holds at that id is the earlier commit, which no other file holds. A file the recorder
+/// never saw put is counted stale, since nothing says what it holds.
+pub(super) fn stale_files(
+    recorder: &RecorderLog,
+    reused: &BTreeMap<Txid, usize>,
+    files: &[FileInfo],
+) -> BTreeSet<FileKey> {
+    if reused.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut last: BTreeMap<FileKey, usize> = BTreeMap::new();
+    for (at, event) in recorder.events().iter().enumerate() {
+        if let RecorderEvent::Put { key, .. } = event {
+            last.insert(*key, at);
+        }
+    }
+    files
+        .iter()
+        .filter(|f| {
+            let put = last.get(&f.key).copied();
+            let range = f.key.range();
+            reused
+                .range(range.min()..=range.max())
+                .any(|(_, took)| put.is_none_or(|put| put < *took))
+        })
+        .map(|f| f.key)
+        .collect()
+}
+
+impl Judge<'_> {
+    /// Whether a file may lie on a chain restored alone.
+    fn chainable(&self, file: &FileInfo) -> bool {
+        let range = file.key.range();
+        crate::contract::usable(file)
+            && !self.damaged.contains(&file.key)
+            && !self.taint.is_some_and(|(_, span)| span.touches(range))
+            && !self.stale.contains(&file.key)
+    }
+
+    /// Restores the minimal chains over the replica ([`minimal`]) one at a time, each alone in
+    /// a store, and compares every result with the model's database for `latest`, counting
+    /// them into `out`.
+    ///
+    /// # Errors
+    /// [`Violation::PathDependent`] for the first chain that does not restore to it, a
+    /// `BugFault` where the copy fails or the model holds no image.
+    pub fn paths(&self, latest: Txid, out: &mut Checked) -> Result<(), Violation> {
+        let eligible: Vec<FileInfo> = self
+            .files
+            .iter()
+            .filter(|f| self.chainable(f))
+            .cloned()
+            .collect();
+        let found = minimal(&eligible, latest);
+        if found.chains.is_empty() {
+            return Ok(());
+        }
+        let commit = self
+            .cover
+            .get(&latest)
+            .and_then(|id| self.model.rec(*id))
+            .ok_or_else(|| {
+                bug_fault(format!("no commit known for transaction {}", latest.get()))
+            })?;
+        for chain in &found.chains {
+            let differs = |answer| Violation::PathDependent {
+                chain: describe(chain),
+                end: latest.get(),
+                answer,
+            };
+            let store = self.copy(chain)?;
+            let sink = MemSink::new();
+            let done = block_on(restore_with(
+                &store,
+                RestoreTarget::Latest,
+                RestoreOptions::default(),
+                sink.clone(),
+            ))
+            .map_err(|e: RestoreError| {
+                differs(PathAnswer::Failed {
+                    detail: e.to_string(),
+                })
+            })?;
+            if done.reached() != latest {
+                return Err(differs(PathAnswer::Reached {
+                    reached: done.reached().get(),
+                }));
+            }
+            let db = sink
+                .published()
+                .ok_or_else(|| bug_fault("restore returned without publishing"))?;
+            if let Some(page) = first_diff(&commit.image, &db) {
+                return Err(differs(PathAnswer::DiffersAt { page }));
+            }
+        }
+        out.chains = out
+            .chains
+            .saturating_add(u32::try_from(found.chains.len()).unwrap_or(u32::MAX));
+        out.chain_files = out
+            .chain_files
+            .saturating_add(u32::try_from(found.covered).unwrap_or(u32::MAX));
+        if found.chains.len() > 1 {
+            out.chain_choice = out.chain_choice.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// A fresh store holding `chain`'s files, each with the bytes and the created-at time the
+    /// replica holds.
+    fn copy(&self, chain: &[FileKey]) -> Result<MemStore, Violation> {
+        let fail = |what: &dyn std::fmt::Display| bug_fault(format!("copying a chain: {what}"));
+        let store = MemStore::new();
+        for key in chain {
+            let file = self
+                .files
+                .iter()
+                .find(|f| f.key == *key)
+                .ok_or_else(|| fail(&format_args!("{key:?} is not in the listing")))?;
+            let len = u32::try_from(file.size)
+                .ok()
+                .and_then(ReadLen::new)
+                .ok_or_else(|| fail(&format_args!("{key:?} has size {}", file.size)))?;
+            let created = file
+                .created_at()
+                .map_or(Timestamp::from_unix_millis(0), |c| c.at());
+            let bytes = block_on(self.remote.read(key, 0, len)).map_err(|e| fail(&e))?;
+            let mut up =
+                block_on(store.begin_sized_upload(key, created, WriteMode::New, Some(file.size)))
+                    .map_err(|e| fail(&e))?;
+            block_on(up.write(&bytes)).map_err(|e| fail(&e))?;
+            block_on(up.commit()).map_err(|e| fail(&e))?;
+        }
+        Ok(store)
+    }
+}
+
+fn describe(chain: &[FileKey]) -> String {
+    chain
+        .iter()
+        .map(|k| {
+            format!(
+                "{}:{}-{}",
+                k.level().get(),
+                k.range().min().get(),
+                k.range().max().get()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
