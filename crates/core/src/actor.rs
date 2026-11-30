@@ -2298,6 +2298,7 @@ impl Actor {
                 self.engine.upload,
                 (env.staging, env.remote),
                 bound,
+                self.engine.dropped_through,
                 with,
                 (&mut self.engine.in_flight, &mut budget),
             )
@@ -3453,7 +3454,7 @@ async fn boot_listing<L: Role, R: Role>(
     // At boot a replica ahead of the local newest staged file is `recover`'s to judge (a
     // snapshot after it), not the uploader's (a stop), so the listing names no newest staged file.
     let start = UploadState::ListFirst { confirmed: None };
-    let listed = crate::upload::list_step(start, staging, remote, Some(Txid::MAX)).await;
+    let listed = crate::upload::list_step(start, staging, remote, Some(Txid::MAX), None).await;
     let (upload, diverged, empty, inventory) = match listed {
         Ok((
             Uploaded {

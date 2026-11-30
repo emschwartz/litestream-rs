@@ -1706,3 +1706,32 @@ fn one_torn_read_after_a_refusal_confirms_no_other_object() {
     assert_eq!(failed.fault, Fault::StagedLost);
     assert_eq!(read_all(&remote, &key(1)), theirs);
 }
+
+/// A drop of this engine's own staged files vouched for id 2, and the file staged at it since
+/// holds other bytes than the upload the drop deleted. The replica's object at 2 fails two
+/// reads (a read that lied looks the same as a rotted object). Written over, it would give
+/// one transaction two contents, so the object stands and the listing reports a divergence;
+/// with no vouching drop, the staged file replaces a torn tail as before.
+#[test]
+fn a_tail_that_fails_two_reads_beside_a_vouched_id_is_not_written_over() {
+    let (staging, remote) = (MemStore::new(), MemStore::new());
+    stage(&staging, 2);
+    put_bytes(&remote, key(1), &encode(1));
+    put_bytes(&remote, key(2), b"short");
+    let start = UploadState::ListFirst { confirmed: None };
+    let list = |vouched| {
+        block_on(list_step(
+            start,
+            &Staging(&staging),
+            &Replica(&remote),
+            Some(txid(2)),
+            vouched,
+        ))
+        .unwrap()
+        .0
+    };
+    assert_eq!(list(None).state, UploadState::At(Some(txid(1))));
+    let listed = list(Some(txid(2)));
+    assert_eq!(listed.did, Did::Diverged { confirmed: txid(2) });
+    assert_eq!(listed.state, UploadState::At(Some(txid(2))));
+}
