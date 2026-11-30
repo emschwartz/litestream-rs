@@ -30,7 +30,7 @@
 use std::time::Duration;
 
 use lsr_core::{DegradedCause, Entropy, Event, FileKey};
-use lsr_ltx::Txid;
+use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
 use crate::cost::{Allowance, Link, Profile, Spare};
@@ -356,6 +356,10 @@ impl Runner {
     pub(super) fn tail_commits(&mut self, count: u32, rule: Rule) -> Result<bool, Violation> {
         let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let mut recovering = std::mem::take(&mut self.after_permanent);
+        // The retry wait a task still serves when a commit begins: an upload that landed and
+        // answered with an error waits out its backoff after the commit it belonged to reached
+        // the replica, and holds the next commit's file for the rest of it.
+        let mut held = Timestamp::from_unix_millis(0);
         for _ in 0..count {
             let frontier = self.replica_frontier();
             let mut before = Before::new(frontier, self.staged_digests());
@@ -363,7 +367,7 @@ impl Runner {
             // Staged files older than the commit upload before its own: the first file past
             // the frontier is then theirs, and the WAL has had no sync to checkpoint after.
             let backlog = self.pending(frontier) > 0;
-            let mut began = self.now();
+            let mut began = window_start(held, None, self.now());
             let mut excused = false;
             let mut reached = false;
             let mut pending = 0;
@@ -397,12 +401,7 @@ impl Runner {
                     // fault is the world's record; the wait is the engine's own signal).
                     self.report.reach.bump("liveness.excused_by_fault");
                     excused = true;
-                    began = match stats.event {
-                        Some(Event::Retrying { until, .. } | Event::Degraded { until, .. }) => {
-                            until.max(self.now())
-                        }
-                        _ => self.now(),
-                    };
+                    began = window_start(began, stats.event.as_ref(), self.now());
                     continue;
                 }
                 if self.tail_ends(&step, stats.event.as_ref(), rule)? {
@@ -455,6 +454,7 @@ impl Runner {
                 )?;
             }
             recovering = false;
+            held = began;
             if matches!(rule, Rule::Permanent(_)) {
                 // The commit's own ticks leave the maintenance work (compactions, retention,
                 // the deletes a refusal is about) no turn; these give it one.
@@ -512,6 +512,19 @@ impl Runner {
     }
 }
 
+/// Where the commit's window starts again after a tick in which a fault fired: at the later of the
+/// wait the engine announced for it and the wait already running. Each task keeps its own
+/// wait, so a fault of another task, with a shorter wait, announced after the upload's long
+/// one (the doubling backoff of a store that keeps failing) does not bring the upload back
+/// any sooner; the window ends only when the longest wait does.
+fn window_start(began: Timestamp, event: Option<&Event>, now: Timestamp) -> Timestamp {
+    let announced = match event {
+        Some(Event::Retrying { until, .. } | Event::Degraded { until, .. }) => *until,
+        _ => now,
+    };
+    announced.max(now).max(began)
+}
+
 /// [`Runner::lag_bound`] for slices of `slice` bytes and `pending` bytes staged ahead.
 fn lag_bound(slice: u64, pending: u64) -> Duration {
     let slice = slice.max(1);
@@ -563,6 +576,44 @@ mod tests {
             before.newest(|_| Vec::new(), Txid::new(0x69)),
             Txid::new(0x69)
         );
+    }
+
+    /// Two tasks fail in a row: the upload's second wait is its long doubling one, then the
+    /// maintenance level's wait is short. The window starts again at the long one; counting
+    /// from the short one judged a commit the engine was still owed 50 seconds for.
+    #[test]
+    fn a_later_fault_with_a_shorter_wait_leaves_the_window_at_the_longer_wait() {
+        let at = |millis: i64| Timestamp::from_unix_millis(1_700_000_000_000 + millis);
+        let retrying = |millis| Event::Retrying {
+            fault: lsr_core::Fault::StoreTransient,
+            until: at(millis),
+        };
+        let now = at(1_000);
+        let began = window_start(at(0), Some(&retrying(64_000)), now);
+        assert_eq!(began, at(64_000));
+        assert_eq!(
+            window_start(began, Some(&retrying(10_000)), now),
+            at(64_000)
+        );
+        assert_eq!(window_start(began, Some(&Event::Idle), now), at(64_000));
+        // A wait that ended, or no wait: the window starts now, never earlier than it began.
+        assert_eq!(window_start(at(0), Some(&retrying(500)), now), now);
+        assert_eq!(window_start(at(0), None, now), now);
+    }
+
+    /// An upload that landed and answered with an error leaves the task in a 64 s backoff when
+    /// the commit it belonged to has reached the replica. The next commit begins inside the wait:
+    /// its window starts where the wait ends, and a commit after the wait starts at once.
+    #[test]
+    fn a_wait_left_by_one_commit_holds_the_window_of_the_next() {
+        let at = |millis: i64| Timestamp::from_unix_millis(1_700_000_000_000 + millis);
+        let retrying = Event::Retrying {
+            fault: lsr_core::Fault::StoreTransient,
+            until: at(64_000),
+        };
+        let held = window_start(at(0), Some(&retrying), at(1_000));
+        assert_eq!(window_start(held, None, at(18_000)), at(64_000));
+        assert_eq!(window_start(held, None, at(70_000)), at(70_000));
     }
 
     /// A tick the cost judge allows (its base requests on each store, `cost::Allowance::requests`)
