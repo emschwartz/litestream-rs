@@ -7,9 +7,13 @@ inputs:
 runs:
   using: composite
   steps:
+    # No module cache: the repository has no go.mod for setup-go to key it on (the Go sources
+    # arrive later, with just upstream), so its restore only ever warned; the built binaries are
+    # cached below instead.
     - uses: actions/setup-go@v6
       with:
         go-version: stable
+        cache: "false"
     # The Go VFS test builds a small C application against the SQLite headers, and the build
     # script needs them for the VFS extensions on a cache miss.
     - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
@@ -20,7 +24,7 @@ runs:
     # (fetch-upstream.sh), the fixtures, whose directories name the pinned Go versions, and the
     # config dumper's added Go file.
     - if: inputs.cache == 'true'
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: .upstream/bin
         key: go-bin-${{ runner.os }}-${{ hashFiles('scripts/build-go-litestream.sh', 'scripts/fetch-upstream.sh', 'crates/compat/fixtures/*/*/manifest.json', 'crates/compat/go/dump/*') }}
