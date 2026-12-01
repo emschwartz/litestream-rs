@@ -243,17 +243,33 @@ impl UreqTransport {
 /// by ureq's per-read stall bound, and the whole body by `cap` from its head, the time its
 /// declared length needs at the floor rate (`Bounds::cap`). A 4 GiB body may take the stall
 /// bound plus about 73 hours; a body that stops moving fails at the stall bound.
+///
+/// ureq pools a connection when its body reader reports the end, and a caller that stops at the
+/// declared length (a restore's span does) never asks for it, so the read that takes the last
+/// declared byte also asks once for the end, which costs no socket read: without it every
+/// span opened a connection and a TLS handshake, and ended before its congestion window grew.
 struct Streamed {
     reader: ureq::BodyReader<'static>,
     cap: BodyCap,
+    /// Declared bytes not yet read; `None` when the head declared no length.
+    left: Option<u64>,
 }
 
 impl crate::transport::Body for Streamed {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
         self.cap.check()?;
-        self.reader
+        let read = self
+            .reader
             .read(buf)
-            .map_err(|err| map_error(&ureq::Error::from(err)))
+            .map_err(|err| map_error(&ureq::Error::from(err)))?;
+        self.left = self
+            .left
+            .map(|left| left.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX)));
+        if read > 0 && self.left == Some(0) {
+            // Only the pool's bookkeeping: a failure here surfaces at the next read, if any.
+            let _end = self.reader.read(&mut [0_u8; 1]);
+        }
+        Ok(read)
     }
 }
 
@@ -273,8 +289,10 @@ impl Transport for UreqTransport {
             Vec::new(),
             true,
         );
+        let declared = response.body().content_length();
         let body = Streamed {
-            cap: BodyCap::start(self.bounds, response.body().content_length().unwrap_or(0)),
+            cap: BodyCap::start(self.bounds, declared.unwrap_or(0)),
+            left: declared,
             reader: response.into_body().into_reader(),
         };
         Ok((head, Box::new(body)))
@@ -552,6 +570,28 @@ mod tests {
             opened <= width.get(),
             "{opened} connections for four batches of {width}"
         );
+    }
+
+    /// A streamed GET whose caller takes exactly the bytes the head declared and drops the body
+    /// (a restore's span does: it stops at its length and never asks for the end) leaves its
+    /// connection for the next request, not a socket and a TLS handshake per span.
+    #[test]
+    fn a_streamed_body_read_to_its_length_returns_its_connection() {
+        use std::sync::atomic::Ordering;
+        let (url, accepted) = serve_keep_alive(1);
+        let transport = UreqTransport::new(Duration::from_secs(5)).expect("a TLS provider");
+        for _span in 0..6 {
+            let (head, mut body) = transport.open(get(&url)).expect("open");
+            assert_eq!(head.status(), 200);
+            let mut got = [0_u8; 2];
+            let mut have = 0;
+            while have < got.len() {
+                have += body.read(&mut got[have..]).expect("read");
+            }
+            assert_eq!(&got, b"ok");
+        }
+        let opened = accepted.load(Ordering::SeqCst);
+        assert_eq!(opened, 1, "{opened} connections for six spans in a row");
     }
 
     #[test]
