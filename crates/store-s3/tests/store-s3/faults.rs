@@ -404,6 +404,9 @@ mod cases {
             drop(lsr_store_s3::Transport::send(&t, request));
         }
         assert_eq!(t.requests().len(), 10);
+        assert_eq!(t.request_count(), 10);
+        assert_eq!(t.requests_from(8).len(), 2);
+        assert!(t.requests_from(11).is_empty());
     }
 
     #[test]
