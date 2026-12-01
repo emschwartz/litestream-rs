@@ -9,7 +9,7 @@
 # checkout is never touched. Sources are built exactly as tagged; the only accommodations are
 # environment ones (the toolchain's own Go version, CGO for the mattn sqlite driver).
 #
-# Names: a tag or commit; `releases` is every tag v0.5.N with no pre-release suffix;
+# Names: a tag or commit; `pinned` is the pinned commit (scripts/go-pin.sh); `releases` is every tag v0.5.N with no pre-release suffix;
 # `main` is origin/main's newest staged file, always rebuilt, named litestream-main (the checkout stays on
 # the read lock). Every name is tried; the exit status is 1 if any failed, with the last error line
 # of each failure printed as "<name>: FAILED <line>" (or "<name>: vfs FAILED <line>").
@@ -28,16 +28,17 @@ out="$root/.upstream/bin"
 # The pinned set is the committed fixture directories (crates/compat/fixtures/<name>): the tags
 # they cover plus the pinned HEAD the research read, named by its short commit so the binary
 # name says what it is. The compat crate's fixtures test keeps them equal to `GoVersion::ALL`.
+# The pinned upstream commit: the one fixture directory that is not a release tag.
+pinned_head=$("$repo/scripts/go-pin.sh")
 requested="${*:-$(ls "$repo/crates/compat/fixtures")}"
 versions=""
 for v in $requested; do
     case $v in
+    pinned) versions="$versions $pinned_head" ;;
     releases) versions="$versions $(git -C "$src" tag --list 'v0.5.*' | grep -E '^v0\.5\.[0-9]+$' | sort -V | tr '\n' ' ')" ;;
     *) versions="$versions $v" ;;
     esac
 done
-# The pinned upstream commit: the one fixture directory that is not a release tag.
-pinned_head=$(ls "$repo/crates/compat/fixtures" | grep -v '^v')
 mkdir -p "$out"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
