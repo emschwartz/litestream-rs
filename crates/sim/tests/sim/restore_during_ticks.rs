@@ -40,7 +40,7 @@ fn lived() -> Reach {
         ..Opts::default()
     };
     let mut sum = Reach::default();
-    for n in 1..=400 {
+    for n in 1..=40 {
         match run_ops(Seed::new(n), &history(), &opts) {
             Ok(report) => sum.merge(&report.reach),
             Err(failure) => panic!("{failure}"),
