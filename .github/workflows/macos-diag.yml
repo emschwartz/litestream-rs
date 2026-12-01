@@ -1,0 +1,34 @@
+name: macos-diag
+on:
+  push:
+    branches: [claude/macos-runner]
+permissions:
+  contents: read
+env:
+  NEXTEST_PROFILE: ci
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,just
+      - name: monitor
+        run: |
+          mkdir -p "$RUNNER_TEMP/diag"
+          nohup bash -c 'while true; do { date; df -h /; vm_stat | head -8; memory_pressure | tail -3; ps -axo rss,comm | sort -rn | head -5; du -sh target/* 2>/dev/null; echo ---; } >> "$RUNNER_TEMP/diag/mon.log" 2>&1; sleep 15; done' >/dev/null 2>&1 &
+      - run: df -h / && sysctl hw.memsize hw.ncpu
+      - run: just fmt-check clippy test doctest
+      - run: du -sh target/*; df -h /
+        if: always()
+      - run: just test-opt
+      - if: always()
+        run: du -sh target/*; df -h /
+      - if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: diag
+          path: ${{ runner.temp }}/diag
