@@ -1358,14 +1358,20 @@ def kill_and_restart(d: Drill, point: str, n: int, trigger_info: dict) -> dict:
     return out
 
 
-def check_orphan_swept(d: Drill, orphan: str, before: dict) -> dict:
+def orphans_left(at_kill: set, now: list) -> list[str]:
+    """Keys of the uploads open at the kill that are still open. Compared by upload id, not key: the
+    restart re-uploads the file the kill cut short under the same key, and that live upload is not an orphan."""
+    return [k for k, uid in now if (k, uid) in at_kill]
+
+
+def check_orphan_swept(d: Drill, orphan: str, before: dict, at_kill: set) -> dict:
     """The killed process left `orphan`, a multipart upload with parts and no Complete. Its restart must
-    leave none open under the prefix (the boot's sweep lists and aborts them), and what lists them must
-    have been able to: an upload the listing never showed proves nothing."""
-    left = [k for k, _ in d.s3.uploads(d.prefix + "/")]
+    leave none of the uploads open at the kill (the boot's sweep lists and aborts them), and what lists them
+    must have been able to: an upload the listing never showed proves nothing."""
+    left = orphans_left(at_kill, d.s3.uploads(d.prefix + "/"))
     out = {"key": orphan.rsplit("/", 2)[-1], "listed_before_kill": before.get("listed_open"), "open_after_restart": len(left)}
     if left:
-        d.fail(f"{len(left)} multipart upload(s) stayed open after the restart, e.g. {left[0]}")
+        d.fail(f"{len(left)} multipart upload(s) open at the kill stayed open after the restart, e.g. {left[0]}")
     if d.throttle is not None:
         out["abort_seen_by_proxy"] = orphan in {d.bucket_key(k) for k in d.throttle.aborted}
         if before.get("listed_open") and not out["abort_seen_by_proxy"]:
@@ -1401,8 +1407,9 @@ def p4_lsr_load(d: Drill) -> dict:
         ups = d.wait(multipart, 1800, "a multipart upload in flight (the burst's level 0 file)", every=0.2)
         orphan, info = d.bucket_key(ups[0]), {"in_flight": ups[0].rsplit("/", 2)[-2:]}
     seen_l0.update(k for k in d.keyset() if "/0000/" in k)
+    at_kill = set(d.s3.uploads(d.prefix + "/"))  # every one of these belongs to the process about to die
     kills.append(kill_and_restart(d, "large-upload", 2, info))
-    kills[-1]["orphan"] = check_orphan_swept(d, orphan, info)
+    kills[-1]["orphan"] = check_orphan_swept(d, orphan, info, at_kill)
     # 2. kill -9 during a compaction: lsr reads its inputs (GETs) only when it compacts
     d.wait(lambda: (scrape(d) and True), 120, "lsr's metrics", every=1)
     gets0 = total(scrape(d), "litestream_replica_operation_total", "operation", "GET")
@@ -1669,6 +1676,11 @@ def gate_canary() -> list[str]:
     if "b/p/db/0000/a.ltx" not in proxy.aborted or "b/p/db/0000/a.ltx" in proxy.open:
         bad.append("the abort was not recorded")
     sink.close()
+    killed = {("p/db/0000/a.ltx", "old")}
+    if orphans_left(killed, [("p/db/0000/a.ltx", "new")]):
+        bad.append("a restart's own upload of the same key was reported as an orphan")
+    if orphans_left(killed, [("p/db/0000/a.ltx", "old")]) != ["p/db/0000/a.ltx"]:
+        bad.append("an upload still open after the restart was not reported")
     return [f"gate: {b}" for b in bad]
 
 
