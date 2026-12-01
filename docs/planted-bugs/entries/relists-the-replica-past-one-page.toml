@@ -5,4 +5,4 @@ test_bin = "sim"
 tests = [
     "paged_boot::a_boot_over_two_pages_of_level_zero_lists_each_page_once_a_pass",
 ]
-unaided_miss = "A level spills past one listing page only after about a thousand uploads; the swarm's 300-step seeds never hold that many level-0 files, only the long soak and this scenario do."
+unaided = 104

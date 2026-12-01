@@ -228,6 +228,19 @@ impl<T: Transport> FaultTransport<T> {
         self.script().seen.clone()
     }
 
+    /// How many requests were seen so far; a caller that polls it each tick must not clone the
+    /// whole log to count it.
+    #[must_use]
+    pub fn request_count(&self) -> usize {
+        self.script().seen.len()
+    }
+
+    /// The requests seen from the `start`-th on, oldest first.
+    #[must_use]
+    pub fn requests_from(&self, start: usize) -> Vec<RequestShape> {
+        self.script().seen.get(start..).unwrap_or_default().to_vec()
+    }
+
     fn script(&self) -> MutexGuard<'_, Script> {
         self.script.lock().unwrap_or_else(PoisonError::into_inner)
     }

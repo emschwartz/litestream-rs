@@ -8,4 +8,4 @@ test_bin = "sim"
 tests = [
     "denied_part::a_part_refused_in_flight_is_reported_at_the_next_poll_never_published_over",
 ]
-unaided_miss = "Needs a refused part request in a multipart upload and a later file to publish in the same history; not measured against the swarm, so a miss is assumed until a nightly run says otherwise."
+unaided = 50

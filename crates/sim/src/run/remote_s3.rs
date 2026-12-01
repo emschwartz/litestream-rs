@@ -189,7 +189,7 @@ impl Runner {
         if let Some(wire) = self.w.remote_raw.wire() {
             let (fired_now, refused, others) = self.denial_counts(wire);
             self.denials_seen = (fired_now.len(), refused, others);
-            self.requests_seen = wire.requests().len();
+            self.requests_seen = wire.request_count();
         }
     }
 
@@ -437,9 +437,7 @@ impl Runner {
             return None;
         }
         let part_paths: Vec<String> = wire
-            .requests()
-            .get(self.requests_seen..)
-            .unwrap_or_default()
+            .requests_from(self.requests_seen)
             .iter()
             .filter(|request| request.shape == Some(Shape::UploadPart))
             .map(|request| request.path.clone())
