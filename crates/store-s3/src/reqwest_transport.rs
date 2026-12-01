@@ -701,15 +701,18 @@ mod tests {
         let _released = release.send(());
     }
 
-    /// A download that keeps moving is not cut for taking longer than the deadline: 1 MiB comes
-    /// in 16 KiB pieces 31 ms apart (about 2 s) on a 1 s deadline.
+    /// A download that keeps moving is not cut for taking longer than the stall bound: 1 MiB comes
+    /// in 16 KiB pieces 31 ms apart (about 2 s, never less, a sleep does not return early) on a
+    /// 1 s bound. The floor is 64 KiB a second so that the whole-request cap (1 s plus 16 s) sits
+    /// far from the pacing: at the shared half-MiB floor the cap was 3 s, and a slow timer on a
+    /// loaded macOS runner pushed the 2 s of sleeps past it.
     #[test]
     fn a_download_that_keeps_moving_outlives_the_stall_bound() {
         use crate::transport::slow_servers::serve_paced_writer;
         let url = serve_paced_writer(MIB, 16 * 1024, Duration::from_millis(31));
         let transport = ReqwestTransport::new(Duration::from_secs(1))
             .expect("transport")
-            .with_floor(floor());
+            .with_floor(std::num::NonZeroU64::new(64 * 1024).expect("nonzero"));
         let response = transport
             .send(request(Method::Get, &url))
             .expect("a download that moves is not a timeout");

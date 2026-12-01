@@ -13,7 +13,7 @@ under a seeded menu of faults, judged by point-in-time restores.
                                           the replica; the engine plants are "just fault-rig-plant")
 
 Needs MinIO (scripts/minio.sh up), Toxiproxy (scripts/toxiproxy.sh up) and the pinned Go
-litestream (scripts/build-go-litestream.sh 041a8c3); "just fault-rig" starts the first two.
+litestream (scripts/build-go-litestream.sh pinned); "just fault-rig" starts the first two.
 
 What one cycle does (all of it from this file's frozen tables below):
 
@@ -331,11 +331,16 @@ def find_libfaketime() -> str | None:
     return None
 
 
+def pinned_go_build() -> str:
+    """The pinned Go commit, from scripts/go-pin.sh (the one source of the pin)."""
+    return subprocess.run([str(Path(__file__).with_name("go-pin.sh"))], capture_output=True, text=True, check=True).stdout.strip()
+
+
 def go_binary() -> Path:
     common = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--path-format=absolute",
                              "--git-common-dir"], capture_output=True, text=True).stdout.strip()
     root = Path(common).parent if common else REPO
-    return root / ".upstream" / "bin" / "litestream-041a8c3"
+    return root / ".upstream" / "bin" / f"litestream-{pinned_go_build()}"
 
 
 class Rig:
@@ -1321,7 +1326,7 @@ def main() -> int:
     args = ap.parse_args()
     for need, what in ((args.lsr, "lsr (cargo build --release -p lsr-cli)"),
                        (args.judge, "lsr-history (cargo build --release -p lsr-history --features sqlite)"),
-                       (args.go, "Go litestream (scripts/build-go-litestream.sh 041a8c3)")):
+                       (args.go, "Go litestream (scripts/build-go-litestream.sh pinned)")):
         if not Path(need).exists():
             print(f"fault_rig.py: missing {what}: {need}", file=sys.stderr)
             return 2

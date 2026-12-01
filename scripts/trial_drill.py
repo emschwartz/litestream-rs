@@ -73,6 +73,11 @@ RELOAD_BOUNDS = "SELECT (SELECT min(id) FROM t), (SELECT max(id) FROM t)"  # wha
 RUN_ROWS = 64  # rows of one kind in a row, so most pages are wholly compressible or wholly not
 
 
+def pinned_go_build() -> str:
+    """The pinned Go commit, from scripts/go-pin.sh (the one source of the pin)."""
+    return subprocess.run([str(Path(__file__).with_name("go-pin.sh"))], capture_output=True, text=True, check=True).stdout.strip()
+
+
 def now_ms() -> int:
     return time.time_ns() // 1_000_000
 
@@ -1739,7 +1744,7 @@ def main() -> int:
     run.add_argument("--store", choices=("minio", "provider"), default="minio")
     run.add_argument("--work", type=Path, default=None, help="working directory (default target/trial-drill/<time>)")
     run.add_argument("--lsr", type=Path, default=REPO / "target" / "release" / "lsr")
-    run.add_argument("--go", type=Path, default=None, help="the pinned Go build (default .upstream/bin/litestream-041a8c3)")
+    run.add_argument("--go", type=Path, default=None, help="the pinned Go build (default .upstream/bin/litestream-<pin>, see scripts/go-pin.sh)")
     run.add_argument("--seed", type=int, default=1)
     g = run.add_argument_group("config and load (config defaults are Litestream's own documented defaults)")
     g.add_argument("--snapshot-interval", default="24h")
@@ -1799,10 +1804,10 @@ def main() -> int:
     if a.go is None:
         common = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                 capture_output=True, text=True).stdout.strip()
-        a.go = (Path(common).parent if common else REPO) / ".upstream" / "bin" / "litestream-041a8c3"
+        a.go = (Path(common).parent if common else REPO) / ".upstream" / "bin" / f"litestream-{pinned_go_build()}"
     for b in (a.lsr, a.go):
         if not Path(b).exists():
-            print(f"trial_drill: {b} does not exist (cargo build --release -p lsr-cli; scripts/build-go-litestream.sh 041a8c3)", file=sys.stderr)
+            print(f"trial_drill: {b} does not exist (cargo build --release -p lsr-cli; scripts/build-go-litestream.sh pinned)", file=sys.stderr)
             return 2
     return run_drill(a)
 

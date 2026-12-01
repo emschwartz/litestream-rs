@@ -8,6 +8,8 @@
 # Subtests named by an expression (a table's tt.name, fmt.Sprintf) are not listed: their
 # names exist only at run time, and the enclosing top-level test's entry covers them.
 set -eu
+# Read before the cd below: a worktree's own scripts/ and fixtures name the pin.
+pin=$("$(dirname "$0")/go-pin.sh")
 cd "$(dirname "$0")/.."
 # A worktree has no .upstream of its own; the main checkout's is shared.
 if [ ! -d .upstream ]; then
@@ -20,7 +22,7 @@ for repo in litestream ltx; do
         exit 1
     fi
 done
-want_litestream=d64274611763
+want_litestream=$pin
 case "$(git -C .upstream/litestream rev-parse HEAD)" in
     "$want_litestream"*) ;;
     *)
