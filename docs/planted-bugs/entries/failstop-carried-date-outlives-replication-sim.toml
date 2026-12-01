@@ -8,4 +8,4 @@ test_bin = "sim"
 tests = [
     "failstop_young::a_young_commit_after_a_long_caught_up_stretch_never_trips",
 ]
-unaided_miss = "Fail-stop needs an outage or doubt held past the age bound with the write gate in play, a scenario longer than the swarm's draw; only the named failstop scenarios and lag tests reach it."
+unaided = 192

@@ -5,4 +5,4 @@ tests = [
     "plan::tests::a_fallback_created_at_does_not_date_the_next_transaction",
     "lazy::a_fallback_created_at_does_not_date_the_next_transaction",
 ]
-unaided_miss = "Needs a fallback created-at that dates the next transaction in a plan; found at seed 211 of 300 before the compressed maintenance ladder moved the swarm, and in none of 300 after."
+unaided = 188

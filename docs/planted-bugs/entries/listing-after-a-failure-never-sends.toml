@@ -7,4 +7,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["permanent_tail::a_commit_under_failing_requests_publishes_on_a_clean_attempt"]
-unaided_miss = "The plant bites only after a commit failed with the replica not yet holding the file, then at the next listing; one history in the swarm's seeds meets it, and the final drain's tick limit, not the tail's judge, ends it first."
+unaided = 50

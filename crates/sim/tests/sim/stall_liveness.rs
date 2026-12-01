@@ -46,14 +46,17 @@ fn a_stall_ends_with_the_fault_that_caused_it() {
     }
 }
 
-/// An upload whose answer was a size mismatch leaves the engine believing the replica holds a
+/// A regression run only: since a rejected upload keeps its key (D280) no length leaves the
+/// believed newest file missing, so the plant no longer reaches this scenario (see
+/// docs/planted-bugs.md, where its entry is retired).
+///
+/// An upload whose answer was a size mismatch once left the engine believing the replica holds a
 /// newest file it does not, and a restart with staging lost then boots over that belief. The
 /// boot's look at the replica's newest file must not fail on the missing file: it would read the
 /// same file at every retry and the drain would never end. The read outage's length picks which
 /// upload the size mismatch lands on, and which lengths leave the believed newest file missing
 /// moves whenever the boot's reads change. The scenario therefore runs at every fourth length from
-/// 0 to 252 (the lengths that matter come in runs of eight) and must drain at each, so the plant
-/// is caught wherever those runs fall.
+/// 0 to 252 (the lengths that matter come in runs of eight) and must drain at each.
 #[test]
 fn a_boot_over_a_believed_newest_file_the_replica_lacks_still_drains() {
     use lsr_core::StoreOp;
