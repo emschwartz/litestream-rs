@@ -3,4 +3,4 @@ name = "maintenance-another-writer"
 fix = "bc34b37"
 package = "lsr-core"
 tests = ["actor::tests::maintenance_stops_on_a_file_past_its_position"]
-unaided = 50
+unaided_miss = "Found at seed 7 until another writer's files stopped counting in the drain judge (#564); the plant now shows only through a drain that judge excuses, and none of 300 seeds has failed since."
