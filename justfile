@@ -2,7 +2,7 @@
 default: check
 
 # The land gate: format, lints, tests. A branch lands only when this is green.
-check: fmt-check clippy test test-opt doctest features upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test
+check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test
 
 fmt-check:
     cargo fmt --all -- --check
@@ -106,6 +106,7 @@ sim-nightly $LSR_SIM_SECONDS="900" $LSR_SIM_DAY=`date -u +%Y%m%d`:
 # (docs/decisions/D324.md): needs the Go builds (`just upstream`). Same seeds as sim-nightly for
 # the same date; the 20-minute limit of the compat tests (.config/nextest.toml) bounds the seconds.
 sim-go-nightly $LSR_SIM_SECONDS="600" $LSR_SIM_DAY=`date -u +%Y%m%d`:
+    ./scripts/build-go-litestream.sh pinned
     env -u LSR_SIM_BASE_SEED cargo nextest run --profile long --cargo-profile sim -p lsr-compat --test compat -E 'test(=go_judge::go_restores_the_pages_the_model_holds)' --run-ignored all --no-capture --locked
 
 # The nightly's large-profile set (docs/decisions/D277.md): long histories and larger transactions
@@ -422,7 +423,7 @@ bench-vs-go out *sets="all": minio-up
     for var in $(compgen -e); do
         case "$var" in AWS_* | LITESTREAM_*) unset "$var" ;; esac
     done
-    ./scripts/build-go-litestream.sh d642746
+    ./scripts/build-go-litestream.sh pinned
     cargo build --release --locked -p lsr-cli --bin lsr
     cargo build --release --locked -p lsr-compat --bin bench-vs-go
     eval "$(./scripts/minio.sh env)"
@@ -514,6 +515,16 @@ tigris-restore:
 soak-tigris hours:
     LSR_SOAK_HOURS={{hours}} ./scripts/tigris.sh cargo nextest run --release -p lsr-cli --test cli -E 'test(/^soak_tigris::/)' --run-ignored only --no-capture --locked
 
+# The pinned Go commit has one source, scripts/go-pin.sh (the compat fixtures' commit directory):
+# no script, recipe or workflow names a Go build by hash, so they cannot disagree.
+go-pin-single:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if grep -rnE 'litestream-[0-9a-f]{7,}\b|build-go-litestream\.sh +[0-9a-f]{7,}\b' justfile scripts .github --exclude=go-pin.sh; then
+        echo "go-pin-single: a Go build is named by hash above; use scripts/go-pin.sh or the 'pinned' name" >&2
+        exit 1
+    fi
+
 # Pinned upstream sources, read-only reference for the port and input to the compat harness.
 upstream:
     ./scripts/fetch-upstream.sh
@@ -601,7 +612,7 @@ fault-rig cycles="50" *args: minio-up toxiproxy-up
     set -euo pipefail
     cargo build --release --locked -p lsr-cli
     cargo build --release --locked -p lsr-history --features sqlite
-    ./scripts/build-go-litestream.sh d642746
+    ./scripts/build-go-litestream.sh pinned
     if [ "$(uname)" = Linux ]; then
         test -x "${LSR_LAZYFS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/lsr-lazyfs}/lazyfs/lazyfs/build/lazyfs" || uv run scripts/lazyfs.py build
     fi
@@ -620,7 +631,7 @@ fault-rig-canary *args: minio-up toxiproxy-up
     set -euo pipefail
     cargo build --release --locked -p lsr-cli
     cargo build --release --locked -p lsr-history --features sqlite
-    ./scripts/build-go-litestream.sh d642746
+    ./scripts/build-go-litestream.sh pinned
     eval "$(./scripts/minio.sh env)"
     eval "$(./scripts/toxiproxy.sh env)"
     uv run scripts/fault_rig.py canary {{args}}
@@ -634,7 +645,7 @@ trial-drill gib *args: minio-up
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release --locked -p lsr-cli
-    ./scripts/build-go-litestream.sh d642746
+    ./scripts/build-go-litestream.sh pinned
     eval "$(./scripts/minio.sh env)"
     uv run scripts/trial_drill.py run --gib {{gib}} {{args}}
 
@@ -644,7 +655,7 @@ trial-drill-provider provider gib *args:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release --locked -p lsr-cli
-    ./scripts/build-go-litestream.sh d642746
+    ./scripts/build-go-litestream.sh pinned
     ./scripts/provider.sh {{provider}} uv run scripts/trial_drill.py run --store provider --gib {{gib}} {{args}}
 
 # The drill's own canary: damage planted in a restored database (a flipped byte, a state that never
@@ -676,7 +687,7 @@ fault-rig-plant name cycles="200" *args: minio-up toxiproxy-up
         echo "fault-rig-plant: PLANT {{name}} DID NOT BUILD with its patch applied; re-express docs/planted-bugs/{{name}}.patch" >&2
         exit 3
     fi
-    ./scripts/build-go-litestream.sh d642746
+    ./scripts/build-go-litestream.sh pinned
     eval "$(./scripts/minio.sh env)"
     eval "$(./scripts/toxiproxy.sh env)"
     # Linux: LazyFS is built when missing, and a menu nemesis that
