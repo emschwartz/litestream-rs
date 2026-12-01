@@ -294,6 +294,9 @@ impl Clock for SharedClock {
 
 const PREFIX: &str = "db";
 
+#[cfg(test)]
+mod tests;
+
 fn config(parts: Option<Parts>) -> Option<S3Config> {
     let config = S3Config::new(
         Endpoint::new("http://sim.invalid:9000").ok()?,
@@ -367,6 +370,18 @@ impl S3Remote {
         let open = u64::try_from(self.wire.inner().open_uploads()).unwrap_or(u64::MAX);
         self.left_by_sweep.fetch_max(open, Ordering::SeqCst);
         Ok(swept)
+    }
+}
+
+impl Drop for S3Remote {
+    /// A run ends with its last process, which a reboot never mirrors: parts it started and
+    /// never landed would sit in the lanes holding the store they send through, while the
+    /// store holds the lanes, a cycle nothing frees. They are lost, as a killed process loses
+    /// them, so the world's memory goes with the world.
+    fn drop(&mut self) {
+        if let Some(landing) = &self.landing {
+            while landing.lanes.lose(0) {}
+        }
     }
 }
 
