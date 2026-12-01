@@ -169,6 +169,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: stable
+          cache: "false"
       - run: just test-s3
 
   # The pinned Go versions: committed fixtures plus the live tests. The other releases and
