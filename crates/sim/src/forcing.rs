@@ -184,6 +184,7 @@ pub const fn noted_by_op(op: &Op) -> &'static [Forcing] {
         | Op::Shutdown
         | Op::ShutdownWithSnapshot
         | Op::ShutdownWithRetention
+        | Op::Stop { .. }
         | Op::Restore
         | Op::Restart
         | Op::PowerLoss

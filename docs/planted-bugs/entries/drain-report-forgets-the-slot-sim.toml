@@ -1,0 +1,8 @@
+# The simulator's judge of a cut drain's report sees the files left out.
+name = "drain-report-forgets-the-slot-sim"
+patch = "drain-report-forgets-the-slot"
+fix = "claude/sim-stops"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["stops::a_stop_while_the_replica_cannot_be_listed_counts_the_files_kept_apart"]
+unaided_miss = "to be measured"

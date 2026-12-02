@@ -948,17 +948,49 @@ impl World {
     /// stages the rest. Nothing staged, or staging that cannot be read, is not behind.
     #[must_use]
     pub fn staging_behind_newest_commit(&self) -> bool {
-        let Ok(Some(newest)) = self.newest_staged() else {
-            return false;
-        };
-        let Ok(bytes) = self.read_staged(&newest.key) else {
-            return false;
-        };
-        let txid = newest.key.range().max();
-        let staged = self
-            .model
-            .staged_commit(txid, crate::store::wal_end(&bytes));
-        staged.is_some() && staged != self.model.newest_commit()
+        self.newest_staged_commit()
+            .is_some_and(|(staged, _)| Some(staged) != self.model.newest_commit())
+    }
+
+    /// The commit the newest level-0 file in staging holds, and the WAL end its header names.
+    /// `None` when nothing is staged, staging cannot be read or the model knows no such commit.
+    #[must_use]
+    pub fn newest_staged_commit(&self) -> Option<(CommitId, Option<crate::model::WalEnd>)> {
+        let newest = self.newest_staged().ok().flatten()?;
+        let bytes = self.read_staged(&newest.key).ok()?;
+        let origin = crate::store::wal_end(&bytes);
+        let commit = self.model.staged_commit(newest.key.range().max(), origin)?;
+        Some((commit, origin))
+    }
+
+    /// The staged files that hold commits: level 0's, and those a local course keeps in its slot
+    /// (`crate::slot`), oldest first and each transaction once.
+    ///
+    /// # Errors
+    /// The store's error when it cannot list.
+    pub fn staged_and_slot(&self) -> Result<Vec<FileKey>, StoreError> {
+        use lsr_core::Level;
+        let mut files = std::collections::BTreeMap::new();
+        for level in Level::ALL {
+            if level == Level::ZERO || level.get() == crate::slot::LEVEL {
+                for info in block_on(crate::store::list_whole(&self.staging_raw, level))?.files {
+                    files.entry(info.key.range().max()).or_insert(info.key);
+                }
+            }
+        }
+        Ok(files.into_values().collect())
+    }
+
+    /// [`Self::newest_staged_commit`], of a file in a local course's slot when that is newer.
+    #[must_use]
+    pub fn newest_commit_staged_or_in_slot(
+        &self,
+    ) -> Option<(CommitId, Option<crate::model::WalEnd>)> {
+        let newest = *self.staged_and_slot().ok()?.last()?;
+        let bytes = self.read_staged(&newest).ok()?;
+        let origin = crate::store::wal_end(&bytes);
+        let commit = self.model.staged_commit(newest.range().max(), origin)?;
+        Some((commit, origin))
     }
 
     /// The newest level-0 file in staging: its transaction and header stamp, the date the engine
