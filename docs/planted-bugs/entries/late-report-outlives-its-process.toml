@@ -1,0 +1,8 @@
+# A report a process made before a restart excused a replace the next process sent unreported.
+name = "late-report-outlives-its-process"
+fix = "claude/late-requests"
+package = "lsr-sim"
+tests = [
+    "run::tests::late::a_report_before_a_restart_excuses_no_replace_sent_after_it",
+]
+unaided_miss = "It loosens a check, so a swarm over a sound engine cannot fail on it; only the named test plants what the check must catch."

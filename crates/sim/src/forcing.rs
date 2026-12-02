@@ -140,7 +140,7 @@ pub const fn noted_by_op(op: &Op) -> &'static [Forcing] {
         Op::EnvFault(_) | Op::Wal(_) | Op::WalDamage { .. } => &[Forcing::WalDamaged],
         Op::Remote(_) | Op::SecondWriter { .. } => &[Forcing::RemoteEdited],
         // A provider fault on one request, noted as a store fault that hit is.
-        Op::HttpFault(_) => &[Forcing::RemoteFault],
+        Op::HttpFault(_) | Op::LandLate(_) => &[Forcing::RemoteFault],
         // A lasting fault, noted as it begins and again as it is lifted.
         Op::Hold { hold, .. } => match hold {
             crate::generate::Hold::StoreDown(_)

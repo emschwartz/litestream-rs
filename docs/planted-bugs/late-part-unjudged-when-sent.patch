@@ -1,0 +1,12 @@
+diff --git a/crates/sim/src/remote.rs b/crates/sim/src/remote.rs
+--- a/crates/sim/src/remote.rs
++++ b/crates/sim/src/remote.rs
+@@ -427,7 +427,7 @@
+     if parts.is_some() {
+         fake.accept_small_parts();
+     }
+-    let wire: Wire = Arc::new(FaultTransport::new(fake).noting_late(FakeS3::note_late));
++    let wire: Wire = Arc::new(FaultTransport::new(fake));
+     let landing = parts.map(|(_, seed)| Landing::new(&wire, seed));
+     let credentials = S3Credentials::new("SIMKEY".to_owned(), SecretString::new("sim".to_owned()));
+     let transport = WireTransport {

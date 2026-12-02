@@ -17,7 +17,8 @@ const fn expected(fault: HttpFault) -> Option<Denied> {
         | HttpFault::WrongEtag(_)
         | HttpFault::BodyMismatch(_)
         | HttpFault::ConnectionReset(_)
-        | HttpFault::Hang(_) => None,
+        | HttpFault::Hang(_)
+        | HttpFault::LandsLate(_) => None,
     }
 }
 use lsr_store_s3::{Fault, Shape};
@@ -62,7 +63,8 @@ impl Runner {
 
     /// The S3 bucket's own account of its multipart uploads, which no object listing shows:
     /// no part arrived for an upload that was already completed or aborted (S3 may keep such
-    /// a part, and bill for it, with nothing left that names it), and a sweep of abandoned
+    /// a part, and bill for it, with nothing left that names it; one sent before the end that only
+    /// arrived after it is excused), and a sweep of abandoned
     /// uploads that succeeded left none open.
     ///
     /// # Errors
@@ -71,7 +73,8 @@ impl Runner {
         let Some(wire) = self.w.remote_raw.wire() else {
             return Ok(());
         };
-        if let parts @ 1.. = wire.inner().parts_after_the_end() {
+        let sent = wire.inner().parts_after_the_end();
+        if let parts @ 1.. = sent.saturating_sub(self.late_parts) {
             return Err(Violation::PartAfterTheEnd { parts });
         }
         match self.w.remote_s3.as_ref().map_or(0, |s3| s3.left_by_sweep()) {

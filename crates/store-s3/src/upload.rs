@@ -548,19 +548,6 @@ impl<T: Transport> Inner<T> {
             listed: ListedTime::Created(CreatedAt::metadata(created_at)),
         })
     }
-
-    /// Deletes an object the store acknowledged wrongly, best effort, and
-    /// returns the error to report. Whether the delete lands changes nothing
-    /// the caller can do now.
-    fn delete_bad_object(&self, key: &FileKey, part: Option<PartNumber>) -> StoreError {
-        match self.delete(&[*key]) {
-            Ok(()) | Err(_) => {}
-        }
-        StoreError::Corrupt {
-            key: Some(*key),
-            cause: CorruptCause::ChecksumMismatch { part },
-        }
-    }
 }
 
 impl<T: Transport> S3Upload<T> {
@@ -818,7 +805,12 @@ impl<T: Transport> S3Upload<T> {
         // Completed: the id is spent, so nothing is left to orphan.
         multi.shared.spent.store(true, Ordering::Relaxed);
         if !completed_etag_fits(&etag, parts) {
-            return Err(self.inner.delete_bad_object(&self.key, None));
+            // The object is left: a delete whose answer is lost may land after the key was
+            // written again (`lsr_core`'s `publish`).
+            return Err(StoreError::Corrupt {
+                key: Some(self.key),
+                cause: CorruptCause::PartCountMismatch { sent: parts },
+            });
         }
         Ok(FileInfo {
             key: self.key,

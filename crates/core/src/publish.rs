@@ -5,12 +5,11 @@
 //! than were sent, and the object under the key does not decode. [`Writer`]
 //! counts what was written and compares the answer with it, and never takes a
 //! short object as published: it reports [`CorruptCause::CommitSizeMismatch`].
-//! After a create-only write it deletes the object, since the key held nothing before.
-//! After a replace it deletes nothing (`removed: false`): the key may have held an
-//! acknowledged object, and a delete would end the replica a transaction early with no error,
-//! where the short object makes a restore stop with a typed one until the caller writes it
-//! again or removes it under a [`Removal`] reason. `removed: false` tells the caller not to
-//! trust a listing of that key. A commit that holds is a [`Published`], which says whether
+//! It deletes nothing, in either mode (`removed: false`). A delete whose answer is lost may
+//! land after the caller wrote the key again, and take the good object with no error. The
+//! short object makes a restore that needs it stop with a typed error until the caller writes
+//! it again, having read it twice, or removes it under a [`Removal`] reason. `removed: false`
+//! tells the caller not to trust a listing of that key. A commit that holds is a [`Published`], which says whether
 //! the write created the object or replaced one; [`ours`] makes the third kind, a key a read
 //! showed already holds our bytes.
 //!
@@ -32,7 +31,6 @@
 //! exceptions it lists. [`crate::Retrying`] settles its own commits with the
 //! same [`settle`].
 
-use std::future::Future;
 use std::num::NonZeroU64;
 
 use lsr_ltx::Timestamp;
@@ -44,7 +42,7 @@ use crate::store::{
 use crate::upload::Unsent;
 
 /// An upload whose commit is checked against the bytes written. It borrows no store, so one
-/// can be kept between ticks; the commit is handed the store it was begun in.
+/// can be kept between ticks.
 pub(crate) struct Writer<U> {
     key: FileKey,
     upload: U,
@@ -162,7 +160,8 @@ pub(crate) enum Unpublished {
     /// The store says the bytes are not the bytes sent. It may have published nothing (S3
     /// refuses the body), so the key holds whatever it held before, and nothing is deleted.
     Rejected(StoreError),
-    /// Any other failure, including a short write already removed.
+    /// Any other failure. The object may be under the key, whole, short or joined from another
+    /// number of parts; nothing was deleted.
     Failed(StoreError),
 }
 
@@ -264,12 +263,11 @@ impl<U: Upload> Writer<U> {
         self.upload.abort().await
     }
 
-    /// Publishes the object into `store`, the one it was begun in, checked against the bytes
-    /// written.
+    /// Publishes the object into the store it was begun in, checked against the bytes written.
     ///
     /// # Errors
     /// [`Unpublished`], saying what the store left under the key.
-    pub(crate) async fn commit<S: ObjectStore>(self, store: &S) -> Result<Published, Unpublished> {
+    pub(crate) async fn commit(self) -> Result<Published, Unpublished> {
         let Self {
             key,
             upload,
@@ -280,10 +278,7 @@ impl<U: Upload> Writer<U> {
             Ok(info) => info,
             Err(err) => return Err(unpublished(err, key, mode)),
         };
-        let keys = [key];
-        let info = settle(info, key, written, mode, || store.delete(&keys))
-            .await
-            .map_err(Unpublished::Failed)?;
+        let info = settle(info, key, written).map_err(Unpublished::Failed)?;
         let how = match mode {
             WriteMode::New => HowPublished::Created,
             WriteMode::Replace => HowPublished::Replaced,
@@ -317,9 +312,10 @@ pub(crate) enum Why {
     Retention,
     /// A read-back found the object rotten, twice, and a later file covers it.
     RottenCovered,
-    /// A snapshot the store took at a size other than the one sent.
+    /// A snapshot the store took at a size, or with a number of parts, other than the one sent.
     RejectedSnapshot,
-    /// A compaction output the store took at a size other than the one sent.
+    /// A compaction output the store took at a size, or with a number of parts, other than the
+    /// one sent.
     RejectedOutput,
 }
 
@@ -375,41 +371,24 @@ pub(crate) async fn remove_staged<L: ObjectStore>(
 }
 
 /// `info` when the store holds the `written` bytes it was sent under `key`;
-/// otherwise the mismatch is reported, saying whether the object is gone. Only
-/// a create-only write (`mode`) deletes it, through `delete`: a replace never
-/// takes a key that may have held something before it.
+/// otherwise the mismatch is reported and the object is left (see the module doc).
 ///
 /// # Errors
 /// [`StoreError::Corrupt`] with [`CorruptCause::CommitSizeMismatch`].
-pub(crate) async fn settle<D, F>(
+pub(crate) const fn settle(
     info: FileInfo,
     key: FileKey,
     written: u64,
-    mode: WriteMode,
-    delete: D,
-) -> Result<FileInfo, StoreError>
-where
-    D: FnOnce() -> F,
-    F: Future<Output = Result<(), StoreError>>,
-{
+) -> Result<FileInfo, StoreError> {
     if info.size == written {
         return Ok(info);
     }
-    let removed = match mode {
-        // A create-only write found the key free: the object is ours alone, and the caller still
-        // holds what it wrote until a later verified listing, so a wrong delete costs a rewrite.
-        WriteMode::New => delete().await.is_ok(),
-        // A replace may land on a key that held an acknowledged object. Deleting would end the
-        // replica a transaction early with no error; the object stays and a restore that meets it
-        // stops with a typed error (see the module doc).
-        WriteMode::Replace => false,
-    };
     Err(StoreError::Corrupt {
         key: Some(key),
         cause: CorruptCause::CommitSizeMismatch {
             wrote: written,
             stored: info.size,
-            removed,
+            removed: false,
         },
     })
 }

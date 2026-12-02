@@ -1,0 +1,10 @@
+# A compaction output or snapshot the store joined from another number of parts was left listed, and
+# retention trusted it as cover after only its header and tail were read (docs/decisions/D377.md).
+name = "part-count-output-kept"
+fix = "claude/late-requests"
+package = "lsr-core"
+tests = [
+    "maintain::tests::an_output_joined_from_another_number_of_parts_is_deleted_by_the_executor",
+    "actor::tests::rejected_snapshot::a_snapshot_joined_from_another_number_of_parts_is_deleted_and_taken_again",
+]
+unaided_miss = "Needs a completed multipart upload whose ETag names another number of parts, a fault the swarm does not draw; only the named tests set it up."

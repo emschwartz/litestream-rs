@@ -72,7 +72,7 @@ pub(crate) async fn write_snapshot<W: WalSource, P: PageSource, S: Role>(
     let mut snapshot = Snapshotting::begin(proof, wal, remote, now, false).await?;
     let key = snapshot.key();
     match snapshot
-        .slice((wal, db, pages), remote, u64::MAX, true)
+        .slice::<_, _, S>((wal, db, pages), u64::MAX, true)
         .await
     {
         Ok(Some(info)) => Ok(info),
@@ -238,7 +238,6 @@ impl Snapshotting {
     pub(crate) async fn slice<W: WalSource, P: PageSource, S: Role>(
         &mut self,
         (wal, db, pages): (&mut W, &mut P, &mut PageChecksumTable),
-        remote: &S,
         budget: u64,
         patient: bool,
     ) -> Result<Option<FileInfo>, Fault> {
@@ -282,10 +281,7 @@ impl Snapshotting {
             .open
             .take()
             .ok_or_else(|| BugSite::UploadNeverOpened.hit())?;
-        let published = open
-            .commit(remote)
-            .await
-            .map_err(|err| S::fault(err.error()))?;
+        let published = open.commit().await.map_err(|err| S::fault(err.error()))?;
         Ok(Some(published.info()))
     }
 

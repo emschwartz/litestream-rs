@@ -1,0 +1,9 @@
+# A wrong part count comes after the store published, but was handled as a refusal before it: on a
+# bucket without create-only writes the retry replaced the object unread (docs/decisions/D377.md).
+name = "part-count-written-unread"
+fix = "claude/late-requests"
+package = "lsr-core"
+tests = [
+    "upload::tests::a_commit_that_joined_another_number_of_parts_lists_before_it_writes_again",
+]
+unaided_miss = "Needs a completed multipart upload whose ETag names another number of parts, a fault the swarm does not draw; only the named tests set it up."
