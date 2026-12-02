@@ -9,7 +9,7 @@
 //! tests in `run` draw from). Without `LSR_SIM_SEED` the test does nothing, so `just test`
 //! stays quiet.
 
-use lsr_sim::{Opts, Seed, Weights, run_with};
+use lsr_sim::{Opts, Seed, Weights, replay_line, run_with};
 
 const DEFAULT_STEPS: u32 = 300;
 
@@ -21,6 +21,15 @@ pub fn weights(seed: Seed) -> Weights {
         Ok(other) => panic!("LSR_SIM_WEIGHTS is `default` or unset, not {other}"),
         Err(_) => crate::unaided::weights(seed),
     }
+}
+
+/// The variables of the nightly sets' mixes, as this run had them, to print before its replay line.
+fn mix() -> String {
+    ["LSR_SIM_LARGE", "LSR_SIM_SWARM", "LSR_SIM_NIGHTLY_LAWS"]
+        .iter()
+        .filter(|name| std::env::var(name).is_ok())
+        .map(|name| format!("{name}=1 "))
+        .collect()
 }
 
 #[test]
@@ -50,7 +59,8 @@ fn replay_the_named_run() {
             for line in &failure.trace {
                 println!("{line}");
             }
-            panic!("{}", failure.message(failure.steps));
+            let line = replay_line(failure.seed, Some(failure.steps));
+            panic!("{}", failure.told(&format!("{}{line}", mix())));
         }
     }
 }
