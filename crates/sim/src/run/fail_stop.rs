@@ -55,6 +55,7 @@ impl Runner {
         // A failure in the tick came at the end of the call that failed, which a hang puts a
         // timeout after the tick began: the tick is dated where its reads ended.
         let tick = TickSeen {
+            began,
             at: settled,
             true_at: settled.unix_millis().saturating_sub(self.jumped),
             fault_fired: remote.all > fired0.0.all || staging.all > fired0.1.all,
