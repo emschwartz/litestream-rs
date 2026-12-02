@@ -26,4 +26,4 @@ diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
 +            CorruptCause::NotARegularFile
              | CorruptCause::TimestampOutOfRange
              | CorruptCause::BadCreatedAt => false,
-         },
+             CorruptCause::BothRoots => false,

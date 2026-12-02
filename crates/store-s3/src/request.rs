@@ -222,7 +222,7 @@ pub fn object_key(prefix: &Prefix, key: &FileKey) -> String {
 /// What every key of a level starts with, trailing slash included (rc.go:1575).
 #[must_use]
 pub fn level_prefix(prefix: &Prefix, level: Level) -> String {
-    format!("{}/{:04x}/", prefix.as_str(), level.get())
+    format!("{}{:04x}/", prefix.dir(), level.get())
 }
 
 /// The key a listing seeks past to start after `cursor`: the cursor's own full key.
@@ -307,6 +307,16 @@ impl RequestBuilder {
             prefix: config.prefix().clone(),
             provider: config.provider(),
         })
+    }
+
+    /// The same requests under another prefix: what settling a bare bucket's layout builds.
+    pub(crate) fn with_prefix(&self, prefix: Prefix) -> Self {
+        Self {
+            bucket: self.bucket.clone(),
+            credentials: self.credentials.clone(),
+            prefix,
+            provider: self.provider,
+        }
     }
 
     /// The same replica, signed with other credentials: what a refresh builds.
@@ -451,7 +461,7 @@ impl RequestBuilder {
         now: Timestamp,
         markers: Option<(&str, &str)>,
     ) -> Result<HttpRequest, RequestError> {
-        let prefix = format!("{}/", self.prefix.as_str());
+        let prefix = self.prefix.dir();
         let mut query = vec![("uploads", "")];
         if self.provider != Provider::Minio {
             query.push(("prefix", prefix.as_str()));
@@ -484,6 +494,25 @@ impl RequestBuilder {
         ];
         query.extend(after.as_deref().map(|after| ("start-after", after)));
         query.extend(token.map(|token| ("continuation-token", token)));
+        self.bare(now, (Method::Get, None), &query, Vec::new())
+    }
+
+    /// ListObjectsV2 for the first key that starts with `prefix`, a full key prefix: the look
+    /// that settles a bare bucket's layout (`store/root.rs`).
+    ///
+    /// # Errors
+    /// [`RequestError::ClockOutOfRange`].
+    pub(crate) fn first_key(
+        &self,
+        now: Timestamp,
+        prefix: &str,
+    ) -> Result<HttpRequest, RequestError> {
+        let query = [
+            ("list-type", "2"),
+            ("encoding-type", "url"),
+            ("prefix", prefix),
+            ("max-keys", "1"),
+        ];
         self.bare(now, (Method::Get, None), &query, Vec::new())
     }
 

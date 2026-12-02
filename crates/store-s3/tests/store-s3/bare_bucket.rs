@@ -179,6 +179,292 @@ mod cases {
         assert_eq!(h.wire.inner().open_uploads(), 2, "the foreign uploads stay");
     }
 
+    /// Where the bare bucket's keys start, from what is already in it (docs/decisions/D376.md).
+    mod layout {
+        use super::*;
+        use lsr_core::{CorruptCause, Denied, StoreError};
+        use lsr_store_s3::Fault;
+
+        /// An object of the replica under `dir` (`"/"` or `""`), written behind the store's back.
+        fn plant(h: &FakeHarness, dir: &str, k: &FileKey) {
+            let object = format!("{dir}{:04x}/{}", k.level().get(), name(k));
+            h.wire.inner().put_raw(&object, b"old".to_vec(), &[]);
+        }
+
+        fn listed(h: &FakeHarness, level: Level) -> Result<usize, StoreError> {
+            block_on(h.store.list(level, None, PageLimit::MAX)).map(|l| l.files.len())
+        }
+
+        fn denied_list() -> Fault {
+            Fault::Status {
+                on: Shape::List,
+                status: 403,
+                code: Some("AccessDenied"),
+                retry_after: None,
+            }
+        }
+
+        #[test]
+        fn a_replica_under_0000_is_read_and_continued_where_it_is() {
+            let h = bare();
+            plant(&h, "", &key(0, 1, 1));
+            assert_eq!(listed(&h, Level::ZERO), Ok(1));
+            write_all(&h, &key(0, 2, 2), b"new");
+            assert_eq!(
+                h.wire.inner().keys(),
+                [
+                    format!("0000/{}", name(&key(0, 1, 1))),
+                    format!("0000/{}", name(&key(0, 2, 2))),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_replica_under_slash_0000_stays_there() {
+            let h = bare();
+            plant(&h, "/", &key(0, 1, 1));
+            assert_eq!(listed(&h, Level::ZERO), Ok(1));
+            write_all(&h, &key(0, 2, 2), b"new");
+            assert!(
+                h.wire
+                    .inner()
+                    .keys()
+                    .iter()
+                    .all(|k| k.starts_with("/0000/"))
+            );
+        }
+
+        #[test]
+        fn an_empty_bucket_gets_slash_0000_after_one_look_at_each_layout() {
+            let h = bare();
+            write_all(&h, &key(0, 1, 1), b"a");
+            write_all(&h, &key(0, 2, 2), b"b");
+            assert_eq!(listed(&h, Level::ZERO), Ok(2));
+            assert!(
+                h.wire
+                    .inner()
+                    .keys()
+                    .iter()
+                    .all(|k| k.starts_with("/0000/"))
+            );
+            // Two probes at the first request, none after it; the listing above is the third.
+            assert_eq!(count(&h.wire, Shape::List), 3);
+        }
+
+        #[test]
+        fn both_layouts_are_refused_for_every_request_and_nothing_is_written() {
+            let h = bare();
+            plant(&h, "", &key(0, 1, 1));
+            plant(&h, "/", &key(0, 1, 1));
+            let refused = Err(StoreError::Corrupt {
+                key: None,
+                cause: CorruptCause::BothRoots,
+            });
+            assert_eq!(listed(&h, Level::ZERO), refused);
+            let read = block_on(h.store.read(&key(0, 1, 1), 0, ReadLen::new(3).unwrap()));
+            assert_eq!(read, Err(refused.clone().unwrap_err()));
+            assert_eq!(count(&h.wire, Shape::Put), 0);
+            assert_eq!(h.wire.inner().keys().len(), 2);
+        }
+
+        fn stray(h: &FakeHarness, object: &str) {
+            h.wire.inner().put_raw(object, b"stray".to_vec(), &[]);
+        }
+
+        /// Only a name that parses as an LTX file in a level folder is a replica (Go's
+        /// `IsRootLTXKey`); anything else under the layout's folders is not.
+        #[test]
+        fn a_stray_alone_under_0000_is_no_replica_and_new_files_go_under_slash_0000() {
+            let h = bare();
+            stray(&h, "0000/readme.txt");
+            write_all(&h, &key(0, 1, 1), b"a");
+            assert_eq!(
+                h.wire.inner().keys(),
+                [
+                    format!("/0000/{}", name(&key(0, 1, 1))),
+                    "0000/readme.txt".to_owned(),
+                ]
+            );
+            // The clean root's fast look sees a stray and reads the ten level folders, one LIST
+            // each; Go's probe does the same and also looks under `./`, so it sends more.
+            assert_eq!(count(&h.wire, Shape::List), 12);
+        }
+
+        #[test]
+        fn a_stray_under_0000_beside_a_replica_under_slash_0000_is_not_two_replicas() {
+            let h = bare();
+            plant(&h, "/", &key(0, 1, 1));
+            stray(&h, "0000/readme.txt");
+            assert_eq!(listed(&h, Level::ZERO), Ok(1));
+            write_all(&h, &key(0, 2, 2), b"new");
+            assert!(
+                h.wire
+                    .inner()
+                    .keys()
+                    .iter()
+                    .all(|k| k.starts_with("/0000/") || k == "0000/readme.txt")
+            );
+        }
+
+        /// A stray that sorts before the real files of the folder, under each layout.
+        #[test]
+        fn a_stray_sorted_before_a_real_file_does_not_hide_the_replica() {
+            for dir in ["", "/"] {
+                let h = bare();
+                stray(&h, &format!("{dir}0000/!stray"));
+                stray(&h, &format!("{dir}0000/"));
+                // A stray in the other layout, which a name-blind look would read as a replica.
+                let other = if dir.is_empty() { "/" } else { "" };
+                stray(&h, &format!("{other}0000/!stray"));
+                plant(&h, dir, &key(0, 1, 1));
+                assert_eq!(listed(&h, Level::ZERO), Ok(1), "{dir:?}");
+                write_all(&h, &key(0, 2, 2), b"new");
+                let new = format!("{dir}0000/{}", name(&key(0, 2, 2)));
+                assert!(h.wire.inner().keys().contains(&new), "{dir:?}");
+            }
+        }
+
+        #[test]
+        fn a_directory_marker_is_no_replica() {
+            for marker in ["0000/", "/0000/"] {
+                let h = bare();
+                stray(&h, marker);
+                write_all(&h, &key(0, 1, 1), b"a");
+                assert!(
+                    h.wire
+                        .inner()
+                        .keys()
+                        .contains(&format!("/0000/{}", name(&key(0, 1, 1)))),
+                    "{marker:?}"
+                );
+            }
+        }
+
+        /// A folder of strays that a look reads to its end is empty, whether it took one page or
+        /// all it reads; the look goes on to the next level and settles on `/0000/`.
+        #[test]
+        fn a_folder_of_strays_read_to_its_end_is_empty() {
+            for strays in [1001, 2000, 4000] {
+                let h = bare();
+                for i in 0..strays {
+                    stray(&h, &format!("0000/!{i:05}"));
+                }
+                write_all(&h, &key(0, 1, 1), b"a");
+                assert!(
+                    h.wire
+                        .inner()
+                        .keys()
+                        .contains(&format!("/0000/{}", name(&key(0, 1, 1)))),
+                    "{strays}"
+                );
+            }
+        }
+
+        /// A folder fuller of strays than a look reads cannot be decided: an error, never empty.
+        #[test]
+        fn a_folder_too_full_of_strays_is_an_error_and_nothing_is_written() {
+            let h = bare();
+            for i in 0..4001 {
+                stray(&h, &format!("0000/!{i:05}"));
+            }
+            let undecided = Err(StoreError::Corrupt {
+                key: None,
+                cause: CorruptCause::UndecidedRoot,
+            });
+            assert_eq!(listed(&h, Level::ZERO), undecided);
+            assert_eq!(count(&h.wire, Shape::Put), 0);
+        }
+
+        /// A name that starts like a level directory, or a level no replica uses, does not hide a
+        /// replica behind it from the one-key look.
+        #[test]
+        fn a_stray_name_before_the_levels_does_not_hide_a_replica() {
+            let h = bare();
+            h.wire.inner().put_raw("000-notes.txt", b"x".to_vec(), &[]);
+            plant(&h, "", &key(1, 1, 4));
+            assert_eq!(listed(&h, Level::new(1).unwrap()), Ok(1));
+            write_all(&h, &key(0, 5, 5), b"new");
+            assert!(
+                h.wire
+                    .inner()
+                    .keys()
+                    .contains(&format!("0000/{}", name(&key(0, 5, 5))))
+            );
+        }
+
+        /// A refused listing is the answer, whichever layout it was and whatever the other holds:
+        /// the replica may be under the one that cannot be listed, and a store that went on would
+        /// begin a second beside it. The look is not remembered.
+        #[test]
+        fn a_layout_the_credentials_may_not_list_is_an_error_and_nothing_is_written() {
+            // The slash layout is looked at first, the clean root second.
+            for (denied_second, replica_under) in [
+                (false, None),
+                (true, None),
+                (false, Some("")),
+                (true, Some("/")),
+            ] {
+                let h = bare();
+                if let Some(dir) = replica_under {
+                    plant(&h, dir, &key(0, 1, 1));
+                }
+                let before = h.wire.inner().keys();
+                if denied_second {
+                    h.wire.push(Fault::Pass { on: Shape::List });
+                }
+                h.wire.push(denied_list());
+                let denied = Err(StoreError::Denied {
+                    op: lsr_core::StoreOp::List,
+                    why: Denied::Permission,
+                });
+                assert_eq!(
+                    listed(&h, Level::ZERO),
+                    denied,
+                    "{denied_second} {replica_under:?}"
+                );
+                assert_eq!(count(&h.wire, Shape::Put), 0);
+                assert_eq!(h.wire.inner().keys(), before);
+                assert!(
+                    listed(&h, Level::ZERO).is_ok(),
+                    "the next request looks again"
+                );
+            }
+        }
+
+        #[test]
+        fn no_layout_listable_is_denied_and_a_bad_signature_is_not_skipped() {
+            let h = bare();
+            h.wire.push(denied_list());
+            h.wire.push(denied_list());
+            assert_eq!(
+                listed(&h, Level::ZERO),
+                Err(StoreError::Denied {
+                    op: lsr_core::StoreOp::List,
+                    why: Denied::Permission
+                })
+            );
+            let h = bare();
+            h.wire.push(Fault::Status {
+                on: Shape::List,
+                status: 403,
+                code: Some("SignatureDoesNotMatch"),
+                retry_after: None,
+            });
+            assert!(matches!(
+                listed(&h, Level::ZERO),
+                Err(StoreError::Denied {
+                    why: Denied::Credentials,
+                    ..
+                })
+            ));
+            assert_eq!(
+                count(&h.wire, Shape::List),
+                1,
+                "it stops at the first bad answer"
+            );
+        }
+    }
+
     /// Every request goes out with the empty segment unchanged, in both URL styles.
     #[test]
     fn every_request_form_keeps_the_empty_segment_in_its_url() {

@@ -35,9 +35,7 @@ use crate::classify::{
     classify, classify_delete_failures, classify_transport, invalid_data, is_range_past_end,
     transient_other,
 };
-use crate::config::{
-    CREATION_TIME_CONCURRENCY, ConfigError, PartSize, Prefix, READ_CONCURRENCY, S3Config,
-};
+use crate::config::{CREATION_TIME_CONCURRENCY, ConfigError, PartSize, READ_CONCURRENCY, S3Config};
 use crate::credentials::S3Credentials;
 use crate::lanes::{self, Lanes};
 use crate::orphans::Orphans;
@@ -50,8 +48,10 @@ use crate::upload::S3Upload;
 #[cfg(feature = "ureq")]
 use crate::ureq_transport::UreqTransport;
 
+mod root;
 mod stream;
 
+use root::Root;
 use stream::{Ahead, S3Stream};
 
 /// What the created-at times read so far found, for the event layer (this crate emits no
@@ -102,7 +102,8 @@ pub(crate) struct Inner<T> {
     pub(crate) concurrency: NonZeroUsize,
     /// Bytes of a part one tally covers and one second read asks for (`again.rs`).
     pub(crate) cell: u64,
-    prefix: Prefix,
+    /// Where keys start; a bare bucket's layout is settled by the first request (`root.rs`).
+    root: Mutex<Root>,
     deadline: Duration,
     stats: Mutex<ListStats>,
     writes: Mutex<WriteStats>,
@@ -267,7 +268,7 @@ impl<T: Transport> S3Store<T> {
                 part_size: config.part_size(),
                 concurrency: config.concurrency(),
                 cell: config.cell(),
-                prefix: config.prefix().clone(),
+                root: Mutex::new(Root::new(config.prefix().clone())),
                 deadline: config.deadline(),
                 stats: Mutex::new(ListStats::default()),
                 writes: Mutex::new(WriteStats::default()),
@@ -478,10 +479,6 @@ impl<T> Inner<T> {
 }
 
 impl<T: Transport> Inner<T> {
-    pub(crate) fn prefix(&self) -> &Prefix {
-        &self.prefix
-    }
-
     pub(crate) fn now(&self) -> Timestamp {
         self.clock.now()
     }
@@ -511,6 +508,7 @@ impl<T: Transport> Inner<T> {
         op: StoreOp,
         build: impl FnOnce(&RequestBuilder, Timestamp) -> Result<R, RequestError>,
     ) -> Result<R, StoreError> {
+        self.settle(op)?;
         let now = self.now();
         let builder = self.signer.builder(op, now)?;
         build(&builder, now).map_err(|err| request_error(op, err))
