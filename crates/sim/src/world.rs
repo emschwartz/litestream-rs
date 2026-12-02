@@ -1617,8 +1617,10 @@ impl World {
     /// The first [`Violation`].
     pub fn check(&self, retention: Option<Windows>) -> Result<Checked, Violation> {
         let exempt = self.deletable()?;
+        let repaired_unheard = self.repaired_unheard();
         let damaged = self.remote_faults.damaged();
         let ground = Ground {
+            repaired_unheard: &repaired_unheard,
             staging: Some(&self.staging_recorder),
             retention,
             exempt: &exempt,
@@ -1645,7 +1647,20 @@ impl World {
     /// # Errors
     /// The first [`Violation`].
     pub fn check_deletes(&self, retention: Windows) -> Result<DeletesJudged, Violation> {
-        deletes(self.remote_recorder.events(), retention, &self.deletable()?)
+        let mut exempt = self.deletable()?;
+        exempt.extend(self.repaired_unheard());
+        deletes(self.remote_recorder.events(), retention, &exempt)
+    }
+
+    /// The keys whose delete may be a repair the engine could not announce, because its answer
+    /// was lost or a crash cut it off: deleted alone with no answer, and read wrong at least
+    /// twice (the evidence a repair needs). Passed to the deletes' judge only.
+    fn repaired_unheard(&self) -> Vec<FileKey> {
+        let dealt = self.remote_faults.dealt();
+        let flipped = self.remote_faults.flipped();
+        let mut keys = self.remote_recorder.unanswered();
+        keys.retain(|key| seen_bad(key, &dealt, &flipped));
+        keys
     }
 
     /// The keys the engine may delete whatever retention keeps: those whose commit the store
@@ -1656,8 +1671,7 @@ impl World {
         let dealt = self.remote_faults.dealt();
         let flipped = self.remote_faults.flipped();
         for key in &self.repaired {
-            let bad_reads = flipped.iter().filter(|seen| *seen == key).count();
-            if !dealt.contains(key) && bad_reads < 2 {
+            if !seen_bad(key, &dealt, &flipped) {
                 return Err(Violation::DeletedOnOneRead {
                     key: key.to_string(),
                 });
@@ -1666,6 +1680,12 @@ impl World {
         exempt.extend(&self.repaired);
         Ok(exempt)
     }
+}
+
+/// Whether a repair of `key` has the evidence it needs: the store damaged the object, or two
+/// reads of it came back wrong.
+fn seen_bad(key: &FileKey, dealt: &[FileKey], flipped: &[FileKey]) -> bool {
+    dealt.contains(key) || flipped.iter().filter(|seen| *seen == key).count() >= 2
 }
 
 mod in_tick;

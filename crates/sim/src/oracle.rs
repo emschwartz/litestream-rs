@@ -939,6 +939,9 @@ pub struct Ground<'a> {
     /// Keys the engine may delete whatever their age: commits the store
     /// reported failed or wrong.
     pub exempt: &'a [FileKey],
+    /// Keys the engine may have deleted as a repair it could not announce: the deletes' judge
+    /// excuses these too, and no other check does.
+    pub repaired_unheard: &'a [FileKey],
     /// Transactions taken from the replica for good from outside (a bucket
     /// rollback): a gap over one of them is the loss, not a bug.
     pub lost: &'a BTreeSet<Txid>,
@@ -962,6 +965,7 @@ impl Default for Ground<'_> {
             staging: None,
             retention: None,
             exempt: &[],
+            repaired_unheard: &[],
             lost: &NONE_LOST,
             taint: None,
             damaged: &[],
@@ -1052,7 +1056,8 @@ pub fn check_with(
         out.stamps = as_of::stamps(recorder, staging, span)?;
     }
     if let Some(windows) = ground.retention {
-        out.deletes = retention::deletes(recorder.events(), windows, ground.exempt)?;
+        let exempt = [ground.exempt, ground.repaired_unheard].concat();
+        out.deletes = retention::deletes(recorder.events(), windows, &exempt)?;
     }
     judge.all(latest, &mut out)?;
     judge.paths(latest, &mut out)?;

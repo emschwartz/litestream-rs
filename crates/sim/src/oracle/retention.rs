@@ -25,8 +25,12 @@
 //! this allows.
 //!
 //! The engine also deletes a file it put and could not trust (the store
-//! reported the commit failed or the bytes wrong); such keys are passed in
-//! and exempt.
+//! reported the commit failed or the bytes wrong), and a file it repaired;
+//! such keys are passed in and exempt. A repair is known by the event that
+//! announces it, or, when the delete's answer was lost, by a delete of that
+//! key alone with no answer after two bad reads of it
+//! (`World::repaired_unheard`). A lost retention delete of one key with two
+//! bad reads is excused too: the two cannot be told apart from outside.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
