@@ -50,6 +50,16 @@ use crate::transport::Transport;
 /// Pages of a level folder (a thousand keys each) a look reads before it gives up.
 const LOOK_PAGES: usize = 4;
 
+/// What reading a level folder found.
+enum Folder {
+    /// An LTX file.
+    Holds,
+    /// Every page read, none holds one.
+    Empty,
+    /// More pages than a look reads.
+    Undecided,
+}
+
 /// What the store knows of where its keys start.
 pub(crate) enum Root {
     /// A path was configured, or the bare bucket's layout has been settled.
@@ -125,25 +135,34 @@ impl<T: Transport> Inner<T> {
     /// that is undecided, which is an error and never "empty".
     fn scan_levels(&self, op: StoreOp, root: &Prefix) -> Result<bool, StoreError> {
         for level in Level::ALL {
-            let mut token: Option<String> = None;
-            for _ in 0..LOOK_PAGES {
-                let page = self.level_page(op, root, level, token.as_deref())?;
-                if !page.files.is_empty() {
-                    return Ok(true);
+            match self.read_folder(op, root, level)? {
+                Folder::Holds => return Ok(true),
+                Folder::Empty => {}
+                Folder::Undecided => {
+                    return Err(StoreError::Corrupt {
+                        key: None,
+                        cause: CorruptCause::UndecidedRoot,
+                    });
                 }
-                match page.next_token {
-                    Some(next) => token = Some(next),
-                    None => break,
-                }
-            }
-            if token.is_some() {
-                return Err(StoreError::Corrupt {
-                    key: None,
-                    cause: CorruptCause::UndecidedRoot,
-                });
             }
         }
         Ok(false)
+    }
+
+    /// Reads one level folder's pages: `Empty` only when its last page said there is no more.
+    fn read_folder(&self, op: StoreOp, root: &Prefix, level: Level) -> Result<Folder, StoreError> {
+        let mut token: Option<String> = None;
+        for _ in 0..LOOK_PAGES {
+            let page = self.level_page(op, root, level, token.as_deref())?;
+            if !page.files.is_empty() {
+                return Ok(Folder::Holds);
+            }
+            match page.next_token {
+                Some(next) => token = Some(next),
+                None => return Ok(Folder::Empty),
+            }
+        }
+        Ok(Folder::Undecided)
     }
 
     /// One page of a level folder under `root`, built without `settle`.

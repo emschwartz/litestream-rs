@@ -340,6 +340,26 @@ mod cases {
             }
         }
 
+        /// A folder of strays that a look reads to its end is empty, whether it took one page or
+        /// all it reads; the look goes on to the next level and settles on `/0000/`.
+        #[test]
+        fn a_folder_of_strays_read_to_its_end_is_empty() {
+            for strays in [1001, 2000, 4000] {
+                let h = bare();
+                for i in 0..strays {
+                    stray(&h, &format!("0000/!{i:05}"));
+                }
+                write_all(&h, &key(0, 1, 1), b"a");
+                assert!(
+                    h.wire
+                        .inner()
+                        .keys()
+                        .contains(&format!("/0000/{}", name(&key(0, 1, 1)))),
+                    "{strays}"
+                );
+            }
+        }
+
         /// A folder fuller of strays than a look reads cannot be decided: an error, never empty.
         #[test]
         fn a_folder_too_full_of_strays_is_an_error_and_nothing_is_written() {
