@@ -233,3 +233,58 @@ fn a_late_part_is_judged_by_when_it_was_sent() {
         }
     }
 }
+
+/// Retention's deletes of level-0 files, level-1 files and snapshots arrive a second time, after
+/// many more commits, compactions and snapshots. The engine wrote none of those keys again, so
+/// they remove nothing.
+#[test]
+fn a_retention_delete_that_lands_late_removes_nothing() {
+    let ladder =
+        crate::ladder::Ladder::new(vec![2_000, 10_000], 40_000, 40_000, Some(5_000), 1_000);
+    let mut runner = s3_runner(Opts {
+        ladder: Some(ladder.unwrap()),
+        ..Opts::default()
+    });
+    let on = lsr_store_s3::Shape::DeleteObjects;
+    let taken = |runner: &Runner| -> Vec<Vec<lsr_core::FileKey>> {
+        let events = runner.w.remote_recorder.events();
+        let deletes = events.into_iter().filter_map(|event| match event {
+            crate::store::RecorderEvent::Delete { keys, .. } => Some(keys),
+            crate::store::RecorderEvent::Put { .. } => None,
+        });
+        deletes.collect()
+    };
+    // Each delete the bucket takes follows one that is still on its way.
+    for _ in 0..25 {
+        apply_all(&mut runner, &[commit_op()]);
+        for _ in 0..30 {
+            if wire(&runner).pending() == 0 && taken(&runner).len() >= wire(&runner).late() {
+                wire(&runner).push(lsr_store_s3::Fault::LandsLate { on });
+            }
+            apply_all(&mut runner, &[Op::ClockJump(1_000), Op::Tick]);
+        }
+    }
+    let late = wire(&runner).late();
+    assert!(
+        late >= taken(&runner).len(),
+        "a delete went with no late copy"
+    );
+    assert!(late > 5, "only {late} deletes to land");
+    let held = |runner: &Runner| -> Vec<_> {
+        let stored = runner.w.remote_raw.stored();
+        stored.iter().map(|info| (info.key, info.size)).collect()
+    };
+    let before = held(&runner);
+    for level in [0, 1, 9] {
+        let named = taken(&runner).concat();
+        assert!(
+            named.iter().any(|key| key.level().get() == level),
+            "no delete at level {level}"
+        );
+    }
+    for _ in 0..late {
+        assert!(runner.land_late(0).unwrap());
+    }
+    assert_eq!(before, held(&runner));
+    apply_all(&mut runner, &[Op::Restore]);
+}
