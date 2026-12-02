@@ -179,6 +179,168 @@ mod cases {
         assert_eq!(h.wire.inner().open_uploads(), 2, "the foreign uploads stay");
     }
 
+    /// Where the bare bucket's keys start, from what is already in it (docs/decisions/D376.md).
+    mod layout {
+        use super::*;
+        use lsr_core::{CorruptCause, Denied, StoreError};
+        use lsr_store_s3::Fault;
+
+        /// An object of the replica under `dir` (`"/"` or `""`), written behind the store's back.
+        fn plant(h: &FakeHarness, dir: &str, k: &FileKey) {
+            let object = format!("{dir}{:04x}/{}", k.level().get(), name(k));
+            h.wire.inner().put_raw(&object, b"old".to_vec(), &[]);
+        }
+
+        fn listed(h: &FakeHarness, level: Level) -> Result<usize, StoreError> {
+            block_on(h.store.list(level, None, PageLimit::MAX)).map(|l| l.files.len())
+        }
+
+        fn denied_list() -> Fault {
+            Fault::Status {
+                on: Shape::List,
+                status: 403,
+                code: Some("AccessDenied"),
+                retry_after: None,
+            }
+        }
+
+        #[test]
+        fn a_replica_under_0000_is_read_and_continued_where_it_is() {
+            let h = bare();
+            plant(&h, "", &key(0, 1, 1));
+            assert_eq!(listed(&h, Level::ZERO), Ok(1));
+            write_all(&h, &key(0, 2, 2), b"new");
+            assert_eq!(
+                h.wire.inner().keys(),
+                [
+                    format!("0000/{}", name(&key(0, 1, 1))),
+                    format!("0000/{}", name(&key(0, 2, 2))),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_replica_under_slash_0000_stays_there() {
+            let h = bare();
+            plant(&h, "/", &key(0, 1, 1));
+            assert_eq!(listed(&h, Level::ZERO), Ok(1));
+            write_all(&h, &key(0, 2, 2), b"new");
+            assert!(
+                h.wire
+                    .inner()
+                    .keys()
+                    .iter()
+                    .all(|k| k.starts_with("/0000/"))
+            );
+        }
+
+        #[test]
+        fn an_empty_bucket_gets_slash_0000_after_one_look_at_each_layout() {
+            let h = bare();
+            write_all(&h, &key(0, 1, 1), b"a");
+            write_all(&h, &key(0, 2, 2), b"b");
+            assert_eq!(listed(&h, Level::ZERO), Ok(2));
+            assert!(
+                h.wire
+                    .inner()
+                    .keys()
+                    .iter()
+                    .all(|k| k.starts_with("/0000/"))
+            );
+            // Two probes at the first request, none after it; the listing above is the third.
+            assert_eq!(count(&h.wire, Shape::List), 3);
+        }
+
+        #[test]
+        fn both_layouts_are_refused_for_every_request_and_nothing_is_written() {
+            let h = bare();
+            plant(&h, "", &key(0, 1, 1));
+            plant(&h, "/", &key(0, 1, 1));
+            let refused = Err(StoreError::Corrupt {
+                key: None,
+                cause: CorruptCause::BothRoots,
+            });
+            assert_eq!(listed(&h, Level::ZERO), refused);
+            let read = block_on(h.store.read(&key(0, 1, 1), 0, ReadLen::new(3).unwrap()));
+            assert_eq!(read, Err(refused.clone().unwrap_err()));
+            assert_eq!(count(&h.wire, Shape::Put), 0);
+            assert_eq!(h.wire.inner().keys().len(), 2);
+        }
+
+        /// A name that starts like a level directory, or a level no replica uses, does not hide a
+        /// replica behind it from the one-key look.
+        #[test]
+        fn a_stray_name_before_the_levels_does_not_hide_a_replica() {
+            let h = bare();
+            h.wire.inner().put_raw("000-notes.txt", b"x".to_vec(), &[]);
+            plant(&h, "", &key(1, 1, 4));
+            assert_eq!(listed(&h, Level::new(1).unwrap()), Ok(1));
+            write_all(&h, &key(0, 5, 5), b"new");
+            assert!(
+                h.wire
+                    .inner()
+                    .keys()
+                    .contains(&format!("0000/{}", name(&key(0, 5, 5))))
+            );
+        }
+
+        #[test]
+        fn a_layout_the_credentials_may_not_list_is_left_out() {
+            let h = bare();
+            h.wire.push(denied_list());
+            write_all(&h, &key(0, 1, 1), b"a");
+            assert_eq!(
+                h.wire.inner().keys(),
+                [format!("0000/{}", name(&key(0, 1, 1)))]
+            );
+
+            let h = bare();
+            h.wire.push(Fault::Pass { on: Shape::List });
+            h.wire.push(denied_list());
+            write_all(&h, &key(0, 1, 1), b"a");
+            assert!(
+                h.wire
+                    .inner()
+                    .keys()
+                    .iter()
+                    .all(|k| k.starts_with("/0000/"))
+            );
+        }
+
+        #[test]
+        fn no_layout_listable_is_denied_and_a_bad_signature_is_not_skipped() {
+            let h = bare();
+            h.wire.push(denied_list());
+            h.wire.push(denied_list());
+            assert_eq!(
+                listed(&h, Level::ZERO),
+                Err(StoreError::Denied {
+                    op: lsr_core::StoreOp::List,
+                    why: Denied::Permission
+                })
+            );
+            let h = bare();
+            h.wire.push(Fault::Status {
+                on: Shape::List,
+                status: 403,
+                code: Some("SignatureDoesNotMatch"),
+                retry_after: None,
+            });
+            assert!(matches!(
+                listed(&h, Level::ZERO),
+                Err(StoreError::Denied {
+                    why: Denied::Credentials,
+                    ..
+                })
+            ));
+            assert_eq!(
+                count(&h.wire, Shape::List),
+                1,
+                "it stops at the first bad answer"
+            );
+        }
+    }
+
     /// Every request goes out with the empty segment unchanged, in both URL styles.
     #[test]
     fn every_request_form_keeps_the_empty_segment_in_its_url() {

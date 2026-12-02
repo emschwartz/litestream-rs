@@ -108,7 +108,7 @@ impl<T: Transport> Inner<T> {
             let response = self.call(op, |b, now| b.list_uploads(now, at))?;
             classify(op, None, None, &response)?;
             let page =
-                parse_uploads(&response, self.prefix()).map_err(|err| err.into_store(op, None))?;
+                parse_uploads(&response, &self.prefix()).map_err(|err| err.into_store(op, None))?;
             for (key, id) in &page.ours {
                 self.within_budget(op, start)?;
                 self.abort_upload(key, id)?;

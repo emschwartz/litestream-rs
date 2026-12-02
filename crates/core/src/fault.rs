@@ -981,7 +981,8 @@ impl Fault {
                 CorruptCause::ChecksumMismatch { .. } => Self::UploadChecksumMismatch,
                 CorruptCause::NotARegularFile
                 | CorruptCause::TimestampOutOfRange
-                | CorruptCause::BadCreatedAt => Self::RemoteCorrupt,
+                | CorruptCause::BadCreatedAt
+                | CorruptCause::BothRoots => Self::RemoteCorrupt,
             },
         }
     }
@@ -1015,7 +1016,8 @@ impl Fault {
                 }
                 CorruptCause::NotARegularFile
                 | CorruptCause::TimestampOutOfRange
-                | CorruptCause::BadCreatedAt => Self::StagedLost,
+                | CorruptCause::BadCreatedAt
+                | CorruptCause::BothRoots => Self::StagedLost,
             },
         }
     }

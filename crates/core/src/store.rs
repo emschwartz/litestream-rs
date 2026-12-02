@@ -256,6 +256,11 @@ pub enum CorruptCause {
     /// The `litestream-timestamp` metadata is present but does not parse.
     #[error("unparseable timestamp metadata")]
     BadCreatedAt,
+    /// An S3 bucket used whole holds a replica under `0000/` and another under `/0000/`. Either
+    /// layout alone is read and written where it is; with both, no write can be known to
+    /// extend the right one, so nothing is read or written until a person removes one.
+    #[error("the bucket holds a replica under both 0000/ and /0000/")]
+    BothRoots,
 }
 
 /// A multipart part number: 1 to 10000, S3's part cap.

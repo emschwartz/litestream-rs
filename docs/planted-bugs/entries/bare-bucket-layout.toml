@@ -1,0 +1,9 @@
+name = "bare-bucket-layout"
+fix = "claude/bare-bucket"
+package = "lsr-store-s3"
+tests = [
+    "a_replica_under_0000_is_read_and_continued_where_it_is",
+    "both_layouts_are_refused_for_every_request_and_nothing_is_written",
+    "a_stray_name_before_the_levels_does_not_hide_a_replica",
+    "a_layout_the_credentials_may_not_list_is_left_out",
+]

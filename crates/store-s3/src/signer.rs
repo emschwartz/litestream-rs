@@ -16,7 +16,7 @@ use lsr_core::{Denied, StoreError, StoreOp};
 use lsr_ltx::Timestamp;
 
 use crate::chain::CredentialError;
-use crate::config::{ConfigError, S3Config};
+use crate::config::{ConfigError, Prefix, S3Config};
 use crate::request::RequestBuilder;
 use crate::source::{CredentialSource, Expiring};
 
@@ -42,6 +42,12 @@ impl Signer {
             state: Mutex::new(State { builder, current }),
             source,
         })
+    }
+
+    /// Builds every request from now on under `prefix`, the bare bucket's settled layout.
+    pub(crate) fn settle(&self, prefix: Prefix) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.builder = Arc::new(state.builder.with_prefix(prefix));
     }
 
     /// The builder to sign a request made at `now` with.

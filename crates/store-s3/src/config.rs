@@ -29,7 +29,9 @@ pub enum ConfigError {
     /// The prefix has a leading or trailing slash, an empty segment, a `.` or `..` segment or a
     /// control character. The `url` type cannot carry a dot segment: it and the HTTP clients built on it
     /// drop it, so the request would name another object than the key says.
-    #[error("the replica prefix is not a clean path")]
+    #[error(
+        "the replica prefix is not a clean path: a leading or trailing slash, an empty segment, a `.` or `..` segment (Go's `./` folder cannot be requested here) or a control character"
+    )]
     BadPrefix,
     /// The part size is below S3's 5 MiB minimum.
     #[error("part size {bytes} is below the 5 MiB minimum")]
@@ -237,15 +239,22 @@ impl Region {
 /// The empty prefix is Go's too: its keys are `c.Path + "/" + "0000/<file>"`, so with no
 /// path they start with a slash (`/0000/<file>.ltx`) and the object URL has an empty first
 /// segment (`/bucket//0000/<file>.ltx`). Nothing may normalise that slash away.
+///
+/// A bucket used whole has a second layout, [`Prefix::clean_root`], that no request is configured
+/// for: the store settles which of the two a bucket has by looking (docs/decisions/D376.md).
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Prefix(String);
+pub struct Prefix {
+    path: String,
+    /// Only with an empty `path`: keys start at `0000/`, with no slash before it.
+    clean_root: bool,
+}
 
 impl Prefix {
     /// # Errors
     /// [`ConfigError::BadPrefix`] for a path that is not clean; `""` is the bare bucket.
     pub fn new(text: &str) -> Result<Self, ConfigError> {
         if text.is_empty() {
-            return Ok(Self(String::new()));
+            return Ok(Self::default_root());
         }
         let clean = !text.starts_with('/')
             && !text.ends_with('/')
@@ -253,16 +262,50 @@ impl Prefix {
             && !text.split('/').any(|segment| matches!(segment, "." | ".."))
             && !text.chars().any(char::is_control);
         if clean {
-            Ok(Self(text.to_owned()))
+            Ok(Self {
+                path: text.to_owned(),
+                clean_root: false,
+            })
         } else {
             Err(ConfigError::BadPrefix)
         }
     }
 
-    /// The prefix, without a trailing slash; empty for the bare bucket.
+    /// The bare bucket as Go's releases name it: keys start `/0000/`.
+    pub(crate) const fn default_root() -> Self {
+        Self {
+            path: String::new(),
+            clean_root: false,
+        }
+    }
+
+    /// The bare bucket as unreleased Go names it: keys start `0000/`.
+    pub(crate) const fn clean_root() -> Self {
+        Self {
+            path: String::new(),
+            clean_root: true,
+        }
+    }
+
+    /// Whether this is the bare bucket, in either layout.
+    pub(crate) fn is_bare(&self) -> bool {
+        self.path.is_empty()
+    }
+
+    /// The prefix, without a trailing slash; empty for the bare bucket in either layout.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.path
+    }
+
+    /// What every level directory's name follows: `<path>/`, `/` for the bare bucket and
+    /// nothing for its clean root.
+    pub(crate) fn dir(&self) -> String {
+        if self.clean_root {
+            String::new()
+        } else {
+            format!("{}/", self.path)
+        }
     }
 }
 
@@ -558,16 +601,16 @@ mod tests {
 
     #[test]
     fn prefix_accepts_empty_and_refuses_unclean_paths() {
-        assert_eq!(Prefix::new("").map(|p| p.0), Ok(String::new()));
+        assert_eq!(Prefix::new("").map(|p| p.path), Ok(String::new()));
         for bad in [
             "/", "a/", "/a", "a//b", "a\nb", ".", "..", "a/./b", "a/..", "./a",
         ] {
             assert_eq!(Prefix::new(bad), Err(ConfigError::BadPrefix), "{bad:?}");
         }
-        assert_eq!(Prefix::new("a").map(|p| p.0), Ok("a".to_owned()));
-        assert_eq!(Prefix::new("a/b").map(|p| p.0), Ok("a/b".to_owned()));
+        assert_eq!(Prefix::new("a").map(|p| p.path), Ok("a".to_owned()));
+        assert_eq!(Prefix::new("a/b").map(|p| p.path), Ok("a/b".to_owned()));
         assert_eq!(
-            Prefix::new("a.b/..c/d.").map(|p| p.0),
+            Prefix::new("a.b/..c/d.").map(|p| p.path),
             Ok("a.b/..c/d.".to_owned())
         );
     }
