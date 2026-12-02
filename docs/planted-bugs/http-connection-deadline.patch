@@ -1,0 +1,17 @@
+diff --git a/crates/sidecar/src/http.rs b/crates/sidecar/src/http.rs
+index a6c475f46..9406d6337 100644
+--- a/crates/sidecar/src/http.rs
++++ b/crates/sidecar/src/http.rs
+@@ -231,10 +231,8 @@ impl<'a> Deadline<'a> {
+     /// that reads earlier than the start has stepped back: the connection ends rather than
+     /// gain the time of the step, and no wait exceeds [`DEADLINE`].
+     fn arm(&self, stream: &TcpStream) -> bool {
+-        let now = self.clock.now();
+-        let left = DEADLINE.saturating_sub(now.saturating_duration_since(self.start));
+-        now >= self.start
+-            && !left.is_zero()
++        let left = DEADLINE;
++        !left.is_zero()
+             && stream.set_read_timeout(Some(left)).is_ok()
+             && stream.set_write_timeout(Some(left)).is_ok()
+     }
