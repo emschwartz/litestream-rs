@@ -1,22 +1,22 @@
 diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
-index 29d855c21..34780d400 100644
+index d2c7e559a..8d8debe20 100644
 --- a/crates/core/src/compact.rs
 +++ b/crates/core/src/compact.rs
-@@ -383,7 +383,7 @@ struct Reader {
- 
- impl Reader {
+@@ -423,7 +423,7 @@ impl Reader {
+     /// Nothing is read yet: a store with a file to hold has it open, and one that bills by
+     /// request makes its request at the first step.
      async fn new<S: Role>(source: &S, key: FileKey, chunk: ReadLen) -> Result<Self, CompactError> {
 -        let held = source.hold_stream(key, 0).await;
 +        let held = source.hold_stream(key, 0).await.map(|_| None);
          let store_fault = S::compact_input;
          Ok(Self {
              read: LtxRead::new(key, chunk),
-@@ -414,7 +414,7 @@ impl Reader {
+@@ -455,7 +455,7 @@ impl Reader {
          let before = self.read.bytes_read();
          let stream: &mut (dyn ReadStream + '_) = match self.held.as_mut() {
              Some(held) => &mut **held,
 -            None => &mut **slot.get_or_insert_with(|| source.read_stream(self.read.key(), before)),
 +            None => &mut **slot.insert(source.read_stream(self.read.key(), before)),
          };
+         let until = before.saturating_add(read_until.saturating_sub(*bytes_read));
          let next = self
-             .read

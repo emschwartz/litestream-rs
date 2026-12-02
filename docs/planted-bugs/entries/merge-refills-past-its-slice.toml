@@ -1,0 +1,10 @@
+# A merge refills every input that runs out of bytes, though the slice's are read, so a round of
+# refills reads a window of each input past the slice.
+name = "merge-refills-past-its-slice"
+fix = "claude/merge-bound"
+package = "lsr-core"
+tests = [
+    "compact::tests::no_tick_of_a_merge_reads_more_than_its_slice_and_one_window",
+    "compact::tests::a_slice_ends_inside_an_index_longer_than_it",
+]
+unaided_miss = "TBD"
