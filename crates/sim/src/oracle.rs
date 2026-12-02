@@ -23,7 +23,8 @@
 //!   around each created-at time get the contract's answer and are never
 //!   newer than the instant (`as_of`);
 //! - with retention windows, no delete removed a file younger than its
-//!   window (`retention`);
+//!   window, or a file at a level 1 to 8 that a promised restore may read
+//!   (`retention`);
 //! - after every tick, each level-0 file the replica took is bytes an engine
 //!   staged (`witness`);
 //! - after every tick, no second read of a staged file gave a store bytes the first read
@@ -412,6 +413,16 @@ pub enum Violation {
         /// The latest time the engine had been told when it deleted it.
         latest: Timestamp,
     },
+    /// A file at a level 1 to 8 was deleted that restores still promised may read.
+    #[error(
+        "{key:?} was deleted, but only transactions up to {unpromised:?} are past every promised restore"
+    )]
+    RetentionCutsRestores {
+        /// The file.
+        key: FileKey,
+        /// The end of the last snapshot before the oldest kept one, if any.
+        unpromised: Option<u64>,
+    },
     /// The history judge (`lsr-history`), which reads only restored content and the commit
     /// log, does not accept a restore.
     #[error("history judge: {0}")]
@@ -674,8 +685,8 @@ pub struct Checked {
     /// Replica files whose created-at time was judged against the staging
     /// recorder.
     pub stamps: u32,
-    /// Deleted keys judged against their retention window.
-    pub deletes: u32,
+    /// Deleted keys judged against what retention must keep.
+    pub deletes: retention::DeletesJudged,
     /// Restores refused over a gap that a bucket rollback left.
     pub lost: u32,
     /// Restores that stopped on a file the store damaged.
@@ -703,7 +714,8 @@ impl Checked {
         reach.add("check.asof.refused", u64::from(self.as_of_refused));
         reach.add("check.asof.fallback", u64::from(self.as_of_fallback));
         reach.add("check.stamps", u64::from(self.stamps));
-        reach.add("check.deletes", u64::from(self.deletes));
+        reach.add("check.deletes", u64::from(self.deletes.aged));
+        reach.add("check.deletes.compacted", u64::from(self.deletes.compacted));
         reach.add("check.lost", u64::from(self.lost));
         reach.add("check.damaged", u64::from(self.damaged));
         reach.add("check.paths.chains", u64::from(self.chains));
@@ -1040,7 +1052,7 @@ pub fn check_with(
         out.stamps = as_of::stamps(recorder, staging, span)?;
     }
     if let Some(windows) = ground.retention {
-        out.deletes = retention::deletes(recorder, windows, ground.exempt)?;
+        out.deletes = retention::deletes(recorder.events(), windows, ground.exempt)?;
     }
     judge.all(latest, &mut out)?;
     judge.paths(latest, &mut out)?;
