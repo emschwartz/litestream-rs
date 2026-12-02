@@ -85,6 +85,11 @@ fn failure_prints_replay_line() {
         lines.next(),
         Some("replay: just sim-replay 0x0000000000000002 118")
     );
+    let told = failure.told("LSR_SIM_LARGE=1 just sim-replay 0x2 118");
+    assert_eq!(
+        told.lines().nth(1),
+        Some("replay: LSR_SIM_LARGE=1 just sim-replay 0x2 118")
+    );
 }
 
 #[test]
