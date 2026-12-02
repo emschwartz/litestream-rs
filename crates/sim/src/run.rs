@@ -1597,7 +1597,7 @@ impl Runner {
 
     /// Ticks until a tick's event is `until`'s ([`Op::Settle`], [`Op::UntilPublished`]), as
     /// many ticks as a drain may take at most.
-    fn settle(&mut self, until: fn(&Event) -> bool) -> Result<(), Violation> {
+    fn settle(&mut self, until: fn(&Self, &Event) -> bool) -> Result<(), Violation> {
         for _ in 0..DRAIN_TICKS {
             let spins = self.report.spins;
             let (step, stats) = self.step(None)?;
@@ -1609,7 +1609,9 @@ impl Runner {
                 Step::Degraded(cause) => self.degraded_expected(cause)?,
                 Step::Ran | Step::Drained(_) | Step::Crashed => {}
             }
-            if stats.event.as_ref().is_some_and(until) && self.report.spins == spins {
+            if stats.event.as_ref().is_some_and(|event| until(self, event))
+                && self.report.spins == spins
+            {
                 return Ok(());
             }
         }
@@ -1689,6 +1691,43 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether the engine, after `event`, has sent every staged file, so that a drain asked again
+    /// can end. The engine is idle for a tick while a part of an upload is on its way, and a
+    /// drain asked then runs out of the same grace on the same file. Maintenance that the store
+    /// denies never comes to rest and a drain runs none of it, so its report will do as well.
+    fn drainable(&self, event: &Event) -> bool {
+        match event {
+            Event::Idle
+            | Event::CheckpointDeferred { .. }
+            | Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::StoreDenied(_),
+                ..
+            } => self.nothing_staged_waits(),
+            // Nothing staged can go up until an operator acts, and the drain ends at its deadline.
+            Event::Degraded {
+                task: Task::Sync | Task::Upload,
+                cause: DegradedCause::PageSizeChanged { .. },
+                ..
+            } => true,
+            Event::Booted { .. }
+            | Event::Synced { .. }
+            | Event::Checkpointed { .. }
+            | Event::Uploaded(_)
+            | Event::Sending { .. }
+            | Event::Maintained { .. }
+            | Event::Resnapshot(_)
+            | Event::Clamped(_)
+            | Event::TakeoverWanted(_)
+            | Event::CheckingIdentity { .. }
+            | Event::StagingShort { .. }
+            | Event::Replaced { .. }
+            | Event::Retrying { .. }
+            | Event::WritesHeld { .. }
+            | Event::Degraded { .. } => false,
+        }
+    }
+
     /// Stops the engine and runs it until it says it is drained.
     ///
     /// A task the scenario's fault keeps degraded may outlast the grace: the
@@ -1721,9 +1760,7 @@ impl Runner {
                 // checkpoint deferred, which is as idle as the engine gets until it lets go.
                 Step::Stopped(StopCause::Shutdown) => {
                     self.reboot();
-                    self.settle(|event| {
-                        matches!(event, Event::Idle | Event::CheckpointDeferred { .. })
-                    })?;
+                    self.settle(Self::drainable)?;
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
                 }
@@ -2899,9 +2936,9 @@ impl Runner {
             Op::ClockJump(millis) => self.clock_jump(*millis),
             Op::Pause { read, millis } => self.pause(*read, *millis)?,
             Op::Tick => self.tick()?,
-            Op::Settle => self.settle(|event| matches!(event, Event::Idle))?,
+            Op::Settle => self.settle(|_, event| matches!(event, Event::Idle))?,
             Op::UntilPublished => {
-                self.settle(|event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))))?
+                self.settle(|_, event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))))?
             }
             Op::Shutdown => self.shutdown(false, false)?,
             Op::ShutdownWithSnapshot => self.shutdown(true, false)?,

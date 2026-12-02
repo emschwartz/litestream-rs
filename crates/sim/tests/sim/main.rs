@@ -18,6 +18,7 @@ mod denied_part;
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
+mod drain_backlog;
 mod drain_foreign;
 #[cfg(test)]
 mod dropped_created_at;

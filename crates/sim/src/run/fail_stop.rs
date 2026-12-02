@@ -176,7 +176,7 @@ impl Runner {
     /// Whether every level-0 file in staging ends at or before the replica's newest
     /// transaction: nothing staged waits to be uploaded (a staging put back from an older
     /// backup is behind it). A store that cannot be listed says nothing waits not.
-    fn nothing_staged_waits(&self) -> bool {
+    pub(super) fn nothing_staged_waits(&self) -> bool {
         let staged = match self.w.newest_staged() {
             Ok(staged) => staged.map(|info| info.key.range().max().get()),
             Err(_) => return false,
