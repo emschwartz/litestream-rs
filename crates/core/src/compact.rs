@@ -394,6 +394,18 @@ enum Step {
     Header(Header),
     Page(PageNo),
     End(Verified),
+    /// The slice has read its bytes and the input needs more.
+    Spent,
+}
+
+/// What a merge's inputs hold next.
+enum Merged {
+    /// The lowest page, and the newest input holding it.
+    Page(PageNo, usize),
+    /// Every input ended, verified.
+    End,
+    /// The slice has read its bytes before every input had its next page.
+    Spent,
 }
 
 /// One input's bytes: one stream from the source (a single GET on a store that bills by
@@ -430,11 +442,12 @@ impl Reader {
     }
 
     /// Advances to the next header, page or verified end, copying a page's
-    /// bytes into `page`. Bytes read are added to `bytes_read` as they arrive.
+    /// bytes into `page`. Bytes read are added to `bytes_read` as they arrive; no read begins
+    /// once it holds `read_until`.
     async fn step<'s, S: ObjectStore>(
         &mut self,
         (source, slot): (&'s S, &mut Slot<'s>),
-        bytes_read: &mut u64,
+        (bytes_read, read_until): (&mut u64, u64),
         page: &mut Vec<u8>,
     ) -> Result<Step, CompactError> {
         let before = self.read.bytes_read();
@@ -442,9 +455,10 @@ impl Reader {
             Some(held) => &mut **held,
             None => &mut **slot.get_or_insert_with(|| source.read_stream(self.read.key(), before)),
         };
+        let until = before.saturating_add(read_until.saturating_sub(*bytes_read));
         let next = self
             .read
-            .next(stream, |event| {
+            .next(stream, until, |event| {
                 Ok::<_, Infallible>(match event {
                     Event::Header(header) => Step::Header(header),
                     Event::Page(found) => {
@@ -460,6 +474,7 @@ impl Reader {
         match next {
             Ok(Next::Event(step)) => Ok(step),
             Ok(Next::End(verified)) => Ok(Step::End(verified)),
+            Ok(Next::Stopped) => Ok(Step::Spent),
             Err(ReadFault::Store(err)) => Err(read_fault(err, self.store_fault)),
             Err(ReadFault::Decode(err)) => Err(self.fault(InputFault::Decode(err))),
             Err(ReadFault::Rejected(never)) => match never {},
@@ -495,7 +510,8 @@ impl Input {
     ) -> Result<Self, CompactError> {
         let mut reader = Reader::new(source, key, budget.chunk).await?;
         let mut page = Vec::new();
-        match reader.step((source, slot), bytes_read, &mut page).await? {
+        let read = (bytes_read, u64::MAX);
+        match reader.step((source, slot), read, &mut page).await? {
             Step::Header(header) => Ok(Self {
                 reader,
                 header,
@@ -503,28 +519,30 @@ impl Input {
                 head: None,
                 verified: None,
             }),
-            Step::Page(_) | Step::End(_) => {
+            Step::Page(_) | Step::End(_) | Step::Spent => {
                 Err(reader.fault(InputFault::Decode(DecodeError::Poisoned)))
             }
         }
     }
 
+    /// Whether the input has its next page or its end: not once the slice's bytes are read.
     async fn fill<'s, S: ObjectStore>(
         &mut self,
         read: (&'s S, &mut Slot<'s>),
-        bytes_read: &mut u64,
-    ) -> Result<(), CompactError> {
+        bytes: (&mut u64, u64),
+    ) -> Result<bool, CompactError> {
         if self.head.is_some() || self.verified.is_some() {
-            return Ok(());
+            return Ok(true);
         }
-        match self.reader.step(read, bytes_read, &mut self.page).await? {
+        match self.reader.step(read, bytes, &mut self.page).await? {
+            Step::Spent => return Ok(false),
             Step::Page(pgno) => self.head = Some(pgno),
             Step::End(verified) => self.verified = Some(verified),
             Step::Header(_) => {
                 return Err(self.reader.fault(InputFault::Decode(DecodeError::Poisoned)));
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn held(&self) -> usize {
@@ -628,21 +646,26 @@ impl Merge {
 
     /// The next page to write: the lowest page number any input holds, and the
     /// newest input holding it. Every copy of it is consumed; the winner's
-    /// bytes stay in place until the next call.
+    /// bytes stay in place until the next call. No read begins once `read_until` bytes were
+    /// read in all; an input that has its page keeps it for the next slice.
     async fn next_page<'s, S: ObjectStore>(
         &mut self,
         (source, slots): (&'s S, &mut Slots<'s>),
         buffered_output: usize,
-    ) -> Result<Option<(PageNo, usize)>, CompactError> {
-        let mut bytes_read = self.bytes_read;
+        read_until: u64,
+    ) -> Result<Merged, CompactError> {
+        let mut filled = true;
         let inputs = std::iter::once(&mut self.first).chain(self.rest.iter_mut());
         for (input, slot) in inputs.zip(slots.iter_mut()) {
-            input.fill((source, slot), &mut bytes_read).await?;
+            let bytes = (&mut self.bytes_read, read_until);
+            filled &= input.fill((source, slot), bytes).await?;
         }
-        self.bytes_read = bytes_read;
         self.observe(buffered_output);
+        if !filled {
+            return Ok(Merged::Spent);
+        }
         let Some(pgno) = self.all().filter_map(|input| input.head).min() else {
-            return Ok(None);
+            return Ok(Merged::End);
         };
         let mut winner = 0;
         for (at, input) in self.all_mut().enumerate() {
@@ -651,7 +674,7 @@ impl Merge {
                 input.head = None;
             }
         }
-        Ok(Some((pgno, winner)))
+        Ok(Merged::Page(pgno, winner))
     }
 
     fn page(&self, at: usize) -> &[u8] {
@@ -889,7 +912,7 @@ impl Compacting {
     }
 
     /// Merges and encodes until a flush's worth waits to be handed over, the tail is written,
-    /// or the inputs have been read to `read_until` bytes.
+    /// or an input needs more bytes than the `read_until` this slice reads to.
     async fn fill<'s, S: ObjectStore>(
         &mut self,
         (source, slots): (&'s S, &mut Slots<'s>),
@@ -898,20 +921,21 @@ impl Compacting {
         let flush = self.merge.budget.flush;
         while let Some(encoder) = self.buf.encoder()
             && encoder.writer_mut().len() < flush
-            && self.merge.bytes_read < read_until
         {
             if !self.paged {
-                let Some((pgno, winner)) = self
-                    .merge
-                    .next_page((source, &mut *slots), encoder.writer_mut().len())
-                    .await?
-                else {
-                    self.merge.check_unheld(
-                        self.unchecked_from,
-                        self.header.commit().saturating_add(1),
-                    )?;
-                    self.paged = true;
-                    continue;
+                let buffered = encoder.writer_mut().len();
+                let read = (source, &mut *slots);
+                let (pgno, winner) = match self.merge.next_page(read, buffered, read_until).await? {
+                    Merged::Page(pgno, winner) => (pgno, winner),
+                    Merged::Spent => break,
+                    Merged::End => {
+                        self.merge.check_unheld(
+                            self.unchecked_from,
+                            self.header.commit().saturating_add(1),
+                        )?;
+                        self.paged = true;
+                        continue;
+                    }
                 };
                 if !self.header.pages().contains(pgno) {
                     continue;

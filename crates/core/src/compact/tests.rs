@@ -229,8 +229,12 @@ fn input_fault(err: CompactError) -> (FileKey, InputFault) {
 #[derive(Default)]
 struct Script {
     reads: usize,
+    /// Bytes the reads answered.
+    read_bytes: u64,
     /// Streams opened: one GET each on a store that bills by request.
     streams: usize,
+    /// A stream can be held between slices.
+    holds: bool,
     fail_read: Option<(usize, StoreError)>,
     begins: usize,
     fail_begin: Option<StoreError>,
@@ -305,6 +309,9 @@ impl ObjectStore for Spy {
                 block_on(self.inner.read(at, offset, len))
             }
         };
+        if let Ok(bytes) = &result {
+            script.read_bytes += u64::try_from(bytes.len()).unwrap();
+        }
         std::future::ready(result)
     }
 
@@ -356,6 +363,43 @@ impl ObjectStore for Spy {
             spy: self,
             key,
             offset,
+        })
+    }
+
+    async fn hold_stream(
+        &self,
+        key: FileKey,
+        offset: u64,
+    ) -> Result<Option<Box<dyn ReadStream>>, StoreError> {
+        Ok(self.script().holds.then(|| -> Box<dyn ReadStream> {
+            Box::new(SpyHeld {
+                spy: self.clone(),
+                key,
+                offset,
+                sent: false,
+            })
+        }))
+    }
+}
+
+/// [`Spy`]'s held stream: like S3's, it makes its one request at its first piece.
+struct SpyHeld {
+    spy: Spy,
+    key: FileKey,
+    offset: u64,
+    sent: bool,
+}
+
+impl ReadStream for SpyHeld {
+    fn next(&mut self, len: ReadLen) -> crate::store::BoxFuture<'_, Result<Vec<u8>, StoreError>> {
+        Box::pin(async move {
+            if !self.sent {
+                self.spy.script().streams += 1;
+                self.sent = true;
+            }
+            let bytes = self.spy.read(&self.key, self.offset, len).await?;
+            self.offset += u64::try_from(bytes.len()).unwrap();
+            Ok(bytes)
         })
     }
 }
@@ -1621,4 +1665,119 @@ fn a_compaction_part_way_shows_its_header_and_bytes_sent() {
     assert!(shown.starts_with("Compacting {"), "{shown}");
     assert!(shown.contains("sent: 0"), "{shown}");
     block_on(job.abort());
+}
+
+/// `n` files of `pages` noisy 4 KiB pages each, every one holding the same pages.
+fn same_pages(source: &MemStore, n: u64, pages: u32) -> Vec<FileInfo> {
+    let ps = size(4096);
+    (1..=n)
+        .map(|n| {
+            let mut spec = Spec::plain(4096, pages, n, n, &[]);
+            spec.pages = (1..=pages)
+                .map(|p| (p, noisy(ps, n * 10_000 + u64::from(p))))
+                .collect();
+            put(source, 0, &spec)
+        })
+        .collect()
+}
+
+/// Merges `infos` a slice of `slice` bytes at a time, beginning in the first, as the engine's
+/// ticks do. The bytes each tick read of the source, the output and the streams opened.
+fn bytes_a_tick<S: Role>(
+    source: &S,
+    spy: &Spy,
+    infos: &[FileInfo],
+    slice: u64,
+) -> (Vec<u64>, Vec<u8>) {
+    let dest = Spy::default();
+    let mut read = Vec::new();
+    let mut before = 0;
+    let mut job = block_on(Compacting::begin(
+        source,
+        &dest,
+        &inputs(infos),
+        level(1),
+        WriteMode::Replace,
+    ))
+    .unwrap();
+    loop {
+        let ended = block_on(job.slice(source, slice, true)).unwrap();
+        let now = spy.script().read_bytes;
+        read.push(now - before);
+        before = now;
+        if let Some(trailer) = ended {
+            let done = block_on(job.commit(trailer)).unwrap();
+            assert_eq!(before, infos.iter().map(|i| i.size).sum::<u64>());
+            return (read, read_all(&dest.inner, &done.info().key));
+        }
+        assert!(read.len() < 10_000, "the merge never ends");
+    }
+}
+
+/// A tick of a merge reads at most its slice and the one window that passes it: from the
+/// replica, whose windows are largest, and from staging, at the fan-ins that hold the largest
+/// windows and the most of them. The output and the one request an input are
+/// what a merge run whole makes.
+#[test]
+#[cfg_attr(miri, ignore = "merges 33 MB; native runs measure the bound")]
+fn no_tick_of_a_merge_reads_more_than_its_slice_and_one_window() {
+    for (n, pages) in [(12_u64, 500_u32), (128, 64)] {
+        let spy = Spy::default();
+        spy.script().holds = true;
+        let infos = same_pages(&spy.inner, n, pages);
+        let judge = |staged: bool, slice: u64| {
+            let mut script = spy.script();
+            (script.streams, script.read_bytes) = (0, 0);
+            drop(script);
+            let fan_in = usize::try_from(n).unwrap();
+            let ((read, bytes), window) = if staged {
+                let source = Staging(&spy);
+                let window = Budget::reading::<Staging<'_, Spy>>(fan_in).chunk.get();
+                (bytes_a_tick(&source, &spy, &infos, slice), window)
+            } else {
+                let source = Replica(&spy);
+                let window = Budget::reading::<Replica<'_, Spy>>(fan_in).chunk.get();
+                (bytes_a_tick(&source, &spy, &infos, slice), window)
+            };
+            assert!(
+                read.iter().skip(1).all(|read| *read <= slice + window),
+                "{n} inputs, staged {staged}, slice {slice}: {read:?}"
+            );
+            assert!(read.len() > 1, "the merge spans ticks: {read:?}");
+            assert_eq!(spy.script().streams, fan_in, "one request an input");
+            let whole = Spy::default();
+            let done = compact_infos(&spy, &whole, &infos, 1).unwrap();
+            assert_eq!(bytes, read_all(&whole.inner, &done.info().key));
+        };
+        judge(false, 8 << 20);
+        judge(false, 1 << 20);
+        judge(true, 1 << 20);
+        judge(true, 64 * 1024);
+    }
+}
+
+/// The index at a file's end is read within the slice like its pages are.
+#[test]
+fn a_slice_ends_inside_an_index_longer_than_it() {
+    let spy = Spy::default();
+    spy.script().holds = true;
+    let infos = one_input(&spy.inner, 60_000, false);
+    let (slice, window) = (16 * 1024, 128 * 1024);
+    let (read, _) = bytes_a_tick(&Staging(&spy), &spy, &infos, slice);
+    assert!(
+        read.iter().skip(1).all(|read| *read <= slice + window),
+        "{read:?}"
+    );
+    assert!(read.len() > 2, "the index spans slices: {read:?}");
+}
+
+/// A merge whose inputs fit its first slice ends in it: spreading the opening costs a small
+/// merge no tick.
+#[test]
+fn a_merge_that_fits_one_slice_ends_in_it() {
+    let spy = Spy::default();
+    let infos = four(&spy.inner);
+    let total: u64 = infos.iter().map(|info| info.size).sum();
+    let (read, _) = bytes_a_tick(&Replica(&spy), &spy, &infos, total + 1);
+    assert_eq!(read, [total]);
 }
