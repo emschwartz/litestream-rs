@@ -1053,6 +1053,7 @@ fn read_fault(err: StoreError, store_fault: fn(StoreError) -> CompactError) -> C
         | StoreError::Corrupt { .. }
         | StoreError::CreateOnlyUnsupported { .. }
         | StoreError::ObjectTooLarge { .. }
+        | StoreError::RootRefused { .. }
         | StoreError::Refused { .. }) => store_fault(err),
     }
 }

@@ -67,7 +67,7 @@ pub enum ReplicaProblem {
     /// An `s3://` URL that ends at the bucket, with no slash: Go's path `.`, which litestream-rs
     /// cannot address.
     #[error(
-        "the s3 url ends at the bucket name; add a trailing slash (`s3://bucket/`) to replicate to the top of the bucket. Go Litestream reads a url without the slash as a folder named `.` in the bucket, which litestream-rs does not support"
+        "the s3 url ends at the bucket name. With this url, Go Litestream keeps the replica in a folder named `.` in the bucket, which litestream-rs cannot read or write. If Go used this url, you may have a replica there: keep using Go, or stop Go and move its objects to a named path (`./0000/` to `path/0000/`, and every other level folder the same way) and use `s3://bucket/path`. If there is no replica there, add a slash (`s3://bucket/`) to use the top of the bucket"
     )]
     NoSlashAfterBucket,
     /// The URL carries a user or password; credentials never come from a URL.

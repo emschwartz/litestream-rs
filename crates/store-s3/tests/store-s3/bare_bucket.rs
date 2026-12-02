@@ -182,10 +182,10 @@ mod cases {
     /// Where the bare bucket's keys start, from what is already in it (docs/decisions/D376.md).
     mod layout {
         use super::*;
-        use lsr_core::{CorruptCause, Denied, StoreError};
+        use lsr_core::{Denied, RootLayout, RootRefusal, StoreError};
         use lsr_store_s3::Fault;
 
-        /// An object of the replica under `dir` (`"/"` or `""`), written behind the store's back.
+        /// An object of the replica under `dir` (`"/"`, `""` or `"./"`), written behind the store's back.
         fn plant(h: &FakeHarness, dir: &str, k: &FileKey) {
             let object = format!("{dir}{:04x}/{}", k.level().get(), name(k));
             h.wire.inner().put_raw(&object, b"old".to_vec(), &[]);
@@ -247,24 +247,79 @@ mod cases {
                     .iter()
                     .all(|k| k.starts_with("/0000/"))
             );
-            // Two probes at the first request, none after it; the listing above is the third.
-            assert_eq!(count(&h.wire, Shape::List), 3);
+            // Three looks at the first request, none after it; the listing above is the fourth.
+            assert_eq!(count(&h.wire, Shape::List), 4);
         }
 
+        /// A replica no request can name, alone or beside another, is refused for a listing (a
+        /// start), a read (a restore) and a write, and nothing is written.
         #[test]
-        fn both_layouts_are_refused_for_every_request_and_nothing_is_written() {
+        fn a_replica_under_the_dot_folder_or_two_layouts_is_refused() {
+            for (dirs, why) in [
+                (&["./"][..], RootRefusal::Dot),
+                (&["/", ""], RootRefusal::SlashAndClean),
+                (&["/", "./"], RootRefusal::SlashAndDot),
+                (&["", "./"], RootRefusal::CleanAndDot),
+                (&["/", "", "./"], RootRefusal::All),
+            ] {
+                let h = bare();
+                for dir in dirs {
+                    plant(&h, dir, &key(1, 1, 4));
+                }
+                let before = h.wire.inner().keys();
+                let refused = StoreError::RootRefused { why };
+                assert_eq!(listed(&h, Level::ZERO), Err(refused.clone()));
+                // Exactly the three looks, with nothing after them.
+                assert_eq!(count(&h.wire, Shape::List), 3, "{why:?}");
+                let read = block_on(h.store.read(&key(1, 1, 4), 0, ReadLen::new(3).unwrap()));
+                assert_eq!(read, Err(refused.clone()));
+                let wrote = block_on(async {
+                    let at = Timestamp::from_unix_millis(5);
+                    let mut up = h
+                        .store
+                        .begin_upload(&key(0, 1, 1), at, WriteMode::Replace)
+                        .await?;
+                    up.write(b"new").await?;
+                    up.commit().await
+                });
+                assert_eq!(wrote.unwrap_err(), refused);
+                assert_eq!(count(&h.wire, Shape::Put), 0, "{why:?}");
+                assert_eq!(h.wire.inner().keys(), before, "{why:?}");
+            }
+        }
+
+        /// Only an LTX name counts under `./0000/` too, and a stray there hides no replica.
+        #[test]
+        fn a_stray_under_the_dot_folder_is_no_replica_and_hides_none() {
             let h = bare();
-            plant(&h, "", &key(0, 1, 1));
-            plant(&h, "/", &key(0, 1, 1));
-            let refused = Err(StoreError::Corrupt {
-                key: None,
-                cause: CorruptCause::BothRoots,
-            });
-            assert_eq!(listed(&h, Level::ZERO), refused);
-            let read = block_on(h.store.read(&key(0, 1, 1), 0, ReadLen::new(3).unwrap()));
-            assert_eq!(read, Err(refused.clone().unwrap_err()));
-            assert_eq!(count(&h.wire, Shape::Put), 0);
-            assert_eq!(h.wire.inner().keys().len(), 2);
+            stray(&h, "./0000/!readme.txt");
+            stray(&h, "./notes.txt");
+            write_all(&h, &key(0, 1, 1), b"a");
+            let new = format!("/0000/{}", name(&key(0, 1, 1)));
+            assert!(h.wire.inner().keys().contains(&new));
+            // Three looks, and the ten level folders of the layout with the stray.
+            assert_eq!(count(&h.wire, Shape::List), 13);
+
+            let h = bare();
+            stray(&h, "./0000/!readme.txt");
+            plant(&h, "./", &key(0, 1, 1));
+            let why = RootRefusal::Dot;
+            assert_eq!(
+                listed(&h, Level::ZERO),
+                Err(StoreError::RootRefused { why })
+            );
+        }
+
+        /// A refusal is not remembered: once the folder is gone, the next request goes on.
+        #[test]
+        fn a_refusal_ends_when_the_replica_is_moved_away() {
+            let h = bare();
+            plant(&h, "./", &key(0, 1, 1));
+            listed(&h, Level::ZERO).unwrap_err();
+            h.wire
+                .inner()
+                .delete_raw(&format!("./0000/{}", name(&key(0, 1, 1))));
+            assert_eq!(listed(&h, Level::ZERO), Ok(0));
         }
 
         fn stray(h: &FakeHarness, object: &str) {
@@ -286,8 +341,8 @@ mod cases {
                 ]
             );
             // The clean root's fast look sees a stray and reads the ten level folders, one LIST
-            // each; Go's probe does the same and also looks under `./`, so it sends more.
-            assert_eq!(count(&h.wire, Shape::List), 12);
+            // each, after three looks: what Go's probe sends.
+            assert_eq!(count(&h.wire, Shape::List), 13);
         }
 
         #[test]
@@ -363,16 +418,18 @@ mod cases {
         /// A folder fuller of strays than a look reads cannot be decided: an error, never empty.
         #[test]
         fn a_folder_too_full_of_strays_is_an_error_and_nothing_is_written() {
-            let h = bare();
-            for i in 0..4001 {
-                stray(&h, &format!("0000/!{i:05}"));
+            for layout in [RootLayout::Slash, RootLayout::Clean, RootLayout::Dot] {
+                let h = bare();
+                for i in 0..4001 {
+                    stray(&h, &format!("{layout}!{i:05}"));
+                }
+                let why = RootRefusal::Undecided(layout);
+                assert_eq!(
+                    listed(&h, Level::ZERO),
+                    Err(StoreError::RootRefused { why })
+                );
+                assert_eq!(count(&h.wire, Shape::Put), 0);
             }
-            let undecided = Err(StoreError::Corrupt {
-                key: None,
-                cause: CorruptCause::UndecidedRoot,
-            });
-            assert_eq!(listed(&h, Level::ZERO), undecided);
-            assert_eq!(count(&h.wire, Shape::Put), 0);
         }
 
         /// A name that starts like a level directory, or a level no replica uses, does not hide a
@@ -397,19 +454,22 @@ mod cases {
         /// begin a second beside it. The look is not remembered.
         #[test]
         fn a_layout_the_credentials_may_not_list_is_an_error_and_nothing_is_written() {
-            // The slash layout is looked at first, the clean root second.
-            for (denied_second, replica_under) in [
-                (false, None),
-                (true, None),
-                (false, Some("")),
-                (true, Some("/")),
+            // The slash layout is looked at first, the clean root second, the dot folder third.
+            for (looks_before, replica_under) in [
+                (0, None),
+                (1, None),
+                (2, None),
+                (0, Some("")),
+                (1, Some("/")),
+                (2, Some("/")),
+                (2, Some("")),
             ] {
                 let h = bare();
                 if let Some(dir) = replica_under {
                     plant(&h, dir, &key(0, 1, 1));
                 }
                 let before = h.wire.inner().keys();
-                if denied_second {
+                for _ in 0..looks_before {
                     h.wire.push(Fault::Pass { on: Shape::List });
                 }
                 h.wire.push(denied_list());
@@ -420,7 +480,7 @@ mod cases {
                 assert_eq!(
                     listed(&h, Level::ZERO),
                     denied,
-                    "{denied_second} {replica_under:?}"
+                    "{looks_before} {replica_under:?}"
                 );
                 assert_eq!(count(&h.wire, Shape::Put), 0);
                 assert_eq!(h.wire.inner().keys(), before);

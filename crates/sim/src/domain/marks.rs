@@ -87,6 +87,7 @@ const fn store_class_name(class: StoreClass) -> &'static str {
         StoreClass::Corrupt => "Corrupt",
         StoreClass::Refused => "Refused",
         StoreClass::ObjectTooLarge => "ObjectTooLarge",
+        StoreClass::RootRefused => "RootRefused",
         StoreClass::CreateOnlyUnsupported => "CreateOnlyUnsupported",
     }
 }

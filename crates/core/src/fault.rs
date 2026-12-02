@@ -982,10 +982,11 @@ impl Fault {
                 CorruptCause::ChecksumMismatch { .. } => Self::UploadChecksumMismatch,
                 CorruptCause::NotARegularFile
                 | CorruptCause::TimestampOutOfRange
-                | CorruptCause::BadCreatedAt
-                | CorruptCause::BothRoots
-                | CorruptCause::UndecidedRoot => Self::RemoteCorrupt,
+                | CorruptCause::BadCreatedAt => Self::RemoteCorrupt,
             },
+            // No object is corrupt, but the health status and the stop are the ones operators
+            // already watch for (`docs/decisions/D383.md`).
+            StoreError::RootRefused { .. } => Self::RemoteCorrupt,
         }
     }
 
@@ -1018,10 +1019,10 @@ impl Fault {
                 | CorruptCause::PartCountMismatch { .. } => Self::LocalFsyncFailed,
                 CorruptCause::NotARegularFile
                 | CorruptCause::TimestampOutOfRange
-                | CorruptCause::BadCreatedAt
-                | CorruptCause::BothRoots
-                | CorruptCause::UndecidedRoot => Self::StagedLost,
+                | CorruptCause::BadCreatedAt => Self::StagedLost,
             },
+            // Only a bucket answers this; a staging directory never does.
+            StoreError::RootRefused { .. } => Self::StagedLost,
         }
     }
 

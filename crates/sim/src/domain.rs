@@ -447,6 +447,8 @@ pub enum StoreClass {
     Refused,
     /// [`StoreError::ObjectTooLarge`].
     ObjectTooLarge,
+    /// [`StoreError::RootRefused`].
+    RootRefused,
 }
 
 /// Every store operation, in declaration order ([`store_ordinal`] checks it).
@@ -458,7 +460,7 @@ pub const STORE_OPS: [StoreOp; 4] = [
 ];
 
 /// Every store error class, every denial kind among them ([`store_class`] checks it).
-pub const STORE_CLASSES: [StoreClass; 14] = [
+pub const STORE_CLASSES: [StoreClass; 15] = [
     StoreClass::Transient,
     StoreClass::Throttled,
     StoreClass::Denied(Denied::Credentials),
@@ -473,6 +475,7 @@ pub const STORE_CLASSES: [StoreClass; 14] = [
     StoreClass::CreateOnlyUnsupported,
     StoreClass::Refused,
     StoreClass::ObjectTooLarge,
+    StoreClass::RootRefused,
 ];
 
 /// Both stores.
@@ -509,6 +512,7 @@ pub const fn store_class(err: &StoreError) -> StoreClass {
         StoreError::CreateOnlyUnsupported { .. } => StoreClass::CreateOnlyUnsupported,
         StoreError::Refused { .. } => StoreClass::Refused,
         StoreError::ObjectTooLarge { .. } => StoreClass::ObjectTooLarge,
+        StoreError::RootRefused { .. } => StoreClass::RootRefused,
     }
 }
 
@@ -526,6 +530,7 @@ const NO_CREATE_ONLY_IS_WORLD: &str = "a store without create-only writes is a f
                                        Weights::no_create_only, every create-only commit refused";
 const TOO_LARGE_IS_SIZE: &str = "an object over the store's limit is a fact about its size: only store-s3 \
                              refuses one, at five terabytes, and no simulated file is that big";
+const ROOT_IS_LAYOUT: &str = "where a bucket used whole keeps its replica is a fact about its keys: only store-s3 with no path refuses one, and a simulated replica has a path";
 const NOT_FOUND_NEVER: &str = "neither store reports NotFound here: a listing of nothing is empty, a delete of nothing succeeds";
 
 /// The cell of `op` and `class` on `target`: the staging store against `store-fs`, the replica
@@ -573,6 +578,7 @@ pub const fn store_cell(target: Target, op: StoreOp, class: StoreClass) -> Cell 
             Target::Staging => Cell::Impossible("store-fs has no status codes and refuses nothing"),
         },
         StoreClass::ObjectTooLarge => Cell::Impossible(TOO_LARGE_IS_SIZE),
+        StoreClass::RootRefused => Cell::Impossible(ROOT_IS_LAYOUT),
     }
 }
 
@@ -632,6 +638,7 @@ fn store_error(
         | StoreClass::ScratchExhausted
         | StoreClass::Corrupt
         | StoreClass::ObjectTooLarge
+        | StoreClass::RootRefused
         | StoreClass::CreateOnlyUnsupported => {
             // NotFound, AlreadyExists and Corrupt are never drawn. A scratch exhaustion names a key the
             // engine only reports, never acts on.
@@ -661,6 +668,7 @@ fn placeholder_error(op: StoreOp, class: StoreClass) -> StoreError {
         | StoreClass::AlreadyExists
         | StoreClass::CreateOnlyUnsupported
         | StoreClass::ObjectTooLarge
+        | StoreClass::RootRefused
         | StoreClass::Refused => transient,
     }
 }
@@ -687,6 +695,7 @@ pub const fn refused_before_acting(err: &StoreError) -> bool {
         StoreClass::Denied(_)
         | StoreClass::Refused
         | StoreClass::ObjectTooLarge
+        | StoreClass::RootRefused
         | StoreClass::ScratchExhausted
         | StoreClass::CreateOnlyUnsupported => true,
         StoreClass::Transient
@@ -704,7 +713,9 @@ pub const fn store_stop(target: Target, err: &StoreError) -> Option<StopCause> {
     match (target, store_class(err)) {
         (Target::Remote, StoreClass::Denied(why)) => Some(StopCause::StoreDenied(why)),
         (Target::Remote, StoreClass::Refused) => Some(StopCause::StoreRefused),
-        (Target::Remote, StoreClass::Corrupt) => Some(StopCause::RemoteCorrupt),
+        (Target::Remote, StoreClass::Corrupt | StoreClass::RootRefused) => {
+            Some(StopCause::RemoteCorrupt)
+        }
         (Target::Remote, StoreClass::CreateOnlyUnsupported) => {
             Some(StopCause::ConditionalWritesUnsupported)
         }

@@ -151,6 +151,16 @@ fn every_form(style: UrlStyle) -> Vec<(&'static str, HttpRequest)> {
                 .expect("list"),
         ),
         ("list uploads", b.list_uploads(now, None).expect("uploads")),
+        (
+            "look for a dot folder",
+            b.list_lead(now, "./000", (None, None), PageLimit::ONE)
+                .expect("look"),
+        ),
+        (
+            "scan a dot folder",
+            b.list_lead(now, "./0000/", (None, Some("t")), PageLimit::MAX)
+                .expect("scan"),
+        ),
     ]
 }
 
@@ -182,19 +192,28 @@ pub(crate) fn sent_by(transport: &impl Transport, style: UrlStyle) -> Vec<Arrive
 }
 
 /// What must have arrived for a bare bucket in `style`: the empty segment kept in every
-/// object path, and listings that ask for `/0000/` and `/`.
+/// object path, listings that ask for `/0000/` and `/`, and looks that ask for `./0000/`.
 pub(crate) fn assert_bare_bucket_arrived(arrived: &[Arrived], style: UrlStyle) {
     let object_path = match style {
         UrlStyle::Path => format!("/bucket//0000/{FILE}"),
         UrlStyle::VirtualHost => format!("//0000/{FILE}"),
     };
-    assert_eq!(arrived.len(), 12);
+    assert_eq!(arrived.len(), 14);
     for sent in arrived {
         match sent.form {
             "list a level" | "list after a cursor" | "list next page" => {
                 assert_eq!(sent.param("prefix"), Some("/0000/"), "{sent:?}");
             }
             "list uploads" => assert_eq!(sent.param("prefix"), Some("/"), "{sent:?}"),
+            // The dot is in the query only: the path is the bucket's.
+            "look for a dot folder" => {
+                assert_eq!(sent.param("prefix"), Some("./000"), "{sent:?}");
+                assert_eq!(sent.path, bucket_path(style), "{sent:?}");
+            }
+            "scan a dot folder" => {
+                assert_eq!(sent.param("prefix"), Some("./0000/"), "{sent:?}");
+                assert_eq!(sent.path, bucket_path(style), "{sent:?}");
+            }
             "batch delete" => assert_eq!(sent.path, bucket_path(style), "{sent:?}"),
             _ => assert_eq!(sent.path, object_path, "{style:?} {sent:?}"),
         }

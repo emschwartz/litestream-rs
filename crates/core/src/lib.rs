@@ -145,7 +145,8 @@ pub use source::{
 pub use store::{
     Again, BatchKind, BoxFuture, CorruptCause, Denied, DynUpload, Flight, ListAt, Listing,
     ListingStalled, ObjectStore, Opened, PageLimit, PartNumber, ReadLen, ReadStream, Reread, Rest,
-    SPAN_TO_END, Seeing, Seen, StoreError, StoreOp, Upload, WriteMode, build_listing,
+    RootLayout, RootRefusal, SPAN_TO_END, Seeing, Seen, StoreError, StoreOp, Upload, WriteMode,
+    build_listing,
 };
 pub use sync::{PageFrom, Step, StepEnd, StepFailed, SyncConfig, Synced, clamp, sync_step};
 pub use takeover::{TakeoverRecord, TakeoverRecordError};

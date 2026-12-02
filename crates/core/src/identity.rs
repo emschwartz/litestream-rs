@@ -82,7 +82,7 @@ impl From<Fault> for CheckError {
 /// listing no real store returns is the replica's damage.
 pub(crate) fn restore_fault<R: Role>(err: &RestoreError) -> CheckError {
     match err {
-        RestoreError::Store(StoreError::Corrupt { .. })
+        RestoreError::Store(StoreError::Corrupt { .. } | StoreError::RootRefused { .. })
         | RestoreError::Inventory(
             InventoryError::ConflictingDuplicate { .. } | InventoryError::ListingStalled(_),
         )
@@ -509,6 +509,29 @@ mod tests {
             .unwrap();
         image.reset().unwrap();
         assert!(image.pages.is_empty() && image.kept.is_none());
+    }
+
+    /// A bucket whose layout is refused gives no state to check against, as a corrupt object
+    /// gives none: the check answers, and retrying it would not help.
+    #[test]
+    fn a_refused_root_is_unrestorable_as_a_corrupt_object_is() {
+        use crate::fault::role::Replica;
+        use crate::store::{CorruptCause, RootLayout, RootRefusal};
+        for err in [
+            StoreError::Corrupt {
+                key: None,
+                cause: CorruptCause::NotARegularFile,
+            },
+            StoreError::RootRefused {
+                why: RootRefusal::Dot,
+            },
+            StoreError::RootRefused {
+                why: RootRefusal::Undecided(RootLayout::Clean),
+            },
+        ] {
+            let got = restore_fault::<Replica<'_, crate::mem::MemStore>>(&RestoreError::Store(err));
+            assert_eq!(got, CheckError::Unrestorable);
+        }
     }
 
     /// The bar for reading a database as the replica plus more: three pages on each side, some

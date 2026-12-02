@@ -1350,8 +1350,6 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
             | CorruptCause::NotARegularFile
             | CorruptCause::TimestampOutOfRange
             | CorruptCause::BadCreatedAt => false,
-            CorruptCause::BothRoots => false,
-            CorruptCause::UndecidedRoot => false,
         },
         StoreError::Transient { .. }
         | StoreError::Throttled { .. }
@@ -1361,6 +1359,7 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
         | StoreError::ScratchExhausted { .. }
         | StoreError::CreateOnlyUnsupported { .. }
         | StoreError::ObjectTooLarge { .. }
+        | StoreError::RootRefused { .. }
         | StoreError::Refused { .. } => false,
     }
 }

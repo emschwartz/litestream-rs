@@ -112,9 +112,17 @@ pub fn parse_list(
     prefix: &Prefix,
     level: Level,
 ) -> Result<ListPage, ResponseError> {
+    parse_list_lead(r, &level_prefix(prefix, level), level)
+}
+
+/// [`parse_list`] for a listing of the keys that start with `lead`.
+pub(crate) fn parse_list_lead(
+    r: &HttpResponse,
+    lead: &str,
+    level: Level,
+) -> Result<ListPage, ResponseError> {
     let text = std::str::from_utf8(r.body()).map_err(|_bytes| ResponseError::Malformed)?;
     let parsed = ListObjectsV2::parse_response(text).map_err(|_xml| ResponseError::Malformed)?;
-    let lead = level_prefix(prefix, level);
     let mut page = ListPage {
         files: Vec::new(),
         unrecognized: Vec::new(),
@@ -124,7 +132,7 @@ pub fn parse_list(
     for entry in &parsed.contents {
         let name = entry
             .key
-            .strip_prefix(lead.as_str())
+            .strip_prefix(lead)
             .ok_or(ResponseError::KeyOutsidePrefix)?;
         if !seen.insert(name) {
             return Err(ResponseError::RepeatedKey);

@@ -16,7 +16,7 @@ diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1346,8 +1346,8 @@
+@@ -1346,7 +1346,7 @@
              // Go leaves such an output listed, as cover a restore may not be able to read. Its
              // delete is the one request more than Go's (`docs/decisions/D377.md`).
              CorruptCause::PartCountMismatch { .. } => true,
@@ -26,4 +26,3 @@ diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
 +            CorruptCause::NotARegularFile
              | CorruptCause::TimestampOutOfRange
              | CorruptCause::BadCreatedAt => false,
-             CorruptCause::BothRoots => false,

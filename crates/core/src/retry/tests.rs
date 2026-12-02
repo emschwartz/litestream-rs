@@ -163,6 +163,9 @@ fn new_errors_are_permanent() {
             part: PartNumber::new(3),
         }),
         corrupt(CorruptCause::BadCreatedAt),
+        StoreError::RootRefused {
+            why: crate::store::RootRefusal::Dot,
+        },
         StoreError::Refused {
             op: StoreOp::Upload,
             status: 501,

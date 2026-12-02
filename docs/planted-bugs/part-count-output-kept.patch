@@ -13,7 +13,7 @@ diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
 diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
 --- a/crates/core/src/fault.rs
 +++ b/crates/core/src/fault.rs
-@@ -977,11 +977,12 @@
+@@ -977,10 +977,11 @@
              StoreError::ScratchExhausted { .. } => Self::LocalDiskFull,
              StoreError::CreateOnlyUnsupported { .. } => Self::CreateOnlyUnsupported,
              StoreError::Corrupt { cause, .. } => match cause {
@@ -26,6 +26,5 @@ diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
 +                }
                  CorruptCause::NotARegularFile
                  | CorruptCause::TimestampOutOfRange
-                 | CorruptCause::BadCreatedAt
-                 | CorruptCause::BothRoots
-                 | CorruptCause::UndecidedRoot => Self::RemoteCorrupt,
+                 | CorruptCause::BadCreatedAt => Self::RemoteCorrupt,
+             },

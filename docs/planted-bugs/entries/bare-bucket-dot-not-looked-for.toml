@@ -1,0 +1,8 @@
+name = "bare-bucket-dot-not-looked-for"
+fix = "claude/dot-folder"
+package = "lsr-store-s3"
+tests = [
+    "a_replica_under_the_dot_folder_or_two_layouts_is_refused",
+    "a_stray_under_the_dot_folder_is_no_replica_and_hides_none",
+    "a_refusal_ends_when_the_replica_is_moved_away",
+]
