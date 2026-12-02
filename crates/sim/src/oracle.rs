@@ -1083,7 +1083,7 @@ mod witness;
 
 pub use levels::{LevelPut, judge_level_put, judge_level_put_own};
 pub use reread::{SecondReads, judge_rereads};
-pub use retention::Windows;
+pub use retention::{DeletesJudged, Windows, deletes};
 pub use witness::{Judged, judge_put};
 
 #[cfg(test)]
