@@ -233,6 +233,7 @@ fn a_level_zero_file_straddling_the_floor_is_deleted_by_the_short_rule_and_resto
         crate::maintain::tests::file(1, 11, 14, t + 3 * DAY + HOUR),
         crate::maintain::tests::file(1, 15, 19, t + 3 * DAY + HOUR),
         crate::maintain::tests::file(1, 20, 30, t + 3 * DAY + HOUR),
+        crate::maintain::tests::file(2, 19, 19, t + 3 * DAY + HOUR),
         crate::maintain::tests::file(0, 18, 21, t + 2 * DAY + HOUR),
         crate::maintain::tests::file(0, 31, 31, t + 2 * DAY + 13 * HOUR),
     ];

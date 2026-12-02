@@ -63,11 +63,11 @@ fn created_at_of(n: u64) -> i64 {
     T0 + i64::try_from(n).unwrap() * 4 * HOUR
 }
 
-/// Snapshots at 10, 20 and 30, L1 over each tenth, L0 for 25 to 30: the
-/// newest created-at time is 120 h after T0, so with 24 h retention the first two
-/// snapshots are old and the floor is 20.
+/// Snapshots at 10, 20 and 30, L1 over each tenth, L2 over the first (so level 1's first file
+/// is merged and may go), L0 for 25 to 30: the newest created-at time is 120 h after T0, so
+/// with 24 h retention the first two snapshots are old and the floor is 20.
 fn ladder() -> Vec<FileInfo> {
-    let mut files = Vec::new();
+    let mut files = vec![file(2, 1, 10, created_at_of(10))];
     for n in [10, 20, 30] {
         files.push(file(9, 1, n, created_at_of(n)));
     }
@@ -462,6 +462,72 @@ fn holes_in_levels_two_and_three_cost_retention_nothing() {
     assert_eq!(job.keys(), want);
 }
 
+// Retention never outruns the next level's compaction.
+
+/// The ladder without its level 2.
+fn ladder_without_level_two() -> Vec<FileInfo> {
+    let mut files = ladder();
+    files.retain(|f| f.key.level() != level(2));
+    files
+}
+
+#[test]
+fn a_level_below_the_floor_keeps_what_the_next_level_has_not_merged() {
+    // Level 1's 1 to 10 is below the floor (20), but level 2 reads from 6 on.
+    let mut files = ladder_without_level_two();
+    files.push(file(2, 1, 5, created_at_of(5)));
+    let got = keys(&run(files));
+    assert!(!got.contains(&key(1, 1, 10)), "{got:?}");
+    // Levels the clamp does not touch go as before: covered level 0 and the snapshots.
+    assert!(
+        got.contains(&key(0, 25, 25)) && got.contains(&key(9, 1, 10)),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_level_whose_next_level_is_empty_keeps_everything_below_the_floor() {
+    // An absent file is no progress: nothing was merged, so nothing may go (Go: a next level
+    // with no file clamps to transaction 1).
+    let got = keys(&run(ladder_without_level_two()));
+    assert!(!got.contains(&key(1, 1, 10)), "{got:?}");
+    let mut files = ladder();
+    files.push(file(2, 11, 15, created_at_of(15)));
+    let got = keys(&run(files));
+    assert!(!got.contains(&key(2, 1, 10)), "{got:?}");
+}
+
+#[test]
+fn the_top_level_and_levels_above_it_are_not_clamped() {
+    // Level 3 is the default top: its next level is the snapshot level. Level 4 is not
+    // configured, so a file an earlier configuration left there goes by the floor alone.
+    let mut files = ladder();
+    for level in [3, 4] {
+        files.push(file(level, 1, 5, created_at_of(5)));
+        files.push(file(level, 6, 10, created_at_of(10)));
+    }
+    let got = keys(&run(files));
+    assert!(
+        got.contains(&key(3, 1, 5)) && got.contains(&key(4, 1, 5)),
+        "{got:?}"
+    );
+    // With one level configured, level 1 is the top and level 2 is above it.
+    let now = at(newest_created_at(&ladder()));
+    let one = retention(&inv(ladder()), now, &one_level(), None);
+    assert!(keys(&one).contains(&key(1, 1, 10)));
+}
+
+#[test]
+fn level_zero_below_the_floor_stays_while_level_one_has_not_merged_it() {
+    // Level 1 reaches only 10, so level 2's input from 11 on is not there yet: the level-0
+    // file 15 is below the floor (20) and level 1 does not hold it. It is the only copy.
+    let mut files = ladder();
+    files.retain(|f| f.key != key(1, 11, 20) && f.key != key(1, 21, 30));
+    files.push(file(0, 15, 15, created_at_of(15)));
+    let got = keys(&run(files));
+    assert!(!got.contains(&key(0, 15, 15)), "{got:?}");
+}
+
 // The trust gate, one variant each.
 
 #[test]
@@ -559,6 +625,7 @@ fn a_level_zero_file_ending_at_the_floor_is_not_below_it() {
     let mut files = ladder();
     files.retain(|f| f.key != key(1, 11, 20));
     files.push(file(1, 11, 19, created_at_of(19)));
+    files.push(file(2, 11, 19, created_at_of(19)));
     files.push(file(0, 20, 20, created_at_of(20)));
     let deleted = keys(&run(files));
     assert!(deleted.contains(&key(1, 11, 19)), "{deleted:?}");
@@ -841,6 +908,8 @@ fn a_clock_far_ahead_deletes_what_the_newest_created_at_deletes_and_one_far_behi
 fn two_thousand_five_hundred_deletes_go_in_three_jobs_snapshots_last() {
     let mut files = vec![file(9, 1, 2500, T0), file(9, 1, 2600, T0 + 5 * DAY)];
     files.extend((1..=2600u64).map(|n| file(1, n, n, T0 + 5 * DAY)));
+    // Level 2 has merged all of level 1, so the clamp holds nothing back.
+    files.push(file(2, 1, 2600, T0 + 5 * DAY));
     let cfg = defaults();
     let now = at(T0 + 5 * DAY);
     let mut inventory = inv(files);
@@ -1859,7 +1928,7 @@ fn retention_reads_only_lasts_snaps_and_scanned_level_zero() {
     let now = newest_created_at(&files);
     let (got, asked) = Lazy::new(&files).run(now, &defaults());
     assert_eq!(keys(&got), expected_ladder_deletes());
-    let mut want = vec![key(0, 30, 30), key(1, 21, 30)];
+    let mut want = vec![key(0, 30, 30), key(1, 21, 30), key(2, 1, 10)];
     want.extend([key(9, 1, 10), key(9, 1, 20), key(9, 1, 30)]);
     want.extend((25..=29).map(|n| key(0, n, n)));
     assert_eq!(key_set(&asked), key_set(&want), "{asked:?}");

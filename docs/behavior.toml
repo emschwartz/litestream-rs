@@ -1234,12 +1234,12 @@ recovered_by = "sim::`with_retention_off_a_long_run_deletes_nothing_and_still_co
 [[row]]
 table = "Maintenance and retention"
 id = "MAINT-7"
-circumstance = "Retention: snapshots older than the retention period; the merged files only those snapshots needed; level-0 files older than 5 minutes that a kept merged file covers. Never the last file of a level (`retain.rs`)"
+circumstance = "Retention: snapshots older than the retention period; the merged files only those snapshots needed; level-0 files older than 5 minutes that a kept merged file covers. A file that only snapshots past the retention period needed is deleted once the next configured level's newest file covers that file's last transaction (D374). The top level, and any level above it, skips this check. Never the last file of a level (`retain.rs`)"
 response = "One delete job of at most 1000 keys, self-checked (G5)"
 signal = "Event `Deleted(n)`"
 at_risk = "The deleted history, by intent"
 recovery = "n/a"
-detected_by = "core::`the_planner_keeps_its_promises_over_any_write_history`, core::`a_rule_that_breaks_the_newest_restore_is_caught_by_the_self_check`, sim::`switching_retention_on_in_a_running_engine_resumes_deletes`; oracle::`RetentionTooEager`"
+detected_by = "core::`the_planner_keeps_its_promises_over_any_write_history`, core::`a_rule_that_breaks_the_newest_restore_is_caught_by_the_self_check`, core::`a_level_below_the_floor_keeps_what_the_next_level_has_not_merged`, sim::`switching_retention_on_in_a_running_engine_resumes_deletes`; oracle::`RetentionTooEager`; plant::`retention-outruns-the-next-level`"
 recovered_by = "sim::`switching_retention_on_in_a_running_engine_resumes_deletes`"
 
 [[row]]
@@ -3015,5 +3015,3 @@ at_risk = "None (a checker)"
 recovery = "None"
 detected_by = "sim::`kill_after_fault::half_the_swarm_draws_the_law_and_the_default_mix_never`"
 notes = "The law showed the second-writer judge charging a stop to a process it had just killed (fixed: a crash ends the watch, as a boot does), and a lost acknowledged transaction on seed 0x1dc, under triage. The engine journal and its obligation ledger, which the law once proved, are gone (D173)"
-
-

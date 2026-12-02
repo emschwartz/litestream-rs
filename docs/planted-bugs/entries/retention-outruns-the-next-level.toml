@@ -1,0 +1,11 @@
+# Retention deletes the files below the snapshot floor without asking whether the next level has
+# merged them, so a level whose merge is behind loses the inputs of that merge.
+name = "retention-outruns-the-next-level"
+fix = "claude/retention-clamp"
+package = "lsr-core"
+tests = [
+    "maintain::retain::tests::a_level_below_the_floor_keeps_what_the_next_level_has_not_merged",
+    "maintain::retain::tests::a_level_whose_next_level_is_empty_keeps_everything_below_the_floor",
+    "maintain::retain::tests::level_zero_below_the_floor_stays_while_level_one_has_not_merged_it",
+]
+unaided_miss = "The plant deletes files a later merge would read, but the swarm's oracles judge restored pages and a restore plans through the snapshots and the other levels; only the named core tests judge what a level still holds for its next merge."
