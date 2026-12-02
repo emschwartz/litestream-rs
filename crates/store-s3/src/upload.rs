@@ -809,7 +809,7 @@ impl<T: Transport> S3Upload<T> {
             // written again (`lsr_core`'s `publish`).
             return Err(StoreError::Corrupt {
                 key: Some(self.key),
-                cause: CorruptCause::ChecksumMismatch { part: None },
+                cause: CorruptCause::PartCountMismatch { sent: parts },
             });
         }
         Ok(FileInfo {
