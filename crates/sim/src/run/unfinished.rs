@@ -3,7 +3,7 @@
 //!
 //! The report may count high (an upload whose answer was lost is on the replica and not
 //! confirmed), never low: it counts every staged file past the replica's newest transaction, and
-//! every WAL byte past the newest staged file when the newest commit is in the WAL. A run in
+//! every WAL byte past the newest file held when the newest commit is in the WAL. A run in
 //! which staging or the replica was changed from outside has no such count to hold the engine
 //! to: those reports are counted under `drain_report.skipped`, every other under `drain_report.judged`.
 
@@ -21,11 +21,12 @@ pub struct CutDrain {
     /// Staged files past the replica's newest transaction, a local course's in its slot
     /// (`crate::slot`) among them.
     pub staged: u64,
-    /// The newest commit is in no staged file.
+    /// The newest commit is in no staged file and not on the replica.
     pub unstaged: bool,
     /// That commit's frames are in the WAL as it is now.
     pub in_wal: bool,
-    /// The WAL bytes from the end of the newest staged file to the end of the newest commit, or
+    /// The WAL bytes from the end of the newest file, staged or on the replica, to the end of
+    /// the newest commit, or
     /// to that end from the WAL's start when the two are in different generations.
     pub unstaged_bytes: u64,
 }
@@ -79,7 +80,7 @@ impl Runner {
             .filter(|key| Some(key.range().max().get()) > held)
             .count();
         let newest = self.w.model.newest_commit();
-        let origin = self.w.newest_commit_staged_or_in_slot();
+        let origin = self.w.newest_commit_held();
         let unstaged = newest.is_some() && origin.is_none_or(|(commit, _)| Some(commit) != newest);
         let unstaged_bytes = newest
             .filter(|_| unstaged)

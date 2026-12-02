@@ -983,13 +983,19 @@ impl World {
         Ok(files.into_values().collect())
     }
 
-    /// [`Self::newest_staged_commit`], of a file in a local course's slot when that is newer.
+    /// The commit the newest file holds that is staged, in a local course's slot or at level 0 of
+    /// the replica, and the WAL end its header names. The replica's copy stands for a staged one
+    /// of the same transaction, which may be damaged or gone.
     #[must_use]
-    pub fn newest_commit_staged_or_in_slot(
-        &self,
-    ) -> Option<(CommitId, Option<crate::model::WalEnd>)> {
-        let newest = *self.staged_and_slot().ok()?.last()?;
-        let bytes = self.read_staged(&newest).ok()?;
+    pub fn newest_commit_held(&self) -> Option<(CommitId, Option<crate::model::WalEnd>)> {
+        let staged = self.staged_and_slot().ok()?.last().copied();
+        let sent = self.remote_level_zero().ok()?.last().map(|info| info.key);
+        let txid = |key: Option<FileKey>| key.map(|key| key.range().max());
+        let (newest, bytes) = if txid(sent) >= txid(staged) {
+            (sent?, read_all(&self.remote_raw, &sent?).ok()?)
+        } else {
+            (staged?, self.read_staged(&staged?).ok()?)
+        };
         let origin = crate::store::wal_end(&bytes);
         let commit = self.model.staged_commit(newest.range().max(), origin)?;
         Some((commit, origin))
