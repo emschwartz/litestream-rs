@@ -1,0 +1,99 @@
+//! A drain that ran out of grace is asked again only once the backlog that outlasted it is sent.
+
+use std::num::{NonZeroU32, NonZeroU64};
+
+use lsr_core::StoreOp;
+use lsr_sim::generate::{HttpFault, MetaOp, WalOp};
+use lsr_sim::run::{Condition, run_ops};
+use lsr_sim::{ClockLaw, FaultShape, Op, Opts, Seed, Target};
+
+/// The application holds the write lock, so the engine's checkpoint is deferred again and again
+/// while it sends a file that takes longer than the grace. The run took the first deferred
+/// checkpoint for the engine being done and drained again, so every drain sent the same file
+/// from its start and none ended. The run now waits until nothing staged is left to send.
+#[test]
+fn a_drain_asked_again_waits_for_the_backlog_that_outlasted_the_first() {
+    for seed in 1..=6 {
+        let grow = Op::Commit {
+            pages: 40,
+            grow: true,
+        };
+        let ops = [
+            grow.clone(),
+            Op::Tick,
+            grow.clone(),
+            grow.clone(),
+            grow,
+            Op::Spill,
+            Op::Shutdown,
+        ];
+        let opts = Opts {
+            slice_bytes: NonZeroU64::new(64),
+            first_db_pages: NonZeroU32::new(200),
+            clock_law: ClockLaw::EachRead,
+            ..Opts::default()
+        };
+        if let Err(failure) = run_ops(Seed::new(seed), &ops, &opts) {
+            panic!("seed {seed}: {failure}");
+        }
+    }
+}
+
+/// The store refuses every delete, so maintenance is denied at each look and the engine never
+/// says it is idle, though nothing staged is left to send. The run waited for an idle engine
+/// before it drained again, for as long as a drain may take.
+#[test]
+fn a_drain_is_asked_again_while_maintenance_is_denied() {
+    let ops = [
+        Op::ClockJump(33_545),
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Delete,
+            ahead: 1,
+            shape: FaultShape::Hang,
+        },
+        Op::ClockJump(114_179),
+        Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 1,
+        },
+        Op::OtherConnectionCommit { pages: 1 },
+        Op::Shutdown,
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::Vacuum { page_size: None },
+        Op::Shutdown,
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::HttpFault(HttpFault::DenyDeletes),
+        Op::Vacuum { page_size: None },
+        Op::ClockJump(93_600_000),
+        Op::Shutdown,
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::ClockJump(41_018),
+        Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 0,
+        },
+        Op::Shutdown,
+        Op::OtherProcessReader { begin: true },
+        Op::StagingDamage(MetaOp::FlipNewestByte),
+        Op::Vacuum { page_size: None },
+        Op::Shutdown,
+    ];
+    let opts = Opts {
+        drawn: true,
+        lying_wal_sync: true,
+        error_domain: true,
+        remote_s3: true,
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![4865, 14595, 58380], 175_140, 273_833, None, 4828)
+                .expect("a ladder"),
+        ),
+        permanent: vec![Condition::StoreDown],
+        ..Opts::default()
+    };
+    for seed in 1..=32 {
+        if let Err(failure) = run_ops(Seed::new(seed), &ops, &opts) {
+            panic!("seed {seed}: {failure}");
+        }
+    }
+}

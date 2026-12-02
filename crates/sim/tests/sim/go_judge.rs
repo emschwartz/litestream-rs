@@ -5,8 +5,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use lsr_core::conformance::block_on;
+use lsr_core::{MemSink, RestoreOptions, RestoreTarget, StoreOp, restore_with};
+use lsr_sim::generate::{MetaOp, WalOp};
 use lsr_sim::oracle::GoDisagreement;
-use lsr_sim::{GoAnswer, GoJudge, Opts, Seed, Violation, Weights, run_with};
+use lsr_sim::run::run_ops;
+use lsr_sim::{
+    AfterRestart, ClockLaw, EnvFault, FaultShape, GoAnswer, GoJudge, Op, Opts, Seed, Target,
+    Violation, Weights, run_with,
+};
+use lsr_store_fs::FsStore;
 
 const STEPS: u32 = 300;
 const SEEDS: u64 = 12;
@@ -92,4 +100,119 @@ fn a_run_without_a_judge_counts_no_judgement() {
             .iter()
             .all(|(name, _)| !name.starts_with("go."))
     );
+}
+
+/// A run that ends with the replica's newest transaction inside another writer's range.
+#[expect(
+    clippy::result_large_err,
+    reason = "a failure is reported once, at the end of a run"
+)]
+fn tainted(seed: u64, judge: GoJudge) -> Result<lsr_sim::RunReport, lsr_sim::Failure> {
+    let ops = [
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 4,
+        },
+        Op::SecondWriter { ticks: 1 },
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::Pause { read: 2, millis: 0 },
+        Op::SecondWriter { ticks: 1 },
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Hang,
+        },
+    ];
+    let opts = Opts {
+        go: Some(judge),
+        drawn: true,
+        error_domain: true,
+        kill_after_fault: true,
+        after_restart: AfterRestart::Busy,
+        clock_law: ClockLaw::EachRead,
+        remote_parts: lsr_sim::remote::Parts::new(256, 3),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(
+                vec![3965, 19825, 99125],
+                297_375,
+                526_010,
+                Some(12928),
+                4305,
+            )
+            .expect("a ladder"),
+        ),
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    run_ops(Seed::new(seed), &ops, &opts)
+}
+
+/// Another writer's files are gone from the replica, but its newest transaction is still in that
+/// writer's range, where the model names no commit. Go is asked all the same and must restore
+/// what this engine restores: a refusal or other pages fail the run. The judge believed the
+/// model has a commit for every replica with none of that writer's files on it.
+#[test]
+fn a_tainted_newest_transaction_is_judged_by_this_engines_restore() {
+    let agree = || {
+        GoJudge::new(|root| {
+            GoAnswer::Restored(restored(root).expect("this engine restores the dump"))
+        })
+    };
+    let mut judged = 0;
+    for seed in 1..=16 {
+        let agreed = match tainted(seed, agree()) {
+            Ok(report) => report,
+            Err(failure) => panic!("seed {seed}: {failure}"),
+        };
+        if agreed.reach.get(lsr_sim::go_judge::TAINTED_MARK) == 0 {
+            continue;
+        }
+        judged += 1;
+        let refused = tainted(seed, GoJudge::new(|_| GoAnswer::Refused("no".to_owned())));
+        let failure = refused.expect_err("Go refused");
+        assert!(
+            matches!(
+                &failure.violation,
+                Violation::GoDisagrees {
+                    answer: GoDisagreement::Refused { .. },
+                    ..
+                }
+            ),
+            "{failure}"
+        );
+        let other = tainted(seed, GoJudge::new(|_| GoAnswer::Restored(Vec::new())));
+        let failure = other.expect_err("Go restored other pages");
+        assert!(
+            matches!(
+                &failure.violation,
+                Violation::GoDisagrees {
+                    answer: GoDisagreement::DiffersAt { page: 1 },
+                    ..
+                }
+            ),
+            "{failure}"
+        );
+    }
+    assert!(judged > 0, "no run ended inside the other writer's range");
+}
+
+/// The database file this engine restores from the replica dumped under `root`.
+fn restored(root: &std::path::Path) -> Option<Vec<u8>> {
+    let sink = MemSink::new();
+    block_on(restore_with(
+        &FsStore::new(root),
+        RestoreTarget::Latest,
+        RestoreOptions::default(),
+        sink.clone(),
+    ))
+    .ok()?;
+    let db = sink.published()?;
+    Some(
+        (1..=db.page_count())
+            .filter_map(|page| db.page(page))
+            .flatten()
+            .collect(),
+    )
 }

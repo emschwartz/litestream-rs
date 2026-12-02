@@ -88,7 +88,8 @@ pub struct FailStopJudge {
     failed: Option<(Timestamp, i64)>,
     /// A store refusal fired since the last start.
     refused: bool,
-    /// The latest tick on which the engine read the WAL successfully, on its clock.
+    /// When the latest tick that read the WAL successfully began, on the engine's clock: its reads
+    /// came before its look at the WAL's end, wherever the clock stood by then.
     wal_read: Option<Timestamp>,
     /// Age trips excused, by exemption.
     excused: Excused,
@@ -144,6 +145,8 @@ pub const CLEAR_TICKS: u32 = 4;
 /// What one tick showed the judge.
 #[derive(Clone, Copy, Debug)]
 pub struct TickSeen {
+    /// When it began, on the engine's clock.
+    pub began: Timestamp,
     /// When its reads ended, on the engine's clock: its start, and what it stalled inside.
     pub at: Timestamp,
     /// The same instant with every clock step taken out.
@@ -284,7 +287,7 @@ impl FailStopJudge {
             self.since = Some((wall.min(tick.at), true_since));
         }
         if tick.read_wal {
-            self.wal_read = Some(tick.at);
+            self.wal_read = Some(tick.began);
         }
     }
 
@@ -592,6 +595,7 @@ mod tests {
 
     fn tick(at: i64, read_wal: bool) -> TickSeen {
         TickSeen {
+            began: ts(at),
             at: ts(at),
             true_at: at,
             fault_fired: true,
@@ -774,6 +778,32 @@ mod tests {
             .judge(age_trip(1_000), tick(700_000, false), BOUND, true, true)
             .unwrap();
         assert_eq!(judge.excused().unread_wal, 1);
+    }
+
+    /// The clock moves inside a tick: a tick that began before the frames were first seen read
+    /// the WAL before it saw them, though its reads ended after. A later tick's read saw them.
+    #[test]
+    fn a_read_dates_from_the_start_of_the_tick_that_saw_the_frames() {
+        let mut judge = caught_up();
+        judge.saw(TickSeen {
+            began: ts(900),
+            ..tick(1_100, true)
+        });
+        judge
+            .judge(age_trip(1_000), tick(700_000, false), BOUND, true, true)
+            .unwrap();
+        assert_eq!(judge.excused().unread_wal, 1);
+        let mut later = caught_up();
+        later.saw(TickSeen {
+            began: ts(1_200),
+            ..tick(1_300, true)
+        });
+        let judged = later.judge(age_trip(1_000), tick(700_000, false), BOUND, true, true);
+        assert!(
+            matches!(judged, Err(Violation::FalseTrip { .. })),
+            "{judged:?}"
+        );
+        assert_eq!(later.excused().unread_wal, 0);
     }
 
     /// A read in the tick that first saw the frames came before the sighting: still excused.
