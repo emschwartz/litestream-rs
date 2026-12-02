@@ -1,0 +1,13 @@
+diff --git a/crates/store-s3/src/store/root.rs b/crates/store-s3/src/store/root.rs
+index 9a8629a..213a32b 100644
+--- a/crates/store-s3/src/store/root.rs
++++ b/crates/store-s3/src/store/root.rs
+@@ -186,7 +186,7 @@ impl<T: Transport> Inner<T> {
+     fn first_key_under(&self, op: StoreOp, root: RootLayout) -> Result<Option<String>, StoreError> {
+         let lead = format!("{}000", root.dir());
+         let response = self.look(op, &lead, None, PageLimit::ONE)?;
+-        if root == RootLayout::Dot && refuses_dot_names(&response) {
++        if refuses_dot_names(&response) {
+             return Ok(None);
+         }
+         classify(op, None, None, &response)?;

@@ -483,36 +483,33 @@ impl RequestBuilder {
         (after, token): (Option<TxidRange>, Option<&str>),
         max_keys: PageLimit,
     ) -> Result<HttpRequest, RequestError> {
-        let prefix = level_prefix(&self.prefix, level);
-        let max = max_keys.get().to_string();
+        let lead = level_prefix(&self.prefix, level);
         let after = after.map(|cursor| start_after(&self.prefix, level, cursor));
-        let mut query = vec![
-            ("list-type", "2"),
-            ("encoding-type", "url"),
-            ("prefix", prefix.as_str()),
-            ("max-keys", max.as_str()),
-        ];
-        query.extend(after.as_deref().map(|after| ("start-after", after)));
-        query.extend(token.map(|token| ("continuation-token", token)));
-        self.bare(now, (Method::Get, None), &query, Vec::new())
+        self.list_lead(now, &lead, (after.as_deref(), token), max_keys)
     }
 
-    /// ListObjectsV2 for the first key that starts with `prefix`, a full key prefix: the look
-    /// that settles a bare bucket's layout (`store/root.rs`).
+    /// ListObjectsV2 of the keys that start with `lead`, a full key prefix. The look at a bare
+    /// bucket's layouts (`store/root.rs`) lists with it, because `./0000/` is no [`Prefix`]: a
+    /// prefix also names objects, and no request path can carry that one. A query can.
     ///
     /// # Errors
     /// [`RequestError::ClockOutOfRange`].
-    pub(crate) fn first_key(
+    pub(crate) fn list_lead(
         &self,
         now: Timestamp,
-        prefix: &str,
+        lead: &str,
+        (after, token): (Option<&str>, Option<&str>),
+        max_keys: PageLimit,
     ) -> Result<HttpRequest, RequestError> {
-        let query = [
+        let max = max_keys.get().to_string();
+        let mut query = vec![
             ("list-type", "2"),
             ("encoding-type", "url"),
-            ("prefix", prefix),
-            ("max-keys", "1"),
+            ("prefix", lead),
+            ("max-keys", max.as_str()),
         ];
+        query.extend(after.map(|after| ("start-after", after)));
+        query.extend(token.map(|token| ("continuation-token", token)));
         self.bare(now, (Method::Get, None), &query, Vec::new())
     }
 
@@ -1051,6 +1048,26 @@ mod tests {
                     && body.contains("<Key>/0001/0000000000000002-0000000000000003.ltx</Key>"),
                 "{style:?} {body}"
             );
+        }
+    }
+
+    /// The look at `./0000/` names it in the query, where the dot is sent and signed as it is.
+    #[test]
+    fn a_listing_of_the_dot_folder_keeps_and_signs_the_dot() {
+        let b = bare(UrlStyle::Path);
+        for (lead, sent_as) in [("./000", ".%2F000"), ("./0000/", ".%2F0000%2F")] {
+            let sent = b
+                .list_lead(now(), lead, (None, None), PageLimit::ONE)
+                .unwrap();
+            let query = sent.url().query().unwrap();
+            let want = format!("prefix={sent_as}");
+            assert!(query.split('&').any(|pair| pair == want), "{query}");
+            let headers = sent_headers(&sent);
+            let auth = sent.header("authorization").unwrap();
+            assert_eq!(resign(&sent, sent.url(), &headers), auth, "signed as sent");
+            let mut dropped = sent.url().clone();
+            dropped.set_query(Some(&query.replace(".%2F0", "0")));
+            assert_ne!(resign(&sent, &dropped, &headers), auth, "the dot is signed");
         }
     }
 

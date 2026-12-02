@@ -1,0 +1,4 @@
+name = "bare-bucket-dot-refusal-excuses-every-look"
+fix = "claude/dot-folder"
+package = "lsr-store-s3"
+tests = ["any_other_refused_look_is_an_error_and_nothing_is_written"]

@@ -67,6 +67,7 @@ pub fn classify(err: &StoreError) -> Class {
         | StoreError::CreateOnlyUnsupported { .. }
         | StoreError::ScratchExhausted { .. }
         | StoreError::ObjectTooLarge { .. }
+        | StoreError::RootRefused { .. }
         | StoreError::Corrupt { .. }
         | StoreError::Refused { .. } => Class::Permanent,
     }

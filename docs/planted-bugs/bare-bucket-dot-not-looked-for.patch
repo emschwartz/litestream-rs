@@ -1,0 +1,13 @@
+diff --git a/crates/store-s3/src/store/root.rs b/crates/store-s3/src/store/root.rs
+index 9a8629a..a2abc54 100644
+--- a/crates/store-s3/src/store/root.rs
++++ b/crates/store-s3/src/store/root.rs
+@@ -116,7 +116,7 @@ impl<T: Transport> Inner<T> {
+     fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
+         let slash = self.holds_replica(op, RootLayout::Slash)?;
+         let clean = self.holds_replica(op, RootLayout::Clean)?;
+-        let dot = self.holds_replica(op, RootLayout::Dot)?;
++        let dot = false;
+         let why = match (slash, clean, dot) {
+             (true | false, false, false) => return Ok(Prefix::default_root()),
+             (false, true, false) => return Ok(Prefix::clean_root()),

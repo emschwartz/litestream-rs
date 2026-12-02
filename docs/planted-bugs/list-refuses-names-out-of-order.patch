@@ -10,7 +10,7 @@ index a36d87718..2c974faee 100644
      for entry in &parsed.contents {
          let name = entry
              .key
-             .strip_prefix(lead.as_str())
+             .strip_prefix(lead)
              .ok_or(ResponseError::KeyOutsidePrefix)?;
 -        if !seen.insert(name) {
 +        if !seen.insert(name) || previous.is_some_and(|last| last >= name) {

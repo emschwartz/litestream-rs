@@ -11,16 +11,16 @@
 //! provider must pass are shared with tigris.rs through `common/real.rs`.
 
 use lsr_core::conformance::block_on;
-use lsr_core::{Clock, CorruptCause, ReadLen, StoreError, StoreOp};
+use lsr_core::{Clock, CorruptCause, Level, ObjectStore, PageLimit, ReadLen, StoreError, StoreOp};
 use lsr_ltx::Timestamp;
 use lsr_store_s3::classify;
 
 use crate::real::{RealHarness, Server, WallClock};
 
 /// The local MinIO of scripts/minio.sh, or None when the runner opted out with `LSR_SKIP=minio`.
-fn connect() -> Option<RealHarness> {
+fn server() -> Option<Server> {
     let minio = lsr_core::needs::minio()?;
-    Some(RealHarness::connect(&Server {
+    Some(Server {
         name: "minio",
         endpoint: minio.endpoint,
         bucket: "lsr-test".into(),
@@ -28,10 +28,50 @@ fn connect() -> Option<RealHarness> {
         access: minio.access,
         secret: minio.secret,
         root: None,
-    }))
+    })
+}
+
+fn connect() -> Option<RealHarness> {
+    server().map(|server| RealHarness::connect(&server))
 }
 
 crate::real::shared_cases!(connect, all());
+
+/// MinIO refuses a listing prefix with a `.` segment, and holds no key with one either. A bare
+/// bucket whose replica is under `0000/` is still listed, read and continued there (D383).
+#[test]
+#[ignore = "needs MinIO; just test-s3"]
+fn a_bare_bucket_with_a_replica_under_0000_works_on_minio() {
+    let Some(server) = server() else {
+        return;
+    };
+    let h = RealHarness::connect_bare(&server);
+    let key = h.key(0, 1, 1);
+    let object = format!("0000/{}", key.file_name());
+    h.raw_put(&object, b"old", &[]);
+    let listed = block_on(h.store.list(Level::ZERO, None, PageLimit::MAX)).unwrap();
+    assert_eq!(
+        listed.files.iter().map(|f| f.key).collect::<Vec<_>>(),
+        [key]
+    );
+    let read = block_on(h.store.read(&key, 0, ReadLen::new(16).unwrap()));
+    assert_eq!(read, Ok(b"old".to_vec()));
+    let next = h.key(0, 2, 2);
+    h.put(&next, Timestamp::from_unix_millis(1), b"new");
+    let listed = block_on(h.next_process().list(Level::ZERO, None, PageLimit::MAX)).unwrap();
+    assert_eq!(
+        listed.files.iter().map(|f| f.key).collect::<Vec<_>>(),
+        [key, next]
+    );
+    // The answer the store takes for "no replica there".
+    let look = [("list-type", "2"), ("prefix", "./000"), ("max-keys", "1")];
+    let refused = h.raw("GET", None, &look, &[], b"");
+    assert_eq!(refused.status, 400, "{}", h.dump(&refused));
+    assert_eq!(
+        refused.tag("Code").as_deref(),
+        Some("XMinioInvalidResourceName")
+    );
+}
 
 #[test]
 #[ignore = "needs MinIO; just test-s3"]

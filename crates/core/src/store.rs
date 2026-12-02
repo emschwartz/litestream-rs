@@ -261,21 +261,101 @@ pub enum CorruptCause {
     /// The `litestream-timestamp` metadata is present but does not parse.
     #[error("unparseable timestamp metadata")]
     BadCreatedAt,
-    /// An S3 bucket used whole holds one replica under `0000/` and another under `/0000/`. Either
-    /// layout alone is read and written where it is; with both, no write can be known to
-    /// extend the right one, so nothing is read or written until a person removes one.
-    #[error(
-        "the bucket holds two replicas, one under 0000/ and one under /0000/; remove one of them"
-    )]
-    BothRoots,
-    /// An S3 bucket used whole has more unrelated objects under `0000/` or `/0000/` than a look
-    /// reads, so it cannot tell whether a replica is there. A guess either way could start a
-    /// second replica or read a stray as one, so nothing is read or written until a person moves
-    /// the unrelated objects away.
-    #[error(
-        "too many unrelated objects under 0000/ or /0000/ to tell whether the bucket holds a replica there; move them away"
-    )]
-    UndecidedRoot,
+}
+
+/// Where an S3 bucket used whole may keep its replica (`docs/decisions/D383.md`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RootLayout {
+    /// `/0000/`: every Go release, for a bucket named with a slash after it.
+    Slash,
+    /// `0000/`: unreleased Go.
+    Clean,
+    /// `./0000/`: Go releases, for `s3://bucket` with no slash. No object path under it can be
+    /// requested, so a replica here is never read or written.
+    Dot,
+}
+
+impl RootLayout {
+    /// What every level folder's name follows.
+    #[must_use]
+    pub const fn dir(self) -> &'static str {
+        match self {
+            Self::Slash => "/",
+            Self::Clean => "",
+            Self::Dot => "./",
+        }
+    }
+}
+
+impl fmt::Display for RootLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}0000/", self.dir())
+    }
+}
+
+/// Why an S3 bucket used whole cannot be read or written. No object is corrupt: the replica is
+/// somewhere the store cannot use, or it cannot tell which one to use. Nothing is read or
+/// written until a person acts. Only the refused combinations have a variant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RootRefusal {
+    /// A replica under `./0000/` alone.
+    Dot,
+    /// Replicas under `/0000/` and `0000/`.
+    SlashAndClean,
+    /// Replicas under `/0000/` and `./0000/`.
+    SlashAndDot,
+    /// Replicas under `0000/` and `./0000/`.
+    CleanAndDot,
+    /// Replicas under all three.
+    All,
+    /// More unrelated objects in a level folder of this layout than a look reads, so whether a
+    /// replica is there is unknown. A guess could start a second replica.
+    Undecided(RootLayout),
+}
+
+impl RootRefusal {
+    /// The layouts a replica was found under; none when undecided.
+    #[must_use]
+    pub const fn found(self) -> &'static [RootLayout] {
+        use RootLayout::{Clean, Dot, Slash};
+        match self {
+            Self::Dot => &[Dot],
+            Self::SlashAndClean => &[Slash, Clean],
+            Self::SlashAndDot => &[Slash, Dot],
+            Self::CleanAndDot => &[Clean, Dot],
+            Self::All => &[Slash, Clean, Dot],
+            Self::Undecided(_) => &[],
+        }
+    }
+}
+
+impl fmt::Display for RootRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dot => f.write_str(
+                "the bucket holds a replica in ./0000/, which litestream-rs cannot read or write. Keep using Go Litestream for it, or stop Go and move its objects to a named path (./0000/ to path/0000/, and every other level folder the same way) and use s3://bucket/path. If you do not need that replica, delete the `.` folder. To start a new replica and leave this one alone, use a named path",
+            ),
+            Self::SlashAndClean | Self::SlashAndDot | Self::CleanAndDot | Self::All => {
+                f.write_str("the bucket holds more than one replica, in ")?;
+                for (n, layout) in self.found().iter().enumerate() {
+                    let left = self.found().len().saturating_sub(n);
+                    let next = match left {
+                        1 => "",
+                        2 => " and ",
+                        _ => ", ",
+                    };
+                    write!(f, "{layout}{next}")?;
+                }
+                f.write_str(
+                    ", and litestream-rs cannot tell which one to use. Keep using Go Litestream, or stop it and move the objects of the replica you need to a named path (its 0000/ folder to path/0000/, and every other level folder the same way) and use s3://bucket/path, or delete the folders of the stale replica. To start a new replica and leave these alone, use a named path",
+                )
+            }
+            Self::Undecided(layout) => write!(
+                f,
+                "a level folder such as {layout} holds too many unrelated objects to tell whether a replica is there. Move the unrelated objects away, or use a named path (s3://bucket/path)"
+            ),
+        }
+    }
 }
 
 /// A multipart part number: 1 to 10000, S3's part cap.
@@ -367,6 +447,13 @@ pub enum StoreError {
         key: Option<FileKey>,
         /// What is wrong.
         cause: CorruptCause,
+    },
+    /// An S3 bucket used whole keeps its replica where the store cannot use it, or keeps more
+    /// than one. Nothing was read or written; a person must act.
+    #[error("{why}")]
+    RootRefused {
+        /// What was found, and where.
+        why: RootRefusal,
     },
     /// A [`WriteMode::New`] commit the store cannot make create-only (an S3
     /// provider that answers the condition with `NotImplemented`): nothing was
@@ -1128,6 +1215,35 @@ mod tests {
         assert_eq!(PartNumber::new(10_001), None);
         assert_eq!(PartNumber::new(1).map(PartNumber::get), Some(1));
         assert_eq!(PartNumber::new(10_000).map(PartNumber::get), Some(10_000));
+    }
+
+    /// A refused root names the folders found and the ways out, and calls no object corrupt.
+    #[test]
+    fn a_refused_root_names_its_folders_and_the_ways_out() {
+        use RootLayout::{Clean, Dot, Slash};
+        let shown = |why| StoreError::RootRefused { why }.to_string();
+        for (why, folders) in [
+            (RootRefusal::Dot, "in ./0000/,"),
+            (RootRefusal::SlashAndClean, "in /0000/ and 0000/,"),
+            (RootRefusal::SlashAndDot, "in /0000/ and ./0000/,"),
+            (RootRefusal::CleanAndDot, "in 0000/ and ./0000/,"),
+            (RootRefusal::All, "in /0000/, 0000/ and ./0000/,"),
+        ] {
+            let text = shown(why);
+            for part in [
+                folders,
+                "Keep using Go",
+                "objects",
+                "elete the",
+                "named path",
+            ] {
+                assert!(text.contains(part), "{part:?}: {text}");
+            }
+            assert!(!text.contains("corrupt"), "{text}");
+        }
+        assert_eq!(RootRefusal::All.found(), [Slash, Clean, Dot]);
+        assert!(RootRefusal::Undecided(Dot).found().is_empty());
+        assert!(shown(RootRefusal::Undecided(Dot)).contains("such as ./0000/ holds too many"));
     }
 
     #[test]

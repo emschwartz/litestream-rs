@@ -607,6 +607,7 @@ fn from_staging_names_the_local_fault_for_every_store_error() {
             corrupt(CorruptCause::TimestampOutOfRange),
             Fault::StagedLost,
         ),
+        (root_refused(), Fault::StagedLost),
     ];
     for (err, want) in cases {
         assert_eq!(Fault::from_staging(&err), want, "{err}");
@@ -741,6 +742,19 @@ fn from_staging_refused_is_local_io_and_checksum_is_fsync() {
         cause: CorruptCause::BadCreatedAt,
     };
     assert_eq!(Fault::from_staging(&created_at), Fault::StagedLost);
+}
+
+fn root_refused() -> StoreError {
+    StoreError::RootRefused {
+        why: crate::store::RootRefusal::Dot,
+    }
+}
+
+/// No object is corrupt, but operators see the same status and the same stop as before the
+/// refusal had an error of its own.
+#[test]
+fn from_remote_a_refused_root_is_remote_corrupt() {
+    assert_eq!(store_fault(&root_refused()), Fault::RemoteCorrupt);
 }
 
 #[test]

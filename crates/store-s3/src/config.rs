@@ -241,7 +241,8 @@ impl Region {
 /// segment (`/bucket//0000/<file>.ltx`). Nothing may normalise that slash away.
 ///
 /// A bucket used whole has a second layout, [`Prefix::clean_root`], that no request is configured
-/// for: the store settles which of the two a bucket has by looking (docs/decisions/D376.md).
+/// for: the store settles which of the two a bucket has by looking (docs/decisions/D376.md). The
+/// third, `./0000/`, is no prefix: the store refuses it (docs/decisions/D383.md).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Prefix {
     path: String,

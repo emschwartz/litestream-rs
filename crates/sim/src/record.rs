@@ -274,6 +274,7 @@ fn store_error(err: &StoreError) -> Result<String, Unprintable> {
         | StoreError::ScratchExhausted { .. }
         | StoreError::CreateOnlyUnsupported { .. }
         | StoreError::ObjectTooLarge { .. }
+        | StoreError::RootRefused { .. }
         | StoreError::Corrupt { .. } => Err(Unprintable(format!("{err:?}"))),
     }
 }
