@@ -3059,7 +3059,7 @@ impl Actor {
         let sliced = match *sliced {
             Sliced::Snapshot(mut snapshot) => {
                 let sources = (&mut *env.wal, &mut *env.db, &mut self.engine.pages);
-                let sliced = snapshot.slice(sources, env.remote, budget, false).await;
+                let sliced = snapshot.slice::<_, _, R>(sources, budget, false).await;
                 let state = &mut self.engine.maintain.state;
                 match sliced {
                     Ok(None) => Sliced::Snapshot(snapshot),
@@ -3132,7 +3132,8 @@ impl Actor {
     }
 
     /// A snapshot that did not publish. When the store took the commit at another size, the
-    /// object is this attempt's and listed, so it goes, as such a compaction output does.
+    /// object is this attempt's and listed, so it goes, as such a compaction output does. The
+    /// same for another number of parts, which Go leaves listed (`docs/decisions/D377.md`).
     async fn snapshot_failed<R: Role>(
         &mut self,
         remote: &R,

@@ -212,6 +212,16 @@ impl FakeS3 {
         self.state().parts_after_the_end
     }
 
+    /// Counts `request`, kept to land late, as a part after the end when its sender sent it for
+    /// an upload that was not open then: that is the client's doing, not the network's.
+    pub fn note_late(&self, request: &HttpRequest) {
+        let mut state = self.state();
+        let ended = query(request, "uploadId").is_some_and(|id| !state.uploads.contains_key(&id));
+        if Shape::of(request) == Some(Shape::UploadPart) && ended {
+            state.parts_after_the_end = state.parts_after_the_end.saturating_add(1);
+        }
+    }
+
     /// Makes every conditional write answer 501 `NotImplemented`, as a
     /// provider without conditional writes does.
     pub fn refuse_conditional_writes(&self) {

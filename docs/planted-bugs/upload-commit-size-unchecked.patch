@@ -1,21 +1,23 @@
 diff --git a/crates/core/src/publish.rs b/crates/core/src/publish.rs
-index dd397f64..e3f77787 100644
 --- a/crates/core/src/publish.rs
 +++ b/crates/core/src/publish.rs
-@@ -171,9 +171,13 @@ impl<'s, S: ObjectStore> Writer<'s, S> {
+@@ -277,7 +277,11 @@
+             Ok(info) => info,
              Err(err) => return Err(unpublished(err, key, mode)),
          };
-         let keys = [key];
--        let info = settle(info, key, written, mode, || store.delete(&keys))
--            .await
--            .map_err(Unpublished::Failed)?;
+-        let info = settle(info, key, written).map_err(Unpublished::Failed)?;
 +        let info = if mode == WriteMode::New {
 +            info
 +        } else {
-+            settle(info, key, written, mode, || store.delete(&keys))
-+                .await
-+                .map_err(Unpublished::Failed)?
++            settle(info, key, written).map_err(Unpublished::Failed)?
 +        };
          let how = match mode {
              WriteMode::New => HowPublished::Created,
              WriteMode::Replace => HowPublished::Replaced,
+@@ -394,4 +398,4 @@
+ #[cfg(test)]
+ mod guard;
+ #[cfg(test)]
+-mod tests;
++mod tests;
+\ No newline at end of file

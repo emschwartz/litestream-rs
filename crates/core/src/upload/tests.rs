@@ -742,17 +742,22 @@ fn a_commit_that_answers_for_another_key_is_ambiguous_not_confirmed() {
     assert_eq!(failed.state, UploadState::ListFirst { confirmed: None });
 }
 
-/// The object such a commit left does not hold what was sent: it is deleted before the
-/// fault is reported, so no restore meets it while the retry waits.
+/// The object such a commit left is not deleted: the listing's read-back judges it.
 #[test]
-fn a_commit_that_answers_with_a_wrong_size_leaves_no_object() {
+fn a_commit_that_answers_with_a_wrong_size_is_not_deleted_and_is_judged_by_reading_it() {
     let (staging, remote) = (MemStore::new(), Probe::default());
-    stage(&staging, 1);
+    let bytes = stage(&staging, 1);
     remote.log().lie_about_size = true;
     let failed = failure(next(UploadState::At(None), &staging, &remote, 1));
     assert_eq!(failed.fault, Fault::UploadAmbiguous);
-    let listed = block_on(remote.inner.list(Level::ZERO, None, PageLimit::MAX)).unwrap();
-    assert!(listed.files.is_empty(), "{:?}", listed.files);
+    assert_eq!(files(&remote.inner).len(), 1, "nothing was deleted");
+    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    // Only the answer was wrong: the listing's read-back confirms the file, and it is not sent
+    // again.
+    remote.log().lie_about_size = false;
+    let listed = next(failed.state, &staging, &remote, 1).unwrap();
+    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
+    assert_eq!(remote.log().begins.len(), 1);
 }
 
 #[test]
@@ -1312,6 +1317,27 @@ fn a_rejected_commit_deletes_nothing_and_its_retry_reads_the_key_back() {
     assert_eq!(remote.log().deletes, Vec::new());
     let put = next(failed.state, &staging, &remote, 1).unwrap();
     assert_eq!(put.did, Did::AlreadyPut(key(1)));
+    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+}
+
+/// The store joined another number of parts than were sent, after it published: the next step
+/// lists and reads the object back, so a store without create-only writes is not asked to
+/// replace it unread.
+#[test]
+fn a_commit_that_joined_another_number_of_parts_lists_before_it_writes_again() {
+    let (staging, remote) = (MemStore::new(), Probe::default());
+    let bytes = stage(&staging, 1);
+    remote.log().commit_after.push_back(StoreError::Corrupt {
+        key: Some(key(1)),
+        cause: CorruptCause::PartCountMismatch { sent: 2 },
+    });
+    let failed = failure(next(UploadState::At(None), &staging, &remote, 1));
+    assert_eq!(failed.fault, Fault::UploadAmbiguous);
+    assert_eq!(failed.state, UploadState::ListFirst { confirmed: None });
+    assert_eq!(remote.log().deletes, Vec::new());
+    let listed = next(failed.state, &staging, &remote, 1).unwrap();
+    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
+    assert_eq!(remote.log().begins.len(), 1);
     assert_eq!(read_all(&remote.inner, &key(1)), bytes);
 }
 

@@ -225,6 +225,37 @@ fn gray_weather_draws_every_kind_and_the_default_mix_none() {
     );
 }
 
+/// Late requests replace a step from a stream of their own, as the weather does, and draw both
+/// sending one and landing one; the default mix draws neither.
+#[test]
+fn late_requests_move_no_step_they_do_not_replace() {
+    let is_late = |op: &Op| matches!(op, Op::LandLate(_) | Op::HttpFault(HttpFault::LandsLate(_)));
+    let (mut sent, mut landed) = (0, 0);
+    for n in 0..32 {
+        let mut weights = Weights::swarm(seed(n));
+        weights.late = 30;
+        let none = Weights {
+            late: 0,
+            ..weights.clone()
+        };
+        let with = history(seed(n), 400, &weights);
+        let without = history(seed(n), 400, &none);
+        for (a, b) in with.iter().zip(&without) {
+            if a != b {
+                assert!(is_late(a), "{a:?} replaced {b:?}");
+            }
+            sent += u32::from(is_late(a) && matches!(a, Op::HttpFault(_)));
+            landed += u32::from(matches!(a, Op::LandLate(_)));
+        }
+    }
+    assert!(sent > 0 && landed > 0, "{sent} {landed}");
+    assert!(
+        !history(seed(5), 20_000, &Weights::default())
+            .iter()
+            .any(is_late)
+    );
+}
+
 #[test]
 fn the_large_sizes_scale_commits_and_leave_every_draw_in_place() {
     let small = Weights::default();

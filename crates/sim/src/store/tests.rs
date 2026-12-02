@@ -184,13 +184,18 @@ fn bytes_refused_for_a_key_the_recorder_never_saw_land_stay_wasted() {
     assert_eq!(log.counts().refused_held_bytes, 0);
 }
 
-/// One size-mismatch upload through `faults`: the bytes sent and what the
-/// commit acknowledged.
+/// One size-mismatch level-0 upload through `faults`: the bytes sent and what
+/// the commit acknowledged.
 fn short_write(faults: &Faults<MemStore>, mode: WriteMode) -> (Vec<u8>, FileInfo) {
+    short_write_at(faults, 0, mode)
+}
+
+/// As [`short_write`], at `level`.
+fn short_write_at(faults: &Faults<MemStore>, level: u8, mode: WriteMode) -> (Vec<u8>, FileInfo) {
     let bytes = ltx(1, 1, 1, 1, None);
     let info = block_on(async {
         let mut up = faults
-            .begin_upload(&fkey(0, 1, 1), Timestamp::from_unix_millis(5), mode)
+            .begin_upload(&fkey(level, 1, 1), Timestamp::from_unix_millis(5), mode)
             .await?;
         up.write(&bytes).await?;
         up.commit().await
@@ -212,26 +217,27 @@ fn a_size_mismatch_publishes_a_byte_short_and_acknowledges_what_it_holds() {
     let held = block_on(read_all(&raw, &info.key)).unwrap();
     assert_eq!(held.as_slice(), bytes.split_last().unwrap().1);
     assert_eq!(info.size, u64::try_from(held.len()).unwrap());
-    assert!(faults.handle().damaged().is_empty());
 }
 
-/// A short object the engine left after a replace is damage at once: the key may have held an
-/// acknowledged object, so the engine must not delete it, and a restore may stop on it.
+/// A short level-0 object is damage at once, whichever way it was written: the engine must not
+/// delete it, so a restore may stop on it until the key is written again.
 #[test]
-fn a_short_object_a_replace_left_is_damage_the_store_keeps() {
-    let raw = MemStore::new();
-    let faults = Faults::new(
-        raw.clone(),
-        vec![(StoreOp::Upload, 0, FaultShape::SizeMismatch)],
-        1,
-    )
-    .corrupting_through(crate::remote::Bucket::Mem(raw.clone()));
-    let (_, info) = short_write(&faults, WriteMode::Replace);
-    assert_eq!(faults.handle().damaged(), vec![info.key]);
+fn a_short_level_0_object_is_damage_the_store_keeps() {
+    for mode in [WriteMode::New, WriteMode::Replace] {
+        let raw = MemStore::new();
+        let faults = Faults::new(
+            raw.clone(),
+            vec![(StoreOp::Upload, 0, FaultShape::SizeMismatch)],
+            1,
+        )
+        .corrupting_through(crate::remote::Bucket::Mem(raw.clone()));
+        let (_, info) = short_write(&faults, mode);
+        assert_eq!(faults.handle().damaged(), vec![info.key], "{mode:?}");
+    }
 }
 
-/// A short object the engine could not delete after a create-only write is damage the store
-/// keeps; one never deleted is not, so a restore that meets it stays judged.
+/// A short output the engine could not delete is damage the store keeps; one never deleted is
+/// not, so a restore that meets it stays judged.
 #[test]
 fn a_short_object_whose_delete_fails_is_damage_the_store_keeps() {
     let raw = MemStore::new();
@@ -248,7 +254,7 @@ fn a_short_object_whose_delete_fails_is_damage_the_store_keeps() {
         1,
     )
     .corrupting_through(crate::remote::Bucket::Mem(raw.clone()));
-    let (_, info) = short_write(&faults, WriteMode::New);
+    let (_, info) = short_write_at(&faults, 1, WriteMode::New);
     assert!(faults.handle().damaged().is_empty());
     assert!(block_on(faults.delete(&[info.key])).is_err());
     assert_eq!(faults.handle().damaged(), vec![info.key]);
@@ -269,7 +275,7 @@ fn a_short_object_whose_delete_a_crash_cut_off_is_damage_the_store_keeps() {
     let info = block_on(async {
         let mut up = faults
             .begin_upload(
-                &fkey(0, 1, 1),
+                &fkey(1, 1, 1),
                 Timestamp::from_unix_millis(5),
                 WriteMode::New,
             )
@@ -282,10 +288,10 @@ fn a_short_object_whose_delete_a_crash_cut_off_is_damage_the_store_keeps() {
         run_until(faults.delete(&[info.key]), Polls::new(0)),
         RunEnd::Crashed { polls: 0 }
     ));
-    assert_eq!(listed(&raw), 1);
+    block_on(read_all(&raw, &info.key)).unwrap();
     assert_eq!(faults.handle().damaged(), vec![info.key]);
     block_on(faults.delete(&[info.key])).unwrap();
-    assert_eq!(listed(&raw), 0);
+    block_on(read_all(&raw, &info.key)).unwrap_err();
     assert!(faults.handle().damaged().is_empty());
 }
 

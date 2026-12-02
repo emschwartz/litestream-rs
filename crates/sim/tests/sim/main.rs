@@ -48,6 +48,8 @@ mod kill_after_fault;
 #[cfg(test)]
 mod ladder;
 #[cfg(test)]
+mod late;
+#[cfg(test)]
 mod level_holes;
 #[cfg(test)]
 mod listed_foreign;

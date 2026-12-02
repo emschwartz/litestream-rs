@@ -1,0 +1,29 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+--- a/crates/core/src/maintain.rs
++++ b/crates/core/src/maintain.rs
+@@ -1345,7 +1345,7 @@
+             CorruptCause::CommitSizeMismatch { removed, .. } => !*removed,
+             // Go leaves such an output listed, as cover a restore may not be able to read. Its
+             // delete is the one request more than Go's (`docs/decisions/D377.md`).
+-            CorruptCause::PartCountMismatch { .. } => true,
++            CorruptCause::PartCountMismatch { .. } => false,
+             CorruptCause::ChecksumMismatch { .. }
+             | CorruptCause::NotARegularFile
+             | CorruptCause::TimestampOutOfRange
+diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
+--- a/crates/core/src/fault.rs
++++ b/crates/core/src/fault.rs
+@@ -977,9 +977,10 @@
+             StoreError::ScratchExhausted { .. } => Self::LocalDiskFull,
+             StoreError::CreateOnlyUnsupported { .. } => Self::CreateOnlyUnsupported,
+             StoreError::Corrupt { cause, .. } => match cause {
+-                CorruptCause::CommitSizeMismatch { .. }
+-                | CorruptCause::PartCountMismatch { .. } => Self::UploadAmbiguous,
+-                CorruptCause::ChecksumMismatch { .. } => Self::UploadChecksumMismatch,
++                CorruptCause::CommitSizeMismatch { .. } => Self::UploadAmbiguous,
++                CorruptCause::ChecksumMismatch { .. } | CorruptCause::PartCountMismatch { .. } => {
++                    Self::UploadChecksumMismatch
++                }
+                 CorruptCause::NotARegularFile
+                 | CorruptCause::TimestampOutOfRange
+                 | CorruptCause::BadCreatedAt => Self::RemoteCorrupt,

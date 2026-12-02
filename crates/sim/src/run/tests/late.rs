@@ -1,0 +1,235 @@
+//! What requests that land late excuse, and for how long.
+
+use lsr_core::{ObjectStore, Upload};
+
+use super::*;
+
+fn commit_op() -> Op {
+    Op::Commit {
+        pages: 1,
+        grow: false,
+    }
+}
+
+fn s3_runner(opts: Opts) -> Runner {
+    let opts = Opts {
+        remote_s3: true,
+        ..opts
+    };
+    let mut runner = Runner::configured(Seed::new(1), &opts);
+    apply_all(&mut runner, &[commit_op(), Op::Settle]);
+    runner
+}
+
+fn apply_all(runner: &mut Runner, ops: &[Op]) {
+    for op in ops {
+        runner.apply(op).unwrap_or_else(|v| panic!("{op:?}: {v}"));
+    }
+}
+
+fn wire(runner: &Runner) -> crate::remote::Wire {
+    std::sync::Arc::clone(runner.w.remote_raw.wire().unwrap())
+}
+
+/// The bucket joined an upload from another number of parts and published it. On a bucket without
+/// create-only writes the retry would replace it, so the engine reads it before any other write
+/// of it (docs/decisions/D377.md).
+#[test]
+fn an_upload_joined_from_another_number_of_parts_is_read_before_it_is_written_again() {
+    use lsr_store_s3::{Fault, Shape};
+    let mut runner = s3_runner(Opts {
+        remote_parts: crate::remote::Parts::new(64, 1),
+        no_create_only: true,
+        allow_stop: true,
+        ..Opts::default()
+    });
+    // The first create-only refusal is behind it: every upload replaces from here.
+    apply_all(&mut runner, &[commit_op(), Op::UntilPublished]);
+    let wire = wire(&runner);
+    wire.push(Fault::WrongPartCount {
+        on: Shape::Complete,
+    });
+    let from = wire.request_count();
+    apply_all(&mut runner, &[commit_op()]);
+    for _ in 0..40 {
+        apply_all(&mut runner, &[Op::Tick, Op::ClockJump(1_000)]);
+    }
+    assert_eq!(wire.pending(), 0, "the fault fired");
+    let sent = wire.requests_from(from);
+    let first = sent
+        .iter()
+        .position(|r| r.shape == Some(Shape::Complete))
+        .unwrap();
+    let path = &sent[first].path;
+    let next = sent[first + 1..]
+        .iter()
+        .find(|r| r.path == *path)
+        .unwrap_or_else(|| panic!("nothing more was sent for {path}"));
+    assert_eq!(next.shape, Some(Shape::Get), "{path}");
+}
+
+/// A level-0 object a size mismatch left short is damage until its key is written again, also by
+/// a request that lands late. After that a restore it stops is a failure.
+#[test]
+fn a_short_object_written_again_excuses_no_later_restore() {
+    for late in [false, true] {
+        let mut runner = s3_runner(Opts::default());
+        let short = Op::StoreFault {
+            target: crate::Target::Remote,
+            op: lsr_core::StoreOp::Upload,
+            ahead: 0,
+            shape: crate::FaultShape::SizeMismatch,
+        };
+        apply_all(&mut runner, &[short, commit_op(), Op::Tick, Op::Tick]);
+        let [key] = runner.w.remote_faults.damaged()[..] else {
+            panic!("the upload was left short");
+        };
+        apply_all(&mut runner, &[Op::Restore]);
+        if late {
+            // The bucket refuses the create-only retry; the replace after it lands late.
+            wire(&runner).push(lsr_store_s3::Fault::Pass {
+                on: lsr_store_s3::Shape::Put,
+            });
+            let put = crate::generate::HttpShape::Put;
+            let lands_late = crate::generate::HttpFault::LandsLate(put);
+            apply_all(&mut runner, &[Op::HttpFault(lands_late)]);
+            for _ in 0..40 {
+                if wire(&runner).late() > 0 {
+                    break;
+                }
+                apply_all(&mut runner, &[Op::Tick, Op::ClockJump(1_000)]);
+            }
+            assert_eq!(runner.w.remote_faults.damaged(), vec![key], "not landed");
+            apply_all(&mut runner, &[Op::LandLate(0)]);
+        } else {
+            apply_all(&mut runner, &[Op::UntilPublished]);
+        }
+        assert!(runner.w.remote_faults.damaged().is_empty(), "late {late}");
+        assert_eq!(runner.w.remote_faults.dealt(), vec![key]);
+        apply_all(&mut runner, &[Op::Restore]);
+        cut(&runner, &key);
+        runner.apply(&Op::Restore).unwrap_err();
+    }
+}
+
+/// Damage no fault of the run explains: two bytes off the end, one more than the fault takes.
+fn cut(runner: &Runner, key: &lsr_core::FileKey) {
+    lsr_core::conformance::block_on(async {
+        let len = lsr_core::ReadLen::new(lsr_core::ReadLen::MAX_RAW).unwrap();
+        let raw = &runner.w.remote_raw;
+        let mut bytes = raw.read(key, 0, len).await.unwrap();
+        bytes.truncate(bytes.len().saturating_sub(2));
+        let at = Timestamp::from_unix_millis(1);
+        let mut up = raw
+            .begin_upload(key, at, lsr_core::WriteMode::Replace)
+            .await
+            .unwrap();
+        up.write(&bytes).await.unwrap();
+        up.commit().await.unwrap();
+    });
+}
+
+/// A level-0 replace sent straight through the store, as the running process's own.
+fn replace_sent_late(runner: &Runner) {
+    use lsr_store_s3::{Fault, Shape};
+    wire(runner).push(Fault::LandsLate { on: Shape::Put });
+    lsr_core::conformance::block_on(async {
+        let at = Timestamp::from_unix_millis(1);
+        let remote = &runner.w.remote;
+        let mut up = remote
+            .begin_upload(&staged_key(9), at, lsr_core::WriteMode::Replace)
+            .await
+            .unwrap();
+        up.write(b"a replace").await.unwrap();
+        up.commit().await.unwrap_err();
+    });
+    assert_eq!(wire(runner).late(), 1);
+}
+
+/// A process's report excuses its own late replaces only: one the next process sends before it
+/// has reported anything fails when it lands, and one the reporting process sent does not.
+#[test]
+fn a_report_before_a_restart_excuses_no_replace_sent_after_it() {
+    let reported = || {
+        let mut runner = s3_runner(Opts {
+            no_create_only: true,
+            allow_stop: true,
+            ..Opts::default()
+        });
+        apply_all(&mut runner, &[commit_op(), Op::Settle]);
+        assert!(runner.actor.degraded(Task::Upload).is_some());
+        runner
+    };
+    let mut runner = reported();
+    replace_sent_late(&runner);
+    apply_all(&mut runner, &[Op::Restart]);
+    runner.land_late(0).unwrap();
+
+    let mut runner = reported();
+    apply_all(&mut runner, &[Op::Restart]);
+    replace_sent_late(&runner);
+    runner.judge_unguarded().unwrap();
+    let failed = runner.land_late(0).unwrap_err();
+    assert!(
+        matches!(failed, Violation::UnguardedReplace { .. }),
+        "{failed}"
+    );
+}
+
+/// A part sent before its upload ended may arrive after it. One sent after the end is the
+/// client's fault, also when it is kept to land late.
+#[test]
+fn a_late_part_is_judged_by_when_it_was_sent() {
+    use lsr_store_s3::{
+        BucketName, Endpoint, Fault, Prefix, RequestBuilder, S3Config, S3Credentials, SecretString,
+        Shape, Transport, parse_create,
+    };
+    let config = S3Config::new(
+        Endpoint::new("http://sim.invalid:9000").unwrap(),
+        BucketName::new("sim").unwrap(),
+        Prefix::new("db").unwrap(),
+    );
+    let credentials = S3Credentials::new("SIMKEY".to_owned(), SecretString::new("sim".to_owned()));
+    let build = RequestBuilder::new(&config, &credentials).unwrap();
+    let now = Timestamp::from_unix_millis(1_700_000_000_000);
+    for after_the_end in [false, true] {
+        let mut runner = s3_runner(Opts {
+            remote_parts: crate::remote::Parts::new(64, 1),
+            ..Opts::default()
+        });
+        let (wire, key) = (wire(&runner), staged_key(9));
+        let create = build.create_multipart(now, &key, now).unwrap();
+        let id = parse_create(&wire.send(create).unwrap()).unwrap();
+        let one = lsr_core::PartNumber::new(1).unwrap();
+        let part = || build.upload_part(now, &key, &id, one, vec![7; 64]).unwrap();
+        let etag = wire
+            .send(part())
+            .unwrap()
+            .header("etag")
+            .unwrap()
+            .to_owned();
+        let late = || {
+            let on = Shape::UploadPart;
+            wire.push(Fault::LandsLate { on });
+            wire.send(part()).unwrap_err();
+        };
+        if !after_the_end {
+            late();
+        }
+        let complete = build.complete_multipart(now, &key, &id, &[etag]).unwrap();
+        assert_eq!(wire.send(complete).unwrap().status(), 200);
+        if after_the_end {
+            late();
+        }
+        runner.apply(&Op::LandLate(0)).unwrap();
+        let judged = runner.judge_parts();
+        if after_the_end {
+            assert!(
+                matches!(judged, Err(Violation::PartAfterTheEnd { parts: 1 })),
+                "{judged:?}"
+            );
+        } else {
+            judged.unwrap();
+        }
+    }
+}

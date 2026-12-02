@@ -290,7 +290,13 @@ fn a_takeover_the_driver_cannot_write_keeps_the_staged_files_and_waits() {
 /// drops it, and a snapshot replaces it. Returns the rig, the actor, and when
 /// the snapshot is due.
 fn own_upload_unconfirmed_then_dropped() -> (Rig, Actor, i64) {
-    let (mut rig, mut actor) = caught_up();
+    own_upload_unconfirmed_then_dropped_under(cfg())
+}
+
+fn own_upload_unconfirmed_then_dropped_under(config: ActorConfig) -> (Rig, Actor, i64) {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(config);
+    rig.settle(&mut actor, T0);
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
     rig.commit(4);
@@ -374,6 +380,83 @@ fn a_snapshot_on_an_id_a_running_drop_vouched_for_gives_way_to_the_replicas_copy
         "{seen:?}"
     );
     assert_eq!(super::restored(&rig), 4);
+}
+
+/// A drop vouched for 4, the replica lacks it, and the snapshot put at 4 is taken one byte short.
+/// Two failed reads of it read as a divergence (`docs/decisions/D351.md`), so it stands. Restores
+/// of 4 and above refuse it, never giving an earlier state, until the next level-9 snapshot;
+/// those below it are exact (`docs/decisions/D377.md`).
+#[test]
+fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_snapshot() {
+    let day: i64 = 86_400_000;
+    let (mut rig, mut actor, mut now) = own_upload_unconfirmed_then_dropped_under(super::go_like());
+    let four = FileKey::staged(tx(4));
+    // The fixture's own failed delete is spent first.
+    drop(block_on(rig.remote.inner.delete(&[four])));
+    block_on(rig.remote.inner.delete(&[four])).unwrap();
+    rig.remote
+        .inner
+        .inject_failure_after_publish(StoreError::Corrupt {
+            key: None,
+            cause: crate::store::CorruptCause::CommitSizeMismatch {
+                wrote: 2,
+                stored: 1,
+                removed: false,
+            },
+        });
+    let mut short = false;
+    for _ in 0..20 {
+        let tick = rig.tick(&mut actor, now);
+        if let Some(Event::Retrying { fault, until }) = event(&tick) {
+            now = now.max(until.unix_millis());
+            if *fault == Fault::UploadAmbiguous {
+                short = true;
+                break;
+            }
+        }
+    }
+    assert!(short, "the put of 4 was acknowledged short");
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let mut bytes = block_on(rig.remote.inner.read(&four, 0, all)).unwrap();
+    bytes.pop();
+    block_on(async {
+        let mut up = rig
+            .remote
+            .inner
+            .begin_upload(&four, ts(now), WriteMode::Replace)
+            .await
+            .unwrap();
+        up.write(&bytes).await.unwrap();
+        up.commit().await.unwrap();
+    });
+    let get = |rig: &Rig, target| {
+        let sink = MemSink::new();
+        block_on(restore(&rig.remote.inner, target, sink.clone()))
+            .map(|_| sink.published().unwrap().page(1).unwrap()[0])
+    };
+    rig.follow(&mut actor, now, 10);
+    assert_eq!(
+        block_on(rig.remote.inner.read(&four, 0, all)).unwrap(),
+        bytes,
+        "the short object stands"
+    );
+    for target in [
+        RestoreTarget::Latest,
+        RestoreTarget::Txid(tx(4)),
+        RestoreTarget::Txid(tx(5)),
+        RestoreTarget::AsOf(ts(now + 1)),
+    ] {
+        let refused = get(&rig, target);
+        assert!(
+            matches!(&refused, Err(crate::RestoreError::File { key, .. }) if *key == four),
+            "{target:?}: {refused:?}"
+        );
+    }
+    assert_eq!(get(&rig, RestoreTarget::Txid(tx(3))).unwrap(), 3);
+    rig.commit(5);
+    rig.follow(&mut actor, T0 + day + 1, 40);
+    assert_eq!(get(&rig, RestoreTarget::Latest).unwrap(), 5);
+    get(&rig, RestoreTarget::Txid(tx(4))).unwrap_err();
 }
 
 /// The drop leaves nothing to upload, and the staging write of the
