@@ -268,7 +268,7 @@ pub enum CorruptCause {
 pub enum RootLayout {
     /// `/0000/`: Go before v0.5.19, for a bucket named with a slash after it.
     Slash,
-    /// `0000/`: Go v0.5.19 and later.
+    /// `0000/`: Go v0.5.19 and later, and earlier Go on MinIO, which drops the slash.
     Clean,
     /// `./0000/`: Go before v0.5.19, for `s3://bucket` with no slash. No object path under it can be
     /// requested, so a replica here is never read or written.
@@ -354,7 +354,7 @@ impl fmt::Display for RootRefusal {
                 )
             }
             Self::DropsSlash => f.write_str(
-                "the bucket holds no replica, and its server works like MinIO: it would store files meant for /0000/ under 0000/, where no Go Litestream release looks. Nothing was written. Set a path for the replica, such as s3://bucket/path",
+                "the bucket holds no replica, and its server works like MinIO: it would store files meant for /0000/ under 0000/, where Go Litestream cannot restore them. Nothing was written. Set a path for the replica, such as s3://bucket/path",
             ),
             Self::Undecided(layout) => write!(
                 f,
@@ -1223,7 +1223,7 @@ mod tests {
         assert_eq!(PartNumber::new(10_000).map(PartNumber::get), Some(10_000));
     }
 
-    const DROPS_SLASH_TEXT: &str = "the bucket holds no replica, and its server works like MinIO: it would store files meant for /0000/ under 0000/, where no Go Litestream release looks. Nothing was written. Set a path for the replica, such as s3://bucket/path";
+    const DROPS_SLASH_TEXT: &str = "the bucket holds no replica, and its server works like MinIO: it would store files meant for /0000/ under 0000/, where Go Litestream cannot restore them. Nothing was written. Set a path for the replica, such as s3://bucket/path";
 
     /// A refused root names the folders found and the ways out, and calls no object corrupt.
     #[test]

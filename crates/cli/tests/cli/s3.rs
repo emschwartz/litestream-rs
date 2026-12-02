@@ -273,7 +273,7 @@ fn empty_minio(mut stream: TcpStream) {
     drop(stream.write_all(response.as_bytes()));
 }
 
-const DROPS_SLASH: &str = "the bucket holds no replica, and its server works like MinIO: it would store files meant for /0000/ under 0000/, where no Go Litestream release looks. Nothing was written. Set a path for the replica, such as s3://bucket/path";
+const DROPS_SLASH: &str = "the bucket holds no replica, and its server works like MinIO: it would store files meant for /0000/ under 0000/, where Go Litestream cannot restore them. Nothing was written. Set a path for the replica, such as s3://bucket/path";
 
 /// Every command that reads the replica says what is wrong and what to do, on one line; a missing
 /// replica does not excuse it.
