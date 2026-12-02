@@ -441,8 +441,6 @@ struct Runner {
     /// For each request kept to land late, oldest first: whether the process that sent it had
     /// reported the upload task degraded (`run::create_only`).
     late_reported: Vec<bool>,
-    /// Whether the upload task stood degraded at the last unguarded-replace judgment.
-    was_reported: bool,
     responses: Responses,
     /// Whether retention deletes, for the running engine and the next boot.
     retention: RetentionMode,
@@ -481,7 +479,8 @@ struct Runner {
     expected: Vec<StopCause>,
     /// A drawn step that has nothing to act on is skipped, not a failure.
     lenient: bool,
-    // Parts the network delivered late to an upload that had ended: not sent then.
+    // Parts the network delivered late to an upload that had ended. One sent after the end too
+    // was counted when it was sent (`FakeS3::note_late`), and only its arrival is here.
     late_parts: u64,
     kill_after_fault: bool,
     /// A fault operation was applied since the last kill: the law kills once per operation, so
@@ -673,7 +672,6 @@ impl Runner {
             allow_stop: false,
             unguarded_seen: 0,
             late_reported: Vec::new(),
-            was_reported: false,
             responses: Responses::GO_LIKE,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -730,6 +728,7 @@ impl Runner {
     }
 
     fn reboot(&mut self) {
+        self.note_late_sent();
         // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
         self.denial_in_flight.clear();
         self.engine_known.forget();
@@ -1993,7 +1992,8 @@ impl Runner {
     /// run itself made, however long after the fault, and not a bug. A damaged key that is gone
     /// from the replica excuses nothing.
     fn remote_damage_stands(&self) -> bool {
-        let damaged = self.w.remote_faults.damaged();
+        // One rewritten since counts too: a report may name the damage it read before.
+        let damaged = self.w.remote_faults.dealt();
         self.w
             .remote_raw
             .stored()
@@ -3480,7 +3480,7 @@ pub fn run_ops(seed: Seed, ops: &[Op], opts: &Opts) -> Result<RunReport, Failure
     if opts.record {
         runner.report.remote_events = runner.w.remote_recorder.events();
         runner.report.staging_events = runner.w.staging_recorder.events();
-        runner.report.remote_damaged = runner.w.remote_faults.damaged();
+        runner.report.remote_damaged = runner.w.remote_faults.dealt();
         runner.report.remote_rejected = runner.w.remote_faults.rejected();
         runner
             .report

@@ -63,7 +63,8 @@ impl Runner {
 
     /// The S3 bucket's own account of its multipart uploads, which no object listing shows:
     /// no part arrived for an upload that was already completed or aborted (S3 may keep such
-    /// a part, and bill for it, with nothing left that names it), and a sweep of abandoned
+    /// a part, and bill for it, with nothing left that names it; one sent before the end that only
+    /// arrived after it is excused), and a sweep of abandoned
     /// uploads that succeeded left none open.
     ///
     /// # Errors

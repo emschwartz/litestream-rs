@@ -1617,10 +1617,11 @@ impl World {
         let mut exempt = self.remote_faults.rejected();
         exempt.extend(self.remote_recorder.rejected());
         let damaged = self.remote_faults.damaged();
+        let dealt = self.remote_faults.dealt();
         let flipped = self.remote_faults.flipped();
         for key in &self.repaired {
             let bad_reads = flipped.iter().filter(|seen| *seen == key).count();
-            if !damaged.contains(key) && bad_reads < 2 {
+            if !dealt.contains(key) && bad_reads < 2 {
                 return Err(Violation::DeletedOnOneRead {
                     key: key.to_string(),
                 });

@@ -1,0 +1,13 @@
+diff --git a/crates/sim/src/run/create_only.rs b/crates/sim/src/run/create_only.rs
+--- a/crates/sim/src/run/create_only.rs
++++ b/crates/sim/src/run/create_only.rs
+@@ -46,7 +46,8 @@
+     pub(super) fn note_late_sent(&mut self) {
+         let late = self.w.remote_raw.wire().map_or(0, |wire| wire.late());
+         let reported = self.actor.degraded(Task::Upload).is_some();
+-        self.late_reported.resize(late, reported);
++        let ever = reported || self.late_reported.contains(&true) || self.report.crashes > 0;
++        self.late_reported.resize(late, ever);
+     }
+ 
+     /// Delivers the late request at `at` and judges what it replaced by what the process that

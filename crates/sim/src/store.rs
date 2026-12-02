@@ -153,6 +153,9 @@ struct FaultState {
     schedule: Vec<Entry>,
     rng: SeededEntropy,
     damaged: Vec<FileKey>,
+    // Level-0 objects a size mismatch left short, with the short object's digest: damage only
+    // while the store holds those bytes.
+    short_kept: Vec<(FileKey, Option<u64>)>,
     rejected: Vec<FileKey>,
     // Objects a size mismatch left one byte short, while they are.
     short: Vec<FileKey>,
@@ -262,6 +265,7 @@ impl FaultState {
 #[derive(Clone, Debug)]
 pub struct FaultHandle {
     state: Arc<Mutex<FaultState>>,
+    raw: Option<crate::remote::Bucket>,
 }
 
 impl FaultHandle {
@@ -313,12 +317,34 @@ impl FaultHandle {
     /// level-0 write, which it must not delete, or after any other write whose
     /// delete failed or was cut off by a crash before it returned. In order: where the damage really landed, whatever the
     /// scenario meant to hit.
+    ///
+    /// A short level-0 object counts while the bucket holds the short bytes, whatever wrote the
+    /// key again: a retry, one whose answer was lost, or a request that landed late.
     #[must_use]
     pub fn damaged(&self) -> Vec<FileKey> {
+        let short = lock(&self.state).short_kept.clone();
+        let landed = self.raw.as_ref().map(crate::remote::Bucket::landed);
+        let mut damaged: Vec<FileKey> = short
+            .into_iter()
+            .filter(|(key, short)| {
+                landed
+                    .as_ref()
+                    .is_some_and(|at| short.is_some() && at(key) == *short)
+            })
+            .map(|(key, _)| key)
+            .collect();
         let state = lock(&self.state);
-        state
-            .damaged
-            .iter()
+        damaged.extend(state.damaged.iter().chain(&state.deleting));
+        damaged
+    }
+
+    /// Every object the store damaged so far, [`Self::damaged`] and those written again since.
+    #[must_use]
+    pub fn dealt(&self) -> Vec<FileKey> {
+        let state = lock(&self.state);
+        let short = state.short_kept.iter().map(|(key, _)| key);
+        short
+            .chain(&state.damaged)
             .chain(&state.deleting)
             .copied()
             .collect()
@@ -471,6 +497,7 @@ impl<S> Faults<S> {
             schedule,
             rng: SeededEntropy::new(seed),
             damaged: Vec::new(),
+            short_kept: Vec::new(),
             short: Vec::new(),
             deleting: Vec::new(),
             flipped: Vec::new(),
@@ -518,6 +545,7 @@ impl<S> Faults<S> {
     pub fn handle(&self) -> FaultHandle {
         FaultHandle {
             state: Arc::clone(&self.state),
+            raw: self.raw.clone(),
         }
     }
 
@@ -924,10 +952,11 @@ impl<U: Upload> FaultsUpload<U> {
                 // unless that delete failed or a crash cut it off.
                 if let Some(raw) = &self.raw {
                     truncate(raw, &info).await?;
+                    let held = raw.landed()(&info.key);
                     let mut state = lock(&self.state);
                     let kept = self.key.level() == Level::ZERO;
                     if kept {
-                        state.damaged.push(info.key);
+                        state.short_kept.push((info.key, held));
                     } else {
                         state.short.push(info.key);
                     }

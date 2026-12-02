@@ -190,6 +190,8 @@ struct Script {
 pub struct FaultTransport<T> {
     inner: T,
     script: Mutex<Script>,
+    /// Told of each request as it is kept to land late: when its sender sent it.
+    on_late: Option<fn(&T, &HttpRequest)>,
 }
 
 impl<T: Transport> FaultTransport<T> {
@@ -199,7 +201,15 @@ impl<T: Transport> FaultTransport<T> {
         Self {
             inner,
             script: Mutex::new(Script::default()),
+            on_late: None,
         }
+    }
+
+    /// Calls `note` with each request kept to land late, as it is kept.
+    #[must_use]
+    pub fn noting_late(mut self, note: fn(&T, &HttpRequest)) -> Self {
+        self.on_late = Some(note);
+        self
     }
 
     /// The wrapped transport.
@@ -317,6 +327,9 @@ impl<T: Transport> Transport for FaultTransport<T> {
             } => Ok(error_response(status, code, retry_after)),
             Fault::Transport { err, .. } => Err(err),
             Fault::LandsLate { .. } => {
+                if let Some(note) = self.on_late {
+                    note(&self.inner, &request);
+                }
                 self.script().late.push_back(request);
                 Err(TransportError::Timeout)
             }
