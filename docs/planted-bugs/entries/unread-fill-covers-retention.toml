@@ -1,0 +1,9 @@
+# A compaction that closed a hole sits behind the newest file of its level, which is all the boot's
+# read-back reads. Cut short by a crash, it counts as cover and retention deletes its inputs.
+name = "unread-fill-covers-retention"
+fix = "claude/audit-all-covers"
+package = "lsr-core"
+tests = [
+    "actor::tests::audit::a_damaged_hole_fill_is_not_cover_for_retention_after_a_restart",
+]
+unaided_miss = "It needs a hole in a level that a later run fills, the fill damaged by a crash, and a restart; the swarm does not build a hole in a level."

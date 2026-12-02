@@ -43,10 +43,11 @@ use std::time::Duration;
 
 use lsr_ltx::{Timestamp, Txid};
 
+use super::audit::ReadBackFrom;
 use super::{CompactJob, DeleteJob, Job, MaintainError, Outcome};
 use crate::compact::{CompactError, MAX_INPUTS};
 use crate::fault::{Backoff, Fault, backoff_wait};
-use crate::layout::{FileKey, Level};
+use crate::layout::{FileInfo, FileKey, Level};
 use crate::store::StoreError;
 
 /// The wait a throttled store asked for, if the job failed on one.
@@ -100,9 +101,30 @@ pub struct MaintainState {
     /// By level, when this engine last compacted into it everything its sources held
     /// ([`Self::drained_since`]).
     drained: BTreeMap<Level, Timestamp>,
+    /// What the last read-back left unread.
+    read_back: ReadBackFrom,
 }
 
 impl MaintainState {
+    /// Notes a read-back that found every newest file sound.
+    pub(crate) fn note_read_back(&mut self, from: ReadBackFrom) {
+        self.read_back = from;
+    }
+
+    /// The files of `level` (ascending) that may be cover for level-0 retention. No fill is
+    /// written at the top level or above it, so every file there may be.
+    pub(super) fn cover<'a>(
+        &self,
+        level: Level,
+        top: Level,
+        files: &'a [FileInfo],
+    ) -> &'a [FileInfo] {
+        if level >= top {
+            return files;
+        }
+        self.read_back.since(level, files)
+    }
+
     /// Keeps the restore chain of `txid` from retention, or (`None`) lets the
     /// last kept restore point go.
     pub const fn set_kept_restore_point(&mut self, txid: Option<Txid>) {

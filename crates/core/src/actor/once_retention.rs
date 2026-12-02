@@ -142,7 +142,10 @@ impl Actor {
         let enforcing = self.kept.cfg.maintenance.retention() == RetentionMode::Enforce;
         if enforcing && self.engine.maintain.read_back_owed {
             match read_back(env.remote, &inventory).await {
-                Ok(ReadBack::Sound) => self.engine.maintain.read_back_owed = false,
+                Ok(ReadBack::Sound(from)) => {
+                    self.engine.maintain.state.note_read_back(from);
+                    self.engine.maintain.read_back_owed = false;
+                }
                 Ok(ReadBack::Rotten { .. }) => {
                     let fault = Fault::RemoteCorrupt;
                     return Some(self.retention_ended(FinalRetention::Failed { deleted, fault }));

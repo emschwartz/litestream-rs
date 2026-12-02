@@ -349,11 +349,14 @@ fn after_a_restart_retention_reads_the_created_at_times_it_does_not_know() {
     let left = Rig::files(&rig.remote, Level::ZERO).len();
     let mark = rig.remote.requests_made();
     let mut restarted = Actor::new(paced());
-    // Long enough for retention to pass every file the first process left.
-    let now = drive(&mut rig, &mut restarted, now, now + 480_000);
+    // Long enough for retention to pass every file the first process left: those whose cover the
+    // boot did not read wait, unread, for the next level's compaction and a whole listing.
+    let now = drive(&mut rig, &mut restarted, now, now + 1_380_000);
     let first = bill(&rig, mark);
     let heads = first.get(&(Request::Head, 0)).copied().unwrap_or(0);
-    assert!(heads > 0 && heads <= left + 8, "{left} left: {first:?}");
+    assert!(heads > 0 && heads <= left + 24, "{left} left: {first:?}");
+    let zero = Rig::files(&rig.remote, Level::ZERO).len();
+    assert!(zero < 450, "{zero} level-0 files: the held ones went");
     let mark = rig.remote.requests_made();
     drive(&mut rig, &mut restarted, now, now + 240_000);
     let second = bill(&rig, mark);

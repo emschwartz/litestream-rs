@@ -8,5 +8,6 @@ diff --git a/crates/core/src/actor/once_retention.rs b/crates/core/src/actor/onc
 -        if enforcing && self.engine.maintain.read_back_owed {
 +        if false && enforcing && self.engine.maintain.read_back_owed {
              match read_back(env.remote, &inventory).await {
-                 Ok(ReadBack::Sound) => self.engine.maintain.read_back_owed = false,
-                 Ok(ReadBack::Rotten { .. }) => {
+                 Ok(ReadBack::Sound(from)) => {
+                     self.engine.maintain.state.note_read_back(from);
+                     self.engine.maintain.read_back_owed = false;
