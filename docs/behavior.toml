@@ -1234,7 +1234,7 @@ recovered_by = "sim::`with_retention_off_a_long_run_deletes_nothing_and_still_co
 [[row]]
 table = "Maintenance and retention"
 id = "MAINT-7"
-circumstance = "Retention: snapshots older than the retention period; the merged files only those snapshots needed; level-0 files older than 5 minutes that a kept merged file covers. A file below the snapshot floor is deleted only once the next configured level's newest file ends at or after the file's last transaction (D374). The top level and any level above it are not held back. Never the last file of a level (`retain.rs`)"
+circumstance = "Retention: snapshots older than the retention period; the merged files only those snapshots needed; level-0 files older than 5 minutes that a kept merged file covers. A file that only snapshots past the retention period needed is deleted once the next configured level's newest file covers that file's last transaction (D374). The top level, and any level above it, skips this check. Never the last file of a level (`retain.rs`)"
 response = "One delete job of at most 1000 keys, self-checked (G5)"
 signal = "Event `Deleted(n)`"
 at_risk = "The deleted history, by intent"
