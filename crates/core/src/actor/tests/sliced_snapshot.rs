@@ -245,8 +245,9 @@ fn a_snapshot_whose_upload_waits_for_its_parts_is_no_slice() {
     );
 }
 
-/// With a commit waiting at every tick the snapshot's slices go first for exactly their share,
-/// then the commit is synced, and so on until the snapshot is whole.
+/// With a commit waiting at every tick the snapshot's slices go first for exactly their share, a
+/// file put whole between them counted in it, then the commit is synced, and so on until the
+/// snapshot is whole.
 #[test]
 fn a_snapshot_goes_first_for_exactly_its_share_while_commits_wait() {
     let (mut rig, mut actor) = before_a_long_snapshot();
@@ -256,7 +257,7 @@ fn a_snapshot_goes_first_for_exactly_its_share_while_commits_wait() {
         rig.wal
             .append_tx(&[(pg(PAGES), vec![n; PS.bytes()])], nz(PAGES));
         match event(&rig.tick(&mut actor, T0)) {
-            Some(Event::Sending { .. }) => run += 1,
+            Some(Event::Sending { .. } | Event::Uploaded(_)) => run += 1,
             other => {
                 syncs += u32::from(matches!(other, Some(Event::Synced { .. })));
                 (longest, run) = (longest.max(run), 0);
