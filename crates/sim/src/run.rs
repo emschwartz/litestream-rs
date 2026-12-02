@@ -3121,6 +3121,7 @@ impl Runner {
         };
         let mark = match crate::go_judge::judge(&self.w, go)? {
             crate::go_judge::Judged::Agreed(_) => crate::go_judge::JUDGED_MARK,
+            crate::go_judge::Judged::AgreedTainted(_) => crate::go_judge::TAINTED_MARK,
             crate::go_judge::Judged::Unjudged(why) => why.mark(),
         };
         self.report.reach.bump(mark);
