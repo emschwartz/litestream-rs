@@ -69,7 +69,7 @@ impl S3Url {
             .decode_utf8()
             .map(|p| clean(&p))
             .map_err(|_bytes| ReplicaProblem::BadUrl)?;
-        // Go's `path.Clean("")` is `.`, so `s3://bucket` has the path `.`, and its keys are
+        // Before v0.5.19 Go's `path.Clean("")` is `.`, so `s3://bucket` has that path and its keys are
         // `./0000/<file>`: a name the `url` type cannot carry, since it drops a `.` segment. Refused
         // here, by a name that says what to write, rather than by the store as an unclean prefix.
         // `s3://bucket/` cleans to `/` and is the bare bucket.

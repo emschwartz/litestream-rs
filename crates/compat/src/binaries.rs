@@ -22,7 +22,8 @@ pub enum GoVersion {
     V0_5_16,
     /// A later release on the block encoding.
     V0_5_18,
-    /// The pinned upstream commit d642746 the research read.
+    /// The pinned upstream commit d642746 the research read, which is the tag v0.5.19
+    /// (`git rev-parse v0.5.19^{commit}`), so the newest release has no fixtures of its own.
     Head,
 }
 
@@ -86,10 +87,10 @@ const FIRST_FILE_VFS_PATCH: u32 = 3;
 const FIRST_SNAPSHOT_RETRY_PATCH: u32 = 4;
 
 /// The first release tag that stops reading the WAL at the wal-index's committed end
-/// (upstream [`WAL_INDEX_END_COMMIT`], #1581), or `None` while no release contains that
-/// commit. When upstream tags one, this becomes `Some(N)`: `wal_index_end_follows_the_clone`
-/// in `tests/compat/releases.rs` fails until it does.
-pub const FIRST_WAL_INDEX_END_PATCH: Option<u32> = None;
+/// (upstream [`WAL_INDEX_END_COMMIT`], #1581). `git tag --contains` the commit lists v0.5.19
+/// and no earlier tag; `wal_index_end_follows_the_clone` in `tests/compat/releases.rs` checks
+/// the same of every known release.
+pub const FIRST_WAL_INDEX_END_PATCH: u32 = 19;
 
 /// The upstream commit that made Go read the committed WAL end from the wal-index:
 /// "fix(db): do not replicate WAL frames past the wal-index mxFrame (#1581)", 2026-11-19.
@@ -163,15 +164,14 @@ impl GoBuild {
     /// overwrites. Releases through v0.5.18 read the WAL file to its last valid frame, so one
     /// that boots on such a tail while the application keeps its connection open can replicate
     /// a transaction that never happened (#38). Upstream [`WAL_INDEX_END_COMMIT`] reads
-    /// `mxFrame` first (`walIndexMaxFrame`, `db.go`); no release contains it yet
+    /// `mxFrame` first (`walIndexMaxFrame`, `db.go`), from v0.5.19
     /// ([`FIRST_WAL_INDEX_END_PATCH`]).
     ///
     /// A commit or `main` counts as containing it: the pinned d642746 and upstream's newest commit both
     /// do. A commit older than the fix is then held to the strict expectation, so it can fail
     /// loudly on the bug but never pass by an exception it should not get.
     pub fn reads_wal_index_end(&self) -> bool {
-        release_patch(&self.name)
-            .is_none_or(|n| FIRST_WAL_INDEX_END_PATCH.is_some_and(|first| n >= first))
+        release_patch(&self.name).is_none_or(|n| n >= FIRST_WAL_INDEX_END_PATCH)
     }
 
     /// Where the built VFS extension lives; an error naming the build script when absent.
@@ -227,10 +227,16 @@ pub const QUIRKS: &[QuirkEntry] = &[];
 /// Every upstream release tag `v0.5.N` (no pre-release suffix) the table knows. A tag in the
 /// clone that is not here fails `every_release_tag_is_known`, so a new upstream release
 /// needs a page-encoding decision here, never a silent drop.
-pub const KNOWN_RELEASES: [&str; 19] = [
+///
+/// v0.5.19 was read at its tag, commit d642746: block pages (`go.mod` names ltx v0.5.3, whose
+/// encoder calls the LZ4 block compressor), `litestream-timestamp` on upload
+/// (`s3/replica_client.go`), `LITESTREAM_REPLICA_URL` in its VFS (`cmd/litestream-vfs/main.go`),
+/// and the snapshot retry and the wal-index end by ancestry (`git merge-base --is-ancestor`
+/// feb65fb and bcd69ae). No quirk: the default toolchain builds it.
+pub const KNOWN_RELEASES: [&str; 20] = [
     "v0.5.0", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4", "v0.5.5", "v0.5.6", "v0.5.7", "v0.5.8",
     "v0.5.9", "v0.5.10", "v0.5.11", "v0.5.12", "v0.5.13", "v0.5.14", "v0.5.15", "v0.5.16",
-    "v0.5.17", "v0.5.18",
+    "v0.5.17", "v0.5.18", "v0.5.19",
 ];
 
 /// The environment variable naming the builds to test, space separated.
@@ -405,6 +411,7 @@ mod tests {
             ("v0.5.9", PageEncoding::Frame),
             ("v0.5.15", PageEncoding::Frame),
             ("v0.5.16", PageEncoding::Block),
+            ("v0.5.19", PageEncoding::Block),
             ("v0.5.100", PageEncoding::Block),
             ("d642746", PageEncoding::Block),
             ("main", PageEncoding::Block),
@@ -421,6 +428,7 @@ mod tests {
             ("v0.5.15", false),
             ("v0.5.16", true),
             ("v0.5.18", true),
+            ("v0.5.19", true),
             ("d642746", true),
             ("main", true),
         ] {
@@ -440,6 +448,7 @@ mod tests {
             ("v0.5.3", true),
             ("v0.5.15", true),
             ("v0.5.18", true),
+            ("v0.5.19", true),
             ("d642746", true),
             ("main", true),
         ] {
@@ -453,6 +462,7 @@ mod tests {
             ("v0.5.0", false),
             ("v0.5.16", false),
             ("v0.5.18", false),
+            ("v0.5.19", true),
             ("d642746", true),
             ("main", true),
         ] {

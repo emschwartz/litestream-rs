@@ -379,7 +379,7 @@ mod live {
     /// The alternation run with Rust as the daemon on Go's own config file: Go and `lsr
     /// replicate -config` take turns on one prefix, each turn ended by SIGKILL at a seeded point,
     /// every switch a plain restart with no snapshot, every acknowledged transaction restoring to
-    /// a state the database had. A Go build without upstream bcd69ae may take a WAL tail SQLite
+    /// a state the database had. A Go before v0.5.19 (bcd69ae) may take a WAL tail SQLite
     /// never committed at its boot; that one outcome is accepted, asserted exactly and counted
     /// (#38, `alternate/uncommitted.rs`).
     #[test]

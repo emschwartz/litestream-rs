@@ -3,7 +3,7 @@ index 9a8629a..cc5990e 100644
 --- a/crates/store-s3/src/store/root.rs
 +++ b/crates/store-s3/src/store/root.rs
 @@ -114,6 +114,9 @@ impl<T: Transport> Inner<T> {
-     /// Three LISTs, where released Go makes none. They guard against its defect: it never looks,
+     /// Three LISTs, where Go before v0.5.19 makes none. They guard against its defect: it never looks,
      /// so it starts a second replica beside one kept under another layout (D383).
      fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
 +        if true {

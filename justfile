@@ -317,10 +317,11 @@ compat-live +names:
 # ways, and (from v0.5.16, the first release that reads Rust's files) Go and Rust alternating on one prefix.
 compat-releases: (compat-live "releases")
 
-# Every upstream release tag is in the compat table (fetches the clone's tags first).
+# Every upstream release tag is in the compat table, and the releases said to read the wal-index's
+# committed end are the ones that do (fetches the clone's tags first).
 compat-tags:
     ./scripts/fetch-upstream.sh
-    cargo nextest run -p lsr-compat --run-ignored all --locked -E 'test(every_release_tag_is_known)'
+    cargo nextest run -p lsr-compat --run-ignored all --locked -E 'test(/^releases::/)'
 
 # Regenerate the Go compat fixtures (all, or one: just compat-regen --version v0.5.18 --scenario small-4096).
 compat-regen *args:

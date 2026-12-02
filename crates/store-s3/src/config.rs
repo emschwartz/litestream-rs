@@ -30,7 +30,7 @@ pub enum ConfigError {
     /// control character. The `url` type cannot carry a dot segment: it and the HTTP clients built on it
     /// drop it, so the request would name another object than the key says.
     #[error(
-        "the replica path is not usable. It must not start or end with a slash, and must not contain `//`, a `.` or `..` segment, or a control character. A folder named `.`, which Go Litestream uses for `s3://bucket`, is not supported"
+        "the replica path is not usable. It must not start or end with a slash, and must not contain `//`, a `.` or `..` segment, or a control character. A folder named `.`, which Go Litestream before v0.5.19 uses for `s3://bucket`, is not supported"
     )]
     BadPrefix,
     /// The part size is below S3's 5 MiB minimum.
@@ -280,7 +280,7 @@ impl Prefix {
         }
     }
 
-    /// The bare bucket as unreleased Go names it: keys start `0000/`.
+    /// The bare bucket as Go v0.5.19 and later names it: keys start `0000/`.
     pub(crate) const fn clean_root() -> Self {
         Self {
             path: String::new(),
