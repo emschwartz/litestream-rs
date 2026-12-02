@@ -103,7 +103,7 @@ impl<'a, T: Transport> Run<'a, T> {
 
     fn accept(&mut self, response: &HttpResponse) -> Result<(), StoreError> {
         classify(OP, None, None, response)?;
-        let page = parse_list(response, self.inner.prefix(), self.level)
+        let page = parse_list(response, &self.inner.prefix(), self.level)
             .map_err(|err| err.into_store(OP, None))?;
         // The files of one level have fixed-width names, so they list ascending on every
         // provider and a page that starts at or before a file already passed has gone back (or

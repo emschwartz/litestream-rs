@@ -56,6 +56,16 @@ impl ResponseError {
     }
 }
 
+/// The first key a listing names, `None` for an empty one.
+///
+/// # Errors
+/// [`ResponseError::Malformed`] for a body that is not the listing.
+pub(crate) fn first_key(r: &HttpResponse) -> Result<Option<String>, ResponseError> {
+    let text = std::str::from_utf8(r.body()).map_err(|_bytes| ResponseError::Malformed)?;
+    let parsed = ListObjectsV2::parse_response(text).map_err(|_xml| ResponseError::Malformed)?;
+    Ok(parsed.contents.into_iter().next().map(|entry| entry.key))
+}
+
 /// One LTX file in a listing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ListedFile {
@@ -502,7 +512,7 @@ pub(crate) fn parse_uploads(
 
 /// The file key a full object key names, when it is exactly what [`object_key`] gives.
 fn own_key(prefix: &Prefix, key: &str) -> Option<FileKey> {
-    let rest = key.strip_prefix(prefix.as_str())?.strip_prefix('/')?;
+    let rest = key.strip_prefix(prefix.dir().as_str())?;
     let (level, name) = rest.split_once('/')?;
     let level = Level::ALL
         .into_iter()
