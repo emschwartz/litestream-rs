@@ -1,0 +1,9 @@
+# A maintenance job that found its listing out of date, and did nothing, counts as a success and
+# clears the task's degraded state.
+name = "plan-again-counts-as-success"
+fix = "claude/deferred-relist"
+package = "lsr-core"
+tests = [
+    "a_job_to_plan_again_leaves_maintenance_degraded",
+]
+unaided_miss = "The swarm does not judge when a degraded state ends."

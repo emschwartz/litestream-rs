@@ -1183,11 +1183,11 @@ recovered_by = "sim::`a_level_built_after_the_engine_replaced_the_file_holds_its
 table = "Maintenance and retention"
 id = "MAINT-2"
 circumstance = "A merge input vanished"
-response = "The next tick lists and plans again"
+response = "The next tick lists and plans again. The job did nothing, so a degraded state on maintenance stays until a later pass succeeds"
 signal = "Event `Replan`"
 at_risk = "None"
 recovery = "Automatic"
-detected_by = "core::`an_input_missing_everywhere_is_a_replan`, core::`an_input_that_vanishes_at_any_read_is_input_vanished`"
+detected_by = "core::`a_job_to_plan_again_leaves_maintenance_degraded`, plant::`plan-again-counts-as-success`, core::`an_input_missing_everywhere_is_a_replan`, core::`an_input_that_vanishes_at_any_read_is_input_vanished`"
 
 [[row]]
 table = "Maintenance and retention"
@@ -1206,11 +1206,11 @@ notes = "core `a_flipped_byte_in_any_input_names_that_input_and_publishes_nothin
 table = "Maintenance and retention"
 id = "MAINT-4"
 circumstance = "First maintenance listing after a boot: the header and tail (index terminator, index size, trailer) of the newest file of each level above 0 are read back, two ranged reads a file and never the body (`docs/decisions/D272.md`). One that fails on two reads and that the replica restores without is deleted; one nothing else covers stays (`maintain/audit.rs`, `actor.rs`). A body the store damaged behind a sound header and tail is found by its first whole read instead (MAINT-3, or a restore that refuses it)"
-response = "Event `Repaired`, or degraded `RemoteCorrupt`"
+response = "Event `Repaired`, or degraded `RemoteCorrupt`, which stays across retries, each wait twice the last: a retry's first failed read proves nothing and ends nothing"
 signal = "`remote_corrupt`"
 at_risk = "None when repaired: the level is built again from the same inputs"
 recovery = "Automatic, or operator"
-detected_by = "core::`a_newest_file_cut_short_is_caught_and_rebuilt`, core::`a_boot_reads_back_only_the_header_and_tail_of_each_newest_file`, sim::`corrupt_l9_publish_then_power_loss`, sim::`one_flipped_read_deletes_no_sound_snapshot`, core::`one_bad_read_of_a_sound_snapshot_deletes_nothing`; oracle::`DeletedOnOneRead`, plant::`delete-on-one-failed-read-readback`, plant::`read-back-skips-the-tail`, plant::`read-back-reads-whole-files`"
+detected_by = "core::`a_rotten_newest_file_nothing_else_covers_stays_degraded_and_backs_off`, core::`a_newest_file_cut_short_is_caught_and_rebuilt`, core::`a_boot_reads_back_only_the_header_and_tail_of_each_newest_file`, sim::`corrupt_l9_publish_then_power_loss`, sim::`one_flipped_read_deletes_no_sound_snapshot`, core::`one_bad_read_of_a_sound_snapshot_deletes_nothing`; oracle::`DeletedOnOneRead`, plant::`delete-on-one-failed-read-readback`, plant::`read-back-skips-the-tail`, plant::`read-back-reads-whole-files`"
 recovered_by = "core::`a_newest_file_cut_short_is_caught_and_rebuilt`, sim::`corrupt_l9_publish_then_power_loss`, sim::`one_flipped_read_deletes_no_sound_snapshot`"
 
 [[row]]
@@ -1337,11 +1337,11 @@ notes = "Holes in the top level, and holes below the next level's newest file, a
 table = "Maintenance and retention"
 id = "MAINT-16"
 circumstance = "A maintenance listing shows a file above what the uploader confirmed, at an id this engine staged and has not put: another writer's file at the id of a file waiting or in flight, or this engine's own put whose answer was lost (`actor.rs` `listing_untrusted`). Maintenance takes turns while uploads are busy, so it can list before the uploader has looked at that id"
-response = "Nothing is planned from that listing (no compaction, snapshot or delete takes the file as input), and maintenance lists again after the retry interval. The uploader judges the file by its bytes at its next put or listing of that id: its own is confirmed and maintenance goes on, another writer's stops the engine (UP-10). Maintenance makes no stop of its own here (D230)"
+response = "Nothing is planned from that listing (no compaction, snapshot or delete takes the file as input), and maintenance lists again after the retry interval. The uploader judges the file by its bytes at its next put or listing of that id: its own is confirmed and maintenance goes on, another writer's stops the engine (UP-10). Maintenance makes no stop of its own here (D230). The put-off listing is no success: a degraded state on maintenance, its failure count and the kept restore point stay until a later pass succeeds"
 signal = "`Waiting { held: None }`; `other_writer` once the uploader finds the file is another writer's"
 at_risk = "None on the replica. Maintenance is late by one retry interval for each listing made before the uploader has judged the file"
 recovery = "Automatic when the file is this engine's own. An operator removes the other writer, then restarts (UP-10)"
-detected_by = "core::`a_whole_listing_between_slices_plans_nothing_over_another_writers_file_at_the_id_in_flight`, core::`a_short_listing_between_slices_plans_nothing_over_another_writers_file_at_the_id_in_flight`, sim::`another_writers_file_at_the_id_of_an_unsent_file_is_not_compacted`, plant::`maintenance-trusts-an-unjudged-file`, plant::`maintenance-trusts-an-unjudged-file-sim`"
+detected_by = "core::`a_whole_listing_between_slices_plans_nothing_over_another_writers_file_at_the_id_in_flight`, core::`a_short_listing_between_slices_plans_nothing_over_another_writers_file_at_the_id_in_flight`, sim::`another_writers_file_at_the_id_of_an_unsent_file_is_not_compacted`, core::`a_listing_put_off_leaves_maintenance_degraded_and_the_restore_point_kept`, core::`a_listing_put_off_does_not_degrade_a_healthy_task`, plant::`put-off-listing-counts-as-success`, plant::`maintenance-trusts-an-unjudged-file`, plant::`maintenance-trusts-an-unjudged-file-sim`"
 recovered_by = "core::`a_whole_listing_between_slices_plans_nothing_over_another_writers_file_at_the_id_in_flight`, sim::`another_writers_file_at_the_id_of_an_unsent_file_is_not_compacted`"
 notes = "Before: the other writer's file was compacted into level 1, and after the stop the boot took that file as holding the commit and dropped its own staged copy, so the replica restored a database no commit made. R only after the other writer's file was removed"
 
