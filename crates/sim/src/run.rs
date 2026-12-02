@@ -3287,6 +3287,12 @@ impl Runner {
         self.idle()?;
         self.permanent_tail()?;
         self.healthy_tail()?;
+        if self.judges.oracle {
+            let judged = self.w.check_deletes(windows(&self.maintenance))?;
+            self.report
+                .reach
+                .add("check.deletes.at_end", u64::from(judged.compacted));
+        }
         self.replica_page_size().map(drop)
     }
 }
