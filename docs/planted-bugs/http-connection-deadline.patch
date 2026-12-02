@@ -1,8 +1,8 @@
 diff --git a/crates/sidecar/src/http.rs b/crates/sidecar/src/http.rs
-index a6c475f46..9406d6337 100644
+index 3c8148eab..63280d539 100644
 --- a/crates/sidecar/src/http.rs
 +++ b/crates/sidecar/src/http.rs
-@@ -231,10 +231,8 @@ impl<'a> Deadline<'a> {
+@@ -236,10 +236,8 @@ impl<'a> Deadline<'a> {
      /// that reads earlier than the start has stepped back: the connection ends rather than
      /// gain the time of the step, and no wait exceeds [`DEADLINE`].
      fn arm(&self, stream: &TcpStream) -> bool {

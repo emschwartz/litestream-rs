@@ -1,4 +1,4 @@
 name = "http-connection-deadline"
 fix = "claude/http-deadline"
 package = "lsr-sidecar"
-tests = ["a_head_that_trickles_past_the_deadline_is_dropped", "a_drain_that_trickles_past_the_deadline_ends", "a_clock_stepped_back_ends_the_connection"]
+tests = ["a_head_that_trickles_past_the_deadline_is_dropped", "a_drain_that_trickles_past_the_deadline_ends", "a_clock_stepped_back_ends_the_connection", "a_reply_a_peer_reads_slowly_is_dropped_at_the_deadline"]
