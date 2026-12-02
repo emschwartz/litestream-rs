@@ -18,7 +18,8 @@ current tree, or retire the entry with a reason), a test does not run, or a buil
 package (a renamed test leaves its entry unable to run), and that every `fix` written as a commit
 is an ancestor of `origin/main` (a branch's commit is gone once the squash merge lands). `--changed BASE` keeps the entries a pull
 request against BASE can have affected: the diff touches the entry file, its patch, a file the
-patch edits or a file that defines a named test, or the patch no longer applies. `--list` prints
+patch edits or a file that defines a named test, or the patch no longer applies; or it touches
+the simulator (`crates/sim/src`), whose judges decide every named test defined in `crates/sim`. `--list` prints
 their names and exits.
 
 `--shard K/N` runs every N-th entry starting at the K-th (by file name), plus the canaries, so
@@ -376,6 +377,18 @@ def missing_tests(bugs: list[dict]) -> list[str]:
     return [f"{b['name']}: {t}" for b in bugs for t in test_files(b)[1]]
 
 
+SIM = "crates/sim/"
+
+
+def touched(changed: set[str], files: set[str], tests: set[str]) -> bool:
+    """Whether a diff of `changed` touches an entry: one of its own `files`, a file that defines
+    one of its named `tests`, or the simulator those tests are judged by. A judge that gets weaker
+    changes neither the test nor the patch (docs/decisions/D382.md)."""
+    return bool(changed & (files | tests)) or (
+        any(path.startswith(SIM + "src/") for path in changed)
+        and any(path.startswith(SIM) for path in tests))
+
+
 def affected(bugs: list[dict], base: str) -> list[dict]:
     """The non-canary entries a change since `base` can have stopped killing."""
     changed = set(git("diff", "--name-only", f"{base}...HEAD").stdout.split())
@@ -387,8 +400,7 @@ def affected(bugs: list[dict], base: str) -> list[dict]:
         rel = patch.relative_to(ROOT).as_posix()
         entry = (ENTRIES / f"{bug['file']}.toml").relative_to(ROOT).as_posix()
         stale = git("apply", "--check", str(patch), check=False).returncode != 0
-        touched = {rel, entry} | patch_files(patch) | test_files(bug)[0]
-        if stale or touched & changed:
+        if stale or touched(changed, {rel, entry} | patch_files(patch), test_files(bug)[0]):
             picked.append(bug)
     return picked
 

@@ -3,7 +3,8 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use lsr_core::StoreOp;
-use lsr_sim::generate::{HttpFault, MetaOp, WalOp};
+use lsr_sim::generate::{Hold, HttpFault, MetaOp, WalOp};
+use lsr_sim::remote::Parts;
 use lsr_sim::run::{Condition, run_ops};
 use lsr_sim::{ClockLaw, FaultShape, Op, Opts, Seed, Target};
 
@@ -95,5 +96,42 @@ fn a_drain_is_asked_again_while_maintenance_is_denied() {
         if let Err(failure) = run_ops(Seed::new(seed), &ops, &opts) {
             panic!("seed {seed}: {failure}");
         }
+    }
+}
+
+/// The wait a drain is asked again after is judged in time. The run ends with a backlog that
+/// outlasts the drain's grace, so it goes up in that wait, before the healthy tail: a wait
+/// nothing judges leaves the pace of a backlog to no check at all.
+#[test]
+fn the_backlog_sent_before_a_drain_is_asked_again_is_judged_in_time() {
+    let ops = [
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 160,
+        },
+    ];
+    for seed in 1..=4 {
+        let opts = Opts {
+            clock_law: ClockLaw::EachRead,
+            remote_s3: true,
+            no_create_only: true,
+            remote_parts: Parts::new(64, 2),
+            slice_bytes: NonZeroU64::new(1024),
+            ..Opts::default()
+        };
+        let report = match run_ops(Seed::new(seed), &ops, &opts) {
+            Ok(report) => report,
+            Err(failure) => panic!("seed {seed}: {failure}"),
+        };
+        assert!(
+            report.reach.get("drain.backlog.judged") > 0,
+            "seed {seed}: no wait was judged"
+        );
+        assert_eq!(report.reach.get("drain.backlog.unarmed"), 0, "seed {seed}");
     }
 }
