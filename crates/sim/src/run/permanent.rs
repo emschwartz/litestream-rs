@@ -352,11 +352,7 @@ impl Runner {
                         .degraded(*task)
                         .is_some_and(|d| d.cause == *cause && imposed.allows(*task, *cause))
                 });
-                // Damage the run itself left on the replica stays there, and maintenance reports it
-                // whenever it next merges across the key: no condition of the table causes or
-                // clears that, so the table does not list it (docs/decisions/D343.md).
-                let damage = *cause == DegradedCause::RemoteCorrupt && self.remote_damage_stands();
-                if allowed || damage {
+                if allowed || self.reports_damage(*cause) {
                     Ok(())
                 } else {
                     Err(Violation::UnexpectedDegraded { cause: *cause })
@@ -364,6 +360,19 @@ impl Runner {
             }
             Step::Ran | Step::Drained(_) | Step::Crashed => Ok(()),
         }
+    }
+
+    /// Whether `cause` is maintenance's true report of damage the run left on the replica. The
+    /// damage stays there, and maintenance reports it whenever it next merges across the key: no
+    /// condition of the table causes or clears that, whether it halts replication or not, so the
+    /// table does not list it (docs/decisions/D343.md).
+    fn reports_damage(&self, cause: DegradedCause) -> bool {
+        cause == DegradedCause::RemoteCorrupt
+            && self.remote_damage_stands()
+            && self
+                .actor
+                .degraded(Task::Maintenance)
+                .is_some_and(|degraded| degraded.cause == cause)
     }
 
     /// Commits under non-halting conditions: the tail's loop, every commit reaching the replica
@@ -467,7 +476,9 @@ impl Runner {
                         stopped = true;
                         break 'commits;
                     }
-                    Step::Degraded(cause) if !reported.matches(cause) => {
+                    Step::Degraded(cause)
+                        if !reported.matches(cause) && !self.reports_damage(cause) =>
+                    {
                         return Err(Violation::UnexpectedDegraded { cause });
                     }
                     Step::Degraded(_) | Step::Ran | Step::Drained(_) | Step::Crashed => {}

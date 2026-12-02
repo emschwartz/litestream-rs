@@ -55,6 +55,7 @@ impl Runner {
         // A failure in the tick came at the end of the call that failed, which a hang puts a
         // timeout after the tick began: the tick is dated where its reads ended.
         let tick = TickSeen {
+            began,
             at: settled,
             true_at: settled.unix_millis().saturating_sub(self.jumped),
             fault_fired: remote.all > fired0.0.all || staging.all > fired0.1.all,
@@ -175,7 +176,7 @@ impl Runner {
     /// Whether every level-0 file in staging ends at or before the replica's newest
     /// transaction: nothing staged waits to be uploaded (a staging put back from an older
     /// backup is behind it). A store that cannot be listed says nothing waits not.
-    fn nothing_staged_waits(&self) -> bool {
+    pub(super) fn nothing_staged_waits(&self) -> bool {
         let staged = match self.w.newest_staged() {
             Ok(staged) => staged.map(|info| info.key.range().max().get()),
             Err(_) => return false,

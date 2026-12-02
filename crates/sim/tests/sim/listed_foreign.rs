@@ -1,9 +1,11 @@
 //! A boot with a brand-new meta directory may build above another writer's files when the local
 //! database is the replica's state: the judge holds it to that equality, not to the stop.
 
-use lsr_core::{Event, SnapshotCause, StopCause, StoreOp};
+use std::io::ErrorKind;
+
+use lsr_core::{Event, SnapshotCause, StopCause, StoreError, StoreOp};
 use lsr_ltx::PageSize;
-use lsr_sim::generate::{Target, WalOp};
+use lsr_sim::generate::{MetaOp, Target, WalOp};
 use lsr_sim::run::{Seen, run_ops};
 use lsr_sim::store::FaultShape;
 use lsr_sim::{EnvFault, Hold, Op, Opts, Seed};
@@ -81,4 +83,74 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
         })
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A tick that lists another writer's file and then fails on staging has not judged the file
+/// yet. The tick puts nothing on the replica, and the next whole listing stops the engine. The
+/// judge believed the listing alone owed the stop, in that tick.
+#[test]
+fn a_staging_failure_after_the_listing_leaves_the_stop_owed_to_the_next_tick() {
+    let mut put_off = 0;
+    for seed in 1..=64 {
+        let ops = [
+            Op::Commit {
+                pages: 1,
+                grow: true,
+            },
+            Op::Commit {
+                pages: 3,
+                grow: false,
+            },
+            Op::Tick,
+            Op::StoreFault {
+                target: Target::Staging,
+                op: StoreOp::List,
+                ahead: 3,
+                shape: FaultShape::Rate {
+                    per_mille: 83,
+                    err: StoreError::Transient {
+                        op: StoreOp::List,
+                        kind: ErrorKind::ConnectionReset,
+                    },
+                },
+            },
+            Op::Tick,
+            Op::Tick,
+            Op::Tick,
+            Op::Tick,
+            Op::Tick,
+            Op::Commit {
+                pages: 1,
+                grow: false,
+            },
+            Op::Tick,
+            Op::Commit {
+                pages: 1,
+                grow: false,
+            },
+            Op::Meta(MetaOp::FlipNewestByte),
+            Op::SecondWriter { ticks: 1 },
+            Op::SecondWriter { ticks: 6 },
+        ];
+        let opts = Opts {
+            drawn: true,
+            record: true,
+            ..Opts::default()
+        };
+        let report = match run_ops(Seed::new(seed), &ops, &opts) {
+            Ok(report) => report,
+            Err(failure) => panic!("seed {seed}: {failure}"),
+        };
+        if report.reach.get("second_writer.owed_after_local_fault") > 0 {
+            put_off += 1;
+            assert!(
+                report
+                    .seen
+                    .iter()
+                    .any(|seen| matches!(seen, Seen::Stop(StopCause::OtherWriter))),
+                "seed {seed}: the stop never came"
+            );
+        }
+    }
+    assert!(put_off > 0, "no run failed on staging after its listing");
 }

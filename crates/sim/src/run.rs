@@ -1175,7 +1175,8 @@ impl Runner {
         if in_tick.is_some_and(|(_, from)| self.w.staging_recorder.len() <= from) {
             self.turns.committed();
         }
-        self.judge_go_owed(&step, &stats, read_faults0, booting)?;
+        let staging_fired = fired(&self.w.staging_faults).all > fired0.1.all;
+        self.judge_go_owed(&step, &stats, read_faults0, (booting, staging_fired))?;
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
@@ -1603,21 +1604,6 @@ impl Runner {
         }
     }
 
-    /// Whether `event` is maintenance waiting while a damaged file on the replica keeps it
-    /// degraded: the engine reports that at each look and never says it is idle.
-    fn waits_on_damage(&self, event: &Event) -> bool {
-        matches!(
-            event,
-            Event::Maintained {
-                event: lsr_core::MaintainedEvent::Waiting { .. },
-                ..
-            }
-        ) && self
-            .actor
-            .degraded(Task::Maintenance)
-            .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt)
-    }
-
     /// Ticks until a tick's event is `until`'s ([`Op::Settle`], [`Op::UntilPublished`]), as
     /// many ticks as a drain may take at most.
     fn settle(&mut self, until: fn(&Self, &Event) -> bool) -> Result<(), Violation> {
@@ -1714,6 +1700,44 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether the engine, after `event`, has sent every staged file, so that a drain asked again
+    /// can end. The engine is idle for a tick while a part of an upload is on its way, and a
+    /// drain asked then runs out of the same grace on the same file. Maintenance that the store
+    /// denies, or that a damaged file on the replica keeps degraded, never comes to rest and a
+    /// drain runs none of it, so its report will do as well.
+    fn drainable(&self, event: &Event) -> bool {
+        match event {
+            Event::Idle
+            | Event::CheckpointDeferred { .. }
+            | Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::StoreDenied(_) | DegradedCause::RemoteCorrupt,
+                ..
+            } => self.nothing_staged_waits(),
+            // Nothing staged can go up until an operator acts, and the drain ends at its deadline.
+            Event::Degraded {
+                task: Task::Sync | Task::Upload,
+                cause: DegradedCause::PageSizeChanged { .. },
+                ..
+            } => true,
+            Event::Booted { .. }
+            | Event::Synced { .. }
+            | Event::Checkpointed { .. }
+            | Event::Uploaded(_)
+            | Event::Sending { .. }
+            | Event::Maintained { .. }
+            | Event::Resnapshot(_)
+            | Event::Clamped(_)
+            | Event::TakeoverWanted(_)
+            | Event::CheckingIdentity { .. }
+            | Event::StagingShort { .. }
+            | Event::Replaced { .. }
+            | Event::Retrying { .. }
+            | Event::WritesHeld { .. }
+            | Event::Degraded { .. } => false,
+        }
+    }
+
     /// Stops the engine and runs it until it says it is drained.
     ///
     /// A task the scenario's fault keeps degraded may outlast the grace: the
@@ -1746,10 +1770,7 @@ impl Runner {
                 // checkpoint deferred, which is as idle as the engine gets until it lets go.
                 Step::Stopped(StopCause::Shutdown) => {
                     self.reboot();
-                    self.settle(|runner, event| {
-                        matches!(event, Event::Idle | Event::CheckpointDeferred { .. })
-                            || runner.waits_on_damage(event)
-                    })?;
+                    self.settle(Self::drainable)?;
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
                 }
@@ -2149,13 +2170,15 @@ impl Runner {
     /// that writer's it can tell from its own, stopped in this tick. A boot's listing is
     /// recovery's to judge, a crashed tick's died with it, a listing a fault cut short showed
     /// nothing, and a tick that found files this engine confirmed gone relists before it plans
-    /// anything.
+    /// anything. A staging fault may fail the tick's step before it judged what it listed: that
+    /// tick owes only that it put nothing on the replica, and the next whole listing owes the
+    /// stop.
     fn judge_go_owed(
-        &self,
+        &mut self,
         step: &Step,
         stats: &TickStats,
         read_faults: u32,
-        booting: bool,
+        (booting, staging_fired): (bool, bool),
     ) -> Result<(), Violation> {
         let levels = u64::try_from(lsr_core::Level::ALL.len()).unwrap_or(u64::MAX);
         let skipped = matches!(
@@ -2170,7 +2193,21 @@ impl Runner {
         {
             return Ok(());
         }
+        let failed_locally = staging_fired
+            && matches!(
+                stats.event,
+                Some(Event::Retrying {
+                    fault: lsr_core::Fault::LocalIo,
+                    ..
+                })
+            );
         match self.go_owed()? {
+            Some(_) if failed_locally && stats.remote.begins == 0 && stats.remote.commits == 0 => {
+                self.report
+                    .reach
+                    .bump("second_writer.owed_after_local_fault");
+                Ok(())
+            }
             Some(key) => Err(Violation::OtherWriterMissed {
                 key: key.to_string(),
             }),
@@ -3164,6 +3201,7 @@ impl Runner {
         };
         let mark = match crate::go_judge::judge(&self.w, go)? {
             crate::go_judge::Judged::Agreed(_) => crate::go_judge::JUDGED_MARK,
+            crate::go_judge::Judged::AgreedTainted(_) => crate::go_judge::TAINTED_MARK,
             crate::go_judge::Judged::Unjudged(why) => why.mark(),
         };
         self.report.reach.bump(mark);
