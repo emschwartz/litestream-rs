@@ -241,6 +241,42 @@ fn restore_and_verify_over_s3_equal_the_directory() {
     }
 }
 
+/// A bucket used whole on a server that drops a leading slash, as MinIO: a replica under `0000/`
+/// restores as the directory does.
+#[test]
+fn a_replica_under_0000_on_a_server_that_drops_the_slash_restores() {
+    let staged = staged_fixtures().remove(0);
+    let (fake, infos) = bucket_of(&staged, true);
+    for info in &infos {
+        let old = object_key(config().prefix(), &info.key);
+        let new = old.strip_prefix("p/").unwrap();
+        let (body, meta) = (fake.body_of(&old).unwrap(), fake.meta_of(&old).unwrap());
+        let meta: Vec<_> = meta.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        fake.put_raw(new, body, &meta);
+        fake.delete_raw(&old);
+    }
+    fake.name_like_minio();
+    let url = "s3://lsr-test/?endpoint=http%3A%2F%2F127.0.0.1%3A9000&forcePathStyle=true";
+    let bare = lsr_config::s3_config(
+        Some(lsr_config::S3Url::parse(url).unwrap()),
+        &lsr_config::S3Overrides::default(),
+    )
+    .unwrap();
+    let store = remote(S3Store::with_transport(bare, creds(), fake, clock()).unwrap());
+    let dir = FsStore::new(staged.replica());
+    let (dir_db, s3_db) = (staged.output("dir.db"), staged.output("s3.db"));
+    assert_eq!(
+        outcome(
+            &s3_db,
+            block_on(restore_on(&store, &s3_db, latest_checked()))
+        ),
+        outcome(
+            &dir_db,
+            block_on(restore_on(&dir, &dir_db, latest_checked()))
+        ),
+    );
+}
+
 #[test]
 fn a_403_is_an_environment_error_that_names_no_secret() {
     let staged = staged_fixtures().remove(0);

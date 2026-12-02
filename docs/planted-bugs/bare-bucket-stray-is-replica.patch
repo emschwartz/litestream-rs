@@ -1,13 +1,13 @@
 diff --git a/crates/store-s3/src/store/root.rs b/crates/store-s3/src/store/root.rs
-index 9a8629a..b86a456 100644
+index 3ce3ae397..5f7b401da 100644
 --- a/crates/store-s3/src/store/root.rs
 +++ b/crates/store-s3/src/store/root.rs
-@@ -133,7 +133,7 @@ impl<T: Transport> Inner<T> {
-         let dir = root.dir();
-         match self.first_key_under(op, root)? {
-             None => Ok(false),
--            Some(key) if is_ltx_key(&key, dir) => Ok(true),
-+            Some(_) => Ok(true),
+@@ -172,7 +172,7 @@ impl<T: Transport> Inner<T> {
+         classify(op, None, None, &response)?;
+         match first_key(&response).map_err(|err| err.into_store(op, None))? {
+             None => Ok(Held::Nothing),
+-            Some(key) if is_ltx_key(&key, dir) => Ok(Held::Replica),
++            Some(_) => Ok(Held::Replica),
              Some(_stray) => self.scan_levels(op, root),
          }
      }

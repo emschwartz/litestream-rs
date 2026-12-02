@@ -54,7 +54,7 @@ use crate::compact::CompactError;
 use crate::created_at::ResolveError;
 use crate::maintain::MaintainError;
 use crate::source::SourceError;
-use crate::store::{CorruptCause, Denied, ListingStalled, StoreError};
+use crate::store::{CorruptCause, Denied, ListingStalled, RootRefusal, StoreError};
 
 /// The longest a retry waits (Go `DefaultSyncBackoffMax`).
 pub const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -85,6 +85,9 @@ pub enum Fault {
     StoreRefused,
     /// A replica object is unusable as stored.
     RemoteCorrupt,
+    /// The replica's bucket, used whole, cannot be used so. Answered as [`Self::RemoteCorrupt`];
+    /// a variant of its own so the reason reaches a person.
+    RootRefused(RootRefusal),
     /// The replica is ahead of this database mid-run: another writer.
     RemoteAheadOfLocal,
     /// A level 0 to 8 file this process put is listed at another length: another writer put
@@ -446,6 +449,8 @@ pub enum StopCause {
     StoreRefused,
     /// A replica object is corrupt.
     RemoteCorrupt,
+    /// The replica's bucket, used whole, cannot be used so; the reason is for a person.
+    RootRefused(RootRefusal),
     /// Another writer replicates into this replica.
     OtherWriter,
     /// The replica went backwards.
@@ -493,6 +498,8 @@ pub enum DegradedCause {
     StoreRefused,
     /// A replica object is corrupt.
     RemoteCorrupt,
+    /// The replica's bucket, used whole, cannot be used so; the reason is for a person.
+    RootRefused(RootRefusal),
     /// Another writer replicates into this replica.
     OtherWriter,
     /// The replica went backwards.
@@ -600,6 +607,7 @@ impl Stall {
             | Fault::StoreDenied(_)
             | Fault::StoreRefused
             | Fault::RemoteCorrupt
+            | Fault::RootRefused(_)
             | Fault::RemoteAheadOfLocal
             | Fault::OwnFileReplaced
             | Fault::RemoteRegressed
@@ -625,6 +633,7 @@ impl DegradedCause {
             StopCause::StoreDenied(why) => Some(Self::StoreDenied(why)),
             StopCause::StoreRefused => Some(Self::StoreRefused),
             StopCause::RemoteCorrupt => Some(Self::RemoteCorrupt),
+            StopCause::RootRefused(why) => Some(Self::RootRefused(why)),
             StopCause::OtherWriter => Some(Self::OtherWriter),
             StopCause::RemoteRegressed => Some(Self::RemoteRegressed),
             StopCause::WalCorrupt => Some(Self::WalCorrupt),
@@ -639,6 +648,17 @@ impl DegradedCause {
         }
     }
 
+    /// Why the replica's bucket was refused, when that is the cause: its text tells a person what
+    /// to do.
+    #[must_use]
+    pub const fn refusal(self) -> Option<RootRefusal> {
+        if let Self::RootRefused(why) = self {
+            Some(why)
+        } else {
+            None
+        }
+    }
+
     /// The stop this cause makes when its response is to stop; `None` for a stall, which
     /// never stops the engine.
     #[must_use]
@@ -647,6 +667,7 @@ impl DegradedCause {
             Self::StoreDenied(why) => StopCause::StoreDenied(why),
             Self::StoreRefused => StopCause::StoreRefused,
             Self::RemoteCorrupt => StopCause::RemoteCorrupt,
+            Self::RootRefused(why) => StopCause::RootRefused(why),
             Self::OtherWriter => StopCause::OtherWriter,
             Self::RemoteRegressed => StopCause::RemoteRegressed,
             Self::WalCorrupt => StopCause::WalCorrupt,
@@ -794,7 +815,7 @@ impl Responses {
         let response = match cause {
             DegradedCause::StoreDenied(why) => self.denied(why),
             DegradedCause::StoreRefused => self.store_refused,
-            DegradedCause::RemoteCorrupt => self.remote_corrupt,
+            DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_) => self.remote_corrupt,
             DegradedCause::WalCorrupt => self.wal_corrupt,
             DegradedCause::WalTruncated => self.wal_truncated,
             DegradedCause::WalUnlinked => self.wal_unlinked,
@@ -905,6 +926,7 @@ pub const fn policy(fault: &Fault) -> Policy {
         Fault::StoreDenied(why) => Policy::Persistent(DegradedCause::StoreDenied(*why)),
         Fault::StoreRefused => Policy::Persistent(DegradedCause::StoreRefused),
         Fault::RemoteCorrupt => Policy::Persistent(DegradedCause::RemoteCorrupt),
+        Fault::RootRefused(why) => Policy::Persistent(DegradedCause::RootRefused(*why)),
         Fault::RemoteAheadOfLocal | Fault::OwnFileReplaced => {
             Policy::Persistent(DegradedCause::OtherWriter)
         }
@@ -984,9 +1006,7 @@ impl Fault {
                 | CorruptCause::TimestampOutOfRange
                 | CorruptCause::BadCreatedAt => Self::RemoteCorrupt,
             },
-            // No object is corrupt, but the health status and the stop are the ones operators
-            // already watch for (`docs/decisions/D383.md`).
-            StoreError::RootRefused { .. } => Self::RemoteCorrupt,
+            StoreError::RootRefused { why } => Self::RootRefused(*why),
         }
     }
 
@@ -1124,6 +1144,7 @@ impl Fault {
             | Self::RemoteObjectMissing
             | Self::StoreRefused
             | Self::RemoteCorrupt
+            | Self::RootRefused(_)
             | Self::RemoteAheadOfLocal
             | Self::OwnFileReplaced
             | Self::RemoteRegressed

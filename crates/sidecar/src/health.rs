@@ -161,7 +161,7 @@ pub(crate) const fn cause_name(cause: DegradedCause) -> &'static str {
     match cause {
         DegradedCause::StoreDenied(why) => denied_name(why),
         DegradedCause::StoreRefused => "store_refused",
-        DegradedCause::RemoteCorrupt => "remote_corrupt",
+        DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_) => "remote_corrupt",
         DegradedCause::OtherWriter => "other_writer",
         DegradedCause::RemoteRegressed => "remote_regressed",
         DegradedCause::WalCorrupt => "wal_corrupt",
@@ -174,6 +174,15 @@ pub(crate) const fn cause_name(cause: DegradedCause) -> &'static str {
         DegradedCause::Bug => "bug",
         DegradedCause::Stalled(stall) => stall_name(stall),
     }
+}
+
+/// A degraded cause in full: the text of a refused bucket, which says what to do, else the cause
+/// with its numbers.
+#[must_use]
+pub(crate) fn cause_detail(cause: DegradedCause) -> String {
+    cause
+        .refusal()
+        .map_or_else(|| format!("{cause:?}"), |why| why.to_string())
 }
 
 /// A stalled task's cause: the retried fault that kept failing.
@@ -287,7 +296,7 @@ fn degraded_json(health: &Health) -> Value {
             let mut o = Object::new();
             o.text("task", task_name(*task));
             o.text("cause", cause_name(degraded.cause));
-            o.text("detail", &format!("{:?}", degraded.cause));
+            o.text("detail", &cause_detail(degraded.cause));
             o.text("since", &degraded.since.to_string());
             o.num("retries", degraded.retries);
             Some(o.end())
@@ -300,7 +309,11 @@ fn running_json(o: &mut Object, health: &Health) {
     match health.phase {
         Phase::Stopped(cause) => {
             o.text("stop_cause", stop_name(cause));
-            o.text("stop_detail", &format!("{cause:?}"));
+            let detail = DegradedCause::of(cause).map(cause_detail);
+            o.text(
+                "stop_detail",
+                &detail.unwrap_or_else(|| format!("{cause:?}")),
+            );
         }
         Phase::Booting | Phase::Running | Phase::Draining | Phase::Gone(_) => {
             o.raw("stop_cause", Value::Null);

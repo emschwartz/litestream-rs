@@ -204,6 +204,10 @@ struct Refuser {
 
 impl Refuser {
     fn start() -> Self {
+        Self::answering(refuse)
+    }
+
+    fn answering(answer: fn(TcpStream)) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let addr = listener.local_addr().expect("addr");
         let stop = Arc::new(AtomicBool::new(false));
@@ -214,7 +218,7 @@ impl Refuser {
                     return;
                 }
                 if let Ok(stream) = stream {
-                    refuse(stream);
+                    answer(stream);
                 }
             }
         });
@@ -228,15 +232,130 @@ impl Refuser {
     }
 }
 
-fn refuse(mut stream: TcpStream) {
+/// The head of the request on `stream`; `None` when the client hung up first.
+fn head_of(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut request = Vec::new();
     let mut buf = [0_u8; 4096];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
         match stream.read(&mut buf) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return None,
             Ok(n) => request.extend_from_slice(&buf[..n]),
         }
     }
+    Some(request)
+}
+
+/// An empty bucket on a server like MinIO: a listing of `./` is its 400, any other is empty, and
+/// nothing else is expected.
+fn empty_minio(mut stream: TcpStream) {
+    let Some(request) = head_of(&mut stream) else {
+        return;
+    };
+    let line = String::from_utf8_lossy(&request).into_owned();
+    let line = line.lines().next().unwrap_or_default();
+    let (status, body) = if line.contains("prefix=.") {
+        (
+            "400 Bad Request",
+            "<Error><Code>XMinioInvalidResourceName</Code><Message>m</Message></Error>",
+        )
+    } else if line.contains("list-type=2") {
+        (
+            "200 OK",
+            "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>",
+        )
+    } else {
+        ("501 Not Implemented", "")
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    drop(stream.write_all(response.as_bytes()));
+}
+
+const DROPS_SLASH: &str = "the bucket holds no replica, and its server works like MinIO: it would store files meant for /0000/ under 0000/, where no Go Litestream release looks. Nothing was written. Set a path for the replica, such as s3://bucket/path";
+
+/// Every command that reads the replica says what is wrong and what to do, on one line; a missing
+/// replica does not excuse it.
+#[test]
+fn an_empty_bare_bucket_on_a_server_like_minio_is_refused_on_stderr() {
+    let server = Refuser::answering(empty_minio);
+    let endpoint = format!("http://{}", server.addr);
+    let dir = tempfile::TempDir::new().expect("dir");
+    let out = dir.path().join("out.db");
+    let out = out.to_str().expect("utf-8");
+    // A failed `restore` exits 1, as Go's does.
+    for (command, code) in [
+        (&["files"][..], 3),
+        (&["verify"], 3),
+        (&["restore", "-o", out], 1),
+        (&["restore", "-o", out, "-if-replica-exists"], 1),
+    ] {
+        let mut args = command.to_vec();
+        args.extend(["--replica", "s3://bucket/", "--endpoint", &endpoint]);
+        let run = lsr_with(&args, &canary_env());
+        assert_eq!(
+            (run.code, run.stdout.as_str()),
+            (code, ""),
+            "{command:?} {}",
+            run.stderr
+        );
+        assert_eq!(
+            run.stderr,
+            format!("lsr: listing the replica: {DROPS_SLASH}\n")
+        );
+        assert_no_canary(&run);
+        assert!(!Path::new(out).exists(), "{command:?}");
+    }
+    server.finish();
+}
+
+/// `lsr replicate` logs the same text, stays up degraded as for the other refusals, and says it
+/// again at each retry.
+#[test]
+fn replicate_to_an_empty_bare_bucket_on_a_server_like_minio_logs_why_and_stays_up() {
+    let server = Refuser::answering(empty_minio);
+    let dir = tempfile::TempDir::new().expect("dir");
+    let db = dir.path().join("app.db");
+    drop(crate::common::database(&db));
+    let config = dir.path().join("litestream.yml");
+    fs::write(
+        &config,
+        format!(
+            "shutdown-sync-timeout: 10ms\ndbs:\n  - path: {}\n    replica:\n      type: s3\n      bucket: bucket\n      endpoint: http://{}\n      region: us-east-1\n      force-path-style: true\n      access-key-id: {CANARY_KEY}\n      secret-access-key: {CANARY_SECRET}\n",
+            db.display(),
+            server.addr
+        ),
+    )
+    .expect("config");
+    let mut command = crate::common::lsr();
+    command.args(["replicate", "-config"]).arg(&config);
+    let mut daemon = crate::common::Daemon::spawn(command);
+    let want = format!(
+        "level=WARN msg=\"replication degraded\" db=app.db task=Sync cause=RemoteCorrupt error=\"{DROPS_SLASH}\" retry_at="
+    );
+    let (first, line) = daemon.wait_for(&[&want]);
+    loop {
+        let next = daemon.next_line(&[&want]);
+        if next.contains(&want) {
+            break;
+        }
+    }
+    daemon.signal("TERM");
+    let (_, lines) = daemon.finish();
+    let all = lines.join("\n");
+    assert!(lines.len() > first, "{line}");
+    assert!(
+        !all.contains(CANARY_KEY) && !all.contains(CANARY_SECRET),
+        "{all}"
+    );
+    server.finish();
+}
+
+fn refuse(mut stream: TcpStream) {
+    let Some(request) = head_of(&mut stream) else {
+        return;
+    };
     let echoed = String::from_utf8_lossy(&request);
     let body = format!(
         "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message><Echo>{}</Echo></Error>",

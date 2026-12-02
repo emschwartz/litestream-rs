@@ -201,6 +201,7 @@ pub const fn trip(
                 cause @ (StopCause::StoreDenied(_)
                 | StopCause::StoreRefused
                 | StopCause::RemoteCorrupt
+                | StopCause::RootRefused(_)
                 | StopCause::OtherWriter
                 | StopCause::RemoteRegressed
                 | StopCause::WalCorrupt

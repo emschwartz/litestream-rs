@@ -1,0 +1,7 @@
+name = "bare-bucket-drops-slash-hides-a-replica"
+fix = "claude/minio-slash"
+package = "lsr-store-s3"
+tests = [
+    "a_replica_under_0000_or_a_path_on_a_server_that_drops_the_slash_works",
+    "a_provider_that_takes_no_dot_names_has_no_replica_under_the_dot_folder",
+]

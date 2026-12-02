@@ -713,9 +713,9 @@ pub const fn store_stop(target: Target, err: &StoreError) -> Option<StopCause> {
     match (target, store_class(err)) {
         (Target::Remote, StoreClass::Denied(why)) => Some(StopCause::StoreDenied(why)),
         (Target::Remote, StoreClass::Refused) => Some(StopCause::StoreRefused),
-        (Target::Remote, StoreClass::Corrupt | StoreClass::RootRefused) => {
-            Some(StopCause::RemoteCorrupt)
-        }
+        // A refusal is drawn by no run ([`ROOT_IS_LAYOUT`]).
+        (Target::Remote, StoreClass::RootRefused) => None,
+        (Target::Remote, StoreClass::Corrupt) => Some(StopCause::RemoteCorrupt),
         (Target::Remote, StoreClass::CreateOnlyUnsupported) => {
             Some(StopCause::ConditionalWritesUnsupported)
         }

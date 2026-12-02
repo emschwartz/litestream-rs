@@ -3133,6 +3133,7 @@ impl Runner {
             | DegradedCause::StoreDenied(_)
             | DegradedCause::StoreRefused
             | DegradedCause::RemoteCorrupt
+            | DegradedCause::RootRefused(_)
             | DegradedCause::OtherWriter
             | DegradedCause::RemoteRegressed
             | DegradedCause::WalCorrupt
@@ -3600,6 +3601,7 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         DegradedCause::StoreDenied(_)
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
+        | DegradedCause::RootRefused(_)
         | DegradedCause::PageSizeChanged { .. }
         | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
@@ -3621,6 +3623,7 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
         StopCause::StoreDenied(_)
         | StopCause::StoreRefused
         | StopCause::RemoteCorrupt
+        | StopCause::RootRefused(_)
         | StopCause::PageSizeChanged { .. }
         | StopCause::DatabasePageMismatch { .. }
         | StopCause::ConditionalWritesUnsupported

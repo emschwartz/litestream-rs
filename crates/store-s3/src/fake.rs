@@ -75,6 +75,8 @@ struct State {
     no_conditional_writes: bool,
     /// Lists in Cloudflare R2's order: a name that is the start of others after all of them.
     r2_order: bool,
+    /// Names objects as MinIO does ([`FakeS3::name_like_minio`]).
+    like_minio: bool,
     /// Takes a part below [`MIN_PART`] anywhere in an upload.
     small_parts: bool,
     /// Parts that arrived for an upload that was not open.
@@ -235,6 +237,12 @@ impl FakeS3 {
         self.state().r2_order = true;
     }
 
+    /// Names objects as MinIO does: a request for `/name` reaches the object `name`, a listing of
+    /// `/` is empty, and a listing of `./` is 400 `XMinioInvalidResourceName`.
+    pub fn name_like_minio(&self) {
+        self.state().like_minio = true;
+    }
+
     /// Lifts every [`FakeS3::deny_delete`].
     pub fn allow_deletes(&self) {
         self.state().denied_deletes.clear();
@@ -288,7 +296,13 @@ impl FakeS3 {
             }
             UrlStyle::VirtualHost => path,
         };
-        Some(percent_decode_str(encoded).decode_utf8().ok()?.into_owned())
+        let key = percent_decode_str(encoded).decode_utf8().ok()?;
+        let key = if self.state().like_minio {
+            key.trim_start_matches('/')
+        } else {
+            &key
+        };
+        Some(key.to_owned())
     }
 
     fn put(&self, state: &mut State, request: &HttpRequest, key: String) -> HttpResponse {
@@ -385,6 +399,9 @@ impl FakeS3 {
 
     fn list(&self, state: &State, request: &HttpRequest) -> HttpResponse {
         let prefix = query(request, "prefix").unwrap_or_default();
+        if state.like_minio && prefix.starts_with("./") {
+            return error_response(400, Some("XMinioInvalidResourceName"), None);
+        }
         let max = query(request, "max-keys")
             .and_then(|text| text.parse::<usize>().ok())
             .map_or(MAX_KEYS, |asked| asked.min(MAX_KEYS));

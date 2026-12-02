@@ -1,0 +1,9 @@
+name = "bare-bucket-drops-slash-allowed"
+fix = "claude/minio-slash"
+package = "lsr-store-s3"
+tests = [
+    "an_empty_bucket_on_a_server_that_drops_the_slash_is_refused_before_any_write",
+    "a_listing_of_every_level_of_a_refused_bucket_looks_once",
+    "two_threads_first_writes_to_a_refused_bucket_share_one_look",
+    "a_failed_look_at_a_server_that_drops_the_slash_is_an_error",
+]

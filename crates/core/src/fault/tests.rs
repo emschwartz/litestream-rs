@@ -8,7 +8,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::layout::{FileKey, Level};
-use crate::store::{Denied, StoreOp};
+use crate::store::{Denied, RootRefusal, StoreOp};
 use lsr_ltx::{Txid, TxidRange};
 
 fn ps() -> PageSize {
@@ -119,6 +119,11 @@ policy_is!(
     persistent(DegradedCause::RemoteCorrupt)
 );
 policy_is!(
+    a_refused_root_is_persistent,
+    Fault::RootRefused(DROPS_SLASH),
+    persistent(DegradedCause::RootRefused(DROPS_SLASH))
+);
+policy_is!(
     remote_ahead_of_local_is_another_writer,
     Fault::RemoteAheadOfLocal,
     persistent(DegradedCause::OtherWriter)
@@ -225,6 +230,7 @@ fn every_fault_has_a_named_policy_test() {
         | Fault::UploadChecksumMismatch
         | Fault::StoreRefused
         | Fault::RemoteCorrupt
+        | Fault::RootRefused(_)
         | Fault::RemoteAheadOfLocal
         | Fault::OwnFileReplaced
         | Fault::RemoteRegressed
@@ -257,7 +263,9 @@ fn page_two() -> PageNo {
     PageNo::new(2, PageSize::MIN).unwrap()
 }
 
-fn every_persistent_cause() -> [DegradedCause; 17] {
+const DROPS_SLASH: RootRefusal = RootRefusal::DropsSlash;
+
+fn every_persistent_cause() -> [DegradedCause; 18] {
     [
         DegradedCause::StoreDenied(Denied::Credentials),
         DegradedCause::StoreDenied(Denied::Permission),
@@ -266,6 +274,7 @@ fn every_persistent_cause() -> [DegradedCause; 17] {
         DegradedCause::StoreDenied(Denied::Tls),
         DegradedCause::StoreRefused,
         DegradedCause::RemoteCorrupt,
+        DegradedCause::RootRefused(DROPS_SLASH),
         DegradedCause::OtherWriter,
         DegradedCause::RemoteRegressed,
         DegradedCause::WalCorrupt,
@@ -295,6 +304,7 @@ fn every_persistent_cause_is_listed() {
         )
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
+        | DegradedCause::RootRefused(_)
         | DegradedCause::OtherWriter
         | DegradedCause::RemoteRegressed
         | DegradedCause::WalCorrupt
@@ -346,6 +356,7 @@ fn keeping_trying_rebuilds_where_the_state_cannot_be_trusted() {
             DegradedCause::StoreDenied(_)
             | DegradedCause::StoreRefused
             | DegradedCause::RemoteCorrupt
+            | DegradedCause::RootRefused(_)
             | DegradedCause::WalCorrupt
             | DegradedCause::WalTruncated
             | DegradedCause::WalUnlinked
@@ -373,7 +384,9 @@ fn each_field_names_one_cause() {
                 Denied::Tls => one.tls = Response::Stop,
             },
             DegradedCause::StoreRefused => one.store_refused = Response::Stop,
-            DegradedCause::RemoteCorrupt => one.remote_corrupt = Response::Stop,
+            DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_) => {
+                one.remote_corrupt = Response::Stop;
+            }
             DegradedCause::OtherWriter => {
                 one.other_writer = OtherWriter::ContinueAndInterleaveHistories;
             }
@@ -394,7 +407,18 @@ fn each_field_names_one_cause() {
         }
         for other in every_persistent_cause() {
             let flipped = Responses::GO_LIKE.stops(other) != one.stops(other);
-            assert_eq!(flipped, other == cause, "{cause:?} changed {other:?}");
+            // A refused bucket has no field of its own.
+            let one_field = [cause, other].iter().all(|c| {
+                matches!(
+                    c,
+                    DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_)
+                )
+            });
+            assert_eq!(
+                flipped,
+                other == cause || one_field,
+                "{cause:?} changed {other:?}"
+            );
         }
     }
 }
@@ -409,7 +433,7 @@ fn a_persistent_cause_and_its_stop_cause_round_trip() {
 
 /// Every fault, pinned by the match in [`every_fault_has_a_named_policy_test`]'s spirit: the
 /// array's length breaks when a variant is added.
-pub(crate) fn every_fault() -> [Fault; 35] {
+pub(crate) fn every_fault() -> [Fault; 36] {
     [
         Fault::StoreTransient,
         Fault::StoreThrottled { retry_after: None },
@@ -423,6 +447,7 @@ pub(crate) fn every_fault() -> [Fault; 35] {
         Fault::UploadChecksumMismatch,
         Fault::StoreRefused,
         Fault::RemoteCorrupt,
+        Fault::RootRefused(DROPS_SLASH),
         Fault::RemoteAheadOfLocal,
         Fault::OwnFileReplaced,
         Fault::RemoteRegressed,
@@ -746,15 +771,21 @@ fn from_staging_refused_is_local_io_and_checksum_is_fsync() {
 
 fn root_refused() -> StoreError {
     StoreError::RootRefused {
-        why: crate::store::RootRefusal::Dot,
+        why: RootRefusal::Dot,
     }
 }
 
-/// No object is corrupt, but operators see the same status and the same stop as before the
-/// refusal had an error of its own.
+/// No object is corrupt, but operators see the same status and the same response; the reason
+/// comes along, so it can be shown.
 #[test]
 fn from_remote_a_refused_root_is_remote_corrupt() {
-    assert_eq!(store_fault(&root_refused()), Fault::RemoteCorrupt);
+    let refused = DegradedCause::RootRefused(RootRefusal::Dot);
+    assert_eq!(
+        policy(&store_fault(&root_refused())),
+        Policy::Persistent(refused)
+    );
+    assert_eq!(refused.refusal(), Some(RootRefusal::Dot));
+    assert_eq!(DegradedCause::RemoteCorrupt.refusal(), None);
 }
 
 #[test]

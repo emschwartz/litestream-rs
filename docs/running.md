@@ -98,7 +98,7 @@ Logs go to standard output, as Go's do, in Go's `slog` text format, `time=... le
 | `replica position recovered` | Continuing from the WAL, with no snapshot |
 | `replica position recovered; snapshot required` with `cause=` | A snapshot follows. `FirstSync` is a new replica; other causes say what broke continuity |
 | `retrying` with `error=` and `retry_at=` | A fault that is being retried, for example `StoreTransient` while the store is unreachable |
-| `replication degraded` with `task=` and `cause=` | A failure that persists. That task waits and retries |
+| `replication degraded` with `task=` and `cause=` | A failure that persists. That task waits and retries. When the bucket itself is refused, `error=` says why and what to do |
 | `writes blocked` with `held_by=refused_at_start` | The store refused a request the start needs (credentials, or a permission such as listing the bucket). Writes stay held until it accepts |
 | `replicate refused: the replica holds transactions up to ...`, then `replication stopped` with `cause=OtherWriter` | The bucket holds files this database cannot account for. See "When it stops" |
 | `database drained` with `txid=` | At shutdown, everything committed reached the replica |

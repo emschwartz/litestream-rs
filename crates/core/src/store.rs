@@ -268,7 +268,7 @@ pub enum CorruptCause {
 pub enum RootLayout {
     /// `/0000/`: every Go release, for a bucket named with a slash after it.
     Slash,
-    /// `0000/`: unreleased Go.
+    /// `0000/`: unreleased Go, and any Go release on MinIO, which drops the slash.
     Clean,
     /// `./0000/`: Go releases, for `s3://bucket` with no slash. No object path under it can be
     /// requested, so a replica here is never read or written.
@@ -311,10 +311,13 @@ pub enum RootRefusal {
     /// More unrelated objects in a level folder of this layout than a look reads, so whether a
     /// replica is there is unknown. A guess could start a second replica.
     Undecided(RootLayout),
+    /// No replica, and a server that takes no name with a `.` in it, as MinIO: it would store
+    /// `/0000/<file>` as `0000/<file>` (`docs/decisions/D384.md`).
+    DropsSlash,
 }
 
 impl RootRefusal {
-    /// The layouts a replica was found under; none when undecided.
+    /// The layouts a replica was found under; none when undecided or when there is none.
     #[must_use]
     pub const fn found(self) -> &'static [RootLayout] {
         use RootLayout::{Clean, Dot, Slash};
@@ -324,7 +327,7 @@ impl RootRefusal {
             Self::SlashAndDot => &[Slash, Dot],
             Self::CleanAndDot => &[Clean, Dot],
             Self::All => &[Slash, Clean, Dot],
-            Self::Undecided(_) => &[],
+            Self::Undecided(_) | Self::DropsSlash => &[],
         }
     }
 }
@@ -350,6 +353,9 @@ impl fmt::Display for RootRefusal {
                     ", and litestream-rs cannot tell which one to use. Keep using Go Litestream, or stop it and move the objects of the replica you need to a named path (its 0000/ folder to path/0000/, and every other level folder the same way) and use s3://bucket/path, or delete the folders of the stale replica. To start a new replica and leave these alone, use a named path",
                 )
             }
+            Self::DropsSlash => f.write_str(
+                "the bucket holds no replica, and its server works like MinIO: it would store files meant for /0000/ under 0000/, where no Go Litestream release looks. Nothing was written. Set a path for the replica, such as s3://bucket/path",
+            ),
             Self::Undecided(layout) => write!(
                 f,
                 "a level folder such as {layout} holds too many unrelated objects to tell whether a replica is there. Move the unrelated objects away, or use a named path (s3://bucket/path)"
@@ -1217,6 +1223,8 @@ mod tests {
         assert_eq!(PartNumber::new(10_000).map(PartNumber::get), Some(10_000));
     }
 
+    const DROPS_SLASH_TEXT: &str = "the bucket holds no replica, and its server works like MinIO: it would store files meant for /0000/ under 0000/, where no Go Litestream release looks. Nothing was written. Set a path for the replica, such as s3://bucket/path";
+
     /// A refused root names the folders found and the ways out, and calls no object corrupt.
     #[test]
     fn a_refused_root_names_its_folders_and_the_ways_out() {
@@ -1242,6 +1250,8 @@ mod tests {
             assert!(!text.contains("corrupt"), "{text}");
         }
         assert_eq!(RootRefusal::All.found(), [Slash, Clean, Dot]);
+        assert!(RootRefusal::DropsSlash.found().is_empty());
+        assert_eq!(shown(RootRefusal::DropsSlash), DROPS_SLASH_TEXT);
         assert!(RootRefusal::Undecided(Dot).found().is_empty());
         assert!(shown(RootRefusal::Undecided(Dot)).contains("such as ./0000/ holds too many"));
     }
