@@ -330,3 +330,32 @@ fn a_staged_copy_lost_part_way_starts_the_merge_again_from_the_replica() {
     );
     assert_eq!(restored_page(&rig, 3), noise(3));
 }
+
+/// A small file that goes up whole in one tick while a compaction is part-way counts among the
+/// slices ahead of the WAL step, as a slice of a larger file does: with a commit before every
+/// tick, no more than a share of ticks in a row send before one does anything else.
+#[test]
+fn a_file_put_whole_beside_a_compaction_counts_ahead_of_the_wal_step() {
+    let (mut rig, mut actor) = before_a_long_compaction();
+    let now = T0 + 60_000;
+    part_way(&mut rig, &mut actor, now);
+    let (mut ahead, mut uploads) = (0, 0);
+    for n in 0..200_u8 {
+        rig.wal
+            .append_tx(&[(pg(PAGES), vec![n; PS.bytes()])], nz(PAGES));
+        let tick = rig.tick(&mut actor, now);
+        if !compacting(&actor) {
+            break;
+        }
+        match event(&tick) {
+            Some(Event::Sending { .. }) => ahead += 1,
+            Some(Event::Uploaded(_)) => {
+                ahead += 1;
+                uploads += 1;
+            }
+            _ => ahead = 0,
+        }
+        assert!(ahead <= state::FAIR_SHARE, "{ahead} ticks in a row sent");
+    }
+    assert!(uploads > 1, "no file went up beside the compaction");
+}
