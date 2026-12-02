@@ -1,0 +1,19 @@
+diff --git a/crates/core/src/maintain/retain.rs b/crates/core/src/maintain/retain.rs
+index ff078c74a..0d92d189e 100644
+--- a/crates/core/src/maintain/retain.rs
++++ b/crates/core/src/maintain/retain.rs
+@@ -564,7 +564,13 @@ fn levels_one_to_eight<'a>(
+ ) -> Vec<&'a [FileInfo]> {
+     let mut kept = Vec::new();
+     for level in &Level::COMPACTION {
+-        let floor = merged_floor(inventory, floor, *level, config);
++        let one = level.get() == 1 && *level < config.top();
++        let floor = merged_floor(
++            inventory,
++            if one { Some(Txid::MAX) } else { floor },
++            *level,
++            config,
++        );
+         let files = inventory.level(*level);
+         let deletable = floor.map_or(0, |floor| {
+             files

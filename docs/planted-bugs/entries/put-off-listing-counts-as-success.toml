@@ -1,0 +1,10 @@
+# A maintenance listing that is put off counts as a success: it clears the task's degraded state,
+# the kept restore point goes, and the next retention delete may take it.
+name = "put-off-listing-counts-as-success"
+fix = "claude/deferred-relist"
+package = "lsr-core"
+tests = [
+    "a_listing_put_off_leaves_maintenance_degraded_and_the_restore_point_kept",
+    "a_rotten_newest_file_nothing_else_covers_stays_degraded_and_backs_off",
+]
+unaided_miss = "The swarm does not judge when a degraded state ends, and the early delete needs a kept restore point past retention, a refused delete and a lost upload answer in one run."

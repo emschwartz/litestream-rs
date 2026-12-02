@@ -442,6 +442,17 @@ fn no_simulator_read_of_a_level_stops_at_its_first_page() {
     );
 }
 
+/// One bad read proves nothing about a file, and bad reads of another file prove nothing here.
+#[test]
+fn a_repair_needs_damage_or_two_bad_reads_of_that_file() {
+    let (key, other) = (crate::testkit::fkey(1, 1, 1), crate::testkit::fkey(1, 2, 2));
+    assert!(!seen_bad(&key, &[], &[]));
+    assert!(!seen_bad(&key, &[], &[key]));
+    assert!(!seen_bad(&key, &[other], &[key, other, other]));
+    assert!(seen_bad(&key, &[], &[key, other, key]));
+    assert!(seen_bad(&key, &[key], &[]));
+}
+
 /// The most files a level held during a tick counts what the tick deleted from it: a listing
 /// made before the delete paged over them.
 #[test]

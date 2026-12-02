@@ -89,6 +89,30 @@ class Fields(unittest.TestCase):
         self.assertEqual(pb.unaided_problems([self.entry(canary="killed")]), [])
 
 
+class Touched(unittest.TestCase):
+    """Which diffs can have stopped an entry's tests from killing its plant."""
+
+    PLANT = {"docs/planted-bugs/p.patch", "crates/core/src/actor.rs"}
+
+    def touched(self, changed: str, test: str) -> bool:
+        return pb.touched({changed}, self.PLANT, {test})
+
+    def test_its_own_files_and_the_files_of_its_tests_are(self):
+        self.assertTrue(self.touched("crates/core/src/actor.rs", "crates/core/src/x.rs"))
+        self.assertTrue(self.touched("crates/core/src/x.rs", "crates/core/src/x.rs"))
+
+    def test_a_change_to_the_simulator_touches_every_entry_judged_by_it(self):
+        self.assertTrue(self.touched("crates/sim/src/run.rs", "crates/sim/tests/sim/clock_reads.rs"))
+        self.assertTrue(self.touched("crates/sim/src/run.rs", "crates/sim/src/failstop.rs"))
+
+    def test_a_change_to_the_simulator_touches_no_other_crates_entry(self):
+        self.assertFalse(self.touched("crates/sim/src/run.rs", "crates/core/src/x.rs"))
+
+    def test_another_simulator_test_or_another_crate_does_not(self):
+        self.assertFalse(self.touched("crates/sim/tests/sim/liveness.rs", "crates/sim/tests/sim/clock_reads.rs"))
+        self.assertFalse(self.touched("crates/store-s3/src/lib.rs", "crates/sim/tests/sim/clock_reads.rs"))
+
+
 class Fixes(unittest.TestCase):
     """`dangling_fixes` over a scratch repository: `main` holds one commit, a branch one more."""
 
