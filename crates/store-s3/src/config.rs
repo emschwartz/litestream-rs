@@ -30,7 +30,7 @@ pub enum ConfigError {
     /// control character. The `url` type cannot carry a dot segment: it and the HTTP clients built on it
     /// drop it, so the request would name another object than the key says.
     #[error(
-        "the replica prefix is not a clean path: a leading or trailing slash, an empty segment, a `.` or `..` segment (Go's `./` folder cannot be requested here) or a control character"
+        "the replica path is not usable. It must not start or end with a slash, and must not contain `//`, a `.` or `..` segment, or a control character. A folder named `.`, which Go Litestream uses for `s3://bucket`, is not supported"
     )]
     BadPrefix,
     /// The part size is below S3's 5 MiB minimum.

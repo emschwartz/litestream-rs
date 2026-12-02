@@ -12,9 +12,10 @@
 //! - neither: `/0000/`, as every Go release writes it;
 //! - a layout the credentials may not list, or any other failed look: that error is the answer,
 //!   whatever the other layout holds, because the replica may be under the one that cannot be
-//!   listed. Unreleased Go skips a refused layout; this does not, so credentials that cover one
-//!   layout only must be allowed to list both. A failed look is not remembered; the next request
-//!   looks again.
+//!   listed. Unreleased Go carries on past a refused layout when it finds a replica under another
+//!   one, or when only one layout can be listed; this fails the request instead, so credentials
+//!   that cover one layout only must be allowed to list both. A failed look is not remembered;
+//!   the next request looks again.
 //!
 //! The look is one LIST of one key per layout (`<root>000`, which every level directory from
 //! `0000` to `000f` starts with). Only when that key is not inside a level directory (a stray name
