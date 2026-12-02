@@ -1,0 +1,8 @@
+# A checkpoint that was busy or failed reports its own error even when the read transaction it gave
+# up could not be retaken, so the engine records a hold with no read open. No commit is lost (the
+# next read is a new hold, which the recorded one does not match), but the fault is the wrong one.
+name = "checkpoint-error-hides-a-lost-read"
+fix = "claude/read-lock-lost"
+package = "lsr-sqlite"
+test_bin = "sqlite"
+tests = ["errors::a_failed_checkpoint_whose_read_cannot_be_retaken_is_a_lost_read"]

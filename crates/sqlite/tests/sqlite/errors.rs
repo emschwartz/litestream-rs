@@ -3,16 +3,19 @@
 //! guard, `OpenError::PageSize` and the result-code sorting are unit tests inside the crate:
 //! a real SQLite never reaches them from the outside.)
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lsr_core::{CheckpointMode, Checkpointer, PageSource, SourceError, WalSource};
 use lsr_ltx::{PageNo, PageSize};
+use lsr_sqlite::testing::{Effect, Fault, FaultVfs, FileKind, Op};
 use lsr_sqlite::{
     ConnectionSetup, DatabaseFile, OpenError, SetupError, Sqlite, SqliteConfig, WritesHeld,
     app_connection, check_app_connection,
 };
 use rusqlite::Connection;
+use rusqlite::ffi;
 use rusqlite::limits::Limit;
 use tempfile::TempDir;
 
@@ -214,6 +217,75 @@ fn a_read_transaction_that_cannot_be_retaken_is_lost_until_it_can() {
         .unwrap();
     live.committed().unwrap();
     assert_eq!(live.epoch(), first.next(), "a new hold of the read lock");
+}
+
+/// A checkpoint on a backend whose one armed call fails, with the table the read transaction
+/// selects from there to retake it or gone.
+fn failed_checkpoint(name: &str, kind: FileKind, op: Op, code: i32, retakes: bool) -> SourceError {
+    let (_dir, path, app) = fresh();
+    let vfs = FaultVfs::register(&format!("lsr-errors-{name}-{retakes}")).unwrap();
+    let config = SqliteConfig {
+        vfs: Some(vfs.name().to_owned()),
+        ..SqliteConfig::default()
+    };
+    let mut live = Sqlite::open_with(&path, &config).unwrap();
+    let first = live.epoch();
+    if !retakes {
+        app.execute_batch("DROP TABLE _litestream_seq").unwrap();
+    }
+    vfs.arm(Fault {
+        kind,
+        op,
+        nth: NonZeroU32::MIN,
+        effect: Effect::Error(code),
+    });
+    vfs.set_window(true);
+    let failed = live.checkpoint(CheckpointMode::Passive).unwrap_err();
+    vfs.set_window(false);
+    assert_eq!(vfs.fired().len(), 1, "the checkpoint met the fault");
+    if retakes {
+        assert_eq!(live.epoch(), first.next(), "the read is held again");
+        live.committed().unwrap();
+    } else {
+        assert_eq!(live.committed().err(), Some(SourceError::ReadTxLost));
+    }
+    failed
+}
+
+/// A checkpoint that fails gives its own error only while the read transaction is held again:
+/// a read that could not be retaken is `ReadTxLost` whatever SQLite answered, so the caller
+/// never takes the hold for one still open.
+#[test]
+fn a_failed_checkpoint_whose_read_cannot_be_retaken_is_a_lost_read() {
+    let cases = [
+        // The checkpoint lock is held elsewhere: nothing ran.
+        (
+            "busy",
+            FileKind::Main,
+            Op::ShmLock,
+            ffi::SQLITE_BUSY,
+            SourceError::Busy,
+        ),
+        (
+            "full",
+            FileKind::Main,
+            Op::Write,
+            ffi::SQLITE_FULL,
+            SourceError::DiskFull,
+        ),
+        (
+            "io",
+            FileKind::Main,
+            Op::Write,
+            ffi::SQLITE_IOERR_WRITE,
+            SourceError::Io(std::io::ErrorKind::Other),
+        ),
+    ];
+    let got = cases.map(|(name, kind, op, code, _own)| {
+        [true, false].map(|retakes| failed_checkpoint(name, kind, op, code, retakes))
+    });
+    let want = cases.map(|(_name, _kind, _op, _code, own)| [own, SourceError::ReadTxLost]);
+    assert_eq!(got, want, "[read retaken, read lost] for each failure");
 }
 
 /// A reopen's first hold of the read transaction is not the closed one's first hold: a position
