@@ -1588,12 +1588,9 @@ fn one_input(source: &MemStore, pages: u32, noise: bool) -> Vec<FileInfo> {
     vec![put(source, 0, &spec)]
 }
 
-fn begun(source: &MemStore, dest: &Spy, infos: &[FileInfo], budget: Budget) -> Compacting {
-    let staging = Staging(source);
-    let mut slots = Slots::new();
+fn begun(source: &impl ObjectStore, infos: &[FileInfo], budget: Budget) -> Compacting {
     block_on(Compacting::begin_with(
-        (&staging, &mut slots),
-        dest,
+        &Staging(source),
         &inputs(infos),
         level(1),
         WriteMode::Replace,
@@ -1606,20 +1603,18 @@ fn begun(source: &MemStore, dest: &Spy, infos: &[FileInfo], budget: Budget) -> C
 /// chunks' worth reads exactly four chunks, whatever page the fourth ends in.
 #[test]
 fn a_slice_reads_exactly_its_budget_of_input() {
-    let source = MemStore::new();
-    let infos = one_input(&source, 400, true);
+    let source = Spy::default();
+    let infos = one_input(&source.inner, 400, true);
     let dest = Spy::default();
     let chunk = 1024_u64;
     let budget = Budget {
         chunk: ReadLen::new(1024).unwrap(),
         flush: 1 << 20,
     };
-    let mut job = begun(&source, &dest, &infos, budget);
-    let before = job.merge.bytes_read;
-    assert_eq!(before % chunk, 0, "the header is read in whole chunks");
-    let sliced = block_on(job.slice(&Staging(&source), 4 * chunk, true)).unwrap();
+    let mut job = begun(&source, &infos, budget);
+    let sliced = block_on(job.slice(&Staging(&source), &dest, 4 * chunk, true)).unwrap();
     assert!(sliced.is_none());
-    assert_eq!(job.merge.bytes_read, before + 4 * chunk);
+    assert_eq!(source.script().read_bytes, 4 * chunk);
     assert_eq!(job.handoff.sent, 0, "nothing reached a flush");
     block_on(job.abort());
 }
@@ -1636,8 +1631,8 @@ fn a_buffer_that_holds_exactly_a_flush_is_handed_over() {
             chunk: ReadLen::new(1 << 20).unwrap(),
             flush,
         };
-        let mut job = begun(&source, &dest, &infos, budget);
-        let trailer = block_on(job.slice(&Staging(&source), u64::MAX, true))
+        let mut job = begun(&source, &infos, budget);
+        let trailer = block_on(job.slice(&Staging(&source), &dest, u64::MAX, true))
             .unwrap()
             .unwrap();
         block_on(job.commit(trailer)).unwrap();
@@ -1655,15 +1650,16 @@ fn a_buffer_that_holds_exactly_a_flush_is_handed_over() {
 fn a_compaction_part_way_shows_its_header_and_bytes_sent() {
     let source = MemStore::new();
     let infos = one_input(&source, 10, false);
-    let job = begun(
-        &source,
-        &Spy::default(),
-        &infos,
-        Budget::reading::<Staging<'_, MemStore>>(1),
-    );
+    let budget = Budget::reading::<Staging<'_, MemStore>>(1);
+    let mut job = begun(&source, &infos, budget);
+    let opening = format!("{job:?}");
+    assert!(opening.contains("header: None"), "{opening}");
+    let ended = block_on(job.slice(&Staging(&source), &Spy::default(), 1, true)).unwrap();
+    assert!(ended.is_none());
     let shown = format!("{job:?}");
     assert!(shown.starts_with("Compacting {"), "{shown}");
-    assert!(shown.contains("sent: 0"), "{shown}");
+    assert!(shown.contains("header: Some"), "{shown}");
+    assert!(shown.contains("sent: 1"), "{shown}");
     block_on(job.abort());
 }
 
@@ -1694,14 +1690,13 @@ fn bytes_a_tick<S: Role>(
     let mut before = 0;
     let mut job = block_on(Compacting::begin(
         source,
-        &dest,
         &inputs(infos),
         level(1),
         WriteMode::Replace,
     ))
     .unwrap();
     loop {
-        let ended = block_on(job.slice(source, slice, true)).unwrap();
+        let ended = block_on(job.slice(source, &dest, slice, true)).unwrap();
         let now = spy.script().read_bytes;
         read.push(now - before);
         before = now;
@@ -1714,8 +1709,8 @@ fn bytes_a_tick<S: Role>(
     }
 }
 
-/// A tick of a merge reads at most its slice and the one window that passes it: from the
-/// replica, whose windows are largest, and from staging, at the fan-ins that hold the largest
+/// A tick of a merge reads at most its slice and the one window that passes it, its
+/// opening counted: from the replica, whose windows are largest, and from staging, at the fan-ins that hold the largest
 /// windows and the most of them. The output and the one request an input are
 /// what a merge run whole makes.
 #[test]
@@ -1740,7 +1735,7 @@ fn no_tick_of_a_merge_reads_more_than_its_slice_and_one_window() {
                 (bytes_a_tick(&source, &spy, &infos, slice), window)
             };
             assert!(
-                read.iter().skip(1).all(|read| *read <= slice + window),
+                read.iter().all(|read| *read <= slice + window),
                 "{n} inputs, staged {staged}, slice {slice}: {read:?}"
             );
             assert!(read.len() > 1, "the merge spans ticks: {read:?}");
@@ -1764,10 +1759,7 @@ fn a_slice_ends_inside_an_index_longer_than_it() {
     let infos = one_input(&spy.inner, 60_000, false);
     let (slice, window) = (16 * 1024, 128 * 1024);
     let (read, _) = bytes_a_tick(&Staging(&spy), &spy, &infos, slice);
-    assert!(
-        read.iter().skip(1).all(|read| *read <= slice + window),
-        "{read:?}"
-    );
+    assert!(read.iter().all(|read| *read <= slice + window), "{read:?}");
     assert!(read.len() > 2, "the index spans slices: {read:?}");
 }
 
@@ -1780,4 +1772,49 @@ fn a_merge_that_fits_one_slice_ends_in_it() {
     let total: u64 = infos.iter().map(|info| info.size).sum();
     let (read, _) = bytes_a_tick(&Replica(&spy), &spy, &infos, total + 1);
     assert_eq!(read, [total]);
+}
+
+/// A merge that stops while its inputs are being opened has begun no upload, read no input
+/// twice and left the inputs as they were; an input that goes before it is opened is
+/// `InputVanished`, as one that goes later is, and a bad one is refused as itself.
+#[test]
+fn a_merge_that_ends_part_way_through_its_opening_leaves_nothing() {
+    for (fails, n) in [(None, 1_usize), (Some(transient(StoreOp::Read)), 2)] {
+        let spy = Spy::default();
+        spy.script().holds = true;
+        let infos = four(&spy.inner);
+        let dest = Spy::default();
+        let source = Replica(&spy);
+        let four = inputs(&infos);
+        let begin = Compacting::begin(&source, &four, level(1), WriteMode::Replace);
+        let mut job = block_on(begin).unwrap();
+        for _ in 0..n {
+            assert!(
+                block_on(job.slice(&source, &dest, 1, true))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(spy.script().reads, n, "a slice of one byte opens one input");
+        assert_eq!(
+            dest.script().begins,
+            0,
+            "nothing is begun until all are open"
+        );
+        if let Some(err) = fails {
+            spy.script().fail_read = Some((n, err));
+            let ended = block_on(job.slice(&source, &dest, 1, true));
+            assert!(matches!(ended, Err(CompactError::Source(_))), "{ended:?}");
+        } else {
+            block_on(spy.delete(&[infos[2].key])).unwrap();
+            let ended = block_on(job.slice(&source, &dest, u64::MAX, true));
+            assert!(
+                matches!(ended, Err(CompactError::InputVanished { key }) if key == infos[2].key),
+                "{ended:?}"
+            );
+        }
+        block_on(job.abort());
+        assert_clean_failure(&dest);
+        assert_eq!(list(&spy, 0).len(), if n == 1 { 3 } else { 4 });
+    }
 }

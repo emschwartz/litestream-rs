@@ -116,11 +116,12 @@ fn a_commit_made_during_a_long_compaction_reaches_the_replica_before_it_ends() {
     assert_eq!(restored_page(&rig, PAGES), vec![0x42; PS.bytes()]);
     assert_eq!(restored_page(&rig, 3), noise(3));
 }
-/// Ticks at `now` until the compaction is part-way.
+/// Ticks at `now` until the compaction is part-way and has handed bytes over.
 fn part_way(rig: &mut Rig, actor: &mut Actor, now: i64) {
     for _ in 0..100 {
         rig.tick(actor, now);
-        if compacting(actor) {
+        let sent = actor.engine.slicing().map_or(0, |s| s.handoff().sent);
+        if compacting(actor) && sent > 0 {
             return;
         }
     }

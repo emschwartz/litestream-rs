@@ -47,8 +47,8 @@
 //! The output level must be above every input's level
 //! ([InputsError::LevelNotAbove]), checked before any store call.
 //!
-//! [`Compacting`] is the same merge kept between the engine's ticks: each slice reads about a
-//! tick's bytes of its inputs and hands the destination at most a tick's bytes of output
+//! [`Compacting`] is the same merge kept between the engine's ticks: each slice reads a tick's
+//! bytes of its inputs, at most one window past them, the opening counted, and hands the destination at most a tick's bytes of output
 //! (`docs/decisions/D259.md`). A store that can hold a read open without borrowing itself
 //! ([`ObjectStore::hold_stream`]) keeps each input's one stream across slices; any other has a
 //! stream opened for each slice, at the offset the last one reached.
@@ -420,6 +420,8 @@ struct Reader {
 }
 
 impl Reader {
+    /// Nothing is read yet: a store with a file to hold has it open, and one that bills by
+    /// request makes its request at the first step.
     async fn new<S: Role>(source: &S, key: FileKey, chunk: ReadLen) -> Result<Self, CompactError> {
         let held = source.hold_stream(key, 0).await;
         let store_fault = S::compact_input;
@@ -500,15 +502,13 @@ impl Input {
         self.reader.key()
     }
 
-    /// Reads the header. A decoder that yields anything else first has
+    /// Reads the header, whole: it is shorter than any window. A decoder that yields anything else first has
     /// skipped it, which no valid decoder does; it is reported as poisoned.
-    async fn open<'s, S: Role>(
+    async fn open<'s, S: ObjectStore>(
         (source, slot): (&'s S, &mut Slot<'s>),
-        budget: Budget,
-        key: FileKey,
+        mut reader: Reader,
         bytes_read: &mut u64,
     ) -> Result<Self, CompactError> {
-        let mut reader = Reader::new(source, key, budget.chunk).await?;
         let mut page = Vec::new();
         let read = (bytes_read, u64::MAX);
         match reader.step((source, slot), read, &mut page).await? {
@@ -550,6 +550,88 @@ impl Input {
     }
 }
 
+/// A merge whose inputs are still being opened: their headers are read in order, over as many
+/// slices as their first windows take.
+struct Opening {
+    level: Level,
+    mode: WriteMode,
+    range: TxidRange,
+    budget: Budget,
+    waiting: std::vec::IntoIter<Reader>,
+    opened: Vec<Input>,
+    bytes_read: u64,
+    peak: usize,
+}
+
+impl Opening {
+    /// Opens inputs until `read_until` bytes were read in all, checking each header. Whether
+    /// every one is open.
+    async fn read<'s, S: ObjectStore>(
+        &mut self,
+        (source, slots): (&'s S, &mut Slots<'s>),
+        read_until: u64,
+    ) -> Result<bool, CompactError> {
+        for slot in slots.iter_mut().skip(self.opened.len()) {
+            if self.bytes_read >= read_until {
+                break;
+            }
+            let Some(reader) = self.waiting.next() else {
+                break;
+            };
+            let input = Input::open((source, slot), reader, &mut self.bytes_read).await?;
+            check_range(&input)?;
+            if let Some(first) = self.opened.first() {
+                let (expected, found) = (first.header.page_size(), input.header.page_size());
+                if expected != found {
+                    return Err(input
+                        .reader
+                        .fault(InputFault::PageSizeChanged { expected, found }));
+                }
+            }
+            self.opened.push(input);
+            let held = self.opened.iter().map(Input::held);
+            self.peak = self.peak.max(held.fold(0, usize::saturating_add));
+        }
+        Ok(self.waiting.len() == 0)
+    }
+
+    /// Begins the output in `dest`, every input being open. The inputs go to the answer.
+    async fn write_to<D: ObjectStore>(&mut self, dest: &D) -> Result<Writing, CompactError> {
+        let mut opened = std::mem::take(&mut self.opened).into_iter();
+        let merge = Merge {
+            budget: self.budget,
+            first: opened.next().ok_or(InputsError::Empty)?,
+            rest: opened.collect(),
+            bytes_read: self.bytes_read,
+            peak: self.peak,
+        };
+        let header = merge.output_header(self.level, self.range)?;
+        // Room for the flush size and the page that crosses it, so the buffer never grows.
+        let out = Vec::with_capacity(
+            self.budget
+                .flush
+                .saturating_add(header.page_size().bytes().saturating_mul(2)),
+        );
+        let encoder = Encoder::new(out, header).map_err(CompactError::Encode)?;
+        let key = FileKey::new(self.level, self.range);
+        let created_at = header.fields().timestamp;
+        let upload = Writer::begin(dest, &key, created_at, self.mode, None)
+            .await
+            .map_err(CompactError::Dest)?
+            .boxed();
+        Ok(Writing {
+            merge,
+            header,
+            buf: Outbound::new(encoder),
+            trailer: None,
+            upload,
+            pages: 0,
+            unchecked_from: 1,
+            paged: false,
+        })
+    }
+}
+
 /// All inputs, merged lazily. The first input is held apart so "the first" and
 /// "the last" exist by construction.
 struct Merge {
@@ -561,48 +643,6 @@ struct Merge {
 }
 
 impl Merge {
-    /// Opens every input and checks every header before anything is written.
-    async fn open<'s, S: Role>(
-        (source, slots): (&'s S, &mut Slots<'s>),
-        inputs: &CompactionInputs,
-        budget: Budget,
-    ) -> Result<Self, CompactError> {
-        slots.resize_with(inputs.files.len(), || None);
-        let [first_slot, rest_slots @ ..] = slots.as_mut_slice() else {
-            return Err(InputsError::Empty.into());
-        };
-        let mut bytes_read = 0;
-        let first = Input::open(
-            (source, first_slot),
-            budget,
-            inputs.first.key,
-            &mut bytes_read,
-        )
-        .await?;
-        check_range(&first)?;
-        let mut merge = Self {
-            budget,
-            first,
-            rest: Vec::new(),
-            bytes_read,
-            peak: 0,
-        };
-        for (info, slot) in inputs.files.iter().skip(1).zip(rest_slots) {
-            let input =
-                Input::open((source, slot), budget, info.key, &mut merge.bytes_read).await?;
-            check_range(&input)?;
-            let (expected, found) = (merge.first.header.page_size(), input.header.page_size());
-            if expected != found {
-                return Err(input
-                    .reader
-                    .fault(InputFault::PageSizeChanged { expected, found }));
-            }
-            merge.rest.push(input);
-            merge.observe(0);
-        }
-        Ok(merge)
-    }
-
     fn all(&self) -> impl Iterator<Item = &Input> {
         std::iter::once(&self.first).chain(self.rest.iter())
     }
@@ -754,10 +794,21 @@ fn check_range(input: &Input) -> Result<(), CompactError> {
 
 /// A compaction part-way to its destination: what it holds between two slices, in memory
 /// only. Each input is read through its one held stream, so the output is one merge of the
-/// objects opened when it began, whatever the replica took meanwhile. Nothing of it is visible
+/// objects held when it began, whatever the replica took meanwhile. Nothing of it is visible
 /// until [`Self::commit`], and that only after every input verified: a failure, a stop or a
 /// crash starts it again from its first page, and the next start clears the upload's scratch.
 pub(crate) struct Compacting {
+    stage: Stage,
+    pub(crate) handoff: Handoff,
+}
+
+enum Stage {
+    Opening(Opening),
+    Writing(Box<Writing>),
+}
+
+/// A compaction with every input open and its output begun.
+struct Writing {
     merge: Merge,
     header: Header,
     buf: Outbound,
@@ -767,46 +818,39 @@ pub(crate) struct Compacting {
     /// The first page the regrow check has not looked at.
     unchecked_from: u32,
     paged: bool,
-    pub(crate) handoff: Handoff,
 }
 
 impl std::fmt::Debug for Compacting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header = match &self.stage {
+            Stage::Opening(_) => None,
+            Stage::Writing(writing) => Some(&writing.header),
+        };
         f.debug_struct("Compacting")
-            .field("header", &self.header)
+            .field("header", &header)
             .field("sent", &self.handoff.sent)
             .finish_non_exhaustive()
     }
 }
 
 impl Compacting {
-    /// Opens every input of `inputs`, read from `source` as its role, checks every header
-    /// and begins the output at `level` in `dest` under `mode`.
+    /// Holds every input of `inputs`, in `source` as its role, for an output at `level` under
+    /// `mode`. Nothing is read and nothing begun: the slices do both.
     ///
     /// # Errors
     /// [`CompactError`]; nothing was written.
-    pub(crate) async fn begin<S: Role, D: ObjectStore>(
+    pub(crate) async fn begin<S: Role>(
         source: &S,
-        dest: &D,
         inputs: &CompactionInputs,
         level: Level,
         mode: WriteMode,
     ) -> Result<Self, CompactError> {
         let budget = Budget::reading::<S>(inputs.files.len());
-        Self::begin_with(
-            (source, &mut Slots::new()),
-            dest,
-            inputs,
-            level,
-            mode,
-            budget,
-        )
-        .await
+        Self::begin_with(source, inputs, level, mode, budget).await
     }
 
-    async fn begin_with<'s, S: Role, D: ObjectStore>(
-        read: (&'s S, &mut Slots<'s>),
-        dest: &D,
+    async fn begin_with<S: Role>(
+        source: &S,
         inputs: &CompactionInputs,
         level: Level,
         mode: WriteMode,
@@ -819,36 +863,28 @@ impl Compacting {
             }
             .into());
         }
-        let merge = Merge::open(read, inputs, budget).await?;
-        let header = merge.output_header(level, inputs.range())?;
-        // Room for the flush size and the page that crosses it, so the buffer never grows.
-        let out = Vec::with_capacity(
-            budget
-                .flush
-                .saturating_add(header.page_size().bytes().saturating_mul(2)),
-        );
-        let encoder = Encoder::new(out, header).map_err(CompactError::Encode)?;
-        let key = FileKey::new(level, inputs.range());
-        let created_at = header.fields().timestamp;
-        let upload = Writer::begin(dest, &key, created_at, mode, None)
-            .await
-            .map_err(CompactError::Dest)?
-            .boxed();
+        let mut waiting = Vec::with_capacity(inputs.files.len());
+        for info in &inputs.files {
+            waiting.push(Reader::new(source, info.key, budget.chunk).await?);
+        }
         Ok(Self {
-            merge,
-            header,
-            buf: Outbound::new(encoder),
-            trailer: None,
-            upload,
-            pages: 0,
-            unchecked_from: 1,
-            paged: false,
+            stage: Stage::Opening(Opening {
+                level,
+                mode,
+                range: inputs.range(),
+                budget,
+                opened: Vec::with_capacity(waiting.len()),
+                waiting: waiting.into_iter(),
+                bytes_read: 0,
+                peak: 0,
+            }),
             handoff: Handoff::default(),
         })
     }
 
-    /// Hands the destination at most the next `budget` bytes of the output, reading at most
-    /// about `budget` bytes of input for them. The output's trailer once every byte is handed
+    /// Reads the inputs on until `budget` bytes of them were read, opening them first and then
+    /// beginning the output in `dest` (one window may pass it), and hands `dest` at most the
+    /// next `budget` bytes of the output. The output's trailer once every byte is handed
     /// over and the upload's parts are answered: [`Self::commit`] goes next. `None`: it goes
     /// on in a later slice. `patient` waits for the upload's parts inside the call, as a
     /// whole-file write does; otherwise a slice that finds them in the way stops, and
@@ -856,25 +892,88 @@ impl Compacting {
     ///
     /// # Errors
     /// [`CompactError`]; the caller aborts ([`Self::abort`]).
-    pub(crate) async fn slice<S: ObjectStore>(
+    pub(crate) async fn slice<S: ObjectStore, D: ObjectStore>(
         &mut self,
         source: &S,
-        budget: u64,
-        patient: bool,
-    ) -> Result<Option<Trailer>, CompactError> {
-        let mut slots = Slots::new();
-        slots.resize_with(self.merge.rest.len().saturating_add(1), || None);
-        self.slice_in((source, &mut slots), budget, patient).await
-    }
-
-    async fn slice_in<'s, S: ObjectStore>(
-        &mut self,
-        (source, slots): (&'s S, &mut Slots<'s>),
+        dest: &D,
         budget: u64,
         patient: bool,
     ) -> Result<Option<Trailer>, CompactError> {
         self.handoff.waits = false;
-        let read_until = self.merge.bytes_read.saturating_add(budget);
+        // A store that holds no stream is read through one for each input here.
+        let mut slots = Slots::new();
+        slots.resize_with(self.inputs(), || None);
+        let read_until = match &mut self.stage {
+            Stage::Opening(opening) => {
+                let read_until = opening.bytes_read.saturating_add(budget);
+                if !opening.read((source, &mut slots), read_until).await? {
+                    return Ok(None);
+                }
+                self.stage = Stage::Writing(Box::new(opening.write_to(dest).await?));
+                read_until
+            }
+            Stage::Writing(writing) => writing.merge.bytes_read.saturating_add(budget),
+        };
+        match &mut self.stage {
+            Stage::Opening(_) => Err(CompactError::Bug(BugSite::Encode.hit())),
+            Stage::Writing(writing) => {
+                let read = (source, &mut slots);
+                let handoff = &mut self.handoff;
+                writing
+                    .slice(read, handoff, (budget, read_until), patient)
+                    .await
+            }
+        }
+    }
+
+    fn inputs(&self) -> usize {
+        match &self.stage {
+            Stage::Opening(opening) => opening.opened.len().saturating_add(opening.waiting.len()),
+            Stage::Writing(writing) => writing.merge.rest.len().saturating_add(1),
+        }
+    }
+
+    /// Publishes the output, `trailer` being what [`Self::slice`] answered.
+    ///
+    /// # Errors
+    /// [`CompactError::Dest`]: settled by listing, as for a whole compaction.
+    pub(crate) async fn commit(self, trailer: Trailer) -> Result<Compacted, CompactError> {
+        let Stage::Writing(writing) = self.stage else {
+            return Err(CompactError::Bug(BugSite::Encode.hit()));
+        };
+        let info = writing
+            .upload
+            .commit()
+            .await
+            .map_err(|err| CompactError::Dest(err.into_error()))?
+            .info();
+        Ok(Compacted {
+            info,
+            header: writing.header,
+            trailer,
+            pages: writing.pages,
+            bytes_read: writing.merge.bytes_read,
+            peak_buffered: writing.merge.peak,
+        })
+    }
+
+    /// Aborts the upload, so nothing stays as scratch.
+    pub(crate) async fn abort(self) {
+        match self.stage {
+            Stage::Opening(_) => {}
+            Stage::Writing(writing) => abort_quietly(writing.upload).await,
+        }
+    }
+}
+
+impl Writing {
+    async fn slice<'s, S: ObjectStore>(
+        &mut self,
+        (source, slots): (&'s S, &mut Slots<'s>),
+        handoff: &mut Handoff,
+        (budget, read_until): (u64, u64),
+        patient: bool,
+    ) -> Result<Option<Trailer>, CompactError> {
         // Zero once the budget is spent, as a snapshot's slice counts it (`crate::snapshot`).
         let mut left = NonZeroU64::new(budget);
         while let Some(room) = left {
@@ -889,12 +988,12 @@ impl Compacting {
             if len == 0 {
                 break;
             }
-            let clear = self.handoff.clear(&mut self.upload, Rest::More, patient);
+            let clear = handoff.clear(&mut self.upload, Rest::More, patient);
             if !clear.await.map_err(CompactError::Dest)? {
                 return Ok(None);
             }
             let out = self.buf.out();
-            let sent = self.handoff.send(&mut self.upload, out, room);
+            let sent = handoff.send(&mut self.upload, out, room);
             left = sent.await.map_err(CompactError::Dest)?;
             // A pass hands over all that waits while room is left, else the loop spins.
             if left.is_some() && !self.buf.out().is_empty() {
@@ -904,7 +1003,7 @@ impl Compacting {
         let Some(trailer) = self.trailer.filter(|_| self.buf.whole()) else {
             return Ok(None);
         };
-        let clear = self.handoff.clear(&mut self.upload, Rest::None, patient);
+        let clear = handoff.clear(&mut self.upload, Rest::None, patient);
         if !clear.await.map_err(CompactError::Dest)? {
             return Ok(None);
         }
@@ -963,32 +1062,6 @@ impl Compacting {
         }
         Ok(())
     }
-
-    /// Publishes the output, `trailer` being what [`Self::slice`] answered.
-    ///
-    /// # Errors
-    /// [`CompactError::Dest`]: settled by listing, as for a whole compaction.
-    pub(crate) async fn commit(self, trailer: Trailer) -> Result<Compacted, CompactError> {
-        let info = self
-            .upload
-            .commit()
-            .await
-            .map_err(|err| CompactError::Dest(err.into_error()))?
-            .info();
-        Ok(Compacted {
-            info,
-            header: self.header,
-            trailer,
-            pages: self.pages,
-            bytes_read: self.merge.bytes_read,
-            peak_buffered: self.merge.peak,
-        })
-    }
-
-    /// Aborts the upload, so nothing stays as scratch.
-    pub(crate) async fn abort(self) {
-        abort_quietly(self.upload).await;
-    }
 }
 
 /// Merges `inputs` read from `source` into one file at `level` in `dest`.
@@ -1046,12 +1119,10 @@ async fn compact_with<S: Role, D: ObjectStore>(
     mode: WriteMode,
     budget: Budget,
 ) -> Result<Compacted, CompactError> {
-    let mut slots = Slots::new();
-    let mut job =
-        Compacting::begin_with((source, &mut slots), dest, inputs, level, mode, budget).await?;
+    let mut job = Compacting::begin_with(source, inputs, level, mode, budget).await?;
     // A patient slice with no limit on its bytes hands over the whole output, so one is all
     // it takes; one that stops short is a bug, never a loop that waits on it.
-    let ended = job.slice_in((source, &mut slots), u64::MAX, true).await;
+    let ended = job.slice(source, dest, u64::MAX, true).await;
     match ended {
         Ok(Some(trailer)) => job.commit(trailer).await,
         Ok(None) => {
