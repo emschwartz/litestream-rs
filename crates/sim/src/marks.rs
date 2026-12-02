@@ -180,8 +180,7 @@ classes! {
     EnvWipeStaging = "EnvFault.WipeStaging", Once;
     EnvSource = "EnvFault.Source", Once;
     HttpFault = "HttpFault", Once;
-    // Undrawn: a scenario step, as the parts' own steps are.
-    LandLate = "LandLate", Undrawn;
+    LandLate = "LandLate", Once;
     // Undrawn: these EnvFault variants are scenario steps (see their docs in generate.rs).
     // A finding of issue #127 row 42 and others: they never meet another fault by chance.
     EnvShmMidUpdate = "EnvFault.ShmMidUpdate", Undrawn;

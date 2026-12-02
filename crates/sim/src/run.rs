@@ -1604,9 +1604,24 @@ impl Runner {
         }
     }
 
+    /// Whether `event` is maintenance waiting while a damaged file on the replica keeps it
+    /// degraded: the engine reports that at each look and never says it is idle.
+    fn waits_on_damage(&self, event: &Event) -> bool {
+        matches!(
+            event,
+            Event::Maintained {
+                event: lsr_core::MaintainedEvent::Waiting { .. },
+                ..
+            }
+        ) && self
+            .actor
+            .degraded(Task::Maintenance)
+            .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt)
+    }
+
     /// Ticks until a tick's event is `until`'s ([`Op::Settle`], [`Op::UntilPublished`]), as
     /// many ticks as a drain may take at most.
-    fn settle(&mut self, until: fn(&Event) -> bool) -> Result<(), Violation> {
+    fn settle(&mut self, until: fn(&Self, &Event) -> bool) -> Result<(), Violation> {
         for _ in 0..DRAIN_TICKS {
             let spins = self.report.spins;
             let (step, stats) = self.step(None)?;
@@ -1618,7 +1633,9 @@ impl Runner {
                 Step::Degraded(cause) => self.degraded_expected(cause)?,
                 Step::Ran | Step::Drained(_) | Step::Crashed => {}
             }
-            if stats.event.as_ref().is_some_and(until) && self.report.spins == spins {
+            if stats.event.as_ref().is_some_and(|event| until(self, event))
+                && self.report.spins == spins
+            {
                 return Ok(());
             }
         }
@@ -1730,8 +1747,9 @@ impl Runner {
                 // checkpoint deferred, which is as idle as the engine gets until it lets go.
                 Step::Stopped(StopCause::Shutdown) => {
                     self.reboot();
-                    self.settle(|event| {
+                    self.settle(|runner, event| {
                         matches!(event, Event::Idle | Event::CheckpointDeferred { .. })
+                            || runner.waits_on_damage(event)
                     })?;
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
@@ -2892,9 +2910,9 @@ impl Runner {
             Op::ClockJump(millis) => self.clock_jump(*millis),
             Op::Pause { read, millis } => self.pause(*read, *millis)?,
             Op::Tick => self.tick()?,
-            Op::Settle => self.settle(|event| matches!(event, Event::Idle))?,
+            Op::Settle => self.settle(|_, event| matches!(event, Event::Idle))?,
             Op::UntilPublished => {
-                self.settle(|event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))))?
+                self.settle(|_, event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))))?
             }
             Op::Shutdown => self.shutdown(false, false)?,
             Op::ShutdownWithSnapshot => self.shutdown(true, false)?,

@@ -54,6 +54,7 @@ impl Runner {
         }
         let reported = at < self.late_reported.len() && self.late_reported.remove(at);
         let events = self.w.remote_recorder.events();
+        self.w.taint.landed_late(from..events.len());
         self.unguarded_seen = events.len();
         if self.w.no_create_only {
             let landed = events.get(from..).unwrap_or_default();

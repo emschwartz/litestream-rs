@@ -652,6 +652,9 @@ pub struct Weights {
     pub truncate_pages: Option<std::num::NonZeroU32>,
     /// [`Op::HttpFault`]: a step that does anything only with the replica on S3.
     pub http_fault: u32,
+    /// Steps in a thousand that send a request to land late or land one ([`late`]), with the
+    /// replica on S3. Drawn from streams of their own.
+    pub late: u32,
     /// With the replica on S3, the store sends in parts of this size, this many at once, and
     /// the seed draws when each lands (`crate::remote`); the provider faults drawn then
     /// include the multipart requests. Without it every file here is one PUT, and nothing of
@@ -825,6 +828,7 @@ impl Default for Weights {
             remote_parts: None,
             slice_bytes: None,
             gray: 0,
+            late: 0,
             latency_tail: false,
             size_scale: 1,
             ladder: None,
@@ -973,6 +977,7 @@ impl Weights {
             remote_parts: None,
             slice_bytes: None,
             gray: 0,
+            late: 0,
             latency_tail: false,
             size_scale: 1,
             ladder: None,
@@ -1053,6 +1058,11 @@ impl Weights {
             crate::ladder::Ladder::drawn(&entropy)
         };
         mix.permanent = draw_permanent(&SeededEntropy::new(seed.stream(48)));
+        // Requests that land late in two thirds of the swarm's S3 replicas.
+        let lateness = SeededEntropy::new(seed.stream(49));
+        if mix.remote_s3 && below(&lateness, 3) > 0 {
+            mix.late = u32::try_from(below(&lateness, 60).saturating_add(1)).unwrap_or(1);
+        }
         // A restore polled one to three times before each tick in three seeds of four: few
         // enough that it lives across the ticks that compact.
         mix.restore_polls = if below(&entropy, 4) == 0 {
@@ -1511,6 +1521,7 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
     let entropy = SeededEntropy::new(seed.stream(10));
     let holds = SeededEntropy::new(seed.stream(41));
     let weather = SeededEntropy::new(seed.stream(42));
+    let lateness = SeededEntropy::new(seed.stream(50));
     (0..steps)
         .map(|_| {
             let drawn = draw(weights, &entropy);
@@ -1519,9 +1530,36 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
             // Drawn at every step, whatever the hold did, so neither moves the other.
             let gray = (weights.gray > 0 && below(&weather, 1000) < u64::from(weights.gray))
                 .then(|| gray(&weather, weights.remote_s3));
-            held.or(gray).unwrap_or(drawn)
+            let late = (weights.late > 0 && below(&lateness, 1000) < u64::from(weights.late))
+                .then(|| late(&lateness, weights.remote_parts.is_some()));
+            held.or(gray).or(late).unwrap_or(drawn)
         })
         .collect()
+}
+
+/// A request the client gives up on that is still on its way, or one of those arriving, with even
+/// odds: so a request lands a few steps to a few hundred after it was sent, or never.
+fn late(entropy: &SeededEntropy, parts: bool) -> Op {
+    if below(entropy, 2) == 0 {
+        Op::HttpFault(HttpFault::LandsLate(
+            choose(entropy, late_shapes(parts)).unwrap_or(HttpShape::Put),
+        ))
+    } else {
+        Op::LandLate(small(entropy, 3))
+    }
+}
+
+/// The requests that change the bucket, which alone matter when they land late.
+const fn late_shapes(parts: bool) -> &'static [HttpShape] {
+    const ALL: [HttpShape; 6] = [
+        HttpShape::Put,
+        HttpShape::DeleteObjects,
+        HttpShape::CreateMultipart,
+        HttpShape::UploadPart,
+        HttpShape::Complete,
+        HttpShape::Abort,
+    ];
+    if parts { &ALL } else { ALL.split_at(2).0 }
 }
 
 /// The longest pause [`gray`] draws, in milliseconds: two days, past the snapshot interval
