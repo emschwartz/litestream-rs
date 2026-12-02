@@ -85,6 +85,7 @@ const fn outlasts_success(cause: DegradedCause) -> bool {
         DegradedCause::StoreDenied(_)
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
+        | DegradedCause::RootRefused(_)
         | DegradedCause::OtherWriter
         | DegradedCause::RemoteRegressed
         | DegradedCause::WalCorrupt

@@ -331,18 +331,139 @@ mod cases {
         /// answer to the look at `./0000/` means no replica is there.
         #[test]
         fn a_provider_that_takes_no_dot_names_has_no_replica_under_the_dot_folder() {
-            for (replica_under, files_under) in [(Some(""), ""), (Some("/"), "/"), (None, "/")] {
+            for dir in ["", "/"] {
                 let h = bare();
-                if let Some(dir) = replica_under {
-                    plant(&h, dir, &key(0, 1, 1));
-                }
+                plant(&h, dir, &key(0, 1, 1));
                 pass_lists(&h, 2);
                 h.wire.push(refused_list(400, NO_DOT_NAMES));
-                let held = usize::from(replica_under.is_some());
-                assert_eq!(listed(&h, Level::ZERO), Ok(held), "{replica_under:?}");
+                assert_eq!(listed(&h, Level::ZERO), Ok(1), "{dir:?}");
                 write_all(&h, &key(0, 2, 2), b"new");
-                let new = format!("{files_under}0000/{}", name(&key(0, 2, 2)));
-                assert!(h.wire.inner().keys().contains(&new), "{replica_under:?}");
+                let new = format!("{dir}0000/{}", name(&key(0, 2, 2)));
+                assert!(h.wire.inner().keys().contains(&new), "{dir:?}");
+                // Three looks and the listing.
+                assert_eq!(count(&h.wire, Shape::List), 4, "{dir:?}");
+            }
+        }
+
+        const DROPS_SLASH: StoreError = StoreError::RootRefused {
+            why: RootRefusal::DropsSlash,
+        };
+
+        fn minio() -> FakeHarness {
+            let h = bare();
+            h.wire.inner().name_like_minio();
+            h
+        }
+
+        /// In a bucket with no replica that answer is refused, whatever asks first: the server
+        /// would store `/0000/<file>` as `0000/<file>`. Three listings in all, however many
+        /// requests follow, nothing else sent and nothing stored; a restart refuses again.
+        #[test]
+        fn an_empty_bucket_on_a_server_that_drops_the_slash_is_refused_before_any_write() {
+            type Ask = fn(&FakeHarness) -> Option<StoreError>;
+            let asks: [Ask; 5] = [
+                |h| put_through(&h.store, &key(0, 1, 1), b"new").err(),
+                |h| listed(h, Level::ZERO).err(),
+                |h| block_on(h.store.read(&key(0, 1, 1), 0, ReadLen::CHUNK)).err(),
+                |h| block_on(h.store.delete(&[key(0, 1, 1)])).err(),
+                |h| block_on(h.store.remove_scratch()).err(),
+            ];
+            for first in asks {
+                let h = minio();
+                stray(&h, "notes.txt");
+                assert_eq!(first(&h), Some(DROPS_SLASH));
+                for ask in asks {
+                    assert_eq!(ask(&h), Some(DROPS_SLASH));
+                }
+                assert_eq!(shapes(&h.wire), [Some(Shape::List); 3]);
+                assert_eq!(h.wire.inner().keys(), ["notes.txt"]);
+                let next = lsr_store_s3::S3Store::with_transport(
+                    bare_config(),
+                    credentials(),
+                    Shared(std::sync::Arc::clone(&h.wire)),
+                    lsr_core::FakeClock::new(now()),
+                )
+                .unwrap();
+                assert_eq!(list_all(&next).map(|_| ()), Err(DROPS_SLASH));
+                assert_eq!(shapes(&h.wire), [Some(Shape::List); 6]);
+            }
+        }
+
+        #[test]
+        fn a_listing_of_every_level_of_a_refused_bucket_looks_once() {
+            let h = minio();
+            let pages = Level::ALL.map(|level| lsr_core::ListAt { level, after: None });
+            let answers = block_on(h.store.list_many(&pages, PageLimit::MAX));
+            assert!(answers.into_iter().all(|a| a.err() == Some(DROPS_SLASH)));
+            assert_eq!(shapes(&h.wire), [Some(Shape::List); 3]);
+        }
+
+        #[test]
+        fn two_threads_first_writes_to_a_refused_bucket_share_one_look() {
+            let h = minio();
+            let (store, start) = (&h.store, &std::sync::Barrier::new(2));
+            let ends = std::thread::scope(|scope| {
+                [key(0, 1, 1), key(9, 1, 1)]
+                    .map(|k| {
+                        scope.spawn(move || {
+                            start.wait();
+                            put_through(store, &k, b"new")
+                        })
+                    })
+                    .map(|thread| thread.join().unwrap())
+            });
+            assert_eq!(ends, [Err(DROPS_SLASH), Err(DROPS_SLASH)]);
+            assert_eq!(shapes(&h.wire), [Some(Shape::List); 3]);
+        }
+
+        /// A stray under `0000/` is no replica, so the bucket is refused as an empty one.
+        #[test]
+        fn a_stray_on_a_server_that_drops_the_slash_is_no_replica() {
+            let h = minio();
+            stray(&h, "0000/readme.txt");
+            assert_eq!(listed(&h, Level::ZERO), Err(DROPS_SLASH));
+        }
+
+        /// A replica already under `0000/` there is read and continued, and a path never looks.
+        #[test]
+        fn a_replica_under_0000_or_a_path_on_a_server_that_drops_the_slash_works() {
+            let h = minio();
+            plant(&h, "", &key(0, 1, 1));
+            assert_eq!(listed(&h, Level::ZERO), Ok(1));
+            write_all(&h, &key(0, 2, 2), b"new");
+            assert_eq!(listed(&h, Level::ZERO), Ok(2));
+            assert_eq!(count(&h.wire, Shape::List), 5, "three looks, two listings");
+            let h = FakeHarness::new();
+            h.wire.inner().name_like_minio();
+            write_all(&h, &key(0, 1, 1), b"new");
+            assert_eq!(shapes(&h.wire), [Some(Shape::Put)]);
+        }
+
+        /// A look that fails is an error, never the refusal, and is not remembered; nor is the
+        /// same answer to another look, or another code to that one.
+        #[test]
+        fn a_failed_look_at_a_server_that_drops_the_slash_is_an_error() {
+            for (looks_before, fault) in [
+                (0, refused_list(400, NO_DOT_NAMES)),
+                (1, refused_list(400, NO_DOT_NAMES)),
+                (0, denied_list()),
+                (1, refused_list(503, "SlowDown")),
+                (2, refused_list(400, "InvalidArgument")),
+                (2, denied_list()),
+                (
+                    2,
+                    Fault::TruncateBody {
+                        on: Shape::List,
+                        keep: 60,
+                    },
+                ),
+            ] {
+                let h = minio();
+                pass_lists(&h, looks_before);
+                h.wire.push(fault.clone());
+                let err = listed(&h, Level::ZERO).unwrap_err();
+                assert_ne!(err, DROPS_SLASH, "{looks_before} {fault:?}");
+                assert_eq!(listed(&h, Level::ZERO), Err(DROPS_SLASH), "{fault:?}");
             }
         }
 

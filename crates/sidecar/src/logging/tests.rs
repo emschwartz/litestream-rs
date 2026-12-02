@@ -100,6 +100,48 @@ fn lines_below_the_level_are_dropped_and_events_carry_the_database_and_cause() {
     );
 }
 
+/// A refused bucket says why and what to do, whichever refusal it is, in the degraded line, the
+/// stopped line and `/healthz`; `cause` keeps its name.
+#[test]
+fn a_refused_bucket_is_logged_with_its_whole_text() {
+    use lsr_replica::RootRefusal;
+    for why in [
+        RootRefusal::DropsSlash,
+        RootRefusal::Dot,
+        RootRefusal::SlashAndClean,
+        RootRefusal::SlashAndDot,
+        RootRefusal::CleanAndDot,
+        RootRefusal::All,
+        RootRefusal::Undecided(lsr_core::RootLayout::Clean),
+    ] {
+        let out = Captured::default();
+        let log = Arc::new(Logger::to(
+            LogLevel::Info,
+            LogFormat::Text,
+            Arc::new(At),
+            Box::new(out.clone()),
+        ));
+        let mut events = DbEvents::new(Arc::clone(&log), Path::new("/data/app.db"));
+        events.event(&Event::Engine(EngineEvent::Degraded {
+            task: Task::Sync,
+            since: lsr_ltx::Timestamp::from_unix_millis(0),
+            cause: DegradedCause::RootRefused(why),
+            until: lsr_ltx::Timestamp::from_unix_millis(1000),
+        }));
+        events.event(&Event::Stopped(StopCause::RootRefused(why)));
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "time=1970-01-01T00:00:00.000Z level=WARN msg=\"replication degraded\" db=app.db task=Sync cause=RemoteCorrupt error=\"{why}\" retry_at=1970-01-01T00:00:01.000Z\ntime=1970-01-01T00:00:00.000Z level=ERROR msg=\"replication stopped\" db=app.db cause=RemoteCorrupt error=\"{why}\"\n"
+            )
+        );
+        let cause = DegradedCause::RootRefused(why);
+        assert_eq!(crate::health::cause_name(cause), "remote_corrupt");
+        assert_eq!(crate::health::cause_detail(cause), why.to_string());
+    }
+}
+
 /// A whole-database copy that may not fit is a warning with both sizes, so an operator can see how
 /// short the disk is; the engine goes on, as Go does.
 #[test]

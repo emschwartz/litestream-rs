@@ -49,7 +49,7 @@ use lsr_replica::{
 
 use crate::exec::ChildEnd;
 use crate::health::{Board, DbState, Entry};
-use crate::logging::{DbEvents, Logger, Value};
+use crate::logging::{DbEvents, Logger, Value, stop_fields};
 use crate::signals;
 
 /// The line a drain that ran out of time logs: the replica holds nothing committed after the
@@ -625,7 +625,8 @@ impl Daemon {
                 self.log.error(NOT_DRAINED, &fields);
             }
             End::Stopped(StopOutcome::Stopped(cause)) => {
-                let fields = [at, ("cause", format!("{cause:?}").into())];
+                let mut fields = vec![at];
+                fields.extend(stop_fields(*cause));
                 self.log
                     .error("database had stopped before the drain", &fields);
             }

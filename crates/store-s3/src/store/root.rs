@@ -18,8 +18,8 @@
 //!   whatever the other layouts hold, because the replica may be under the one that cannot be
 //!   listed. Go v0.5.19 carries on past a refused layout when it finds a replica under another
 //!   one, or when only one layout can be listed; this fails the request instead, so credentials
-//!   that cover one layout only must be allowed to list all three. No refusal and no failed look
-//!   is remembered; the next request looks again.
+//!   that cover one layout only must be allowed to list all three. No failed look is remembered,
+//!   and no refusal but the one below; the next request looks again.
 //!
 //! One refused look is an answer: MinIO lists no prefix with a `.` segment (400
 //! `XMinioInvalidResourceName`) and holds no key with one, so to the look at `./0000/` that exact
@@ -28,6 +28,11 @@
 //! A replica is a key that is an LTX file in a level folder (`<root>0000/<file>.ltx`), as Go's
 //! `IsRootLTXKey` reads it, with the name read by the parser that reads listed keys. A stray name,
 //! a directory marker (`0000/`) or a README under a level folder is not one.
+//!
+//! The same answer in a bucket with no replica says the store cannot keep one under `/0000/`
+//! either: MinIO saves `/0000/<file>` as `0000/<file>` and lists nothing under `/0000/`. That is
+//! [`RootRefusal::DropsSlash`], before anything is written (D384). It alone is remembered: it is
+//! about the server, not the bucket's files, and a listing of ten levels would look ten times.
 //!
 //! The look is one LIST of one key per layout (`<root>000`, which every level folder from
 //! `0000` to `000f` starts with); when that key is an LTX file the layout holds a replica, and
@@ -53,6 +58,10 @@ use crate::config::Prefix;
 use crate::response::{first_key, parse_list_lead};
 use crate::transport::{HttpResponse, Transport};
 
+const DROPS_SLASH: StoreError = StoreError::RootRefused {
+    why: RootRefusal::DropsSlash,
+};
+
 /// Pages of a level folder (a thousand keys each) a look reads before it gives up.
 const LOOK_PAGES: usize = 4;
 
@@ -72,6 +81,17 @@ pub(crate) enum Root {
     Settled(Prefix),
     /// The bare bucket, not yet looked at.
     Unsettled(Prefix),
+    /// The bare bucket, empty, on a store that drops a leading slash: refused for good.
+    DropsSlash(Prefix),
+}
+
+/// What a look at one layout found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Replica,
+    Nothing,
+    /// Nothing: the store takes no name with a `.` segment.
+    NoDotNames,
 }
 
 impl Root {
@@ -85,7 +105,7 @@ impl Root {
 
     pub(crate) fn prefix(&self) -> &Prefix {
         match self {
-            Self::Settled(prefix) | Self::Unsettled(prefix) => prefix,
+            Self::Settled(prefix) | Self::Unsettled(prefix) | Self::DropsSlash(prefix) => prefix,
         }
     }
 }
@@ -94,12 +114,23 @@ impl<T: Transport> Inner<T> {
     /// Settles a bare bucket's layout before the first request is built; a no-op after.
     pub(crate) fn settle(&self, op: StoreOp) -> Result<(), StoreError> {
         let mut root = self.root.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*root, Root::Unsettled(_)) {
-            let found = self.find_root(op)?;
-            self.signer.settle(found.clone());
-            *root = Root::Settled(found);
+        match &*root {
+            Root::Settled(_) => return Ok(()),
+            Root::DropsSlash(_) => return Err(DROPS_SLASH),
+            Root::Unsettled(_) => {}
         }
-        Ok(())
+        match self.find_root(op) {
+            Ok(found) => {
+                self.signer.settle(found.clone());
+                *root = Root::Settled(found);
+                Ok(())
+            }
+            Err(DROPS_SLASH) => {
+                *root = Root::DropsSlash(Prefix::default_root());
+                Err(DROPS_SLASH)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// The prefix keys are made under: settled by the request that came first.
@@ -114,10 +145,11 @@ impl<T: Transport> Inner<T> {
     /// Three LISTs, where Go before v0.5.19 makes none. They guard against its defect: it never looks,
     /// so it starts a second replica beside one kept under another layout (D383).
     fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
-        let slash = self.holds_replica(op, RootLayout::Slash)?;
-        let clean = self.holds_replica(op, RootLayout::Clean)?;
-        let dot = self.holds_replica(op, RootLayout::Dot)?;
-        let why = match (slash, clean, dot) {
+        let slash = self.look_under(op, RootLayout::Slash)? == Held::Replica;
+        let clean = self.look_under(op, RootLayout::Clean)? == Held::Replica;
+        let dot = self.look_under(op, RootLayout::Dot)?;
+        let why = match (slash, clean, dot == Held::Replica) {
+            (false, false, false) if dot == Held::NoDotNames => return Err(DROPS_SLASH),
             (true | false, false, false) => return Ok(Prefix::default_root()),
             (false, true, false) => return Ok(Prefix::clean_root()),
             (false, false, true) => RootRefusal::Dot,
@@ -129,11 +161,18 @@ impl<T: Transport> Inner<T> {
         Err(StoreError::RootRefused { why })
     }
 
-    fn holds_replica(&self, op: StoreOp, root: RootLayout) -> Result<bool, StoreError> {
+    /// Reads the first key in any level folder of `root`. A store that takes no name with a `.`
+    /// segment holds none under `./`; the same answer for another layout is an error.
+    fn look_under(&self, op: StoreOp, root: RootLayout) -> Result<Held, StoreError> {
         let dir = root.dir();
-        match self.first_key_under(op, root)? {
-            None => Ok(false),
-            Some(key) if is_ltx_key(&key, dir) => Ok(true),
+        let response = self.look(op, &format!("{dir}000"), None, PageLimit::ONE)?;
+        if root == RootLayout::Dot && refuses_dot_names(&response) {
+            return Ok(Held::NoDotNames);
+        }
+        classify(op, None, None, &response)?;
+        match first_key(&response).map_err(|err| err.into_store(op, None))? {
+            None => Ok(Held::Nothing),
+            Some(key) if is_ltx_key(&key, dir) => Ok(Held::Replica),
             Some(_stray) => self.scan_levels(op, root),
         }
     }
@@ -141,10 +180,10 @@ impl<T: Transport> Inner<T> {
     /// Go's per-level scan: the first level folder with an LTX file decides. Unlike Go, which
     /// reads a folder to its end, a folder is read for [`LOOK_PAGES`] pages; one fuller than
     /// that is undecided, which is an error and never "empty".
-    fn scan_levels(&self, op: StoreOp, root: RootLayout) -> Result<bool, StoreError> {
+    fn scan_levels(&self, op: StoreOp, root: RootLayout) -> Result<Held, StoreError> {
         for level in Level::ALL {
             match self.read_folder(op, root, level)? {
-                Folder::Holds => return Ok(true),
+                Folder::Holds => return Ok(Held::Replica),
                 Folder::Empty => {}
                 Folder::Undecided => {
                     return Err(StoreError::RootRefused {
@@ -153,7 +192,7 @@ impl<T: Transport> Inner<T> {
                 }
             }
         }
-        Ok(false)
+        Ok(Held::Nothing)
     }
 
     /// Reads one level folder's pages: `Empty` only when its last page said there is no more.
@@ -179,18 +218,6 @@ impl<T: Transport> Inner<T> {
             }
         }
         Ok(Folder::Undecided)
-    }
-
-    /// The first key in any level folder of `root`. A provider that takes no name with a `.`
-    /// segment holds none under `./`; the same answer for another layout is an error.
-    fn first_key_under(&self, op: StoreOp, root: RootLayout) -> Result<Option<String>, StoreError> {
-        let lead = format!("{}000", root.dir());
-        let response = self.look(op, &lead, None, PageLimit::ONE)?;
-        if root == RootLayout::Dot && refuses_dot_names(&response) {
-            return Ok(None);
-        }
-        classify(op, None, None, &response)?;
-        first_key(&response).map_err(|err| err.into_store(op, None))
     }
 
     /// One LIST, its answer not yet judged, built without `settle`, which is waiting on it.

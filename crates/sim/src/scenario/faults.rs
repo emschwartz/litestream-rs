@@ -168,7 +168,8 @@ impl From<&Fault> for FaultKind {
             Fault::UploadAmbiguous => Self::UploadAmbiguous,
             Fault::UploadChecksumMismatch => Self::UploadChecksumMismatch,
             Fault::StoreRefused => Self::StoreRefused,
-            Fault::RemoteCorrupt => Self::RemoteCorrupt,
+            // The simulator's replicas have a path, so no bucket is refused.
+            Fault::RemoteCorrupt | Fault::RootRefused(_) => Self::RemoteCorrupt,
             Fault::RemoteAheadOfLocal => Self::RemoteAheadOfLocal,
             Fault::OwnFileReplaced => Self::OwnFileReplaced,
             Fault::RemoteRegressed => Self::RemoteRegressed,

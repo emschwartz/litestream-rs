@@ -69,6 +69,7 @@ const fn blames_replica(fault: &Fault) -> bool {
         | Fault::UploadChecksumMismatch
         | Fault::StoreRefused
         | Fault::RemoteCorrupt
+        | Fault::RootRefused(_)
         | Fault::RemoteAheadOfLocal
         | Fault::OwnFileReplaced
         | Fault::RemoteRegressed

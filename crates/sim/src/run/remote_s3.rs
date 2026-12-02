@@ -506,6 +506,7 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
         DegradedCause::StoreDenied(_)
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
+        | DegradedCause::RootRefused(_)
         | DegradedCause::OtherWriter
         | DegradedCause::RemoteRegressed
         | DegradedCause::Bug

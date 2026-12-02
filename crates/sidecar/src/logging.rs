@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use lsr_config::{LogFormat, LogLevel};
 use lsr_core::Task;
 use lsr_core::{AppCheckpoint, Clock, Event as EngineEvent, MaintainedEvent, SnapshotCause};
-use lsr_replica::{DegradedCause, Event, EventSink, Timestamp, Txid, VerifyOutcome};
+use lsr_replica::{
+    DegradedCause, Event, EventSink, RootRefusal, StopCause, Timestamp, Txid, VerifyOutcome,
+};
 
 use crate::failstop;
 use crate::json::string as json_string;
@@ -387,11 +389,7 @@ impl EventSink for DbEvents {
                 "replicator panicked",
                 vec![("rebuilt", (*rebuilt).into())],
             ),
-            Event::Stopped(cause) => (
-                LogLevel::Error,
-                "replication stopped",
-                vec![("cause", debug(cause))],
-            ),
+            Event::Stopped(cause) => (LogLevel::Error, "replication stopped", stop_fields(*cause)),
             Event::UnvouchedReplicaFiles { through } => {
                 let msg = refused_message(*through);
                 let through = ("through", Value::from(through.get()));
@@ -472,6 +470,27 @@ fn verified_line(txid: Txid, outcome: VerifyOutcome) -> Line {
     }
 }
 
+/// The `cause` of a degraded or stopped line. A refused bucket keeps the name operators grep for
+/// and adds its own text, which says what to do.
+pub(crate) fn cause_fields(
+    refusal: Option<RootRefusal>,
+    cause: &impl std::fmt::Debug,
+) -> Vec<(&'static str, Value)> {
+    match refusal {
+        Some(why) => vec![
+            ("cause", "RemoteCorrupt".into()),
+            ("error", why.to_string().into()),
+        ],
+        None => vec![("cause", debug(cause))],
+    }
+}
+
+/// The same for a stop.
+pub(crate) fn stop_fields(cause: StopCause) -> Vec<(&'static str, Value)> {
+    let refusal = DegradedCause::of(cause).and_then(DegradedCause::refusal);
+    cause_fields(refusal, &cause)
+}
+
 /// A task's degraded event: the two causes that report lost commits are logged on their own.
 fn degraded_line(task: Task, cause: DegradedCause, until: Timestamp) -> Line {
     match cause {
@@ -488,15 +507,13 @@ fn degraded_line(task: Task, cause: DegradedCause, until: Timestamp) -> Line {
         | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
         | DegradedCause::Bug
-        | DegradedCause::Stalled(_) => (
-            LogLevel::Warn,
-            "replication degraded",
-            vec![
-                ("task", debug(&task)),
-                ("cause", debug(&cause)),
-                ("retry_at", until.to_string().into()),
-            ],
-        ),
+        | DegradedCause::RootRefused(_)
+        | DegradedCause::Stalled(_) => {
+            let mut fields = vec![("task", debug(&task))];
+            fields.extend(cause_fields(cause.refusal(), &cause));
+            fields.push(("retry_at", until.to_string().into()));
+            (LogLevel::Warn, "replication degraded", fields)
+        }
     }
 }
 
