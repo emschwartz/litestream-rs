@@ -241,6 +241,8 @@ fn the_windows_are_reached_and_every_kind_of_file_is_deleted() {
             .any(|level| (1..9).contains(level)),
         "{replayed:?}"
     );
+    // The oracle judged those by what restores may still read (RetentionCutsRestores).
+    assert!(report.reach.get("check.deletes.compacted") > 0);
 }
 
 fn sweep(kill: Kill) {
