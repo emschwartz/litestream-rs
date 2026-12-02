@@ -2397,8 +2397,9 @@ impl Actor {
         self.upload_succeeded();
         // A tick that published a file and began the next spent its bytes as a slice does, and
         // the file it began goes first next tick: without the count, a backlog of such files
-        // keeps the WAL step from its turn until the last of them is up.
-        if self.engine.in_flight.sent().is_some() {
+        // keeps the WAL step from its turn until the last of them is up. A file put whole beside
+        // a job part-way is followed by the job's slices, so it counts with them.
+        if self.engine.in_flight.sent().is_some() || self.engine.sliced.is_some() {
             self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
         }
         Some(self.ran(Event::Uploaded(last), now))
@@ -2843,7 +2844,10 @@ impl Actor {
                 }
                 MaintainedEvent::Deleted(count)
             }
-            Outcome::Replan { .. } => MaintainedEvent::Replan,
+            // The job did nothing, so it ends no degraded state.
+            Outcome::Replan { .. } => {
+                return self.ran_maintained(MaintainedEvent::Replan, created_at_read, now);
+            }
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
                 self.owe_read_back(fault);
@@ -2901,12 +2905,12 @@ impl Actor {
     /// Maintenance plans nothing from this listing and lists again after the
     /// retry interval: a read contradicted it, a failed read must fail
     /// again on a later tick before anything acts on it, or the listing shows
-    /// a file the uploader has yet to judge (`Self::listing_untrusted`).
+    /// a file the uploader has yet to judge (`Self::listing_untrusted`). Nothing
+    /// succeeded, so a degraded state and its count stay ([`Self::maintained`]).
     fn list_again_later(&mut self, now: Timestamp) -> Tick {
         let again = now.saturating_add(self.kept.cfg.retry_interval);
         self.engine.maintain.stale = false;
         self.engine.maintain.until = Some(again);
-        self.maintained(now);
         self.ran_maintained(MaintainedEvent::Waiting { held: None }, 0, now)
     }
 
@@ -2964,7 +2968,6 @@ impl Actor {
             // The listing changed under the job; the next listing is what to plan from.
             Outcome::Replan { .. } | Outcome::Deleted { .. } => {
                 self.engine.maintain.remembered.owe_full();
-                self.maintained(now);
                 let event = MaintainedEvent::Replan;
                 self.ran_maintained(event, created_at_read, now)
             }

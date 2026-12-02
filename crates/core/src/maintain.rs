@@ -1094,6 +1094,9 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
 #[derive(Debug)]
 pub(crate) struct Merging {
     job: Compacting,
+    /// Bytes the check of the staged copies may have read of either store, which the first
+    /// slice, in the same tick, does not read again.
+    checked: u64,
     /// It reads the staged copies of level 0, which are the replica's objects.
     staged: bool,
     inputs: CompactionInputs,
@@ -1102,7 +1105,7 @@ pub(crate) struct Merging {
 }
 
 impl Merging {
-    /// Opens the inputs and begins the output, as [`run_compaction`] does.
+    /// Holds the inputs; the first slices open them and begin the output.
     ///
     /// # Errors
     /// How the merge ended when it could not begin.
@@ -1118,6 +1121,8 @@ impl Merging {
             .files()
             .iter()
             .all(|info| info.key.level() == Level::ZERO);
+        let files = u64::try_from(inputs.files().len()).unwrap_or(u64::MAX);
+        let checked = files.saturating_mul(TAIL.get());
         let staged = zero
             && match local_is_replica(local, replica, inputs, sent).await {
                 Ok(staged) => staged,
@@ -1126,6 +1131,7 @@ impl Merging {
         match open(staged, inputs, level, (local, replica), mode).await {
             Ok((job, staged)) => Ok(Self {
                 job,
+                checked: if zero { checked } else { 0 },
                 staged,
                 inputs: inputs.clone(),
                 level,
@@ -1147,10 +1153,11 @@ impl Merging {
         budget: u64,
         patient: bool,
     ) -> Result<Self, Outcome> {
+        let budget = budget.saturating_sub(std::mem::take(&mut self.checked));
         let sliced = if self.staged {
-            self.job.slice(local, budget, patient).await
+            self.job.slice(local, replica, budget, patient).await
         } else {
-            self.job.slice(replica, budget, patient).await
+            self.job.slice(replica, replica, budget, patient).await
         };
         let output = FileKey::new(self.level, self.inputs.range());
         let ended = match sliced {
@@ -1213,12 +1220,12 @@ async fn open<L: Role, R: Role>(
     if staged {
         // The source is staging here, so a failed read is staging's error
         // (`CompactError::Local`), by its role.
-        match Compacting::begin(local, replica, inputs, level, mode).await {
+        match Compacting::begin(local, inputs, level, mode).await {
             Err(CompactError::InputVanished { .. } | CompactError::Input { .. }) => {}
             begun => return begun.map(|job| (job, true)),
         }
     }
-    let begun = Compacting::begin(replica, replica, inputs, level, mode).await;
+    let begun = Compacting::begin(replica, inputs, level, mode).await;
     begun.map(|job| (job, false))
 }
 

@@ -94,12 +94,16 @@ impl Failure {
     /// `steps` operations.
     #[must_use]
     pub fn message(&self, steps: u32) -> String {
+        self.told(&replay_line(self.seed, Some(steps)))
+    }
+
+    /// [`Self::message`] with `replay` as the line that replays it, for a run under another mix
+    /// than a bare replay's.
+    #[must_use]
+    pub fn told(&self, replay: &str) -> String {
         format!(
-            "seed 0x{} failed at step {}: {}\nreplay: {}",
-            self.seed,
-            self.step,
-            self.violation,
-            replay_line(self.seed, Some(steps))
+            "seed 0x{} failed at step {}: {}\nreplay: {replay}",
+            self.seed, self.step, self.violation
         )
     }
 }

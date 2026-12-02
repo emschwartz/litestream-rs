@@ -1,24 +1,25 @@
 diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
+index d2c7e559a..a48c76aa6 100644
 --- a/crates/core/src/compact.rs
 +++ b/crates/core/src/compact.rs
-@@ -807,10 +807,11 @@
+@@ -615,10 +615,11 @@ impl Opening {
          let encoder = Encoder::new(out, header).map_err(CompactError::Encode)?;
-         let key = FileKey::new(level, inputs.range());
+         let key = FileKey::new(self.level, self.range);
          let created_at = header.fields().timestamp;
--        let upload = Writer::begin(dest, &key, created_at, mode, None)
+-        let upload = Writer::begin(dest, &key, created_at, self.mode, None)
 +        let raw = dest
-+            .begin_sized_upload(&key, created_at, mode, None)
++            .begin_sized_upload(&key, created_at, self.mode, None)
              .await
 -            .map_err(CompactError::Dest)?
 -            .boxed();
 +            .map_err(CompactError::Dest)?;
-+        let upload = Writer::over(raw, key, mode).boxed();
-         Ok(Self {
++        let upload = Writer::over(raw, key, self.mode).boxed();
+         Ok(Writing {
              merge,
              header,
-@@ -947,10 +948,9 @@
-     pub(crate) async fn commit(self, trailer: Trailer) -> Result<Compacted, CompactError> {
-         let info = self
+@@ -943,10 +944,9 @@ impl Compacting {
+         };
+         let info = writing
              .upload
 -            .commit()
 +            .commit_unchecked()
@@ -28,16 +29,15 @@ diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
 +            .map_err(CompactError::Dest)?;
          Ok(Compacted {
              info,
-             header: self.header,
+             header: writing.header,
 diff --git a/crates/core/src/publish.rs b/crates/core/src/publish.rs
+index e1fc984ca..b5797c20a 100644
 --- a/crates/core/src/publish.rs
 +++ b/crates/core/src/publish.rs
-@@ -260,6 +260,24 @@
-     /// What the store's abort returned.
-     pub(crate) async fn abort(self) -> Result<(), StoreError> {
+@@ -263,6 +263,24 @@ impl<U: Upload> Writer<U> {
          self.upload.abort().await
-+    }
-+
+     }
+ 
 +    /// Wraps an upload the caller opened on its own.
 +    pub(crate) const fn over(upload: U, key: FileKey, mode: WriteMode) -> Self {
 +        Self {
@@ -54,13 +54,8 @@ diff --git a/crates/core/src/publish.rs b/crates/core/src/publish.rs
 +    /// What the store's commit returned.
 +    pub(crate) async fn commit_unchecked(self) -> Result<FileInfo, StoreError> {
 +        self.upload.commit().await
-     }
- 
++    }
++
      /// Publishes the object into the store it was begun in, checked against the bytes written.
-@@ -394,4 +412,4 @@
- #[cfg(test)]
- mod guard;
- #[cfg(test)]
--mod tests;
-+mod tests;
-\ No newline at end of file
+     ///
+     /// # Errors

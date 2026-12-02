@@ -1,0 +1,7 @@
+# A level-0 file put whole in one tick beside a job part-way is not counted among the slices ahead
+# of the WAL step, so a waiting commit is passed over nine times where eight is the limit.
+name = "whole-file-beside-a-job-uncounted"
+fix = "claude/merge-bound"
+package = "lsr-core"
+tests = ["actor::tests::sliced_compaction::a_file_put_whole_beside_a_compaction_counts_ahead_of_the_wal_step"]
+unaided = 100

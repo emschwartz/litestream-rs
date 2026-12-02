@@ -1478,3 +1478,29 @@ fn whole_pages_run_from_one_with_none_missing_and_skip_the_lock_page() {
     assert!(pages.take(page(lock + 1), ps));
     assert!(pages.reach(DbPages::new(lock + 1), ps));
 }
+
+/// The index at a file's end is read within the step's budget like its pages are: it yields no
+/// event, so a step that only looked between events read it whole.
+#[test]
+#[cfg_attr(miri, ignore = "encodes 120000 pages; native runs measure the bound")]
+fn a_step_ends_inside_an_index_longer_than_it() {
+    let store = MemStore::new();
+    let pages: Vec<_> = (1..=120_000).map(|n| (n, 7)).collect();
+    let bytes = Spec::plain(512, 120_000, 1, 1, &pages).encode();
+    put(&store, 9, 1, 1, &bytes);
+    let (file, floor) = (bytes.len(), 256 * 1024);
+    block_on(async {
+        let mut stepped = Box::new(
+            Stepped::begin(&store, txid(1), MemSink::new(), 1)
+                .await
+                .unwrap(),
+        );
+        let mut steps = 1;
+        while let Stepping::Going(next) = stepped.step(&store, 1).await.unwrap() {
+            stepped = next;
+            steps += 1;
+        }
+        // A step of one byte reads one chunk.
+        assert_eq!(steps, file.div_ceil(floor), "a file of {file} bytes");
+    });
+}
