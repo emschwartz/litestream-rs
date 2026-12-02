@@ -136,6 +136,8 @@ pub enum HttpFault {
     /// tick spends the client's timeout on it (`crate::remote::client_timeout`). Drawn by the
     /// gray weather ([`Weights::gray`]), never by the provider-fault draw.
     Hang(HttpShape),
+    /// As [`Self::Hang`], and the request is still on its way: [`Op::LandLate`] delivers it.
+    LandsLate(HttpShape),
     /// The provider refuses the request with `code`'s status and S3 error code.
     Denied(HttpShape, DenialCode),
     /// A bucket policy refuses deleting each object the replica holds now, key by key inside a
@@ -317,6 +319,9 @@ pub enum Op {
     /// The S3 store's fault layer answers a request with a provider fault. Skipped with the
     /// replica on `MemStore`.
     HttpFault(HttpFault),
+    /// The late request at this index, oldest first ([`HttpFault::LandsLate`]), reaches the
+    /// bucket. Scenarios only.
+    LandLate(u8),
     /// A step on the parts the S3 store has started. Scenarios only.
     Parts(PartsOp),
     /// The app shrinks the database by up to this many pages (it keeps at

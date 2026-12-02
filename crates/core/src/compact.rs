@@ -32,10 +32,9 @@
 //! lists before it trusts the destination. Exception: the output's commit is
 //! checked against the bytes written (`crate::publish`), so a `Dest` error
 //! holding `Corrupt { cause: CommitSizeMismatch { .. } }` means the store
-//! acknowledged a short object. A create-only output found its key free, so the
-//! commit deletes the short object itself. A replacing output is left under
-//! its key (`removed: false`): the caller must not trust a listing of the
-//! output key, and removes it under a reason of its own.
+//! acknowledged a short object. It is left under its key (`removed: false`):
+//! the caller must not trust a listing of the output key, and removes it under
+//! a reason of its own.
 //!
 //! A page whose newest copy sits in an input that a later input shrank below
 //! was not written by SQLite, which writes every page it grows into. Go's
@@ -945,14 +944,10 @@ impl Compacting {
     ///
     /// # Errors
     /// [`CompactError::Dest`]: settled by listing, as for a whole compaction.
-    pub(crate) async fn commit<D: ObjectStore>(
-        self,
-        dest: &D,
-        trailer: Trailer,
-    ) -> Result<Compacted, CompactError> {
+    pub(crate) async fn commit(self, trailer: Trailer) -> Result<Compacted, CompactError> {
         let info = self
             .upload
-            .commit(dest)
+            .commit()
             .await
             .map_err(|err| CompactError::Dest(err.into_error()))?
             .info();
@@ -1034,7 +1029,7 @@ async fn compact_with<S: Role, D: ObjectStore>(
     // it takes; one that stops short is a bug, never a loop that waits on it.
     let ended = job.slice_in((source, &mut slots), u64::MAX, true).await;
     match ended {
-        Ok(Some(trailer)) => job.commit(dest, trailer).await,
+        Ok(Some(trailer)) => job.commit(trailer).await,
         Ok(None) => {
             job.abort().await;
             Err(CompactError::Bug(BugSite::Encode.hit()))

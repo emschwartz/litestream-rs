@@ -427,6 +427,17 @@ fn remote_stack(
     (store, log)
 }
 
+impl World {
+    /// Delivers the late request at `at` and records what it changed; whether there was one.
+    pub fn land_late(&self, at: usize) -> bool {
+        let Some(changes) = self.remote_raw.land_late(at) else {
+            return false;
+        };
+        self.remote_recorder.landed_late(changes);
+        true
+    }
+}
+
 /// The first instant of a run's clock.
 pub const EPOCH_MILLIS: i64 = 1_700_000_000_000;
 

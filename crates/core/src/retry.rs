@@ -489,7 +489,6 @@ impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> Objec
             inner,
             key: *key,
             written: 0,
-            mode,
             core: Arc::clone(&self.core),
         })
     }
@@ -648,7 +647,6 @@ pub struct RetryingUpload<S: ObjectStore, P, E> {
     inner: S::Upload,
     key: FileKey,
     written: u64,
-    mode: WriteMode,
     core: Arc<Core<S, P, E>>,
 }
 
@@ -673,12 +671,7 @@ impl<S: ObjectStore, P: Sleeper, E: Entropy> Upload for RetryingUpload<S, P, E> 
     async fn commit(self) -> Result<FileInfo, StoreError> {
         Counters::bump(&self.core.counters.calls);
         let info = self.inner.commit().await?;
-        let core = &*self.core;
-        let keys = [self.key];
-        crate::publish::settle(info, self.key, self.written, self.mode, || {
-            core.run(|| core.inner.delete(&keys))
-        })
-        .await
+        crate::publish::settle(info, self.key, self.written)
     }
 
     /// Not a call of its own: it sends nothing, and a part's failure, once the store has sent it

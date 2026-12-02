@@ -3059,7 +3059,7 @@ impl Actor {
         let sliced = match *sliced {
             Sliced::Snapshot(mut snapshot) => {
                 let sources = (&mut *env.wal, &mut *env.db, &mut self.engine.pages);
-                let sliced = snapshot.slice(sources, env.remote, budget, false).await;
+                let sliced = snapshot.slice::<_, _, R>(sources, budget, false).await;
                 let state = &mut self.engine.maintain.state;
                 match sliced {
                     Ok(None) => Sliced::Snapshot(snapshot),

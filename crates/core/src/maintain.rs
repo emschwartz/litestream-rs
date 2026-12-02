@@ -1155,7 +1155,7 @@ impl Merging {
         let output = FileKey::new(self.level, self.inputs.range());
         let ended = match sliced {
             Ok(None) => return Ok(self),
-            Ok(Some(trailer)) => self.job.commit(replica, trailer).await,
+            Ok(Some(trailer)) => self.job.commit(trailer).await,
             Err(err) => {
                 self.job.abort().await;
                 let again = self.staged

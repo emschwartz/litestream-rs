@@ -502,6 +502,7 @@ pub fn provider_fault(fault: HttpFault) -> Option<Fault> {
             on: shape(on),
             err: TransportError::Timeout,
         },
+        HttpFault::LandsLate(on) => Fault::LandsLate { on: shape(on) },
         HttpFault::DenyDeletes => return None,
     })
 }
@@ -728,6 +729,44 @@ impl Bucket {
         })
     }
 
+    /// Delivers the late request at `at`, oldest first, and says what it changed: each key
+    /// with the bytes and created-at time the bucket now holds, or `None` for one it removed.
+    /// `None` when there is no such request.
+    #[must_use]
+    pub fn land_late(&self, at: usize) -> Option<Vec<LateChange>> {
+        let Self::S3(wire) = self else { return None };
+        let fake = wire.inner();
+        let held = || -> std::collections::BTreeMap<String, Vec<u8>> {
+            fake.keys()
+                .into_iter()
+                .filter_map(|object| fake.body_of(&object).map(|body| (object, body)))
+                .collect()
+        };
+        let before = held();
+        let mode = if wire.late_is_create_only(at) {
+            WriteMode::New
+        } else {
+            WriteMode::Replace
+        };
+        let _answer = wire.land_late(at)?;
+        let after = held();
+        let mut changes = Vec::new();
+        for object in before.keys().filter(|object| !after.contains_key(*object)) {
+            changes.extend(replica_key(object).map(|key| (key, None)));
+        }
+        for (object, body) in after {
+            if before.get(&object) == Some(&body) {
+                continue;
+            }
+            if let Some(stored) = Stored::of(fake, &object) {
+                let info = stored.info();
+                let created = created_in_bucket(fake, &info).ok().map(|at| at.at());
+                changes.push((info.key, Some((body, created, mode))));
+            }
+        }
+        Some(changes)
+    }
+
     /// Every replica file the bucket holds, ascending by key, read from the bucket's own store
     /// (`crate::oracle::replica_files`): never through a listing's paging or merge.
     #[must_use]
@@ -792,6 +831,10 @@ impl Bucket {
         }
     }
 }
+
+/// A key a late request changed: its bytes, created-at time and write mode now, or `None` when
+/// removed.
+pub type LateChange = (FileKey, Option<(Vec<u8>, Option<Timestamp>, WriteMode)>);
 
 async fn read_whole(store: &MemStore, key: &FileKey) -> Option<Vec<u8>> {
     let len = ReadLen::new(ReadLen::MAX_RAW)?;

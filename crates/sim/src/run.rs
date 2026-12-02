@@ -438,6 +438,11 @@ struct Runner {
     allow_stop: bool,
     /// The replica recorder's length at the last unguarded-replace judgment (`run::create_only`).
     unguarded_seen: usize,
+    /// For each request kept to land late, oldest first: whether the process that sent it had
+    /// reported the upload task degraded (`run::create_only`).
+    late_reported: Vec<bool>,
+    /// Whether the upload task stood degraded at the last unguarded-replace judgment.
+    was_reported: bool,
     responses: Responses,
     /// Whether retention deletes, for the running engine and the next boot.
     retention: RetentionMode,
@@ -476,6 +481,8 @@ struct Runner {
     expected: Vec<StopCause>,
     /// A drawn step that has nothing to act on is skipped, not a failure.
     lenient: bool,
+    // Parts the network delivered late to an upload that had ended: not sent then.
+    late_parts: u64,
     kill_after_fault: bool,
     /// A fault operation was applied since the last kill: the law kills once per operation, so
     /// a fault that keeps firing (a rate) does not keep the engine from ever running.
@@ -665,6 +672,8 @@ impl Runner {
             record: false,
             allow_stop: false,
             unguarded_seen: 0,
+            late_reported: Vec::new(),
+            was_reported: false,
             responses: Responses::GO_LIKE,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -679,6 +688,7 @@ impl Runner {
             app_before: AppCheckpoints::NONE,
             expected: Vec::new(),
             lenient: false,
+            late_parts: 0,
             kill_after_fault: false,
             kill_armed: false,
             expected_sizes: Vec::new(),
@@ -2899,6 +2909,21 @@ impl Runner {
             Op::Wal(op) => self.wal_damage(*op)?,
             Op::Remote(op) => self.remote(*op)?,
             Op::HttpFault(fault) => self.http_fault(*fault)?,
+            Op::LandLate(at) => {
+                let ended = |w: &World| {
+                    w.remote_raw
+                        .wire()
+                        .map_or(0, |wire| wire.inner().parts_after_the_end())
+                };
+                let before = ended(&self.w);
+                let landed = self.land_late(usize::from(*at))?;
+                let more = ended(&self.w).saturating_sub(before);
+                self.late_parts = self.late_parts.saturating_add(more);
+                self.report
+                    .reach
+                    .add("http_fault.landed_late", u64::from(landed));
+                self.scenario_bool("LandLate", landed)?;
+            }
             Op::Parts(op) => self.parts(*op)?,
             Op::AppAutocheckpoint(frames) => {
                 self.w.sqlite.set_app_autocheckpoint(*frames);

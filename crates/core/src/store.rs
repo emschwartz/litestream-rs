@@ -238,12 +238,10 @@ pub enum CorruptCause {
         wrote: u64,
         /// Bytes the store reports holding.
         stored: u64,
-        /// Whether the object just committed was deleted. An engine commit
-        /// (`publish.rs`, as [`crate::Retrying`]) deletes it after a
-        /// create-only write only; after a replace it is left, since the key
-        /// may have held an acknowledged object, and `false` is the answer
-        /// then, as when the delete itself failed. The caller must not trust
-        /// a listing of this key on `false`.
+        /// Whether nothing was left under the key, as when a directory store refuses
+        /// its scratch file before the rename. An engine commit (`publish.rs`, as
+        /// [`crate::Retrying`]) deletes nothing, so its answer is `false`. The
+        /// caller must not trust a listing of this key on `false`.
         removed: bool,
     },
     /// The store acknowledged bytes whose digest is not the one sent. `None`

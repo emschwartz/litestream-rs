@@ -1,5 +1,3 @@
-use std::io::ErrorKind;
-
 use lsr_ltx::{Timestamp, Txid, TxidRange};
 
 use super::*;
@@ -8,7 +6,7 @@ use crate::layout::Level;
 use crate::mem::MemStore;
 use crate::mem::reread::Rereads;
 use crate::mem::short::{DigestLiar, SizeLiar};
-use crate::store::{PageLimit, StoreOp};
+use crate::store::PageLimit;
 
 fn key() -> FileKey {
     let txid = Txid::new(1).unwrap();
@@ -25,7 +23,7 @@ fn write<S: ObjectStore>(
             Writer::begin(store, &key(), Timestamp::from_unix_millis(1), mode, None).await?;
         up.write(&bytes[..2]).await?;
         up.write(&bytes[2..]).await?;
-        Ok(up.commit(store).await)
+        Ok(up.commit().await)
     })
 }
 
@@ -50,7 +48,7 @@ fn a_commit_holding_what_was_written_passes_through() {
 }
 
 #[test]
-fn a_create_only_commit_acknowledged_short_is_deleted_and_reported() {
+fn a_create_only_commit_acknowledged_short_is_reported_and_never_deleted() {
     let store = SizeLiar(MemStore::new());
     let got = write(&store, b"abcd", WriteMode::New)
         .unwrap()
@@ -62,11 +60,11 @@ fn a_create_only_commit_acknowledged_short_is_deleted_and_reported() {
             cause: CorruptCause::CommitSizeMismatch {
                 wrote: 4,
                 stored: 3,
-                removed: true,
+                removed: false,
             },
         })
     );
-    assert_eq!(listed(&store.0), 0);
+    assert_eq!(listed(&store.0), 1);
 }
 
 /// A replace may land on a key that held an acknowledged object: deleting what the short commit
@@ -91,32 +89,6 @@ fn a_replace_acknowledged_short_is_reported_and_never_deleted() {
         listed(&store.0),
         1,
         "a replace's short commit deleted the key"
-    );
-}
-
-#[test]
-fn a_short_commit_whose_delete_fails_says_the_object_may_remain() {
-    let store = SizeLiar(MemStore::new());
-    store.0.inject_failure(
-        StoreOp::Delete,
-        StoreError::Transient {
-            op: StoreOp::Delete,
-            kind: ErrorKind::TimedOut,
-        },
-    );
-    let got = write(&store, b"abcd", WriteMode::New)
-        .unwrap()
-        .map_err(Unpublished::into_error);
-    assert_eq!(
-        got.map(|published| published.info()),
-        Err(StoreError::Corrupt {
-            key: Some(key()),
-            cause: CorruptCause::CommitSizeMismatch {
-                wrote: 4,
-                stored: 3,
-                removed: false,
-            },
-        })
     );
 }
 

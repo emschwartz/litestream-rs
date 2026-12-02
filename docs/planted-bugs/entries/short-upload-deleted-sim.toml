@@ -1,0 +1,7 @@
+name = "short-upload-deleted-sim"
+fix = "claude/late-requests"
+package = "lsr-sim"
+patch = "short-upload-deleted"
+test_bin = "sim"
+tests = ["late::a_short_upload_sends_no_delete_that_could_land_late"]
+unaided_miss = "The swarm draws no request that lands late; only a targeted test sets it up."

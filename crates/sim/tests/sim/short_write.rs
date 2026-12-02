@@ -1,16 +1,16 @@
 //! A store that acknowledges an upload one byte short holds a truncated object (the
 //! simulator's `FaultShape::SizeMismatch`). Every engine commit compares the acknowledged size
-//! with what it wrote and deletes the object on a mismatch, so no restore meets it, at any
-//! point.
+//! with what it wrote. A short level-0 object stays until the retry replaces it, and a restore
+//! that meets it before then may stop.
 
 use lsr_core::StoreOp;
 use lsr_sim::run::run_ops;
 use lsr_sim::{FaultShape, Op, Opts, Seed, Target};
 
-/// The first upload is acknowledged short; the restore right after its tick judges the
-/// replica before a retry could replace the object.
+/// The first upload is acknowledged short: a restore right after its tick may stop on it, and one
+/// after the retry may not.
 #[test]
-fn an_upload_acknowledged_short_leaves_nothing_a_restore_meets() {
+fn an_upload_acknowledged_short_is_written_again() {
     let mut ops = vec![
         Op::StoreFault {
             target: Target::Remote,
