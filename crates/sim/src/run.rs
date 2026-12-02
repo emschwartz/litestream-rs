@@ -1166,7 +1166,8 @@ impl Runner {
         if in_tick.is_some_and(|(_, from)| self.w.staging_recorder.len() <= from) {
             self.turns.committed();
         }
-        self.judge_go_owed(&step, &stats, read_faults0, booting)?;
+        let staging_fired = fired(&self.w.staging_faults).all > fired0.1.all;
+        self.judge_go_owed(&step, &stats, read_faults0, (booting, staging_fired))?;
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
@@ -2121,13 +2122,15 @@ impl Runner {
     /// that writer's it can tell from its own, stopped in this tick. A boot's listing is
     /// recovery's to judge, a crashed tick's died with it, a listing a fault cut short showed
     /// nothing, and a tick that found files this engine confirmed gone relists before it plans
-    /// anything.
+    /// anything. A staging fault may fail the tick's step before it judged what it listed: that
+    /// tick owes only that it put nothing on the replica, and the next whole listing owes the
+    /// stop.
     fn judge_go_owed(
-        &self,
+        &mut self,
         step: &Step,
         stats: &TickStats,
         read_faults: u32,
-        booting: bool,
+        (booting, staging_fired): (bool, bool),
     ) -> Result<(), Violation> {
         let levels = u64::try_from(lsr_core::Level::ALL.len()).unwrap_or(u64::MAX);
         let skipped = matches!(
@@ -2142,7 +2145,21 @@ impl Runner {
         {
             return Ok(());
         }
+        let failed_locally = staging_fired
+            && matches!(
+                stats.event,
+                Some(Event::Retrying {
+                    fault: lsr_core::Fault::LocalIo,
+                    ..
+                })
+            );
         match self.go_owed()? {
+            Some(_) if failed_locally && stats.remote.begins == 0 && stats.remote.commits == 0 => {
+                self.report
+                    .reach
+                    .bump("second_writer.owed_after_local_fault");
+                Ok(())
+            }
             Some(key) => Err(Violation::OtherWriterMissed {
                 key: key.to_string(),
             }),
