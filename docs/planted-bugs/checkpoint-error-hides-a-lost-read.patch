@@ -1,0 +1,44 @@
+diff --git a/crates/sqlite/src/checkpoint.rs b/crates/sqlite/src/checkpoint.rs
+--- a/crates/sqlite/src/checkpoint.rs
++++ b/crates/sqlite/src/checkpoint.rs
+@@ -99,12 +99,12 @@ impl Checkpointer for Sqlite {
+ 
+     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
+         let mut inner = self.lock();
+-        let (rc, log, checkpointed, one_sqlite) = if mode == CheckpointMode::Backlog {
++        let (rc, log, checkpointed, one_sqlite, lost) = if mode == CheckpointMode::Backlog {
+             let (rc, log, checkpointed) = wal_checkpoint(inner.free_writer()?, mode);
+             if rc & 0xff == ffi::SQLITE_LOCKED {
+                 return Err(SourceError::Busy);
+             }
+-            (rc, log, checkpointed, true)
++            (rc, log, checkpointed, true, false)
+         } else if mode == CheckpointMode::Truncate {
+             let shm = inner.shm_path();
+             let alone = descriptors_on(&shm) == Some(1);
+@@ -114,19 +114,18 @@ impl Checkpointer for Sqlite {
+             if rc & 0xff == ffi::SQLITE_LOCKED {
+                 return Err(SourceError::Busy);
+             }
+-            (rc, log, checkpointed, one_sqlite)
++            (rc, log, checkpointed, one_sqlite, false)
+         } else {
+             inner.end_read()?;
+             let (rc, log, checkpointed) = wal_checkpoint(inner.reader.handle(), mode);
+             // The read transaction comes back whether or not the checkpoint ran, as Go defers it.
+-            // One that does not is the answer whatever the checkpoint's was: the caller takes any
+-            // other error as the read still held.
+-            inner
+-                .begin_read()
+-                .map_err(|_lost| SourceError::ReadTxLost)?;
+-            (rc, log, checkpointed, true)
++            let lost = inner.begin_read().is_err();
++            (rc, log, checkpointed, true, lost)
+         };
+         let (busy, log, checkpointed) = sort_run(rc, log, checkpointed)?;
++        if lost {
++            return Err(SourceError::ReadTxLost);
++        }
+         Ok(CheckpointRun {
+             busy,
+             log,

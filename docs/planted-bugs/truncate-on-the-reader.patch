@@ -5,7 +5,7 @@ index 179de9347..bb53a4654 100644
 @@ -106,7 +106,7 @@ impl Checkpointer for Sqlite {
                  return Err(SourceError::Busy);
              }
-             (rc, log, checkpointed, true, false)
+             (rc, log, checkpointed, true)
 -        } else if mode == CheckpointMode::Truncate {
 +        } else if mode == CheckpointMode::Truncate && false {
              let shm = inner.shm_path();
