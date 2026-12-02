@@ -2197,11 +2197,7 @@ impl Runner {
             step,
             Step::Stopped(_) | Step::Crashed | Step::Degraded(DegradedCause::RemoteRegressed)
         );
-        if !self.go_watch
-            || booting
-            || skipped
-            || self.remote_read_faults() != read_faults
-        {
+        if !self.go_watch || booting || skipped || self.remote_read_faults() != read_faults {
             return Ok(());
         }
         let failed_locally = staging_fired
@@ -2214,16 +2210,16 @@ impl Runner {
             );
         let wrote = stats.remote.begins > 0 || stats.remote.commits > 0;
         // An upload of the engine's own file may have gone up before the listing that failed.
-        let maintained = self
-            .w
-            .remote_recorder
-            .events()
-            .iter()
-            .skip(*at)
-            .any(|event| match event {
-                crate::RecorderEvent::Put { key, .. } => key.level() != lsr_core::Level::ZERO,
-                crate::RecorderEvent::Delete { .. } => true,
-            });
+        let maintained =
+            self.w
+                .remote_recorder
+                .events()
+                .iter()
+                .skip(*at)
+                .any(|event| match event {
+                    crate::RecorderEvent::Put { key, .. } => key.level() != lsr_core::Level::ZERO,
+                    crate::RecorderEvent::Delete { .. } => true,
+                });
         let cut_short = shown.failed && !maintained;
         match self.go_owed(&shown.shown)? {
             Some(_) if cut_short => {
