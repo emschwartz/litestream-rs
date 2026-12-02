@@ -154,3 +154,28 @@ fn a_staging_failure_after_the_listing_leaves_the_stop_owed_to_the_next_tick() {
     }
     assert!(put_off > 0, "no run failed on staging after its listing");
 }
+
+/// A running engine that any listing shows another writer's file past its position stops in that
+/// tick. Maintenance lists only the levels it needs, so a judge that waits for a listing of every
+/// level never asks. Which turns the other writer puts in is its own draw, so the scenario runs
+/// under several seeds, and some must reach the stop.
+#[test]
+fn another_writers_file_shown_by_any_listing_stops_the_engine() {
+    let mut ops = Vec::new();
+    for _ in 0..6 {
+        ops.push(Op::Commit {
+            pages: 2,
+            grow: false,
+        });
+        ops.extend(std::iter::repeat_n(Op::Tick, 4));
+    }
+    ops.push(Op::ClockJump(60_000));
+    ops.push(Op::SecondWriter { ticks: 8 });
+    let mut stops = 0;
+    for n in 1..=16 {
+        let report = run_ops(Seed::new(n), &ops, &Opts::default())
+            .unwrap_or_else(|failure| panic!("seed {n}: {}", failure.violation));
+        stops += report.reach.get("stop.OtherWriter");
+    }
+    assert!(stops > 0, "no run stopped for the other writer");
+}
