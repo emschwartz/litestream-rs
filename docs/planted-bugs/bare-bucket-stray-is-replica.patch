@@ -1,10 +1,10 @@
 diff --git a/crates/store-s3/src/store/root.rs b/crates/store-s3/src/store/root.rs
-index 9e1e7ad..808ed99 100644
+index 9a8629a..b86a456 100644
 --- a/crates/store-s3/src/store/root.rs
 +++ b/crates/store-s3/src/store/root.rs
-@@ -129,7 +129,7 @@ impl<T: Transport> Inner<T> {
+@@ -133,7 +133,7 @@ impl<T: Transport> Inner<T> {
          let dir = root.dir();
-         match self.first_key_under(op, &format!("{dir}000"))? {
+         match self.first_key_under(op, root)? {
              None => Ok(false),
 -            Some(key) if is_ltx_key(&key, dir) => Ok(true),
 +            Some(_) => Ok(true),

@@ -244,7 +244,21 @@ impl Drop for RealHarness {
 
 impl RealHarness {
     pub fn connect(server: &Server) -> Self {
-        let prefix = unique_prefix(server);
+        Self::connect_at(server, unique_prefix(server))
+    }
+
+    /// A store over a bucket of its own, used whole: no path inside it.
+    pub fn connect_bare(server: &Server) -> Self {
+        let mut server = server.clone();
+        // A fresh prefix's name, which is a bucket name too.
+        server.bucket = unique_prefix(&server).as_str().to_owned();
+        let bare = Self::connect_at(&server, Prefix::new("").unwrap());
+        let made = bare.raw("PUT", None, &[], &[], b"");
+        assert_eq!(made.status, 200, "{}", bare.dump(&made));
+        bare
+    }
+
+    fn connect_at(server: &Server, prefix: Prefix) -> Self {
         let config = S3Config::new(
             Endpoint::new(&server.endpoint).unwrap(),
             BucketName::new(&server.bucket).unwrap(),

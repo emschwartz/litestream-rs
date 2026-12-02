@@ -310,6 +310,81 @@ mod cases {
             );
         }
 
+        fn refused_list(status: u16, code: &'static str) -> Fault {
+            Fault::Status {
+                on: Shape::List,
+                status,
+                code: Some(code),
+                retry_after: None,
+            }
+        }
+
+        fn pass_lists(h: &FakeHarness, lists: usize) {
+            for _ in 0..lists {
+                h.wire.push(Fault::Pass { on: Shape::List });
+            }
+        }
+
+        const NO_DOT_NAMES: &str = "XMinioInvalidResourceName";
+
+        /// MinIO takes no listing prefix with a `.` segment and holds no key with one, so its
+        /// answer to the look at `./0000/` means no replica is there.
+        #[test]
+        fn a_provider_that_takes_no_dot_names_has_no_replica_under_the_dot_folder() {
+            for (replica_under, files_under) in [(Some(""), ""), (Some("/"), "/"), (None, "/")] {
+                let h = bare();
+                if let Some(dir) = replica_under {
+                    plant(&h, dir, &key(0, 1, 1));
+                }
+                pass_lists(&h, 2);
+                h.wire.push(refused_list(400, NO_DOT_NAMES));
+                let held = usize::from(replica_under.is_some());
+                assert_eq!(listed(&h, Level::ZERO), Ok(held), "{replica_under:?}");
+                write_all(&h, &key(0, 2, 2), b"new");
+                let new = format!("{files_under}0000/{}", name(&key(0, 2, 2)));
+                assert!(h.wire.inner().keys().contains(&new), "{replica_under:?}");
+            }
+        }
+
+        /// Only that answer, to that look, says so. Any other is an error and is not remembered.
+        #[test]
+        fn any_other_refused_look_is_an_error_and_nothing_is_written() {
+            for (looks_before, fault) in [
+                (0, refused_list(400, NO_DOT_NAMES)),
+                (1, refused_list(400, NO_DOT_NAMES)),
+                (2, refused_list(400, "InvalidArgument")),
+                (2, refused_list(400, "XMinioInvalidObjectName")),
+                (2, refused_list(403, NO_DOT_NAMES)),
+                (2, refused_list(404, NO_DOT_NAMES)),
+                (2, refused_list(500, NO_DOT_NAMES)),
+                (
+                    2,
+                    Fault::ErrorInOkBody {
+                        on: Shape::List,
+                        code: NO_DOT_NAMES,
+                    },
+                ),
+            ] {
+                let h = bare();
+                plant(&h, "", &key(0, 1, 1));
+                pass_lists(&h, looks_before);
+                h.wire.push(fault.clone());
+                listed(&h, Level::ZERO).unwrap_err();
+                assert_eq!(count(&h.wire, Shape::Put), 0);
+                assert_eq!(listed(&h, Level::ZERO), Ok(1), "{fault:?}");
+            }
+        }
+
+        /// The folder scan after a key was seen under `./` gets no such answer: it is an error.
+        #[test]
+        fn a_refused_scan_of_the_dot_folder_is_an_error() {
+            let h = bare();
+            stray(&h, "./0000/!readme.txt");
+            pass_lists(&h, 3);
+            h.wire.push(refused_list(400, NO_DOT_NAMES));
+            listed(&h, Level::ZERO).unwrap_err();
+        }
+
         /// A refusal is not remembered: once the folder is gone, the next request goes on.
         #[test]
         fn a_refusal_ends_when_the_replica_is_moved_away() {

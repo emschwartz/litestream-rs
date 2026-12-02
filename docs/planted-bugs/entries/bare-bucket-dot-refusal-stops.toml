@@ -1,0 +1,4 @@
+name = "bare-bucket-dot-refusal-stops"
+fix = "claude/dot-folder"
+package = "lsr-store-s3"
+tests = ["a_provider_that_takes_no_dot_names_has_no_replica_under_the_dot_folder"]

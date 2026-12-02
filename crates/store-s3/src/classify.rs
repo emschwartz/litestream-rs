@@ -92,6 +92,8 @@ pub enum S3Code {
     /// `NotImplemented`: the provider does not support a header the request
     /// sent, such as a conditional one.
     NotImplemented,
+    /// `XMinioInvalidResourceName`: MinIO takes no name with a `.` or `..` segment.
+    InvalidResourceName,
     /// Any code not listed.
     Other,
 }
@@ -126,6 +128,7 @@ impl S3Code {
             "PreconditionFailed" => Self::PreconditionFailed,
             "ConditionalRequestConflict" => Self::ConditionalRequestConflict,
             "NotImplemented" => Self::NotImplemented,
+            "XMinioInvalidResourceName" => Self::InvalidResourceName,
             _ => Self::Other,
         }
     }
@@ -164,6 +167,7 @@ impl S3Code {
             | Self::PreconditionFailed
             | Self::ConditionalRequestConflict
             | Self::NotImplemented
+            | Self::InvalidResourceName
             | Self::Other => None,
         }
     }
@@ -301,6 +305,14 @@ pub fn is_not_implemented(r: &HttpResponse) -> bool {
     r.status() == 501 || S3Code::from_body(r.body()) == Some(S3Code::NotImplemented)
 }
 
+/// Whether the provider refused a listing because it takes no name with a `.` segment, so it
+/// holds no such key: MinIO's whole 400 answer with its own code, and nothing else.
+pub(crate) fn refuses_dot_names(r: &HttpResponse) -> bool {
+    r.body_complete()
+        && r.status() == 400
+        && S3Code::from_body(r.body()) == Some(S3Code::InvalidResourceName)
+}
+
 /// The error a 2xx answer carries in its body, as S3 can send for a CompleteMultipartUpload
 /// that failed after the status line went out; `None` when the body is no error document.
 /// `PreconditionFailed` is [`StoreError::AlreadyExists`], `SlowDown` a throttle,
@@ -337,6 +349,7 @@ pub fn error_in_ok_body(op: StoreOp, key: &FileKey, r: &HttpResponse) -> Option<
         | S3Code::InvalidRange
         | S3Code::ConditionalRequestConflict
         | S3Code::NotImplemented
+        | S3Code::InvalidResourceName
         | S3Code::Other => invalid_data(op),
     };
     Some(err)
@@ -566,6 +579,27 @@ mod tests {
             // A KMS code not on that list goes by its status.
             (resp(400, Some("KMS.SomethingElse"), None), refused(400)),
         ]);
+    }
+
+    /// The whole 400 with MinIO's own code, and no other answer.
+    #[test]
+    fn only_minios_whole_answer_refuses_dot_names() {
+        let code = Some("XMinioInvalidResourceName");
+        assert!(refuses_dot_names(&resp(400, code, None)));
+        for other in [
+            resp(403, code, None),
+            resp(200, code, None),
+            resp(400, Some("XMinioInvalidObjectName"), None),
+            resp(400, None, None),
+            HttpResponse::new(
+                400,
+                Vec::new(),
+                error_body("XMinioInvalidResourceName"),
+                false,
+            ),
+        ] {
+            assert!(!refuses_dot_names(&other), "{other:?}");
+        }
     }
 
     /// An error answer cut short says nothing of its code: a part's `InvalidPart` read as a bare

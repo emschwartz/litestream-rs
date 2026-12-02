@@ -21,6 +21,10 @@
 //!   that cover one layout only must be allowed to list all three. No refusal and no failed look
 //!   is remembered; the next request looks again.
 //!
+//! One refused look is an answer: MinIO lists no prefix with a `.` segment (400
+//! `XMinioInvalidResourceName`) and holds no key with one, so to the look at `./0000/` that exact
+//! answer means no replica is there. Unreleased Go takes it for a failed probe and stops.
+//!
 //! A replica is a key that is an LTX file in a level folder (`<root>0000/<file>.ltx`), as Go's
 //! `IsRootLTXKey` reads it, with the name read by the parser that reads listed keys. A stray name,
 //! a directory marker (`0000/`) or a README under a level folder is not one.
@@ -44,7 +48,7 @@ use std::sync::{Mutex, PoisonError};
 use lsr_core::{Level, PageLimit, RootLayout, RootRefusal, StoreError, StoreOp, parse_file_name};
 
 use super::{Inner, request_error};
-use crate::classify::classify;
+use crate::classify::{classify, refuses_dot_names};
 use crate::config::Prefix;
 use crate::response::{first_key, parse_list_lead};
 use crate::transport::{HttpResponse, Transport};
@@ -127,7 +131,7 @@ impl<T: Transport> Inner<T> {
 
     fn holds_replica(&self, op: StoreOp, root: RootLayout) -> Result<bool, StoreError> {
         let dir = root.dir();
-        match self.first_key_under(op, &format!("{dir}000"))? {
+        match self.first_key_under(op, root)? {
             None => Ok(false),
             Some(key) if is_ltx_key(&key, dir) => Ok(true),
             Some(_stray) => self.scan_levels(op, root),
@@ -163,6 +167,7 @@ impl<T: Transport> Inner<T> {
         let mut token: Option<String> = None;
         for _ in 0..LOOK_PAGES {
             let response = self.look(op, &lead, token.as_deref(), PageLimit::MAX)?;
+            classify(op, None, None, &response)?;
             let page =
                 parse_list_lead(&response, &lead, level).map_err(|err| err.into_store(op, None))?;
             if !page.files.is_empty() {
@@ -176,12 +181,19 @@ impl<T: Transport> Inner<T> {
         Ok(Folder::Undecided)
     }
 
-    fn first_key_under(&self, op: StoreOp, lead: &str) -> Result<Option<String>, StoreError> {
-        let response = self.look(op, lead, None, PageLimit::ONE)?;
+    /// The first key in any level folder of `root`. A provider that takes no name with a `.`
+    /// segment holds none under `./`; the same answer for another layout is an error.
+    fn first_key_under(&self, op: StoreOp, root: RootLayout) -> Result<Option<String>, StoreError> {
+        let lead = format!("{}000", root.dir());
+        let response = self.look(op, &lead, None, PageLimit::ONE)?;
+        if root == RootLayout::Dot && refuses_dot_names(&response) {
+            return Ok(None);
+        }
+        classify(op, None, None, &response)?;
         first_key(&response).map_err(|err| err.into_store(op, None))
     }
 
-    /// One LIST, built without `settle`, which is waiting on it.
+    /// One LIST, its answer not yet judged, built without `settle`, which is waiting on it.
     fn look(
         &self,
         op: StoreOp,
@@ -195,9 +207,7 @@ impl<T: Transport> Inner<T> {
             .builder(op, now)?
             .list_lead(now, lead, (None, token), limit)
             .map_err(|err| request_error(op, err))?;
-        let response = self.send(op, request)?;
-        classify(op, None, None, &response)?;
-        Ok(response)
+        self.send(op, request)
     }
 }
 
