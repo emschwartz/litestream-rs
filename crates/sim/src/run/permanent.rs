@@ -22,15 +22,19 @@
 //! | [`Condition::CredentialsRevoked`] | nothing | some task degraded as denied for credentials, or the engine stopped for it |
 //! | [`Condition::DiskFull`] | nothing | some task stalled as the local disk being full |
 //!
+//! A halting condition is held past the fail-stop bound. Once it is lifted, and before anything
+//! restarts the process, a trip it caused must clear (docs/decisions/D385.md).
+//!
 //! Conditions that halt replication dominate: with one in the set, only its row is judged. Of
 //! the others, the draw never pairs two that fail the same calls.
 
 use std::io::ErrorKind;
+use std::time::Duration;
 
 use lsr_core::{DegradedCause, Denied, Stall, StopCause, StoreError, StoreOp, Task};
 
 use super::hold::{ALL_OPS, Placed};
-use super::tail::{Rule, TAIL_COMMITS, TAIL_GAP};
+use super::tail::{Rule, TAIL_COMMITS};
 use super::{Runner, Step, small};
 use crate::generate::Hold;
 use crate::oracle::Violation;
@@ -188,6 +192,15 @@ impl Imposed {
     }
 }
 
+/// Simulated time between two commits while a condition halts replication: forty of them span
+/// longer than the fail-stop bound ([`lsr_core::MaxUnreplicatedAge::DEFAULT`], ten minutes), as
+/// a provider's outage does.
+const HALT_GAP: Duration = Duration::from_secs(20);
+
+/// Ticks an age trip may stand once the condition is lifted and nothing fails: time for a retry
+/// wait to end and the backlog to go up, with room to spare.
+const CLEAR_TICKS: u32 = 2_000;
+
 enum Standing {
     Hold(Option<Placed>),
     Remote(Vec<HeldFault>),
@@ -255,6 +268,9 @@ impl Runner {
         }
         self.permanent = set;
         judged?;
+        if halting.is_some() {
+            self.clears_in_place()?;
+        }
         // Recovery, as the end of every run judges it: the engine drains, the replica restores,
         // and the healthy tail that follows runs on an engine that starts again. (Not the idle
         // check: the phase's commits are fresh level-0 files, and an engine settles only after
@@ -326,6 +342,37 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// After a halting condition is lifted, before anything restarts the process: an age trip it
+    /// caused clears in the same process. (The drain that follows ends in a new process, which
+    /// forgets the trip, so nothing later could see one that never clears.)
+    fn clears_in_place(&mut self) -> Result<(), Violation> {
+        let tripped = |runner: &Self| {
+            matches!(
+                runner.actor.trip(),
+                Some(lsr_core::Trip::UnreplicatedTooLong { .. })
+            )
+        };
+        if !tripped(self) {
+            return Ok(());
+        }
+        self.report.reach.bump("permanent.tripped");
+        for _ in 0..CLEAR_TICKS {
+            let (step, _) = self.step(None)?;
+            if self.ends_idle(&step)? {
+                self.report.reach.bump("permanent.tripped.unarmed");
+                return Ok(());
+            }
+            if !tripped(self) {
+                self.report.reach.bump("permanent.tripped.cleared");
+                return Ok(());
+            }
+        }
+        Err(Violation::FalseTrip {
+            trip: format!("{:?}", self.actor.trip()),
+            detail: "the outage ended and the trip never cleared".to_owned(),
+        })
     }
 
     /// Records what each task reports now, for the health judgment at the phase's end.
@@ -484,7 +531,7 @@ impl Runner {
                     Step::Degraded(_) | Step::Ran | Step::Drained(_) | Step::Crashed => {}
                 }
             }
-            self.w.clock.advance(TAIL_GAP);
+            self.w.clock.advance(HALT_GAP);
         }
         let said = self
             .permanent_seen

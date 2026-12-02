@@ -666,6 +666,7 @@ pub fn required_keys() -> Vec<String> {
             "permanent.readers_held.judged",
             "permanent.requests_fail.judged",
             "permanent.store_down.judged",
+            "permanent.tripped.cleared",
             "permanent.uploads_hang.judged",
             "restore.during.completed",
             "restore.during.replanned",
