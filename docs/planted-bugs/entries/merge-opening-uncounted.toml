@@ -7,4 +7,4 @@ tests = [
     "compact::tests::no_tick_of_a_merge_reads_more_than_its_slice_and_one_window",
     "compact::tests::a_merge_that_ends_part_way_through_its_opening_leaves_nothing",
 ]
-unaided_miss = "TBD"
+unaided_miss = "Passing the read limit takes several files whose first reads together are larger than 1 MiB, and the swarm draws small databases: 100 seeds found none. The nightly large profile draws them, and six of its seeds failed on this."

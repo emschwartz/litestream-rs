@@ -6,4 +6,4 @@ fix = "claude/merge-bound"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["liveness::a_merge_of_large_replica_files_stays_within_the_tick_bound"]
-unaided_miss = "TBD"
+unaided_miss = "Passing the read limit takes several files whose first reads together are larger than 1 MiB, and the swarm draws small databases: 100 seeds found none. The nightly large profile draws them, and six of its seeds failed on this."
