@@ -1,8 +1,8 @@
 //! Where a bucket used whole keeps its replica.
 //!
 //! A replica with no path inside the bucket (`s3://bucket/`) has three layouts in the field
-//! ([`RootLayout`]). Go releases write keys `/0000/<file>`, or `./0000/<file>` when the URL is
-//! `s3://bucket` with no slash. Go after upstream 617a15e, unreleased, writes `0000/<file>` (the
+//! ([`RootLayout`]). Go before v0.5.19 writes `/0000/<file>`, or `./0000/<file>` when the URL is
+//! `s3://bucket` with no slash. Go v0.5.19 and later (617a15e) writes `0000/<file>` (the
 //! clean root) and keeps a bucket's `/0000/` or `./0000/` keys when it finds them. A store that
 //! wrote `/0000/` into a bucket whose replica is under another layout would split the history in
 //! two with no error, so the first request looks (D376, D383):
@@ -13,17 +13,17 @@
 //!   (D181), so no object under `./0000/` can be requested; with more than one replica, no
 //!   write can be known to extend the right one;
 //! - a folder too full of unrelated objects to read: [`RootRefusal::Undecided`], never "empty";
-//! - none: `/0000/`, as every Go release writes it;
+//! - none: `/0000/`, which every Go release reads;
 //! - a layout the credentials may not list, or any other failed look: that error is the answer,
 //!   whatever the other layouts hold, because the replica may be under the one that cannot be
-//!   listed. Unreleased Go carries on past a refused layout when it finds a replica under another
+//!   listed. Go v0.5.19 carries on past a refused layout when it finds a replica under another
 //!   one, or when only one layout can be listed; this fails the request instead, so credentials
 //!   that cover one layout only must be allowed to list all three. No refusal and no failed look
 //!   is remembered; the next request looks again.
 //!
 //! One refused look is an answer: MinIO lists no prefix with a `.` segment (400
 //! `XMinioInvalidResourceName`) and holds no key with one, so to the look at `./0000/` that exact
-//! answer means no replica is there. Unreleased Go takes it for a failed probe and stops.
+//! answer means no replica is there. Go v0.5.19 takes it for a failed probe and stops.
 //!
 //! A replica is a key that is an LTX file in a level folder (`<root>0000/<file>.ltx`), as Go's
 //! `IsRootLTXKey` reads it, with the name read by the parser that reads listed keys. A stray name,
@@ -37,11 +37,11 @@
 //! thousand keys, and one fuller than that is undecided, an error. The layout is named in the
 //! query only, where a dot is sent as it is.
 //!
-//! Requests beyond released Go's: it makes none and never looks, which is how it splits a replica
-//! another version began under another layout. Unreleased Go makes three one-key LISTs (and the
+//! Requests beyond Go's before v0.5.19: it makes none and never looks, which is how it splits a replica
+//! another version began under another layout. Go v0.5.19 makes three one-key LISTs (and the
 //! per-level scans) per client. This makes three, once per store, and in a bucket with a
 //! stray at the front of a layout the same per-level scans for that layout: never more than
-//! unreleased Go. It is the price of never starting a second replica beside the first.
+//! Go v0.5.19. It is the price of never starting a second replica beside the first.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -111,7 +111,7 @@ impl<T: Transport> Inner<T> {
             .clone()
     }
 
-    /// Three LISTs, where released Go makes none. They guard against its defect: it never looks,
+    /// Three LISTs, where Go before v0.5.19 makes none. They guard against its defect: it never looks,
     /// so it starts a second replica beside one kept under another layout (D383).
     fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
         let slash = self.holds_replica(op, RootLayout::Slash)?;

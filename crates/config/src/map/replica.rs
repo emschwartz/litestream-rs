@@ -64,10 +64,10 @@ pub enum ReplicaProblem {
     /// The URL does not parse.
     #[error("the replica url does not parse")]
     BadUrl,
-    /// An `s3://` URL that ends at the bucket, with no slash: Go's path `.`, which litestream-rs
-    /// cannot address.
+    /// An `s3://` URL that ends at the bucket, with no slash: the path `.` to Go before v0.5.19,
+    /// which litestream-rs cannot address. Later Go reads it as the bare bucket.
     #[error(
-        "the s3 url ends at the bucket name. With this url, Go Litestream keeps the replica in a folder named `.` in the bucket, which litestream-rs cannot read or write. If Go used this url, you may have a replica there: keep using Go, or stop Go and move its objects to a named path (`./0000/` to `path/0000/`, and every other level folder the same way) and use `s3://bucket/path`. If there is no replica there, add a slash (`s3://bucket/`) to use the top of the bucket"
+        "the s3 url ends at the bucket name. With this url, Go Litestream before v0.5.19 keeps the replica in a folder named `.` in the bucket, which litestream-rs cannot read or write. If Go used this url, you may have a replica there: keep using Go, or stop Go and move its objects to a named path (`./0000/` to `path/0000/`, and every other level folder the same way) and use `s3://bucket/path`. If there is no replica there, add a slash (`s3://bucket/`) to use the top of the bucket"
     )]
     NoSlashAfterBucket,
     /// The URL carries a user or password; credentials never come from a URL.
