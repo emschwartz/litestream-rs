@@ -7,4 +7,4 @@ tests = [
     "stops::a_stop_inside_each_long_job_reports_exactly_what_the_replica_lacks",
     "stops::a_stop_inside_each_long_job_sent_in_parts_reports_exactly_what_the_replica_lacks",
 ]
-unaided_miss = "to be measured"
+unaided = 180

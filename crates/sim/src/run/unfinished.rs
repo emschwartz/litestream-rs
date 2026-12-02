@@ -26,8 +26,8 @@ pub struct CutDrain {
     /// That commit's frames are in the WAL as it is now.
     pub in_wal: bool,
     /// The WAL bytes from the end of the newest file, staged or on the replica, to the end of
-    /// the newest commit, or
-    /// to that end from the WAL's start when the two are in different generations.
+    /// the newest commit, or to that end from the WAL's start when the two are in different
+    /// generations.
     pub unstaged_bytes: u64,
 }
 

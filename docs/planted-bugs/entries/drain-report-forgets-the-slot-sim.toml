@@ -5,4 +5,4 @@ fix = "claude/sim-stops"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["stops::a_stop_while_the_replica_cannot_be_listed_counts_the_files_kept_apart"]
-unaided_miss = "to be measured"
+unaided_miss = "The swarm reaches a drain cut in a local course only after the replica cannot be listed at a start, several commits and a stop before it can be; not found in 100 seeds."
