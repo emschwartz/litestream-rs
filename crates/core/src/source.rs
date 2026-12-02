@@ -289,8 +289,9 @@ pub trait Checkpointer {
     /// engine's read makes it busy when anything was committed since that read began.
     ///
     /// # Errors
-    /// [`SourceError::ReadTxLost`] when the retake fails; [`SourceError::WritesHeld`] while the
-    /// replicator holds the application's writes; others on failure.
+    /// [`SourceError::ReadTxLost`] when the retake fails, whatever the checkpoint itself
+    /// answered; [`SourceError::WritesHeld`] while the replicator holds the application's
+    /// writes; others on failure, with the read transaction held.
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError>;
 
     /// Ends the read transaction and takes it again, copying nothing: the new hold's mark is

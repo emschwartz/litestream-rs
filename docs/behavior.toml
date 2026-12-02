@@ -823,12 +823,12 @@ notes = "core tests cover the reporting only. On lsr-sqlite, the transaction a f
 [[row]]
 table = "Checkpoint"
 id = "CKPT-7"
-circumstance = "The read transaction cannot be retaken after a checkpoint"
+circumstance = "The read transaction cannot be retaken after a checkpoint, whether the checkpoint ran, was busy or failed"
 response = "retry, `ReadTxLost`. The position is unpinned until a sync proves it at the new hold"
 signal = "\"retrying\""
 at_risk = "None. A WAL restart while unpinned costs a snapshot (RUN-8)"
 recovery = "Automatic"
-detected_by = "sim::`reacquire_fails_after_checkpoint`, sim::`a_restart_after_a_lapsed_read_lock_loses_no_commit`; plant::`sim-read-lock-retake`"
+detected_by = "sim::`reacquire_fails_after_checkpoint`, sim::`a_restart_after_a_lapsed_read_lock_loses_no_commit`, sqlite::`a_failed_checkpoint_whose_read_cannot_be_retaken_is_a_lost_read`; plant::`sim-read-lock-retake`, plant::`checkpoint-error-hides-a-lost-read`"
 recovered_by = "sim::`reacquire_fails_after_checkpoint`"
 
 [[row]]
