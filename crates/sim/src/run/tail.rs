@@ -171,20 +171,149 @@ impl Before {
     }
 }
 
+/// The wait for what is staged to reach the replica, and the time it may take: the healthy
+/// tail's for each commit, and a drain's for the backlog that outlasted its grace.
+#[derive(Debug)]
+pub(super) struct Pace {
+    frontier: Option<Txid>,
+    began: Timestamp,
+    /// The most bytes seen staged past the frontier.
+    pending: u64,
+    /// What the each-read clock law added in the window's ticks so far, and in how many of
+    /// them: counted into the bound for at most the ticks the window is owed.
+    stepped: Duration,
+    stepped_ticks: u64,
+    /// What a boot inside the window may spend reading staging whole.
+    boot: Duration,
+}
+
+/// One tick of a [`Pace`], as it began.
+#[derive(Debug)]
+pub(super) struct PaceTick {
+    began: Timestamp,
+    bound: Duration,
+    owed_ticks: u64,
+    stepped: u64,
+}
+
+impl Pace {
+    const fn new(frontier: Option<Txid>, began: Timestamp) -> Self {
+        Self {
+            frontier,
+            began,
+            pending: 0,
+            stepped: Duration::ZERO,
+            stepped_ticks: 0,
+            boot: Duration::ZERO,
+        }
+    }
+
+    pub(super) fn tick(&mut self, run: &Runner) -> PaceTick {
+        self.pending = self.pending.max(run.pending(self.frontier));
+        PaceTick {
+            began: run.now(),
+            bound: run
+                .lag_bound(self.pending)
+                .saturating_add(self.stepped)
+                .saturating_add(self.boot),
+            owed_ticks: run.stepped_ticks(self.pending, self.frontier),
+            stepped: run.w.sim_clock.stepped(),
+        }
+    }
+
+    fn restart(&mut self, event: Option<&Event>, now: Timestamp) {
+        self.began = window_start(self.began, event, now);
+        (self.stepped, self.stepped_ticks) = (Duration::ZERO, 0);
+    }
+
+    /// To the end of the tick's I/O, not past the wait the engine asked for after it.
+    fn waited(&self, tick: &PaceTick, stats: &TickStats) -> Duration {
+        let before = tick
+            .began
+            .unix_millis()
+            .saturating_sub(self.began.unix_millis());
+        Duration::from_millis(u64::try_from(before).unwrap_or(0))
+            .saturating_add(Profile::DEFAULT.tick(&stats.remote, &stats.staging))
+    }
+
+    /// The tick's own steps come after the instant [`Self::waited`] counts to; the next tick's
+    /// wait holds them. A tick before the window opened (a retry wait still running) is not in
+    /// it.
+    fn ticked(&mut self, tick: &PaceTick, stepped: u64) {
+        if tick.began >= self.began && self.stepped_ticks < tick.owed_ticks {
+            let law = stepped.saturating_sub(tick.stepped);
+            self.stepped = self.stepped.saturating_add(Duration::from_millis(law));
+            self.stepped_ticks = self.stepped_ticks.saturating_add(1);
+        }
+    }
+}
+
+fn within_lag(waited: Duration, bound: Duration) -> Result<(), Violation> {
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    within(Bound::CommitLagMillis, millis(waited), millis(bound))
+}
+
 impl Runner {
+    /// Whether the run is in a wait judged in time, where every tick is charged.
+    pub(super) const fn timed(&self) -> bool {
+        self.tail || self.pacing
+    }
+
+    /// The wait a drain is asked again after: a process that just started sends the backlog that
+    /// outlasted the grace. It is judged only once every fault has healed, at the rate the tail
+    /// is: a tail that begins with nothing staged cannot see how fast a backlog goes up.
+    pub(super) fn backlog_pace(&self) -> Option<Pace> {
+        self.settling.then(|| Pace {
+            boot: Duration::from_micros(self.boot_spare().take(u64::MAX)),
+            ..Pace::new(self.replica_frontier(), self.now())
+        })
+    }
+
+    /// One tick of [`Self::backlog_pace`]: the pace when the wait goes on, none when the backlog
+    /// is sent or a step ends the judging.
+    pub(super) fn judge_backlog(
+        &mut self,
+        mut pace: Pace,
+        tick: &PaceTick,
+        faulted: bool,
+        (step, stats): (&Step, &TickStats),
+    ) -> Result<Option<Pace>, Violation> {
+        if faulted {
+            pace.restart(stats.event.as_ref(), self.now());
+            return Ok(Some(pace));
+        }
+        let span = self.w.taint.span(&self.w.remote_recorder);
+        if span.is_some_and(crate::taint::Span::open)
+            || matches!(step, Step::Crashed)
+            || self.tail_ends(step, stats.event.as_ref(), Rule::Healthy)?
+        {
+            self.report.reach.bump("drain.backlog.unarmed");
+            return Ok(None);
+        }
+        within_lag(pace.waited(tick, stats), tick.bound)?;
+        if self.nothing_staged_waits() {
+            if pace.pending > 0 {
+                self.report.reach.bump("drain.backlog.judged");
+            }
+            return Ok(None);
+        }
+        pace.ticked(tick, self.w.sim_clock.stepped());
+        Ok(Some(pace))
+    }
+
     /// The prices the clock moves by: the run's, or none. A run with a latency tail is
     /// charged at the default prices.
     fn prices(&self) -> Option<Profile> {
         self.cost
-            .or((self.tail || self.latency.is_some()).then_some(Profile::DEFAULT))
+            .or((self.timed() || self.latency.is_some()).then_some(Profile::DEFAULT))
     }
 
     /// The prices in force for the tick under way: the run's, with staging slowed while a
     /// slow disk holds (`Hold::SlowStaging`), which charges an uncharged run for its staging
-    /// calls alone. The healthy tail is never slowed.
+    /// calls alone. A wait judged in time ([`Self::timed`]) is never slowed.
     pub(super) fn profile_in_force(&self) -> Option<Profile> {
         let base = self.prices();
-        match self.slow_staging.filter(|_| !self.tail) {
+        match self.slow_staging.filter(|_| !self.timed()) {
             Some(factor) => Some(Profile {
                 remote: base.map_or(Link::FREE, |base| base.remote),
                 staging: base
@@ -206,7 +335,7 @@ impl Runner {
         let remote = crate::resources::delta(remote0, self.w.remote_recorder.counts());
         let staging = crate::resources::delta(staging0, self.w.staging_recorder.counts());
         let mut tenfold = 0_u64;
-        let tail = match self.latency.as_ref().filter(|_| !self.tail) {
+        let tail = match self.latency.as_ref().filter(|_| !self.timed()) {
             Some(stream) => (0..crate::cost::requests(&remote)).fold(0_u64, |sum, _| {
                 let factor = crate::cost::tail_factor(stream.below(crate::cost::TAIL_DRAWS));
                 tenfold = tenfold.saturating_add(u64::from(factor >= 10));
@@ -409,7 +538,6 @@ impl Runner {
     /// `count` commits, each of which must reach the replica within the lag bound under
     /// `rule`; false when a step ended the tail unjudged.
     pub(super) fn tail_commits(&mut self, count: u32, rule: Rule) -> Result<bool, Violation> {
-        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let mut recovering = std::mem::take(&mut self.after_permanent);
         // The retry wait a task still serves when a commit begins: an upload that landed and
         // answered with an error waits out its backoff after the commit it belonged to reached
@@ -422,13 +550,9 @@ impl Runner {
             // Staged files older than the commit upload before its own: the first file past
             // the frontier is then theirs, and the WAL has had no sync to checkpoint after.
             let backlog = self.pending(frontier) > 0;
-            let mut began = window_start(held, None, self.now());
+            let mut pace = Pace::new(frontier, window_start(held, None, self.now()));
             let mut excused = false;
             let mut reached = false;
-            let mut pending = 0;
-            // What the each-read clock law added in the window's ticks so far, and in how many
-            // of them: counted into the bound for at most the ticks the window is owed.
-            let (mut stepped, mut stepped_ticks) = (Duration::ZERO, 0_u64);
             // The engine's own attempts at the commit.
             let mut attempts = 0_u32;
             // The upload a clean attempt left open for its parts' answers: the attempt goes on.
@@ -445,16 +569,13 @@ impl Runner {
                 if tainted {
                     Ok(())
                 } else {
-                    within(Bound::CommitLagMillis, millis(waited), millis(bound))
+                    within_lag(waited, bound)
                 }
             };
             for _ in 0..rule.ticks() {
                 let owed = self.pending(frontier);
-                pending = pending.max(owed);
-                let bound = self.lag_bound(pending).saturating_add(stepped);
-                let owed_ticks = self.stepped_ticks(pending, frontier);
-                let tick_began = self.now();
-                let stepped0 = self.w.sim_clock.stepped();
+                let tick = pace.tick(self);
+                let bound = tick.bound;
                 let faults0 = self.faults_fired_under(rule);
                 let opened = self.w.remote_recorder.next_open();
                 let (step, stats) = self.step(None)?;
@@ -494,20 +615,14 @@ impl Runner {
                     // fault is the world's record; the wait is the engine's own signal).
                     self.report.reach.bump("liveness.excused_by_fault");
                     excused = true;
-                    began = window_start(began, stats.event.as_ref(), self.now());
-                    (stepped, stepped_ticks) = (Duration::ZERO, 0);
+                    pace.restart(stats.event.as_ref(), self.now());
                     continue;
                 }
                 if self.tail_ends(&step, stats.event.as_ref(), rule)? {
                     self.report.reach.bump("liveness.unarmed");
                     return Ok(false);
                 }
-                // To the end of this tick's I/O, not past the wait the engine asked for after it.
-                let waited = Duration::from_millis(
-                    u64::try_from(tick_began.unix_millis().saturating_sub(began.unix_millis()))
-                        .unwrap_or(0),
-                )
-                .saturating_add(Profile::DEFAULT.tick(&stats.remote, &stats.staging));
+                let waited = pace.waited(&tick, &stats);
                 let replica = self.replica_frontier();
                 if replica > before.newest(|key| self.held_at(key), replica) {
                     reached = true;
@@ -539,14 +654,7 @@ impl Runner {
                     break;
                 }
                 lag(waited, bound)?;
-                // The tick's own steps come after the instant `waited` counts to; the next tick's
-                // wait holds them. A tick before the window opened (a retry wait still running)
-                // is not in it.
-                if tick_began >= began && stepped_ticks < owed_ticks {
-                    let law = self.w.sim_clock.stepped().saturating_sub(stepped0);
-                    stepped = stepped.saturating_add(Duration::from_millis(law));
-                    stepped_ticks = stepped_ticks.saturating_add(1);
-                }
+                pace.ticked(&tick, self.w.sim_clock.stepped());
             }
             if !reached {
                 within(
@@ -556,7 +664,7 @@ impl Runner {
                 )?;
             }
             recovering = false;
-            held = began;
+            held = pace.began;
             if matches!(rule, Rule::Permanent(_)) {
                 // The commit's own ticks leave the maintenance work (compactions, retention,
                 // the deletes a refusal is about) no turn; these give it one.
