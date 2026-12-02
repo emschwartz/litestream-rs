@@ -56,7 +56,7 @@
 //! same pages. The last process stops with SIGINT, and a restore at the newest transaction, by
 //! both, equals the database exactly.
 //!
-//! One exception, for Go builds without upstream bcd69ae only (`GoBuild::reads_wal_index_end`;
+//! One exception, for Go builds before v0.5.19 (bcd69ae) only (`GoBuild::reads_wal_index_end`;
 //! #38): such a build reads the WAL file to its last valid frame, so when Rust was stopped
 //! mid-commit (frames written, the wal-index not updated) Go's boot transaction can hold that
 //! uncommitted tail. Before every Go boot the test reads the wal-index end and the WAL, and

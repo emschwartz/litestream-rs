@@ -9,9 +9,9 @@
 //!   would hold if a writer that tracks took over from one that does not.
 //!
 //! At 041a8c3 Go's compactor refused both with "post-apply checksum not allowed", the evidence
-//! D2 records for not tracking: released Go, through v0.5.18, still has that compactor, so
-//! rollback to a release needs untracked files. The pinned d642746 compacts both (upstream
-//! #1666), which these tests now show.
+//! D2 records for not tracking: Go through v0.5.18 has that compactor, so rollback
+//! to v0.5.16 to v0.5.18 needs untracked files. The pinned d642746, which is v0.5.19, compacts
+//! both (upstream #1666), which these tests now show.
 
 #![expect(
     clippy::arithmetic_side_effects,

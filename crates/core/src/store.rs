@@ -266,11 +266,11 @@ pub enum CorruptCause {
 /// Where an S3 bucket used whole may keep its replica (`docs/decisions/D383.md`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RootLayout {
-    /// `/0000/`: every Go release, for a bucket named with a slash after it.
+    /// `/0000/`: Go before v0.5.19, for a bucket named with a slash after it.
     Slash,
-    /// `0000/`: unreleased Go, and any Go release on MinIO, which drops the slash.
+    /// `0000/`: Go v0.5.19 and later.
     Clean,
-    /// `./0000/`: Go releases, for `s3://bucket` with no slash. No object path under it can be
+    /// `./0000/`: Go before v0.5.19, for `s3://bucket` with no slash. No object path under it can be
     /// requested, so a replica here is never read or written.
     Dot,
 }
@@ -350,7 +350,7 @@ impl fmt::Display for RootRefusal {
                     write!(f, "{layout}{next}")?;
                 }
                 f.write_str(
-                    ", and litestream-rs cannot tell which one to use. Keep using Go Litestream, or stop it and move the objects of the replica you need to a named path (its 0000/ folder to path/0000/, and every other level folder the same way) and use s3://bucket/path, or delete the folders of the stale replica. To start a new replica and leave these alone, use a named path",
+                    ", and litestream-rs cannot tell which one to use. Keep using Go Litestream before v0.5.19 (v0.5.19 and later refuse this bucket too), or stop it and move the objects of the replica you need to a named path (its 0000/ folder to path/0000/, and every other level folder the same way) and use s3://bucket/path, or delete the folders of the stale replica. To start a new replica and leave these alone, use a named path",
                 )
             }
             Self::DropsSlash => f.write_str(

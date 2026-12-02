@@ -120,7 +120,7 @@ const fn key(name: &'static str, read: Read, rule: Rule) -> Key {
 use Read::{Any, Bool, Bytes, Duration, Int, List, Map, Maps, Secret, Str, StrPtr, Uint32};
 use Rule::{Implemented, NoEffect};
 
-/// Go's `ca-file` (added after 3e0fdc0): not built until someone asks for it (#595,
+/// Go's `ca-file` (v0.5.19 and later): not built until someone asks for it (#595,
 /// docs/decisions/D373.md). The refusal says how to trust a private CA today, through the roots
 /// the store already reads (`lsr_store_s3`'s trust module doc).
 const CA_FILE: &str = "a CA file in the config (add the CA to the system's certificate store instead; on Linux, SSL_CERT_FILE or SSL_CERT_DIR, when set, is read in place of that store)";

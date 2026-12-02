@@ -290,7 +290,7 @@ fn a_compaction_and_a_snapshot_are_logged_as_go_logs_them() {
 }
 
 /// No line repeats a key: a reader that keeps the last of two `level` keys reads a compaction's
-/// level as the line's severity. Go since 47fd85f names the compaction level `ltx_level` and the
+/// level as the line's severity. Go from v0.5.19 names the compaction level `ltx_level` and the
 /// start line's configured level `log_level`. Every line written goes through this check
 /// (`Logger::log`), so a test that logs a repeated key fails.
 #[test]
