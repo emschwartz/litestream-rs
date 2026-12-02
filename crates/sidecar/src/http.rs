@@ -488,11 +488,15 @@ mod tests {
             let mut chunk = [0_u8; 64 * 1024];
             peer.read_exact(&mut chunk).unwrap();
             clock.advance(DEADLINE);
-            peer.read_exact(&mut chunk).unwrap();
-            let ended = result.recv_timeout(Duration::from_secs(2));
-            // Closing the peer lets a reply that outlived the deadline fail, so the scope ends.
-            drop(peer);
-            assert_eq!(ended, Ok(()), "the reply outlived the deadline");
+            // How much the sockets had buffered differs by system, so read to the end: a reply
+            // cut at the deadline is short, one that outlived it is whole.
+            let mut rest = Vec::new();
+            peer.read_to_end(&mut rest).unwrap();
+            result.recv().unwrap();
+            assert!(
+                chunk.len() + rest.len() < body.len(),
+                "the reply outlived the deadline"
+            );
         });
     }
 
