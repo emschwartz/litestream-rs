@@ -33,8 +33,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use lsr_core::{
-    AsOfInside, Entropy, Level, MemSink, PlanOutcome, RestoreError, RestoreOptions, RestoreTarget,
-    Restored, SeededEntropy, restore_noting,
+    AsOfInside, Entropy, FileKey, Level, MemSink, PlanOutcome, RestoreError, RestoreOptions,
+    RestoreTarget, Restored, SeededEntropy, restore_noting,
 };
 use lsr_history::Digest;
 use lsr_ltx::{Timestamp, Txid};
@@ -94,7 +94,8 @@ struct Active {
     replans: Arc<AtomicU32>,
     /// The recorder's length when it began, to find the deletes of its life.
     began: usize,
-    damaged: usize,
+    /// What stood damaged when it began, and how many objects the store had damaged by then.
+    damaged: (Vec<FileKey>, usize),
 }
 
 /// The Runner's concurrent restore: at most one in flight.
@@ -215,7 +216,10 @@ impl Runner {
             future,
             replans,
             began: self.w.remote_recorder.len(),
-            damaged: self.w.remote_faults.damaged().len(),
+            damaged: (
+                self.w.remote_faults.damaged(),
+                self.w.remote_faults.dealt().len(),
+            ),
         }))
     }
 
@@ -225,7 +229,7 @@ impl Runner {
         if active.replans.load(Ordering::Relaxed) > 0 {
             self.report.reach.bump("restore.during.replanned");
         }
-        if self.w.remote_faults.damaged().len() > active.damaged {
+        if self.w.remote_faults.dealt().len() > active.damaged.1 {
             self.report.reach.bump("restore.during.unjudged");
             return Ok(());
         }
@@ -253,7 +257,8 @@ impl Runner {
                         Ok(())
                     }
                     RestoreError::File { key, .. }
-                        if self.w.remote_faults.damaged().contains(key) =>
+                        if active.damaged.0.contains(key)
+                            || self.w.remote_faults.damaged().contains(key) =>
                     {
                         self.report.reach.bump("restore.during.unjudged");
                         Ok(())

@@ -1,8 +1,7 @@
 diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
-index e3950d890..0815a5344 100644
 --- a/crates/core/src/compact.rs
 +++ b/crates/core/src/compact.rs
-@@ -798,10 +798,11 @@ impl Compacting {
+@@ -807,10 +807,11 @@
          let encoder = Encoder::new(out, header).map_err(CompactError::Encode)?;
          let key = FileKey::new(level, inputs.range());
          let created_at = header.fields().timestamp;
@@ -17,14 +16,11 @@ index e3950d890..0815a5344 100644
          Ok(Self {
              merge,
              header,
-@@ -936,12 +937,12 @@ impl Compacting {
-         dest: &D,
-         trailer: Trailer,
-     ) -> Result<Compacted, CompactError> {
-+        let _ = dest;
+@@ -947,10 +948,9 @@
+     pub(crate) async fn commit(self, trailer: Trailer) -> Result<Compacted, CompactError> {
          let info = self
              .upload
--            .commit(dest)
+-            .commit()
 +            .commit_unchecked()
              .await
 -            .map_err(|err| CompactError::Dest(err.into_error()))?
@@ -34,13 +30,14 @@ index e3950d890..0815a5344 100644
              info,
              header: self.header,
 diff --git a/crates/core/src/publish.rs b/crates/core/src/publish.rs
-index 8a550e116..509aff0e7 100644
 --- a/crates/core/src/publish.rs
 +++ b/crates/core/src/publish.rs
-@@ -271,6 +271,24 @@ impl<U: Upload> Writer<U> {
+@@ -260,6 +260,24 @@
+     /// What the store's abort returned.
+     pub(crate) async fn abort(self) -> Result<(), StoreError> {
          self.upload.abort().await
-     }
- 
++    }
++
 +    /// Wraps an upload the caller opened on its own.
 +    pub(crate) const fn over(upload: U, key: FileKey, mode: WriteMode) -> Self {
 +        Self {
@@ -57,8 +54,13 @@ index 8a550e116..509aff0e7 100644
 +    /// What the store's commit returned.
 +    pub(crate) async fn commit_unchecked(self) -> Result<FileInfo, StoreError> {
 +        self.upload.commit().await
-+    }
-+
-     /// Publishes the object into `store`, the one it was begun in, checked against the bytes
-     /// written.
-     ///
+     }
+ 
+     /// Publishes the object into the store it was begun in, checked against the bytes written.
+@@ -394,4 +412,4 @@
+ #[cfg(test)]
+ mod guard;
+ #[cfg(test)]
+-mod tests;
++mod tests;
+\ No newline at end of file

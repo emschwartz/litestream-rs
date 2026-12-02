@@ -438,6 +438,9 @@ struct Runner {
     allow_stop: bool,
     /// The replica recorder's length at the last unguarded-replace judgment (`run::create_only`).
     unguarded_seen: usize,
+    /// For each request kept to land late, oldest first: whether the process that sent it had
+    /// reported the upload task degraded (`run::create_only`).
+    late_reported: Vec<bool>,
     responses: Responses,
     /// Whether retention deletes, for the running engine and the next boot.
     retention: RetentionMode,
@@ -476,6 +479,9 @@ struct Runner {
     expected: Vec<StopCause>,
     /// A drawn step that has nothing to act on is skipped, not a failure.
     lenient: bool,
+    // Parts the network delivered late to an upload that had ended. One sent after the end too
+    // was counted when it was sent (`FakeS3::note_late`), and only its arrival is here.
+    late_parts: u64,
     kill_after_fault: bool,
     /// A fault operation was applied since the last kill: the law kills once per operation, so
     /// a fault that keeps firing (a rate) does not keep the engine from ever running.
@@ -665,6 +671,7 @@ impl Runner {
             record: false,
             allow_stop: false,
             unguarded_seen: 0,
+            late_reported: Vec::new(),
             responses: Responses::GO_LIKE,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -679,6 +686,7 @@ impl Runner {
             app_before: AppCheckpoints::NONE,
             expected: Vec::new(),
             lenient: false,
+            late_parts: 0,
             kill_after_fault: false,
             kill_armed: false,
             expected_sizes: Vec::new(),
@@ -720,6 +728,7 @@ impl Runner {
     }
 
     fn reboot(&mut self) {
+        self.note_late_sent();
         // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
         self.denial_in_flight.clear();
         self.engine_known.forget();
@@ -1594,9 +1603,24 @@ impl Runner {
         }
     }
 
+    /// Whether `event` is maintenance waiting while a damaged file on the replica keeps it
+    /// degraded: the engine reports that at each look and never says it is idle.
+    fn waits_on_damage(&self, event: &Event) -> bool {
+        matches!(
+            event,
+            Event::Maintained {
+                event: lsr_core::MaintainedEvent::Waiting { .. },
+                ..
+            }
+        ) && self
+            .actor
+            .degraded(Task::Maintenance)
+            .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt)
+    }
+
     /// Ticks until a tick's event is `until`'s ([`Op::Settle`], [`Op::UntilPublished`]), as
     /// many ticks as a drain may take at most.
-    fn settle(&mut self, until: fn(&Event) -> bool) -> Result<(), Violation> {
+    fn settle(&mut self, until: fn(&Self, &Event) -> bool) -> Result<(), Violation> {
         for _ in 0..DRAIN_TICKS {
             let spins = self.report.spins;
             let (step, stats) = self.step(None)?;
@@ -1608,7 +1632,9 @@ impl Runner {
                 Step::Degraded(cause) => self.degraded_expected(cause)?,
                 Step::Ran | Step::Drained(_) | Step::Crashed => {}
             }
-            if stats.event.as_ref().is_some_and(until) && self.report.spins == spins {
+            if stats.event.as_ref().is_some_and(|event| until(self, event))
+                && self.report.spins == spins
+            {
                 return Ok(());
             }
         }
@@ -1720,8 +1746,9 @@ impl Runner {
                 // checkpoint deferred, which is as idle as the engine gets until it lets go.
                 Step::Stopped(StopCause::Shutdown) => {
                     self.reboot();
-                    self.settle(|event| {
+                    self.settle(|runner, event| {
                         matches!(event, Event::Idle | Event::CheckpointDeferred { .. })
+                            || runner.waits_on_damage(event)
                     })?;
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
@@ -1983,7 +2010,8 @@ impl Runner {
     /// run itself made, however long after the fault, and not a bug. A damaged key that is gone
     /// from the replica excuses nothing.
     fn remote_damage_stands(&self) -> bool {
-        let damaged = self.w.remote_faults.damaged();
+        // One rewritten since counts too: a report may name the damage it read before.
+        let damaged = self.w.remote_faults.dealt();
         self.w
             .remote_raw
             .stored()
@@ -2882,9 +2910,9 @@ impl Runner {
             Op::ClockJump(millis) => self.clock_jump(*millis),
             Op::Pause { read, millis } => self.pause(*read, *millis)?,
             Op::Tick => self.tick()?,
-            Op::Settle => self.settle(|event| matches!(event, Event::Idle))?,
+            Op::Settle => self.settle(|_, event| matches!(event, Event::Idle))?,
             Op::UntilPublished => {
-                self.settle(|event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))))?
+                self.settle(|_, event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))))?
             }
             Op::Shutdown => self.shutdown(false, false)?,
             Op::ShutdownWithSnapshot => self.shutdown(true, false)?,
@@ -2899,6 +2927,21 @@ impl Runner {
             Op::Wal(op) => self.wal_damage(*op)?,
             Op::Remote(op) => self.remote(*op)?,
             Op::HttpFault(fault) => self.http_fault(*fault)?,
+            Op::LandLate(at) => {
+                let ended = |w: &World| {
+                    w.remote_raw
+                        .wire()
+                        .map_or(0, |wire| wire.inner().parts_after_the_end())
+                };
+                let before = ended(&self.w);
+                let landed = self.land_late(usize::from(*at))?;
+                let more = ended(&self.w).saturating_sub(before);
+                self.late_parts = self.late_parts.saturating_add(more);
+                self.report
+                    .reach
+                    .add("http_fault.landed_late", u64::from(landed));
+                self.scenario_bool("LandLate", landed)?;
+            }
             Op::Parts(op) => self.parts(*op)?,
             Op::AppAutocheckpoint(frames) => {
                 self.w.sqlite.set_app_autocheckpoint(*frames);
@@ -3455,7 +3498,7 @@ pub fn run_ops(seed: Seed, ops: &[Op], opts: &Opts) -> Result<RunReport, Failure
     if opts.record {
         runner.report.remote_events = runner.w.remote_recorder.events();
         runner.report.staging_events = runner.w.staging_recorder.events();
-        runner.report.remote_damaged = runner.w.remote_faults.damaged();
+        runner.report.remote_damaged = runner.w.remote_faults.dealt();
         runner.report.remote_rejected = runner.w.remote_faults.rejected();
         runner
             .report

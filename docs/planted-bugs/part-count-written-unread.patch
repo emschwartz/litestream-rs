@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/publish.rs b/crates/core/src/publish.rs
+--- a/crates/core/src/publish.rs
++++ b/crates/core/src/publish.rs
+@@ -292,7 +292,7 @@
+     let rejected = matches!(
+         err,
+         StoreError::Corrupt {
+-            cause: CorruptCause::ChecksumMismatch { .. },
++            cause: CorruptCause::ChecksumMismatch { .. } | CorruptCause::PartCountMismatch { .. },
+             ..
+         }
+     );

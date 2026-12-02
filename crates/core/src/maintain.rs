@@ -1082,8 +1082,8 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
 /// find out (`docs/decisions/D239.md`). Go writes over whatever the key holds. On a store
 /// that said it cannot make create-only writes ([`WriteMode::Replace`]) the output replaces.
 ///
-/// When the store acknowledged the output with a size other than the one sent, the output
-/// key is deleted before returning: a listing would otherwise show it as coverage, see
+/// When the store acknowledged the output with a size or a number of parts other than the one
+/// sent, the output key is deleted before returning: a listing would otherwise show it as coverage, see
 /// [`leaves_bad_output`]. A checksum refusal deletes nothing (`docs/decisions/D280.md`):
 /// the key may hold an earlier attempt's output, and the read-back the actor then owes
 /// removes one that does not verify. The key is not read first on any store: Go
@@ -1155,7 +1155,7 @@ impl Merging {
         let output = FileKey::new(self.level, self.inputs.range());
         let ended = match sliced {
             Ok(None) => return Ok(self),
-            Ok(Some(trailer)) => self.job.commit(replica, trailer).await,
+            Ok(Some(trailer)) => self.job.commit(trailer).await,
             Err(err) => {
                 self.job.abort().await;
                 let again = self.staged
@@ -1333,8 +1333,8 @@ async fn local_is_replica<L: Role, R: Role>(
 }
 
 /// Whether a failed destination commit left an object of this attempt under the output key
-/// that a listing would show and that does not decode: the store took the commit and said it
-/// holds another size.
+/// that a listing would show and that may not decode: the store took the commit and said it
+/// holds another size, or another number of parts.
 ///
 /// A checksum refusal is not such proof. S3 checks a body against its signed hash before it
 /// looks at the key (`docs/decisions/D280.md`), so the key may hold an earlier attempt's
@@ -1343,6 +1343,9 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
     match err {
         StoreError::Corrupt { cause, .. } => match cause {
             CorruptCause::CommitSizeMismatch { removed, .. } => !*removed,
+            // Go leaves such an output listed, as cover a restore may not be able to read. Its
+            // delete is the one request more than Go's (`docs/decisions/D377.md`).
+            CorruptCause::PartCountMismatch { .. } => true,
             CorruptCause::ChecksumMismatch { .. }
             | CorruptCause::NotARegularFile
             | CorruptCause::TimestampOutOfRange

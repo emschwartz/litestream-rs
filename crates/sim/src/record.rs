@@ -146,6 +146,7 @@ pub fn op(op: &Op) -> Result<String, Unprintable> {
         Op::Remote(remote) => format!("Op::Remote({})", self::remote(*remote)),
         Op::AppAutocheckpoint(frames) => format!("Op::AppAutocheckpoint({frames:?})"),
         Op::HttpFault(fault) => format!("Op::HttpFault({})", http_fault(*fault)),
+        Op::LandLate(at) => format!("Op::LandLate({at})"),
         Op::Parts(parts) => format!("Op::Parts(PartsOp::{parts:?})"),
         Op::Shrink { pages } => format!("Op::Shrink {{ pages: {pages} }}"),
         Op::SecondWriter { ticks } => format!("Op::SecondWriter {{ ticks: {ticks} }}"),
@@ -328,6 +329,7 @@ fn http_fault(fault: HttpFault) -> String {
         HttpFault::BodyMismatch(shape) => ("BodyMismatch", shape),
         HttpFault::ConnectionReset(shape) => ("ConnectionReset", shape),
         HttpFault::Hang(shape) => ("Hang", shape),
+        HttpFault::LandsLate(shape) => ("LandsLate", shape),
         HttpFault::Denied(shape, code) => {
             return format!("HttpFault::Denied(HttpShape::{shape:?}, DenialCode::{code:?})");
         }

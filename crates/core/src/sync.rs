@@ -765,7 +765,7 @@ pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Role>(
     match fill(&mut upload, header, plan, wal, db, pages, map_store).await {
         Ok(filled) => {
             let file = upload
-                .commit(store)
+                .commit()
                 .await
                 .map_err(|err| map_store(err.error()))?
                 .info();

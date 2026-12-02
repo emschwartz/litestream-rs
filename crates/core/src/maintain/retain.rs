@@ -62,11 +62,16 @@
 //!    just before the first retained one (Go: `db.go:3122-3185`, fix 2b34013),
 //!    so a restore that planned on that snapshot still finds its files.
 //! 2. Levels 1 to 8: a prefix of each level, the files whose max is below the
-//!    floor, never the level's last file.
+//!    floor, never the level's last file. The bound is also held to what the next
+//!    configured level has merged (its newest max transaction): a file that level's next
+//!    compaction would still read stays, and a next level with no file has merged nothing,
+//!    so nothing goes (Go, upstream fbd78eb; `docs/decisions/D374.md`). The top
+//!    configured level and the levels above it are not clamped.
 //! 3. Level 0, only with `L0Retention::After`, and only when a snapshot
 //!    exists: the files created at or before `anchor - l0_retention` whose
 //!    whole range lies inside the union of the level 1 to 8 files rule 2
-//!    keeps, or wholly below the floor. Never the last file. Go compares only
+//!    keeps, or wholly below the floor held back to what level 1 has merged (rule 2's bound
+//!    for level 0; the cover clause is not clamped). Never the last file. Go compares only
 //!    L1's max; a file that L1 does not cover stays here, and the files above
 //!    it that are covered still go (each is judged alone). The floor clause is
 //!    the one place this deletes more than coverage alone: rule 2 removes the
@@ -452,10 +457,10 @@ fn candidates(
         Err(hold) => return Ok(Err(hold)),
     };
     let SnapshotRule { floor, first } = rule;
-    let kept = levels_one_to_eight(inventory, floor, &mut found.keys);
+    let kept = levels_one_to_eight(inventory, floor, config, &mut found.keys);
     if let L0Retention::After(age) = config.l0_retention() {
         let scan = LevelZero {
-            floor,
+            floor: merged_floor(inventory, floor, Level::ZERO, config),
             anchor,
             newest_created_at,
             age,
@@ -519,15 +524,47 @@ fn snapshot_rule(
     Ok(Ok(Some(SnapshotRule { floor, first })))
 }
 
+/// The bound under which `level`'s files may go, as a level 0 to 8 file's max transaction:
+/// the floor, held back to what the next configured level has merged, so nothing that level's
+/// next compaction would read is deleted (Go: `EnforceSnapshotRetention`, `store.go`, from
+/// upstream fbd78eb, which clamps by the next level's newest transaction). A next level with
+/// no file has merged nothing, so no file goes (an absent file is no progress, never a
+/// reason to delete). The top level and the levels above it are not clamped: their next
+/// level is the snapshots, or is not configured. `None`: nothing goes.
+fn merged_floor(
+    inventory: &Inventory,
+    floor: Option<Txid>,
+    level: Level,
+    config: &Maintenance,
+) -> Option<Txid> {
+    let floor = floor?;
+    if level >= config.top() {
+        return Some(floor);
+    }
+    let next = Level::new(level.get().checked_add(1)?)?;
+    let merged = inventory
+        .level(next)
+        .iter()
+        .map(|info| info.key.range().max())
+        .max()?;
+    Some(
+        merged
+            .next()
+            .map_or(floor, |next_start| floor.min(next_start)),
+    )
+}
+
 /// Queues each level's deletable prefix; returns, as slices of the inventory,
 /// the files that stay.
 fn levels_one_to_eight<'a>(
     inventory: &'a Inventory,
     floor: Option<Txid>,
+    config: &Maintenance,
     out: &mut Vec<FileKey>,
 ) -> Vec<&'a [FileInfo]> {
     let mut kept = Vec::new();
     for level in &Level::COMPACTION {
+        let floor = merged_floor(inventory, floor, *level, config);
         let files = inventory.level(*level);
         let deletable = floor.map_or(0, |floor| {
             files

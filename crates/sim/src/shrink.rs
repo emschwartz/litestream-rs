@@ -361,6 +361,7 @@ pub fn simpler(op: &Op) -> Vec<Op> {
             );
             out
         }
+        Op::LandLate(index) => lower(*index).into_iter().map(Op::LandLate).collect(),
         Op::Parts(PartsOp::Land(index)) => lower(*index)
             .into_iter()
             .map(|i| Op::Parts(PartsOp::Land(i)))

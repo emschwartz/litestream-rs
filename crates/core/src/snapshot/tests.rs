@@ -543,7 +543,7 @@ fn slice(
     budget: u64,
 ) -> Result<Option<FileInfo>, Fault> {
     let sources = (&mut rig.wal, &mut rig.db, pages);
-    block_on(snapshot.slice(sources, &Replica(&rig.remote), budget, false))
+    block_on(snapshot.slice::<_, _, Replica<'_, MemStore>>(sources, budget, false))
 }
 
 /// Pages of noise in the WAL, so the file is many slices long.
@@ -629,7 +629,8 @@ fn the_last_slice_publishes_only_once_no_part_is_in_flight() {
     ))
     .unwrap();
     let sources = (&mut rig.wal, &mut rig.db, &mut pages);
-    let sliced = block_on(snapshot.slice(sources, &Replica(&store), u64::MAX, false)).unwrap();
+    let sliced =
+        block_on(snapshot.slice::<_, _, Replica<'_, Rereads>>(sources, u64::MAX, false)).unwrap();
     assert_eq!(sliced, None);
     assert!(snapshot.filling.whole() && snapshot.handoff.waits);
     assert_eq!(
@@ -639,7 +640,8 @@ fn the_last_slice_publishes_only_once_no_part_is_in_flight() {
     );
     store.asked().flights.clear();
     let sources = (&mut rig.wal, &mut rig.db, &mut pages);
-    let sliced = block_on(snapshot.slice(sources, &Replica(&store), u64::MAX, false)).unwrap();
+    let sliced =
+        block_on(snapshot.slice::<_, _, Replica<'_, Rereads>>(sources, u64::MAX, false)).unwrap();
     assert!(sliced.is_some());
     assert_eq!(rig.remote_files(), 1);
 }
@@ -751,7 +753,7 @@ fn a_read_that_moved_before_the_commit_publishes_nothing() {
         wal: rig.wal.clone(),
     };
     let sources = (&mut rig.wal, &mut db, &mut pages);
-    let sliced = block_on(snapshot.slice(sources, &Replica(&rig.remote), u64::MAX, false));
+    let sliced = block_on(snapshot.slice::<_, _, Replica<'_, MemStore>>(sources, u64::MAX, false));
     assert_eq!(sliced, Err(Fault::ReadTxLost));
     assert_eq!(rig.remote_files(), 0);
 }

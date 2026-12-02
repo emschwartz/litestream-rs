@@ -489,7 +489,6 @@ impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> Objec
             inner,
             key: *key,
             written: 0,
-            mode,
             core: Arc::clone(&self.core),
         })
     }
@@ -638,17 +637,15 @@ where
 /// An upload through a [`Retrying`] store: passes writes and the commit
 /// through once, and checks the committed size.
 ///
-/// A commit whose stored size differs is reported, never taken as whole. After
-/// a create-only write the object is deleted first; after a replace it is left,
-/// since the key may have held an acknowledged object (`crate::publish::settle`,
-/// the rule every engine commit follows); see
+/// A commit whose stored size differs is reported, never taken as whole, and
+/// nothing is deleted (`crate::publish::settle`, the rule every engine commit
+/// follows); see
 /// [`crate::store::CorruptCause::CommitSizeMismatch`] for what the caller may conclude.
 #[derive(Debug)]
 pub struct RetryingUpload<S: ObjectStore, P, E> {
     inner: S::Upload,
     key: FileKey,
     written: u64,
-    mode: WriteMode,
     core: Arc<Core<S, P, E>>,
 }
 
@@ -673,12 +670,7 @@ impl<S: ObjectStore, P: Sleeper, E: Entropy> Upload for RetryingUpload<S, P, E> 
     async fn commit(self) -> Result<FileInfo, StoreError> {
         Counters::bump(&self.core.counters.calls);
         let info = self.inner.commit().await?;
-        let core = &*self.core;
-        let keys = [self.key];
-        crate::publish::settle(info, self.key, self.written, self.mode, || {
-            core.run(|| core.inner.delete(&keys))
-        })
-        .await
+        crate::publish::settle(info, self.key, self.written)
     }
 
     /// Not a call of its own: it sends nothing, and a part's failure, once the store has sent it

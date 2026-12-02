@@ -1,0 +1,17 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -858,7 +858,12 @@
+             let stores = (staging, remote);
+             taken(state, stores, &token, newest_staged, in_flight).await
+         }
+-        outcome => settle_put(state, token.key(), outcome).map(Some),
++        outcome => {
++            if matches!(outcome, Err(PutError::Commit(Fault::UploadAmbiguous))) {
++                drop(remote.delete(&[token.key()]).await);
++            }
++            settle_put(state, token.key(), outcome).map(Some)
++        }
+     }
+ }
+ 

@@ -1,13 +1,12 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index af5170dc9..ca49aab1f 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2967,7 +2967,7 @@ impl Actor {
+@@ -3059,7 +3059,7 @@
          let sliced = match *sliced {
              Sliced::Snapshot(mut snapshot) => {
                  let sources = (&mut *env.wal, &mut *env.db, &mut self.engine.pages);
--                let sliced = snapshot.slice(sources, env.remote, budget, false).await;
-+                let sliced = snapshot.slice(sources, env.remote, budget.max(u64::MAX), true).await;
+-                let sliced = snapshot.slice::<_, _, R>(sources, budget, false).await;
++                let sliced = snapshot.slice::<_, _, R>(sources, budget.max(u64::MAX), true).await;
                  let state = &mut self.engine.maintain.state;
                  match sliced {
                      Ok(None) => Sliced::Snapshot(snapshot),

@@ -35,6 +35,8 @@
 //! run.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::ops::Range;
 
 use lsr_core::{Level, RestoreTarget};
 use lsr_ltx::Txid;
@@ -47,6 +49,7 @@ use crate::store::{RecorderEvent, RecorderLog};
 pub struct Taint {
     from: Option<Txid>,
     resolved_at: Option<usize>,
+    late: BTreeSet<usize>,
     signalled: bool,
     sound: Cell<u64>,
     refused: Cell<u64>,
@@ -97,6 +100,12 @@ impl Taint {
         }
     }
 
+    /// The replica's recorder holds requests that landed late at `at`. They may have been sent before
+    /// the stop was resolved, so a snapshot among them does not end the range.
+    pub fn landed_late(&mut self, at: Range<usize>) {
+        self.late.extend(at);
+    }
+
     /// The range at this moment, by what the replica's recorder holds; `None` while no other
     /// writer has put anything.
     #[must_use]
@@ -106,8 +115,10 @@ impl Taint {
             recorder
                 .events()
                 .iter()
+                .enumerate()
                 .skip(at)
-                .find_map(|event| match event {
+                .filter(|(position, _)| !self.late.contains(position))
+                .find_map(|(_, event)| match event {
                     RecorderEvent::Put { key, .. } if key.level() == Level::SNAPSHOT => {
                         Some(key.range().max())
                     }
@@ -187,4 +198,37 @@ impl Span {
 
 fn bump(count: &Cell<u64>) {
     count.set(count.get().saturating_add(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Span, Taint};
+    use crate::remote::LateChange;
+    use crate::store::RecorderLog;
+    use lsr_core::{FileKey, Level, WriteMode};
+    use lsr_ltx::{Txid, TxidRange};
+
+    fn snapshot(through: u64) -> LateChange {
+        let txid = |n| Txid::new(n).unwrap();
+        let range = TxidRange::new(txid(1), txid(through)).unwrap();
+        let key = FileKey::new(Level::SNAPSHOT, range);
+        (key, Some((Vec::new(), None, WriteMode::New)))
+    }
+
+    /// A snapshot sent before the stop was resolved says nothing about what followed, so the
+    /// range stays open until one that did not land late.
+    #[test]
+    fn a_snapshot_that_lands_late_does_not_end_the_range() {
+        let log = RecorderLog::default();
+        let mut taint = Taint::default();
+        taint.put(Txid::new(3).unwrap());
+        taint.resolve(0);
+        log.landed_late(vec![snapshot(2)]);
+        taint.landed_late(0..1);
+        assert!(taint.span(&log).is_some_and(Span::open));
+        log.landed_late(vec![snapshot(5)]);
+        let span = taint.span(&log).unwrap();
+        assert!(!span.open() && span.holds(Txid::new(5).unwrap()));
+        assert!(!span.holds(Txid::new(6).unwrap()));
+    }
 }

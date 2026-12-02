@@ -76,9 +76,9 @@ pub enum Fault {
     RemoteObjectMissing,
     /// An upload's commit failed after the object may have become visible.
     UploadAmbiguous,
-    /// The store acknowledged an upload whose digest is not the one sent. The
-    /// object may be visible with wrong bytes, so the uploader deletes the key
-    /// and puts it again, and a later listing confirms it only by content.
+    /// The store refused an upload's bytes against their digest. That says nothing about the
+    /// key, so nothing is deleted and the same key is written again
+    /// (`docs/decisions/D280.md`).
     UploadChecksumMismatch,
     /// The store refused a request that retrying cannot fix and that is not an
     /// authorization failure.
@@ -977,7 +977,8 @@ impl Fault {
             StoreError::ScratchExhausted { .. } => Self::LocalDiskFull,
             StoreError::CreateOnlyUnsupported { .. } => Self::CreateOnlyUnsupported,
             StoreError::Corrupt { cause, .. } => match cause {
-                CorruptCause::CommitSizeMismatch { .. } => Self::UploadAmbiguous,
+                CorruptCause::CommitSizeMismatch { .. }
+                | CorruptCause::PartCountMismatch { .. } => Self::UploadAmbiguous,
                 CorruptCause::ChecksumMismatch { .. } => Self::UploadChecksumMismatch,
                 CorruptCause::NotARegularFile
                 | CorruptCause::TimestampOutOfRange
@@ -1011,9 +1012,9 @@ impl Fault {
             StoreError::NotFound { .. } => Self::StagedLost,
             StoreError::ScratchExhausted { .. } => Self::LocalDiskFull,
             StoreError::Corrupt { cause, .. } => match cause {
-                CorruptCause::CommitSizeMismatch { .. } | CorruptCause::ChecksumMismatch { .. } => {
-                    Self::LocalFsyncFailed
-                }
+                CorruptCause::CommitSizeMismatch { .. }
+                | CorruptCause::ChecksumMismatch { .. }
+                | CorruptCause::PartCountMismatch { .. } => Self::LocalFsyncFailed,
                 CorruptCause::NotARegularFile
                 | CorruptCause::TimestampOutOfRange
                 | CorruptCause::BadCreatedAt
@@ -1107,7 +1108,7 @@ impl Fault {
     }
 
     /// Whether a failed snapshot left an object of its own under its key: the store answered
-    /// the commit with a size that is not the one sent. A checksum refusal is no such proof
+    /// the commit with a size, or a number of parts, that is not the one sent. A checksum refusal is no such proof
     /// (`docs/decisions/D280.md`): the key may hold an earlier attempt's snapshot.
     #[must_use]
     pub(crate) const fn leaves_bad_snapshot(self) -> bool {
