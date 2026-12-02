@@ -381,6 +381,22 @@ fn the_restore_listing_budget_is_two_minutes() {
     );
 }
 
+/// The store the restore command opens is held to that budget, and the one other commands open
+/// to none. The store prints the budget it was built with, so nothing has to time out.
+#[test]
+fn the_store_a_restore_opens_holds_the_listing_budget() {
+    let keys = || Some(creds());
+    let restore = crate::replica::open_s3_for_restore(config(), keys()).unwrap();
+    let shown = format!("{restore:?}");
+    assert!(
+        shown.contains("listing: Some(ListingBudget { budget: 120s, .. })"),
+        "{shown}"
+    );
+    assert!(!shown.contains("CANARY-SECRET"), "{shown}");
+    let other = crate::replica::open_s3_with(config(), keys()).unwrap();
+    assert!(format!("{other:?}").contains("listing: None"));
+}
+
 #[test]
 fn a_throttled_listing_is_retried() {
     let staged = staged_fixtures().remove(0);
