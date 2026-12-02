@@ -1,0 +1,9 @@
+# The same defect, seen in the requests the S3 store sends.
+name = "part-count-written-unread-sim"
+fix = "claude/late-requests"
+package = "lsr-sim"
+patch = "part-count-written-unread"
+tests = [
+    "run::tests::late::an_upload_joined_from_another_number_of_parts_is_read_before_it_is_written_again",
+]
+unaided_miss = "Needs a completed multipart upload whose ETag names another number of parts, a fault the swarm does not draw; only the named tests set it up."

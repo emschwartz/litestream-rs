@@ -1596,7 +1596,7 @@ fn a_buffer_that_holds_exactly_a_flush_is_handed_over() {
         let trailer = block_on(job.slice(&Staging(&source), u64::MAX, true))
             .unwrap()
             .unwrap();
-        block_on(job.commit(&dest, trailer)).unwrap();
+        block_on(job.commit(trailer)).unwrap();
         dest.script().write_lens.clone()
     };
     // A flush of one byte hands over what begins the file, then each page frame alone.

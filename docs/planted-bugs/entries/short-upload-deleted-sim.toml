@@ -1,0 +1,7 @@
+name = "short-upload-deleted-sim"
+fix = "claude/late-requests"
+package = "lsr-sim"
+patch = "short-upload-deleted"
+test_bin = "sim"
+tests = ["late::a_short_upload_sends_no_delete_that_could_land_late"]
+unaided_miss = "The swarm draws late requests, but this needs a short upload whose delete is the one that lands late after the retry. An exploring run found it in 3 of 1000 seeds that draw them; a run of 400 swarm seeds found none."

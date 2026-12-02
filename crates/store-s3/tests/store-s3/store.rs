@@ -1120,4 +1120,25 @@ mod cases {
         assert!(read_back(&h.store, &k, PART * 2) == bytes);
         assert_eq!(count(&h.wire, Shape::DeleteObjects), 0);
     }
+
+    /// A completed object's ETag that names another number of parts is refused, and the object
+    /// is left: a delete whose answer is lost may land after the key was written again.
+    #[test]
+    fn a_completed_etag_of_another_part_count_is_refused_and_deletes_nothing() {
+        let h = FakeHarness::new();
+        h.wire.push(Fault::WrongPartCount {
+            on: Shape::Complete,
+        });
+        let k = key(0, 1, 1);
+        let bytes = body(PART * 2);
+        assert_eq!(
+            write_all(&h.store, &k, &bytes, PART).unwrap_err(),
+            StoreError::Corrupt {
+                key: Some(k),
+                cause: CorruptCause::PartCountMismatch { sent: 2 }
+            }
+        );
+        assert_eq!(count(&h.wire, Shape::DeleteObjects), 0);
+        assert!(read_back(&h.store, &k, PART * 2) == bytes);
+    }
 }

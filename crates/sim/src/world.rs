@@ -427,6 +427,17 @@ fn remote_stack(
     (store, log)
 }
 
+impl World {
+    /// Delivers the late request at `at` and records what it changed; whether there was one.
+    pub fn land_late(&self, at: usize) -> bool {
+        let Some(changes) = self.remote_raw.land_late(at) else {
+            return false;
+        };
+        self.remote_recorder.landed_late(changes);
+        true
+    }
+}
+
 /// The first instant of a run's clock.
 pub const EPOCH_MILLIS: i64 = 1_700_000_000_000;
 
@@ -1606,10 +1617,11 @@ impl World {
         let mut exempt = self.remote_faults.rejected();
         exempt.extend(self.remote_recorder.rejected());
         let damaged = self.remote_faults.damaged();
+        let dealt = self.remote_faults.dealt();
         let flipped = self.remote_faults.flipped();
         for key in &self.repaired {
             let bad_reads = flipped.iter().filter(|seen| *seen == key).count();
-            if !damaged.contains(key) && bad_reads < 2 {
+            if !dealt.contains(key) && bad_reads < 2 {
                 return Err(Violation::DeletedOnOneRead {
                     key: key.to_string(),
                 });

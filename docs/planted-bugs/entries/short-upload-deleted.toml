@@ -1,0 +1,7 @@
+# An upload acknowledged short was deleted at once. The delete could reach the bucket after the retry
+# wrote the key again, and take the good file (docs/decisions/D377.md).
+name = "short-upload-deleted"
+fix = "claude/late-requests"
+package = "lsr-core"
+tests = ["upload::tests::a_commit_that_answers_with_a_wrong_size_is_not_deleted_and_is_judged_by_reading_it"]
+unaided_miss = "The swarm draws late requests, but this needs a short upload whose delete is the one that lands late after the retry. An exploring run found it in 3 of 1000 seeds that draw them; a run of 400 swarm seeds found none."

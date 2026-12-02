@@ -6,10 +6,9 @@ use proptest::prelude::*;
 use super::*;
 use crate::conformance::{self, Harness};
 use crate::env::{RecordingSleeper, SeededEntropy};
-use crate::layout::CreatedAt;
 use crate::mem::MemStore;
 use crate::mem::reread::{Handed, Rereads, lost, mixed};
-use crate::mem::short::{LyingUpload, SizeLiar};
+use crate::mem::short::SizeLiar;
 use crate::store::{CorruptCause, PartNumber, StoreOp};
 
 fn key() -> FileKey {
@@ -538,7 +537,7 @@ fn a_commit_reporting_another_size_is_corrupt() {
             cause: CorruptCause::CommitSizeMismatch {
                 wrote: 4,
                 stored: 3,
-                removed: true
+                removed: false
             },
         })
     );
@@ -667,11 +666,9 @@ mod conformance_over_retrying {
 }
 
 #[test]
-fn a_create_only_commit_size_mismatch_leaves_no_object_visible() {
-    // The wrapper knows the stored object is not what was sent, reports it as
-    // Corrupt, and deletes it: a create-only write found the key free, so the
-    // object is its own and a caller that lists after the failed commit must
-    // not find it.
+fn a_create_only_commit_size_mismatch_is_reported_and_never_deleted() {
+    // A delete whose answer is lost may land after the key was written again, so
+    // the wrapper reports the object and leaves it for the caller to read.
     let inner = MemStore::new();
     let store = Retrying::new(
         SizeLiar(inner.clone()),
@@ -691,10 +688,7 @@ fn a_create_only_commit_size_mismatch_leaves_no_object_visible() {
     let listed = conformance::block_on(store.list(Level::ZERO, None, limit()))
         .unwrap()
         .files;
-    assert!(
-        listed.is_empty(),
-        "an object the wrapper called corrupt is still visible: {listed:?}"
-    );
+    assert_eq!(listed.len(), 1, "the wrapper deleted the key");
 }
 
 /// A replace whose commit is acknowledged short keeps the key: it may have held an acknowledged
@@ -731,118 +725,6 @@ fn a_replace_commit_size_mismatch_never_deletes_the_key() {
         .unwrap()
         .files;
     assert_eq!(listed.len(), 1, "a replace's short commit deleted the key");
-}
-
-/// A store whose deletes are refused.
-#[derive(Debug)]
-struct DeleteRefuser(SizeLiar);
-
-impl ObjectStore for DeleteRefuser {
-    type Upload = LyingUpload;
-
-    async fn remove_scratch(&self) -> Result<u64, StoreError> {
-        Ok(0)
-    }
-
-    async fn list(
-        &self,
-        level: Level,
-        after: Option<TxidRange>,
-        limit: PageLimit,
-    ) -> Result<Listing, StoreError> {
-        self.0.list(level, after, limit).await
-    }
-
-    async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        self.0.read(key, offset, len).await
-    }
-
-    async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
-        self.0.created_at(file).await
-    }
-
-    async fn read_with_created_at(
-        &self,
-        file: &FileInfo,
-        len: ReadLen,
-    ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        self.0.read_with_created_at(file, len).await
-    }
-
-    async fn begin_sized_upload(
-        &self,
-        key: &FileKey,
-        created_at: Timestamp,
-        mode: WriteMode,
-        len: Option<u64>,
-    ) -> Result<LyingUpload, StoreError> {
-        self.0.begin_sized_upload(key, created_at, mode, len).await
-    }
-
-    async fn delete(&self, _keys: &[FileKey]) -> Result<(), StoreError> {
-        Err(StoreError::Denied {
-            op: StoreOp::Delete,
-            why: crate::store::Denied::Credentials,
-        })
-    }
-}
-
-#[test]
-fn a_mismatch_whose_delete_fails_says_the_object_was_not_removed() {
-    let store = Retrying::new(
-        DeleteRefuser(SizeLiar(MemStore::new())),
-        RecordingSleeper::new(),
-        SeededEntropy::new(1),
-        RetryPolicy::DEFAULT,
-    );
-    let got = conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::New)
-            .await
-            .unwrap();
-        up.write(b"abcd").await.unwrap();
-        up.commit().await
-    });
-    assert_eq!(
-        got,
-        Err(StoreError::Corrupt {
-            key: Some(key()),
-            cause: CorruptCause::CommitSizeMismatch {
-                wrote: 4,
-                stored: 3,
-                removed: false
-            },
-        })
-    );
-}
-
-#[test]
-fn a_mismatch_on_an_object_already_gone_counts_as_removed() {
-    // MemStore deletes a missing key as Ok, so the object vanishing between
-    // commit and delete cannot turn into removed: false.
-    let mem = MemStore::new();
-    let store = Retrying::new(
-        SizeLiar(mem.clone()),
-        RecordingSleeper::new(),
-        SeededEntropy::new(1),
-        RetryPolicy::DEFAULT,
-    );
-    let got = conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::New)
-            .await
-            .unwrap();
-        up.write(b"abcd").await.unwrap();
-        conformance::block_on(mem.delete(&[key()])).unwrap();
-        up.commit().await
-    });
-    assert!(matches!(
-        got,
-        Err(StoreError::Corrupt {
-            cause: CorruptCause::CommitSizeMismatch { removed: true, .. },
-            ..
-        })
-    ));
 }
 
 /// The boot's scratch removal reaches the store under the retry wrapper and returns its count.

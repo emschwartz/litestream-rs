@@ -180,6 +180,7 @@ classes! {
     EnvWipeStaging = "EnvFault.WipeStaging", Once;
     EnvSource = "EnvFault.Source", Once;
     HttpFault = "HttpFault", Once;
+    LandLate = "LandLate", Once;
     // Undrawn: these EnvFault variants are scenario steps (see their docs in generate.rs).
     // A finding of issue #127 row 42 and others: they never meet another fault by chance.
     EnvShmMidUpdate = "EnvFault.ShmMidUpdate", Undrawn;
@@ -312,6 +313,7 @@ impl Class {
             Op::PutBackDatabase { .. } => Self::PutBackDatabase,
             Op::AppAutocheckpoint(_) => Self::AppAutocheckpoint,
             Op::HttpFault(_) => Self::HttpFault,
+            Op::LandLate(_) => Self::LandLate,
             Op::Parts(_) => Self::Parts,
             Op::Crash(CrashKind::Process) => Self::CrashProcess,
             Op::Crash(CrashKind::Power) => Self::CrashPower,

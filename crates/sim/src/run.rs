@@ -438,6 +438,9 @@ struct Runner {
     allow_stop: bool,
     /// The replica recorder's length at the last unguarded-replace judgment (`run::create_only`).
     unguarded_seen: usize,
+    /// For each request kept to land late, oldest first: whether the process that sent it had
+    /// reported the upload task degraded (`run::create_only`).
+    late_reported: Vec<bool>,
     responses: Responses,
     /// Whether retention deletes, for the running engine and the next boot.
     retention: RetentionMode,
@@ -476,6 +479,9 @@ struct Runner {
     expected: Vec<StopCause>,
     /// A drawn step that has nothing to act on is skipped, not a failure.
     lenient: bool,
+    // Parts the network delivered late to an upload that had ended. One sent after the end too
+    // was counted when it was sent (`FakeS3::note_late`), and only its arrival is here.
+    late_parts: u64,
     kill_after_fault: bool,
     /// A fault operation was applied since the last kill: the law kills once per operation, so
     /// a fault that keeps firing (a rate) does not keep the engine from ever running.
@@ -665,6 +671,7 @@ impl Runner {
             record: false,
             allow_stop: false,
             unguarded_seen: 0,
+            late_reported: Vec::new(),
             responses: Responses::GO_LIKE,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -679,6 +686,7 @@ impl Runner {
             app_before: AppCheckpoints::NONE,
             expected: Vec::new(),
             lenient: false,
+            late_parts: 0,
             kill_after_fault: false,
             kill_armed: false,
             expected_sizes: Vec::new(),
@@ -720,6 +728,7 @@ impl Runner {
     }
 
     fn reboot(&mut self) {
+        self.note_late_sent();
         // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
         self.denial_in_flight.clear();
         self.engine_known.forget();
@@ -1694,14 +1703,15 @@ impl Runner {
     /// Whether the engine, after `event`, has sent every staged file, so that a drain asked again
     /// can end. The engine is idle for a tick while a part of an upload is on its way, and a
     /// drain asked then runs out of the same grace on the same file. Maintenance that the store
-    /// denies never comes to rest and a drain runs none of it, so its report will do as well.
+    /// denies, or that a damaged file on the replica keeps degraded, never comes to rest and a
+    /// drain runs none of it, so its report will do as well.
     fn drainable(&self, event: &Event) -> bool {
         match event {
             Event::Idle
             | Event::CheckpointDeferred { .. }
             | Event::Degraded {
                 task: Task::Maintenance,
-                cause: DegradedCause::StoreDenied(_),
+                cause: DegradedCause::StoreDenied(_) | DegradedCause::RemoteCorrupt,
                 ..
             } => self.nothing_staged_waits(),
             // Nothing staged can go up until an operator acts, and the drain ends at its deadline.
@@ -2021,7 +2031,8 @@ impl Runner {
     /// run itself made, however long after the fault, and not a bug. A damaged key that is gone
     /// from the replica excuses nothing.
     fn remote_damage_stands(&self) -> bool {
-        let damaged = self.w.remote_faults.damaged();
+        // One rewritten since counts too: a report may name the damage it read before.
+        let damaged = self.w.remote_faults.dealt();
         self.w
             .remote_raw
             .stored()
@@ -2953,6 +2964,21 @@ impl Runner {
             Op::Wal(op) => self.wal_damage(*op)?,
             Op::Remote(op) => self.remote(*op)?,
             Op::HttpFault(fault) => self.http_fault(*fault)?,
+            Op::LandLate(at) => {
+                let ended = |w: &World| {
+                    w.remote_raw
+                        .wire()
+                        .map_or(0, |wire| wire.inner().parts_after_the_end())
+                };
+                let before = ended(&self.w);
+                let landed = self.land_late(usize::from(*at))?;
+                let more = ended(&self.w).saturating_sub(before);
+                self.late_parts = self.late_parts.saturating_add(more);
+                self.report
+                    .reach
+                    .add("http_fault.landed_late", u64::from(landed));
+                self.scenario_bool("LandLate", landed)?;
+            }
             Op::Parts(op) => self.parts(*op)?,
             Op::AppAutocheckpoint(frames) => {
                 self.w.sqlite.set_app_autocheckpoint(*frames);
@@ -3510,7 +3536,7 @@ pub fn run_ops(seed: Seed, ops: &[Op], opts: &Opts) -> Result<RunReport, Failure
     if opts.record {
         runner.report.remote_events = runner.w.remote_recorder.events();
         runner.report.staging_events = runner.w.staging_recorder.events();
-        runner.report.remote_damaged = runner.w.remote_faults.damaged();
+        runner.report.remote_damaged = runner.w.remote_faults.dealt();
         runner.report.remote_rejected = runner.w.remote_faults.rejected();
         runner
             .report

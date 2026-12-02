@@ -1,0 +1,12 @@
+diff --git a/crates/sim/src/store.rs b/crates/sim/src/store.rs
+--- a/crates/sim/src/store.rs
++++ b/crates/sim/src/store.rs
+@@ -329,7 +329,7 @@
+             .filter(|(key, short)| {
+                 landed
+                     .as_ref()
+-                    .is_some_and(|at| short.is_some() && at(key) == *short)
++                    .is_some_and(|at| short.is_some() && at(key).is_some())
+             })
+             .map(|(key, _)| key)
+             .collect();

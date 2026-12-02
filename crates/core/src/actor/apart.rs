@@ -241,7 +241,7 @@ async fn copy<L: Role>(course: &Apart<'_, L>, staging: &L, file: &FileInfo) -> R
             break;
         }
     }
-    match to.commit(staging).await {
+    match to.commit().await {
         // Taken: a boot attempt that died here before left the copy, which the caller
         // compares.
         Ok(_) | Err(Unpublished::Taken(_)) => Ok(()),

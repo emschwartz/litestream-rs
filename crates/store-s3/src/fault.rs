@@ -103,6 +103,11 @@ pub enum Fault {
         /// The request shape it applies to.
         on: Shape,
     },
+    /// As [`Fault::WrongEtag`], with the ETag of an upload of another number of parts.
+    WrongPartCount {
+        /// The request shape it applies to.
+        on: Shape,
+    },
     /// Answer 200 with an S3 error document instead of forwarding: S3 can fail
     /// a CompleteMultipartUpload after it sent the 200 status line, so the
     /// error arrives in the body. The request never reaches the bucket.
@@ -132,6 +137,12 @@ pub enum Fault {
         /// What the client reports.
         err: TransportError,
     },
+    /// The client gives up waiting, and the request is still on its way:
+    /// [`FaultTransport::land_late`] delivers it, after any later request.
+    LandsLate {
+        /// The request shape it applies to.
+        on: Shape,
+    },
 }
 
 impl Fault {
@@ -143,9 +154,11 @@ impl Fault {
             | Self::AfterPublish { on, .. }
             | Self::TruncateBody { on, .. }
             | Self::WrongEtag { on }
+            | Self::WrongPartCount { on }
             | Self::ErrorInOkBody { on, .. }
             | Self::SpentAfterPublish { on }
             | Self::Pass { on }
+            | Self::LandsLate { on }
             | Self::Transport { on, .. } => *on,
         }
     }
@@ -169,6 +182,7 @@ struct Script {
     seen: Vec<RequestShape>,
     fired: Vec<Fault>,
     paused: Vec<Duration>,
+    late: VecDeque<HttpRequest>,
 }
 
 /// A [`Transport`] that plays its script over `inner`.
@@ -176,6 +190,8 @@ struct Script {
 pub struct FaultTransport<T> {
     inner: T,
     script: Mutex<Script>,
+    /// Told of each request as it is kept to land late: when its sender sent it.
+    on_late: Option<fn(&T, &HttpRequest)>,
 }
 
 impl<T: Transport> FaultTransport<T> {
@@ -185,7 +201,15 @@ impl<T: Transport> FaultTransport<T> {
         Self {
             inner,
             script: Mutex::new(Script::default()),
+            on_late: None,
         }
+    }
+
+    /// Calls `note` with each request kept to land late, as it is kept.
+    #[must_use]
+    pub fn noting_late(mut self, note: fn(&T, &HttpRequest)) -> Self {
+        self.on_late = Some(note);
+        self
     }
 
     /// The wrapped transport.
@@ -214,6 +238,28 @@ impl<T: Transport> FaultTransport<T> {
     #[must_use]
     pub fn fired(&self) -> Vec<Fault> {
         self.script().fired.clone()
+    }
+
+    /// Requests the client gave up on that have not reached the bucket yet.
+    #[must_use]
+    pub fn late(&self) -> usize {
+        self.script().late.len()
+    }
+
+    /// Whether the late request at `at`, oldest first, is a create-only write.
+    #[must_use]
+    pub fn late_is_create_only(&self, at: usize) -> bool {
+        self.script()
+            .late
+            .get(at)
+            .is_some_and(|request| request.header("if-none-match").is_some())
+    }
+
+    /// Delivers the late request at `at`, oldest first, to the bucket. `None` when there is
+    /// no such request; its answer reaches no client.
+    pub fn land_late(&self, at: usize) -> Option<Result<HttpResponse, TransportError>> {
+        let request = self.script().late.remove(at)?;
+        Some(self.inner.send(request))
     }
 
     /// Every wait a part asked for between two tries, oldest first; none is waited out.
@@ -280,6 +326,13 @@ impl<T: Transport> Transport for FaultTransport<T> {
                 ..
             } => Ok(error_response(status, code, retry_after)),
             Fault::Transport { err, .. } => Err(err),
+            Fault::LandsLate { .. } => {
+                if let Some(note) = self.on_late {
+                    note(&self.inner, &request);
+                }
+                self.script().late.push_back(request);
+                Err(TransportError::Timeout)
+            }
             Fault::Pass { .. } => self.inner.send(request),
             Fault::ErrorInOkBody { code, .. } => Ok(error_response(200, Some(code), None)),
             Fault::SpentAfterPublish { .. } => {
@@ -296,9 +349,12 @@ impl<T: Transport> Transport for FaultTransport<T> {
                 response.body_complete = false;
                 Ok(response)
             }
-            Fault::WrongEtag { .. } => {
+            Fault::WrongEtag { .. } | Fault::WrongPartCount { .. } => {
                 let mut response = self.inner.send(request)?;
-                let other = quoted_md5(b"bytes the store never saw");
+                let mut other = quoted_md5(b"bytes the store never saw");
+                if matches!(fault, Fault::WrongPartCount { .. }) {
+                    other = format!("\"{}-9999\"", other.trim_matches('"'));
+                }
                 response
                     .headers
                     .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));

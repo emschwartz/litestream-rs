@@ -1,0 +1,8 @@
+# A part sent after its upload ended was excused when it was also made to land late.
+name = "late-part-unjudged-when-sent"
+fix = "claude/late-requests"
+package = "lsr-sim"
+tests = [
+    "run::tests::late::a_late_part_is_judged_by_when_it_was_sent",
+]
+unaided_miss = "It loosens a check, so a swarm over a sound engine cannot fail on it; only the named test plants what the check must catch."
