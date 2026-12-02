@@ -15,8 +15,12 @@
 //! own, at most as many again; past both it is closed unanswered. So at most twice
 //! [`MAX_CONNECTIONS`] threads and buffers exist, whatever arrives.
 //! One request per connection: the head is read into a fixed [`MAX_REQUEST`]-byte buffer
-//! (a longer one is answered 431, so memory per connection never grows), with a
-//! [`DEADLINE`] on each read and write; the body, if any, is never read. Only `GET` of
+//! (a longer one is answered 431, so memory per connection never grows), under one
+//! [`DEADLINE`] for the whole connection, read from the injected clock: each read and each
+//! write, a partial one included, is armed with the time left (never more than the deadline), so
+//! a peer that sends or takes a byte at a time cannot hold a place past it, in the head, the
+//! reply or the drain after a refusal. A clock stepped back before the connection began ends
+//! it; one stepped back after that lengthens it by the step. The body, if any, is never read. Only `GET` of
 //! `/metrics` and `/healthz` is served, a query string ignored; another method on them is
 //! 405, any other path 404, a request line that is not HTTP/1 is 400. Go's `/debug/pprof`
 //! paths are 404 too, with a body naming the decision not to serve them (D161), so an operator
@@ -35,6 +39,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lsr_core::Clock;
+use lsr_ltx::Timestamp;
 
 use crate::health::{Board, healthz};
 use crate::metrics;
@@ -43,8 +48,12 @@ use crate::metrics;
 pub const MAX_CONNECTIONS: usize = 8;
 /// The longest request head read.
 pub const MAX_REQUEST: usize = 8 * 1024;
-/// The wait allowed for each read or write on a connection.
+/// How long one connection may last, from its accept to its close. A scrape or a health
+/// check takes milliseconds; a longer one holds a place that another client needs (#598).
 pub(crate) const DEADLINE: Duration = Duration::from_secs(5);
+/// The most one write call is given. A blocking write of a large buffer returns only when the
+/// peer has taken all of it (or the timeout passes), so the deadline is checked between chunks.
+const WRITE_CHUNK: usize = 16 * 1024;
 /// What is read and dropped after a refused request, so the close is clean.
 const DRAIN: usize = 64 * 1024;
 
@@ -196,23 +205,63 @@ fn accept(listener: &TcpListener, board: &Board, clock: &Arc<dyn Clock>) {
             let (board, clock) = (board.clone(), Arc::clone(clock));
             slot.run(move || handle(stream, &board, &*clock));
         } else if let Some(slot) = Slot::take(&refusing) {
-            slot.run(move || refuse(&mut stream, 503, "too many connections\n"));
+            let clock = Arc::clone(clock);
+            slot.run(move || {
+                refuse(
+                    &mut stream,
+                    503,
+                    "too many connections\n",
+                    &Deadline::new(&*clock),
+                );
+            });
         }
     }
 }
 
+/// The end of one connection's life, by the injected clock.
+struct Deadline<'a> {
+    clock: &'a dyn Clock,
+    start: Timestamp,
+}
+
+impl<'a> Deadline<'a> {
+    fn new(clock: &'a dyn Clock) -> Self {
+        Self {
+            clock,
+            start: clock.now(),
+        }
+    }
+
+    /// Limits the stream's next read and write to the time left; false when none is. A clock
+    /// that reads earlier than the start has stepped back: the connection ends rather than
+    /// gain the time of the step, and no wait exceeds [`DEADLINE`].
+    fn arm(&self, stream: &TcpStream) -> bool {
+        let now = self.clock.now();
+        let left = DEADLINE.saturating_sub(now.saturating_duration_since(self.start));
+        now >= self.start
+            && !left.is_zero()
+            && stream.set_read_timeout(Some(left)).is_ok()
+            && stream.set_write_timeout(Some(left)).is_ok()
+    }
+}
+
 /// Answers `status` and closes cleanly: what the peer still sends is read (up to [`DRAIN`])
-/// and dropped, so the close is not a reset that loses the answer.
-fn refuse(stream: &mut TcpStream, status: u16, body: &str) {
-    if stream.set_write_timeout(Some(DEADLINE)).is_err()
-        || stream.set_read_timeout(Some(DEADLINE)).is_err()
-    {
+/// and dropped while the deadline allows, so the close is not a reset that loses the answer.
+fn refuse(stream: &mut TcpStream, status: u16, body: &str, deadline: &Deadline<'_>) {
+    if !deadline.arm(stream) {
         return;
     }
-    respond(stream, status, "text/plain; charset=utf-8", &[], body);
+    respond(
+        stream,
+        status,
+        "text/plain; charset=utf-8",
+        &[],
+        body,
+        deadline,
+    );
     let mut scratch = [0_u8; 1024];
     let mut left = DRAIN;
-    while left > 0 {
+    while left > 0 && deadline.arm(stream) {
         match stream.read(&mut scratch) {
             Ok(0) | Err(_) => break,
             Ok(n) => left = left.saturating_sub(n),
@@ -232,7 +281,31 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn respond(stream: &mut TcpStream, status: u16, kind: &str, extra: &[&str], body: &str) {
+/// Writes all of `bytes` while the deadline allows; false when it ran out or the write failed.
+fn write_all(stream: &mut TcpStream, mut bytes: &[u8], deadline: &Deadline<'_>) -> bool {
+    while !bytes.is_empty() {
+        if !deadline.arm(stream) {
+            return false;
+        }
+        let chunk = bytes.get(..WRITE_CHUNK).unwrap_or(bytes);
+        match stream.write(chunk) {
+            Ok(0) => return false,
+            Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    kind: &str,
+    extra: &[&str],
+    body: &str,
+    deadline: &Deadline<'_>,
+) {
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n",
         reason(status),
@@ -243,13 +316,11 @@ fn respond(stream: &mut TcpStream, status: u16, kind: &str, extra: &[&str], body
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    if stream
-        .write_all(head.as_bytes())
-        .and_then(|()| stream.write_all(body.as_bytes()))
-        .and_then(|()| stream.flush())
-        .is_err()
-    {
-        // The peer went away; there is no one to tell.
+    // Each write is armed with the time left: a peer that takes the reply a few bytes at a time
+    // gets no fresh timeout per partial write. A peer that went away or ran out the deadline
+    // has no one to tell.
+    if write_all(stream, head.as_bytes(), deadline) {
+        write_all(stream, body.as_bytes(), deadline);
     }
     if stream.shutdown(Shutdown::Write).is_err() {
         // Already closed.
@@ -266,9 +337,12 @@ enum Head {
     Gone,
 }
 
-fn read_head(stream: &mut TcpStream, buf: &mut [u8; MAX_REQUEST]) -> Head {
+fn read_head(stream: &mut TcpStream, buf: &mut [u8; MAX_REQUEST], deadline: &Deadline<'_>) -> Head {
     let mut len = 0;
     loop {
+        if !deadline.arm(stream) {
+            return Head::Gone;
+        }
         let Some(free) = buf.get_mut(len..).filter(|free| !free.is_empty()) else {
             return Head::TooLarge;
         };
@@ -284,16 +358,12 @@ fn read_head(stream: &mut TcpStream, buf: &mut [u8; MAX_REQUEST]) -> Head {
 }
 
 fn handle(mut stream: TcpStream, board: &Board, clock: &dyn Clock) {
-    if stream.set_read_timeout(Some(DEADLINE)).is_err()
-        || stream.set_write_timeout(Some(DEADLINE)).is_err()
-    {
-        return;
-    }
+    let deadline = Deadline::new(clock);
     let mut buf = [0_u8; MAX_REQUEST];
-    let end = match read_head(&mut stream, &mut buf) {
+    let end = match read_head(&mut stream, &mut buf, &deadline) {
         Head::Complete(end) => end,
         Head::TooLarge => {
-            return refuse(&mut stream, 431, "request head too large\n");
+            return refuse(&mut stream, 431, "request head too large\n", &deadline);
         }
         Head::Gone => return,
     };
@@ -304,20 +374,21 @@ fn handle(mut stream: TcpStream, board: &Board, clock: &dyn Clock) {
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return refuse(&mut stream, 400, "bad request line\n");
+        return refuse(&mut stream, 400, "bad request line\n", &deadline);
     };
     if !version.starts_with("HTTP/1.") {
-        return refuse(&mut stream, 400, "only HTTP/1 is served\n");
+        return refuse(&mut stream, 400, "only HTTP/1 is served\n", &deadline);
     }
     let path = target.split_once('?').map_or(target, |(path, _)| path);
     if path == "/debug/pprof" || path.starts_with("/debug/pprof/") {
-        return refuse(&mut stream, 404, PPROF_NOT_SERVED);
+        return refuse(&mut stream, 404, PPROF_NOT_SERVED, &deadline);
     }
     if path != "/metrics" && path != "/healthz" {
         return refuse(
             &mut stream,
             404,
             "not found: /metrics and /healthz are served\n",
+            &deadline,
         );
     }
     if method != "GET" {
@@ -327,6 +398,7 @@ fn handle(mut stream: TcpStream, board: &Board, clock: &dyn Clock) {
             "text/plain; charset=utf-8",
             &["Allow: GET"],
             "GET only\n",
+            &deadline,
         );
         return;
     }
@@ -340,17 +412,127 @@ fn handle(mut stream: TcpStream, board: &Board, clock: &dyn Clock) {
             "text/plain; version=0.0.4; charset=utf-8",
             &[],
             &body,
+            &deadline,
         );
     } else {
         let (up, body) = healthz(&views, now);
         let status = if up { 200 } else { 503 };
-        respond(&mut stream, status, "application/json", &[], &body);
+        respond(
+            &mut stream,
+            status,
+            "application/json",
+            &[],
+            &body,
+            &deadline,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+
+    use lsr_core::FakeClock;
+
     use super::*;
+
+    /// A connected pair: the server's end and the peer's.
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (listener.accept().unwrap().0, peer)
+    }
+
+    /// A peer that sends one byte after the deadline has passed gets nothing more from the
+    /// server: the head read gives up. Without the connection deadline the read waits for
+    /// the next byte, and the five seconds the test allows it (a wait that only a failure
+    /// reaches) run out.
+    #[test]
+    fn a_head_that_trickles_past_the_deadline_is_dropped() {
+        let clock = FakeClock::new(Timestamp::from_unix_millis(1_000_000));
+        let deadline = Deadline::new(&clock);
+        let (mut server, mut peer) = pair();
+        let (done, result) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut buf = [0_u8; MAX_REQUEST];
+                let head = read_head(&mut server, &mut buf, &deadline);
+                done.send(matches!(head, Head::Gone)).unwrap();
+            });
+            peer.write_all(b"GET /metrics HT").unwrap();
+            clock.advance(DEADLINE);
+            peer.write_all(b"T").unwrap();
+            let gave_up = result.recv_timeout(Duration::from_secs(2));
+            assert_eq!(gave_up, Ok(true), "the head read outlived the deadline");
+        });
+    }
+
+    /// A peer that reads the reply slowly cannot hold the connection past the deadline: once
+    /// the clock is past it, the next partial write ends the reply. A reply far larger than
+    /// the socket buffers blocks the write until the peer reads; without a deadline check
+    /// between writes each partial write is waited for afresh, and the two seconds the test
+    /// allows (a wait that only a failure reaches) run out.
+    #[test]
+    fn a_reply_a_peer_reads_slowly_is_dropped_at_the_deadline() {
+        let clock = FakeClock::new(Timestamp::from_unix_millis(1_000_000));
+        let deadline = Deadline::new(&clock);
+        let (mut server, mut peer) = pair();
+        let body = "x".repeat(16 * 1024 * 1024);
+        let (done, result) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                respond(&mut server, 200, "text/plain", &[], &body, &deadline);
+                done.send(()).unwrap();
+            });
+            let mut chunk = [0_u8; 64 * 1024];
+            peer.read_exact(&mut chunk).unwrap();
+            clock.advance(DEADLINE);
+            // How much the sockets had buffered differs by system, so read to the end: a reply
+            // cut at the deadline is short, one that outlived it is whole.
+            let mut rest = Vec::new();
+            peer.read_to_end(&mut rest).unwrap();
+            result.recv().unwrap();
+            assert!(
+                chunk.len() + rest.len() < body.len(),
+                "the reply outlived the deadline"
+            );
+        });
+    }
+
+    /// A clock stepped back must not lengthen the connection: the read ends at once.
+    #[test]
+    fn a_clock_stepped_back_ends_the_connection() {
+        let clock = FakeClock::new(Timestamp::from_unix_millis(1_000_000));
+        let deadline = Deadline::new(&clock);
+        clock.set(Timestamp::from_unix_millis(1_000_000 - 3_600_000));
+        let (server, _peer) = pair();
+        assert!(!deadline.arm(&server));
+        clock.set(Timestamp::from_unix_millis(1_000_000));
+        assert!(deadline.arm(&server));
+        assert_eq!(server.read_timeout().unwrap(), Some(DEADLINE));
+    }
+
+    /// The drain after a refusal ends at the deadline too, not after 64 KiB of trickle.
+    #[test]
+    fn a_drain_that_trickles_past_the_deadline_ends() {
+        let clock = FakeClock::new(Timestamp::from_unix_millis(1_000_000));
+        let deadline = Deadline::new(&clock);
+        let (mut server, mut peer) = pair();
+        let (done, result) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                refuse(&mut server, 404, "no\n", &deadline);
+                done.send(()).unwrap();
+            });
+            let mut answer = [0_u8; 1];
+            peer.read_exact(&mut answer).unwrap();
+            clock.advance(DEADLINE);
+            peer.write_all(b"x").unwrap();
+            let ended = result.recv_timeout(Duration::from_secs(2));
+            assert_eq!(ended, Ok(()), "the drain outlived the deadline");
+        });
+    }
 
     /// Go's `net.SplitHostPort` and its port check, as `replicate.go:449-452` applies them.
     #[test]
