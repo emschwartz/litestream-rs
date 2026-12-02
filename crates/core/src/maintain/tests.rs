@@ -2501,6 +2501,30 @@ fn an_output_taken_at_another_size_is_deleted_by_the_executor() {
     }
 }
 
+/// An output the store joined from another number of parts is this attempt's own too. Left
+/// listed, it would be cover for retention that only its head and tail were read of.
+#[test]
+fn an_output_joined_from_another_number_of_parts_is_deleted_by_the_executor() {
+    for guard in [WriteMode::New, WriteMode::Replace] {
+        let (local, replica, _, job) = rejected_setup();
+        replica.inject_failure_after_publish(StoreError::Corrupt {
+            key: None,
+            cause: crate::store::CorruptCause::PartCountMismatch { sent: 2 },
+        });
+        let ran = block_on(run_compact_as(
+            &job,
+            &Staging(&local),
+            &Replica(&replica),
+            guard,
+        ));
+        assert!(
+            matches!(ran, Outcome::Failed(MaintainError::Compact(_))),
+            "{guard:?}: {ran:?}"
+        );
+        assert!(load(&replica).level(level(1)).is_empty(), "{guard:?}");
+    }
+}
+
 /// An output the store refused against its checksum is never deleted by the executor, whole or
 /// by part, in either mode (`docs/decisions/D280.md`): the actor's read-back judges it.
 #[test]

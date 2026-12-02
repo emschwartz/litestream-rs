@@ -1,0 +1,8 @@
+# A short level-0 object excused restores for the rest of the run, after its key was written again.
+name = "short-damage-never-cleared"
+fix = "claude/late-requests"
+package = "lsr-sim"
+tests = [
+    "run::tests::late::a_short_object_written_again_excuses_no_later_restore",
+]
+unaided_miss = "It loosens a check, so a swarm over a sound engine cannot fail on it; only the named test plants what the check must catch."

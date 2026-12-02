@@ -251,6 +251,13 @@ pub enum CorruptCause {
         /// The part, for a multipart upload.
         part: Option<PartNumber>,
     },
+    /// The store published the object and answered that it joined another number of parts
+    /// than were sent. Unlike [`Self::ChecksumMismatch`], the key holds this commit's object.
+    #[error("object published as another number of parts than the {sent} sent")]
+    PartCountMismatch {
+        /// How many parts were sent.
+        sent: usize,
+    },
     /// The `litestream-timestamp` metadata is present but does not parse.
     #[error("unparseable timestamp metadata")]
     BadCreatedAt,
@@ -1118,6 +1125,10 @@ mod tests {
         assert_eq!(
             CorruptCause::ChecksumMismatch { part: None }.to_string(),
             "object stored with a different checksum than was sent"
+        );
+        assert_eq!(
+            CorruptCause::PartCountMismatch { sent: 2 }.to_string(),
+            "object published as another number of parts than the 2 sent"
         );
         assert_eq!(
             CorruptCause::BadCreatedAt.to_string(),

@@ -637,10 +637,9 @@ where
 /// An upload through a [`Retrying`] store: passes writes and the commit
 /// through once, and checks the committed size.
 ///
-/// A commit whose stored size differs is reported, never taken as whole. After
-/// a create-only write the object is deleted first; after a replace it is left,
-/// since the key may have held an acknowledged object (`crate::publish::settle`,
-/// the rule every engine commit follows); see
+/// A commit whose stored size differs is reported, never taken as whole, and
+/// nothing is deleted (`crate::publish::settle`, the rule every engine commit
+/// follows); see
 /// [`crate::store::CorruptCause::CommitSizeMismatch`] for what the caller may conclude.
 #[derive(Debug)]
 pub struct RetryingUpload<S: ObjectStore, P, E> {

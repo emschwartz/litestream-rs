@@ -33,16 +33,20 @@ impl Runner {
         let from = self.unguarded_seen.min(events.len());
         self.unguarded_seen = events.len();
         let reported = self.actor.degraded(Task::Upload).is_some();
-        // A request kept to land late is judged by what its own process had reported when it was
-        // sent. A crash in that tick has already replaced the process, so the tick before counts.
-        let late = self.w.remote_raw.wire().map_or(0, |wire| wire.late());
-        self.late_reported
-            .resize(late, reported || self.was_reported);
-        self.was_reported = reported;
+        self.note_late_sent();
         if !self.w.no_create_only {
             return Ok(());
         }
         self.judge_replaces(events.get(from..).unwrap_or_default(), reported)
+    }
+
+    /// Notes, for each request newly kept to land late, whether the process that sent it has
+    /// reported. Asked after each tick and before a process is replaced, so one process's report
+    /// never stands for another's request.
+    pub(super) fn note_late_sent(&mut self) {
+        let late = self.w.remote_raw.wire().map_or(0, |wire| wire.late());
+        let reported = self.actor.degraded(Task::Upload).is_some();
+        self.late_reported.resize(late, reported);
     }
 
     /// Delivers the late request at `at` and judges what it replaced by what the process that

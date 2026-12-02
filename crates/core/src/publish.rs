@@ -160,7 +160,8 @@ pub(crate) enum Unpublished {
     /// The store says the bytes are not the bytes sent. It may have published nothing (S3
     /// refuses the body), so the key holds whatever it held before, and nothing is deleted.
     Rejected(StoreError),
-    /// Any other failure, including a short write already removed.
+    /// Any other failure. The object may be under the key, whole, short or joined from another
+    /// number of parts; nothing was deleted.
     Failed(StoreError),
 }
 
@@ -311,9 +312,10 @@ pub(crate) enum Why {
     Retention,
     /// A read-back found the object rotten, twice, and a later file covers it.
     RottenCovered,
-    /// A snapshot the store took at a size other than the one sent.
+    /// A snapshot the store took at a size, or with a number of parts, other than the one sent.
     RejectedSnapshot,
-    /// A compaction output the store took at a size other than the one sent.
+    /// A compaction output the store took at a size, or with a number of parts, other than the
+    /// one sent.
     RejectedOutput,
 }
 

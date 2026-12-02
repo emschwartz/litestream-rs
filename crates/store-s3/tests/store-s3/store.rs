@@ -1135,7 +1135,7 @@ mod cases {
             write_all(&h.store, &k, &bytes, PART).unwrap_err(),
             StoreError::Corrupt {
                 key: Some(k),
-                cause: CorruptCause::ChecksumMismatch { part: None }
+                cause: CorruptCause::PartCountMismatch { sent: 2 }
             }
         );
         assert_eq!(count(&h.wire, Shape::DeleteObjects), 0);

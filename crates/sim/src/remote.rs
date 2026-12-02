@@ -427,7 +427,7 @@ pub fn s3(
     if parts.is_some() {
         fake.accept_small_parts();
     }
-    let wire: Wire = Arc::new(FaultTransport::new(fake));
+    let wire: Wire = Arc::new(FaultTransport::new(fake).noting_late(FakeS3::note_late));
     let landing = parts.map(|(_, seed)| Landing::new(&wire, seed));
     let credentials = S3Credentials::new("SIMKEY".to_owned(), SecretString::new("sim".to_owned()));
     let transport = WireTransport {

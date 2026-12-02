@@ -65,10 +65,12 @@
 //!
 //! A failure before the commit leaves the state alone (nothing could have been
 //! published). A failure of the commit itself gives [`UploadState::ListFirst`],
-//! except a checksum mismatch: the state stays and the same key is written again, with
+//! except a checksum refusal: the state stays and the same key is written again, with
 //! nothing deleted. The refusal says nothing about the key (S3 refuses a body before it looks
 //! at the create-only condition), which may hold an earlier attempt's object; a retry that
-//! finds the key taken reads it back as any refusal does (`docs/decisions/D280.md`).
+//! finds the key taken reads it back as any refusal does (`docs/decisions/D280.md`). A part
+//! count that differs comes after the store published, so it lists first: a retry that
+//! replaces would otherwise write over the object unread (`docs/decisions/D377.md`).
 //!
 //! **A slice per step.** A step hands the replica at most its budget of file bytes
 //! ([`SLICE`] a tick), so a file as long as the database does not hold the engine for its

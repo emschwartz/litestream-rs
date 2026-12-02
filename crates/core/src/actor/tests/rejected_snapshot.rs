@@ -135,6 +135,35 @@ fn a_damaged_snapshot_the_store_refused_is_read_back_and_taken_again() {
     assert_eq!(restored(&rig), 1);
 }
 
+/// A snapshot the store joined from another number of parts is this attempt's own: it is
+/// deleted and taken again, never left as cover.
+#[test]
+fn a_snapshot_joined_from_another_number_of_parts_is_deleted_and_taken_again() {
+    let (mut rig, mut actor) = before_first_snapshot();
+    rig.remote
+        .inner
+        .inject_failure_after_publish(StoreError::Corrupt {
+            key: None,
+            cause: CorruptCause::PartCountMismatch { sent: 2 },
+        });
+    let tick = rig.tick(&mut actor, T0);
+    assert!(
+        matches!(
+            event(&tick),
+            Some(Event::Retrying {
+                fault: Fault::UploadAmbiguous,
+                ..
+            })
+        ),
+        "{tick:?}"
+    );
+    assert!(Rig::files(&rig.remote, Level::SNAPSHOT).is_empty());
+    let seen = rig.follow(&mut actor, T0, 200);
+    no_stop(&seen);
+    assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
+    assert_eq!(restored(&rig), 1);
+}
+
 /// A snapshot that fails before its commit published nothing, so nothing is
 /// deleted: the key may hold an earlier good object.
 #[test]
