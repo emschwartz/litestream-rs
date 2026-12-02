@@ -284,27 +284,43 @@ mod cases {
             );
         }
 
+        /// A refused listing is the answer, whichever layout it was and whatever the other holds:
+        /// the replica may be under the one that cannot be listed, and a store that went on would
+        /// begin a second beside it. The look is not remembered.
         #[test]
-        fn a_layout_the_credentials_may_not_list_is_left_out() {
-            let h = bare();
-            h.wire.push(denied_list());
-            write_all(&h, &key(0, 1, 1), b"a");
-            assert_eq!(
-                h.wire.inner().keys(),
-                [format!("0000/{}", name(&key(0, 1, 1)))]
-            );
-
-            let h = bare();
-            h.wire.push(Fault::Pass { on: Shape::List });
-            h.wire.push(denied_list());
-            write_all(&h, &key(0, 1, 1), b"a");
-            assert!(
-                h.wire
-                    .inner()
-                    .keys()
-                    .iter()
-                    .all(|k| k.starts_with("/0000/"))
-            );
+        fn a_layout_the_credentials_may_not_list_is_an_error_and_nothing_is_written() {
+            // The slash layout is looked at first, the clean root second.
+            for (denied_second, replica_under) in [
+                (false, None),
+                (true, None),
+                (false, Some("")),
+                (true, Some("/")),
+            ] {
+                let h = bare();
+                if let Some(dir) = replica_under {
+                    plant(&h, dir, &key(0, 1, 1));
+                }
+                let before = h.wire.inner().keys();
+                if denied_second {
+                    h.wire.push(Fault::Pass { on: Shape::List });
+                }
+                h.wire.push(denied_list());
+                let denied = Err(StoreError::Denied {
+                    op: lsr_core::StoreOp::List,
+                    why: Denied::Permission,
+                });
+                assert_eq!(
+                    listed(&h, Level::ZERO),
+                    denied,
+                    "{denied_second} {replica_under:?}"
+                );
+                assert_eq!(count(&h.wire, Shape::Put), 0);
+                assert_eq!(h.wire.inner().keys(), before);
+                assert!(
+                    listed(&h, Level::ZERO).is_ok(),
+                    "the next request looks again"
+                );
+            }
         }
 
         #[test]

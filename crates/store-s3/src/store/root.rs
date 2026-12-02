@@ -10,9 +10,11 @@
 //! - a replica under both: [`CorruptCause::BothRoots`], on every request until a person removes
 //!   one, because no write can be known to extend the right one;
 //! - neither: `/0000/`, as every Go release writes it;
-//! - a layout the credentials may not list (`Denied::Permission`, not a bad signature) is
-//!   left out, as Go leaves it out: the other, when it can be listed, wins; with neither
-//!   listable the denial is the answer. A failed look is not remembered; the next request looks again.
+//! - a layout the credentials may not list, or any other failed look: that error is the answer,
+//!   whatever the other layout holds, because the replica may be under the one that cannot be
+//!   listed. Unreleased Go skips a refused layout; this does not, so credentials that cover one
+//!   layout only must be allowed to list both. A failed look is not remembered; the next request
+//!   looks again.
 //!
 //! The look is one LIST of one key per layout (`<root>000`, which every level directory from
 //! `0000` to `000f` starts with). Only when that key is not inside a level directory (a stray name
@@ -26,7 +28,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use lsr_core::{CorruptCause, Denied, Level, StoreError, StoreOp};
+use lsr_core::{CorruptCause, Level, StoreError, StoreOp};
 
 use super::{Inner, request_error};
 use crate::classify::classify;
@@ -59,14 +61,6 @@ impl Root {
     }
 }
 
-/// What looking at one layout found.
-enum Look {
-    Empty,
-    Replica,
-    /// The credentials may not list it.
-    Unlisted(StoreError),
-}
-
 impl<T: Transport> Inner<T> {
     /// Settles a bare bucket's layout before the first request is built; a no-op after.
     pub(crate) fn settle(&self, op: StoreOp) -> Result<(), StoreError> {
@@ -91,30 +85,16 @@ impl<T: Transport> Inner<T> {
     fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
         let slash = Prefix::default_root();
         let clean = Prefix::clean_root();
-        match (self.look(op, &slash)?, self.look(op, &clean)?) {
-            (Look::Replica, Look::Replica) => Err(StoreError::Corrupt {
+        match (
+            self.holds_replica(op, &slash)?,
+            self.holds_replica(op, &clean)?,
+        ) {
+            (true, true) => Err(StoreError::Corrupt {
                 key: None,
                 cause: CorruptCause::BothRoots,
             }),
-            (Look::Replica | Look::Empty, Look::Empty | Look::Unlisted(_)) => Ok(slash),
-            (Look::Empty | Look::Unlisted(_), Look::Replica) | (Look::Unlisted(_), Look::Empty) => {
-                Ok(clean)
-            }
-            (Look::Unlisted(denied), Look::Unlisted(_)) => Err(denied),
-        }
-    }
-
-    fn look(&self, op: StoreOp, root: &Prefix) -> Result<Look, StoreError> {
-        match self.holds_replica(op, root) {
-            Ok(true) => Ok(Look::Replica),
-            Ok(false) => Ok(Look::Empty),
-            Err(
-                denied @ StoreError::Denied {
-                    why: Denied::Permission,
-                    ..
-                },
-            ) => Ok(Look::Unlisted(denied)),
-            Err(other) => Err(other),
+            (false, true) => Ok(clean),
+            (true, false) | (false, false) => Ok(slash),
         }
     }
 

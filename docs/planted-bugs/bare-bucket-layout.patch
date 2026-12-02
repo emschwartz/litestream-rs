@@ -1,8 +1,8 @@
 diff --git a/crates/store-s3/src/store/root.rs b/crates/store-s3/src/store/root.rs
-index 9bae656..b45e668 100644
+index 28edff4..40cba06 100644
 --- a/crates/store-s3/src/store/root.rs
 +++ b/crates/store-s3/src/store/root.rs
-@@ -89,6 +89,9 @@ impl<T: Transport> Inner<T> {
+@@ -83,6 +83,9 @@ impl<T: Transport> Inner<T> {
      }
  
      fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
@@ -11,4 +11,4 @@ index 9bae656..b45e668 100644
 +        }
          let slash = Prefix::default_root();
          let clean = Prefix::clean_root();
-         match (self.look(op, &slash)?, self.look(op, &clean)?) {
+         match (
