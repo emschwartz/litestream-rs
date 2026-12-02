@@ -258,7 +258,7 @@ fn a_rotten_newest_file_nothing_else_covers_stays_degraded_and_backs_off() {
     }
     assert_eq!(waits, [1_000, 2_000, 4_000, 8_000]);
     assert!(
-        sinces.windows(2).all(|pair| pair[0] == pair[1]),
+        sinces.iter().all(|since| Some(since) == sinces.first()),
         "{sinces:?}"
     );
 }
