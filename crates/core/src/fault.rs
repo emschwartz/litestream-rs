@@ -983,7 +983,8 @@ impl Fault {
                 CorruptCause::NotARegularFile
                 | CorruptCause::TimestampOutOfRange
                 | CorruptCause::BadCreatedAt
-                | CorruptCause::BothRoots => Self::RemoteCorrupt,
+                | CorruptCause::BothRoots
+                | CorruptCause::UndecidedRoot => Self::RemoteCorrupt,
             },
         }
     }
@@ -1018,7 +1019,8 @@ impl Fault {
                 CorruptCause::NotARegularFile
                 | CorruptCause::TimestampOutOfRange
                 | CorruptCause::BadCreatedAt
-                | CorruptCause::BothRoots => Self::StagedLost,
+                | CorruptCause::BothRoots
+                | CorruptCause::UndecidedRoot => Self::StagedLost,
             },
         }
     }

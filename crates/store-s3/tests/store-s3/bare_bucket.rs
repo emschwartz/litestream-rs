@@ -267,6 +267,94 @@ mod cases {
             assert_eq!(h.wire.inner().keys().len(), 2);
         }
 
+        fn stray(h: &FakeHarness, object: &str) {
+            h.wire.inner().put_raw(object, b"stray".to_vec(), &[]);
+        }
+
+        /// Only a name that parses as an LTX file in a level folder is a replica (Go's
+        /// `IsRootLTXKey`); anything else under the layout's folders is not.
+        #[test]
+        fn a_stray_alone_under_0000_is_no_replica_and_new_files_go_under_slash_0000() {
+            let h = bare();
+            stray(&h, "0000/readme.txt");
+            write_all(&h, &key(0, 1, 1), b"a");
+            assert_eq!(
+                h.wire.inner().keys(),
+                [
+                    format!("/0000/{}", name(&key(0, 1, 1))),
+                    "0000/readme.txt".to_owned(),
+                ]
+            );
+            // The clean root's fast look sees a stray and reads the ten level folders, one LIST
+            // each; Go's probe does the same and also looks under `./`, so it sends more.
+            assert_eq!(count(&h.wire, Shape::List), 12);
+        }
+
+        #[test]
+        fn a_stray_under_0000_beside_a_replica_under_slash_0000_is_not_two_replicas() {
+            let h = bare();
+            plant(&h, "/", &key(0, 1, 1));
+            stray(&h, "0000/readme.txt");
+            assert_eq!(listed(&h, Level::ZERO), Ok(1));
+            write_all(&h, &key(0, 2, 2), b"new");
+            assert!(
+                h.wire
+                    .inner()
+                    .keys()
+                    .iter()
+                    .all(|k| k.starts_with("/0000/") || k == "0000/readme.txt")
+            );
+        }
+
+        /// A stray that sorts before the real files of the folder, under each layout.
+        #[test]
+        fn a_stray_sorted_before_a_real_file_does_not_hide_the_replica() {
+            for dir in ["", "/"] {
+                let h = bare();
+                stray(&h, &format!("{dir}0000/!stray"));
+                stray(&h, &format!("{dir}0000/"));
+                // A stray in the other layout, which a name-blind look would read as a replica.
+                let other = if dir.is_empty() { "/" } else { "" };
+                stray(&h, &format!("{other}0000/!stray"));
+                plant(&h, dir, &key(0, 1, 1));
+                assert_eq!(listed(&h, Level::ZERO), Ok(1), "{dir:?}");
+                write_all(&h, &key(0, 2, 2), b"new");
+                let new = format!("{dir}0000/{}", name(&key(0, 2, 2)));
+                assert!(h.wire.inner().keys().contains(&new), "{dir:?}");
+            }
+        }
+
+        #[test]
+        fn a_directory_marker_is_no_replica() {
+            for marker in ["0000/", "/0000/"] {
+                let h = bare();
+                stray(&h, marker);
+                write_all(&h, &key(0, 1, 1), b"a");
+                assert!(
+                    h.wire
+                        .inner()
+                        .keys()
+                        .contains(&format!("/0000/{}", name(&key(0, 1, 1)))),
+                    "{marker:?}"
+                );
+            }
+        }
+
+        /// A folder fuller of strays than a look reads cannot be decided: an error, never empty.
+        #[test]
+        fn a_folder_too_full_of_strays_is_an_error_and_nothing_is_written() {
+            let h = bare();
+            for i in 0..4001 {
+                stray(&h, &format!("0000/!{i:05}"));
+            }
+            let undecided = Err(StoreError::Corrupt {
+                key: None,
+                cause: CorruptCause::UndecidedRoot,
+            });
+            assert_eq!(listed(&h, Level::ZERO), undecided);
+            assert_eq!(count(&h.wire, Shape::Put), 0);
+        }
+
         /// A name that starts like a level directory, or a level no replica uses, does not hide a
         /// replica behind it from the one-key look.
         #[test]

@@ -1351,6 +1351,7 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
             | CorruptCause::TimestampOutOfRange
             | CorruptCause::BadCreatedAt => false,
             CorruptCause::BothRoots => false,
+            CorruptCause::UndecidedRoot => false,
         },
         StoreError::Transient { .. }
         | StoreError::Throttled { .. }

@@ -268,6 +268,14 @@ pub enum CorruptCause {
         "the bucket holds two replicas, one under 0000/ and one under /0000/; remove one of them"
     )]
     BothRoots,
+    /// An S3 bucket used whole has more unrelated objects under `0000/` or `/0000/` than a look
+    /// reads, so it cannot tell whether a replica is there. A guess either way could start a
+    /// second replica or read a stray as one, so nothing is read or written until a person moves
+    /// the unrelated objects away.
+    #[error(
+        "too many unrelated objects under 0000/ or /0000/ to tell whether the bucket holds a replica there; move them away"
+    )]
+    UndecidedRoot,
 }
 
 /// A multipart part number: 1 to 10000, S3's part cap.

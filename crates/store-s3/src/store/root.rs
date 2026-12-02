@@ -9,6 +9,8 @@
 //! - a replica under one layout only: that layout, read and written where it is;
 //! - a replica under both: [`CorruptCause::BothRoots`], on every request until a person removes
 //!   one, because no write can be known to extend the right one;
+//! - a folder too full of unrelated objects to read: [`CorruptCause::UndecidedRoot`], never
+//!   "empty";
 //! - neither: `/0000/`, as every Go release writes it;
 //! - a layout the credentials may not list, or any other failed look: that error is the answer,
 //!   whatever the other layout holds, because the replica may be under the one that cannot be
@@ -17,26 +19,36 @@
 //!   that cover one layout only must be allowed to list both. A failed look is not remembered;
 //!   the next request looks again.
 //!
-//! The look is one LIST of one key per layout (`<root>000`, which every level directory from
-//! `0000` to `000f` starts with). Only when that key is not inside a level directory (a stray name
-//! such as `000-notes.txt` sorts first) does a layout take one LIST per level, as Go's probe does.
-//! `./0000/`, which Go also tries, is not a layout here: the URL type cannot name it (D181).
+//! A replica is a key that is an LTX file in a level folder (`<root>0000/<file>.ltx`), as Go's
+//! `IsRootLTXKey` reads it, with the name read by the parser that reads listed keys. A stray name,
+//! a directory marker (`0000/`) or a README under a level folder is not one.
+//!
+//! The look is one LIST of one key per layout (`<root>000`, which every level folder from
+//! `0000` to `000f` starts with); when that key is an LTX file the layout holds a replica, and
+//! when there is none it does not. Only when the key is a stray (`000-notes.txt` or `0000/` sorts
+//! first) does the layout take a listing per level folder, as Go's probe does, stopping at the
+//! first LTX file. Go reads a folder to its end; here a folder is read for `LOOK_PAGES` pages of a
+//! thousand keys, and one fuller than that is undecided, an error. `./0000/`, which Go also
+//! tries, is not a layout here: the URL type cannot name it (D181).
 //!
 //! Requests beyond Go's: released Go makes none and never looks, which is how it splits a replica
 //! another version began under the other layout; Go's unreleased probe makes three one-key LISTs
-//! (and the per-level scans) per client. This makes two, once per store: the price of never
-//! writing into the wrong layout. Each costs one LIST request with a one-key reply.
+//! (and the per-level scans) per client. This makes two, once per store, and in a bucket with a
+//! stray at the front of a layout the same per-level scans for that layout: never more than Go in
+//! the same scenario. It is the price of never writing into the wrong layout.
 
 use std::sync::{Mutex, PoisonError};
 
-use lsr_core::{CorruptCause, Level, StoreError, StoreOp};
+use lsr_core::{CorruptCause, Level, PageLimit, StoreError, StoreOp, parse_file_name};
 
 use super::{Inner, request_error};
 use crate::classify::classify;
 use crate::config::Prefix;
-use crate::request::level_prefix;
-use crate::response::first_key;
+use crate::response::{ListPage, first_key, parse_list};
 use crate::transport::Transport;
+
+/// Pages of a level folder (a thousand keys each) a look reads before it gives up.
+const LOOK_PAGES: usize = 4;
 
 /// What the store knows of where its keys start.
 pub(crate) enum Root {
@@ -103,19 +115,55 @@ impl<T: Transport> Inner<T> {
         let dir = root.dir();
         match self.first_key_under(op, &format!("{dir}000"))? {
             None => Ok(false),
-            Some(key) if in_level_directory(&key, &dir) => Ok(true),
-            Some(_stray) => {
-                for level in Level::ALL {
-                    if self
-                        .first_key_under(op, &level_prefix(root, level))?
-                        .is_some()
-                    {
-                        return Ok(true);
-                    }
+            Some(key) if is_ltx_key(&key, &dir) => Ok(true),
+            Some(_stray) => self.scan_levels(op, root),
+        }
+    }
+
+    /// Go's per-level scan: the first level folder with an LTX file decides. Unlike Go, which
+    /// reads a folder to its end, a folder is read for [`LOOK_PAGES`] pages; one fuller than
+    /// that is undecided, which is an error and never "empty".
+    fn scan_levels(&self, op: StoreOp, root: &Prefix) -> Result<bool, StoreError> {
+        for level in Level::ALL {
+            let mut token: Option<String> = None;
+            for _ in 0..LOOK_PAGES {
+                let page = self.level_page(op, root, level, token.as_deref())?;
+                if !page.files.is_empty() {
+                    return Ok(true);
                 }
-                Ok(false)
+                match page.next_token {
+                    Some(next) => token = Some(next),
+                    None => break,
+                }
+            }
+            if token.is_some() {
+                return Err(StoreError::Corrupt {
+                    key: None,
+                    cause: CorruptCause::UndecidedRoot,
+                });
             }
         }
+        Ok(false)
+    }
+
+    /// One page of a level folder under `root`, built without `settle`.
+    fn level_page(
+        &self,
+        op: StoreOp,
+        root: &Prefix,
+        level: Level,
+        token: Option<&str>,
+    ) -> Result<ListPage, StoreError> {
+        let now = self.now();
+        let builder = self.signer.builder(op, now)?.with_prefix(root.clone());
+        let request = match token {
+            Some(token) => builder.list_continue(now, level, token, PageLimit::MAX),
+            None => builder.list_page(now, level, None, PageLimit::MAX),
+        }
+        .map_err(|err| request_error(op, err))?;
+        let response = self.send(op, request)?;
+        classify(op, None, None, &response)?;
+        parse_list(&response, root, level).map_err(|err| err.into_store(op, None))
     }
 
     /// One LIST of one key. It builds its request without `settle`, which is waiting on it.
@@ -131,13 +179,15 @@ impl<T: Transport> Inner<T> {
     }
 }
 
-/// Whether `key` is inside a level directory (`<dir>0000/` to `<dir>0009/`).
-fn in_level_directory(key: &str, dir: &str) -> bool {
+/// Whether `key` is an LTX file in a level folder of the layout whose folders follow `dir`:
+/// Go's `IsRootLTXKey`. The name is read by the parser that reads listed keys.
+fn is_ltx_key(key: &str, dir: &str) -> bool {
     key.strip_prefix(dir)
         .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(level, _file)| {
+        .is_some_and(|(level, file)| {
             Level::ALL
                 .into_iter()
                 .any(|known| format!("{:04x}", known.get()) == level)
+                && parse_file_name(file).is_ok()
         })
 }
