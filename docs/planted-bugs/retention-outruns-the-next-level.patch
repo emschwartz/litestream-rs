@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/maintain/retain.rs b/crates/core/src/maintain/retain.rs
+--- a/crates/core/src/maintain/retain.rs
++++ b/crates/core/src/maintain/retain.rs
+@@ -533,7 +533,7 @@
+     config: &Maintenance,
+ ) -> Option<Txid> {
+     let floor = floor?;
+-    if level >= config.top() {
++    if level >= config.top() || true {
+         return Some(floor);
+     }
+     let next = Level::new(level.get().checked_add(1)?)?;
