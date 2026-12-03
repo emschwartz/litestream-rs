@@ -1,13 +1,12 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index b48fdb3b1..0457aaafa 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1690,7 +1690,7 @@ impl Actor {
-         // alone would count low. A local course's files, this process's or an earlier one's, wait
-         // in their slot until a boot moves them to level 0: the replica holds none of them.
-         let mut listed = Some(0_usize);
--        for mut pages in [StagedPages::from(None), StagedPages::slot()] {
-+        for mut pages in [StagedPages::from(None)] {
-             loop {
-                 match pages.next(env.staging).await {
-                     Ok(Some(files)) => {
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -684,7 +684,7 @@ pub async fn staged_past<S: ObjectStore>(
+     mut seen: impl FnMut(&FileInfo),
+ ) -> Option<u32> {
+     let mut count = Some(0_u32);
+-    for level in [Level::ZERO, Level::LOCAL_COURSE] {
++    for level in [Level::ZERO] {
+         let mut at = Some(ListAt::first(level));
+         while let Some(here) = at {
+             let Ok(page) = staging.list(here.level, here.after, PageLimit::MAX).await else {

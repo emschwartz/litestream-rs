@@ -1,12 +1,16 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index b48fdb3b1..aca4f593a 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1697,6 +1697,7 @@ impl Actor {
-                         let past = files
-                             .iter()
-                             .filter(|info| Some(info.key.range().min()) > confirmed)
-+                            .skip(1)
-                             .count();
-                         listed = listed.map(|count| count.saturating_add(past));
-                     }
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -691,8 +691,11 @@ pub async fn staged_past<S: ObjectStore>(
+                 count = None;
+                 break;
+             };
+-            for info in &page.files {
++            for (n, info) in page.files.iter().enumerate() {
+                 seen(info);
++                if n == 0 {
++                    continue;
++                }
+                 if Some(info.key.range().max()) > confirmed {
+                     count = count.map(|count| count.saturating_add(1));
+                 }

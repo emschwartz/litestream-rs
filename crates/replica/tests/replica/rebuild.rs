@@ -199,6 +199,61 @@ fn a_deadline_report_after_a_panic_counts_the_staged_files_past_the_replica() {
     assert_eq!(usize::try_from(staged_not_uploaded.unwrap()).unwrap(), past);
 }
 
+/// While a fresh engine waits to boot, the deadline report counts the files a local course keeps
+/// in a folder of their own in staging, and is unknown when that folder cannot be listed.
+#[test]
+fn a_deadline_report_after_a_panic_counts_the_files_a_local_course_keeps_apart() {
+    use lsr_core::{FileKey, Level, ObjectStore as _, Upload as _, WriteMode};
+    use lsr_ltx::{Timestamp, Txid, TxidRange};
+    for listable in [true, false] {
+        let site = Site::new();
+        let faulty = site.faulty();
+        faulty.panic_always.store(true, Ordering::SeqCst);
+        let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+        let (runtime, _clock) = fake();
+        let replicator = Replicator::start(
+            &site.db,
+            store,
+            StartOptions {
+                config: config(),
+                runtime: Some(runtime),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+        wait(&replicator, |h| h.counters.panics > 0);
+        let meta = config().meta_dir_for(&site.db).unwrap();
+        let staging = lsr_store_fs::FsStore::new(&meta);
+        let slot = Level::new(8).unwrap();
+        for (level, n) in [(Level::ZERO, 1), (slot, 2), (slot, 3), (slot, 4)] {
+            let key = FileKey::new(level, TxidRange::single(Txid::new(n).unwrap()));
+            lsr_replica::block_on(async {
+                let mut up = staging
+                    .begin_upload(&key, Timestamp::from_unix_millis(0), WriteMode::Replace)
+                    .await
+                    .unwrap();
+                up.write(b"x").await.unwrap();
+                up.commit().await.unwrap();
+            });
+        }
+        if !listable {
+            // A file where the folder should be: no listing of it can succeed.
+            let folder = meta.join("ltx/8");
+            std::fs::remove_dir_all(&folder).unwrap();
+            std::fs::write(&folder, b"").unwrap();
+        }
+        let stopped = ended(replicator.stop(Duration::ZERO));
+        let Some(StopOutcome::DeadlineReached(Unfinished {
+            staged_not_uploaded,
+            ..
+        })) = stopped
+        else {
+            panic!("{stopped:?}");
+        };
+        assert_eq!(staged_not_uploaded, listable.then_some(4), "{stopped:?}");
+    }
+}
+
 /// While a fresh engine waits to boot, a staging directory that cannot be listed leaves the number
 /// of staged files unknown: the count kept from before the panic does not bound what it staged.
 #[test]

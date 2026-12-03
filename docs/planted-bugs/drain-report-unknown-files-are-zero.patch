@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1734,7 +1734,7 @@ impl Actor {
-             }
-         }
-         let count = listed.or_else(|| match self.engine.course {
+@@ -1713,7 +1713,7 @@ impl Actor {
+         })
+         .await;
+         let staged_not_uploaded = listed.or_else(|| match self.engine.course {
 -            Course::Unbooted => None,
 +            Course::Unbooted => Some(0),
              Course::Local(_) | Course::Snapshot { .. } | Course::At { .. } => {

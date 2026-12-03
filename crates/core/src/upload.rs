@@ -642,15 +642,6 @@ impl StagedPages {
         }
     }
 
-    /// Every file in a local course's slot (`crate::actor`'s `local` module), from the first
-    /// page.
-    pub(crate) const fn slot() -> Self {
-        Self {
-            at: Some(ListAt::first(Level::LOCAL_COURSE)),
-            from: None,
-        }
-    }
-
     /// The next page's files at or after `from` (possibly none), or `None` past the last page.
     ///
     /// # Errors
@@ -677,6 +668,43 @@ impl StagedPages {
                 .collect(),
         ))
     }
+}
+
+/// How many staged files end past `confirmed`, the newest transaction the replica is confirmed
+/// to hold, or `None` when a listing fails. `seen` is shown every file listed, counted or not.
+///
+/// Every page is read: a long outage stages more files than one page lists, and the first page
+/// alone would count low. Both places staging keeps files are read: level 0, and the slot where
+/// a local course's files (this process's or an earlier one's) wait until a boot moves them to
+/// level 0. A file in both, left by a move that stopped part way, counts twice: high, never low.
+#[doc(hidden)]
+pub async fn staged_past<S: ObjectStore>(
+    staging: &S,
+    confirmed: Option<Txid>,
+    mut seen: impl FnMut(&FileInfo),
+) -> Option<u32> {
+    let mut count = Some(0_u32);
+    for level in [Level::ZERO, Level::LOCAL_COURSE] {
+        let mut at = Some(ListAt::first(level));
+        while let Some(here) = at {
+            let Ok(page) = staging.list(here.level, here.after, PageLimit::MAX).await else {
+                count = None;
+                break;
+            };
+            for info in &page.files {
+                seen(info);
+                if Some(info.key.range().max()) > confirmed {
+                    count = count.map(|count| count.saturating_add(1));
+                }
+            }
+            let Ok(next) = here.following(page.next) else {
+                count = None;
+                break;
+            };
+            at = next;
+        }
+    }
+    count
 }
 
 /// The first `most` staged level-0 files whose last transaction is at least `from`, oldest
