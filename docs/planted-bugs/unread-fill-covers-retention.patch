@@ -1,0 +1,17 @@
+diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
+index ae56e8304..a3af47ddc 100644
+--- a/crates/core/src/maintain/state.rs
++++ b/crates/core/src/maintain/state.rs
+@@ -119,10 +119,8 @@ impl MaintainState {
+         top: Level,
+         files: &'a [FileInfo],
+     ) -> &'a [FileInfo] {
+-        if level >= top {
+-            return files;
+-        }
+-        self.read_back.since(level, files)
++        let _ = (level, top, self);
++        files
+     }
+ 
+     /// Keeps the restore chain of `txid` from retention, or (`None`) lets the

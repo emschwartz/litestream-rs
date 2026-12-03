@@ -2737,7 +2737,8 @@ impl Actor {
         now: Timestamp,
     ) -> Option<Tick> {
         let (key, covered) = match read_back(remote, inventory).await {
-            Ok(ReadBack::Sound) => {
+            Ok(ReadBack::Sound(from)) => {
+                self.engine.maintain.state.note_read_back(from);
                 self.engine.maintain.read_back_owed = false;
                 self.engine.maintain.suspect = None;
                 return None;

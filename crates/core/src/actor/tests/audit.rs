@@ -347,6 +347,63 @@ fn the_cover_test_is_the_restore_planner() {
     assert!(!crate::maintain::restores_without(&alone, &only));
 }
 
+/// A compaction that closed a hole is written behind the newest file of its level, so the boot's
+/// read-back never reads it. Cut short by a crash, it must not be what lets retention delete the
+/// level-0 files it was built from.
+#[test]
+fn a_damaged_hole_fill_is_not_cover_for_retention_after_a_restart() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(go_like());
+    rig.settle(&mut actor, T0);
+    let one = Level::new(1).unwrap();
+    for n in 1..=3_i64 {
+        let n_tx = u8::try_from(n).unwrap().saturating_mul(2);
+        commit_and_settle(&mut rig, &mut actor, n_tx, T0 + n * 30_000);
+        commit_and_settle(&mut rig, &mut actor, n_tx + 1, T0 + n * 30_000 + 1);
+        rig.settle(&mut actor, T0 + n * 30_000 + 29_000);
+    }
+    rig.settle(&mut actor, T0 + 120_000);
+    let levels = Rig::files(&rig.remote, one);
+    assert!(levels.len() >= 3, "{levels:?}");
+    let fill = levels[1].key;
+    block_on(rig.remote.inner.delete(&[fill])).unwrap();
+    let mut filler = Actor::new(go_like());
+    rig.settle(&mut filler, T0 + 121_000);
+    let behind = *Rig::files(&rig.remote, one)
+        .iter()
+        .find(|info| info.key == fill)
+        .expect("the hole was filled");
+    assert!(Rig::files(&rig.remote, one).last().unwrap().key > fill);
+    cut(&rig, &behind);
+    let inputs = || {
+        Rig::files(&rig.remote, Level::ZERO)
+            .into_iter()
+            .filter(|info| fill.range().min() <= info.key.range().min())
+            .filter(|info| info.key.range().max() <= fill.range().max())
+            .count()
+    };
+    let held = inputs();
+    assert!(held > 0);
+    drop(filler);
+    let mut actor = Actor::new(go_like());
+    rig.settle(&mut actor, T0 + 122_000);
+    let mut deleted = Vec::new();
+    for n in 0..20_i64 {
+        rig.commit(u8::try_from(8 + n).unwrap());
+        rig.follow(&mut actor, T0 + 130_000 + n * 60_000, 60);
+        deleted = rig.remote.deleted();
+    }
+    let lost: Vec<_> = deleted
+        .iter()
+        .filter(|key| key.level() == Level::ZERO)
+        .filter(|key| {
+            fill.range().min() <= key.range().min() && key.range().max() <= fill.range().max()
+        })
+        .collect();
+    assert!(lost.is_empty(), "lost {lost:?} under damaged {fill}");
+    assert!(!deleted.is_empty(), "retention ran");
+}
+
 fn refused() -> StoreError {
     StoreError::Corrupt {
         key: None,

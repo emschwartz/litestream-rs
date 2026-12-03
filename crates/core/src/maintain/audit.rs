@@ -16,10 +16,12 @@
 //! behind a sound header and tail is not looked for here either (D272): its first
 //! whole read refuses it.
 //!
-//! Only the newest file of a level is read. An older one was either written by
-//! a commit this engine saw succeed, or was the newest at an earlier boot and
-//! read then. The newest file per level is also all the window can hold: one
-//! job runs at a time, and a level's next job starts above its newest file.
+//! Only the newest file of a level is read. An older one was the newest at an earlier boot and
+//! read then, was written by a commit an engine saw succeed, or closed a hole behind the newest
+//! file (see "Holes" in [`super`]): a crash can leave that one damaged and no read-back reads it.
+//! A listing does not tell them apart, so below the top level none of them is cover for
+//! level-0 retention ([`ReadBackFrom`]). The next level's compaction reads them whole, and its
+//! output is the cover then.
 //!
 //! One read that fails verification is evidence about the read, not the
 //! object: the actor reads the file again on a later maintenance tick and acts
@@ -43,7 +45,9 @@
 //! one, and reading every newest file whole cost about 16 GB of egress a restart at full size
 //! (the owner's decision, `docs/decisions/D272.md`, amending D6's reasoning).
 
-use lsr_ltx::{TRAILER_LEN, Trailer};
+use std::collections::BTreeMap;
+
+use lsr_ltx::{TRAILER_LEN, Trailer, Txid};
 
 use crate::fault::Fault;
 use crate::fault::role::Role;
@@ -57,11 +61,29 @@ use crate::store::ReadLen;
 /// the trailer.
 const TAIL: ReadLen = ReadLen::or_chunk(25);
 
+/// By level, the first transaction of the newest file a read-back found sound: the files of the
+/// level below it were not read. One of them can be a compaction that closed a hole, which no
+/// read-back ever sees as the newest, so they are no cover for retention (`retain`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReadBackFrom(BTreeMap<Level, Txid>);
+
+impl ReadBackFrom {
+    /// The files of `level` (ascending) that are not older than the file that was read: it, and
+    /// what was written above it since.
+    pub(super) fn since<'a>(&self, level: Level, files: &'a [FileInfo]) -> &'a [FileInfo] {
+        let Some(from) = self.0.get(&level) else {
+            return files;
+        };
+        let older = files.partition_point(|info| info.key.range().min() < *from);
+        files.get(older..).unwrap_or_default()
+    }
+}
+
 /// What the read-back found.
 #[derive(Debug)]
 pub(crate) enum ReadBack {
     /// Every newest file's header and tail are sound and name its key.
-    Sound,
+    Sound(ReadBackFrom),
     /// This file's are not.
     Rotten {
         /// The file.
@@ -109,7 +131,11 @@ pub(crate) async fn read_back<R: Role>(
             });
         }
     }
-    Ok(ReadBack::Sound)
+    Ok(ReadBack::Sound(ReadBackFrom(
+        newest_per_level(inventory)
+            .map(|info| (info.key.level(), info.key.range().min()))
+            .collect(),
+    )))
 }
 
 /// Whether `info`'s object begins with a header naming its key and ends, at the listed size,

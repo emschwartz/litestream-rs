@@ -164,3 +164,14 @@ fn an_object_shorter_than_listed_fails() {
         assert!(!ends_sound(&Replica(&store), &info).await.unwrap());
     });
 }
+/// The file a start read is cover with those written above it since, and the ones below it, which
+/// no start has read, are not. A level with no file at the start has no such limit.
+#[test]
+fn the_file_that_was_read_is_cover_and_older_ones_are_not() {
+    use crate::maintain::tests::file;
+    let files = [file(1, 1, 4, 0), file(1, 5, 8, 0), file(1, 9, 12, 0)];
+    let level = files[0].key.level();
+    let read = super::ReadBackFrom([(level, files[1].key.range().min())].into());
+    assert_eq!(read.since(level, &files), &files[1..]);
+    assert_eq!(super::ReadBackFrom::default().since(level, &files), &files);
+}
