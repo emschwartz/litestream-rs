@@ -3,6 +3,7 @@
 //! Go's compaction reads every file of the level below that starts above its destination's
 //! newest transaction and refuses the whole set when one does not start where the one
 //! before ended (`non-contiguous transaction ids in input files`, ltx `compactor.go:125`).
+//! (Go from upstream 27b5e33da on, in no release yet, goes past a hole above level 0.)
 //! A level with a hole therefore stops Go's compaction of the level above for as long as
 //! the files on both sides stay, which is what a rollback to Go met after an engine
 //! planned level 2 from a listing that had lost one of its own level-1 files

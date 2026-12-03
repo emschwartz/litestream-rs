@@ -318,7 +318,7 @@ compat-live +names:
 compat-releases: (compat-live "releases")
 
 # Every upstream release tag is in the compat table, and the releases said to read the wal-index's
-# committed end are the ones that do (fetches the clone's tags first).
+# committed end, or to compact past a hole, are the ones that do (fetches the clone's tags first).
 compat-tags:
     ./scripts/fetch-upstream.sh
     cargo nextest run -p lsr-compat --run-ignored all --locked -E 'test(/^releases::/)'

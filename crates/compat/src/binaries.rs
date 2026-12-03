@@ -96,6 +96,16 @@ pub const FIRST_WAL_INDEX_END_PATCH: u32 = 19;
 /// "fix(db): do not replicate WAL frames past the wal-index mxFrame (#1581)", 2026-11-19.
 pub const WAL_INDEX_END_COMMIT: &str = "bcd69ae";
 
+/// The first release tag whose compaction goes past a hole above level 0 (upstream
+/// [`HOLE_PASSED_COMMIT`], #1673): the one after v0.5.19, which lacks it. No release holds it
+/// yet; `hole_passing_follows_the_clone` in `tests/compat/releases.rs` checks each one that is
+/// added to [`KNOWN_RELEASES`].
+pub const FIRST_HOLE_PASSED_PATCH: u32 = 20;
+
+/// The upstream commit that made Go's compaction take the files before a hole and go on:
+/// "fix(compaction): compact up to a TXID gap above L0 (#1673)", 2026-12-03.
+pub const HOLE_PASSED_COMMIT: &str = "27b5e33da";
+
 /// A Go build the live tests run: its binary name (a tag, a short commit or `main`) and
 /// the page encoding derived from it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -172,6 +182,25 @@ impl GoBuild {
     /// loudly on the bug but never pass by an exception it should not get.
     pub fn reads_wal_index_end(&self) -> bool {
         release_patch(&self.name).is_none_or(|n| n >= FIRST_WAL_INDEX_END_PATCH)
+    }
+
+    /// Whether this build's compaction goes past a hole above level 0: it compacts the files
+    /// before the hole, warns, and starts after the hole at its next run
+    /// ([`HOLE_PASSED_COMMIT`]). Earlier builds refuse the whole set at every tick.
+    ///
+    /// The pinned commit does not hold it. Any other commit and `main` count as holding it, so
+    /// a commit older than it fails loudly.
+    pub fn compacts_past_a_hole(&self) -> bool {
+        match GoVersion::parse(&self.name) {
+            Some(
+                GoVersion::V0_5_0
+                | GoVersion::V0_5_15
+                | GoVersion::V0_5_16
+                | GoVersion::V0_5_18
+                | GoVersion::Head,
+            ) => false,
+            None => release_patch(&self.name).is_none_or(|n| n >= FIRST_HOLE_PASSED_PATCH),
+        }
     }
 
     /// Where the built VFS extension lives; an error naming the build script when absent.
@@ -467,6 +496,21 @@ mod tests {
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).reads_wal_index_end(), fixed, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_builds_with_the_upstream_fix_compact_past_a_hole() {
+        for (name, passes) in [
+            ("v0.5.16", false),
+            ("v0.5.17", false),
+            ("v0.5.18", false),
+            ("v0.5.19", false),
+            ("v0.5.20", true),
+            ("d642746", false),
+            ("main", true),
+        ] {
+            assert_eq!(GoBuild::new(name).compacts_past_a_hole(), passes, "{name}");
         }
     }
 
