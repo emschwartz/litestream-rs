@@ -62,7 +62,7 @@ fn a_staged_snapshot_of_a_rewound_database_survives_a_restart() {
 /// an empty WAL, and the next commit writes a new WAL header whose salts
 /// SQLite draws at random. The running engine, pinned on read mark 0 at the
 /// first frame, follows it: nothing committed can have gone with a
-/// generation that held no frame (seed 0xf4846, shrunk).
+/// generation that held no frame.
 #[test]
 fn a_new_wal_header_over_an_empty_pinned_generation_is_followed() {
     let commit = || Op::Commit {
@@ -74,8 +74,17 @@ fn a_new_wal_header_over_an_empty_pinned_generation_is_followed() {
     ops.push(commit());
     ops.extend(std::iter::repeat_n(Op::Tick, 4));
     ops.push(Op::Restore);
-    if let Err(failure) = run_ops(Seed::new(1), &ops, &Opts::default()) {
-        panic!("{failure}");
+    // The power loss has to keep the WAL header and lose its frames. The block crash law does
+    // that in about half the seeds, so several run.
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        ..Opts::default()
+    };
+    for n in 1..=16 {
+        if let Err(failure) = run_ops(Seed::new(n), &ops, &opts) {
+            panic!("seed {n}: {failure}");
+        }
     }
 }
 
