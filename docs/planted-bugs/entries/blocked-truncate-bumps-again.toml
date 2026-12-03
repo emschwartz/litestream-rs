@@ -1,0 +1,6 @@
+# A blocked TRUNCATE writes the engine's frame though nothing followed the last one: each attempt is new work for the next (docs/decisions/D391.md).
+name = "blocked-truncate-bumps-again"
+fix = "claude/busy-truncate"
+package = "lsr-sim"
+tests = ["a_reader_held_past_the_threshold_costs_an_idle_database_nothing"]
+unaided = 50

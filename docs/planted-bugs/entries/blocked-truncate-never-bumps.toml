@@ -1,0 +1,6 @@
+# A blocked TRUNCATE writes no frame though the application committed: the counter that tells an older copy stops while a reader stays (docs/decisions/D391.md).
+name = "blocked-truncate-never-bumps"
+fix = "claude/busy-truncate"
+package = "lsr-core"
+tests = ["a_blocked_truncate_after_a_commit_still_moves_the_counter"]
+unaided_miss = "Needs an older copy of the database taken while a reader blocks TRUNCATE and the application commits, then a start with no working folder; the swarm does not draw that."

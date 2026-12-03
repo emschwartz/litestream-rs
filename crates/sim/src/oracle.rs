@@ -68,6 +68,8 @@ pub enum Bound {
     UploadBuffer,
     /// Ticks the engine took to drain its queue.
     DrainTicks,
+    /// Times a drain was asked again after its deadline.
+    DrainsAskedAgain,
     /// Attempts a commit took to reach the replica under a rate of failing requests.
     DrainAttempts,
     /// Attempts in which every request was answered, that left the commit off the replica.
@@ -119,6 +121,7 @@ impl fmt::Display for Bound {
             Self::ListCalls => "listing calls",
             Self::UploadBuffer => "upload buffer",
             Self::DrainTicks => "ticks to drain",
+            Self::DrainsAskedAgain => "drains asked again",
             Self::DrainAttempts => "attempts to drain",
             Self::CleanAttemptsUnpublished => {
                 "attempts with every request answered that did not publish"

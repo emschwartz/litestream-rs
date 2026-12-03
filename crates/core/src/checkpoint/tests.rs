@@ -62,7 +62,10 @@ fn state_of(kind: u8, last: i64) -> CheckpointState {
             expect_bump: true,
         },
         2 => CheckpointState::Pending { last: ts(last) },
-        _ => CheckpointState::PassiveFailedAtTruncate { last: ts(last) },
+        _ => CheckpointState::PassiveFailedAtTruncate {
+            last: ts(last),
+            blocked: None,
+        },
     }
 }
 
@@ -170,7 +173,10 @@ fn a_capped_step_only_triggers_the_truncate_threshold() {
 #[test]
 fn a_failed_passive_at_the_threshold_goes_to_truncate() {
     let c = cfg(None, 0, 10);
-    let failed = CheckpointState::PassiveFailedAtTruncate { last: ts(0) };
+    let failed = CheckpointState::PassiveFailedAtTruncate {
+        last: ts(0),
+        blocked: None,
+    };
     assert_eq!(decide(&failed, &obs(1, 10, true), &c), Decision::Truncate);
 }
 
@@ -187,7 +193,10 @@ fn the_passive_before_a_truncate_hands_back_now() {
     );
     assert_eq!(
         state,
-        CheckpointState::PassiveFailedAtTruncate { last: ts(50) }
+        CheckpointState::PassiveFailedAtTruncate {
+            last: ts(50),
+            blocked: None
+        }
     );
     assert_eq!(next, Next::Now);
 }
@@ -196,7 +205,10 @@ fn the_passive_before_a_truncate_hands_back_now() {
 fn a_truncate_that_could_not_restart_waits_an_interval() {
     let c = cfg(Some(1000), 0, 10);
     let (state, next) = after_checkpoint(
-        CheckpointState::PassiveFailedAtTruncate { last: ts(0) },
+        CheckpointState::PassiveFailedAtTruncate {
+            last: ts(0),
+            blocked: None,
+        },
         Decision::Truncate,
         &CheckpointOutcome::Busy,
         &obs(50, 10, true),
@@ -204,7 +216,10 @@ fn a_truncate_that_could_not_restart_waits_an_interval() {
     );
     assert_eq!(
         state,
-        CheckpointState::PassiveFailedAtTruncate { last: ts(50) }
+        CheckpointState::PassiveFailedAtTruncate {
+            last: ts(50),
+            blocked: None
+        }
     );
     assert_eq!(next, Next::At(ts(1050)));
 }
@@ -213,7 +228,10 @@ fn a_truncate_that_could_not_restart_waits_an_interval() {
 fn the_failed_state_relaxes_below_the_threshold() {
     let c = cfg(Some(10), 0, 100);
     let state = after_sync(
-        CheckpointState::PassiveFailedAtTruncate { last: ts(3) },
+        CheckpointState::PassiveFailedAtTruncate {
+            last: ts(3),
+            blocked: None,
+        },
         2,
         4,
         &c,
@@ -224,7 +242,10 @@ fn the_failed_state_relaxes_below_the_threshold() {
 #[test]
 fn the_failed_state_stays_at_the_threshold() {
     let c = cfg(Some(10), 0, 100);
-    let failed = CheckpointState::PassiveFailedAtTruncate { last: ts(3) };
+    let failed = CheckpointState::PassiveFailedAtTruncate {
+        last: ts(3),
+        blocked: None,
+    };
     assert_eq!(after_sync(failed, 2, 100, &c), failed);
     assert_eq!(after_sync(failed, 2, 250, &c), failed);
 }
@@ -413,6 +434,7 @@ impl Rig {
             &self.store,
             cfg,
             &CheckpointConfig::default(),
+            None,
             &crate::env::FakeClock::new(ts(5000)),
         ))
     }
@@ -523,6 +545,7 @@ fn a_seal_that_changes_no_page_is_reported_quiet() {
         &rig.store,
         &SyncConfig::default(),
         &CheckpointConfig::default(),
+        None,
         &crate::env::FakeClock::new(ts(5000)),
     ))
     .unwrap();
@@ -659,7 +682,11 @@ fn a_truncate_behind_the_engines_own_mark_is_busy() {
     rig.commit(&[3]);
     rig.ck.script(script(false, CheckpointEffect::Nothing));
     let done = rig.run(proof, CheckpointMode::Truncate).unwrap();
-    assert_eq!(done.outcome, CheckpointOutcome::Busy);
+    assert!(
+        matches!(done.outcome, CheckpointOutcome::Blocked { bumped: Some(_) }),
+        "{:?}",
+        done.outcome
+    );
     assert_eq!(rig.wal.restarts(), 0);
 }
 
@@ -943,7 +970,10 @@ fn an_overtaken_passive_is_finished_and_expects_no_bump_frame() {
             &c
         ),
         (
-            CheckpointState::PassiveFailedAtTruncate { last: ts(50) },
+            CheckpointState::PassiveFailedAtTruncate {
+                last: ts(50),
+                blocked: None
+            },
             Next::Now
         )
     );
@@ -961,7 +991,10 @@ fn an_overtaken_passive_is_finished_and_expects_no_bump_frame() {
     assert_eq!(
         after_checkpoint(pending, Decision::Truncate, &overtaken, &o, &c),
         (
-            CheckpointState::PassiveFailedAtTruncate { last: ts(50) },
+            CheckpointState::PassiveFailedAtTruncate {
+                last: ts(50),
+                blocked: None
+            },
             Next::At(ts(1050))
         )
     );
@@ -1067,7 +1100,12 @@ fn a_checkpoint_returns_a_proof_only_after_a_step_through_the_end() {
     );
     assert_eq!(
         run(Some(CheckpointEffect::Nothing), CheckpointMode::Truncate),
-        (CheckpointOutcome::Busy, true)
+        (
+            CheckpointOutcome::Blocked {
+                bumped: Some(lsr_ltx::Txid::new(3).unwrap())
+            },
+            true
+        )
     );
 }
 
@@ -1163,6 +1201,7 @@ fn run_on(
         &rig.store,
         &SyncConfig::default(),
         policy,
+        None,
         &crate::env::FakeClock::new(ts(5000)),
     ))
 }

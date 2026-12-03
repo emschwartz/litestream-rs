@@ -328,6 +328,7 @@ impl<B: Backend> Stepper<B> {
             &self.staging,
             &SyncConfig::default(),
             &lsr_core::CheckpointConfig::default(),
+            None,
             &lsr_core::FakeClock::new(Timestamp::from_unix_millis(self.now)),
         ))
         .map_err(|failed| RigError::Store(format!("{failed:?}")))?;

@@ -69,8 +69,9 @@ pub use app::{
     AppCheckpoint, AppCheckpointObserver, AppCheckpoints, SQLITE_AUTOCHECKPOINT, Watch, observe,
 };
 pub use checkpoint::{
-    CheckpointConfig, CheckpointFailed, CheckpointOutcome, CheckpointState, CheckpointTrigger,
-    Checkpointed, Decision, LOCK_BUSY_WAIT, Observed, Staged, checkpoint, decide, lock_busy_wait,
+    Blocked, CheckpointConfig, CheckpointFailed, CheckpointOutcome, CheckpointState,
+    CheckpointTrigger, Checkpointed, Decision, LOCK_BUSY_WAIT, Observed, Staged, checkpoint,
+    decide, lock_busy_wait,
 };
 #[cfg(feature = "testing")]
 #[doc(hidden)]

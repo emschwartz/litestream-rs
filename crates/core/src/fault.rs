@@ -568,7 +568,7 @@ pub enum Stall {
     LocalFsyncFailed,
     /// [`Fault::SqliteBusy`].
     SqliteBusy,
-    /// [`Fault::ReadersHeld`].
+    /// [`Fault::ReadersHeld`], or TRUNCATE checkpoints that SQLite ran and reported blocked.
     ReadersHeld,
     /// [`Fault::WalMoved`].
     WalMoved,
