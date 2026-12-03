@@ -26,7 +26,7 @@
 //! checkpoints PASSIVE after a sync that leaves the minimum of synced frames, so the next commit
 //! restarts the WAL from its start. Once a commit has reached the replica, the WAL holds at most
 //! the minimum, one commit's frames and the engine's own bump frame. Nor does either engine
-//! checkpoint while a snapshot is part-way (Go's `chkMu`, `db.go:2629-2938`): each commit made then
+//! checkpoint while a snapshot is part-way (Go's `chkMu`, `db.go:2629-2638`): each commit made then
 //! may add its own frames, and the first one after it may still find them. An engine that stops
 //! checkpointing after a sync lets the WAL grow until the interval or the truncate threshold.
 //!
