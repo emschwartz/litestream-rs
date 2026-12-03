@@ -788,9 +788,13 @@ impl Actor {
     /// the position is unknown or in another generation.
     #[must_use]
     pub fn unsynced_bytes(&self, committed: CommittedRead) -> u64 {
+        Self::bytes_past(self.position(), committed)
+    }
+
+    fn bytes_past(position: Option<Position>, committed: CommittedRead) -> u64 {
         let end = committed.end();
         let total = end.offset().get();
-        match self.position() {
+        match position {
             Some(position) if position.cursor().salts() == end.salts() => {
                 total.saturating_sub(position.synced().offset().get())
             }
@@ -1681,11 +1685,12 @@ impl Actor {
         &self,
         env: &mut Env<'_, W, P, C, L, R>,
     ) -> Unfinished {
-        let unsynced_wal_bytes = match env.wal.committed() {
-            Ok(committed) => self.unsynced_bytes(committed),
-            Err(_) => env.wal.len().ok().flatten().map_or(0, WalFileLen::bytes),
-        };
         let confirmed = self.engine.upload.confirmed();
+        // The position holds only while its file does: the replica's, or one the listing shows.
+        // A staged file can be gone (deleted from outside, or by a drop of staged files that
+        // failed part-way) while the engine still has its position.
+        let synced = self.position();
+        let mut held = synced.is_none_or(|position| Some(position.txid()) <= confirmed);
         // Every page: a long outage stages more files than one page lists, and the first page
         // alone would count low. A local course's files, this process's or an earlier one's, wait
         // in their slot until a boot moves them to level 0: the replica holds none of them.
@@ -1694,6 +1699,9 @@ impl Actor {
             loop {
                 match pages.next(env.staging).await {
                     Ok(Some(files)) => {
+                        held |= files.iter().any(|info| {
+                            synced.as_ref().map(Position::txid) == Some(info.key.range().max())
+                        });
                         let past = files
                             .iter()
                             .filter(|info| Some(info.key.range().min()) > confirmed)
@@ -1715,6 +1723,10 @@ impl Actor {
                 let confirmed = confirmed.map_or(0, Txid::get);
                 usize::try_from(staged.saturating_sub(confirmed)).unwrap_or(usize::MAX)
             }
+        };
+        let unsynced_wal_bytes = match env.wal.committed() {
+            Ok(committed) => Self::bytes_past(synced.filter(|_| held), committed),
+            Err(_) => env.wal.len().ok().flatten().map_or(0, WalFileLen::bytes),
         };
         Unfinished {
             unsynced_wal_bytes,

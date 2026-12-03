@@ -1597,6 +1597,74 @@ fn a_zero_deadline_after_a_restart_counts_the_whole_new_generation() {
     );
 }
 
+/// A staged file that is gone holds nothing. The deadline then counts every committed byte of the
+/// WAL, though the engine staged them all and still has that position. When staging cannot be
+/// listed, nothing says the file is there, and the count is the same.
+#[test]
+fn a_deadline_after_the_newest_staged_file_is_gone_counts_the_whole_wal() {
+    for (unlisted, files) in [(false, 0), (true, 1)] {
+        let (mut rig, mut actor) = caught_up();
+        for _ in 0..20 {
+            rig.remote
+                .inner
+                .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
+        }
+        rig.commit(2);
+        rig.settle(&mut actor, T0 + 1);
+        let newest = FileKey::staged(actor.staged().unwrap());
+        assert_eq!(newest.range().max().get(), 2);
+        let committed = rig.wal.committed_end().offset().get();
+        block_on(rig.staging.inner.delete(&[newest])).unwrap();
+        if unlisted {
+            rig.staging
+                .inner
+                .inject_failure(StoreOp::List, transient(StoreOp::List));
+        }
+        actor.begin_shutdown(ts(T0 + 10));
+        assert_eq!(
+            rig.tick(&mut actor, T0 + 10),
+            Tick::DeadlineReached(Unfinished {
+                unsynced_wal_bytes: committed,
+                staged_not_uploaded: files,
+            }),
+            "unlisted: {unlisted}"
+        );
+    }
+}
+
+/// An older staged file does not stand for the newest one: with the newest gone, the deadline
+/// counts every committed byte of the WAL, and with both there it counts none.
+#[test]
+fn an_older_staged_file_does_not_hold_the_newest_ones_bytes() {
+    for gone in [false, true] {
+        let (mut rig, mut actor) = caught_up();
+        for _ in 0..40 {
+            rig.remote
+                .inner
+                .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
+        }
+        for n in 2..=3 {
+            rig.commit(n);
+            rig.settle(&mut actor, T0 + i64::from(n));
+        }
+        let newest = FileKey::staged(actor.staged().unwrap());
+        assert_eq!(newest.range().max().get(), 3);
+        let committed = rig.wal.committed_end().offset().get();
+        if gone {
+            block_on(rig.staging.inner.delete(&[newest])).unwrap();
+        }
+        actor.begin_shutdown(ts(T0 + 10));
+        assert_eq!(
+            rig.tick(&mut actor, T0 + 10),
+            Tick::DeadlineReached(Unfinished {
+                unsynced_wal_bytes: if gone { committed } else { 0 },
+                staged_not_uploaded: if gone { 1 } else { 2 },
+            }),
+            "gone: {gone}"
+        );
+    }
+}
+
 /// A second shutdown can shorten a drain and never lengthen it.
 #[test]
 fn a_second_shutdown_keeps_the_earlier_deadline() {

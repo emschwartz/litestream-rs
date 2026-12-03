@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 use lsr_core::{Did, Event, MaintainedEvent, StoreError, StoreOp};
+use lsr_sim::generate::MetaOp;
 use lsr_sim::remote::Parts;
 use lsr_sim::run::{CutDrain, Seen, run_ops};
 use lsr_sim::{
@@ -373,6 +374,48 @@ fn a_stop_while_the_replica_cannot_be_listed_counts_the_files_kept_apart() {
     let reported = u64::from(cut.reported.staged_not_uploaded);
     assert!(
         (cut.staged..=cut.staged.saturating_add(1)).contains(&reported),
+        "{cut:?}"
+    );
+}
+
+/// The engine drops staged files it cannot send, newest first, and a failed listing ends the drop
+/// after the newest is gone. The engine still has that file's position when the stop comes. The
+/// stop counts the WAL the file held: no file holds it now.
+#[test]
+fn a_stop_after_a_drop_of_staged_files_ended_part_way_counts_the_wal_they_held() {
+    let list_fails = |ahead, kind| Op::StoreFault {
+        target: Target::Staging,
+        op: StoreOp::List,
+        ahead,
+        shape: FaultShape::Error(StoreError::Transient {
+            op: StoreOp::List,
+            kind,
+        }),
+    };
+    let ops = [
+        Op::CommitInTick { pages: 0 },
+        Op::Tick,
+        Op::Tick,
+        list_fails(0, std::io::ErrorKind::Other),
+        commit(1),
+        list_fails(2, std::io::ErrorKind::ConnectionReset),
+        Op::Tick,
+        Op::Meta(MetaOp::DeleteAll),
+        Op::RequestSnapshot,
+        Op::Shutdown,
+    ];
+    let opts = Opts {
+        slice_bytes: None,
+        ..opts()
+    };
+    let report = run(&ops, &opts);
+    let [cut] = report.cut_drains[..] else {
+        panic!("{:?}", report.cut_drains);
+    };
+    assert_eq!(report.reach.get("drain_report.judged"), 1);
+    assert!(cut.unstaged && cut.in_wal && cut.staged == 0, "{cut:?}");
+    assert!(
+        cut.unstaged_bytes > 0 && cut.reported.unsynced_wal_bytes >= cut.unstaged_bytes,
         "{cut:?}"
     );
 }
