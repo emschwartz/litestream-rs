@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -2469,7 +2469,7 @@ impl Actor {
+             // store answered, so earlier failures say nothing about when to ask it again
+             // (`docs/decisions/D394.md`).
+             if self.kept.create_only.upload_refused(now) {
+-                return self.fault(Waiter::AtOnce(Task::Upload), failed.fault, now);
++                return self.fault(Task::Upload, failed.fault, now);
+             }
+         }
+         self.fault(Task::Upload, failed.fault, now)

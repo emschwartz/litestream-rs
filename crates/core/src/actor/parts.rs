@@ -103,6 +103,51 @@ impl TaskRestorePoint {
     }
 }
 
+/// What the store said of create-only writes. It only moves forward, and only this type moves
+/// it, so the one upload retried at once is never owed again (`docs/decisions/D394.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CreateOnly {
+    /// Not refused: writes are create-only.
+    Asked,
+    /// A compaction output was refused; an upload begun before that may still be.
+    OutputRefused {
+        /// When.
+        since: Timestamp,
+    },
+    /// An upload was refused: its retry at once is spent.
+    UploadRefused {
+        /// When the first write of either kind was refused.
+        since: Timestamp,
+    },
+}
+
+impl CreateOnly {
+    /// Since when writes replace; `None` while they are create-only.
+    pub(super) const fn refused_since(self) -> Option<Timestamp> {
+        match self {
+            Self::Asked => None,
+            Self::OutputRefused { since } | Self::UploadRefused { since } => Some(since),
+        }
+    }
+
+    /// A compaction output was refused at `now`; since when writes replace.
+    pub(super) fn output_refused(&mut self, now: Timestamp) -> Timestamp {
+        let since = self.refused_since().unwrap_or(now);
+        if *self == Self::Asked {
+            *self = Self::OutputRefused { since };
+        }
+        since
+    }
+
+    /// An upload was refused at `now`: whether it is the first, which is tried again at once.
+    pub(super) fn upload_refused(&mut self, now: Timestamp) -> bool {
+        let first = !matches!(self, Self::UploadRefused { .. });
+        let since = self.refused_since().unwrap_or(now);
+        *self = Self::UploadRefused { since };
+        first
+    }
+}
+
 /// What a rebuild keeps: the configuration, what was asked of the actor, and
 /// what it reports. None of it is a belief about the WAL or the replica.
 #[derive(Debug)]
@@ -128,9 +173,9 @@ pub(super) struct Kept {
     /// are deleted only when a read on a later tick fails too. Kept across
     /// boots, since boot's sweep is one of the readers.
     pub(super) suspect_staged: Option<FileKey>,
-    /// Since when level-0 uploads replace, because the store cannot make create-only writes:
-    /// `None` (create-only) until the store says so, then for the rest of the process (D79).
-    pub(super) unguarded: Option<Timestamp>,
+    /// Whether the store refused a create-only write, for the rest of the process once it did
+    /// (D79).
+    pub(super) create_only: CreateOnly,
     /// Snapshots staged since the actor began, per cause: a report.
     pub(super) snapshots: SnapshotCounts,
     /// What the sync steps and checkpoints did since the actor began: a report.
@@ -209,7 +254,7 @@ impl Kept {
             snapshot_asked: false,
             app: AppCheckpointObserver::default(),
             suspect_staged: None,
-            unguarded: None,
+            create_only: CreateOnly::Asked,
             snapshots: SnapshotCounts::default(),
             work: WorkCounts::default(),
             final_snapshot: FinalSnapshot::NotAsked,
@@ -249,7 +294,7 @@ impl Kept {
             snapshot_asked,
             app: _,
             suspect_staged,
-            unguarded,
+            create_only,
             snapshots,
             work,
             final_snapshot,
@@ -284,7 +329,7 @@ impl Kept {
             suspect_staged: *suspect_staged,
             // The store does not learn conditional writes from a rebuild: only a new process
             // asks it again.
-            unguarded: *unguarded,
+            create_only: *create_only,
             snapshots: *snapshots,
             work: *work,
             final_snapshot: *final_snapshot,

@@ -1,0 +1,11 @@
+# Every refused upload is tried again at once, so a store that refuses every write is asked
+# without a pause (docs/decisions/D394.md).
+name = "refused-upload-always-tried-at-once"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "actor::tests::create_only::a_store_that_refuses_forever_is_tried_at_once_only_once",
+    "actor::tests::create_only::a_success_does_not_earn_another_retry_at_once",
+    "actor::tests::create_only::a_rebuild_does_not_earn_another_retry_at_once",
+]
+unaided_miss = "The simulator's store refuses only create-only writes, and the engine makes none after the first refusal."

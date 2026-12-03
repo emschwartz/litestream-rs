@@ -65,7 +65,7 @@ pub(super) const fn carries_commits(task: Task) -> bool {
 impl Actor {
     /// Notes a failure for the clock, and for the refusal at boot.
     pub(super) fn lag_failed(&mut self, waiter: Waiter, fault: Option<Fault>, now: Timestamp) {
-        let Waiter::Task(task) = waiter else {
+        let (Waiter::Task(task) | Waiter::AtOnce(task)) = waiter else {
             return;
         };
         if !carries_commits(task) {

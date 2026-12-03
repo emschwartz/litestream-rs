@@ -466,6 +466,8 @@ pub struct Actor {
 enum Waiter {
     /// The task counts the failures and keeps the wait.
     Task(Task),
+    /// The task runs again at once, and its count of failures stays as it was.
+    AtOnce(Task),
     /// Kept elsewhere (a maintenance level's backoff); this is when it ends.
     Kept(Timestamp),
 }
@@ -1091,7 +1093,7 @@ impl Actor {
     fn hold(&mut self, waiter: Waiter, now: Timestamp) -> Timestamp {
         match waiter {
             Waiter::Kept(until) => until,
-            Waiter::Task(task) => {
+            Waiter::Task(task) | Waiter::AtOnce(task) => {
                 let until = now.saturating_add(self.kept.cfg.retry_interval);
                 self.kept.tasks.get_mut(task).hold(until);
                 until
@@ -1116,6 +1118,10 @@ impl Actor {
     fn wait(&mut self, waiter: Waiter, backoff: Backoff, now: Timestamp) -> Timestamp {
         match waiter {
             Waiter::Kept(until) => until,
+            Waiter::AtOnce(task) => {
+                self.kept.tasks.get_mut(task).probe();
+                now
+            }
             Waiter::Task(task) => {
                 let interval = self.kept.cfg.retry_interval;
                 self.kept.tasks.get_mut(task).fail(|attempt| {
@@ -1177,7 +1183,7 @@ impl Actor {
             }
         };
         let task = match waiter {
-            Waiter::Task(task) => task,
+            Waiter::Task(task) | Waiter::AtOnce(task) => task,
             Waiter::Kept(_) => Task::Maintenance,
         };
         let until = self.wait(waiter, backoff, now);
@@ -2421,7 +2427,7 @@ impl Actor {
     fn upload_succeeded(&mut self) {
         let upload = self.kept.tasks.get_mut(Task::Upload);
         upload.succeed();
-        if let Some(since) = self.kept.unguarded {
+        if let Some(since) = self.kept.create_only.refused_since() {
             upload.stand(DegradedCause::ConditionalWritesUnsupported, since);
         }
     }
@@ -2429,7 +2435,7 @@ impl Actor {
     /// How level-0 uploads and compaction outputs write: create-only until the store said it
     /// cannot (D79).
     const fn guard(&self) -> WriteMode {
-        match self.kept.unguarded {
+        match self.kept.create_only.refused_since() {
             Some(_) => WriteMode::Replace,
             None => WriteMode::New,
         }
@@ -2459,8 +2465,12 @@ impl Actor {
         }
         if failed.fault == Fault::CreateOnlyUnsupported {
             // Raised before any replacing write: `fault` degrades the upload task (or stops),
-            // and only the next put replaces (D79).
-            self.kept.unguarded = self.kept.unguarded.or(Some(now));
+            // and only the next put replaces (D79). That put is the first retry, at once: the
+            // store answered, so earlier failures say nothing about when to ask it again
+            // (`docs/decisions/D394.md`).
+            if self.kept.create_only.upload_refused(now) {
+                return self.fault(Waiter::AtOnce(Task::Upload), failed.fault, now);
+            }
         }
         self.fault(Task::Upload, failed.fault, now)
     }
@@ -2833,7 +2843,7 @@ impl Actor {
             // Nothing was published. The fault degrades the task (or stops), and from here
             // on outputs and level-0 uploads replace, as after a refused upload (D79), so the
             // upload task says so now, not after its first replacing write.
-            let since = *self.kept.unguarded.get_or_insert(now);
+            let since = self.kept.create_only.output_refused(now);
             self.kept
                 .tasks
                 .get_mut(Task::Upload)

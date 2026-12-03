@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor/parts.rs b/crates/core/src/actor/parts.rs
+--- a/crates/core/src/actor/parts.rs
++++ b/crates/core/src/actor/parts.rs
+@@ -144,7 +144,7 @@ impl CreateOnly {
+         let first = !matches!(self, Self::UploadRefused { .. });
+         let since = self.refused_since().unwrap_or(now);
+         *self = Self::UploadRefused { since };
+-        first
++        first || since <= now
+     }
+ }
+ 
