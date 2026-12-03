@@ -25,7 +25,9 @@
 //! The WAL stays small through the tail ([`wal_bound`]): with no reader holding a snapshot, Go
 //! checkpoints PASSIVE after a sync that leaves the minimum of synced frames, so the next commit
 //! restarts the WAL from its start. Once a commit has reached the replica, the WAL holds at most
-//! the minimum, one commit's frames and the engine's own bump frame. An engine that stops
+//! the minimum, one commit's frames and the engine's own bump frame. Nor does either engine
+//! checkpoint while a snapshot is part-way (Go's `chkMu`, `db.go:2629-2938`): each commit made then
+//! may add its own frames, and the first one after it may still find them. An engine that stops
 //! checkpointing after a sync lets the WAL grow until the interval or the truncate threshold.
 //!
 //! [`Opts::cost`]: crate::Opts::cost
@@ -100,6 +102,32 @@ pub fn wal_bound() -> u32 {
     super::PASSIVE_PAGES
         .saturating_add(u32::from(TAIL_COMMIT_PAGES))
         .saturating_add(1)
+}
+
+/// The frames past [`wal_bound`] the WAL may hold because commits were made while a snapshot was
+/// part-way, when neither engine checkpoints (module doc).
+#[derive(Debug, Default)]
+struct UnderSnapshot(u32);
+
+impl UnderSnapshot {
+    /// A commit reached the replica; `snapshot` says whether one was part-way meanwhile.
+    fn commit(&mut self, snapshot: bool) {
+        if snapshot {
+            self.0 = self.0.saturating_add(u32::from(TAIL_COMMIT_PAGES));
+        }
+    }
+
+    fn bound(&self) -> u32 {
+        wal_bound().saturating_add(self.0)
+    }
+
+    /// The commit was judged. With no snapshot part-way its sync checkpointed, so the next commit
+    /// restarts the WAL and the allowance ends.
+    fn judged(&mut self, snapshot: bool) {
+        if !snapshot {
+            self.0 = 0;
+        }
+    }
 }
 
 /// Ticks (one simulated second each) one of the tail's commits may take to reach the replica
@@ -543,6 +571,7 @@ impl Runner {
         // answered with an error waits out its backoff after the commit it belonged to reached
         // the replica, and holds the next commit's file for the rest of it.
         let mut held = Timestamp::from_unix_millis(0);
+        let mut under_snapshot = UnderSnapshot::default();
         for _ in 0..count {
             let frontier = self.replica_frontier();
             let mut before = Before::new(frontier, self.staged_digests());
@@ -553,6 +582,7 @@ impl Runner {
             let mut pace = Pace::new(frontier, window_start(held, None, self.now()));
             let mut excused = false;
             let mut reached = false;
+            let mut snapshot = self.w.remote_recorder.snapshot_open();
             // The engine's own attempts at the commit.
             let mut attempts = 0_u32;
             // The upload a clean attempt left open for its parts' answers: the attempt goes on.
@@ -579,6 +609,7 @@ impl Runner {
                 let faults0 = self.faults_fired_under(rule);
                 let opened = self.w.remote_recorder.next_open();
                 let (step, stats) = self.step(None)?;
+                snapshot |= self.w.remote_recorder.snapshot_open();
                 if matches!(rule, Rule::Permanent(_)) {
                     self.note_permanent();
                 }
@@ -640,16 +671,22 @@ impl Runner {
                     // that arrived is not its own: the bound is for a healthy WAL.
                     let readers_held =
                         matches!(rule, Rule::Permanent(imposed) if imposed.readers_held);
+                    under_snapshot.commit(snapshot);
                     if excused || backlog || !self.readers.is_empty() || readers_held || recovering
                     {
                         self.report.reach.bump("wal_bound.excused");
                     } else {
                         self.report.reach.bump("wal_bound.judged");
+                        let frames = self.w.sqlite.mx_frame();
+                        if frames > wal_bound() {
+                            self.report.reach.bump("wal_bound.under_snapshot");
+                        }
                         within(
                             Bound::WalFrames,
-                            u64::from(self.w.sqlite.mx_frame()),
-                            u64::from(wal_bound()),
+                            u64::from(frames),
+                            u64::from(under_snapshot.bound()),
                         )?;
+                        under_snapshot.judged(snapshot);
                     }
                     break;
                 }
@@ -811,6 +848,23 @@ mod tests {
 
     fn staged(txid: u64) -> FileKey {
         FileKey::staged(Txid::new(txid).unwrap())
+    }
+
+    /// Six commits of two frames under one snapshot may add twelve frames to the WAL and no more.
+    /// The first commit after the snapshot may still find them; the one after that may not.
+    #[test]
+    fn the_wal_may_grow_by_each_commit_under_a_snapshot_and_shrinks_after_it() {
+        let mut under = UnderSnapshot::default();
+        for commits in 1..=6 {
+            under.commit(true);
+            assert_eq!(under.bound(), wal_bound() + 2 * commits);
+            under.judged(true);
+        }
+        under.commit(false);
+        assert_eq!(under.bound(), wal_bound() + 12);
+        under.judged(false);
+        under.commit(false);
+        assert_eq!(under.bound(), wal_bound());
     }
 
     /// A staged file that is held nowhere now, past the replica's newest id, was deleted without

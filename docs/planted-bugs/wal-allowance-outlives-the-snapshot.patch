@@ -1,0 +1,13 @@
+--- a/crates/sim/src/run/tail.rs
++++ b/crates/sim/src/run/tail.rs
+@@ -124,9 +124,7 @@
+     /// The commit was judged. With no snapshot part-way its sync checkpointed, so the next commit
+     /// restarts the WAL and the allowance ends.
+     fn judged(&mut self, snapshot: bool) {
+-        if !snapshot {
+-            self.0 = 0;
+-        }
++        let _ = snapshot;
+     }
+ }
+ 
