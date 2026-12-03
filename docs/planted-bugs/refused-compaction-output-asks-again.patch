@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2481,11 +2481,6 @@ impl Actor {
+@@ -2843,11 +2843,6 @@ impl Actor {
              // Nothing was published. The fault degrades the task (or stops), and from here
              // on outputs and level-0 uploads replace, as after a refused upload (D79), so the
              // upload task says so now, not after its first replacing write.
--            let since = *self.kept.unguarded.get_or_insert(now);
+-            let since = self.kept.create_only.output_refused(now);
 -            self.kept
 -                .tasks
 -                .get_mut(Task::Upload)

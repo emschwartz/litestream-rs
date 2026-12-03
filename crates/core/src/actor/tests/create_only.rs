@@ -3,6 +3,7 @@
 //! process, and uploads go on as replacing writes; or the engine stops, under that response.
 
 use super::*;
+use crate::actor::parts::CreateOnly;
 
 fn newest_on_replica(rig: &Rig) -> Option<u64> {
     Rig::files(&rig.remote, Level::ZERO)
@@ -204,4 +205,207 @@ fn a_refused_compaction_output_stops_under_strict_responses() {
         seen.contains(&Tick::Stopped(StopCause::ConditionalWritesUnsupported)),
         "{seen:?}"
     );
+}
+
+/// Ticks on the actor's own wake times until an upload is refused, and when that was.
+fn refused(rig: &mut Rig, actor: &mut Actor, mut now: i64) -> (Tick, i64) {
+    for _ in 0..50 {
+        let tick = rig.tick(actor, now);
+        if let Some(Event::Degraded {
+            task: Task::Upload,
+            cause: DegradedCause::ConditionalWritesUnsupported,
+            ..
+        }) = event(&tick)
+        {
+            return (tick, now);
+        }
+        match next_of(&tick) {
+            Some(Next::At(at)) => now = now.max(at.unix_millis()),
+            Some(Next::Now) => {}
+            Some(Next::OnWalChange) | None => break,
+        }
+    }
+    panic!("no upload was refused");
+}
+
+/// How long the refused upload's tick says it waits, in milliseconds.
+fn refusal_wait(tick: &Tick, now: i64) -> i64 {
+    match event(tick) {
+        Some(Event::Degraded { until, .. }) => until.unix_millis().saturating_sub(now),
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+/// How long the engine waits after a failed upload, in milliseconds.
+fn failed_wait(tick: &Tick, now: i64) -> i64 {
+    match event(tick) {
+        Some(Event::Retrying { until, .. }) => until.unix_millis().saturating_sub(now),
+        other => panic!("not a failure: {other:?}"),
+    }
+}
+
+fn fail_uploads(rig: &Rig, times: usize) {
+    for _ in 0..times {
+        rig.remote
+            .inner
+            .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
+    }
+}
+
+/// A refused write that names the condition, in either mode: a store that never stops refusing.
+fn refuse_write(rig: &Rig) {
+    rig.remote.inner.inject_failure(
+        StoreOp::Upload,
+        StoreError::CreateOnlyUnsupported {
+            op: StoreOp::Upload,
+            key: FileKey::staged(Txid::new(2).unwrap()),
+        },
+    );
+}
+
+/// The first refused upload is tried again at once, however many uploads failed before it
+/// (docs/decisions/D394.md). Those failures are kept, not reset and not added to: a retry that
+/// fails waits as the next failure after them. The retry lists every level before it writes.
+#[test]
+fn a_first_refused_upload_is_tried_again_at_once_and_keeps_the_earlier_failures() {
+    for (earlier, next_wait) in [(0, 1_000), (1, 2_000), (3, 8_000), (5, 32_000)] {
+        let mut rig = Rig::new();
+        let mut actor = Actor::new(go_like());
+        rig.settle(&mut actor, T0);
+        rig.remote.inner.refuse_create_only();
+        fail_uploads(&rig, earlier);
+        rig.commit(2);
+        let (tick, at) = refused(&mut rig, &mut actor, T0 + 1);
+        assert_eq!(refusal_wait(&tick, at), 0, "after {earlier} failures");
+        assert_eq!(next_of(&tick), Some(Next::Now), "after {earlier} failures");
+        assert_eq!(newest_on_replica(&rig), Some(1));
+        let before = rig.remote.requests_made();
+        fail_uploads(&rig, 1);
+        let tick = rig.tick(&mut actor, at);
+        assert_eq!(
+            failed_wait(&tick, at),
+            next_wait,
+            "after {earlier} failures"
+        );
+        let mut asked: std::collections::BTreeMap<_, _> = Level::ALL
+            .iter()
+            .map(|level| ((Request::List, level.get()), 1))
+            .collect();
+        asked.insert((Request::Put, 0), 1);
+        assert_eq!(rig.remote.requests_from(before), asked);
+        rig.follow(&mut actor, at + next_wait, 5);
+        assert_eq!(newest_on_replica(&rig), Some(2));
+    }
+}
+
+/// The retry sends one listing of every level and one write, however long it waited: the test
+/// asks nothing of the wait, so it passes on the engine that waited too.
+#[test]
+fn the_retry_costs_one_listing_and_one_write() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(go_like());
+    rig.settle(&mut actor, T0);
+    rig.remote.inner.refuse_create_only();
+    rig.commit(2);
+    let (tick, at) = refused(&mut rig, &mut actor, T0 + 1);
+    let before = rig.remote.requests_made();
+    let tick = rig.tick(&mut actor, at + refusal_wait(&tick, at));
+    assert!(
+        matches!(event(&tick), Some(Event::Uploaded(Did::Put(_)))),
+        "{tick:?}"
+    );
+    let requests = rig.remote.requests.lock().unwrap()[before..].to_vec();
+    let (put, lists) = requests.split_last().unwrap();
+    assert_eq!(*put, (Request::Put, Level::ZERO));
+    assert_eq!(lists, Level::ALL.map(|level| (Request::List, level)));
+}
+
+/// Another writer's file that lands between the refusal and the retry is not written over: the
+/// retry's listing finds it.
+#[test]
+fn the_retry_overwrites_no_other_writers_file() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(go_like());
+    rig.settle(&mut actor, T0);
+    rig.remote.inner.refuse_create_only();
+    rig.commit(2);
+    let (tick, at) = refused(&mut rig, &mut actor, T0 + 1);
+    let theirs = super::second_writer::put_foreign(&rig, 2);
+    let bytes = super::second_writer::read_whole(&rig.remote.inner, &theirs);
+    let tick = rig.tick(&mut actor, at + refusal_wait(&tick, at));
+    assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
+    assert_eq!(
+        super::second_writer::read_whole(&rig.remote.inner, &theirs),
+        bytes
+    );
+}
+
+/// A store that refuses every write gets one retry at once and then the usual doubling waits.
+#[test]
+fn a_store_that_refuses_forever_is_tried_at_once_only_once() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(go_like());
+    rig.settle(&mut actor, T0);
+    for _ in 0..5 {
+        refuse_write(&rig);
+    }
+    rig.commit(2);
+    let mut now = T0 + 1;
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        let (tick, at) = refused(&mut rig, &mut actor, now);
+        let wait = refusal_wait(&tick, at);
+        waits.push(wait);
+        now = at + wait;
+    }
+    assert_eq!(waits, [0, 1_000, 2_000, 4_000, 8_000]);
+}
+
+/// A success between two refusals does not earn a second retry at once.
+#[test]
+fn a_success_does_not_earn_another_retry_at_once() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(go_like());
+    rig.settle(&mut actor, T0);
+    refuse_write(&rig);
+    rig.commit(2);
+    let (tick, at) = refused(&mut rig, &mut actor, T0 + 1);
+    assert_eq!(refusal_wait(&tick, at), 0);
+    rig.settle(&mut actor, at);
+    assert_eq!(newest_on_replica(&rig), Some(2));
+    refuse_write(&rig);
+    rig.commit(3);
+    let (tick, at) = refused(&mut rig, &mut actor, at + 1);
+    assert_eq!(refusal_wait(&tick, at), 1_000);
+}
+
+/// A rebuilt engine does not earn one either: the spent retry is kept with the refusal.
+#[test]
+fn a_rebuild_does_not_earn_another_retry_at_once() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(go_like());
+    rig.settle(&mut actor, T0);
+    refuse_write(&rig);
+    rig.commit(2);
+    let (_, at) = refused(&mut rig, &mut actor, T0 + 1);
+    rig.settle(&mut actor, at);
+    actor.rebuild();
+    rig.settle(&mut actor, at + 1);
+    refuse_write(&rig);
+    rig.commit(3);
+    let (tick, at) = refused(&mut rig, &mut actor, at + 2);
+    assert_eq!(refusal_wait(&tick, at), 1_000);
+}
+
+/// An upload refused after a compaction output was is still the first refused upload.
+#[test]
+fn only_a_refused_upload_spends_the_retry_at_once() {
+    let mut state = CreateOnly::Asked;
+    assert_eq!(state.output_refused(ts(1)), ts(1));
+    assert_eq!(state.output_refused(ts(2)), ts(1));
+    assert!(state.upload_refused(ts(3)));
+    assert!(!state.upload_refused(ts(4)));
+    assert_eq!(state.output_refused(ts(5)), ts(1));
+    assert!(!state.upload_refused(ts(6)));
+    assert_eq!(state.refused_since(), Some(ts(1)));
 }

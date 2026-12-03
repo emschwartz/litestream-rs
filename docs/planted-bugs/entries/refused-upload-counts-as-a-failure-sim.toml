@@ -1,0 +1,8 @@
+# The same bug as refused-upload-counts-as-a-failure, against the simulator's own scenario.
+name = "refused-upload-counts-as-a-failure-sim"
+fix = "claude/refusal-wait"
+package = "lsr-sim"
+test_bin = "sim"
+patch = "refused-upload-counts-as-a-failure"
+tests = ["create_only::a_refused_upload_goes_out_again_with_no_wait_for_the_failures_before_it"]
+unaided_miss = "Needs at least three failed uploads in a row and then the process's first refusal inside the healthy tail; seeds 1 to 300 do not draw it."

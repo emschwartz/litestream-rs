@@ -91,18 +91,19 @@ fn first_failure() {
     println!("first-failure: none {seeds}");
 }
 
-/// The fixed seed set, seeds 1 to 64 under their swarm mixes, reaches every
+/// The fixed seed set, seeds 1 to 96 under their swarm mixes, reaches every
 /// state in [`lsr_sim::reach::REQUIRED`]. A generator change that stops
 /// reaching one fails here, with every required and watched count printed.
 #[test]
 fn the_fixed_seeds_reach_every_required_state() {
     let mut sum = Reach::default();
-    for n in 1..=64 {
+    for n in 1..=96 {
         let seed = Seed::new(n);
         if let Ok(report) = run(seed, STEPS, &Weights::mixed(seed)) {
             sum.merge(&report.reach);
         }
-        // A failing seed is `fixed_seeds`'s to report; its reach is lost here.
+        // A failing seed up to 64 is `fixed_seeds`'s to report, a later one the soak's; its reach
+        // is lost here.
     }
     let missing = sum.missing();
     if !missing.is_empty() {

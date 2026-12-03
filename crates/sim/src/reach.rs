@@ -11,7 +11,7 @@
 //! A key nothing bumps never appears in the map, so [`REQUIRED`] and
 //! [`UNREQUIRED`] name the keys that must be printed even at zero. The required
 //! ones are asserted: `tests/sim/tally.rs` fails when the fixed seed set
-//! (seeds 1 to 64, the same histories `tests/sim/fixed_seeds.rs` runs) leaves
+//! (seeds 1 to 96; `tests/sim/fixed_seeds.rs` judges 1 to 64 of them on `MemStore`) leaves
 //! one at zero, so a generator change that stops reaching a state the oracle
 //! or the planted-bug ledger depends on is a red test, not a missing line.
 
@@ -174,7 +174,7 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "permanent.store_down.judged",
-        "one of seven conditions in three swarm seeds of four: none of the 64 fixed seeds draws it with an engine that is healthy at the start of the phase; the soak requires it",
+        "one of seven conditions in three swarm seeds of four: one of the 96 fixed seeds draws it with an engine that is healthy at the start of the phase; the soak requires it",
     ),
     (
         "restore.during.unstable",
@@ -194,7 +194,7 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "check.damaged",
-        "a restore stopped by a file a corrupt publish damaged; rare in 64 seeds",
+        "a restore stopped by a file a corrupt publish damaged; rare in 96 seeds",
     ),
     (
         "snapshot.LocalRewound",

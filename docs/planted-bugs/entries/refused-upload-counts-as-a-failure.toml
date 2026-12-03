@@ -1,0 +1,10 @@
+# The refusal of a create-only write counts as one more failed upload, so the replacing write
+# waits out the doubling of earlier failures of other kinds (docs/decisions/D394.md).
+name = "refused-upload-counts-as-a-failure"
+fix = "claude/refusal-wait"
+package = "lsr-core"
+tests = [
+    "actor::tests::create_only::a_first_refused_upload_is_tried_again_at_once_and_keeps_the_earlier_failures",
+    "actor::tests::create_only::a_store_that_refuses_forever_is_tried_at_once_only_once",
+]
+unaided_miss = "Needs at least three failed uploads in a row and then the process's first refusal inside the healthy tail; seeds 1 to 300 do not draw it."
