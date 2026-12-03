@@ -477,8 +477,8 @@ fn a_zero_deadline_reports_what_was_left_and_the_next_start_continues() {
     else {
         panic!("{cut_off:?}");
     };
-    assert!(unsynced_wal_bytes > 0, "{cut_off:?}");
-    assert!(staged_not_uploaded > 0, "{cut_off:?}");
+    assert!(unsynced_wal_bytes > Some(0), "{cut_off:?}");
+    assert!(staged_not_uploaded > Some(0), "{cut_off:?}");
     assert_eq!(
         replicator.health().counters.store.begin_upload.calls,
         uploads,
@@ -558,7 +558,7 @@ fn a_staged_file_damaged_before_the_first_upload_is_dropped_and_the_next_start_b
     });
     let cut_off = replicator.stop(Duration::ZERO).wait();
     assert!(
-        matches!(cut_off, StopOutcome::DeadlineReached(Unfinished { staged_not_uploaded, .. }) if staged_not_uploaded > 0),
+        matches!(cut_off, StopOutcome::DeadlineReached(Unfinished { staged_not_uploaded, .. }) if staged_not_uploaded > Some(0)),
         "{cut_off:?}"
     );
     drop(replicator);

@@ -424,10 +424,13 @@ impl Tick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unfinished {
     /// Committed WAL bytes past the synced position: the whole committed WAL
-    /// when the position is in another generation or unknown.
-    pub unsynced_wal_bytes: u64,
-    /// Staged level-0 files the replica was not confirmed to hold.
-    pub staged_not_uploaded: u32,
+    /// when the position is in another generation or unknown. `None` when
+    /// neither the WAL's end nor its length could be read: unknown, not 0.
+    pub unsynced_wal_bytes: Option<u64>,
+    /// Staged level-0 files the replica was not confirmed to hold. `None` when
+    /// staging could not be listed and nothing else bounds the count: unknown,
+    /// not 0.
+    pub staged_not_uploaded: Option<u32>,
 }
 
 /// What a sync step left.
@@ -1693,7 +1696,8 @@ impl Actor {
 
     /// What is not on the replica. A failed read counts high, never low: the
     /// WAL file's length for the bytes, every staged transaction past the
-    /// confirmed one for the files.
+    /// confirmed one for the files. With nothing to count from (the length
+    /// cannot be read either, or no boot has run) the answer is unknown.
     async fn unfinished<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
         &self,
         env: &mut Env<'_, W, P, C, L, R>,
@@ -1729,21 +1733,21 @@ impl Actor {
                 }
             }
         }
-        let count = match listed {
-            Some(count) => count,
-            None => {
+        let count = listed.or_else(|| match self.engine.course {
+            Course::Unbooted => None,
+            Course::Local(_) | Course::Snapshot { .. } | Course::At { .. } => {
                 let staged = self.staged().map_or(0, Txid::get);
                 let confirmed = confirmed.map_or(0, Txid::get);
-                usize::try_from(staged.saturating_sub(confirmed)).unwrap_or(usize::MAX)
+                Some(usize::try_from(staged.saturating_sub(confirmed)).unwrap_or(usize::MAX))
             }
-        };
+        });
         let unsynced_wal_bytes = match env.wal.committed() {
-            Ok(committed) => Self::bytes_past(synced.filter(|_| held), committed),
-            Err(_) => env.wal.len().ok().flatten().map_or(0, WalFileLen::bytes),
+            Ok(committed) => Some(Self::bytes_past(synced.filter(|_| held), committed)),
+            Err(_) => env.wal.len().ok().flatten().map(WalFileLen::bytes),
         };
         Unfinished {
             unsynced_wal_bytes,
-            staged_not_uploaded: u32::try_from(count).unwrap_or(u32::MAX),
+            staged_not_uploaded: count.map(|count| u32::try_from(count).unwrap_or(u32::MAX)),
         }
     }
 

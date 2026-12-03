@@ -3,7 +3,10 @@
 //!
 //! The report may count high (an upload whose answer was lost is on the replica and not
 //! confirmed), never low: it counts every staged file past the replica's newest transaction, and
-//! every WAL byte past the newest file held when the newest commit is in the WAL. A run in
+//! every WAL byte past the newest file held when the newest commit is in the WAL. It may say a
+//! count is unknown only when the read it needs failed in that tick: the staging listing of an
+//! engine that had not booted, or the WAL file's length. Those are counted under
+//! `drain_report.unknown_files` and `drain_report.unknown_bytes`. A run in
 //! which staging or the replica was changed from outside has no such count to hold the engine
 //! to: those reports are counted under `drain_report.skipped`, every other under `drain_report.judged`.
 
@@ -31,11 +34,45 @@ pub struct CutDrain {
     pub unstaged_bytes: u64,
 }
 
+/// Reads that failed in the tick that cut the drain.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FailedReads {
+    /// A listing of staging.
+    pub(super) staging_list: bool,
+    /// A read of the WAL file's length, or there was no file.
+    pub(super) wal_len: bool,
+}
+
 impl Runner {
     /// Judges what a drain reported at its deadline.
-    pub(super) fn judge_cut_drain(&mut self, reported: Unfinished) -> Result<(), Violation> {
+    pub(super) fn judge_cut_drain(
+        &mut self,
+        reported: Unfinished,
+        failed: FailedReads,
+    ) -> Result<(), Violation> {
         let cut = self.cut_drain(reported)?;
         self.report.cut_drains.push(cut);
+        // Judged in every run: a disturbed staging directory excuses no unknown.
+        let unknown = [
+            (
+                "drain_report.unknown_files",
+                reported.staged_not_uploaded.is_none(),
+                failed.staging_list && !self.actor.booted(),
+            ),
+            (
+                "drain_report.unknown_bytes",
+                reported.unsynced_wal_bytes.is_none(),
+                failed.wal_len,
+            ),
+        ];
+        for (mark, _, allowed) in unknown.into_iter().filter(|(_, unknown, _)| *unknown) {
+            if !allowed {
+                return Err(bug_fault(format!(
+                    "a drain's deadline reported unknown with nothing unread: {cut:?}, {failed:?}"
+                )));
+            }
+            self.report.reach.bump(mark);
+        }
         let outside = self.staging_disturbed
             || self.put_back > 0
             || self.database_put_back
@@ -59,8 +96,12 @@ impl Runner {
         if cut.unstaged && !cut.in_wal {
             self.report.reach.bump("drain_report.out_of_the_wal");
         }
-        let low = u64::from(reported.staged_not_uploaded) < cut.staged
-            || (cut.in_wal && reported.unsynced_wal_bytes < cut.unstaged_bytes);
+        let files = reported.staged_not_uploaded.map(u64::from);
+        let low = files.is_some_and(|files| files < cut.staged)
+            || (cut.in_wal
+                && reported
+                    .unsynced_wal_bytes
+                    .is_some_and(|bytes| bytes < cut.unstaged_bytes));
         if low {
             return Err(bug_fault(format!(
                 "a drain's deadline reported less than the replica lacks: {cut:?}"

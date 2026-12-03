@@ -103,7 +103,7 @@ fn a_panic_keeps_what_is_left_in_health_and_the_deadline_report() {
     else {
         panic!("{stopped:?}");
     };
-    assert!(staged_not_uploaded >= 1, "{stopped:?}");
+    assert!(staged_not_uploaded >= Some(1), "{stopped:?}");
 }
 
 /// The deadline report while a fresh engine waits counts every staged file past the
@@ -196,7 +196,45 @@ fn a_deadline_report_after_a_panic_counts_the_staged_files_past_the_replica() {
     else {
         panic!("{stopped:?}");
     };
-    assert_eq!(usize::try_from(staged_not_uploaded).unwrap(), past);
+    assert_eq!(usize::try_from(staged_not_uploaded.unwrap()).unwrap(), past);
+}
+
+/// While a fresh engine waits to boot, a staging directory that cannot be listed leaves the number
+/// of staged files unknown: the count kept from before the panic does not bound what it staged.
+#[test]
+fn a_deadline_report_after_a_panic_with_staging_unlistable_reports_the_files_unknown() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    faulty.panic_always.store(true, Ordering::SeqCst);
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, _clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: config(),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    wait(&replicator, |h| h.counters.panics > 0);
+    // A file where the level's directory should be: no listing of it can succeed.
+    let level = config().meta_dir_for(&site.db).unwrap().join("ltx/0");
+    let _ = std::fs::remove_dir_all(&level);
+    std::fs::create_dir_all(level.parent().unwrap()).unwrap();
+    std::fs::write(&level, b"").unwrap();
+    let stopped = ended(replicator.stop(Duration::ZERO));
+    assert!(
+        matches!(
+            stopped,
+            Some(StopOutcome::DeadlineReached(Unfinished {
+                unsynced_wal_bytes: Some(_),
+                staged_not_uploaded: None,
+            }))
+        ),
+        "{stopped:?}"
+    );
 }
 
 /// A panic in a drain does not wait out the rebuild's wait: the stop ends at its deadline.
