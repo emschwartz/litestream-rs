@@ -43,6 +43,9 @@ use crate::world::{CrashPlan, StagedCopy, StagedEditError, TickEnd, World};
 
 /// Ticks a drain may take before it counts as stuck.
 const DRAIN_TICKS: u32 = 10_000;
+/// Times one drain may be asked again. Each restart boots and settles, so a drain that never
+/// ends would take the tick limit far too long to reach.
+const DRAIN_RESTARTS: u64 = 100;
 /// Ticks after a boot that may pass before the engine is idle, once its own wake-ups are
 /// counted ([`Runner::settle_ticks`]).
 const SETTLE_TICKS: u32 = 200;
@@ -1788,7 +1791,7 @@ impl Runner {
     fn drain(&mut self) -> Result<(), Violation> {
         self.actor
             .begin_shutdown(self.actor.shutdown_deadline(self.now()));
-        let mut degraded = false;
+        let (mut degraded, mut restarts) = (false, 0_u64);
         for _ in 0..DRAIN_TICKS {
             match self.step(None)?.0 {
                 Step::Drained(txid) => {
@@ -1812,6 +1815,8 @@ impl Runner {
                 // An app that holds the write lock (a spilled transaction) keeps the engine's
                 // checkpoint deferred, which is as idle as the engine gets until it lets go.
                 Step::Stopped(StopCause::Shutdown) => {
+                    restarts = restarts.saturating_add(1);
+                    within(Bound::DrainsAskedAgain, restarts, DRAIN_RESTARTS)?;
                     self.reboot();
                     let pace = self.backlog_pace();
                     self.settle(Self::drainable, pace)?;
