@@ -1,0 +1,8 @@
+# The simulator's judge of a cut drain's report sees the 0 files reported over files that are there.
+name = "drain-report-unknown-files-are-zero-sim"
+patch = "drain-report-unknown-files-are-zero"
+fix = "claude/unfinished-unknown"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["stops::a_stop_before_the_boot_that_cannot_list_staging_does_not_report_no_files"]
+unaided_miss = "The swarm must cut a drain before the boot, over staged files, with a fault on that tick's staging listing; not found in 300 seeds from 1000001 (a nightly seed found the same defect once in 1425)."

@@ -1,0 +1,8 @@
+# The simulator's judge of a cut drain's report sees the 0 bytes reported over a commit not staged.
+name = "drain-report-unknown-bytes-are-zero-sim"
+patch = "drain-report-unknown-bytes-are-zero"
+fix = "claude/unfinished-unknown"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["stops::a_stop_that_cannot_read_the_wal_does_not_report_no_bytes"]
+unaided_miss = "The swarm must cut a drain while the wal-index and the WAL file's length both fail in the same tick; not found in 300 seeds from 1000001."

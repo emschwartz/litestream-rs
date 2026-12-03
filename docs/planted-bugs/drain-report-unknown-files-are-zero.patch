@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1734,7 +1734,7 @@ impl Actor {
+             }
+         }
+         let count = listed.or_else(|| match self.engine.course {
+-            Course::Unbooted => None,
++            Course::Unbooted => Some(0),
+             Course::Local(_) | Course::Snapshot { .. } | Course::At { .. } => {
+                 let staged = self.staged().map_or(0, Txid::get);
+                 let confirmed = confirmed.map_or(0, Txid::get);
