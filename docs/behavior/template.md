@@ -129,6 +129,7 @@ After a rewind the replica still holds the lost branch. Its transactions stay re
 **Not bounded.**
 - A commit is dated by when it was staged. Commits made while the engine was down or degraded are stamped at catch-up, so a restore as of an instant inside the outage leaves them out (D10). Bound: the outage. **untested**.
 - An instant inside a merged file whose finer inputs are gone refuses with `AsOfInsideFile`; `--allow-earlier` returns the newest state provably before it.
+- A file that records no time (zero or before the epoch) counts as older than every instant, as in Go, so a restore to a time takes it whatever it holds and G3 does not cover that restore (`docs/decisions/D396.md`; core `as_of_takes_a_file_that_records_no_time`).
 - The times are the host's wall clock, never below its highest reading within one process (RUN-19), not across a restart (WORLD-13). A forward jump is believed; restores as of instants in that window are off by up to the jump. **untested**.
 
 **Engine-level evidence.** oracle `AsOfTooNew`, `NotLatest`, `WrongCreatedAt` on the simulator runs listed under G1; sim `as_of_never_takes_an_upload_time_for_a_commit_time`; plant `time-provenance`. The history rig restores at two instants per judged moment and applies judge `AsOfTooNew`.

@@ -419,6 +419,30 @@ fn as_of_is_strictly_before_the_file_creation_time() {
     assert_eq!(keys(&plan_reference(&inv(&files), after)).len(), 2);
 }
 
+/// Go's rule, kept on purpose (docs/decisions/D396.md): a zero time is before every instant, so
+/// a restore to a time takes a file that records none, whatever it holds.
+#[test]
+fn as_of_takes_a_file_that_records_no_time() {
+    let instant = RestoreTarget::AsOf(Timestamp::from_unix_millis(350));
+    for unset in [0, -1] {
+        let dated = [at(9, 1, 3), at(0, 4, 4)];
+        assert_eq!(
+            keys(&plan_reference(&inv(&dated), instant)),
+            vec![key(9, 1, 3)]
+        );
+        let undated = [at(9, 1, 3), file(0, 4, 4, unset)];
+        assert_eq!(
+            keys(&plan_reference(&inv(&undated), instant)),
+            vec![key(9, 1, 3), key(0, 4, 4)]
+        );
+        let base = [file(9, 1, 4, unset)];
+        assert_eq!(
+            keys(&plan_reference(&inv(&base), instant)),
+            vec![key(9, 1, 4)]
+        );
+    }
+}
+
 #[test]
 fn as_of_later_than_every_file_is_latest() {
     let files = [at(9, 1, 3), at(0, 4, 4), at(0, 5, 5)];
