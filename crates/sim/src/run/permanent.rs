@@ -23,7 +23,7 @@
 //! | [`Condition::DiskFull`] | nothing | some task stalled as the local disk being full |
 //!
 //! A halting condition is held past the fail-stop bound. Once it is lifted, and before anything
-//! restarts the process, a trip it caused must clear (docs/decisions/D385.md).
+//! restarts the process, a trip it caused must clear (docs/decisions/D387.md).
 //!
 //! Conditions that halt replication dominate: with one in the set, only its row is judged. Of
 //! the others, the draw never pairs two that fail the same calls.
