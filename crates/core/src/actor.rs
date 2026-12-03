@@ -156,8 +156,8 @@ use crate::store::{Denied, ObjectStore, PageLimit, StoreError, WriteMode};
 use crate::sync::{Step, StepEnd, SyncConfig, Synced, sync_step, wal_barrier};
 use crate::takeover::TakeoverRecord;
 use crate::upload::{
-    Did, InFlight, StagedPages, Unsent, UploadConfig, UploadFailed, UploadPlan, UploadState,
-    Uploaded, drop_staged_from, inventory_fault, plan_upload, upload_step,
+    Did, InFlight, Unsent, UploadConfig, UploadFailed, UploadPlan, UploadState, Uploaded,
+    drop_staged_from, inventory_fault, plan_upload, staged_past, upload_step,
 };
 use crate::verify::LivePages;
 use crate::witness::{Bad, Base, Scan, Witnessed, scan, still_holds};
@@ -1708,37 +1708,16 @@ impl Actor {
         // failed part-way) while the engine still has its position.
         let synced = self.position();
         let mut held = synced.is_none_or(|position| Some(position.txid()) <= confirmed);
-        // Every page: a long outage stages more files than one page lists, and the first page
-        // alone would count low. A local course's files, this process's or an earlier one's, wait
-        // in their slot until a boot moves them to level 0: the replica holds none of them.
-        let mut listed = Some(0_usize);
-        for mut pages in [StagedPages::from(None), StagedPages::slot()] {
-            loop {
-                match pages.next(env.staging).await {
-                    Ok(Some(files)) => {
-                        held |= files.iter().any(|info| {
-                            synced.as_ref().map(Position::txid) == Some(info.key.range().max())
-                        });
-                        let past = files
-                            .iter()
-                            .filter(|info| Some(info.key.range().min()) > confirmed)
-                            .count();
-                        listed = listed.map(|count| count.saturating_add(past));
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        listed = None;
-                        break;
-                    }
-                }
-            }
-        }
-        let count = listed.or_else(|| match self.engine.course {
+        let listed = staged_past(env.staging, confirmed, |info| {
+            held |= synced.as_ref().map(Position::txid) == Some(info.key.range().max());
+        })
+        .await;
+        let staged_not_uploaded = listed.or_else(|| match self.engine.course {
             Course::Unbooted => None,
             Course::Local(_) | Course::Snapshot { .. } | Course::At { .. } => {
                 let staged = self.staged().map_or(0, Txid::get);
                 let confirmed = confirmed.map_or(0, Txid::get);
-                Some(usize::try_from(staged.saturating_sub(confirmed)).unwrap_or(usize::MAX))
+                Some(u32::try_from(staged.saturating_sub(confirmed)).unwrap_or(u32::MAX))
             }
         });
         let unsynced_wal_bytes = match env.wal.committed() {
@@ -1747,7 +1726,7 @@ impl Actor {
         };
         Unfinished {
             unsynced_wal_bytes,
-            staged_not_uploaded: count.map(|count| u32::try_from(count).unwrap_or(u32::MAX)),
+            staged_not_uploaded,
         }
     }
 

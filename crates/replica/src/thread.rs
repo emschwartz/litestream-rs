@@ -49,9 +49,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lsr_core::{
-    Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent, Level,
-    ListAt, ObjectStore, PageLimit, Phase as EnginePhase, Response, StopCause, TakeoverRecord,
-    Task, Tick, Unfinished, WalSource, WhyBlocked, blocks_writes, retry_wait,
+    Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent,
+    Phase as EnginePhase, Response, StopCause, TakeoverRecord, Task, Tick, Unfinished, WalSource,
+    WhyBlocked, blocks_writes, retry_wait, staged_past,
 };
 use lsr_ltx::{Timestamp, Txid};
 use lsr_sqlite::{DatabaseFile, Sqlite, WriteGate};
@@ -952,29 +952,7 @@ impl Worker {
     fn counted_high(&self) -> Unfinished {
         let kept = self.progress.left;
         let confirmed = self.progress.replicated.map(|(txid, _)| txid);
-        // Every page: a long outage stages more files than one page lists, and the first page
-        // alone would count low. A page that cannot be listed leaves the count unknown.
-        let mut staged = Some(0_u32);
-        let mut at = Some(ListAt::first(Level::ZERO));
-        while let Some(here) = at {
-            let Ok(page) = block_on(self.staging.list(here.level, here.after, PageLimit::MAX))
-            else {
-                staged = None;
-                break;
-            };
-            let past = page
-                .files
-                .iter()
-                .filter(|info| Some(info.key.range().max()) > confirmed)
-                .count();
-            let past = u32::try_from(past).unwrap_or(u32::MAX);
-            staged = staged.map(|count| count.saturating_add(past));
-            let Ok(next) = here.following(page.next) else {
-                staged = None;
-                break;
-            };
-            at = next;
-        }
+        let staged = block_on(staged_past(&self.staging, confirmed, |_| ()));
         Unfinished {
             unsynced_wal_bytes: raised(kept.unsynced_wal_bytes, self.wal_len()),
             staged_not_uploaded: raised(kept.staged_not_uploaded, staged),
