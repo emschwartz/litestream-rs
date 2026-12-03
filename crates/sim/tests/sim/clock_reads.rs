@@ -12,10 +12,11 @@
 
 use std::num::NonZeroU64;
 
+use lsr_core::{StoreError, StoreOp};
 use lsr_sim::generate::Hold;
 use lsr_sim::remote::Parts;
 use lsr_sim::run::run_ops;
-use lsr_sim::{ClockLaw, Op, Opts, Seed};
+use lsr_sim::{ClockLaw, FaultShape, Op, Opts, Seed, Target};
 
 fn each_read(seed: u64, ops: &[Op]) {
     let opts = Opts {
@@ -146,4 +147,37 @@ fn a_backlog_sent_in_parts_reaches_the_replica_within_the_lag_bound() {
         report.reach.get("parts.tick_waited") >= 100,
         "the tail's commit waited behind a backlog sent in parts"
     );
+}
+
+/// A store whose listings fail keeps the engine at its longest retry wait while the clock is set
+/// back 30 s four times. The set-backs add up in the engine's own time, so its 300 s wait ends
+/// 330 s after the latest time the engine was told: true, and the retry check must allow it.
+#[test]
+fn clock_set_backs_during_a_capped_retry_wait_add_up() {
+    let mut ops = vec![Op::Commit {
+        pages: 1,
+        grow: false,
+    }];
+    for ahead in 0..60 {
+        ops.push(Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::List,
+            ahead,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::List,
+                kind: std::io::ErrorKind::TimedOut,
+            }),
+        });
+    }
+    ops.extend((0..21).map(|_| Op::Tick));
+    ops.extend([
+        Op::ClockJump(-30_000),
+        Op::Tick,
+        Op::ClockJump(-30_000),
+        Op::ClockJump(-30_000),
+        Op::ClockJump(-30_000),
+        Op::Tick,
+        Op::Tick,
+    ]);
+    run_ops(Seed::new(1), &ops, &Opts::default()).expect("the run passes");
 }

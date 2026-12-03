@@ -1,0 +1,11 @@
+--- a/crates/sim/src/run.rs
++++ b/crates/sim/src/run.rs
+@@ -3573,7 +3573,7 @@
+         let ran = held.unix_millis().saturating_sub(was.unix_millis());
+         slack.saturating_sub(u64::try_from(ran).unwrap_or(0) / 2)
+     });
+-    (held, left.saturating_add(back.div_ceil(2)))
++    (held, left.max(back.div_ceil(2)))
+ }
+ 
+ /// Whether the engine's time has rejoined the wall clock after a step back that left it

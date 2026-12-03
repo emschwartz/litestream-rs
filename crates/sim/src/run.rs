@@ -2661,9 +2661,7 @@ impl Runner {
             let held = self
                 .latest
                 .map_or(self.now(), |latest| latest.max(self.now()));
-            let half = millis.unsigned_abs().div_ceil(2);
-            let slack = self.slew.map_or(half, |(_, before)| before.max(half));
-            self.slew = Some((held, slack));
+            self.slew = Some(slew_after(self.slew, held, millis.unsigned_abs()));
         }
         self.jumped = self.jumped.saturating_add(millis);
         let to = Timestamp::from_unix_millis(self.now().unix_millis().saturating_add(millis));
@@ -3564,6 +3562,18 @@ impl Runner {
         }
         self.tally_marks();
     }
+}
+
+/// The allowance after a step back of `back` milliseconds at `held`, on top of the one `before`
+/// it. Each step adds half of itself to the engine's lead as the wall reaches `held`. The lead
+/// left from before the step stays, less half of what the wall has run past its own `held`: set-backs
+/// add up, so keeping only the larger one called a true wait too long.
+fn slew_after(before: Option<(Timestamp, u64)>, held: Timestamp, back: u64) -> (Timestamp, u64) {
+    let left = before.map_or(0, |(was, slack)| {
+        let ran = held.unix_millis().saturating_sub(was.unix_millis());
+        slack.saturating_sub(u64::try_from(ran).unwrap_or(0) / 2)
+    });
+    (held, left.saturating_add(back.div_ceil(2)))
 }
 
 /// Whether the engine's time has rejoined the wall clock after a step back that left it
