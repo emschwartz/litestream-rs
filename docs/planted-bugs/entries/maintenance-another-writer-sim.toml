@@ -1,0 +1,9 @@
+# The simulator's own sight of the same defect: the engine is shown another writer's file past its
+# position by a maintenance listing that reads only some levels, and goes on.
+name = "maintenance-another-writer-sim"
+patch = "maintenance-another-writer"
+fix = "bc34b37"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["listed_foreign::another_writers_file_shown_by_any_listing_stops_the_engine"]
+unaided = 50

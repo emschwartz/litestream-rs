@@ -5,5 +5,6 @@ package = "lsr-sim"
 test_bin = "sim"
 tests = [
     "failstop::a_store_down_past_the_bound_trips_in_time_and_clears_after",
+    "permanent_tail::a_trip_from_a_long_outage_clears_in_the_same_process",
 ]
-unaided_miss = "Found at seed 76 until the swarm's draws moved (#554 compressed ladder, #555 second writer, #562 never-healing holds, #560 restore polls); the clean tree's own failures masked the plant until #587, and since then none of 300 seeds has failed. Not bisected inside that window."
+unaided = 50

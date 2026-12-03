@@ -1084,6 +1084,7 @@ impl Runner {
         let hits0 = self.fault_hits();
         let hung0 = self.w.remote_faults.hung();
         let read_faults0 = self.remote_read_faults();
+        let list_faults0 = self.remote_op_faults(lsr_core::StoreOp::List);
         let booting = !self.actor.booted();
         if booting {
             // What this boot attempt finds staged now, files a store outage left in a local
@@ -1104,7 +1105,12 @@ impl Runner {
         let fired0 = (self.remote_fired(), fired(&self.w.staging_faults));
         let taken0 = self.w.sqlite.taken_injections().len();
         self.denials_baseline();
+        drop(self.w.remote_recorder.take_listed());
         let ended = self.run_one(plan);
+        let mut shown = self.w.remote_recorder.take_listed();
+        // The fault layer fails a listing above the recorder, which then never sees it.
+        shown.failed |= self.remote_op_faults(lsr_core::StoreOp::List) > list_faults0;
+        let shown = (shown, at);
         // Where the tick's own reads ended: past its start by what it stalled (a hung call, a
         // pause) and, under the each-read law, by its steps.
         let settled = self.now();
@@ -1188,7 +1194,13 @@ impl Runner {
             self.turns.committed();
         }
         let staging_fired = fired(&self.w.staging_faults).all > fired0.1.all;
-        self.judge_go_owed(&step, &stats, read_faults0, (booting, staging_fired))?;
+        self.judge_go_owed(
+            &step,
+            &stats,
+            &shown,
+            read_faults0,
+            (booting, staging_fired),
+        )?;
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
@@ -2229,10 +2241,10 @@ impl Runner {
     }
 
     /// The deadline for the stop another writer owes: a running engine that was up when the
-    /// other writer started and completed a whole listing in this tick, which showed a file of
+    /// other writer started and was shown, by a listing of any levels in this tick, a file of
     /// that writer's it can tell from its own, stopped in this tick. A boot's listing is
-    /// recovery's to judge, a crashed tick's died with it, a listing a fault cut short showed
-    /// nothing, and a tick that found files this engine confirmed gone relists before it plans
+    /// recovery's to judge, a crashed tick's died with it, a tick one of whose listings failed
+    /// owes only that it merged and deleted nothing (it may have seen part of the whole), and a tick that found files this engine confirmed gone relists before it plans
     /// anything. A staging fault may fail the tick's step before it judged what it listed: that
     /// tick owes only that it put nothing on the replica, and the next whole listing owes the
     /// stop.
@@ -2240,20 +2252,15 @@ impl Runner {
         &mut self,
         step: &Step,
         stats: &TickStats,
+        (shown, at): &(crate::store::Listed, usize),
         read_faults: u32,
         (booting, staging_fired): (bool, bool),
     ) -> Result<(), Violation> {
-        let levels = u64::try_from(lsr_core::Level::ALL.len()).unwrap_or(u64::MAX);
         let skipped = matches!(
             step,
             Step::Stopped(_) | Step::Crashed | Step::Degraded(DegradedCause::RemoteRegressed)
         );
-        if !self.go_watch
-            || booting
-            || skipped
-            || stats.remote.lists < levels
-            || self.remote_read_faults() != read_faults
-        {
+        if !self.go_watch || booting || skipped || self.remote_read_faults() != read_faults {
             return Ok(());
         }
         let failed_locally = staging_fired
@@ -2264,8 +2271,27 @@ impl Runner {
                     ..
                 })
             );
-        match self.go_owed()? {
-            Some(_) if failed_locally && stats.remote.begins == 0 && stats.remote.commits == 0 => {
+        let wrote = stats.remote.begins > 0 || stats.remote.commits > 0;
+        // An upload of the engine's own file may have gone up before the listing that failed.
+        let maintained =
+            self.w
+                .remote_recorder
+                .events()
+                .iter()
+                .skip(*at)
+                .any(|event| match event {
+                    crate::RecorderEvent::Put { key, .. } => key.level() != lsr_core::Level::ZERO,
+                    crate::RecorderEvent::Delete { .. } => true,
+                });
+        let cut_short = shown.failed && !maintained;
+        match self.go_owed(&shown.shown)? {
+            Some(_) if cut_short => {
+                self.report
+                    .reach
+                    .bump("second_writer.owed_after_cut_listing");
+                Ok(())
+            }
+            Some(_) if failed_locally && !wrote => {
                 self.report
                     .reach
                     .bump("second_writer.owed_after_local_fault");
@@ -2278,16 +2304,19 @@ impl Runner {
         }
     }
 
-    /// A file the other writer put that the running engine's last whole listing must have
-    /// stopped it for: one standing as it was put, either past everything the engine staged
+    /// A file the other writer put that a listing in this tick showed (`shown`) and must have
+    /// stopped the running engine for: one standing as it was put, either past everything the engine staged
     /// or confirmed (no writer identity tells it from the engine's own at an id the engine
     /// already holds), or over a key the engine remembers putting at another length.
-    fn go_owed(&self) -> Result<Option<lsr_core::FileKey>, Violation> {
+    fn go_owed(
+        &self,
+        shown: &[(lsr_core::FileKey, u64)],
+    ) -> Result<Option<lsr_core::FileKey>, Violation> {
         let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
             .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
         let ours = self.actor.staged().max(self.actor.replicated());
         Ok(held.files().iter().find_map(|info| {
-            if !self.w.go.stands(&info.key, info.size) {
+            if !self.w.go.stands(&info.key, info.size) || !shown.contains(&(info.key, info.size)) {
                 return None;
             }
             let past =
@@ -2375,14 +2404,18 @@ impl Runner {
     }
 
     fn remote_read_faults(&self) -> u32 {
-        let object = self
-            .w
+        self.remote_op_faults(lsr_core::StoreOp::Read)
+            .saturating_add(self.http_read_faults())
+    }
+
+    /// Every fault the replica's fault layer has fired on `op` so far.
+    fn remote_op_faults(&self, op: lsr_core::StoreOp) -> u32 {
+        self.w
             .remote_faults
             .hits()
             .iter()
-            .filter(|(op, _, _)| *op == lsr_core::StoreOp::Read)
-            .fold(0_u32, |sum, (_, _, hits)| sum.saturating_add(*hits));
-        object.saturating_add(self.http_read_faults())
+            .filter(|(hit, _, _)| *hit == op)
+            .fold(0_u32, |sum, (_, _, hits)| sum.saturating_add(*hits))
     }
 
     /// Another application connection commits: its own pages, never growing the database, and

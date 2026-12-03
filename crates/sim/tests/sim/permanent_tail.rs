@@ -131,6 +131,21 @@ fn a_stop_on_a_refused_delete_fails_the_tail() {
     );
 }
 
+/// An outage longer than the fail-stop bound trips the engine, and the trip clears in the same
+/// process once the store is back: no restart is there to forget it.
+#[test]
+fn a_trip_from_a_long_outage_clears_in_the_same_process() {
+    for condition in [Condition::StoreDown, Condition::UploadsHang] {
+        let report = run(&[condition], 1, Opts::default()).unwrap_or_else(|v| panic!("{v}"));
+        assert_eq!(report.reach.get("permanent.tripped"), 1, "{condition:?}");
+        assert_eq!(
+            report.reach.get("permanent.tripped.cleared"),
+            1,
+            "{condition:?}"
+        );
+    }
+}
+
 /// A store that stays down for the whole phase is reported as a stall: some task says the
 /// store is transiently failing once eight failures in a row have passed.
 #[test]
