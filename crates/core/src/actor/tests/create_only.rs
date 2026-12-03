@@ -231,7 +231,7 @@ fn refused(rig: &mut Rig, actor: &mut Actor, mut now: i64) -> (Tick, i64) {
 /// How long the refused upload's tick says it waits, in milliseconds.
 fn refusal_wait(tick: &Tick, now: i64) -> i64 {
     match event(tick) {
-        Some(Event::Degraded { until, .. }) => until.unix_millis() - now,
+        Some(Event::Degraded { until, .. }) => until.unix_millis().saturating_sub(now),
         other => panic!("not a refusal: {other:?}"),
     }
 }
@@ -239,7 +239,7 @@ fn refusal_wait(tick: &Tick, now: i64) -> i64 {
 /// How long the engine waits after a failed upload, in milliseconds.
 fn failed_wait(tick: &Tick, now: i64) -> i64 {
     match event(tick) {
-        Some(Event::Retrying { until, .. }) => until.unix_millis() - now,
+        Some(Event::Retrying { until, .. }) => until.unix_millis().saturating_sub(now),
         other => panic!("not a failure: {other:?}"),
     }
 }
