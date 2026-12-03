@@ -5,4 +5,4 @@ tests = [
     "plan::tests::a_fallback_created_at_does_not_date_the_next_transaction",
     "lazy::a_fallback_created_at_does_not_date_the_next_transaction",
 ]
-unaided = 188
+unaided_miss = "Found at seed 47, the same failure as asof-straddle's, until #633 changed how merges are sliced and moved that seed's history; no check changed. None of 692 seeds has failed on it since (seeds the clean tree fails are left out), so only its named tests reach it."

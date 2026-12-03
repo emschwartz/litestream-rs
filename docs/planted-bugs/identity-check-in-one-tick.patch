@@ -1,13 +1,15 @@
 diff --git a/crates/core/src/restore.rs b/crates/core/src/restore.rs
-index e1200210e..e404ee99e 100644
 --- a/crates/core/src/restore.rs
 +++ b/crates/core/src/restore.rs
-@@ -858,7 +858,7 @@ impl<K: DatabaseSink> Stepped<K> {
+@@ -1191,9 +1191,10 @@ impl<K: DatabaseSink> Stepped<K> {
+         store: &S,
+         budget: u64,
      ) -> Result<Stepping<K>, RestoreError> {
++        let budget = budget.max(u64::MAX);
          let (mut spent, mut opened) = (0_u64, 0_u32);
          let mut slot: Option<Box<dyn ReadStream + '_>> = None;
 -        while spent < budget && opened < FILES_PER_STEP {
-+        while spent < u64::MAX && opened < u32::MAX {
++        while spent < budget && opened < u32::MAX {
              let key = self.read.key();
              let before = self.read.bytes_read();
              let stream: &mut (dyn ReadStream + '_) = match self.held.as_mut() {
