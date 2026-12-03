@@ -1242,9 +1242,9 @@ pub struct Listed {
 struct TapState {
     events: Vec<RecorderEvent>,
     counts: RecorderCounts,
-    /// The bytes written to each upload that has begun and neither committed, aborted nor
-    /// been dropped, by the id its [`Open`] holds.
-    open: BTreeMap<u64, u64>,
+    /// The key of each upload that has begun and neither committed, aborted nor been dropped, and
+    /// the bytes written to it, by the id its [`Open`] holds.
+    open: BTreeMap<u64, (FileKey, u64)>,
     /// The id the next upload's [`Open`] takes.
     next_open: u64,
     clock: Option<(Arc<FakeClock>, HighWater)>,
@@ -1366,7 +1366,16 @@ impl RecorderLog {
         lock(&self.state)
             .open
             .values()
-            .fold(0, |sum, bytes| sum.saturating_add(*bytes))
+            .fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
+    }
+
+    /// Whether an upload of a snapshot (level 9) is open.
+    #[must_use]
+    pub fn snapshot_open(&self) -> bool {
+        lock(&self.state)
+            .open
+            .values()
+            .any(|(key, _)| key.level().is_snapshot())
     }
 
     /// Records what a request that reached the bucket late changed there.
@@ -1554,7 +1563,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             wrote: 0,
             digest: DIGEST_SEED,
             first: Arc::default(),
-            open: Open::new(&self.log),
+            open: Open::new(&self.log, *key),
             log: self.log.clone(),
         })
     }
@@ -1629,12 +1638,12 @@ struct Open {
 }
 
 impl Open {
-    fn new(log: &RecorderLog) -> Self {
+    fn new(log: &RecorderLog, key: FileKey) -> Self {
         let mut id = 0;
         log.with(|s| {
             id = s.next_open;
             s.next_open = s.next_open.saturating_add(1);
-            s.open.insert(id, 0);
+            s.open.insert(id, (key, 0));
         });
         Self {
             id,
@@ -1789,14 +1798,14 @@ impl<S: ObjectStore> TapUpload<S> {
         self.wrote = self
             .wrote
             .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        let (wrote, open) = (self.wrote, self.open.id);
+        let (wrote, open, key) = (self.wrote, self.open.id, self.key);
         let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
         self.log.with(|s| {
             bump(&mut s.counts.writes);
             s.counts.max_upload_bytes = s.counts.max_upload_bytes.max(wrote);
             s.counts.max_write_bytes = s.counts.max_write_bytes.max(chunk_len);
             s.counts.written_bytes = s.counts.written_bytes.saturating_add(chunk_len);
-            s.open.insert(open, wrote);
+            s.open.insert(open, (key, wrote));
         });
         Ok(())
     }

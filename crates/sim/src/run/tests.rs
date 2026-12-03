@@ -164,3 +164,25 @@ fn the_slew_allowance_outlasts_the_wall_passing_the_pre_step_reading() {
     );
     assert!(slew_over(held, slack, at(1_036_001)), "and not after");
 }
+
+/// Two set-backs of 30 s add up: engine time leads by half of both once the wall is back where it
+/// was, so a full retry wait may look 30 s longer, and not one millisecond more.
+#[test]
+fn two_clock_set_backs_add_up_in_the_retry_allowance() {
+    let at = Timestamp::from_unix_millis;
+    let held = at(1_000_000);
+    let once = slew_after(None, held, 30_000);
+    let (_, slack) = slew_after(Some(once), held, 30_000);
+    assert_eq!((once.1, slack), (15_000, 30_000));
+    let cap = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
+    let waits = |millis: i64| Event::Retrying {
+        fault: Fault::StoreTransient,
+        until: at(held.unix_millis() + cap + millis),
+    };
+    capped(&waits(30_000), held, slack).unwrap();
+    capped(&waits(30_001), held, slack).unwrap_err();
+    // Half of the 10 s the wall ran on between the two set-backs closed part of the first lead.
+    assert_eq!(slew_after(Some(once), at(1_010_000), 30_000).1, 25_000);
+    // A lead that closed long ago adds nothing.
+    assert_eq!(slew_after(Some(once), at(2_000_000), 30_000).1, 15_000);
+}

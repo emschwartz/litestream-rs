@@ -1,0 +1,7 @@
+# The simulator's WAL check keeps the room it gave to commits made under a snapshot after the
+# snapshot has ended, so an engine that stops checkpointing there passes.
+name = "wal-allowance-outlives-the-snapshot"
+fix = "plant"
+package = "lsr-sim"
+tests = ["run::tail::tests::the_wal_may_grow_by_each_commit_under_a_snapshot_and_shrinks_after_it"]
+unaided_miss = "The plant loosens the simulator's own check, and a looser check fails no run of a correct engine; the rule's unit test feeds it the case directly."

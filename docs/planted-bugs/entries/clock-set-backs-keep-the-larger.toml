@@ -1,0 +1,10 @@
+# The simulator's retry-wait check allows for the larger of two clock set-backs, not for both, so a
+# true 300 s wait on the engine's own clock is called too long.
+name = "clock-set-backs-keep-the-larger"
+fix = "claude/nightly-checks"
+package = "lsr-sim"
+tests = [
+    "run::tests::two_clock_set_backs_add_up_in_the_retry_allowance",
+    "clock_reads::clock_set_backs_during_a_capped_retry_wait_add_up",
+]
+unaided_miss = "The plant sits in the simulator's own check and needs several set-backs while a task is at its longest wait, which the swarm's 300-step runs draw too rarely; its tests set it up directly."
