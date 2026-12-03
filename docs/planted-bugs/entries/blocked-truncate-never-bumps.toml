@@ -3,4 +3,4 @@ name = "blocked-truncate-never-bumps"
 fix = "claude/busy-truncate"
 package = "lsr-core"
 tests = ["a_blocked_truncate_after_a_commit_still_moves_the_counter"]
-unaided = 300
+unaided_miss = "Needs an older copy of the database taken while a reader blocks TRUNCATE and the application commits, then a start with no working folder; the swarm does not draw that."

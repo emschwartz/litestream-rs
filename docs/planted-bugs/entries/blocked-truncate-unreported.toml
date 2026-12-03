@@ -3,4 +3,4 @@ name = "blocked-truncate-unreported"
 fix = "claude/busy-truncate"
 package = "lsr-core"
 tests = ["a_truncate_blocked_often_is_a_stall_until_one_succeeds"]
-unaided = 300
+unaided_miss = "The swarm requires no report of a blocked TRUNCATE: it only allows one. A targeted test reads it."

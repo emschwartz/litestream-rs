@@ -1,4 +1,4 @@
-# A drain with everything uploaded never says it is done (docs/decisions/D391.md: the wait that accepts a blocked TRUNCATE must still catch it).
+# A drain never says it is done while a TRUNCATE is blocked (docs/decisions/D391.md: the wait that accepts a blocked TRUNCATE must still catch it).
 name = "drain-never-ends"
 fix = "claude/busy-truncate"
 package = "lsr-sim"

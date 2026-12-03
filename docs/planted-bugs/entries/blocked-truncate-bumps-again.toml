@@ -3,4 +3,4 @@ name = "blocked-truncate-bumps-again"
 fix = "claude/busy-truncate"
 package = "lsr-sim"
 tests = ["a_reader_held_past_the_threshold_costs_an_idle_database_nothing"]
-unaided = 300
+unaided = 50
