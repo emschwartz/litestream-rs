@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use lsr_core::{
     Actor, ActorConfig, AppCheckpoints, CheckpointConfig, Clock, DegradedCause, Entropy, Env,
-    Event, Fault, MAX_BACKOFF, Maintenance, Next, Responses, RetentionMode, SeededEntropy,
+    Event, Fault, FileKey, MAX_BACKOFF, Maintenance, Next, Responses, RetentionMode, SeededEntropy,
     StopCause, SyncConfig, Task, Tick, UploadConfig,
 };
 use lsr_ltx::{PageNo, PageSize, Timestamp, Txid};
@@ -1768,6 +1768,12 @@ impl Runner {
                 mode: lsr_core::CheckpointMode::Truncate,
                 busy: true,
             } => self.nothing_staged_waits(),
+            // The newest file on the replica is damaged and no local copy is left to repair it.
+            Event::Degraded {
+                task: Task::Sync | Task::Upload,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            } => self.tip_damaged(),
             // Nothing staged can go up until an operator acts, and the drain ends at its deadline.
             Event::Degraded {
                 task: Task::Sync | Task::Upload,
@@ -1792,6 +1798,30 @@ impl Runner {
         }
     }
 
+    /// Whether the replica's newest transaction is a level-0 file the store itself damaged, whose
+    /// bytes are still damaged now, and staging has no copy of it to send again. Nothing the
+    /// engine may do repairs that. Damage anywhere else, or a copy still staged, is no excuse: an
+    /// upload that stays degraded then is stuck.
+    fn tip_damaged(&self) -> bool {
+        let Some(tip) = self.w.remote_newest().and_then(Txid::new) else {
+            return false;
+        };
+        let key = FileKey::staged(tip);
+        self.w.remote_faults.damaged().contains(&key) && !self.w.staged_level_zero().contains(&key)
+    }
+
+    /// The staged files past the replica's newest transaction, while that one is damaged for good
+    /// ([`Self::tip_damaged`]); empty otherwise.
+    fn staged_past_damaged_tip(&self) -> Vec<FileKey> {
+        if !self.tip_damaged() {
+            return Vec::new();
+        }
+        let tip = self.w.remote_newest();
+        let mut staged = self.w.staged_level_zero();
+        staged.retain(|key| Some(key.range().max().get()) > tip);
+        staged
+    }
+
     /// Stops the engine and runs it until it says it is drained.
     ///
     /// A task the scenario's fault keeps degraded may outlast the grace: the
@@ -1800,6 +1830,7 @@ impl Runner {
         self.actor
             .begin_shutdown(self.actor.shutdown_deadline(self.now()));
         let (mut degraded, mut restarts) = (false, 0_u64);
+        let mut owed: Vec<FileKey> = Vec::new();
         for _ in 0..DRAIN_TICKS {
             match self.step(None)?.0 {
                 Step::Drained(txid) => {
@@ -1814,6 +1845,13 @@ impl Runner {
                     return self.judge_drained();
                 }
                 Step::Stopped(StopCause::Shutdown) if degraded || self.rate_active => {
+                    // A drain excused for the damage keeps what it could not send.
+                    let staged = self.w.staged_level_zero();
+                    if let Some(gone) = owed.iter().find(|key| !staged.contains(key)) {
+                        return Err(bug_fault(format!(
+                            "a drain behind a damaged file dropped {gone:?} from staging"
+                        )));
+                    }
                     return Ok(());
                 }
                 // The grace ran out with work left: the operator starts the engine again, it
@@ -1828,6 +1866,10 @@ impl Runner {
                     self.reboot();
                     let pace = self.backlog_pace();
                     self.settle(Self::drainable, pace)?;
+                    owed = self.staged_past_damaged_tip();
+                    if !owed.is_empty() {
+                        self.report.reach.bump("drain.damaged_tip");
+                    }
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
                 }
@@ -2617,9 +2659,7 @@ impl Runner {
             let held = self
                 .latest
                 .map_or(self.now(), |latest| latest.max(self.now()));
-            let half = millis.unsigned_abs().div_ceil(2);
-            let slack = self.slew.map_or(half, |(_, before)| before.max(half));
-            self.slew = Some((held, slack));
+            self.slew = Some(slew_after(self.slew, held, millis.unsigned_abs()));
         }
         self.jumped = self.jumped.saturating_add(millis);
         let to = Timestamp::from_unix_millis(self.now().unix_millis().saturating_add(millis));
@@ -3520,6 +3560,18 @@ impl Runner {
         }
         self.tally_marks();
     }
+}
+
+/// The allowance after a step back of `back` milliseconds at `held`, on top of the one `before`
+/// it. Each step adds half of itself to the engine's lead as the wall reaches `held`. The lead
+/// left from before the step stays, less half of what the wall has run past its own `held`: set-backs
+/// add up, so keeping only the larger one called a true wait too long.
+fn slew_after(before: Option<(Timestamp, u64)>, held: Timestamp, back: u64) -> (Timestamp, u64) {
+    let left = before.map_or(0, |(was, slack)| {
+        let ran = held.unix_millis().saturating_sub(was.unix_millis());
+        slack.saturating_sub(u64::try_from(ran).unwrap_or(0) / 2)
+    });
+    (held, left.saturating_add(back.div_ceil(2)))
 }
 
 /// Whether the engine's time has rejoined the wall clock after a step back that left it

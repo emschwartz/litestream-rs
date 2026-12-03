@@ -1,0 +1,8 @@
+# The store kept a cut-short copy of the newest level-0 file. The local copy is still there, but the
+# uploader reports the replica corrupt instead of sending the file again, so uploads stay stuck.
+# A drain may be excused for damage only when no local copy is left.
+name = "short-tail-never-sent-again"
+fix = "plant"
+package = "lsr-sim"
+tests = ["remote_corrupt::a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain"]
+unaided = 176
