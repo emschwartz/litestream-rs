@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index 86b21eac7..68459d36b 100644
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -376,7 +376,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
+                 TailVerdict::Sound => newest,
+                 // Replacing the tail would end the replica below a file the listing shows that
+                 // already holds it: an end the boot cannot prove, so it stops.
+-                TailVerdict::Replace if held_above(&inventory, tail) => {
++                TailVerdict::Replace => {
+                     return Err(fail(state, Fault::RemoteCorrupt));
+                 }
+                 // An id one of this engine's own drops vouched for holds its own earlier upload,

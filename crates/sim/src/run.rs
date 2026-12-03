@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use lsr_core::{
     Actor, ActorConfig, AppCheckpoints, CheckpointConfig, Clock, DegradedCause, Entropy, Env,
-    Event, Fault, MAX_BACKOFF, Maintenance, Next, Responses, RetentionMode, SeededEntropy,
+    Event, Fault, FileKey, MAX_BACKOFF, Maintenance, Next, Responses, RetentionMode, SeededEntropy,
     StopCause, SyncConfig, Task, Tick, UploadConfig,
 };
 use lsr_ltx::{PageNo, PageSize, Timestamp, Txid};
@@ -1760,6 +1760,12 @@ impl Runner {
                 mode: lsr_core::CheckpointMode::Truncate,
                 busy: true,
             } => self.nothing_staged_waits(),
+            // The newest file on the replica is damaged and no local copy is left to repair it.
+            Event::Degraded {
+                task: Task::Sync | Task::Upload,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            } => self.tip_damaged(),
             // Nothing staged can go up until an operator acts, and the drain ends at its deadline.
             Event::Degraded {
                 task: Task::Sync | Task::Upload,
@@ -1784,6 +1790,30 @@ impl Runner {
         }
     }
 
+    /// Whether the replica's newest transaction is a level-0 file the store itself damaged, whose
+    /// bytes are still damaged now, and staging has no copy of it to send again. Nothing the
+    /// engine may do repairs that. Damage anywhere else, or a copy still staged, is no excuse: an
+    /// upload that stays degraded then is stuck.
+    fn tip_damaged(&self) -> bool {
+        let Some(tip) = self.w.remote_newest().and_then(Txid::new) else {
+            return false;
+        };
+        let key = FileKey::staged(tip);
+        self.w.remote_faults.damaged().contains(&key) && !self.w.staged_level_zero().contains(&key)
+    }
+
+    /// The staged files past the replica's newest transaction, while that one is damaged for good
+    /// ([`Self::tip_damaged`]); empty otherwise.
+    fn staged_past_damaged_tip(&self) -> Vec<FileKey> {
+        if !self.tip_damaged() {
+            return Vec::new();
+        }
+        let tip = self.w.remote_newest();
+        let mut staged = self.w.staged_level_zero();
+        staged.retain(|key| Some(key.range().max().get()) > tip);
+        staged
+    }
+
     /// Stops the engine and runs it until it says it is drained.
     ///
     /// A task the scenario's fault keeps degraded may outlast the grace: the
@@ -1792,6 +1822,7 @@ impl Runner {
         self.actor
             .begin_shutdown(self.actor.shutdown_deadline(self.now()));
         let (mut degraded, mut restarts) = (false, 0_u64);
+        let mut owed: Vec<FileKey> = Vec::new();
         for _ in 0..DRAIN_TICKS {
             match self.step(None)?.0 {
                 Step::Drained(txid) => {
@@ -1806,6 +1837,13 @@ impl Runner {
                     return self.judge_drained();
                 }
                 Step::Stopped(StopCause::Shutdown) if degraded || self.rate_active => {
+                    // A drain excused for the damage keeps what it could not send.
+                    let staged = self.w.staged_level_zero();
+                    if let Some(gone) = owed.iter().find(|key| !staged.contains(key)) {
+                        return Err(bug_fault(format!(
+                            "a drain behind a damaged file dropped {gone:?} from staging"
+                        )));
+                    }
                     return Ok(());
                 }
                 // The grace ran out with work left: the operator starts the engine again, it
@@ -1820,6 +1858,10 @@ impl Runner {
                     self.reboot();
                     let pace = self.backlog_pace();
                     self.settle(Self::drainable, pace)?;
+                    owed = self.staged_past_damaged_tip();
+                    if !owed.is_empty() {
+                        self.report.reach.bump("drain.damaged_tip");
+                    }
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
                 }

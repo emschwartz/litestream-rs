@@ -1,10 +1,11 @@
-//! A short object the store kept stands on the replica, and the permanent-fault tail judges
-//! maintenance's report of it as true, not as a bug.
+//! A short object the store kept stands on the replica, and the judges take the engine's report
+//! of it as true, not as a bug: maintenance's in the permanent-fault tail, and the upload task's
+//! in a drain when the local copy it would send again is gone.
 
 use std::io::ErrorKind;
 
 use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreOp, Task};
-use lsr_sim::generate::WalOp;
+use lsr_sim::generate::{MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{AfterRestart, ClockLaw, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target};
 
@@ -145,4 +146,84 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
         }
     }
     assert!(reported > 0, "maintenance reported the object in no run");
+}
+
+/// The store keeps 1 byte less than it was sent of the newest level-0 file, and then `lost` says
+/// whether the meta directory, with the local copy in it, is deleted.
+fn short_newest_file(lost: bool) -> Vec<Op> {
+    let mut ops = vec![
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+    ];
+    if lost {
+        ops.push(Op::Meta(MetaOp::DeleteAll));
+    }
+    ops.extend([
+        Op::Spill,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::CommitInTick { pages: 0 },
+        Op::CommitInTick { pages: 0 },
+        Op::Tick,
+        Op::Tick,
+    ]);
+    ops
+}
+
+/// Nothing can repair the newest file, so uploads stay degraded and no drain ends. The run takes
+/// that as an end once the store's own record shows the damage and no local copy is left.
+#[test]
+fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
+    let opts = Opts {
+        drawn: true,
+        record: true,
+        ..Opts::default()
+    };
+    let mut behind = 0;
+    for seed in 1..=64 {
+        let report = match run_ops(Seed::new(seed), &short_newest_file(true), &opts) {
+            Ok(report) => report,
+            Err(failure) => panic!("seed {seed}: {failure}"),
+        };
+        if report.reach.get("drain.damaged_tip") > 0 {
+            behind += 1;
+            // What the excuse rests on: the store's own record of what it damaged.
+            assert!(!report.remote_damaged.is_empty(), "seed {seed}: no damage");
+        }
+    }
+    assert!(behind > 0, "no drain waited behind the short file");
+}
+
+/// The same short file with its local copy still there is sent again, and the drain ends with
+/// everything on the replica: an upload that stays degraded then is stuck.
+#[test]
+fn a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain() {
+    let opts = Opts {
+        drawn: true,
+        record: true,
+        ..Opts::default()
+    };
+    let mut short = 0;
+    for seed in 1..=64 {
+        let report = match run_ops(Seed::new(seed), &short_newest_file(false), &opts) {
+            Ok(report) => report,
+            Err(failure) => panic!("seed {seed}: {failure}"),
+        };
+        short += u32::from(!report.remote_damaged.is_empty());
+        assert_eq!(report.reach.get("drain.damaged_tip"), 0, "seed {seed}");
+    }
+    assert!(short > 0, "the store left no short object in any run");
 }
