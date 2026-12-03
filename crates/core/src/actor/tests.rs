@@ -1510,8 +1510,8 @@ fn drain_deadline_stops() {
     assert_eq!(
         seen.last(),
         Some(&Tick::DeadlineReached(Unfinished {
-            unsynced_wal_bytes: 0,
-            staged_not_uploaded: 1,
+            unsynced_wal_bytes: Some(0),
+            staged_not_uploaded: Some(1),
         })),
         "{seen:?}"
     );
@@ -1547,7 +1547,7 @@ fn a_deadline_counts_staged_files_past_the_first_page() {
         matches!(
             tick,
             Tick::DeadlineReached(Unfinished { staged_not_uploaded, .. })
-                if u64::from(staged_not_uploaded) == past_one_page
+                if staged_not_uploaded.map(u64::from) == Some(past_one_page)
         ),
         "{tick:?}"
     );
@@ -1568,8 +1568,8 @@ fn a_zero_deadline_reports_unsynced_bytes_and_does_no_work() {
     assert_eq!(
         tick,
         Tick::DeadlineReached(Unfinished {
-            unsynced_wal_bytes: after - before,
-            staged_not_uploaded: 0,
+            unsynced_wal_bytes: Some(after - before),
+            staged_not_uploaded: Some(0),
         })
     );
     assert_eq!(rig.remote.calls(), calls);
@@ -1591,8 +1591,8 @@ fn a_zero_deadline_after_a_restart_counts_the_whole_new_generation() {
     assert_eq!(
         tick,
         Tick::DeadlineReached(Unfinished {
-            unsynced_wal_bytes: committed,
-            staged_not_uploaded: 0,
+            unsynced_wal_bytes: Some(committed),
+            staged_not_uploaded: Some(0),
         })
     );
 }
@@ -1624,10 +1624,61 @@ fn a_deadline_after_the_newest_staged_file_is_gone_counts_the_whole_wal() {
         assert_eq!(
             rig.tick(&mut actor, T0 + 10),
             Tick::DeadlineReached(Unfinished {
-                unsynced_wal_bytes: committed,
-                staged_not_uploaded: files,
+                unsynced_wal_bytes: Some(committed),
+                staged_not_uploaded: Some(files),
             }),
             "unlisted: {unlisted}"
+        );
+    }
+}
+
+/// Before a boot the engine has no position to count from. A listing of staging that fails
+/// leaves the number of files unknown, not 0.
+#[test]
+fn a_deadline_before_the_boot_with_staging_unlistable_reports_the_files_unknown() {
+    let (mut rig, _) = caught_up();
+    for (fails, files) in [(false, Some(1)), (true, None)] {
+        let mut actor = Actor::new(cfg());
+        if fails {
+            rig.staging
+                .inner
+                .inject_failure(StoreOp::List, transient(StoreOp::List));
+        }
+        actor.begin_shutdown(ts(T0 + 10));
+        let tick = rig.tick(&mut actor, T0 + 10);
+        assert!(
+            matches!(
+                tick,
+                Tick::DeadlineReached(Unfinished { staged_not_uploaded, .. })
+                    if staged_not_uploaded == files
+            ),
+            "fails: {fails}: {tick:?}"
+        );
+    }
+}
+
+/// With the committed end unreadable the WAL file's length bounds the bytes from above; with the
+/// length unreadable too they are unknown, not 0.
+#[test]
+fn a_deadline_with_the_wal_unreadable_reports_the_bytes_unknown() {
+    for unstatted in [false, true] {
+        let (mut rig, mut actor) = caught_up();
+        rig.commit(2);
+        let len = WalSource::len(&mut rig.wal).unwrap().unwrap().bytes();
+        // One for the read at the start of the tick, one for the report's.
+        rig.wal.inject(SourceOp::Committed, SourceError::Busy);
+        rig.wal.inject(SourceOp::Committed, SourceError::Busy);
+        if unstatted {
+            rig.wal.inject(SourceOp::Len, SourceError::Busy);
+        }
+        actor.begin_shutdown(ts(T0 + 10));
+        assert_eq!(
+            rig.tick(&mut actor, T0 + 10),
+            Tick::DeadlineReached(Unfinished {
+                unsynced_wal_bytes: (!unstatted).then_some(len),
+                staged_not_uploaded: Some(0),
+            }),
+            "unstatted: {unstatted}"
         );
     }
 }
@@ -1657,8 +1708,8 @@ fn an_older_staged_file_does_not_hold_the_newest_ones_bytes() {
         assert_eq!(
             rig.tick(&mut actor, T0 + 10),
             Tick::DeadlineReached(Unfinished {
-                unsynced_wal_bytes: if gone { committed } else { 0 },
-                staged_not_uploaded: if gone { 1 } else { 2 },
+                unsynced_wal_bytes: Some(if gone { committed } else { 0 }),
+                staged_not_uploaded: Some(if gone { 1 } else { 2 }),
             }),
             "gone: {gone}"
         );

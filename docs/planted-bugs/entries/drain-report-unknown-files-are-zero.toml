@@ -1,0 +1,6 @@
+# A drain cut before the boot, with staging unlistable, reports no staged files when it cannot know.
+name = "drain-report-unknown-files-are-zero"
+fix = "claude/unfinished-unknown"
+package = "lsr-core"
+tests = ["actor::tests::a_deadline_before_the_boot_with_staging_unlistable_reports_the_files_unknown"]
+unaided_miss = "The swarm must cut a drain before the boot, over staged files, with a fault on that tick's staging listing; not found in 300 seeds from 1000001 (a nightly seed found the same defect once in 1425)."

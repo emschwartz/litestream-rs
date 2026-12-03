@@ -1,13 +1,12 @@
 diff --git a/crates/replica/src/replicator.rs b/crates/replica/src/replicator.rs
-index 575ed750c..996c96bba 100644
 --- a/crates/replica/src/replicator.rs
 +++ b/crates/replica/src/replicator.rs
-@@ -683,7 +683,7 @@ fn stop_answer(state: &State, died: bool, now: Timestamp, deadline: Timestamp) -
- /// high, never low.
- fn cut_off(left: Unfinished, wal_len: u64) -> StopOutcome {
+@@ -691,7 +691,7 @@ pub(crate) fn raised<N: Ord>(count: Option<N>, least: Option<N>) -> Option<N> {
+ /// high, never low. With no length they are unknown.
+ fn cut_off(left: Unfinished, wal_len: Option<u64>) -> StopOutcome {
      StopOutcome::DeadlineReached(Unfinished {
--        unsynced_wal_bytes: left.unsynced_wal_bytes.max(wal_len),
-+        unsynced_wal_bytes: left.unsynced_wal_bytes.min(wal_len.max(left.unsynced_wal_bytes)),
+-        unsynced_wal_bytes: raised(left.unsynced_wal_bytes, wal_len),
++        unsynced_wal_bytes: left.unsynced_wal_bytes.filter(|_| wal_len.is_some()),
          ..left
      })
  }

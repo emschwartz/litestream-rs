@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
-use lsr_core::{Did, Event, MaintainedEvent, StoreError, StoreOp};
+use lsr_core::{Did, Event, MaintainedEvent, SourceError, SourceOp, StoreError, StoreOp};
 use lsr_sim::generate::MetaOp;
 use lsr_sim::remote::Parts;
 use lsr_sim::run::{CutDrain, Seen, run_ops};
@@ -205,9 +205,9 @@ fn assert_exact(cut: &CutDrain, unstaged_bytes: u64, at: &str) {
     assert_eq!(
         (
             reported.unsynced_wal_bytes,
-            u64::from(reported.staged_not_uploaded)
+            reported.staged_not_uploaded.map(u64::from)
         ),
-        (cut.unstaged_bytes, cut.staged),
+        (Some(cut.unstaged_bytes), Some(cut.staged)),
         "{at}: {cut:?}"
     );
 }
@@ -295,7 +295,7 @@ fn a_stop_before_the_boot_snapshot_counts_only_the_wal_that_is_left() {
         };
         assert!(cut.unstaged, "{cut:?}");
         assert_eq!(cut.unstaged_bytes, 2 * FRAME, "{cut:?}");
-        assert_eq!(cut.reported.unsynced_wal_bytes, 32, "{cut:?}");
+        assert_eq!(cut.reported.unsynced_wal_bytes, Some(32), "{cut:?}");
         assert_eq!(report.reach.get("drain_report.out_of_the_wal"), 1);
     }
 }
@@ -371,7 +371,11 @@ fn a_stop_while_the_replica_cannot_be_listed_counts_the_files_kept_apart() {
     };
     assert!(report.reach.get("boot.local_course") > 0);
     assert!(cut.staged >= 8 && !cut.unstaged, "{cut:?}");
-    let reported = u64::from(cut.reported.staged_not_uploaded);
+    let reported = u64::from(
+        cut.reported
+            .staged_not_uploaded
+            .expect("staging was listed"),
+    );
     assert!(
         (cut.staged..=cut.staged.saturating_add(1)).contains(&reported),
         "{cut:?}"
@@ -415,9 +419,74 @@ fn a_stop_after_a_drop_of_staged_files_ended_part_way_counts_the_wal_they_held()
     assert_eq!(report.reach.get("drain_report.judged"), 1);
     assert!(cut.unstaged && cut.in_wal && cut.staged == 0, "{cut:?}");
     assert!(
-        cut.unstaged_bytes > 0 && cut.reported.unsynced_wal_bytes >= cut.unstaged_bytes,
+        cut.unstaged_bytes > 0 && cut.reported.unsynced_wal_bytes >= Some(cut.unstaged_bytes),
         "{cut:?}"
     );
+}
+
+/// A stop before the boot has no position to count from. With staging unlistable too, the number of
+/// staged files is unknown, and the report says so: it does not say 0 over the file that is there.
+#[test]
+fn a_stop_before_the_boot_that_cannot_list_staging_does_not_report_no_files() {
+    let fails = |target, op, ahead| Op::StoreFault {
+        target,
+        op,
+        ahead,
+        shape: FaultShape::Error(StoreError::Transient {
+            op,
+            kind: std::io::ErrorKind::Other,
+        }),
+    };
+    let ops = [
+        first_commit(),
+        Op::Settle,
+        fails(Target::Remote, StoreOp::Upload, 0),
+        commit(2),
+        Op::Tick,
+        NOW,
+        fails(Target::Staging, StoreOp::List, 0),
+        NOW,
+        Op::Settle,
+        Op::Restore,
+    ];
+    let opts = Opts {
+        slice_bytes: None,
+        ..opts()
+    };
+    let report = run(&ops, &opts);
+    let [first, second] = report.cut_drains[..] else {
+        panic!("{:?}", report.cut_drains);
+    };
+    assert!(first.staged > 0 && first.staged == second.staged);
+    assert!(first.reported.staged_not_uploaded.is_some(), "{first:?}");
+    assert_eq!(second.reported.staged_not_uploaded, None, "{second:?}");
+    assert_eq!(report.reach.get("drain_report.unknown_files"), 1);
+}
+
+/// The wal-index and then the WAL file's length cannot be read at the stop: how many bytes are
+/// not staged is unknown, and the report does not say 0 over the commit that is there.
+#[test]
+fn a_stop_that_cannot_read_the_wal_does_not_report_no_bytes() {
+    let fails = |op| Op::EnvFault(EnvFault::Source(op, SourceError::Busy));
+    let ops = [
+        first_commit(),
+        Op::Settle,
+        commit(2),
+        // One for the read at the start of the tick, one for the report's.
+        fails(SourceOp::Committed),
+        fails(SourceOp::Committed),
+        fails(SourceOp::Len),
+        NOW,
+        Op::Settle,
+        Op::Restore,
+    ];
+    let report = run(&ops, &opts());
+    let [cut] = report.cut_drains[..] else {
+        panic!("{:?}", report.cut_drains);
+    };
+    assert!(cut.unstaged && cut.in_wal, "{cut:?}");
+    assert_eq!(cut.reported.unsynced_wal_bytes, None, "{cut:?}");
+    assert_eq!(report.reach.get("drain_report.unknown_bytes"), 1);
 }
 
 /// Among the replica's first `commits` puts: the level-0 files that hold the whole database, and

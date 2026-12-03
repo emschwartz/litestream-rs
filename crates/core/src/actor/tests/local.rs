@@ -782,7 +782,7 @@ fn a_deadline_in_a_local_course_counts_the_files_in_its_slot() {
                 Tick::DeadlineReached(Unfinished {
                     staged_not_uploaded,
                     ..
-                }) if staged_not_uploaded == staged
+                }) if staged_not_uploaded == Some(staged)
             ),
             "{staged} staged: {tick:?}"
         );

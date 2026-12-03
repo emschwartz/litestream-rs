@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1743,7 +1743,7 @@ impl Actor {
+         });
+         let unsynced_wal_bytes = match env.wal.committed() {
+             Ok(committed) => Some(Self::bytes_past(synced.filter(|_| held), committed)),
+-            Err(_) => env.wal.len().ok().flatten().map(WalFileLen::bytes),
++            Err(_) => Some(env.wal.len().ok().flatten().map_or(0, WalFileLen::bytes)),
+         };
+         Unfinished {
+             unsynced_wal_bytes,

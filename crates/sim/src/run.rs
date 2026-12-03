@@ -1087,7 +1087,8 @@ impl Runner {
         let hits0 = self.fault_hits();
         let hung0 = self.w.remote_faults.hung();
         let read_faults0 = self.remote_read_faults();
-        let list_faults0 = self.remote_op_faults(lsr_core::StoreOp::List);
+        let list_faults0 = op_faults(&self.w.remote_faults, lsr_core::StoreOp::List);
+        let staging_lists0 = op_faults(&self.w.staging_faults, lsr_core::StoreOp::List);
         let booting = !self.actor.booted();
         if booting {
             // What this boot attempt finds staged now, files a store outage left in a local
@@ -1112,7 +1113,7 @@ impl Runner {
         let ended = self.run_one(plan);
         let mut shown = self.w.remote_recorder.take_listed();
         // The fault layer fails a listing above the recorder, which then never sees it.
-        shown.failed |= self.remote_op_faults(lsr_core::StoreOp::List) > list_faults0;
+        shown.failed |= op_faults(&self.w.remote_faults, lsr_core::StoreOp::List) > list_faults0;
         let shown = (shown, at);
         // Where the tick's own reads ended: past its start by what it stalled (a hung call, a
         // pause) and, under the each-read law, by its steps.
@@ -1150,7 +1151,14 @@ impl Runner {
             TickEnd::Done(Tick::Stopped(cause)) => (self.stopped(cause), None),
             TickEnd::Done(Tick::Drained { txid }) => (Step::Drained(txid), None),
             TickEnd::Done(Tick::DeadlineReached(left)) => {
-                self.judge_cut_drain(left)?;
+                let failed = unfinished::FailedReads {
+                    staging_list: op_faults(&self.w.staging_faults, lsr_core::StoreOp::List)
+                        > staging_lists0,
+                    wal_len: self.w.sqlite.wal_file().is_none()
+                        || (self.w.sqlite.taken_injections().iter().skip(taken0))
+                            .any(|(op, _)| *op == lsr_core::SourceOp::Len),
+                };
+                self.judge_cut_drain(left, failed)?;
                 (self.stopped(StopCause::Shutdown), None)
             }
             TickEnd::Crashed {
@@ -2456,18 +2464,8 @@ impl Runner {
     }
 
     fn remote_read_faults(&self) -> u32 {
-        self.remote_op_faults(lsr_core::StoreOp::Read)
+        op_faults(&self.w.remote_faults, lsr_core::StoreOp::Read)
             .saturating_add(self.http_read_faults())
-    }
-
-    /// Every fault the replica's fault layer has fired on `op` so far.
-    fn remote_op_faults(&self, op: lsr_core::StoreOp) -> u32 {
-        self.w
-            .remote_faults
-            .hits()
-            .iter()
-            .filter(|(hit, _, _)| *hit == op)
-            .fold(0_u32, |sum, (_, _, hits)| sum.saturating_add(*hits))
     }
 
     /// Another application connection commits: its own pages, never growing the database, and
@@ -3774,6 +3772,15 @@ mod marks;
 mod permanent;
 mod tail;
 mod unfinished;
+
+/// Every fault a store's fault layer has fired on `op` so far.
+fn op_faults(faults: &crate::FaultHandle, op: lsr_core::StoreOp) -> u32 {
+    faults
+        .hits()
+        .iter()
+        .filter(|(hit, _, _)| *hit == op)
+        .fold(0_u32, |sum, (_, _, hits)| sum.saturating_add(*hits))
+}
 mod verify;
 mod write_gate;
 
