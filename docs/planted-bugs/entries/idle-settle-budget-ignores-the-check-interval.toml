@@ -6,4 +6,4 @@ fix = "claude/sim-lived-time"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["ladder::an_idle_engine_checking_retention_often_settles_by_the_whole_listing"]
-unaided_miss = "Needs a ladder that checks retention every few seconds and an engine left waiting on the whole listing, a combination one swarm seed in a few hundred reaches; the named scenario sets it up."
+unaided = 50
