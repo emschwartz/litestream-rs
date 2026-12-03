@@ -50,7 +50,8 @@
 //! reads every source file from the transaction after its destination's newest and refuses
 //! the whole set when one does not start where the one before ended (`non-contiguous
 //! transaction ids in input files`, ltx `compactor.go`), at every tick, for as long as the
-//! files on both sides of the hole are there (`docs/decisions/D228.md`). Go does not compare
+//! files on both sides of the hole are there (`docs/decisions/D228.md`). Go from upstream
+//! 27b5e33da on, in no release yet, goes past a hole above level 0 and warns. Go does not compare
 //! its first input with the destination, so a hole right above the destination's newest file
 //! it copies one level up without a word.
 //!

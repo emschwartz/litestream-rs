@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use lsr_compat::{
-    GoBuild, GoVersion, KNOWN_RELEASES, QUIRKS, WAL_INDEX_END_COMMIT, workspace_root,
+    GoBuild, GoVersion, HOLE_PASSED_COMMIT, KNOWN_RELEASES, QUIRKS, WAL_INDEX_END_COMMIT,
+    workspace_root,
 };
 
 fn clone() -> PathBuf {
@@ -82,6 +83,43 @@ fn wal_index_end_follows_the_clone() {
             GoBuild::new(name).reads_wal_index_end(),
             fixed.contains(name),
             "{name}: contains {WAL_INDEX_END_COMMIT} upstream: {}; set FIRST_WAL_INDEX_END_PATCH",
+            fixed.contains(name)
+        );
+    }
+}
+
+/// `GoBuild::compacts_past_a_hole` names exactly the known releases that contain upstream's
+/// fix, and the pinned head does not contain it. A clone made before the fix does not have the
+/// commit, so nothing in it contains it; a pin or release that does brings the commit along.
+#[test]
+#[ignore = "reads the upstream clone; just compat-tags"]
+fn hole_passing_follows_the_clone() {
+    let has = git(&[
+        "cat-file",
+        "-e",
+        &format!("{HOLE_PASSED_COMMIT}^{{commit}}"),
+    ]);
+    let fetched = has.status.success();
+    let head = GoVersion::Head.name();
+    let in_head = fetched
+        && git(&["merge-base", "--is-ancestor", HOLE_PASSED_COMMIT, head])
+            .status
+            .success();
+    assert_eq!(
+        GoBuild::from(GoVersion::Head).compacts_past_a_hole(),
+        in_head,
+        "the pinned {head} contains {HOLE_PASSED_COMMIT}: {in_head}"
+    );
+    let fixed = if fetched {
+        release_tags_with(&["--contains", HOLE_PASSED_COMMIT])
+    } else {
+        BTreeSet::new()
+    };
+    for name in KNOWN_RELEASES {
+        assert_eq!(
+            GoBuild::new(name).compacts_past_a_hole(),
+            fixed.contains(name),
+            "{name}: contains {HOLE_PASSED_COMMIT} upstream: {}; set FIRST_HOLE_PASSED_PATCH",
             fixed.contains(name)
         );
     }
