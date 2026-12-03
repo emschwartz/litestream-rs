@@ -71,15 +71,71 @@ enum Work {
     Copy,
 }
 
-/// Every kind of job: the first upload and snapshot, then three rounds of commits a level's window apart,
-/// the last a day on.
-fn history() -> Vec<Op> {
-    let mut ops = vec![first_commit()];
-    ops.extend(ticks(55));
-    for millis in [40_000, 40_000, 86_500_000] {
-        ops.extend([commit(6), Op::ClockJump(millis)]);
-        ops.extend(ticks(45));
+/// `ops` and the ticks until the engine says it is idle with no job part-way, so nothing
+/// committed is left to stage and nothing staged is left to send. (Between two parts of an
+/// upload the engine is idle too, with the job part-way.)
+fn until_idle(mut ops: Vec<Op>, opts: &Opts) -> Vec<Op> {
+    let at = ops.len();
+    ops.extend(ticks(200));
+    let report = run(&ops, opts);
+    let mut sending = false;
+    for (tick, event) in tick_events(&ops, &report) {
+        sending = match event {
+            Event::Sending { .. } => true,
+            Event::Uploaded(Did::Put(_))
+            | Event::Maintained {
+                event: MaintainedEvent::Snapshot(_) | MaintainedEvent::Compacted(_),
+                ..
+            } => false,
+            Event::Idle if tick >= at && !sending => {
+                return ops[..=tick].to_vec();
+            }
+            Event::Booted { .. }
+            | Event::Synced { .. }
+            | Event::Checkpointed { .. }
+            | Event::Uploaded(_)
+            | Event::Maintained { .. }
+            | Event::Idle
+            | Event::Degraded { .. }
+            | Event::Retrying { .. }
+            | Event::CheckpointDeferred { .. }
+            | Event::WritesHeld { .. }
+            | Event::Resnapshot(_)
+            | Event::Clamped(_)
+            | Event::TakeoverWanted(_)
+            | Event::CheckingIdentity { .. }
+            | Event::StagingShort { .. }
+            | Event::Replaced { .. } => sending,
+        };
     }
+    panic!("the engine never came to rest");
+}
+
+/// Each tick operation's index and the event it ended with.
+fn tick_events<'a>(
+    ops: &'a [Op],
+    report: &'a RunReport,
+) -> impl Iterator<Item = (usize, &'a Event)> {
+    let at = (0..ops.len()).filter(|at| ops[*at] == Op::Tick);
+    at.zip(report.seen.iter().filter_map(|seen| {
+        if let Seen::Event(event) = seen {
+            Some(event)
+        } else {
+            None
+        }
+    }))
+}
+
+/// Every kind of job: the first upload and snapshot, then three rounds of commits a level's
+/// window apart, the last a day on. Each commit is made with the engine at rest, so whatever a
+/// job takes, no stop in the middle of one finds an earlier commit unstaged.
+fn history(opts: &Opts) -> Vec<Op> {
+    let mut ops = vec![first_commit()];
+    for millis in [40_000, 40_000, 86_500_000] {
+        ops = until_idle(ops, opts);
+        ops.extend([commit(6), Op::ClockJump(millis)]);
+    }
+    ops.extend(ticks(60));
     ops
 }
 
@@ -87,19 +143,11 @@ fn history() -> Vec<Op> {
 /// slice.
 fn middles(ops: &[Op], opts: &Opts) -> Vec<(Work, usize)> {
     let report = run(ops, opts);
-    let at: Vec<usize> = (0..ops.len()).filter(|at| ops[*at] == Op::Tick).collect();
-    let events = report.seen.iter().filter_map(|seen| {
-        if let Seen::Event(event) = seen {
-            Some(event)
-        } else {
-            None
-        }
-    });
     let mut sending = Vec::new();
     let mut found = Vec::new();
     let mut snapshots = 0_u32;
     let mut compacted = None;
-    for (at, event) in at.into_iter().zip(events) {
+    for (at, event) in tick_events(ops, &report) {
         let work = match event {
             Event::Sending { .. } => {
                 sending.push(at.saturating_add(1));
@@ -166,7 +214,7 @@ fn assert_exact(cut: &CutDrain, unstaged_bytes: u64, at: &str) {
 /// A stop with no time, in the middle of each job, with a commit the engine has not staged and
 /// without one. The report is exact, and with nothing left at all the drain finishes.
 fn stopped_in_each_job(opts: &Opts) {
-    let history = history();
+    let history = history(opts);
     let mut seen = BTreeSet::new();
     for (work, end) in middles(&history, opts) {
         let at = format!("{work:?} after {end} operations");
