@@ -221,7 +221,9 @@ fn a_deadline_report_after_a_panic_with_staging_unlistable_reports_the_files_unk
     wait(&replicator, |h| h.counters.panics > 0);
     // A file where the level's directory should be: no listing of it can succeed.
     let level = config().meta_dir_for(&site.db).unwrap().join("ltx/0");
-    let _ = std::fs::remove_dir_all(&level);
+    if level.exists() {
+        std::fs::remove_dir_all(&level).unwrap();
+    }
     std::fs::create_dir_all(level.parent().unwrap()).unwrap();
     std::fs::write(&level, b"").unwrap();
     let stopped = ended(replicator.stop(Duration::ZERO));
