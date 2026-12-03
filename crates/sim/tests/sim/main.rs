@@ -43,6 +43,8 @@ mod go_judge;
 #[cfg(test)]
 mod gray;
 #[cfg(test)]
+mod held_reader;
+#[cfg(test)]
 mod histories;
 #[cfg(test)]
 mod kill_after_fault;

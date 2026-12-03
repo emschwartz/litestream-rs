@@ -1,0 +1,6 @@
+# A drain with everything uploaded never says it is done (docs/decisions/D391.md: the wait that accepts a blocked TRUNCATE must still catch it).
+name = "drain-never-ends"
+fix = "claude/busy-truncate"
+package = "lsr-sim"
+tests = ["a_reader_held_past_the_threshold_costs_an_idle_database_nothing"]
+unaided = 300

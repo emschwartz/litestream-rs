@@ -1751,6 +1751,11 @@ impl Runner {
                 task: Task::Maintenance,
                 cause: DegradedCause::StoreDenied(_) | DegradedCause::RemoteCorrupt,
                 ..
+            }
+            // A reader keeps the TRUNCATE blocked, and the engine asks again in an interval.
+            | Event::Checkpointed {
+                mode: lsr_core::CheckpointMode::Truncate,
+                busy: true,
             } => self.nothing_staged_waits(),
             // Nothing staged can go up until an operator acts, and the drain ends at its deadline.
             Event::Degraded {
@@ -3132,6 +3137,56 @@ impl Runner {
         }
     }
 
+    /// The bounds while the application only reads: once the engine has had time to settle, it
+    /// stages nothing and puts nothing at level 0, and asks for a blocked TRUNCATE once an
+    /// interval (docs/decisions/D391.md). Compactions and snapshots of what is there go on.
+    fn held_idle(&mut self) -> Result<(), Violation> {
+        if self.readers.is_empty() || !self.spilled.is_empty() {
+            return Ok(());
+        }
+        self.reboot();
+        for _ in 0..self.settle_ticks() {
+            let (step, _) = self.step(None)?;
+            if self.ends_idle(&step)? {
+                return Ok(());
+            }
+        }
+        let (from, staged0) = (self.now(), self.actor.staged());
+        let (mut staged, mut truncates) = (0_u64, 0_u64);
+        for _ in 0..IDLE_TICKS {
+            let (step, stats) = self.step(None)?;
+            if self.ends_idle(&step)? {
+                return Ok(());
+            }
+            staged = staged.saturating_add(stats.staging.commits);
+            truncates = truncates.saturating_add(u64::from(matches!(
+                stats.event,
+                Some(Event::Checkpointed {
+                    mode: lsr_core::CheckpointMode::Truncate,
+                    ..
+                })
+            )));
+        }
+        self.report.reach.bump("held_idle.judged");
+        self.report.reach.add("held_idle.truncates", truncates);
+        within(Bound::IdleFiles, staged, 0)?;
+        within(
+            Bound::IdleFiles,
+            u64::from(self.actor.staged() != staged0 || !self.nothing_staged_waits()),
+            0,
+        )?;
+        let every = actor_config()
+            .checkpoint
+            .interval
+            .map_or(u64::MAX, |every| {
+                u64::try_from(every.as_millis()).unwrap_or(u64::MAX)
+            });
+        let spent = self.now().saturating_duration_since(from).as_millis();
+        let spent = u64::try_from(spent).unwrap_or(u64::MAX);
+        let asks = spent.checked_div(every).unwrap_or(0);
+        within(Bound::IdleCheckpoints, truncates, asks.saturating_add(1))
+    }
+
     /// The bounds that hold once the engine has drained and booted again: it
     /// settles, the WAL is short, and then it spends nothing while the app does
     /// nothing.
@@ -3139,6 +3194,7 @@ impl Runner {
         // A spill or reader the app held pinned the WAL; the engine can only
         // truncate it after the app lets go, so the length bound is waived.
         let held = !self.readers.is_empty() || !self.spilled.is_empty();
+        self.held_idle()?;
         self.app_lets_go();
         self.reboot();
         let mut settled = false;

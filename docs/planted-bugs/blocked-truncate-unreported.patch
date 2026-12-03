@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 5510774..1324431 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -677,7 +677,7 @@ impl Actor {
+         if task == Task::Checkpoint
+             && own.is_none()
+             && let Some(blocked) = self.engine.checkpoint.blocked()
+-            && blocked.count >= STALLED_AFTER
++            && blocked.count.get() == u32::MAX
+         {
+             return Some(Degraded {
+                 cause: DegradedCause::Stalled(Stall::ReadersHeld),

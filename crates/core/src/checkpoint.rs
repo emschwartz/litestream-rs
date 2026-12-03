@@ -21,6 +21,10 @@
 //!   between its last sync and the TRUNCATE and been truncated unseen. Here the TRUNCATE runs
 //!   after the barrier's PASSIVE, from the writer connection, while the read transaction that
 //!   PASSIVE retook is held: such a commit then makes it busy (docs/decisions/D263.md).
+//! - A TRUNCATE that SQLite ran and reported blocked writes the engine's frame only when a
+//!   transaction followed the last one, so a reader that stays does not keep an idle database
+//!   busy, and the counter that tells an older copy (docs/decisions/D214.md) still moves while
+//!   the application commits (docs/decisions/D391.md).
 //! - Another connection holding the write lock is not a failure. Go's connection waits its
 //!   busy timeout inside SQLite for the barrier and, still refused, skips the checkpoint until
 //!   its next sync without a word (`db.go:1556-1561`). Ours never waits inside SQLite, so a
@@ -57,7 +61,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use lsr_ltx::Timestamp;
+use lsr_ltx::{Timestamp, Txid};
 use lsr_wal::{OpenError, WalHeader, WalReader};
 
 use crate::env::Clock;
@@ -138,7 +142,21 @@ pub enum CheckpointState {
     PassiveFailedAtTruncate {
         /// When the attempt finished.
         last: Timestamp,
+        /// The TRUNCATEs SQLite has reported blocked since, if any.
+        blocked: Option<Blocked>,
     },
+}
+
+/// A run of TRUNCATEs that SQLite ran and reported blocked, with none that emptied the WAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blocked {
+    /// When the first was.
+    pub since: Timestamp,
+    /// How many.
+    pub count: NonZeroU32,
+    /// The engine's own frame, when it is the newest transaction: until another follows it, the
+    /// next blocked TRUNCATE writes no frame (`docs/decisions/D391.md`).
+    pub bumped: Option<Txid>,
 }
 
 impl CheckpointState {
@@ -154,7 +172,16 @@ impl CheckpointState {
         match self {
             Self::Idle { last, .. }
             | Self::Pending { last }
-            | Self::PassiveFailedAtTruncate { last } => *last,
+            | Self::PassiveFailedAtTruncate { last, .. } => *last,
+        }
+    }
+
+    /// The run of blocked TRUNCATEs the engine is in.
+    #[must_use]
+    pub const fn blocked(&self) -> Option<Blocked> {
+        match self {
+            Self::PassiveFailedAtTruncate { blocked, .. } => *blocked,
+            Self::Idle { .. } | Self::Pending { .. } => None,
         }
     }
 }
@@ -268,7 +295,9 @@ pub(crate) fn after_sync(
     cfg: &CheckpointConfig,
 ) -> CheckpointState {
     let state = match state {
-        CheckpointState::PassiveFailedAtTruncate { last } if !over_truncate(synced_frames, cfg) => {
+        CheckpointState::PassiveFailedAtTruncate { last, .. }
+            if !over_truncate(synced_frames, cfg) =>
+        {
             CheckpointState::Pending { last }
         }
         CheckpointState::PassiveFailedAtTruncate { .. }
@@ -301,6 +330,11 @@ pub enum CheckpointOutcome {
     LockBusy,
     /// SQLite could not finish and the WAL is the same generation.
     Busy,
+    /// SQLite ran the TRUNCATE and reported it blocked, and the WAL is the same generation.
+    Blocked {
+        /// [`Blocked::bumped`].
+        bumped: Option<Txid>,
+    },
     /// The checkpoint finished or stopped short without a restart.
     NotRestarted,
     /// A PASSIVE (or the PASSIVE ahead of a TRUNCATE) ran, and another connection held the
@@ -368,29 +402,53 @@ pub(crate) fn after_checkpoint(
         (
             Decision::Passive(CheckpointTrigger::TruncateThreshold),
             CheckpointOutcome::Busy
+            | CheckpointOutcome::Blocked { .. }
             | CheckpointOutcome::NotRestarted
             | CheckpointOutcome::Overtaken,
         ) => {
             return (
-                CheckpointState::PassiveFailedAtTruncate { last: now },
+                CheckpointState::PassiveFailedAtTruncate {
+                    last: now,
+                    blocked: None,
+                },
                 Next::Now,
             );
         }
         (
             Decision::Truncate,
             CheckpointOutcome::Busy
+            | CheckpointOutcome::Blocked { .. }
             | CheckpointOutcome::NotRestarted
             | CheckpointOutcome::Overtaken,
         ) => {
             let wake = cfg.interval.map_or(Next::OnWalChange, |interval| {
                 Next::At(now.saturating_add(interval))
             });
-            return (CheckpointState::PassiveFailedAtTruncate { last: now }, wake);
+            let was = state.blocked();
+            let blocked = match outcome {
+                CheckpointOutcome::Blocked { bumped } => Some(Blocked {
+                    since: was.map_or(now, |was| was.since),
+                    count: was.map_or(NonZeroU32::MIN, |was| was.count.saturating_add(1)),
+                    bumped: *bumped,
+                }),
+                CheckpointOutcome::LockBusy
+                | CheckpointOutcome::Busy
+                | CheckpointOutcome::NotRestarted
+                | CheckpointOutcome::Overtaken
+                | CheckpointOutcome::Restarted
+                | CheckpointOutcome::Truncated => was,
+            };
+            let state = CheckpointState::PassiveFailedAtTruncate { last: now, blocked };
+            return (state, wake);
         }
-        (Decision::Passive(CheckpointTrigger::MinPages), CheckpointOutcome::Busy) => idle(true),
-        (Decision::Passive(CheckpointTrigger::Interval), CheckpointOutcome::Busy) => {
-            CheckpointState::Pending { last: now }
-        }
+        (
+            Decision::Passive(CheckpointTrigger::MinPages),
+            CheckpointOutcome::Busy | CheckpointOutcome::Blocked { .. },
+        ) => idle(true),
+        (
+            Decision::Passive(CheckpointTrigger::Interval),
+            CheckpointOutcome::Busy | CheckpointOutcome::Blocked { .. },
+        ) => CheckpointState::Pending { last: now },
         // No frame of ours is in the WAL to expect: a restart or a truncate synced it, and
         // an overtaken PASSIVE wrote none (the writer that overtook it arms the triggers).
         (
@@ -551,6 +609,10 @@ struct Protocol<'a, W, P, C, L> {
     clock: &'a dyn Clock,
     staged: Staged,
     run: Option<CheckpointRun>,
+    /// [`Blocked::bumped`] of the TRUNCATE before this one.
+    bumped: Option<Txid>,
+    /// SQLite ran the TRUNCATE and reported it blocked.
+    blocked: bool,
 }
 
 impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C, L> {
@@ -586,8 +648,8 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
     }
 
     /// One uncapped step. The position moves only when the file is staged; one
-    /// that stepped over an epoch change is not pinned.
-    async fn step(&mut self, step: Step) -> Result<(), Fault> {
+    /// that stepped over an epoch change is not pinned. Returns how many transactions it staged.
+    async fn step(&mut self, step: Step) -> Result<u32, Fault> {
         let mut reader = self.reader()?;
         let committed = self.wal.committed().map_err(Fault::from_source)?;
         // After the committed read, so the file's created-at time follows every
@@ -610,8 +672,8 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
         )
         .await
         .map_err(|failed| failed.fault)?;
-        let through = match synced {
-            Synced::Idle(through) => through,
+        let (through, txs) = match synced {
+            Synced::Idle(through) => (through, 0),
             // A wal-index reset ahead of the header proves no end: nothing may
             // be checkpointed on it, and the position stays as it was.
             Synced::IndexReset
@@ -624,6 +686,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
                 witness,
                 end: StepEnd::Through(through),
                 changes,
+                txs,
                 ..
             } => {
                 if !changes {
@@ -631,7 +694,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
                 }
                 self.staged.files.push(file);
                 self.staged.witnesses.push(witness);
-                through
+                (through, txs)
             }
             Synced::Wrote {
                 end: StepEnd::Limited(_),
@@ -642,7 +705,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
             Ok(through) => Reached::Through(through),
             Err(position) => Reached::Short(position),
         };
-        Ok(())
+        Ok(txs)
     }
 
     /// The sequence bump; `false` when another connection holds the write lock, whose commit
@@ -682,6 +745,16 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
         let run = sealed?;
         released.map_err(Fault::from_source)?;
         let truncated = truncate && self.truncate_held()?;
+        // Nothing but our own frame since the last blocked TRUNCATE: another would only wake the
+        // next one, and the counter has nothing new to mark (docs/decisions/D391.md).
+        if self.blocked && self.bumped.is_some() && self.header()? == before {
+            self.step(Step::Incremental(self.position())).await?;
+            if self.bumped == Some(self.position().txid()) {
+                return Ok(CheckpointOutcome::Blocked {
+                    bumped: self.bumped,
+                });
+            }
+        }
         if !self.bump()? {
             return Ok(CheckpointOutcome::Overtaken);
         }
@@ -689,8 +762,15 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
             if truncate {
                 // Our bump frame and any commit the busy TRUNCATE left: staged now, so the
                 // frame does not wake the next TRUNCATE.
-                self.step(Step::Incremental(self.position())).await?;
-                return Ok(CheckpointOutcome::Busy);
+                let txs = self.step(Step::Incremental(self.position())).await?;
+                // One transaction is our frame alone: anything else may be a commit it does not
+                // mark, and the next blocked TRUNCATE writes another.
+                let bumped = (txs == 1).then(|| self.position().txid());
+                return Ok(if self.blocked {
+                    CheckpointOutcome::Blocked { bumped }
+                } else {
+                    CheckpointOutcome::Busy
+                });
             }
             return Ok(if run.busy {
                 CheckpointOutcome::Busy
@@ -741,6 +821,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
             return Err(Fault::ReadTxLost);
         }
         if run.busy {
+            self.blocked = true;
             return Ok(false);
         }
         // The TRUNCATE reset the generation the seal staged, and nothing reset it in between:
@@ -846,7 +927,8 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
 /// and follows a restarted WAL; a TRUNCATE does the same and then truncates the WAL
 /// from the writer connection, holding the read transaction. Every barrier taken is
 /// released first on a fault, and a failed release never replaces that fault.
-/// Each staged file's created-at time is read from `clock` after that step's
+/// `bumped` is the state's [`Blocked::bumped`]: a blocked TRUNCATE writes its frame only for a
+/// transaction past it. Each staged file's created-at time is read from `clock` after that step's
 /// committed read (`Env::clock`).
 ///
 /// # Errors
@@ -870,6 +952,7 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
     staging: &L,
     cfg: &SyncConfig,
     policy: &CheckpointConfig,
+    bumped: Option<Txid>,
     clock: &dyn Clock,
 ) -> Result<Checkpointed, CheckpointFailed> {
     let staging = Staging(staging);
@@ -889,6 +972,8 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
             quiet: Vec::new(),
         },
         run: None,
+        bumped,
+        blocked: false,
     };
     let result = match mode {
         CheckpointMode::Passive => protocol.checkpoint(false).await,

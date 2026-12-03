@@ -1,0 +1,6 @@
+# TRUNCATEs blocked again and again are never reported in health (docs/decisions/D391.md).
+name = "blocked-truncate-unreported"
+fix = "claude/busy-truncate"
+package = "lsr-core"
+tests = ["a_truncate_blocked_often_is_a_stall_until_one_succeeds"]
+unaided = 300

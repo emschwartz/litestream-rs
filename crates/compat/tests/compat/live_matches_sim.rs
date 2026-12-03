@@ -434,6 +434,7 @@ impl<S: WalSource, P: PageSource, C: Checkpointer> Engine<S, P, C> {
             &self.staging,
             &self.cfg,
             &lsr_core::CheckpointConfig::default(),
+            None,
             &lsr_core::FakeClock::new(Timestamp::from_unix_millis(self.now)),
         ))
         .expect("checkpoint");

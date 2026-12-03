@@ -732,6 +732,11 @@ impl FakeCheckpointer {
         self.scripts.push(script);
     }
 
+    /// Drops the scripts not used yet: the next checkpoint does what SQLite does alone.
+    pub fn clear_scripts(&mut self) {
+        self.scripts.clear();
+    }
+
     /// Every call so far, oldest first.
     #[must_use]
     pub fn calls(&self) -> &[CheckpointCall] {

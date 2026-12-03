@@ -672,6 +672,19 @@ impl Actor {
     #[must_use]
     pub fn degraded(&self, task: Task) -> Option<Degraded> {
         let own = self.kept.tasks.get(task).degraded();
+        // Blocked TRUNCATEs are a report too: replication goes on, so they keep no restore point
+        // and end with the state that counts them (`docs/decisions/D391.md`).
+        if task == Task::Checkpoint
+            && own.is_none()
+            && let Some(blocked) = self.engine.checkpoint.blocked()
+            && blocked.count >= STALLED_AFTER
+        {
+            return Some(Degraded {
+                cause: DegradedCause::Stalled(Stall::ReadersHeld),
+                since: blocked.since,
+                retries: blocked.count.get(),
+            });
+        }
         match self.kept.staging_short {
             Some(since) if task == Task::Sync && own.is_none() && !self.caught_up() => {
                 Some(Degraded {
@@ -2207,6 +2220,7 @@ impl Actor {
             env.staging,
             &self.kept.cfg.sync,
             &self.kept.cfg.checkpoint,
+            self.engine.checkpoint.blocked().and_then(|was| was.bumped),
             env.clock,
         )
         .await;
@@ -2241,7 +2255,7 @@ impl Actor {
         self.kept.tasks.get_mut(Task::Checkpoint).succeed();
         // An overtaken checkpoint did not look at the WAL again: SQLite's own word stands.
         let busy = match done.outcome {
-            CheckpointOutcome::Busy => true,
+            CheckpointOutcome::Busy | CheckpointOutcome::Blocked { .. } => true,
             CheckpointOutcome::Overtaken => run.is_some_and(|run| run.busy),
             CheckpointOutcome::LockBusy
             | CheckpointOutcome::NotRestarted

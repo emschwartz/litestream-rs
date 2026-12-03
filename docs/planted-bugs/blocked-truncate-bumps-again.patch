@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/checkpoint.rs b/crates/core/src/checkpoint.rs
+index 40a937b..dae7b67 100644
+--- a/crates/core/src/checkpoint.rs
++++ b/crates/core/src/checkpoint.rs
+@@ -749,7 +749,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
+         // next one, and the counter has nothing new to mark (docs/decisions/D391.md).
+         if self.blocked && self.bumped.is_some() && self.header()? == before {
+             self.step(Step::Incremental(self.position())).await?;
+-            if self.bumped == Some(self.position().txid()) {
++            if self.bumped == Some(self.position().txid()) && self.run.is_none() {
+                 return Ok(CheckpointOutcome::Blocked {
+                     bumped: self.bumped,
+                 });
