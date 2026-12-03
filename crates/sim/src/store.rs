@@ -1229,6 +1229,15 @@ impl HighWater {
 /// `None` when there is none. Read beneath the store, never through it.
 pub type Landed = Arc<dyn Fn(&FileKey) -> Option<u64> + Send + Sync>;
 
+/// What the code under test was shown by listings, whichever levels it asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listed {
+    /// The files listed, each with its size.
+    pub shown: Vec<(FileKey, u64)>,
+    /// Whether a listing failed, so what the others showed may be part of an unfinished whole.
+    pub failed: bool,
+}
+
 #[derive(Default)]
 struct TapState {
     events: Vec<RecorderEvent>,
@@ -1242,6 +1251,10 @@ struct TapState {
     landed: Option<Landed>,
     // Objects a commit reported failed that the bucket took all the same.
     rejected: Vec<FileKey>,
+    // What listings answered since [`RecorderLog::take_listed`] last took it.
+    listed: Listed,
+    // Deletes of one key with no successful answer.
+    unanswered: Vec<FileKey>,
 }
 
 impl std::fmt::Debug for TapState {
@@ -1285,10 +1298,23 @@ impl RecorderLog {
         lock(&self.state).rejected.clone()
     }
 
+    /// The keys of the deletes of one key alone that reached the store and were not answered
+    /// with success, in order: the engine announces no repair made by one.
+    #[must_use]
+    pub fn unanswered(&self) -> Vec<FileKey> {
+        lock(&self.state).unanswered.clone()
+    }
+
     /// Every event so far, oldest first.
     #[must_use]
     pub fn events(&self) -> Vec<RecorderEvent> {
         lock(&self.state).events.clone()
+    }
+
+    /// What listings answered since this was last called.
+    #[must_use]
+    pub fn take_listed(&self) -> Listed {
+        std::mem::take(&mut lock(&self.state).listed)
     }
 
     /// How many events there are: the created-at time the model records per commit.
@@ -1457,7 +1483,15 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         limit: PageLimit,
     ) -> Result<Listing, StoreError> {
         self.log.with(|s| bump(&mut s.counts.lists));
-        self.inner.list(level, after, limit).await
+        let listing = self.inner.list(level, after, limit).await;
+        self.log.with(|s| match &listing {
+            Ok(page) => {
+                let shown = page.files.iter().map(|info| (info.key, info.size));
+                s.listed.shown.extend(shown);
+            }
+            Err(_) => s.listed.failed = true,
+        });
+        listing
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
@@ -1526,10 +1560,18 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 
     async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
-        self.log.with(|s| bump(&mut s.counts.deletes));
+        // Noted before the request, so one a crash cuts off counts as unanswered too.
+        let alone = if let [key] = keys { Some(*key) } else { None };
+        self.log.with(|s| {
+            bump(&mut s.counts.deletes);
+            s.unanswered.extend(alone);
+        });
 
         let outcome = self.inner.delete(keys).await;
         self.log.with(|s| {
+            if outcome.is_ok() && alone.is_some() {
+                s.unanswered.pop();
+            }
             // A failed delete removed the keys the bucket no longer holds, when it says so.
             let gone: Vec<FileKey> = match (&outcome, &s.landed) {
                 (Ok(()), _) => keys.to_vec(),

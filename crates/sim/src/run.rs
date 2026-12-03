@@ -94,12 +94,16 @@ impl Failure {
     /// `steps` operations.
     #[must_use]
     pub fn message(&self, steps: u32) -> String {
+        self.told(&replay_line(self.seed, Some(steps)))
+    }
+
+    /// [`Self::message`] with `replay` as the line that replays it, for a run under another mix
+    /// than a bare replay's.
+    #[must_use]
+    pub fn told(&self, replay: &str) -> String {
         format!(
-            "seed 0x{} failed at step {}: {}\nreplay: {}",
-            self.seed,
-            self.step,
-            self.violation,
-            replay_line(self.seed, Some(steps))
+            "seed 0x{} failed at step {}: {}\nreplay: {replay}",
+            self.seed, self.step, self.violation
         )
     }
 }
@@ -152,6 +156,8 @@ pub struct RunReport {
     /// How each drain asked to end with a level-9 snapshot (`Op::ShutdownWithSnapshot`)
     /// ended it, in order.
     pub final_snapshots: Vec<lsr_core::FinalSnapshot>,
+    /// Each drain its deadline cut, in order.
+    pub cut_drains: Vec<CutDrain>,
     /// How each drain asked to end with a retention pass (`Op::ShutdownWithRetention`) ended
     /// it, in order.
     pub final_retentions: Vec<lsr_core::FinalRetention>,
@@ -534,6 +540,8 @@ struct Runner {
     /// Every injected store fault has healed and the run is judging
     /// liveness: a stall no longer imposed by the world ends nothing.
     settling: bool,
+    /// A drain's wait for its backlog is being judged in time ([`Runner::timed`]).
+    pacing: bool,
     /// The forcings in effect, and the needless-snapshot and lost-restore-point checks.
     forcings: crate::forcing::Forcings,
     judges: Judges,
@@ -714,6 +722,7 @@ impl Runner {
             restore_files: 0,
             regressions: 0,
             settling: false,
+            pacing: false,
             forcings: crate::forcing::Forcings::new(),
             judges: Judges::default(),
             go: None,
@@ -908,7 +917,7 @@ impl Runner {
                 // `poll_interval`, 250 ms by default), so a commit a tick passed over waits no
                 // longer than that. The tail judges each commit's lag as a real driver would see
                 // it: there no wait outlasts the second an `OnWalChange` wait takes here.
-                let at = if self.tail {
+                let at = if self.timed() {
                     at.min(self.now().saturating_add(Duration::from_secs(1)))
                 } else {
                     at
@@ -1075,6 +1084,7 @@ impl Runner {
         let hits0 = self.fault_hits();
         let hung0 = self.w.remote_faults.hung();
         let read_faults0 = self.remote_read_faults();
+        let list_faults0 = self.remote_op_faults(lsr_core::StoreOp::List);
         let booting = !self.actor.booted();
         if booting {
             // What this boot attempt finds staged now, files a store outage left in a local
@@ -1095,7 +1105,12 @@ impl Runner {
         let fired0 = (self.remote_fired(), fired(&self.w.staging_faults));
         let taken0 = self.w.sqlite.taken_injections().len();
         self.denials_baseline();
+        drop(self.w.remote_recorder.take_listed());
         let ended = self.run_one(plan);
+        let mut shown = self.w.remote_recorder.take_listed();
+        // The fault layer fails a listing above the recorder, which then never sees it.
+        shown.failed |= self.remote_op_faults(lsr_core::StoreOp::List) > list_faults0;
+        let shown = (shown, at);
         // Where the tick's own reads ended: past its start by what it stalled (a hung call, a
         // pause) and, under the each-read law, by its steps.
         let settled = self.now();
@@ -1131,7 +1146,10 @@ impl Runner {
             }
             TickEnd::Done(Tick::Stopped(cause)) => (self.stopped(cause), None),
             TickEnd::Done(Tick::Drained { txid }) => (Step::Drained(txid), None),
-            TickEnd::Done(Tick::DeadlineReached(_)) => (self.stopped(StopCause::Shutdown), None),
+            TickEnd::Done(Tick::DeadlineReached(left)) => {
+                self.judge_cut_drain(left)?;
+                (self.stopped(StopCause::Shutdown), None)
+            }
             TickEnd::Crashed {
                 polls, kind, lost, ..
             } => {
@@ -1176,7 +1194,13 @@ impl Runner {
             self.turns.committed();
         }
         let staging_fired = fired(&self.w.staging_faults).all > fired0.1.all;
-        self.judge_go_owed(&step, &stats, read_faults0, (booting, staging_fired))?;
+        self.judge_go_owed(
+            &step,
+            &stats,
+            &shown,
+            read_faults0,
+            (booting, staging_fired),
+        )?;
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
@@ -1605,11 +1629,25 @@ impl Runner {
     }
 
     /// Ticks until a tick's event is `until`'s ([`Op::Settle`], [`Op::UntilPublished`]), as
-    /// many ticks as a drain may take at most.
-    fn settle(&mut self, until: fn(&Self, &Event) -> bool) -> Result<(), Violation> {
+    /// many ticks as a drain may take at most. With a `pace`, what is staged must reach the
+    /// replica within its bound.
+    fn settle(
+        &mut self,
+        until: fn(&Self, &Event) -> bool,
+        mut pace: Option<tail::Pace>,
+    ) -> Result<(), Violation> {
         for _ in 0..DRAIN_TICKS {
             let spins = self.report.spins;
-            let (step, stats) = self.step(None)?;
+            let faults0 = self.faults_fired();
+            self.pacing = pace.is_some();
+            let tick = pace.as_mut().map(|pace| pace.tick(self));
+            let stepped = self.step(None);
+            self.pacing = false;
+            let (step, stats) = stepped?;
+            if let Some((timed, tick)) = pace.take().zip(tick) {
+                let faulted = self.faults_fired() != faults0;
+                pace = self.judge_backlog(timed, &tick, faulted, (&step, &stats))?;
+            }
             match step {
                 Step::Stopped(cause) if self.stop_expected(cause) => return Ok(()),
                 Step::Stopped(cause) => {
@@ -1770,7 +1808,8 @@ impl Runner {
                 // checkpoint deferred, which is as idle as the engine gets until it lets go.
                 Step::Stopped(StopCause::Shutdown) => {
                     self.reboot();
-                    self.settle(Self::drainable)?;
+                    let pace = self.backlog_pace();
+                    self.settle(Self::drainable, pace)?;
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
                 }
@@ -1791,6 +1830,42 @@ impl Runner {
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
                 }
                 Step::Ran => {}
+            }
+        }
+        within(
+            Bound::DrainTicks,
+            u64::from(DRAIN_TICKS).saturating_add(1),
+            u64::from(DRAIN_TICKS),
+        )
+    }
+
+    /// The operator stops the engine with `grace_ms` to drain in; a fresh one boots later, even
+    /// when the drain ran out of time ([`Op::Stop`]).
+    fn stop_within(&mut self, grace_ms: u64) -> Result<(), Violation> {
+        self.report.shutdowns = self.report.shutdowns.saturating_add(1);
+        let grace = Duration::from_millis(grace_ms);
+        self.actor.begin_shutdown(self.now().saturating_add(grace));
+        for _ in 0..DRAIN_TICKS {
+            match self.step(None)?.0 {
+                Step::Drained(txid) => {
+                    self.drained(txid)?;
+                    self.judge_drained()?;
+                    self.reboot();
+                    self.app.restarted(self.op_began_at);
+                    return Ok(());
+                }
+                Step::Stopped(StopCause::Shutdown) => {
+                    self.reboot();
+                    self.app.restarted(self.op_began_at);
+                    return Ok(());
+                }
+                Step::Stopped(cause) => {
+                    return Err(bug_fault(format!(
+                        "the engine stopped in a drain: {cause:?}"
+                    )));
+                }
+                Step::Degraded(cause) => self.degraded_expected(cause)?,
+                Step::Crashed | Step::Ran => {}
             }
         }
         within(
@@ -2166,10 +2241,10 @@ impl Runner {
     }
 
     /// The deadline for the stop another writer owes: a running engine that was up when the
-    /// other writer started and completed a whole listing in this tick, which showed a file of
+    /// other writer started and was shown, by a listing of any levels in this tick, a file of
     /// that writer's it can tell from its own, stopped in this tick. A boot's listing is
-    /// recovery's to judge, a crashed tick's died with it, a listing a fault cut short showed
-    /// nothing, and a tick that found files this engine confirmed gone relists before it plans
+    /// recovery's to judge, a crashed tick's died with it, a tick one of whose listings failed
+    /// owes only that it merged and deleted nothing (it may have seen part of the whole), and a tick that found files this engine confirmed gone relists before it plans
     /// anything. A staging fault may fail the tick's step before it judged what it listed: that
     /// tick owes only that it put nothing on the replica, and the next whole listing owes the
     /// stop.
@@ -2177,20 +2252,15 @@ impl Runner {
         &mut self,
         step: &Step,
         stats: &TickStats,
+        (shown, at): &(crate::store::Listed, usize),
         read_faults: u32,
         (booting, staging_fired): (bool, bool),
     ) -> Result<(), Violation> {
-        let levels = u64::try_from(lsr_core::Level::ALL.len()).unwrap_or(u64::MAX);
         let skipped = matches!(
             step,
             Step::Stopped(_) | Step::Crashed | Step::Degraded(DegradedCause::RemoteRegressed)
         );
-        if !self.go_watch
-            || booting
-            || skipped
-            || stats.remote.lists < levels
-            || self.remote_read_faults() != read_faults
-        {
+        if !self.go_watch || booting || skipped || self.remote_read_faults() != read_faults {
             return Ok(());
         }
         let failed_locally = staging_fired
@@ -2201,8 +2271,27 @@ impl Runner {
                     ..
                 })
             );
-        match self.go_owed()? {
-            Some(_) if failed_locally && stats.remote.begins == 0 && stats.remote.commits == 0 => {
+        let wrote = stats.remote.begins > 0 || stats.remote.commits > 0;
+        // An upload of the engine's own file may have gone up before the listing that failed.
+        let maintained =
+            self.w
+                .remote_recorder
+                .events()
+                .iter()
+                .skip(*at)
+                .any(|event| match event {
+                    crate::RecorderEvent::Put { key, .. } => key.level() != lsr_core::Level::ZERO,
+                    crate::RecorderEvent::Delete { .. } => true,
+                });
+        let cut_short = shown.failed && !maintained;
+        match self.go_owed(&shown.shown)? {
+            Some(_) if cut_short => {
+                self.report
+                    .reach
+                    .bump("second_writer.owed_after_cut_listing");
+                Ok(())
+            }
+            Some(_) if failed_locally && !wrote => {
                 self.report
                     .reach
                     .bump("second_writer.owed_after_local_fault");
@@ -2215,16 +2304,19 @@ impl Runner {
         }
     }
 
-    /// A file the other writer put that the running engine's last whole listing must have
-    /// stopped it for: one standing as it was put, either past everything the engine staged
+    /// A file the other writer put that a listing in this tick showed (`shown`) and must have
+    /// stopped the running engine for: one standing as it was put, either past everything the engine staged
     /// or confirmed (no writer identity tells it from the engine's own at an id the engine
     /// already holds), or over a key the engine remembers putting at another length.
-    fn go_owed(&self) -> Result<Option<lsr_core::FileKey>, Violation> {
+    fn go_owed(
+        &self,
+        shown: &[(lsr_core::FileKey, u64)],
+    ) -> Result<Option<lsr_core::FileKey>, Violation> {
         let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
             .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
         let ours = self.actor.staged().max(self.actor.replicated());
         Ok(held.files().iter().find_map(|info| {
-            if !self.w.go.stands(&info.key, info.size) {
+            if !self.w.go.stands(&info.key, info.size) || !shown.contains(&(info.key, info.size)) {
                 return None;
             }
             let past =
@@ -2312,14 +2404,18 @@ impl Runner {
     }
 
     fn remote_read_faults(&self) -> u32 {
-        let object = self
-            .w
+        self.remote_op_faults(lsr_core::StoreOp::Read)
+            .saturating_add(self.http_read_faults())
+    }
+
+    /// Every fault the replica's fault layer has fired on `op` so far.
+    fn remote_op_faults(&self, op: lsr_core::StoreOp) -> u32 {
+        self.w
             .remote_faults
             .hits()
             .iter()
-            .filter(|(op, _, _)| *op == lsr_core::StoreOp::Read)
-            .fold(0_u32, |sum, (_, _, hits)| sum.saturating_add(*hits));
-        object.saturating_add(self.http_read_faults())
+            .filter(|(hit, _, _)| *hit == op)
+            .fold(0_u32, |sum, (_, _, hits)| sum.saturating_add(*hits))
     }
 
     /// Another application connection commits: its own pages, never growing the database, and
@@ -2947,13 +3043,15 @@ impl Runner {
             Op::ClockJump(millis) => self.clock_jump(*millis),
             Op::Pause { read, millis } => self.pause(*read, *millis)?,
             Op::Tick => self.tick()?,
-            Op::Settle => self.settle(|_, event| matches!(event, Event::Idle))?,
-            Op::UntilPublished => {
-                self.settle(|_, event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))))?
-            }
+            Op::Settle => self.settle(|_, event| matches!(event, Event::Idle), None)?,
+            Op::UntilPublished => self.settle(
+                |_, event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))),
+                None,
+            )?,
             Op::Shutdown => self.shutdown(false, false)?,
             Op::ShutdownWithSnapshot => self.shutdown(true, false)?,
             Op::ShutdownWithRetention => self.shutdown(false, true)?,
+            Op::Stop { grace_ms } => self.stop_within(*grace_ms)?,
             Op::RequestSnapshot => self.actor.request_snapshot(),
             Op::Restore => self.restore_all()?,
             Op::Restart => self.restart(CrashKind::Process),
@@ -3268,6 +3366,12 @@ impl Runner {
         self.idle()?;
         self.permanent_tail()?;
         self.healthy_tail()?;
+        if self.judges.oracle {
+            let judged = self.w.check_deletes(windows(&self.maintenance))?;
+            self.report
+                .reach
+                .add("check.deletes.at_end", u64::from(judged.compacted));
+        }
         self.replica_page_size().map(drop)
     }
 }
@@ -3556,11 +3660,13 @@ mod in_tick;
 mod marks;
 mod permanent;
 mod tail;
+mod unfinished;
 mod verify;
 mod write_gate;
 
 pub use during_ticks::DuringFault;
 pub use permanent::{Condition, Missed};
+pub use unfinished::CutDrain;
 
 /// Whether a snapshot with this cause is the engine saying the history it had replicated may
 /// not continue: the database, its WAL or the staging directory went back or cannot be

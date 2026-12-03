@@ -30,6 +30,8 @@ pub const REQUIRED: &[&str] = &[
     "check.asof.refused",    // as-of refusals the planner's contract judges
     "check.stamps",          // WrongCreatedAt (ledger: time-provenance)
     "check.deletes", // RetentionTooEager, DeletedOnOneRead (ledger: delete-on-one-failed-read-*)
+    // RetentionCutsRestores (ledger: compacted-file-deleted-early)
+    "check.deletes.compacted",
     // Every chain the contract allows, restored alone (docs/decisions/D332.md): chains that
     // ran, files they held, and replicas that offered a choice (PathDependent).
     "check.paths.chains",
@@ -154,6 +156,7 @@ pub const REQUIRED: &[&str] = &[
     "permanent.disk_full.judged",
     "permanent.readers_held.judged",
     "permanent.requests_fail.judged",
+    "permanent.tripped.cleared",
     "permanent.uploads_hang.judged",
 ];
 

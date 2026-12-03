@@ -186,6 +186,139 @@ fn a_degraded_lane_pins_the_replicas_newest_transaction_until_it_recovers() {
     assert_eq!(actor.kept_restore_point(), None, "{tick:?} {tasks:?}");
 }
 
+/// A listing that shows a file the uploader has not judged is put off, not a success of
+/// maintenance: the task stays degraded and the restore point stays kept until a pass that
+/// plans from its listing succeeds. Here the kept restore point is a day old, retention
+/// wants its snapshot gone, and the first delete after the put-off listing spares it.
+#[test]
+fn a_listing_put_off_leaves_maintenance_degraded_and_the_restore_point_kept() {
+    const DAY: i64 = 86_400_000;
+    let (mut rig, mut actor) = caught_up_go_like();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    rig.settle(&mut actor, T0 + 60_000);
+    // Another task's trouble keeps this restore point first; it ends once maintenance fails.
+    let held = actor.engine.upload.confirmed().unwrap();
+    actor.fault(Task::Checkpoint, Fault::WalUnlinked, ts(T0 + 60_000));
+    assert_eq!(actor.kept_restore_point(), Some(held));
+    for day in 1..=3_u8 {
+        let at = T0 + i64::from(day) * (DAY + 120_000);
+        commit_and_settle(&mut rig, &mut actor, 10 + day, at);
+        rig.settle(&mut actor, at + 60_000);
+    }
+    rig.remote
+        .inner
+        .inject_failure(StoreOp::Delete, refused(StoreOp::Delete));
+    let last = T0 + 4 * DAY + 600_000;
+    rig.commit(14);
+    let (_, (task, _, until)) = tick_until(
+        &mut rig,
+        &mut actor,
+        last,
+        "a retention delete to be refused",
+        degraded,
+    );
+    assert_eq!(task, Task::Maintenance);
+    actor.kept.tasks.get_mut(Task::Checkpoint).succeed();
+    let was = actor.degraded(Task::Maintenance);
+    assert!(was.is_some());
+
+    // An upload whose answer is lost: the replica holds a file above what is confirmed.
+    let now = until.unix_millis();
+    rig.remote
+        .inner
+        .inject_failure_after_publish(transient(StoreOp::Upload));
+    rig.commit(20);
+    let retries = |tick: &Tick| matches!(event(tick), Some(Event::Retrying { .. }));
+    let mut lost = false;
+    for _ in 0..5 {
+        lost |= retries(&rig.tick(&mut actor, now - 1));
+        if lost {
+            break;
+        }
+    }
+    assert!(lost, "the upload's answer was lost");
+    // Maintenance has its turn while that upload waits (a prune of staged files may go first).
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        actor.engine.maintain.passed_over = state::FAIR_SHARE;
+        let lists = rig.remote.lists();
+        let tick = rig.tick(&mut actor, now);
+        seen.push(tick);
+        if rig.remote.lists() > lists {
+            break;
+        }
+    }
+    assert!(
+        matches!(
+            seen.last().and_then(event),
+            Some(Event::Maintained {
+                event: MaintainedEvent::Waiting { held: None },
+                ..
+            })
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(actor.degraded(Task::Maintenance), was);
+
+    let deletes = |tick: &Tick| {
+        matches!(
+            event(tick),
+            Some(Event::Maintained {
+                event: MaintainedEvent::Deleted(_),
+                ..
+            })
+        )
+        .then_some(())
+    };
+    let gone = rig.remote.deleted().len();
+    let (mut at, mut spared) = (now, None);
+    for _ in 0..20 {
+        (at, ()) = tick_until(&mut rig, &mut actor, at, "a delete", deletes);
+        // A prune of staged files reports as a delete too, and touches no replica file.
+        if rig.remote.deleted().len() > gone {
+            let left = block_on(Inventory::load(&rig.remote.inner)).unwrap();
+            spared = Some(crate::plan::plan(&left, crate::plan::KeyTarget::Txid(held)));
+            break;
+        }
+    }
+    assert!(
+        matches!(&spared, Some(crate::plan::PlanOutcome::Plan(chain)) if chain.reaches() == held),
+        "{spared:?}"
+    );
+    // That delete is the success: the task has recovered and the restore point goes.
+    rig.tick(&mut actor, at);
+    assert_eq!(actor.degraded(Task::Maintenance), None);
+    assert_eq!(actor.kept_restore_point(), None);
+}
+
+/// A put-off listing leaves a healthy task healthy, with no failure counted.
+#[test]
+fn a_listing_put_off_does_not_degrade_a_healthy_task() {
+    let (_rig, mut actor) = caught_up_go_like();
+    actor.list_again_later(ts(T0 + 10));
+    assert_eq!(actor.degraded(Task::Maintenance), None);
+    assert_eq!(actor.kept.tasks.get(Task::Maintenance).failures(), 0);
+    assert!(actor.kept.tasks.ready(Task::Maintenance, ts(T0 + 10)));
+    assert_eq!(actor.engine.maintain.until, Some(ts(T0 + 1_010)));
+}
+
+/// A job that found its listing out of date did nothing, so it ends no degraded state: the
+/// job planned from the next listing has to succeed first.
+#[test]
+fn a_job_to_plan_again_leaves_maintenance_degraded() {
+    use crate::maintain::{DeleteJob, Job, Outcome};
+    let (_rig, mut actor) = caught_up_go_like();
+    actor.fault(Task::Maintenance, Fault::RemoteCorrupt, ts(T0 + 10));
+    let was = actor.degraded(Task::Maintenance);
+    assert!(was.is_some());
+    let key = FileKey::new(Level::new(1).unwrap(), TxidRange::single(Txid::MIN));
+    let job = Job::Delete(DeleteJob::new(vec![key]).unwrap());
+    actor.job_ended(&job, Outcome::Replan { key }, ts(T0 + 2_000), 0);
+    assert_eq!(actor.degraded(Task::Maintenance), was);
+    actor.snapshot_merged(&job, Outcome::Replan { key }, ts(T0 + 2_000), 0);
+    assert_eq!(actor.degraded(Task::Maintenance), was);
+}
+
 /// `Bug` never continues from the state it left: the actor is rebuilt and
 /// boots again after the wait, and replication goes on.
 #[test]

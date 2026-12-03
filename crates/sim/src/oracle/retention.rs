@@ -1,4 +1,4 @@
-//! Retention never deletes inside its window.
+//! Retention never deletes what must stay restorable.
 //!
 //! Retention measures ages from an anchor that is never later than the
 //! engine's clock, and the engine's clock is never later than the latest time
@@ -10,18 +10,39 @@
 //! created after `latest - l0 retention` (a level-0 file goes only once it is
 //! that old). See the module doc of `crates/core/src/maintain/retain.rs`.
 //!
+//! A file at a level 1 to 8 has no age of its own. What it is for is restores: a chain is a
+//! snapshot and the files past its end, so a restore point stays restorable while the files
+//! from the last snapshot before it stay. The points promised are those the oldest snapshot
+//! still kept carries (the oldest in its window, or the newest when every one is older). One
+//! snapshot further back may still be under a restore that began while it stood, and that
+//! restore reads on from its end. So the file may go only if every transaction in it lies at
+//! or below the end of the last snapshot before the oldest kept one: no chain from that
+//! snapshot, or from any kept one, reads it. With no such snapshot, none may go. A file that
+//! another level merged is not excused: its end is a restore point, and the merged file has
+//! only its own. The snapshots are those the store took, less the ones deleted, and the window
+//! is measured from the latest time the engine was told, so this allows no less than the
+//! engine's own, earlier anchor would. A snapshot that left some other way only raises what
+//! this allows.
+//!
 //! The engine also deletes a file it put and could not trust (the store
-//! reported the commit failed or the bytes wrong); such keys are passed in
-//! and exempt.
+//! reported the commit failed or the bytes wrong), and a file it repaired;
+//! such keys are passed in and exempt. A repair is known by the event that
+//! announces it, or, when the delete's answer was lost, by a delete of that
+//! key alone with no answer after two bad reads of it
+//! (`World::repaired_unheard`). A lost retention delete of one key with two
+//! bad reads is excused too: the two cannot be told apart from outside.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use lsr_core::FileKey;
-use lsr_ltx::Timestamp;
+use lsr_ltx::{Timestamp, Txid};
 
 use super::Violation;
-use crate::store::{RecorderEvent, RecorderLog};
+use crate::store::RecorderEvent;
+
+#[cfg(test)]
+mod tests;
 
 /// How long retention keeps each kind of file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,28 +58,67 @@ fn before(high: Timestamp, window: Duration) -> Timestamp {
     Timestamp::from_unix_millis(high.unix_millis().saturating_sub(millis))
 }
 
-/// Judges every delete the replica took. Returns how many deleted keys were
-/// judged.
+/// How many deleted keys were judged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeletesJudged {
+    /// At level 0 or the snapshot level, by age.
+    pub aged: u32,
+    /// At levels 1 to 8, by the snapshots whose restores read them.
+    pub compacted: u32,
+}
+
+/// The snapshots the replica took.
+#[derive(Default)]
+struct Snapshots {
+    /// Where each ever taken ends.
+    ends: BTreeSet<Txid>,
+    /// The created-at time of each not deleted since.
+    held: BTreeMap<Txid, Timestamp>,
+}
+
+impl Snapshots {
+    /// The last transaction that only restores no longer promised read, if any: the end of
+    /// the last snapshot before the oldest kept one.
+    fn unpromised_upto(&self, kept_after: Timestamp) -> Option<Txid> {
+        let in_window = self.held.iter().find(|(_, created)| **created > kept_after);
+        let (kept, _) = in_window.or_else(|| self.held.last_key_value())?;
+        self.ends.range(..*kept).next_back().copied()
+    }
+}
+
+/// Judges every delete the replica took.
 ///
 /// # Errors
 /// [`Violation::RetentionTooEager`] for the first key deleted inside its
-/// window.
+/// window, and [`Violation::RetentionCutsRestores`] for the first file at a
+/// level 1 to 8 that a kept snapshot's restores, or those of the snapshot
+/// before it, may read.
 pub fn deletes(
-    remote: &RecorderLog,
+    remote: impl IntoIterator<Item = RecorderEvent>,
     windows: Windows,
     exempt: &[FileKey],
-) -> Result<u32, Violation> {
+) -> Result<DeletesJudged, Violation> {
     let mut created: BTreeMap<FileKey, Timestamp> = BTreeMap::new();
-    let mut judged = 0_u32;
-    for event in remote.events() {
+    let mut snapshots = Snapshots::default();
+    let mut judged = DeletesJudged::default();
+    for event in remote {
         match event {
             RecorderEvent::Put {
                 key, created_at, ..
             } => {
                 created.insert(key, created_at);
+                if key.level().is_snapshot() {
+                    snapshots.ends.insert(key.range().max());
+                    snapshots.held.insert(key.range().max(), created_at);
+                }
             }
             RecorderEvent::Delete { keys, high, .. } => {
+                // One request deletes its keys in any order: judged by the snapshots before it.
+                let unpromised = snapshots.unpromised_upto(before(high, windows.snapshots));
                 for key in keys {
+                    if key.level().is_snapshot() {
+                        snapshots.held.remove(&key.range().max());
+                    }
                     let Some(created_at) = created.remove(&key) else {
                         continue;
                     };
@@ -70,10 +130,17 @@ pub fn deletes(
                     } else if key.level().get() == 0 {
                         windows.level_zero.map(|window| before(high, window))
                     } else {
+                        judged.compacted = judged.compacted.saturating_add(1);
+                        if unpromised.is_none_or(|upto| key.range().max() > upto) {
+                            return Err(Violation::RetentionCutsRestores {
+                                key,
+                                unpromised: unpromised.map(Txid::get),
+                            });
+                        }
                         None
                     };
                     if let Some(kept_after) = kept_after {
-                        judged = judged.saturating_add(1);
+                        judged.aged = judged.aged.saturating_add(1);
                         if created_at > kept_after {
                             return Err(Violation::RetentionTooEager {
                                 key,

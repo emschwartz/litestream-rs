@@ -759,6 +759,36 @@ fn a_draining_course_syncs_without_checkpointing() {
     assert!(matches!(tick, Tick::DeadlineReached(_)), "{tick:?}");
 }
 
+/// A drain that ends during a local course counts the files the course keeps in its slot: the
+/// replica holds none of them. Level 0's are counted too, as no listing said what it holds. The
+/// next process, stopped before its boot, counts them the same.
+#[test]
+fn a_deadline_in_a_local_course_counts_the_files_in_its_slot() {
+    let (mut rig, mut actor, at) = restarted_down(checkpointing());
+    for n in 4..10_u8 {
+        rig.commit(n);
+        rig.settle(&mut actor, at + i64::from(n));
+    }
+    let staged = u32::try_from(all_staged(&rig).len()).unwrap();
+    assert!(staged > 6, "{staged}");
+    actor.begin_shutdown(ts(at + 5_000));
+    let mut next = Actor::new(checkpointing());
+    next.begin_shutdown(ts(at + 5_000));
+    for actor in [&mut actor, &mut next] {
+        let tick = rig.tick(actor, at + 5_000);
+        assert!(
+            matches!(
+                tick,
+                Tick::DeadlineReached(Unfinished {
+                    staged_not_uploaded,
+                    ..
+                }) if staged_not_uploaded == staged
+            ),
+            "{staged} staged: {tick:?}"
+        );
+    }
+}
+
 /// The staged files the course began over, and each it stages, count toward the cap on
 /// staged files, as a booted engine's pending files do.
 #[test]

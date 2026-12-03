@@ -1,0 +1,15 @@
+diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
+index d2c7e559a..fd344b659 100644
+--- a/crates/core/src/compact.rs
++++ b/crates/core/src/compact.rs
+@@ -572,9 +572,7 @@ impl Opening {
+         read_until: u64,
+     ) -> Result<bool, CompactError> {
+         for slot in slots.iter_mut().skip(self.opened.len()) {
+-            if self.bytes_read >= read_until {
+-                break;
+-            }
++            let _ = read_until;
+             let Some(reader) = self.waiting.next() else {
+                 break;
+             };

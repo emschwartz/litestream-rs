@@ -642,6 +642,15 @@ impl StagedPages {
         }
     }
 
+    /// Every file in a local course's slot (`crate::actor`'s `local` module), from the first
+    /// page.
+    pub(crate) const fn slot() -> Self {
+        Self {
+            at: Some(ListAt::first(Level::LOCAL_COURSE)),
+            from: None,
+        }
+    }
+
     /// The next page's files at or after `from` (possibly none), or `None` past the last page.
     ///
     /// # Errors

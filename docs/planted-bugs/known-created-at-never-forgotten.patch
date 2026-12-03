@@ -10,4 +10,4 @@ diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
 -                }
                  MaintainedEvent::Deleted(count)
              }
-             Outcome::Replan { .. } => MaintainedEvent::Replan,
+             // The job did nothing, so it ends no degraded state.

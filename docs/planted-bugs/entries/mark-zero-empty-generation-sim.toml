@@ -1,0 +1,9 @@
+# The simulator's own cover of the same defect: a power loss leaves a WAL header with no frames, and
+# the next commit writes a new header.
+name = "mark-zero-empty-generation-sim"
+patch = "mark-zero-empty-generation"
+fix = "claude/rewound-snapshot"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["needless_snapshot::a_new_wal_header_over_an_empty_pinned_generation_is_followed"]
+unaided_miss = "Needs a WAL generation with a header and no frames, seen by a running engine, then a new header with random salts: the swarm draws that in about 3 of 2000 seeds and none of the first 300; needless_snapshot::a_new_wal_header_over_an_empty_pinned_generation_is_followed is its cover in the simulator."

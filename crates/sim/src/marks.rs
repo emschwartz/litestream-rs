@@ -298,7 +298,10 @@ impl Class {
             Op::OtherProcessReader { .. } => Self::OtherProcessReader,
             Op::OtherProcessCheckpoint(_) => Self::OtherProcessCheckpoint,
             Op::Tick | Op::Settle | Op::UntilPublished => Self::Tick,
-            Op::Shutdown | Op::ShutdownWithSnapshot | Op::ShutdownWithRetention => Self::Shutdown,
+            Op::Shutdown
+            | Op::ShutdownWithSnapshot
+            | Op::ShutdownWithRetention
+            | Op::Stop { .. } => Self::Shutdown,
             Op::RequestSnapshot => Self::RequestSnapshot,
             Op::Restore => Self::Restore,
             Op::Heal => Self::Heal,
@@ -666,6 +669,7 @@ pub fn required_keys() -> Vec<String> {
             "permanent.readers_held.judged",
             "permanent.requests_fail.judged",
             "permanent.store_down.judged",
+            "permanent.tripped.cleared",
             "permanent.uploads_hang.judged",
             "restore.during.completed",
             "restore.during.replanned",
