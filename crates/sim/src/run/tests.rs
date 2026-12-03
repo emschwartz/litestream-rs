@@ -179,8 +179,8 @@ fn two_clock_set_backs_add_up_in_the_retry_allowance() {
         fault: Fault::StoreTransient,
         until: at(held.unix_millis() + cap + millis),
     };
-    assert!(capped(&waits(30_000), held, slack).is_ok());
-    assert!(capped(&waits(30_001), held, slack).is_err());
+    capped(&waits(30_000), held, slack).unwrap();
+    capped(&waits(30_001), held, slack).unwrap_err();
     // Half of the 10 s the wall ran on between the two set-backs closed part of the first lead.
     assert_eq!(slew_after(Some(once), at(1_010_000), 30_000).1, 25_000);
     // A lead that closed long ago adds nothing.
