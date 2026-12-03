@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index b48fdb3b1..0457aaafa 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1690,7 +1690,7 @@ impl Actor {
+         // alone would count low. A local course's files, this process's or an earlier one's, wait
+         // in their slot until a boot moves them to level 0: the replica holds none of them.
+         let mut listed = Some(0_usize);
+-        for mut pages in [StagedPages::from(None), StagedPages::slot()] {
++        for mut pages in [StagedPages::from(None)] {
+             loop {
+                 match pages.next(env.staging).await {
+                     Ok(Some(files)) => {

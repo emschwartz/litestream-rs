@@ -1,0 +1,108 @@
+//! What a drain cut by its deadline says it left ([`lsr_core::Unfinished`]), judged against the
+//! replica's own listing and the model's commits.
+//!
+//! The report may count high (an upload whose answer was lost is on the replica and not
+//! confirmed), never low: it counts every staged file past the replica's newest transaction, and
+//! every WAL byte past the newest file held when the newest commit is in the WAL. A run in
+//! which staging or the replica was changed from outside has no such count to hold the engine
+//! to: those reports are counted under `drain_report.skipped`, every other under `drain_report.judged`.
+
+use lsr_core::Unfinished;
+
+use super::Runner;
+use crate::bug_fault;
+use crate::oracle::Violation;
+
+/// A drain its deadline cut: what the engine said was left, and what was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CutDrain {
+    /// What the engine reported.
+    pub reported: Unfinished,
+    /// Staged files past the replica's newest transaction, a local course's in its slot
+    /// (`crate::slot`) among them.
+    pub staged: u64,
+    /// The newest commit is in no staged file and not on the replica.
+    pub unstaged: bool,
+    /// That commit's frames are in the WAL as it is now.
+    pub in_wal: bool,
+    /// The WAL bytes from the end of the newest file, staged or on the replica, to the end of
+    /// the newest commit, or to that end from the WAL's start when the two are in different
+    /// generations.
+    pub unstaged_bytes: u64,
+}
+
+impl Runner {
+    /// Judges what a drain reported at its deadline.
+    pub(super) fn judge_cut_drain(&mut self, reported: Unfinished) -> Result<(), Violation> {
+        let cut = self.cut_drain(reported)?;
+        self.report.cut_drains.push(cut);
+        let outside = self.staging_disturbed
+            || self.put_back > 0
+            || self.database_put_back
+            || !self.w.lost.is_empty()
+            || self.w.model.rewound()
+            || self.foreign_stands()?;
+        if outside {
+            self.report.reach.bump("drain_report.skipped");
+            return Ok(());
+        }
+        self.report.reach.bump("drain_report.judged");
+        if cut.unstaged {
+            self.report.reach.bump("drain_report.unstaged");
+        }
+        if cut.staged > 0 {
+            self.report.reach.bump("drain_report.staged");
+        }
+        // Commits checkpointed out of the WAL before the engine staged them are in the database
+        // file alone, which the report has no count for (known wrong, pinned by
+        // `a_stop_before_the_boot_snapshot_counts_only_the_wal_that_is_left`).
+        if cut.unstaged && !cut.in_wal {
+            self.report.reach.bump("drain_report.out_of_the_wal");
+        }
+        let low = u64::from(reported.staged_not_uploaded) < cut.staged
+            || (cut.in_wal && reported.unsynced_wal_bytes < cut.unstaged_bytes);
+        if low {
+            return Err(bug_fault(format!(
+                "a drain's deadline reported less than the replica lacks: {cut:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn cut_drain(&self, reported: Unfinished) -> Result<CutDrain, Violation> {
+        let held = self.w.remote_newest();
+        let files = self
+            .w
+            .staged_and_slot()
+            .map_err(|err| bug_fault(format!("listing staging failed: {err}")))?;
+        let staged = files
+            .iter()
+            .filter(|key| Some(key.range().max().get()) > held)
+            .count();
+        let newest = self.w.model.newest_commit();
+        let origin = self.w.newest_commit_held();
+        let unstaged = newest.is_some() && origin.is_none_or(|(commit, _)| Some(commit) != newest);
+        let unstaged_bytes = newest
+            .filter(|_| unstaged)
+            .and_then(|id| self.w.model.rec(id))
+            .map_or(0, |rec| match origin {
+                Some((_, Some((salts, end)))) if salts == rec.salts => {
+                    rec.end.get().saturating_sub(end)
+                }
+                Some(_) | None => rec.end.get(),
+            });
+        let in_wal = unstaged
+            && newest
+                .and_then(|id| self.w.model.rec(id))
+                .is_some_and(|rec| {
+                    rec.salts == self.w.sqlite.salts() && self.w.sqlite.mx_frame() > 0
+                });
+        Ok(CutDrain {
+            reported,
+            staged: u64::try_from(staged).unwrap_or(u64::MAX),
+            unstaged,
+            in_wal,
+            unstaged_bytes,
+        })
+    }
+}

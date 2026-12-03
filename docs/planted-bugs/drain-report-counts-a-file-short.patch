@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index b48fdb3b1..aca4f593a 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1697,6 +1697,7 @@ impl Actor {
+                         let past = files
+                             .iter()
+                             .filter(|info| Some(info.key.range().min()) > confirmed)
++                            .skip(1)
+                             .count();
+                         listed = listed.map(|count| count.saturating_add(past));
+                     }

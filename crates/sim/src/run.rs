@@ -156,6 +156,8 @@ pub struct RunReport {
     /// How each drain asked to end with a level-9 snapshot (`Op::ShutdownWithSnapshot`)
     /// ended it, in order.
     pub final_snapshots: Vec<lsr_core::FinalSnapshot>,
+    /// Each drain its deadline cut, in order.
+    pub cut_drains: Vec<CutDrain>,
     /// How each drain asked to end with a retention pass (`Op::ShutdownWithRetention`) ended
     /// it, in order.
     pub final_retentions: Vec<lsr_core::FinalRetention>,
@@ -1138,7 +1140,10 @@ impl Runner {
             }
             TickEnd::Done(Tick::Stopped(cause)) => (self.stopped(cause), None),
             TickEnd::Done(Tick::Drained { txid }) => (Step::Drained(txid), None),
-            TickEnd::Done(Tick::DeadlineReached(_)) => (self.stopped(StopCause::Shutdown), None),
+            TickEnd::Done(Tick::DeadlineReached(left)) => {
+                self.judge_cut_drain(left)?;
+                (self.stopped(StopCause::Shutdown), None)
+            }
             TickEnd::Crashed {
                 polls, kind, lost, ..
             } => {
@@ -1813,6 +1818,42 @@ impl Runner {
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
                 }
                 Step::Ran => {}
+            }
+        }
+        within(
+            Bound::DrainTicks,
+            u64::from(DRAIN_TICKS).saturating_add(1),
+            u64::from(DRAIN_TICKS),
+        )
+    }
+
+    /// The operator stops the engine with `grace_ms` to drain in; a fresh one boots later, even
+    /// when the drain ran out of time ([`Op::Stop`]).
+    fn stop_within(&mut self, grace_ms: u64) -> Result<(), Violation> {
+        self.report.shutdowns = self.report.shutdowns.saturating_add(1);
+        let grace = Duration::from_millis(grace_ms);
+        self.actor.begin_shutdown(self.now().saturating_add(grace));
+        for _ in 0..DRAIN_TICKS {
+            match self.step(None)?.0 {
+                Step::Drained(txid) => {
+                    self.drained(txid)?;
+                    self.judge_drained()?;
+                    self.reboot();
+                    self.app.restarted(self.op_began_at);
+                    return Ok(());
+                }
+                Step::Stopped(StopCause::Shutdown) => {
+                    self.reboot();
+                    self.app.restarted(self.op_began_at);
+                    return Ok(());
+                }
+                Step::Stopped(cause) => {
+                    return Err(bug_fault(format!(
+                        "the engine stopped in a drain: {cause:?}"
+                    )));
+                }
+                Step::Degraded(cause) => self.degraded_expected(cause)?,
+                Step::Crashed | Step::Ran => {}
             }
         }
         within(
@@ -2977,6 +3018,7 @@ impl Runner {
             Op::Shutdown => self.shutdown(false, false)?,
             Op::ShutdownWithSnapshot => self.shutdown(true, false)?,
             Op::ShutdownWithRetention => self.shutdown(false, true)?,
+            Op::Stop { grace_ms } => self.stop_within(*grace_ms)?,
             Op::RequestSnapshot => self.actor.request_snapshot(),
             Op::Restore => self.restore_all()?,
             Op::Restart => self.restart(CrashKind::Process),
@@ -3585,11 +3627,13 @@ mod in_tick;
 mod marks;
 mod permanent;
 mod tail;
+mod unfinished;
 mod verify;
 mod write_gate;
 
 pub use during_ticks::DuringFault;
 pub use permanent::{Condition, Missed};
+pub use unfinished::CutDrain;
 
 /// Whether a snapshot with this cause is the engine saying the history it had replicated may
 /// not continue: the database, its WAL or the staging directory went back or cannot be

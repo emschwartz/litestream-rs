@@ -156,8 +156,8 @@ use crate::store::{Denied, ObjectStore, PageLimit, StoreError, WriteMode};
 use crate::sync::{Step, StepEnd, SyncConfig, Synced, sync_step, wal_barrier};
 use crate::takeover::TakeoverRecord;
 use crate::upload::{
-    Did, InFlight, Unsent, UploadConfig, UploadFailed, UploadPlan, UploadState, Uploaded,
-    drop_staged_from, inventory_fault, plan_upload, upload_step,
+    Did, InFlight, StagedPages, Unsent, UploadConfig, UploadFailed, UploadPlan, UploadState,
+    Uploaded, drop_staged_from, inventory_fault, plan_upload, upload_step,
 };
 use crate::verify::LivePages;
 use crate::witness::{Bad, Base, Scan, Witnessed, scan, still_holds};
@@ -1687,22 +1687,24 @@ impl Actor {
         };
         let confirmed = self.engine.upload.confirmed();
         // Every page: a long outage stages more files than one page lists, and the first page
-        // alone would count low.
-        let mut pages = crate::upload::StagedPages::from(None);
+        // alone would count low. A local course's files, this process's or an earlier one's, wait
+        // in their slot until a boot moves them to level 0: the replica holds none of them.
         let mut listed = Some(0_usize);
-        loop {
-            match pages.next(env.staging).await {
-                Ok(Some(files)) => {
-                    let past = files
-                        .iter()
-                        .filter(|info| Some(info.key.range().min()) > confirmed)
-                        .count();
-                    listed = listed.map(|count| count.saturating_add(past));
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    listed = None;
-                    break;
+        for mut pages in [StagedPages::from(None), StagedPages::slot()] {
+            loop {
+                match pages.next(env.staging).await {
+                    Ok(Some(files)) => {
+                        let past = files
+                            .iter()
+                            .filter(|info| Some(info.key.range().min()) > confirmed)
+                            .count();
+                        listed = listed.map(|count| count.saturating_add(past));
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        listed = None;
+                        break;
+                    }
                 }
             }
         }
