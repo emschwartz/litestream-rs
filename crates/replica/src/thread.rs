@@ -26,7 +26,7 @@
 //! an engine that cannot read the WAL knows no better. Until one has booted, what is left is
 //! counted high, never low, as the engine counts what it cannot read: the last booted
 //! engine's count, raised to the WAL file's length and to the staged files past the last
-//! transaction the replica held.
+//! transaction the replica held. A reading that fails leaves its count unknown, never low.
 //!
 //! Fail-stop's write gate is this thread's too: a third connection ([`WriteGate`]), apart
 //! from the engine's two, that holds a write transaction while [`lsr_core::blocks_writes`]
@@ -64,7 +64,7 @@ use crate::health::{Counters, FailStop, Gone, Phase, StopOutcome, Writes};
 use crate::meta::{MetaLock, remove_takeover, write_takeover};
 use crate::pace::Paced;
 use crate::readers::Guarded;
-use crate::replicator::Shared;
+use crate::replicator::{Shared, raised};
 use crate::runtime::{Runtime, later};
 use crate::scheduled::Scheduled;
 use crate::store::{DynStore, Metered};
@@ -124,8 +124,8 @@ impl Default for Progress {
             replicated: None,
             unreplicated_since: None,
             left: Unfinished {
-                unsynced_wal_bytes: 0,
-                staged_not_uploaded: 0,
+                unsynced_wal_bytes: Some(0),
+                staged_not_uploaded: Some(0),
             },
             advanced: false,
         }
@@ -152,7 +152,7 @@ impl Progress {
         }
         // Only what is not staged: a staged file the replica lacks is the engine's own lag
         // clock, dated from that file, which is never later than this reading.
-        let behind = left.unsynced_wal_bytes > 0;
+        let behind = left.unsynced_wal_bytes != Some(0);
         // The first booted reading finds lag that began before this process did, when the
         // database's last write says so: no commit is newer than it, so the age from there is
         // never too long. A process restarted every few seconds over a staging directory that
@@ -941,9 +941,10 @@ impl Worker {
         let staged = actor.staged().map_or(0, Txid::get);
         let replicated = actor.replicated().map_or(0, Txid::get);
         Some(Unfinished {
-            unsynced_wal_bytes: actor.unsynced_bytes(committed),
-            staged_not_uploaded: u32::try_from(staged.saturating_sub(replicated))
-                .unwrap_or(u32::MAX),
+            unsynced_wal_bytes: Some(actor.unsynced_bytes(committed)),
+            staged_not_uploaded: Some(
+                u32::try_from(staged.saturating_sub(replicated)).unwrap_or(u32::MAX),
+            ),
         })
     }
 
@@ -952,12 +953,13 @@ impl Worker {
         let kept = self.progress.left;
         let confirmed = self.progress.replicated.map(|(txid, _)| txid);
         // Every page: a long outage stages more files than one page lists, and the first page
-        // alone would count low. A page that cannot be listed ends the count where it is.
-        let mut staged = 0_u32;
+        // alone would count low. A page that cannot be listed leaves the count unknown.
+        let mut staged = Some(0_u32);
         let mut at = Some(ListAt::first(Level::ZERO));
         while let Some(here) = at {
             let Ok(page) = block_on(self.staging.list(here.level, here.after, PageLimit::MAX))
             else {
+                staged = None;
                 break;
             };
             let past = page
@@ -965,32 +967,33 @@ impl Worker {
                 .iter()
                 .filter(|info| Some(info.key.range().max()) > confirmed)
                 .count();
-            staged = staged.saturating_add(u32::try_from(past).unwrap_or(u32::MAX));
-            at = here.following(page.next).ok().flatten();
+            let past = u32::try_from(past).unwrap_or(u32::MAX);
+            staged = staged.map(|count| count.saturating_add(past));
+            let Ok(next) = here.following(page.next) else {
+                staged = None;
+                break;
+            };
+            at = next;
         }
         Unfinished {
-            unsynced_wal_bytes: kept.unsynced_wal_bytes.max(self.wal_len()),
-            staged_not_uploaded: kept.staged_not_uploaded.max(staged),
+            unsynced_wal_bytes: raised(kept.unsynced_wal_bytes, self.wal_len()),
+            staged_not_uploaded: raised(kept.staged_not_uploaded, staged),
         }
     }
 
     /// The WAL's length: through the connection, or from a stat of its path when there is
-    /// none. No descriptor is opened.
-    fn wal_len(&self) -> u64 {
+    /// none; `None` when there is no file or it cannot be read. No descriptor is opened.
+    fn wal_len(&self) -> Option<u64> {
         match self.sqlite.clone() {
-            Some(mut wal) => wal
-                .len()
-                .ok()
-                .flatten()
-                .map_or(0, lsr_core::WalFileLen::bytes),
-            None => std::fs::metadata(&self.shared.wal).map_or(0, |meta| meta.len()),
+            Some(mut wal) => wal.len().ok().flatten().map(lsr_core::WalFileLen::bytes),
+            None => self.shared.wal_len(),
         }
     }
 
     /// The WAL's and the database's sizes, from a stat: no descriptor is opened.
     fn sizes(&self) -> (u64, u64) {
         let db = std::fs::metadata(&self.database).map_or(0, |meta| meta.len());
-        (self.wal_len(), db)
+        (self.wal_len().unwrap_or(0), db)
     }
 
     fn degraded(&self) -> [Option<Degraded>; 5] {

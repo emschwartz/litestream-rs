@@ -613,13 +613,14 @@ impl Daemon {
                 staged_not_uploaded,
             })) => {
                 let replicated = replicated.map_or_else(|| "none".to_owned(), |t| t.to_string());
+                let count = |n: Option<u64>| n.map_or_else(|| Value::from("unknown"), Value::from);
                 let fields = [
                     at,
                     ("last_replicated_txid", replicated.into()),
-                    ("unsynced_wal_bytes", (*unsynced_wal_bytes).into()),
+                    ("unsynced_wal_bytes", count(*unsynced_wal_bytes)),
                     (
                         "staged_not_uploaded",
-                        u64::from(*staged_not_uploaded).into(),
+                        count(staged_not_uploaded.map(u64::from)),
                     ),
                 ];
                 self.log.error(NOT_DRAINED, &fields);
@@ -912,8 +913,8 @@ mod tests {
             Mode::Serving,
         );
         let end = End::Stopped(StopOutcome::DeadlineReached(Unfinished {
-            unsynced_wal_bytes: 115_009_832,
-            staged_not_uploaded: 0,
+            unsynced_wal_bytes: Some(115_009_832),
+            staged_not_uploaded: Some(0),
         }));
         daemon.ended(Path::new("/data/big.db"), &end, lsr_ltx::Txid::new(0xa67));
         let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
@@ -928,6 +929,15 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("unsynced_wal_bytes=115009832"), "{out}");
+        assert!(out.contains("staged_not_uploaded=0"), "{out}");
+        let end = End::Stopped(StopOutcome::DeadlineReached(Unfinished {
+            unsynced_wal_bytes: None,
+            staged_not_uploaded: None,
+        }));
+        daemon.ended(Path::new("/data/big.db"), &end, lsr_ltx::Txid::new(0xa67));
+        let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("unsynced_wal_bytes=unknown"), "{out}");
+        assert!(out.contains("staged_not_uploaded=unknown"), "{out}");
     }
 
     /// An application holding the write lock while the database opens makes the start busy.

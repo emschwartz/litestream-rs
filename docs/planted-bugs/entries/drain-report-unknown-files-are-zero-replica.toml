@@ -1,0 +1,6 @@
+# After a panic, a staging directory that cannot be listed is reported as no staged files.
+name = "drain-report-unknown-files-are-zero-replica"
+fix = "claude/unfinished-unknown"
+package = "lsr-replica"
+test_bin = "replica"
+tests = ["rebuild::a_deadline_report_after_a_panic_with_staging_unlistable_reports_the_files_unknown"]

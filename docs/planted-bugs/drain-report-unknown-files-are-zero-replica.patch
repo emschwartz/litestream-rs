@@ -1,0 +1,12 @@
+diff --git a/crates/replica/src/thread.rs b/crates/replica/src/thread.rs
+--- a/crates/replica/src/thread.rs
++++ b/crates/replica/src/thread.rs
+@@ -959,7 +959,7 @@ impl Worker {
+         while let Some(here) = at {
+             let Ok(page) = block_on(self.staging.list(here.level, here.after, PageLimit::MAX))
+             else {
+-                staged = None;
++                staged = Some(0);
+                 break;
+             };
+             let past = page

@@ -419,8 +419,8 @@ fn a_drain_past_its_deadline_aborts_the_file_in_flight() {
     assert_eq!(
         rig.tick(&mut actor, T0 + 10),
         Tick::DeadlineReached(Unfinished {
-            unsynced_wal_bytes: 0,
-            staged_not_uploaded: 1,
+            unsynced_wal_bytes: Some(0),
+            staged_not_uploaded: Some(1),
         })
     );
     assert_eq!(sent(&actor), None);

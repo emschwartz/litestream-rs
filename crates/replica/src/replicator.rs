@@ -118,9 +118,11 @@ impl Shared {
                 booted: false,
                 outcome: None,
                 tick_began: None,
+                // Nothing is measured before the first tick ends. A cut-off stop raises the bytes
+                // to the WAL's length; nothing raises the files.
                 left: Unfinished {
-                    unsynced_wal_bytes: 0,
-                    staged_not_uploaded: 0,
+                    unsynced_wal_bytes: Some(0),
+                    staged_not_uploaded: None,
                 },
                 stopping: false,
             }),
@@ -128,6 +130,12 @@ impl Shared {
             commands: Mutex::new(Commands::default()),
             thread: Mutex::new(None),
         }
+    }
+
+    /// The WAL file's length, from a stat of its path; `None` when there is no file or the stat
+    /// fails.
+    pub(crate) fn wal_len(&self) -> Option<u64> {
+        std::fs::metadata(&self.wal).ok().map(|meta| meta.len())
     }
 
     fn forked(&self) -> bool {
@@ -672,13 +680,18 @@ fn stop_answer(state: &State, died: bool, now: Timestamp, deadline: Timestamp) -
     (now >= deadline && stuck).then_some(Answer::CutOff(state.left))
 }
 
+/// The larger of two counts; unknown when either is, as the unknown one may be the larger.
+pub(crate) fn raised<N: Ord>(count: Option<N>, least: Option<N>) -> Option<N> {
+    count.zip(least).map(|(count, least)| count.max(least))
+}
+
 /// What a stop cut off inside a tick reports. `left` was measured before that tick began, which
 /// may be minutes ago (one compaction is one tick), and everything committed since is past it:
 /// the WAL file's length `wal_len` bounds the unsynced bytes from above, so they are counted
-/// high, never low.
-fn cut_off(left: Unfinished, wal_len: u64) -> StopOutcome {
+/// high, never low. With no length they are unknown.
+fn cut_off(left: Unfinished, wal_len: Option<u64>) -> StopOutcome {
     StopOutcome::DeadlineReached(Unfinished {
-        unsynced_wal_bytes: left.unsynced_wal_bytes.max(wal_len),
+        unsynced_wal_bytes: raised(left.unsynced_wal_bytes, wal_len),
         ..left
     })
 }
@@ -692,10 +705,7 @@ fn settle_stop(shared: &Shared, deadline: Timestamp) -> StopOutcome {
     });
     match answer {
         Some(Answer::Ended(outcome)) => outcome,
-        Some(Answer::CutOff(left)) => cut_off(
-            left,
-            std::fs::metadata(&shared.wal).map_or(0, |meta| meta.len()),
-        ),
+        Some(Answer::CutOff(left)) => cut_off(left, shared.wal_len()),
         None => StopOutcome::Gone(Gone::ThreadDied),
     }
 }
@@ -858,8 +868,8 @@ mod tests {
             outcome: None,
             tick_began: Some(began),
             left: Unfinished {
-                unsynced_wal_bytes: 7,
-                staged_not_uploaded: 2,
+                unsynced_wal_bytes: Some(7),
+                staged_not_uploaded: Some(2),
             },
             stopping: true,
         }
@@ -934,8 +944,8 @@ mod tests {
     fn a_stop_is_cut_off_only_by_a_tick_from_before_its_deadline() {
         let deadline = at(1_000);
         let cut = Some(Answer::CutOff(Unfinished {
-            unsynced_wal_bytes: 7,
-            staged_not_uploaded: 2,
+            unsynced_wal_bytes: Some(7),
+            staged_not_uploaded: Some(2),
         }));
         let early = ticking_since(at(999));
         assert_eq!(stop_answer(&early, false, deadline, deadline), cut);
@@ -954,22 +964,49 @@ mod tests {
     #[test]
     fn a_stop_cut_off_inside_a_tick_counts_the_wal_written_since() {
         let left = Unfinished {
-            unsynced_wal_bytes: 325_480,
-            staged_not_uploaded: 0,
+            unsynced_wal_bytes: Some(325_480),
+            staged_not_uploaded: Some(0),
         };
         assert_eq!(
-            cut_off(left, 115_009_832),
+            cut_off(left, Some(115_009_832)),
             StopOutcome::DeadlineReached(Unfinished {
-                unsynced_wal_bytes: 115_009_832,
-                staged_not_uploaded: 0,
+                unsynced_wal_bytes: Some(115_009_832),
+                staged_not_uploaded: Some(0),
             })
         );
         // A WAL cut back below the measure (a checkpoint the tick ran) keeps the measure.
         assert_eq!(
-            cut_off(left, 4_096),
+            cut_off(left, Some(4_096)),
             StopOutcome::DeadlineReached(Unfinished {
-                unsynced_wal_bytes: 325_480,
-                staged_not_uploaded: 0,
+                unsynced_wal_bytes: Some(325_480),
+                staged_not_uploaded: Some(0),
+            })
+        );
+        // With no length the commits since are not bounded: unknown, not the old measure.
+        assert_eq!(
+            cut_off(left, None),
+            StopOutcome::DeadlineReached(Unfinished {
+                unsynced_wal_bytes: None,
+                staged_not_uploaded: Some(0),
+            })
+        );
+    }
+
+    /// A stop cut off inside the first tick has no measure of staging yet.
+    #[test]
+    fn a_stop_cut_off_inside_the_first_tick_reports_the_files_unknown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("db");
+        std::fs::write(&path, b"").unwrap();
+        let file = DatabaseFile::of(&path).unwrap();
+        let shared = Shared::new(&path, file, &Config::default(), &Runtime::system());
+        std::fs::write(&shared.wal, [0; 32]).unwrap();
+        shared.update(|state| state.tick_began = Some(at(0)));
+        assert_eq!(
+            settle_stop(&shared, at(1)),
+            StopOutcome::DeadlineReached(Unfinished {
+                unsynced_wal_bytes: Some(32),
+                staged_not_uploaded: None,
             })
         );
     }
