@@ -1253,6 +1253,8 @@ struct TapState {
     rejected: Vec<FileKey>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
     listed: Listed,
+    // Deletes of one key with no successful answer.
+    unanswered: Vec<FileKey>,
 }
 
 impl std::fmt::Debug for TapState {
@@ -1294,6 +1296,13 @@ impl RecorderLog {
     #[must_use]
     pub fn rejected(&self) -> Vec<FileKey> {
         lock(&self.state).rejected.clone()
+    }
+
+    /// The keys of the deletes of one key alone that reached the store and were not answered
+    /// with success, in order: the engine announces no repair made by one.
+    #[must_use]
+    pub fn unanswered(&self) -> Vec<FileKey> {
+        lock(&self.state).unanswered.clone()
     }
 
     /// Every event so far, oldest first.
@@ -1551,10 +1560,18 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 
     async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
-        self.log.with(|s| bump(&mut s.counts.deletes));
+        // Noted before the request, so one a crash cuts off counts as unanswered too.
+        let alone = if let [key] = keys { Some(*key) } else { None };
+        self.log.with(|s| {
+            bump(&mut s.counts.deletes);
+            s.unanswered.extend(alone);
+        });
 
         let outcome = self.inner.delete(keys).await;
         self.log.with(|s| {
+            if outcome.is_ok() && alone.is_some() {
+                s.unanswered.pop();
+            }
             // A failed delete removed the keys the bucket no longer holds, when it says so.
             let gone: Vec<FileKey> = match (&outcome, &s.landed) {
                 (Ok(()), _) => keys.to_vec(),

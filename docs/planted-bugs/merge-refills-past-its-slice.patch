@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
+index d2c7e559a..3e348fca7 100644
+--- a/crates/core/src/compact.rs
++++ b/crates/core/src/compact.rs
+@@ -697,7 +697,7 @@ impl Merge {
+         let mut filled = true;
+         let inputs = std::iter::once(&mut self.first).chain(self.rest.iter_mut());
+         for (input, slot) in inputs.zip(slots.iter_mut()) {
+-            let bytes = (&mut self.bytes_read, read_until);
++            let bytes = (&mut self.bytes_read, if read_until > 0 { u64::MAX } else { 0 });
+             filled &= input.fill((source, slot), bytes).await?;
+         }
+         self.observe(buffered_output);

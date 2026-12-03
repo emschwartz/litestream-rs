@@ -160,3 +160,21 @@ fn the_tail_judges_commits_on_a_store_without_conditional_writes() {
         report.reach
     );
 }
+
+/// Each of three vacuums leaves a file of about 700 KB at level 1, and one merge reads all three
+/// from the replica. Each is read in windows far larger than the slice, so opening them in one
+/// tick, or reading on in all of them at once, passes what a tick may read. Spread over the
+/// ticks the merge ends, and level 2 gets its file.
+#[test]
+fn a_merge_of_large_replica_files_stays_within_the_tick_bound() {
+    let mut ops = vec![Op::Settle];
+    for _ in 0..3 {
+        ops.push(Op::Vacuum { page_size: None });
+        ops.extend(vec![Op::Tick; 20]);
+        ops.push(Op::ClockJump(62_000));
+        ops.extend(vec![Op::Tick; 20]);
+    }
+    ops.push(Op::Settle);
+    let report = run(&ops);
+    assert!(report.reach.get("put.level.2") > 0, "{:?}", report.reach);
+}

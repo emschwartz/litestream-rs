@@ -213,6 +213,56 @@ fn a_rotten_newest_file_nothing_else_covers_stops_and_stays() {
     );
 }
 
+/// A rotten file nothing else covers stands as one trouble: the first failed read of each
+/// retry proves nothing, so it neither ends the degraded state nor starts its wait over.
+#[test]
+fn a_rotten_newest_file_nothing_else_covers_stays_degraded_and_backs_off() {
+    let mut rig = replica();
+    let bad = *Rig::files(&rig.remote, Level::SNAPSHOT).last().unwrap();
+    let others: Vec<FileKey> = block_on(Inventory::load(&rig.remote.inner))
+        .unwrap()
+        .files()
+        .iter()
+        .map(|f| f.key)
+        .filter(|key| *key != bad.key)
+        .collect();
+    block_on(rig.remote.inner.delete(&others)).unwrap();
+    rot(&rig, &bad);
+    let mut actor = Actor::new(go_like());
+    let mut now = T0 + 60_000;
+    let (mut sinces, mut waits) = (Vec::new(), Vec::new());
+    for _ in 0..60 {
+        let tick = rig.tick(&mut actor, now);
+        if let Some(Event::Degraded {
+            task: Task::Maintenance,
+            cause,
+            since,
+            until,
+        }) = event(&tick)
+        {
+            assert_eq!(*cause, DegradedCause::RemoteCorrupt);
+            sinces.push(*since);
+            waits.push(until.unix_millis() - now);
+        }
+        if !sinces.is_empty() {
+            assert!(actor.degraded(Task::Maintenance).is_some(), "{tick:?}");
+        }
+        if waits.len() == 4 {
+            break;
+        }
+        match next_of(&tick) {
+            Some(Next::Now) => {}
+            Some(Next::At(at)) => now = now.max(at.unix_millis()),
+            Some(Next::OnWalChange) | None => panic!("no next tick: {tick:?}"),
+        }
+    }
+    assert_eq!(waits, [1_000, 2_000, 4_000, 8_000]);
+    assert!(
+        sinces.iter().all(|since| Some(since) == sinces.first()),
+        "{sinces:?}"
+    );
+}
+
 /// One read of a sound snapshot returns bytes that do not decode. A read that fails
 /// verification is evidence about the read, not the object: nothing is
 /// deleted, and the next maintenance tick reads it again and finds it sound.

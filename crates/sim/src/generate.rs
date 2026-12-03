@@ -264,6 +264,13 @@ pub enum Op {
     /// The operator stops the engine as `replicate -once -enforce-retention` does: it drains
     /// and ends with a retention pass, then a fresh one boots later. Scenarios only.
     ShutdownWithRetention,
+    /// The operator stops the engine with this many milliseconds to drain in (none: at its next
+    /// tick), and a fresh one boots later, whatever the drain left: what it left is judged
+    /// (`run/unfinished.rs`) and kept in the report. Scenarios only.
+    Stop {
+        /// The drain's time.
+        grace_ms: u64,
+    },
     /// The operator asks for a snapshot.
     RequestSnapshot,
     /// The oracle restores every transaction and `Latest` and judges them.
