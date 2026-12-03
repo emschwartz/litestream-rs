@@ -1321,17 +1321,32 @@ fn the_first_unrewritten_page_skips_the_lock_page_and_stops_at_the_bound() {
 fn each_replica_input_is_one_stream_however_many_windows_it_spans() {
     let ps = size(512);
     let source = Spy::default();
+    // Miri is about 1000 times slower: the same shape over smaller windows and files.
+    let mut budget = Budget::reading::<Replica<'_, Spy>>(2);
+    let mut count = 3000_u32;
+    if cfg!(miri) {
+        budget.chunk = ReadLen::new(8 * 1024).unwrap();
+        count = 24;
+    }
     let infos: Vec<FileInfo> = (1..=2_u64)
         .map(|n| {
-            let mut spec = Spec::plain(512, 3000, n, n, &[]);
-            spec.pages = (1..=3000_u32)
+            let mut spec = Spec::plain(512, count, n, n, &[]);
+            spec.pages = (1..=count)
                 .map(|p| (p, noisy(ps, n * 10_000 + u64::from(p))))
                 .collect();
             put(&source.inner, 1, &spec)
         })
         .collect();
-    assert!(infos.iter().all(|info| info.size > u64::from(CHUNK_BYTES)));
-    compact_infos(&source, &MemStore::new(), &infos, 2).unwrap();
+    assert!(infos.iter().all(|info| info.size > budget.chunk.get()));
+    block_on(compact_with(
+        &Replica(&source),
+        &MemStore::new(),
+        &inputs(&infos),
+        level(2),
+        WriteMode::Replace,
+        budget,
+    ))
+    .unwrap();
     let script = source.script();
     assert_eq!(script.streams, 2, "one stream per input");
     assert!(
@@ -1685,14 +1700,27 @@ fn bytes_a_tick<S: Role>(
     infos: &[FileInfo],
     slice: u64,
 ) -> (Vec<u64>, Vec<u8>) {
+    let budget = Budget::reading::<S>(infos.len());
+    bytes_a_tick_in(source, spy, infos, slice, budget)
+}
+
+/// [`bytes_a_tick`] with the read window and flush a test picks.
+fn bytes_a_tick_in<S: Role>(
+    source: &S,
+    spy: &Spy,
+    infos: &[FileInfo],
+    slice: u64,
+    budget: Budget,
+) -> (Vec<u64>, Vec<u8>) {
     let dest = Spy::default();
     let mut read = Vec::new();
     let mut before = 0;
-    let mut job = block_on(Compacting::begin(
+    let mut job = block_on(Compacting::begin_with(
         source,
         &inputs(infos),
         level(1),
         WriteMode::Replace,
+        budget,
     ))
     .unwrap();
     loop {
@@ -1756,9 +1784,16 @@ fn no_tick_of_a_merge_reads_more_than_its_slice_and_one_window() {
 fn a_slice_ends_inside_an_index_longer_than_it() {
     let spy = Spy::default();
     spy.script().holds = true;
-    let infos = one_input(&spy.inner, 60_000, false);
-    let (slice, window) = (16 * 1024, 128 * 1024);
-    let (read, _) = bytes_a_tick(&Staging(&spy), &spy, &infos, slice);
+    // Miri is about 1000 times slower: the same shape over a smaller window and file.
+    let mut budget = Budget::reading::<Staging<'_, Spy>>(1);
+    let (mut pages, mut slice) = (60_000, 16 * 1024);
+    if cfg!(miri) {
+        budget.chunk = ReadLen::new(1024).unwrap();
+        (pages, slice) = (500, 128);
+    }
+    let infos = one_input(&spy.inner, pages, false);
+    let (read, _) = bytes_a_tick_in(&Staging(&spy), &spy, &infos, slice, budget);
+    let window = budget.chunk.get();
     assert!(read.iter().all(|read| *read <= slice + window), "{read:?}");
     assert!(read.len() > 2, "the index spans slices: {read:?}");
 }
