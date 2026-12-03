@@ -47,6 +47,11 @@ fn replay(seed: Seed, steps: u32) -> String {
     )
 }
 
+/// A rotating seed's failure, with the line that replays it under the mix it ran.
+fn told(failure: &Failure) -> String {
+    failure.told(&replay(failure.seed, failure.steps))
+}
+
 /// The commit under test (`LSR_SIM_COMMIT`): a seed replays only at its commit.
 fn commit() -> String {
     std::env::var("LSR_SIM_COMMIT").unwrap_or_default()
@@ -202,7 +207,7 @@ fn rotating_seeds() {
             reach.merge(&report.reach);
         }
         if let Err(failure) = outcome {
-            println!("{failure}");
+            println!("{}", told(&failure));
             failed.push(failure);
         }
         span.last = Some(seed);
@@ -215,7 +220,7 @@ fn rotating_seeds() {
     );
     // Last, so the failures are the end of a log that named every seed.
     for failure in &failed {
-        println!("FAILED @{} {failure}", commit());
+        println!("FAILED @{} {}", commit(), told(failure));
     }
     let lines: Vec<String> = failed
         .iter()
@@ -298,7 +303,7 @@ fn long_seeds() {
         match outcome {
             Ok(report) => reach.merge(&report.reach),
             Err(failure) => {
-                println!("{failure}");
+                println!("{}", failure.told(&replay_long(failure.seed)));
                 failed.push(failure);
             }
         }
@@ -312,7 +317,8 @@ fn long_seeds() {
         failed.len()
     );
     for failure in &failed {
-        println!("FAILED @{} {failure}", commit());
+        let told = failure.told(&replay_long(failure.seed));
+        println!("FAILED @{} {told}", commit());
     }
     let lines: Vec<String> = failed
         .iter()

@@ -1200,14 +1200,15 @@ impl<K: DatabaseSink> Stepped<K> {
                 Some(held) => &mut **held,
                 None => &mut **slot.get_or_insert_with(|| store.read_stream(key, before)),
             };
+            let until = before.saturating_add(budget.saturating_sub(spent));
             let (previous, sink) = (self.previous.as_ref(), &mut self.sink);
             let next = self
                 .read
-                .next(stream, |event| on_event(key, previous, sink, event))
+                .next(stream, until, |event| on_event(key, previous, sink, event))
                 .await;
             spent = spent.saturating_add(self.read.bytes_read().saturating_sub(before));
             let verified = match next {
-                Ok(Next::Event(())) => continue,
+                Ok(Next::Event(()) | Next::Stopped) => continue,
                 Ok(Next::End(verified)) => verified,
                 Err(fault) => return Err(once(read_abort(key, fault))),
             };

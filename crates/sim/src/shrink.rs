@@ -339,6 +339,10 @@ pub fn simpler(op: &Op) -> Vec<Op> {
             })
             .collect(),
         Op::ShutdownWithSnapshot | Op::ShutdownWithRetention => vec![Op::Shutdown],
+        Op::Stop { grace_ms } => lower(*grace_ms)
+            .into_iter()
+            .map(|grace_ms| Op::Stop { grace_ms })
+            .collect(),
         Op::Wal(wal) => wals(*wal).into_iter().map(Op::Wal).collect(),
         Op::Structured { seq, data } => {
             let mut out: Vec<Op> = lower(*seq)

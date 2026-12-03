@@ -156,8 +156,8 @@ use crate::store::{Denied, ObjectStore, PageLimit, StoreError, WriteMode};
 use crate::sync::{Step, StepEnd, SyncConfig, Synced, sync_step, wal_barrier};
 use crate::takeover::TakeoverRecord;
 use crate::upload::{
-    Did, InFlight, Unsent, UploadConfig, UploadFailed, UploadPlan, UploadState, Uploaded,
-    drop_staged_from, inventory_fault, plan_upload, upload_step,
+    Did, InFlight, StagedPages, Unsent, UploadConfig, UploadFailed, UploadPlan, UploadState,
+    Uploaded, drop_staged_from, inventory_fault, plan_upload, upload_step,
 };
 use crate::verify::LivePages;
 use crate::witness::{Bad, Base, Scan, Witnessed, scan, still_holds};
@@ -1687,22 +1687,24 @@ impl Actor {
         };
         let confirmed = self.engine.upload.confirmed();
         // Every page: a long outage stages more files than one page lists, and the first page
-        // alone would count low.
-        let mut pages = crate::upload::StagedPages::from(None);
+        // alone would count low. A local course's files, this process's or an earlier one's, wait
+        // in their slot until a boot moves them to level 0: the replica holds none of them.
         let mut listed = Some(0_usize);
-        loop {
-            match pages.next(env.staging).await {
-                Ok(Some(files)) => {
-                    let past = files
-                        .iter()
-                        .filter(|info| Some(info.key.range().min()) > confirmed)
-                        .count();
-                    listed = listed.map(|count| count.saturating_add(past));
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    listed = None;
-                    break;
+        for mut pages in [StagedPages::from(None), StagedPages::slot()] {
+            loop {
+                match pages.next(env.staging).await {
+                    Ok(Some(files)) => {
+                        let past = files
+                            .iter()
+                            .filter(|info| Some(info.key.range().min()) > confirmed)
+                            .count();
+                        listed = listed.map(|count| count.saturating_add(past));
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        listed = None;
+                        break;
+                    }
                 }
             }
         }
@@ -2395,8 +2397,9 @@ impl Actor {
         self.upload_succeeded();
         // A tick that published a file and began the next spent its bytes as a slice does, and
         // the file it began goes first next tick: without the count, a backlog of such files
-        // keeps the WAL step from its turn until the last of them is up.
-        if self.engine.in_flight.sent().is_some() {
+        // keeps the WAL step from its turn until the last of them is up. A file put whole beside
+        // a job part-way is followed by the job's slices, so it counts with them.
+        if self.engine.in_flight.sent().is_some() || self.engine.sliced.is_some() {
             self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
         }
         Some(self.ran(Event::Uploaded(last), now))
@@ -2841,7 +2844,10 @@ impl Actor {
                 }
                 MaintainedEvent::Deleted(count)
             }
-            Outcome::Replan { .. } => MaintainedEvent::Replan,
+            // The job did nothing, so it ends no degraded state.
+            Outcome::Replan { .. } => {
+                return self.ran_maintained(MaintainedEvent::Replan, created_at_read, now);
+            }
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
                 self.owe_read_back(fault);
@@ -2899,12 +2905,12 @@ impl Actor {
     /// Maintenance plans nothing from this listing and lists again after the
     /// retry interval: a read contradicted it, a failed read must fail
     /// again on a later tick before anything acts on it, or the listing shows
-    /// a file the uploader has yet to judge (`Self::listing_untrusted`).
+    /// a file the uploader has yet to judge (`Self::listing_untrusted`). Nothing
+    /// succeeded, so a degraded state and its count stay ([`Self::maintained`]).
     fn list_again_later(&mut self, now: Timestamp) -> Tick {
         let again = now.saturating_add(self.kept.cfg.retry_interval);
         self.engine.maintain.stale = false;
         self.engine.maintain.until = Some(again);
-        self.maintained(now);
         self.ran_maintained(MaintainedEvent::Waiting { held: None }, 0, now)
     }
 
@@ -2962,7 +2968,6 @@ impl Actor {
             // The listing changed under the job; the next listing is what to plan from.
             Outcome::Replan { .. } | Outcome::Deleted { .. } => {
                 self.engine.maintain.remembered.owe_full();
-                self.maintained(now);
                 let event = MaintainedEvent::Replan;
                 self.ran_maintained(event, created_at_read, now)
             }

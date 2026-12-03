@@ -1,0 +1,127 @@
+use lsr_core::WriteMode;
+
+use super::*;
+use crate::testkit::{fkey, txid};
+
+const HOUR: i64 = 3_600_000;
+const WINDOWS: Windows = Windows {
+    snapshots: Duration::from_secs(24 * 3_600),
+    level_zero: None,
+};
+
+fn at(hours: i64) -> Timestamp {
+    Timestamp::from_unix_millis(hours.saturating_mul(HOUR))
+}
+
+fn put(level: u8, min: u64, max: u64, hours: i64) -> RecorderEvent {
+    RecorderEvent::Put {
+        key: fkey(level, min, max),
+        mode: WriteMode::New,
+        header: None,
+        origin: None,
+        created_at: at(hours),
+        size: 0,
+        digest: 0,
+        begun: at(hours),
+        at: at(hours),
+        high: at(hours),
+    }
+}
+
+fn delete(keys: &[FileKey], hours: i64) -> RecorderEvent {
+    RecorderEvent::Delete {
+        keys: keys.to_vec(),
+        at: at(hours),
+        high: at(hours),
+    }
+}
+
+/// Snapshots a day apart ending at 10, 20 and 30, with level-1 files between them that level 2
+/// has merged whole.
+fn three_days() -> Vec<RecorderEvent> {
+    vec![
+        put(9, 1, 10, 0),
+        put(1, 11, 15, 10),
+        put(1, 16, 20, 20),
+        put(9, 1, 20, 24),
+        put(1, 21, 25, 34),
+        put(1, 26, 30, 44),
+        put(9, 1, 30, 48),
+        put(2, 11, 30, 48),
+    ]
+}
+
+fn after(deleted: RecorderEvent, exempt: &[FileKey]) -> Result<DeletesJudged, Violation> {
+    let mut events = three_days();
+    events.push(deleted);
+    deletes(events, WINDOWS, exempt)
+}
+
+/// The checker can fail. At hour 60 the oldest kept snapshot ends at 30 and the one before it at
+/// 20, so a file past 20 may be under a restore. That level 2 has merged it changes nothing: 25
+/// is a restore point only this file ends at.
+#[test]
+fn a_merged_file_past_the_last_unkept_snapshot_may_not_go() {
+    for key in [fkey(1, 21, 25), fkey(1, 26, 30), fkey(2, 11, 30)] {
+        assert_eq!(
+            after(delete(&[key], 60), &[]),
+            Err(Violation::RetentionCutsRestores {
+                key,
+                unpromised: Some(20),
+            })
+        );
+    }
+}
+
+#[test]
+fn a_file_that_ends_by_the_last_unkept_snapshot_may_go() {
+    let gone = delete(&[fkey(1, 11, 15), fkey(1, 16, 20)], 60);
+    let judged = after(gone, &[]).unwrap();
+    assert_eq!((judged.compacted, judged.aged), (2, 0));
+}
+
+/// With every snapshot older than the window the newest is kept all the same, and the files
+/// since the one before it with it.
+#[test]
+fn when_every_snapshot_is_old_the_newest_is_still_kept() {
+    after(delete(&[fkey(1, 16, 20)], 600), &[]).unwrap();
+    after(delete(&[fkey(1, 21, 25)], 600), &[]).unwrap_err();
+}
+
+/// The first snapshot is kept and nothing precedes it, so no file may go.
+#[test]
+fn inside_the_window_of_the_first_snapshot_no_file_may_go() {
+    let mut events = vec![put(9, 1, 10, 0), put(1, 2, 5, 0)];
+    events.push(delete(&[fkey(1, 2, 5)], 20));
+    assert_eq!(
+        deletes(events, WINDOWS, &[]),
+        Err(Violation::RetentionCutsRestores {
+            key: fkey(1, 2, 5),
+            unpromised: None,
+        })
+    );
+}
+
+/// Deleting the unkept snapshot itself does not free the files past its end, in the same
+/// request or a later one: a restore that began on it still reads them.
+#[test]
+fn a_deleted_snapshot_frees_only_what_lies_below_its_end() {
+    let gone = [fkey(9, 1, 10), fkey(9, 1, 20)];
+    let mut events = three_days();
+    events.push(delete(&gone, 60));
+    events.push(delete(&[fkey(1, 16, 20)], 60));
+    deletes(events.clone(), WINDOWS, &[]).unwrap();
+    events.push(delete(&[fkey(1, 21, 25)], 60));
+    deletes(events, WINDOWS, &[]).unwrap_err();
+    let together = [gone[0], gone[1], fkey(1, 21, 25)];
+    after(delete(&together, 60), &[]).unwrap_err();
+}
+
+/// An exempt key is that key's alone: the next one in the same request is judged.
+#[test]
+fn an_exempt_key_excuses_no_other() {
+    let (bad, early) = (fkey(1, 21, 25), fkey(1, 26, 30));
+    after(delete(&[bad], 60), &[bad]).unwrap();
+    after(delete(&[bad, early], 60), &[bad]).unwrap_err();
+    assert_eq!(early.range().max(), txid(30));
+}

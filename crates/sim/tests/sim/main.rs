@@ -96,6 +96,8 @@ mod sqlite_rules;
 #[cfg(test)]
 mod stall_liveness;
 #[cfg(test)]
+mod stops;
+#[cfg(test)]
 mod survival;
 #[cfg(test)]
 mod tally;

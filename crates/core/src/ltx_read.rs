@@ -120,6 +120,8 @@ pub(crate) enum Next<R> {
     Event(R),
     /// Every byte of the object was fed and the file verified.
     End(Verified),
+    /// The read stands at the offset it was to stop at and needs more bytes to go on.
+    Stopped,
 }
 
 /// One object being read and decoded.
@@ -184,13 +186,15 @@ impl LtxRead {
     }
 
     /// Feeds bytes, its chunks taken from `stream`, until the next event, which `on_event`
-    /// turns into the step's answer, or until the object ends and the file verifies.
+    /// turns into the step's answer, until the object ends and the file verifies, or until it
+    /// needs a chunk and `until` bytes of the object were read. One chunk may pass `until`.
     ///
     /// # Errors
     /// [`ReadFault`]; after one, the read is spent.
     pub(crate) async fn next<R, E>(
         &mut self,
         stream: &mut (dyn ReadStream + '_),
+        until: u64,
         on_event: impl FnOnce(Event<'_>) -> Result<R, E>,
     ) -> Result<Next<R>, ReadFault<E>> {
         loop {
@@ -202,6 +206,9 @@ impl LtxRead {
                 }
                 // The old chunk goes first so a read never holds two.
                 self.chunk = Vec::new();
+                if self.offset >= until {
+                    return Ok(Next::Stopped);
+                }
                 let chunk = stream.next(self.len).await;
                 self.take(chunk.map_err(ReadFault::Store)?);
                 continue;
@@ -252,8 +259,8 @@ impl LtxRead {
         mut on_event: impl FnMut(Event<'_>) -> Result<(), E>,
     ) -> Result<Verified, ReadFault<E>> {
         loop {
-            match self.next(stream, &mut on_event).await? {
-                Next::Event(()) => {}
+            match self.next(stream, u64::MAX, &mut on_event).await? {
+                Next::Event(()) | Next::Stopped => {}
                 Next::End(verified) => return Ok(verified),
             }
         }

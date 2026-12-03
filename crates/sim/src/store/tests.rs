@@ -104,6 +104,28 @@ fn err_before_publish_is_invisible() {
     assert!(log.is_empty(), "the recorder saw no commit");
 }
 
+/// Only a delete of one key alone that the store did not answer with success is unanswered.
+#[test]
+fn only_a_lone_delete_without_a_success_is_unanswered() {
+    let fail = || {
+        Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Delete, 0, FaultShape::Error(boom()))],
+            1,
+        )
+    };
+    let (one, two) = (fkey(1, 1, 1), fkey(1, 2, 2));
+    for (store, keys, want) in [
+        (fail(), vec![one], vec![one]),
+        (fail(), vec![one, two], vec![]),
+        (Faults::new(MemStore::new(), vec![], 1), vec![one], vec![]),
+    ] {
+        let recorder = Recorder::new(store);
+        let failed = block_on(recorder.delete(&keys)).err();
+        assert_eq!(recorder.log().unanswered(), want, "{keys:?} {failed:?}");
+    }
+}
+
 #[test]
 fn recorder_records_err_after_publish() {
     let raw = MemStore::new();

@@ -129,6 +129,7 @@ pub fn op(op: &Op) -> Result<String, Unprintable> {
         Op::Shutdown => "Op::Shutdown".to_owned(),
         Op::ShutdownWithSnapshot => "Op::ShutdownWithSnapshot".to_owned(),
         Op::ShutdownWithRetention => "Op::ShutdownWithRetention".to_owned(),
+        Op::Stop { grace_ms } => format!("Op::Stop {{ grace_ms: {grace_ms} }}"),
         Op::RequestSnapshot => "Op::RequestSnapshot".to_owned(),
         Op::Restore => "Op::Restore".to_owned(),
         Op::Restart => "Op::Restart".to_owned(),

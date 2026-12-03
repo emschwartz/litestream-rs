@@ -1,0 +1,9 @@
+# The simulator's per-tick bound sees a merge of large replica files open all of them in one tick
+# (crates/sim/src/cost.rs).
+name = "merge-opening-uncounted-sim"
+patch = "merge-opening-uncounted"
+fix = "claude/merge-bound"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["liveness::a_merge_of_large_replica_files_stays_within_the_tick_bound"]
+unaided_miss = "Passing the read limit takes several files whose first reads together are larger than 1 MiB, and the swarm draws small databases: 100 seeds found none. The nightly large profile draws them, and six of its seeds failed on this."

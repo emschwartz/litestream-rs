@@ -1,0 +1,10 @@
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -2908,6 +2908,7 @@ impl Actor {
+         let again = now.saturating_add(self.kept.cfg.retry_interval);
+         self.engine.maintain.stale = false;
+         self.engine.maintain.until = Some(again);
++        self.maintained(now);
+         self.ran_maintained(MaintainedEvent::Waiting { held: None }, 0, now)
+     }
+ 

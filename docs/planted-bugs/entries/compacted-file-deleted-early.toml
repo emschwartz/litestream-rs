@@ -1,0 +1,8 @@
+# Retention deletes a level-1 file as soon as level 2 has merged it, whatever snapshots are kept, so
+# the restore points at the ends of the level-1 files are lost while still promised. Latest restores
+# and every transaction is still covered, so only a judge of what must stay restorable sees it.
+name = "compacted-file-deleted-early"
+fix = "plant"
+package = "lsr-sim"
+tests = ["retention_windows::the_windows_are_reached_and_every_kind_of_file_is_deleted"]
+unaided = 10

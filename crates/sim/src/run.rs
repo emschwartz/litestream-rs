@@ -94,12 +94,16 @@ impl Failure {
     /// `steps` operations.
     #[must_use]
     pub fn message(&self, steps: u32) -> String {
+        self.told(&replay_line(self.seed, Some(steps)))
+    }
+
+    /// [`Self::message`] with `replay` as the line that replays it, for a run under another mix
+    /// than a bare replay's.
+    #[must_use]
+    pub fn told(&self, replay: &str) -> String {
         format!(
-            "seed 0x{} failed at step {}: {}\nreplay: {}",
-            self.seed,
-            self.step,
-            self.violation,
-            replay_line(self.seed, Some(steps))
+            "seed 0x{} failed at step {}: {}\nreplay: {replay}",
+            self.seed, self.step, self.violation
         )
     }
 }
@@ -152,6 +156,8 @@ pub struct RunReport {
     /// How each drain asked to end with a level-9 snapshot (`Op::ShutdownWithSnapshot`)
     /// ended it, in order.
     pub final_snapshots: Vec<lsr_core::FinalSnapshot>,
+    /// Each drain its deadline cut, in order.
+    pub cut_drains: Vec<CutDrain>,
     /// How each drain asked to end with a retention pass (`Op::ShutdownWithRetention`) ended
     /// it, in order.
     pub final_retentions: Vec<lsr_core::FinalRetention>,
@@ -534,6 +540,8 @@ struct Runner {
     /// Every injected store fault has healed and the run is judging
     /// liveness: a stall no longer imposed by the world ends nothing.
     settling: bool,
+    /// A drain's wait for its backlog is being judged in time ([`Runner::timed`]).
+    pacing: bool,
     /// The forcings in effect, and the needless-snapshot and lost-restore-point checks.
     forcings: crate::forcing::Forcings,
     judges: Judges,
@@ -714,6 +722,7 @@ impl Runner {
             restore_files: 0,
             regressions: 0,
             settling: false,
+            pacing: false,
             forcings: crate::forcing::Forcings::new(),
             judges: Judges::default(),
             go: None,
@@ -908,7 +917,7 @@ impl Runner {
                 // `poll_interval`, 250 ms by default), so a commit a tick passed over waits no
                 // longer than that. The tail judges each commit's lag as a real driver would see
                 // it: there no wait outlasts the second an `OnWalChange` wait takes here.
-                let at = if self.tail {
+                let at = if self.timed() {
                     at.min(self.now().saturating_add(Duration::from_secs(1)))
                 } else {
                     at
@@ -1131,7 +1140,10 @@ impl Runner {
             }
             TickEnd::Done(Tick::Stopped(cause)) => (self.stopped(cause), None),
             TickEnd::Done(Tick::Drained { txid }) => (Step::Drained(txid), None),
-            TickEnd::Done(Tick::DeadlineReached(_)) => (self.stopped(StopCause::Shutdown), None),
+            TickEnd::Done(Tick::DeadlineReached(left)) => {
+                self.judge_cut_drain(left)?;
+                (self.stopped(StopCause::Shutdown), None)
+            }
             TickEnd::Crashed {
                 polls, kind, lost, ..
             } => {
@@ -1605,11 +1617,25 @@ impl Runner {
     }
 
     /// Ticks until a tick's event is `until`'s ([`Op::Settle`], [`Op::UntilPublished`]), as
-    /// many ticks as a drain may take at most.
-    fn settle(&mut self, until: fn(&Self, &Event) -> bool) -> Result<(), Violation> {
+    /// many ticks as a drain may take at most. With a `pace`, what is staged must reach the
+    /// replica within its bound.
+    fn settle(
+        &mut self,
+        until: fn(&Self, &Event) -> bool,
+        mut pace: Option<tail::Pace>,
+    ) -> Result<(), Violation> {
         for _ in 0..DRAIN_TICKS {
             let spins = self.report.spins;
-            let (step, stats) = self.step(None)?;
+            let faults0 = self.faults_fired();
+            self.pacing = pace.is_some();
+            let tick = pace.as_mut().map(|pace| pace.tick(self));
+            let stepped = self.step(None);
+            self.pacing = false;
+            let (step, stats) = stepped?;
+            if let Some((timed, tick)) = pace.take().zip(tick) {
+                let faulted = self.faults_fired() != faults0;
+                pace = self.judge_backlog(timed, &tick, faulted, (&step, &stats))?;
+            }
             match step {
                 Step::Stopped(cause) if self.stop_expected(cause) => return Ok(()),
                 Step::Stopped(cause) => {
@@ -1770,7 +1796,8 @@ impl Runner {
                 // checkpoint deferred, which is as idle as the engine gets until it lets go.
                 Step::Stopped(StopCause::Shutdown) => {
                     self.reboot();
-                    self.settle(Self::drainable)?;
+                    let pace = self.backlog_pace();
+                    self.settle(Self::drainable, pace)?;
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
                 }
@@ -1791,6 +1818,42 @@ impl Runner {
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
                 }
                 Step::Ran => {}
+            }
+        }
+        within(
+            Bound::DrainTicks,
+            u64::from(DRAIN_TICKS).saturating_add(1),
+            u64::from(DRAIN_TICKS),
+        )
+    }
+
+    /// The operator stops the engine with `grace_ms` to drain in; a fresh one boots later, even
+    /// when the drain ran out of time ([`Op::Stop`]).
+    fn stop_within(&mut self, grace_ms: u64) -> Result<(), Violation> {
+        self.report.shutdowns = self.report.shutdowns.saturating_add(1);
+        let grace = Duration::from_millis(grace_ms);
+        self.actor.begin_shutdown(self.now().saturating_add(grace));
+        for _ in 0..DRAIN_TICKS {
+            match self.step(None)?.0 {
+                Step::Drained(txid) => {
+                    self.drained(txid)?;
+                    self.judge_drained()?;
+                    self.reboot();
+                    self.app.restarted(self.op_began_at);
+                    return Ok(());
+                }
+                Step::Stopped(StopCause::Shutdown) => {
+                    self.reboot();
+                    self.app.restarted(self.op_began_at);
+                    return Ok(());
+                }
+                Step::Stopped(cause) => {
+                    return Err(bug_fault(format!(
+                        "the engine stopped in a drain: {cause:?}"
+                    )));
+                }
+                Step::Degraded(cause) => self.degraded_expected(cause)?,
+                Step::Crashed | Step::Ran => {}
             }
         }
         within(
@@ -2947,13 +3010,15 @@ impl Runner {
             Op::ClockJump(millis) => self.clock_jump(*millis),
             Op::Pause { read, millis } => self.pause(*read, *millis)?,
             Op::Tick => self.tick()?,
-            Op::Settle => self.settle(|_, event| matches!(event, Event::Idle))?,
-            Op::UntilPublished => {
-                self.settle(|_, event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))))?
-            }
+            Op::Settle => self.settle(|_, event| matches!(event, Event::Idle), None)?,
+            Op::UntilPublished => self.settle(
+                |_, event| matches!(event, Event::Uploaded(lsr_core::Did::Put(_))),
+                None,
+            )?,
             Op::Shutdown => self.shutdown(false, false)?,
             Op::ShutdownWithSnapshot => self.shutdown(true, false)?,
             Op::ShutdownWithRetention => self.shutdown(false, true)?,
+            Op::Stop { grace_ms } => self.stop_within(*grace_ms)?,
             Op::RequestSnapshot => self.actor.request_snapshot(),
             Op::Restore => self.restore_all()?,
             Op::Restart => self.restart(CrashKind::Process),
@@ -3268,6 +3333,12 @@ impl Runner {
         self.idle()?;
         self.permanent_tail()?;
         self.healthy_tail()?;
+        if self.judges.oracle {
+            let judged = self.w.check_deletes(windows(&self.maintenance))?;
+            self.report
+                .reach
+                .add("check.deletes.at_end", u64::from(judged.compacted));
+        }
         self.replica_page_size().map(drop)
     }
 }
@@ -3556,11 +3627,13 @@ mod in_tick;
 mod marks;
 mod permanent;
 mod tail;
+mod unfinished;
 mod verify;
 mod write_gate;
 
 pub use during_ticks::DuringFault;
 pub use permanent::{Condition, Missed};
+pub use unfinished::CutDrain;
 
 /// Whether a snapshot with this cause is the engine saying the history it had replicated may
 /// not continue: the database, its WAL or the staging directory went back or cannot be
