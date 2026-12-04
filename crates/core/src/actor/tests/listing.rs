@@ -405,6 +405,22 @@ fn an_hour_with_a_level_zero_file_that_stays_lists_a_bounded_number_of_requests(
     });
 }
 
+/// A minute of writes, then an idle hour, with a level-0 file that stays. While nothing is
+/// written, no level-0 file can age out: ages are measured from the newest file's created-at
+/// time, and the files of the last five minutes stay young until the next write. Once a check
+/// finds that only a write (or this engine's own job, or the next whole listing) can change its
+/// answer, it books no further check. Measured: 55 LIST requests in the hour, 91 when every
+/// check booked the next one two minutes later.
+#[test]
+fn an_idle_hour_with_a_level_zero_file_that_stays_stops_checking() {
+    an_hour_stays_within_the_bounds(&Hour {
+        writes: |s| s < 60,
+        stuck_level_zero: true,
+        requests: 70,
+        ..STEADY
+    });
+}
+
 /// Changing the retention mode forces a whole listing: what was remembered was decided under
 /// the old setting.
 #[test]

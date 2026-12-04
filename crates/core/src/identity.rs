@@ -42,21 +42,45 @@
 //! [`Identity::Other`] and the boot stops. The local walk finds the counter's page before the
 //! restore, the restore keeps that page's bytes, and both are read after it
 //! (`docs/decisions/D214.md`). A counter that cannot be read on either side is no evidence.
+//!
+//! A start that keeps its working folder but finds the WAL missing or in another generation
+//! would snapshot whatever the database holds, an older copy put back included (issue 541). It
+//! asks the counter too ([`older_by_counter`], `docs/decisions/D397.md`), without the whole
+//! restore: the counter page's newest copy at the replica's newest transaction is the first one
+//! found walking back from it, through the staged files first (local reads, no request), then
+//! through at most [`COUNTER_FILES`] files of the replica's restore chain, each at most
+//! [`COUNTER_FILE_BYTES`] long and read whole and verified before its page is used. A file
+//! too long, a file that does not verify, or a walk that ends without the page is no evidence.
 
 pub(crate) mod counter;
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "a model of a replica's files over small bounded seconds and transaction numbers"
+)]
+#[path = "identity/tests/coverage.rs"]
+mod coverage;
+#[cfg(test)]
+#[path = "identity/tests/walk.rs"]
+mod walk;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
 use std::io::{Read, Seek};
 
-use lsr_ltx::{Header, PageChecksum, PageNo, PageSize, Txid};
+use lsr_ltx::{Event, Header, PageChecksum, PageNo, PageSize, Txid};
 use lsr_wal::WalReader;
 
 use crate::fault::Fault;
 use crate::fault::role::Role;
-use crate::inventory::InventoryError;
+use crate::inventory::{Inventory, InventoryError};
+use crate::layout::{FileKey, Level};
+use crate::ltx_read::{LtxRead, ReadFault};
+use crate::plan::{KeyTarget, plan};
 use crate::restore::{DatabaseSink, RestoreError, Stepped, Stepping};
 use crate::source::{CommittedRead, PageSource, WalSource};
 use crate::store::StoreError;
+use crate::store::{ObjectStore, PageLimit, ReadLen};
 use crate::sync::scan_whole;
 use crate::verify::DigestSink;
 
@@ -326,6 +350,185 @@ pub(crate) fn local_against_replica<W: WalSource, P: PageSource>(
     })
 }
 
+/// The most replica files the counter walk reads after the staged files: each is one request
+/// Go does not make (`docs/decisions/D397.md`).
+pub(crate) const COUNTER_FILES: usize = 4;
+
+/// The largest listed size of a replica file the counter walk reads; a longer one ends the walk
+/// with no evidence, so the walk reads at most 16 MiB (`docs/decisions/D397.md`).
+pub(crate) const COUNTER_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The most staged files the counter walk reads: local reads, but bounded all the same.
+const COUNTER_STAGED_FILES: usize = 64;
+
+/// What the replicator's counter says about the local database against the replica's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ByCounter {
+    /// The local counter is below the replica's: an older copy.
+    Older,
+    /// The local counter is the replica's or above it.
+    NotOlder,
+    /// A counter could not be read on one side: no evidence.
+    Unknown,
+}
+
+/// The local counter, read under `committed` with `reader` on the live WAL, against the
+/// counter in the replica's state at `tip`, found by the walk the module doc describes over
+/// `staging` and the replica files `inventory` lists. The boot's own listing is the inventory,
+/// so the walk lists nothing.
+///
+/// # Errors
+/// The [`Fault`] a read met, or the WAL moving under the local reads.
+pub(crate) async fn older_by_counter<W: WalSource, P: PageSource, L: Role, R: Role>(
+    wal: &mut W,
+    reader: Option<&mut WalReader<W::Wal>>,
+    (committed, page_size): (CommittedRead, PageSize),
+    db: &mut P,
+    (staging, remote, inventory): (&L, &R, &Inventory),
+    tip: Txid,
+) -> Result<ByCounter, Fault> {
+    // A local read that fails is no evidence, as an unreadable counter is: with no WAL, nothing
+    // names the database's page size before page 1 is read, and a file at another size than
+    // the replica's refuses a read at that size (the snapshot then stops for the new size).
+    let mine = match reader {
+        Some(reader) if reader.header().page_size() != page_size => None,
+        reader => Local::open(reader, committed, db)
+            .and_then(|mut local| local.counter(page_size))
+            .ok()
+            .flatten(),
+    };
+    let after = wal.committed().map_err(Fault::from_source)?;
+    if after.epoch() != committed.epoch() || after.end() != committed.end() {
+        return Err(Fault::WalMoved);
+    }
+    let Some((root, mine)) = mine else {
+        return Ok(ByCounter::Unknown);
+    };
+    let theirs = newest_page((staging, remote, inventory), tip, root).await?;
+    Ok(match theirs.as_deref().and_then(counter::value) {
+        Some(theirs) if mine < theirs => ByCounter::Older,
+        Some(_) => ByCounter::NotOlder,
+        None => ByCounter::Unknown,
+    })
+}
+
+/// What one whole read of a file found of one page.
+enum Holds {
+    /// The file verified and holds the page: its bytes.
+    Page(Vec<u8>),
+    /// The file verified and does not hold it.
+    Absent,
+    /// The file does not verify, or names another range than its key.
+    Bad,
+}
+
+/// The bytes of page `root` in the replica's state at `tip`, from the newest file that holds
+/// it: staged files from `tip` down while they follow each other, then the replica's restore
+/// chain to `tip` below what they covered, at most [`COUNTER_FILES`] of its files. `None`
+/// when none read holds it, or the walk meets a file that does not verify or is longer than
+/// [`COUNTER_FILE_BYTES`].
+async fn newest_page<L: Role, R: Role>(
+    (staging, remote, inventory): (&L, &R, &Inventory),
+    tip: Txid,
+    root: PageNo,
+) -> Result<Option<Vec<u8>>, Fault> {
+    // The lowest transaction the staged files read covered, all of them from `tip` down.
+    let mut low = None;
+    let mut want = Some(tip);
+    for key in staged_through(staging, tip).await? {
+        if want != Some(key.range().max()) {
+            break;
+        }
+        match holds(staging, key, ReadLen::CHUNK, root, L::fault).await? {
+            Holds::Page(page) => return Ok(Some(page)),
+            Holds::Absent => {}
+            Holds::Bad => return Ok(None),
+        }
+        low = Some(key.range().min());
+        want = key.range().min().prev();
+    }
+    let Ok(chain) = plan(inventory, KeyTarget::Txid(tip)).into_chain() else {
+        return Ok(None);
+    };
+    let unread = chain
+        .files()
+        .iter()
+        .rev()
+        .filter(|file| low.is_none_or(|low| file.key.range().min() < low));
+    for file in unread.take(COUNTER_FILES) {
+        if file.size > COUNTER_FILE_BYTES {
+            return Ok(None);
+        }
+        // One byte past the listed size, so the one read comes back short and ends the file.
+        let len = u32::try_from(file.size.saturating_add(1))
+            .ok()
+            .and_then(ReadLen::new)
+            .unwrap_or(ReadLen::CHUNK);
+        match holds(remote, file.key, len, root, R::fault).await? {
+            Holds::Page(page) => return Ok(Some(page)),
+            Holds::Absent => {}
+            Holds::Bad => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// The staged level-0 files that end at or below `tip`, newest first, at most
+/// [`COUNTER_STAGED_FILES`] of them.
+async fn staged_through<L: Role>(staging: &L, tip: Txid) -> Result<Vec<FileKey>, Fault> {
+    let mut keys = VecDeque::with_capacity(COUNTER_STAGED_FILES);
+    let mut after = None;
+    loop {
+        let listing = staging
+            .list(Level::ZERO, after, PageLimit::MAX)
+            .await
+            .map_err(|err| L::fault(&err))?;
+        for info in &listing.files {
+            if info.key.range().max() > tip {
+                return Ok(keys.into_iter().rev().collect());
+            }
+            if keys.len() == COUNTER_STAGED_FILES {
+                keys.pop_front();
+            }
+            keys.push_back(info.key);
+        }
+        match listing.next {
+            Some(next) => after = Some(next),
+            None => return Ok(keys.into_iter().rev().collect()),
+        }
+    }
+}
+
+/// Reads `key` whole through the decoder, `len` bytes a read, and keeps page `root`'s bytes
+/// for use only once the whole file verified.
+async fn holds<S: ObjectStore>(
+    store: &S,
+    key: FileKey,
+    len: ReadLen,
+    root: PageNo,
+    store_fault: fn(&crate::store::StoreError) -> Fault,
+) -> Result<Holds, Fault> {
+    let mut page = None;
+    let read = LtxRead::new(key, len)
+        .read_verified(store, |event| {
+            if let Event::Page(found) = event
+                && found.pgno() == root
+            {
+                page = Some(found.data().to_vec());
+            }
+            Ok::<(), Infallible>(())
+        })
+        .await;
+    match read {
+        Ok(summary) if summary.header().txids() == key.range() => {
+            Ok(page.map_or(Holds::Absent, Holds::Page))
+        }
+        Ok(_) | Err(ReadFault::Decode(_)) => Ok(Holds::Bad),
+        Err(ReadFault::Store(err)) => Err(store_fault(&err)),
+        Err(ReadFault::Rejected(never)) => match never {},
+    }
+}
+
 /// What one pass over the local pages found against the replica's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Compared {
@@ -399,6 +602,16 @@ impl<'a, F: Read + Seek, P: PageSource> Local<'a, F, P> {
     /// there, or `None` when the schema or the page does not show one.
     fn counter(&mut self, page_size: lsr_ltx::PageSize) -> Result<Option<(PageNo, u64)>, Fault> {
         let pages = self.size;
+        // A database file at another page size than the one asked (a VACUUM to a new size with
+        // no WAL to show it) reads as nonsense at this one: no counter.
+        let mut first = vec![0_u8; page_size.bytes()];
+        match PageNo::new(1, page_size) {
+            Some(one) if pages > 0 => self.read(one, &mut first)?,
+            Some(_) | None => return Ok(None),
+        }
+        if !counter::page_size_is(&first, page_size) {
+            return Ok(None);
+        }
         let Some(root) = counter::locate(page_size, pages, &mut |pgno, buf| self.read(pgno, buf))?
         else {
             return Ok(None);

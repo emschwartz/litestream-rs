@@ -10,7 +10,9 @@
 //! cover cursor when level-0 retention is due, and level 9 when the snapshot window is open. A pass with nothing due lists nothing, and the
 //! passes after this engine's own jobs reuse a listing at most five seconds old ([`Carry`], which keeps the time it was really made, gains every output this engine confirms meanwhile, and is never used by a pass that may delete).
 //! A level whose own output closed its window is quiet until the next window; level-0 retention is
-//! checked every [`Maintenance::retention_check_every`]. Nothing is written to disk and nothing survives a fault,
+//! checked every [`Maintenance::retention_check_every`], until a check finds that only a write, this
+//! engine's own compaction or the next whole listing can change its answer
+//! ([`super::retain::ShortZero::settled`]): then no further check is booked. Nothing is written to disk and nothing survives a fault,
 //! a stop or a restart: [`Remembered::forget`] drops it all and the next pass is whole.
 //!
 //! # When a pass is whole
@@ -132,6 +134,11 @@ pub(crate) struct Remembered {
     snapshot_quiet: Option<Timestamp>,
     /// When a pass last decided level-0 retention.
     checked_at: Option<Timestamp>,
+    /// The last short pass decided level-0 retention and found that time alone cannot change
+    /// its answer: no further check is booked until a write, this engine's own compaction or
+    /// the next whole listing. Without it an idle engine checked every interval until a whole
+    /// listing happened to end in a wait, which can take two of them (30 minutes).
+    settled: bool,
     /// Levels whose newest file is an output this engine confirmed since the last pass: that
     /// pass need not list them again to learn it.
     fresh: BTreeSet<Level>,
@@ -322,6 +329,7 @@ impl Remembered {
         self.carry = None;
         self.own.clear();
         self.checked_at = matches!(decided.due, Due::Wait { .. }).then_some(now);
+        self.settled = false;
         self.full_by = Some(now.saturating_add(FULL_LISTING_INTERVAL));
         // A compaction that comes first leaves retention unplanned on this listing, which says
         // nothing new about when it is next due: keep the wake an earlier whole listing found.
@@ -388,6 +396,7 @@ impl Remembered {
         if decided.retention_decided {
             self.checked_at = Some(now);
         }
+        self.settled = decided.retention_settled;
         self.fresh.clear();
         self.carry = Some(Carry {
             listed: tail.listed.clone(),
@@ -406,6 +415,8 @@ impl Remembered {
     /// closes the level's window (its time, that of its last input, is inside it), the level is
     /// quiet until the next one.
     pub(crate) fn note_output(&mut self, info: FileInfo, config: &Maintenance, now: Timestamp) {
+        // A new cover may make a level-0 file deletable.
+        self.settled = false;
         let level = info.key.level();
         self.note(info);
         // The carried listing stands in for one made now, which would show this file: a pass
@@ -503,10 +514,11 @@ impl Remembered {
     }
 
     /// The earliest time a quiet pass has something to look at: a window opening, the next
-    /// retention check, a retention wake or the whole listing's backstop.
+    /// retention check (none while the last one settled), a retention wake or the whole
+    /// listing's backstop.
     pub(crate) fn next_wake(&self, config: &Maintenance, now: Timestamp) -> Option<Timestamp> {
         let check = |times: i64| {
-            self.checked_at.map(|at| {
+            self.checked_at.filter(|_| !self.settled).map(|at| {
                 Timestamp::from_unix_millis(
                     at.unix_millis()
                         .saturating_add(self.check_millis(config, times)),
@@ -768,6 +780,9 @@ pub(crate) struct ShortDecided {
     pub(crate) snapshot_quiet: Option<Timestamp>,
     /// Level-0 retention was decided on this listing (no compaction or snapshot came first).
     pub(crate) retention_decided: bool,
+    /// It was decided, and time alone cannot change the answer
+    /// (see [`super::retain::ShortZero::settled`]).
+    pub(crate) retention_settled: bool,
     /// Nothing was decided: a level's sources do not follow its newest file as far as this
     /// listing shows, and the pass is made again on a whole one.
     pub(crate) whole: bool,
@@ -789,6 +804,7 @@ impl ShortDecided {
             quiet,
             snapshot_quiet,
             retention_decided: false,
+            retention_settled: false,
             whole: false,
         }
     }
@@ -886,5 +902,6 @@ fn decide(
     };
     decided.settled_min = settled_min;
     decided.retention_decided = true;
+    decided.retention_settled = zero.settled;
     Ok(decided)
 }

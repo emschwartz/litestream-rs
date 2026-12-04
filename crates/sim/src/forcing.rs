@@ -259,6 +259,7 @@ pub const fn noted_by_opts(opts: &crate::run::Opts) -> &'static [Forcing] {
         permanent: _,
         // A restore that only reads the replica between ticks.
         restore_polls: _,
+        restore_script: _,
         // Go's restore at the end of a run reads the replica and writes nothing to it.
         go: _,
         lying_wal_sync,

@@ -5,7 +5,7 @@
 
 use lsr_sim::generate::WalOp;
 use lsr_sim::ladder::Ladder;
-use lsr_sim::run::run_ops;
+use lsr_sim::run::{ScriptedRestore, run_ops};
 use lsr_sim::{CrashKind, Op, Opts, Reach, Seed};
 
 /// Two levels at 2 and 6 s, a snapshot every 24 s kept 48 s, level 0 kept 5 s and checked every
@@ -80,9 +80,13 @@ fn no_restore_is_polled_unless_the_run_draws_one() {
 /// listing holds (docs/decisions/D338.md), so no restore polled across that compaction may
 /// fail the run for it.
 ///
-/// The restore's draws are the seed's and the geometry is met by about one seed in 300, so the
-/// test runs seeds until one has met it (the seeds are fixed, so where it stops is too) and
-/// requires that none of them fails.
+/// Every part of the geometry is placed, none drawn. Transaction 6 is uploaded at 15 s and
+/// the process crashes before level 1 takes it. After a net step back of 14 s, transactions 7
+/// to 9 are stamped at about 3 s and 4 s, so transaction 6 is stamped after the instant
+/// (transaction 5's stamp plus 1 ms) and 7 to 9 at or before it. The restore starts ten ticks
+/// after transaction 9 is put and is polled once a tick: it lists level 0 before the
+/// compaction folds 6 to 9 into one level-1 file stamped at about 4 s, and level 1 after it,
+/// so it reaches 9 where the restore made at its start stopped at 5.
 #[test]
 fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
     let burst = |ops: &mut Vec<Op>| {
@@ -105,6 +109,15 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
         op: WalOp::FlipLastFrameBit,
         ticks: 7,
     });
+    // Transaction 6, uploaded and not yet compacted when the process dies.
+    ops.extend([
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Tick,
+    ]);
     ops.push(Op::Crash(CrashKind::Process));
     // A net step back of about fourteen seconds, after the crash has made the engine forget
     // the time it last stamped.
@@ -119,20 +132,26 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
     }
     let opts = Opts {
         ladder: Some(ladder()),
-        restore_polls: 1,
+        restore_script: Some(ScriptedRestore {
+            after_txid: 9,
+            wait_ticks: 10,
+            as_of_txid: 5,
+            plus_millis: 1,
+            polls: 1,
+        }),
         ..Opts::default()
     };
-    let mut straddled = 0;
-    for n in 1..=2000 {
-        match run_ops(Seed::new(n), &ops, &opts) {
-            Ok(report) => straddled += report.reach.get("restore.during.backwards_stamps"),
-            Err(failure) => panic!("{failure}"),
-        }
-        if straddled > 0 {
-            break;
-        }
-    }
-    assert!(straddled > 0, "no restore met stamps that run backwards");
+    let report = match run_ops(Seed::new(1), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert_eq!(report.reach.get("restore.during.scripted"), 1);
+    assert_eq!(
+        report.reach.get("restore.during.backwards_stamps"),
+        1,
+        "{:?}",
+        report.reach
+    );
 }
 
 /// The clock steps back, so transaction 10 is stamped after the target instant and 11 and 12

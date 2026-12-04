@@ -1,0 +1,10 @@
+# Maintenance judges a listing against staging and the confirmed id only, not against the ids one
+# of the engine's own running drops vouched for: after a drop, and before the snapshot is staged,
+# the engine's own unconfirmed upload reads as another writer's file and the engine stops.
+name = "maintenance-ignores-drop-vouched-ids"
+fix = "claude/takeover-drop-check"
+package = "lsr-core"
+tests = [
+    "vouch::maintenance_before_the_snapshot_takes_an_id_a_running_drop_vouched_for_as_its_own",
+]
+unaided_miss = "Needs an unconfirmed upload left short on the replica, its staged copy dropped, and a maintenance listing before the snapshot is staged, all in one history; the nightly swarm met it once in its whole night of seeds."

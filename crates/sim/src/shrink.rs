@@ -514,6 +514,7 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
         ladder,
         permanent,
         restore_polls,
+        restore_script,
         // A replay is a short explicit scenario; Go's verdict on its end is the nightly's.
         go: _,
     } = opts;
@@ -572,6 +573,9 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
     }
     if *restore_polls != 0 {
         out.push(format!("restore_polls: {restore_polls}"));
+    }
+    if let Some(script) = restore_script {
+        out.push(format!("restore_script: Some(lsr_sim::run::{script:?})"));
     }
     if *judges != crate::run::Judges::default() {
         out.push(format!(

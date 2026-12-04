@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/maintain/short.rs b/crates/core/src/maintain/short.rs
+index 66e4ec9fc..2673caeaf 100644
+--- a/crates/core/src/maintain/short.rs
++++ b/crates/core/src/maintain/short.rs
+@@ -518,7 +518,7 @@ impl Remembered {
+     /// listing's backstop.
+     pub(crate) fn next_wake(&self, config: &Maintenance, now: Timestamp) -> Option<Timestamp> {
+         let check = |times: i64| {
+-            self.checked_at.filter(|_| !self.settled).map(|at| {
++            self.checked_at.map(|at| {
+                 Timestamp::from_unix_millis(
+                     at.unix_millis()
+                         .saturating_add(self.check_millis(config, times)),

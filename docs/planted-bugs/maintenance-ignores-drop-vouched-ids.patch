@@ -1,0 +1,12 @@
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -2920,8 +2920,7 @@ impl Actor {
+         let confirmed = self.engine.upload.confirmed();
+         let ours = self
+             .staged()
+-            .max(confirmed)
+-            .max(self.engine.dropped_through);
++            .max(confirmed);
+         if listed > ours {
+             return Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now));
+         }

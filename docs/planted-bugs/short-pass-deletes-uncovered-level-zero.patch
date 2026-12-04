@@ -1,12 +1,13 @@
 diff --git a/crates/core/src/maintain/retain.rs b/crates/core/src/maintain/retain.rs
+index 7b146b984..ea9aa49a2 100644
 --- a/crates/core/src/maintain/retain.rs
 +++ b/crates/core/src/maintain/retain.rs
-@@ -793,7 +793,7 @@ fn short_decide(
+@@ -818,7 +818,7 @@ pub(super) fn short_level_zero(
          let Some(created) = created_at_of(resolved, info)? else {
              return Ok(nothing);
          };
 -        let by_keys = by_keys(&scan, &cover, info);
 +        let by_keys = by_keys(&scan, &cover, info) || true;
          if after(created, anchor, age) {
-             if by_keys {
-                 wake = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
+             let aged = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
+             ages = aged.is_some();

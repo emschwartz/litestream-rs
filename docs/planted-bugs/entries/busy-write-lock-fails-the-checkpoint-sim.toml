@@ -6,4 +6,4 @@ package = "lsr-sim"
 test_bin = "sim"
 patch = "busy-write-lock-fails-the-checkpoint"
 tests = ["faults::write_lock_held_at_the_barrier", "faults::busy_on_barrier"]
-unaided = 300
+unaided_miss = "The swarm holds the write lock at the barrier often (239 times in its first 150 seeds) but no judge sees a refused barrier taken as a failure; only a drain held past its 10,000-tick limit shows it, which seed 87 reached until the immediate retry of a first refused upload moved that history, and no seed in 300 since."

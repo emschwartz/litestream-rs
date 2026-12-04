@@ -1,9 +1,0 @@
-# The idle check gives an engine a fixed 200 ticks to go quiet, though on a ladder that checks
-# retention every few seconds the engine keeps waking until the whole listing deletes an aged
-# level-0 file (crates/sim/src/run.rs).
-name = "idle-settle-budget-ignores-the-check-interval"
-fix = "claude/sim-lived-time"
-package = "lsr-sim"
-test_bin = "sim"
-tests = ["ladder::an_idle_engine_checking_retention_often_settles_by_the_whole_listing"]
-unaided = 50
