@@ -4,6 +4,10 @@
 
 Build it with `cargo build --release -p lsr-cli --bin lsr`; the binary is `target/release/lsr`. `lsr --help` lists the commands.
 
+## Where to run it
+
+Put the database, its WAL and the working folder on a local disk. lsr's safety depends on SQLite's file locks and its shared-memory index, and on network filesystems (NFS, Amazon EFS, SMB) and some container shared folders (Docker Desktop on macOS or Windows) those may not work between processes. lsr cannot tell reliably: such a filesystem can pass any check one process makes, so lsr does not test for it. It refuses to start only when it cannot lock its own working folder ([decisions/D404.md](decisions/D404.md)).
+
 ## Commands
 
 | Command | What it does |
