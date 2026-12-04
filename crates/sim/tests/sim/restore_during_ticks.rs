@@ -147,147 +147,96 @@ fn backwards_stamps_excuse_a_restore_whose_start_went_past_them() {
     use lsr_core::{StoreError, StoreOp};
     use lsr_sim::run::Condition;
     use lsr_sim::{FaultShape, Hold, Target};
+    let wal = |op, ticks| Op::WalDamage { op, ticks };
+    let process = || Op::Crash(CrashKind::Process);
+    let power = || Op::Crash(CrashKind::Power);
+    let transient = |target, op, ahead, published| {
+        let err = StoreError::Transient {
+            op,
+            kind: ErrorKind::ConnectionReset,
+        };
+        let shape = if published {
+            FaultShape::ErrorAfterPublish(err)
+        } else {
+            FaultShape::Error(err)
+        };
+        Op::StoreFault {
+            target,
+            op,
+            ahead,
+            shape,
+        }
+    };
     let ops = [
-        Op::WalDamage {
-            op: WalOp::TearHeader,
-            ticks: 1,
-        },
-        Op::WalDamage {
-            op: WalOp::RegrowWithoutCommitMarks(0),
-            ticks: 1,
-        },
+        wal(WalOp::TearHeader, 1),
+        wal(WalOp::RegrowWithoutCommitMarks(0), 1),
         Op::ClockJump(54609),
-        Op::WalDamage {
-            op: WalOp::TearHeader,
-            ticks: 1,
-        },
+        wal(WalOp::TearHeader, 1),
         Op::Hold {
             hold: Hold::Wal(WalOp::TearHeader),
             ticks: 164,
         },
-        Op::Crash(CrashKind::Process),
-        Op::Crash(CrashKind::Process),
+        process(),
+        process(),
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
             ahead: 2,
             shape: FaultShape::CorruptPublish,
         },
-        Op::Crash(CrashKind::Process),
+        process(),
         Op::ClockJump(100401),
-        Op::WalDamage {
-            op: WalOp::RegrowWithoutCommitMarks(2706953547585138845),
-            ticks: 1,
-        },
-        Op::Crash(CrashKind::Process),
+        wal(WalOp::RegrowWithoutCommitMarks(2706953547585138845), 1),
+        process(),
         Op::Shutdown,
-        Op::WalDamage {
-            op: WalOp::FlipLastFrameBit,
-            ticks: 5,
-        },
+        wal(WalOp::FlipLastFrameBit, 5),
         Op::ClockJump(61715),
-        Op::WalDamage {
-            op: WalOp::TearHeader,
-            ticks: 2,
-        },
+        wal(WalOp::TearHeader, 2),
         Op::Hold {
             hold: Hold::DiskFull,
             ticks: 164,
         },
         Op::ClockJump(58946),
         Op::CommitInTick { pages: 3 },
-        Op::StoreFault {
-            target: Target::Staging,
-            op: StoreOp::Upload,
-            ahead: 3,
-            shape: FaultShape::ErrorAfterPublish(StoreError::Transient {
-                op: StoreOp::Upload,
-                kind: ErrorKind::ConnectionReset,
-            }),
-        },
-        Op::Crash(CrashKind::Process),
-        Op::WalDamage {
-            op: WalOp::RegrowWithoutCommitMarks(17754543184289353329),
-            ticks: 2,
-        },
-        Op::Crash(CrashKind::Process),
+        transient(Target::Staging, StoreOp::Upload, 3, true),
+        process(),
+        wal(WalOp::RegrowWithoutCommitMarks(17754543184289353329), 2),
+        process(),
         Op::ClockJump(93600000),
         Op::ClockJump(5776),
         Op::Hold {
             hold: Hold::LyingReads,
             ticks: 72,
         },
-        Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::Upload,
-            ahead: 0,
-            shape: FaultShape::Error(StoreError::Transient {
-                op: StoreOp::Upload,
-                kind: ErrorKind::ConnectionReset,
-            }),
-        },
+        transient(Target::Remote, StoreOp::Upload, 0, false),
         Op::Shrink { pages: 2 },
-        Op::Crash(CrashKind::Process),
-        Op::WalDamage {
-            op: WalOp::RegrowSameSalts(15094860991086281503),
-            ticks: 7,
-        },
+        process(),
+        wal(WalOp::RegrowSameSalts(15094860991086281503), 7),
         Op::ClockJump(93600000),
-        Op::Crash(CrashKind::Process),
-        Op::StoreFault {
-            target: Target::Staging,
-            op: StoreOp::List,
-            ahead: 2,
-            shape: FaultShape::Error(StoreError::Transient {
-                op: StoreOp::List,
-                kind: ErrorKind::ConnectionReset,
-            }),
-        },
-        Op::WalDamage {
-            op: WalOp::RegrowWithoutCommitMarks(17321865295573020935),
-            ticks: 1,
-        },
+        process(),
+        transient(Target::Staging, StoreOp::List, 2, false),
+        wal(WalOp::RegrowWithoutCommitMarks(17321865295573020935), 1),
         Op::Hold {
             hold: Hold::Wal(WalOp::RegrowWithoutCommitMarks(16456989889877912164)),
             ticks: 10,
         },
         Op::CommitInTick { pages: 2 },
         Op::CommitInTick { pages: 3 },
-        Op::WalDamage {
-            op: WalOp::TearHeader,
-            ticks: 1,
-        },
-        Op::Crash(CrashKind::Power),
-        Op::WalDamage {
-            op: WalOp::TruncateAtFrame(16),
-            ticks: 1,
-        },
-        Op::Crash(CrashKind::Power),
-        Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::Delete,
-            ahead: 2,
-            shape: FaultShape::Error(StoreError::Transient {
-                op: StoreOp::Delete,
-                kind: ErrorKind::ConnectionReset,
-            }),
-        },
-        Op::Crash(CrashKind::Process),
-        Op::Crash(CrashKind::Process),
-        Op::WalDamage {
-            op: WalOp::FlipLastFrameBit,
-            ticks: 7,
-        },
-        Op::Crash(CrashKind::Process),
-        Op::Crash(CrashKind::Power),
+        wal(WalOp::TearHeader, 1),
+        power(),
+        wal(WalOp::TruncateAtFrame(16), 1),
+        power(),
+        transient(Target::Remote, StoreOp::Delete, 2, false),
+        process(),
+        process(),
+        wal(WalOp::FlipLastFrameBit, 7),
+        process(),
+        power(),
         Op::ClockJump(-40563),
-        Op::WalDamage {
-            op: WalOp::RegrowWithoutCommitMarks(15803372903205686658),
-            ticks: 4,
-        },
+        wal(WalOp::RegrowWithoutCommitMarks(15803372903205686658), 4),
         Op::Vacuum { page_size: None },
-        Op::Crash(CrashKind::Process),
-        Op::Crash(CrashKind::Process),
+        process(),
+        process(),
     ];
     let opts = Opts {
         drawn: true,
@@ -302,7 +251,7 @@ fn backwards_stamps_excuse_a_restore_whose_start_went_past_them() {
         restore_polls: 3,
         ..Opts::default()
     };
-    if let Err(failure) = run_ops(Seed::new(0x0000126d6dde0688), &ops, &opts) {
-        panic!("{failure}");
-    }
+    let report = run_ops(Seed::new(0x0000126d6dde0688), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(report.reach.get("restore.during.backwards_stamps") > 0);
 }
