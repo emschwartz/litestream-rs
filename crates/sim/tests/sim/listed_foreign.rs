@@ -90,7 +90,7 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
 /// own, though the engine never sent a put for it. It then failed reading staging, and stopped
 /// only at the next listing. A drop now marks only ids the engine sent, so the engine stops in
 /// the listing's own tick, and no run here needs the judge's excuse for a stop put off
-/// (`second_writer.owed_after_local_fault`, docs/decisions/D381.md and D397.md).
+/// (`second_writer.owed_after_local_fault`, docs/decisions/D381.md and D400.md).
 #[test]
 fn a_staging_failure_after_the_listing_does_not_put_the_stop_off() {
     let mut stopped = 0;
