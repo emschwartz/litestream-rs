@@ -1,11 +1,11 @@
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2432,7 +2432,7 @@
-     ///   compaction, and the boot after the stop took that output as holding the commit.
-     fn listing_untrusted(&mut self, listed: Option<Txid>, now: Timestamp) -> Option<Tick> {
-         let confirmed = self.engine.upload.confirmed();
--        if listed > self.staged().max(confirmed) {
-+        if false && listed > self.staged().max(confirmed) {
+@@ -2926,7 +2926,7 @@ impl Actor {
+             .staged()
+             .max(confirmed)
+             .max(self.engine.dropped_through);
+-        if listed > ours {
++        if false && listed > ours {
              return Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now));
          }
          (listed > confirmed).then(|| self.list_again_later(now))
