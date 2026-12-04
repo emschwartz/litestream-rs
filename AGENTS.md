@@ -25,6 +25,7 @@
 - Errors are typed (`thiserror`), one enum per crate boundary, each variant carrying what a caller needs to act. No stringly errors, no `anyhow` in library crates.
 - Every public item has a doc comment. Comments say why, never what. Mechanism goes in the module's `//!` doc.
 - No mid-sentence em dashes in docs or comments.
+- Wording (docs, error messages, log lines, CLI text, release notes) needs no approval from the owner in this repository, and no separate critique first; this overrides any global rule that asks for it. Write it plainly and land it. What the software does or promises still follows the decision rules above.
 
 ## Tests
 - Test the contract, not the implementation. Every decoder error variant has a test that produces it; every enum variant of a state, fault or cause has a scenario.
