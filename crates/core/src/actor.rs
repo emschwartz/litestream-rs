@@ -2904,7 +2904,9 @@ impl Actor {
     /// file ends at `listed`: a file this engine does not know to be its own. No compaction,
     /// snapshot or delete takes such a file as input.
     ///
-    /// - Past everything this engine staged or confirmed, the file is another writer's
+    /// - Past everything this engine staged or confirmed, and past the ids one of its own
+    ///   running drops vouched for (UP-10: the replica may hold its unconfirmed upload there
+    ///   while staging, emptied by the drop, stands lower), the file is another writer's
     ///   (`RemoteAheadOfLocal`). In steady state this listing is the first to see one.
     /// - Above what the uploader confirmed, at an id this engine staged and has not put yet,
     ///   it is unjudged: another writer's, or this engine's own put whose answer was lost.
@@ -2916,7 +2918,11 @@ impl Actor {
     ///   compaction, and the boot after the stop took that output as holding the commit.
     fn listing_untrusted(&mut self, listed: Option<Txid>, now: Timestamp) -> Option<Tick> {
         let confirmed = self.engine.upload.confirmed();
-        if listed > self.staged().max(confirmed) {
+        let ours = self
+            .staged()
+            .max(confirmed)
+            .max(self.engine.dropped_through);
+        if listed > ours {
             return Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now));
         }
         (listed > confirmed).then(|| self.list_again_later(now))
