@@ -2532,11 +2532,15 @@ impl Actor {
         now: Timestamp,
     ) -> Tick {
         // What the takeover record kept before this drop vouches for
-        // (`Self::vouch_before_drop`, with the same cap): the replica may hold
-        // those files unconfirmed, and they stay this engine's own.
+        // (`Self::vouch_before_drop`, with the same caps): the replica may hold
+        // those files unconfirmed, and they stay this engine's own. An id past
+        // every put this engine sent and every confirmed one cannot hold its own
+        // upload, so a file there is another writer's.
+        let sent = self.engine.upload.confirmed().max(self.engine.attempted);
         let vouched = self
             .staged()
-            .map(|staged| cap.map_or(staged, |cap| staged.min(cap)));
+            .map(|staged| cap.map_or(staged, |cap| staged.min(cap)))
+            .min(sent);
         self.engine.witnesses.drop_from(from);
         let unsent = self.engine.in_flight.stop().await;
         if let Err(fault) = drop_staged_from(env.staging, from, &unsent).await {
