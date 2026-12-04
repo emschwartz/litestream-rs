@@ -157,7 +157,7 @@ Go back only with the application stopped across the swap: stop the application,
 
 With the application running, Go can lose commits and report nothing. When the application restarts the WAL while no replicator runs (a checkpoint that completes, then a write, which SQLite's automatic checkpoint does on its own), Go continues from the start of the new WAL without a snapshot. The changes it had not copied from the old WAL never reach the replica. A restore, by Go or by `lsr`, then returns a database with later rows present and earlier ones missing, exits 0, and passes `integrity_check`.
 
-This is a defect in Go, seen at upstream 3e0fdc0, with the same resume code in v0.5.19 ([#542](https://github.com/emschwartz/litestream-rs/issues/542)). It is not limited to the swap: Go started after `lsr` was killed, or after a stop of its own during which the application wrote, resumes the same way. `lsr` takes a snapshot in that case.
+This is a defect in Go, reported as [upstream#1540](https://github.com/benbjohnson/litestream/issues/1540) and still open on 2026-12-03, with two proposed fixes not merged. We reproduced it on v0.5.18, v0.5.19 and upstream main at 0f67d7c ([#542](https://github.com/emschwartz/litestream-rs/issues/542)). It is not limited to the swap: Go started after `lsr` was killed, or after a stop of its own during which the application wrote, resumes the same way. `lsr` takes a snapshot in that case.
 
 ### When the application runs under Go's -exec
 
