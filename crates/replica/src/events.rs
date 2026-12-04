@@ -52,6 +52,16 @@ pub enum Event {
     ScratchSweepDenied,
     /// The engine stopped by a cause and waits for a person.
     Stopped(StopCause),
+    /// A stop is ending with `open` application connections that this replicator set up still
+    /// open. The last of them to close after the replicator's own connections checkpoints and
+    /// deletes the WAL, as SQLite does, and the next start uploads the whole database as a
+    /// snapshot. A lower bound, as `StopReport::open_connections` says: connections never set
+    /// up, or in another process, are not counted. Emitted once, by a stop, only when `open`
+    /// is above zero.
+    ConnectionsStillOpen {
+        /// The connections still open.
+        open: usize,
+    },
     /// The replicator now holds the database's write lock, so every write, from any connection
     /// in any process, fails with SQLite's "database is locked" (`SQLITE_BUSY`); reads go on.
     /// Emitted when the lock is taken, and again if the reason changes while it is held.

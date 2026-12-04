@@ -125,6 +125,7 @@ fn while_the_gate_is_clear_the_handler_waits_as_sqlite_s_default() {
         Busy {
             held: flag,
             timeout_ms,
+            _counted: None,
             calls: std::sync::atomic::AtomicU32::new(0),
         }
     };
@@ -132,6 +133,31 @@ fn while_the_gate_is_clear_the_handler_waits_as_sqlite_s_default() {
         let busy = state(held, timeout_ms);
         assert_eq!(busy.retry(0), retry, "held={held} timeout={timeout_ms}");
     }
+}
+
+/// A connection is counted once however often it is set up, stays counted when the
+/// application replaces the busy handler, and leaves the count when it closes. One set up
+/// without a count is never counted.
+#[test]
+fn the_count_follows_each_connection_until_it_closes() {
+    let (_dir, path) = database();
+    let (held, open) = (WritesHeld::new(), OpenConnections::new());
+    let first = Connection::open(&path).unwrap();
+    let second = Connection::open(&path).unwrap();
+    let uncounted = Connection::open(&path).unwrap();
+    for conn in [&first, &first, &second] {
+        install(Handle::of_rusqlite(conn).unwrap(), &held, Some(&open)).unwrap();
+    }
+    fail_fast_while(&uncounted, &held).unwrap();
+    assert_eq!(open.count(), 2);
+    first
+        .busy_timeout(std::time::Duration::from_millis(10))
+        .unwrap();
+    assert_eq!(open.count(), 2, "the client data outlives the handler");
+    drop(first);
+    assert_eq!(open.count(), 1);
+    drop((second, uncounted));
+    assert_eq!(open.count(), 0);
 }
 
 /// Setting the handler up twice keeps the connection's first timeout (SQLite reports 0 once a

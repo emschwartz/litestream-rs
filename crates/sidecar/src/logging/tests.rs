@@ -100,6 +100,26 @@ fn lines_below_the_level_are_dropped_and_events_carry_the_database_and_cause() {
     );
 }
 
+/// A stop that found application connections still open warns with the cost: the next start
+/// uploads the whole database.
+#[test]
+fn connections_still_open_at_a_stop_warn_with_the_cost() {
+    let out = Captured::default();
+    let log = Arc::new(Logger::to(
+        LogLevel::Info,
+        LogFormat::Text,
+        Arc::new(At),
+        Box::new(out.clone()),
+    ));
+    let mut events = DbEvents::new(Arc::clone(&log), Path::new("/data/app.db"));
+    events.event(&Event::ConnectionsStillOpen { open: 2 });
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text,
+        "time=1970-01-01T00:00:00.000Z level=WARN msg=\"application connections were still open at the stop; the last to close deletes the WAL, and the next start uploads the whole database as a snapshot\" db=app.db open=2\n"
+    );
+}
+
 /// A refused bucket says why and what to do, whichever refusal it is, in the degraded line, the
 /// stopped line and `/healthz`; `cause` keeps its name.
 #[test]

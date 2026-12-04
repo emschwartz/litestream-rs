@@ -390,6 +390,11 @@ impl EventSink for DbEvents {
                 vec![("rebuilt", (*rebuilt).into())],
             ),
             Event::Stopped(cause) => (LogLevel::Error, "replication stopped", stop_fields(*cause)),
+            Event::ConnectionsStillOpen { open } => (
+                LogLevel::Warn,
+                CONNECTIONS_STILL_OPEN,
+                vec![("open", u64::try_from(*open).unwrap_or(u64::MAX).into())],
+            ),
             Event::UnvouchedReplicaFiles { through } => {
                 let msg = refused_message(*through);
                 let through = ("through", Value::from(through.get()));
@@ -552,6 +557,9 @@ fn store_line(event: &MaintainedEvent) -> Option<(&'static str, Vec<(&'static st
 /// What an observation of the application's checkpoints says happened. A stall is the one
 /// where nothing was checkpointed, by the application or anyone: the line says what was read
 /// (a WAL past the threshold, nothing new copied) and not that a checkpoint ran.
+/// The stop found application connections still open: names what the next start pays for it.
+const CONNECTIONS_STILL_OPEN: &str = "application connections were still open at the stop; the last to close deletes the WAL, and the next start uploads the whole database as a snapshot";
+
 const fn app_checkpoint_message(seen: AppCheckpoint) -> &'static str {
     match seen {
         AppCheckpoint::Backfilled { .. } | AppCheckpoint::Restarted => {

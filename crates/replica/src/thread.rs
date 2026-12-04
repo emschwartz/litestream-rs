@@ -368,7 +368,13 @@ impl Worker {
             match self.turn(now) {
                 Turn::Again => {}
                 Turn::Wait(until) => self.runtime.park.park_from(self.verify_wake(until), now),
-                Turn::Done(outcome) => return outcome,
+                Turn::Done(outcome) => {
+                    let open = self.shared.connections.count();
+                    if open > 0 {
+                        self.emit(&Event::ConnectionsStillOpen { open });
+                    }
+                    return outcome;
+                }
             }
         }
     }

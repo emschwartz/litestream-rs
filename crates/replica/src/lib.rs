@@ -34,10 +34,13 @@
 //!   [`Replicator::long_reader`]; no TRUNCATE checkpoint runs while one lives.
 //! - [`Replicator::health`] can be read at any time: one lock, no I/O.
 //! - [`Replicator::stop`] runs at shutdown, after the application's connections close, and reports
-//!   whether everything committed reached the replica ([`StopOutcome`]). The replicator's own
+//!   whether everything committed reached the replica ([`StopReport`]). The replicator's own
 //!   connections keep the WAL when they close last, and the next start continues from it. An
 //!   application connection that closes after them deletes the WAL, as SQLite does by default,
-//!   and the next start takes a snapshot (`WalMissing`).
+//!   and the next start takes a snapshot (`WalMissing`). The report counts the connections
+//!   this replicator set up that are still open, and `Event::ConnectionsStillOpen` warns of
+//!   them; connections never set up, or in another process, are not seen
+//!   (`docs/decisions/D402.md`).
 //!
 //! Nothing runs on the application's threads, no async runtime is required, and time, waiting and
 //! chance come in through [`Runtime`], so tests drive all of them ([`Runtime::fake`], feature
@@ -149,7 +152,8 @@ pub use events::{ChannelSink, Event, EventReceiver, EventSink, TrustRecordUnusab
 pub use exec::block_on;
 pub use health::{
     AppNotice, Counters, FailStop, Gone, Health, Mismatch, OpCounters, Phase, Readiness,
-    StopOutcome, StoreCounters, Verification, VerifyFailure, VerifyOutcome, VerifyRuns, Writes,
+    StopOutcome, StopReport, StoreCounters, Verification, VerifyFailure, VerifyOutcome, VerifyRuns,
+    Writes,
 };
 pub use local::{
     ClearError, CreateError, IntegrityCheck, IntegrityFailure, PublishError, PublishStep,

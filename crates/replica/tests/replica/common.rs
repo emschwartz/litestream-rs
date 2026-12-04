@@ -21,7 +21,7 @@ use lsr_core::{
 use lsr_ltx::TxidRange;
 use lsr_replica::{
     Config, DynStore, FakeClockHandle, Health, Phase, Readiness, Replicator, Restore, Runtime,
-    StopOutcome, Task, Timestamp, restore,
+    StopOutcome, StopReport, Task, Timestamp, restore,
 };
 
 use crate::waiting;
@@ -173,6 +173,11 @@ const STOP_STEP: Duration = Duration::from_secs(1);
 /// clock where it was. Fails the test after [`LOOKS`] steps. The clock must be the
 /// replicator's own: a park never reads another clock's reading.
 pub fn stopped(replicator: &Replicator, clock: &FakeClockHandle) -> StopOutcome {
+    stopped_report(replicator, clock).outcome
+}
+
+/// [`stopped`], with the application connections the stop found open.
+pub fn stopped_report(replicator: &Replicator, clock: &FakeClockHandle) -> StopReport {
     let stop = replicator.stop(PATIENCE);
     let gone = |health: &Health| matches!(health.phase, Phase::Stopped(_) | Phase::Gone(_));
     for _ in 0..LOOKS {
@@ -193,7 +198,7 @@ pub fn stopped_on_system_clock(replicator: &Replicator) -> StopOutcome {
     wait(replicator, |health| {
         matches!(health.phase, Phase::Stopped(_) | Phase::Gone(_))
     });
-    stop.wait()
+    stop.wait().outcome
 }
 
 /// Moves the fake clock `step` at a time, at most `steps` times, until `done` holds; fails the
