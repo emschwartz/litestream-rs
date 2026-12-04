@@ -9,4 +9,4 @@ tests = [
     "older_copy::an_older_copy_kept_stops_when_only_the_replica_holds_the_counter",
     "older_copy::a_kept_start_over_a_new_wal_generation_checks_the_counter_too",
 ]
-unaided_miss = "Its decision (boot judgment, read verdict, identity or counter rule, metric) needs one precise read fault or history at one decision point; the swarm's random faults do not line up on it within its seeds, and a core unit test sets the input directly."
+unaided_miss = "The random generator never draws PutBackDatabase (marked Undrawn in crates/sim/src/marks.rs): only a scenario or a core unit test puts an older copy of the database back."
