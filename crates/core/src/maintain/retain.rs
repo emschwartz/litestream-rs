@@ -678,6 +678,11 @@ pub(super) struct ShortZero {
     /// full listing judges. The short view's level-1 tail starts at the covers of the files
     /// from here on.
     pub(super) settled_min: Option<Txid>,
+    /// Nothing was chosen, and no level-0 file can become deletable by time alone: the file
+    /// that stopped the scan, if one did, ages out only after the newest created-at time,
+    /// which only a new write moves. Until a write, this engine's own job or the next whole
+    /// listing, another check would list and read the same answer.
+    pub(super) settled: bool,
 }
 
 /// The level-0 rule on the files a short listing returned, which are not a whole
@@ -726,6 +731,7 @@ pub(super) fn short_level_zero(
         keys: Vec::new(),
         wake: None,
         settled_min: None,
+        settled: false,
     };
     let files = listed.level(Level::ZERO);
     let (L0Retention::After(age), Some(last_zero)) = (config.l0_retention(), files.last()) else {
@@ -784,6 +790,7 @@ pub(super) fn short_level_zero(
     let mut wake = None;
     let mut settled_min = last_zero.key.range().min();
     let mut held: Option<Txid> = None;
+    let mut ages = false;
     for (at, info) in files.iter().enumerate().take(files.len().saturating_sub(1)) {
         if keys.len() == MAX_DELETE {
             settled_min = info.key.range().min();
@@ -813,8 +820,10 @@ pub(super) fn short_level_zero(
         };
         let by_keys = by_keys(&scan, &cover, info);
         if after(created, anchor, age) {
+            let aged = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
+            ages = aged.is_some();
             if by_keys {
-                wake = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
+                wake = aged;
             }
             settled_min = info.key.range().min();
             break;
@@ -824,6 +833,7 @@ pub(super) fn short_level_zero(
         }
     }
     Ok(ShortZero {
+        settled: keys.is_empty() && !ages,
         keys,
         wake,
         settled_min: Some(held.map_or(settled_min, |held| held.min(settled_min))),

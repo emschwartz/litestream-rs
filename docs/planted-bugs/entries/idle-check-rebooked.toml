@@ -1,0 +1,10 @@
+# A short maintenance pass that found nothing on level 0 can change by time alone books the next
+# retention check anyway, so an idle engine lists level 0, level 1 and the snapshots, and reads the
+# same created-at times, at every check interval until a whole listing happens to end in a wait.
+name = "idle-check-rebooked"
+fix = "claude/idle-wakes"
+package = "lsr-core"
+tests = [
+    "actor::tests::listing::an_idle_hour_with_a_level_zero_file_that_stays_stops_checking",
+]
+unaided_miss = "The swarm sees it only when a whole listing deletes and the idle check then outlasts its budget for one backstop; one nightly soak seed in a night's run did (seed 0x0000126d6dde0b98), and the fixed base is not known to."
