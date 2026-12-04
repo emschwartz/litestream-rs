@@ -329,3 +329,42 @@ fn a_kept_start_with_no_local_counter_carries_on_and_says_so() {
     assert!(!matches!(tick, Tick::Stopped(_)), "{tick:?}");
     assert_eq!(rig.uncompared, [tx(4)]);
 }
+
+/// Nothing bumps the counter before the check reads it: the engine's own bump for a missing WAL
+/// comes in the first sync after the boot, and neither SQLite's open nor the engine's writes
+/// one before. So a copy only one bump behind still reads as below the replica and stops.
+#[test]
+fn an_older_copy_one_bump_behind_with_the_working_folder_kept_stops() {
+    let mut rig = kept_with(counter_page(PS, TIP_SEQ - 1), vec![3; PS.bytes()]);
+    let mut actor = Actor::new(go_like());
+    assert_eq!(
+        boot(&mut rig, &mut actor),
+        Tick::Stopped(StopCause::OtherWriter)
+    );
+}
+
+/// A disk that lies about the engine's WAL sync and then loses power drops frames the replica
+/// already holds, the counter bump among them, while the database file never got it. The WAL's
+/// header survives (it was synced when its generation began), so the boot finds a rewind
+/// (`LocalRewound`) and snapshots, as before: it never reaches the counter check.
+#[test]
+fn a_lying_disk_that_loses_the_bump_frame_is_a_rewind_not_an_older_copy() {
+    let mut rig = kept_until_down(counter_page(PS, TIP_SEQ - 1), vec![3; PS.bytes()]);
+    let frames = rig.wal.committed().unwrap().end().offset().frame_index();
+    rig.wal.lose_frames_from(frames - 2);
+    let mut actor = Actor::new(go_like());
+    let tick = boot(&mut rig, &mut actor);
+    assert!(
+        matches!(
+            tick,
+            Tick::Ran {
+                event: Event::Booted {
+                    cause: Some(SnapshotCause::LocalRewound { .. })
+                },
+                ..
+            }
+        ),
+        "{tick:?}"
+    );
+    assert!(rig.uncompared.is_empty());
+}
