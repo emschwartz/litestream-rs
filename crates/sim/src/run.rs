@@ -292,6 +292,9 @@ pub struct Opts {
     /// ticks that compact and delete under it ([`Weights::restore_polls`]); 0, the default,
     /// runs none.
     pub restore_polls: u8,
+    /// One restore the test places itself (start, target and polls), instead of the drawn ones;
+    /// `None`, the default, places none.
+    pub restore_script: Option<ScriptedRestore>,
     /// Pinned Go restores a dump of the replica at the end of the run, and its pages are judged
     /// ([`crate::go_judge`]); `None`, the default, runs no process.
     pub go: Option<crate::go_judge::GoJudge>,
@@ -619,7 +622,8 @@ impl Runner {
             runner.report.reach.bump("ladder.runs");
         }
         runner.permanent.clone_from(&opts.permanent);
-        runner.restoring = during_ticks::Restoring::new(seed, opts.restore_polls);
+        runner.restoring =
+            during_ticks::Restoring::new(seed, opts.restore_polls, opts.restore_script);
         runner.latency = opts
             .latency_tail
             .then(|| SeededEntropy::new(seed.stream(43)));
@@ -3784,7 +3788,7 @@ fn op_faults(faults: &crate::FaultHandle, op: lsr_core::StoreOp) -> u32 {
 mod verify;
 mod write_gate;
 
-pub use during_ticks::DuringFault;
+pub use during_ticks::{DuringFault, ScriptedRestore};
 pub use permanent::{Condition, Missed};
 pub use unfinished::CutDrain;
 

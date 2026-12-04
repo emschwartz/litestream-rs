@@ -98,10 +98,30 @@ struct Active {
     damaged: (Vec<FileKey>, usize),
 }
 
+/// One restore a test places itself, where a drawn one would need luck to meet a geometry: it
+/// starts a given number of ticks after the replica's level 0 holds a given transaction, its target
+/// is `AsOf` a given level-0 file's created-at time plus an offset, and it is polled a fixed
+/// number of times before each tick. No other restore runs beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptedRestore {
+    /// The restore starts once a level-0 file ending at this transaction has been put.
+    pub after_txid: u64,
+    /// Ticks to wait after that before starting.
+    pub wait_ticks: u32,
+    /// The target is `AsOf` the created-at time of the level-0 file ending at this transaction...
+    pub as_of_txid: u64,
+    /// ...plus this many milliseconds.
+    pub plus_millis: i64,
+    /// Polls before each tick.
+    pub polls: u8,
+}
+
 /// The Runner's concurrent restore: at most one in flight.
 pub(super) struct Restoring {
     entropy: SeededEntropy,
     max_polls: u64,
+    /// A restore the test placed, whether it has started, and the ticks it has waited.
+    script: Option<(ScriptedRestore, bool, u32)>,
     active: Option<Active>,
     /// The harness edited the replica (an operator's delete, a rollback, a second writer): no
     /// restore after it is judged here.
@@ -109,10 +129,15 @@ pub(super) struct Restoring {
 }
 
 impl Restoring {
-    pub(super) fn new(seed: crate::Seed, max_polls: u8) -> Option<Self> {
-        (max_polls > 0).then(|| Self {
+    pub(super) fn new(
+        seed: crate::Seed,
+        max_polls: u8,
+        script: Option<ScriptedRestore>,
+    ) -> Option<Self> {
+        (max_polls > 0 || script.is_some()).then(|| Self {
             entropy: SeededEntropy::new(seed.stream(47)),
             max_polls: u64::from(max_polls),
+            script: script.map(|script| (script, false, 0)),
             active: None,
             edited: false,
         })
@@ -143,10 +168,25 @@ impl Runner {
         if state.edited {
             return Ok(());
         }
-        if state.active.is_none() && state.entropy.below(START_ONE_IN) == 0 {
-            state.active = self.begin_restore(&state.entropy)?;
-        }
-        let polls = state.entropy.below(state.max_polls.saturating_add(1));
+        let polls = match &mut state.script {
+            Some((script, started, waited)) => {
+                if !*started
+                    && let Some(target) = self.scripted_target(script)
+                    && std::mem::replace(waited, waited.saturating_add(1)) >= script.wait_ticks
+                {
+                    *started = true;
+                    self.report.reach.bump("restore.during.scripted");
+                    state.active = self.begin_target(target)?;
+                }
+                u64::from(script.polls)
+            }
+            None => {
+                if state.active.is_none() && state.entropy.below(START_ONE_IN) == 0 {
+                    state.active = self.begin_restore(&state.entropy)?;
+                }
+                state.entropy.below(state.max_polls.saturating_add(1))
+            }
+        };
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..polls {
             let Some(active) = state.active.as_mut() else {
@@ -185,6 +225,35 @@ impl Runner {
                 })
             }
         };
+        self.begin_target(target)
+    }
+
+    /// The scripted restore's target, once the replica's level 0 has held its start transaction.
+    fn scripted_target(&self, script: &ScriptedRestore) -> Option<RestoreTarget> {
+        let put_at = |txid: u64| {
+            self.w
+                .remote_recorder
+                .events()
+                .iter()
+                .find_map(|event| match event {
+                    RecorderEvent::Put {
+                        key, created_at, ..
+                    } if key.level() == Level::ZERO && key.range().max().get() == txid => {
+                        Some(*created_at)
+                    }
+                    _ => None,
+                })
+        };
+        put_at(script.after_txid)?;
+        let at = put_at(script.as_of_txid)?;
+        Some(RestoreTarget::AsOf(Timestamp::from_unix_millis(
+            at.unix_millis().saturating_add(script.plus_millis),
+        )))
+    }
+
+    /// Starts a restore of `target` and fixes what it must give, from a restore that runs to
+    /// its end now.
+    fn begin_target(&mut self, target: RestoreTarget) -> Result<Option<Active>, Violation> {
         let Ok((digest, reached)) = crate::history::restored_digest(&self.w.remote_raw, target)?
         else {
             self.report.reach.bump("restore.during.skipped");
