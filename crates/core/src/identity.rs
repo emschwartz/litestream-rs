@@ -61,11 +61,6 @@ pub(crate) mod counter;
 #[path = "identity/tests/coverage.rs"]
 mod coverage;
 #[cfg(test)]
-#[expect(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    reason = "test fixtures over small bounded sizes and one-page buffers"
-)]
 #[path = "identity/tests/walk.rs"]
 mod walk;
 
