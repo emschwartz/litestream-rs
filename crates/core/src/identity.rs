@@ -56,7 +56,6 @@ pub(crate) mod counter;
 #[cfg(test)]
 #[expect(
     clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
     reason = "a model of a replica's files over small bounded seconds and transaction numbers"
 )]
 mod coverage;
