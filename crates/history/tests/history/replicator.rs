@@ -178,7 +178,7 @@ where
         moved_until(&replicator, &self.clock, |h| {
             matches!(h.phase, Phase::Stopped(_) | Phase::Gone(_))
         });
-        let stopped = stop.wait();
+        let stopped = stop.wait().outcome;
         assert!(
             matches!(stopped, StopOutcome::Drained { .. }),
             "{stopped:?}"

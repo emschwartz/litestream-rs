@@ -93,7 +93,7 @@ fn a_stop_before_the_first_boot_drains_without_waiting_for_a_poll() {
         .unwrap();
         wait(&first, |h| h.synced.is_some() && h.counters.retries > 0);
         assert!(matches!(
-            first.stop(Duration::ZERO).wait(),
+            first.stop(Duration::ZERO).wait().outcome,
             StopOutcome::DeadlineReached(_)
         ));
         drop(first);
@@ -138,7 +138,7 @@ fn a_stop_can_be_awaited() {
     )
     .unwrap();
     site.commit(2);
-    let stopped = lsr_core::conformance::block_on(replicator.stop(PATIENCE));
+    let stopped = lsr_core::conformance::block_on(replicator.stop(PATIENCE)).outcome;
     assert!(
         matches!(stopped, StopOutcome::Drained { txid: Some(_) }),
         "{stopped:?}"
@@ -166,7 +166,7 @@ fn a_stop_can_end_with_a_level_nine_snapshot() {
     .unwrap();
     site.commit(2);
     replicator.request_final_snapshot();
-    let stopped = lsr_core::conformance::block_on(replicator.stop(PATIENCE));
+    let stopped = lsr_core::conformance::block_on(replicator.stop(PATIENCE)).outcome;
     let StopOutcome::Drained { txid: Some(txid) } = stopped else {
         panic!("{stopped:?}");
     };
@@ -204,7 +204,7 @@ fn a_stop_awaited_during_a_retry_wait_drains() {
     let retried = replicator.wait_until(PATIENCE, |health| health.counters.retries > 0);
     assert!(retried.is_some_and(|health| health.counters.retries > 0));
     faulty.fail_uploads.store(false, Ordering::SeqCst);
-    let stopped = lsr_core::conformance::block_on(replicator.stop(PATIENCE));
+    let stopped = lsr_core::conformance::block_on(replicator.stop(PATIENCE)).outcome;
     assert!(
         matches!(stopped, StopOutcome::Drained { txid: Some(_) }),
         "{stopped:?}"
@@ -469,7 +469,7 @@ fn a_zero_deadline_reports_what_was_left_and_the_next_start_continues() {
     });
     let uploads = replicator.health().counters.store.begin_upload.calls;
     site.commit(3);
-    let cut_off = replicator.stop(Duration::ZERO).wait();
+    let cut_off = replicator.stop(Duration::ZERO).wait().outcome;
     let StopOutcome::DeadlineReached(Unfinished {
         unsynced_wal_bytes,
         staged_not_uploaded,
@@ -504,7 +504,7 @@ fn a_zero_deadline_reports_what_was_left_and_the_next_start_continues() {
     )
     .unwrap();
     wait(&panicked, |h| h.counters.panics > 0);
-    let again = panicked.stop(Duration::ZERO).wait();
+    let again = panicked.stop(Duration::ZERO).wait().outcome;
     assert!(
         matches!(again, StopOutcome::DeadlineReached(Unfinished { staged_not_uploaded: n, .. }) if n == staged_not_uploaded),
         "{again:?}"
@@ -556,7 +556,7 @@ fn a_staged_file_damaged_before_the_first_upload_is_dropped_and_the_next_start_b
     wait(&replicator, |h| {
         h.synced.is_some() && h.counters.retries > 0
     });
-    let cut_off = replicator.stop(Duration::ZERO).wait();
+    let cut_off = replicator.stop(Duration::ZERO).wait().outcome;
     assert!(
         matches!(cut_off, StopOutcome::DeadlineReached(Unfinished { staged_not_uploaded, .. }) if staged_not_uploaded > Some(0)),
         "{cut_off:?}"
@@ -634,12 +634,12 @@ fn a_second_stop_keeps_the_earlier_deadline() {
     });
     let first = replicator.stop(Duration::from_secs(60));
     wait(&replicator, |h| h.phase == Phase::Draining);
-    let second = replicator.stop(Duration::ZERO).wait();
+    let second = replicator.stop(Duration::ZERO).wait().outcome;
     assert!(
         matches!(second, StopOutcome::DeadlineReached(_)),
         "{second:?}"
     );
-    assert_eq!(first.wait(), second);
+    assert_eq!(first.wait().outcome, second);
 }
 
 /// Dropping one clone does nothing; dropping the last drains in the background with no wait

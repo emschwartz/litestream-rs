@@ -13,6 +13,8 @@ mod gates;
 #[cfg(test)]
 mod odd_names;
 #[cfg(test)]
+mod open_connections;
+#[cfg(test)]
 mod rebuild;
 #[cfg(test)]
 mod replicator;

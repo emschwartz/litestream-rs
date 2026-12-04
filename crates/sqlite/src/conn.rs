@@ -601,24 +601,36 @@ fn setup_for(conn: Handle<'_>, database: &DatabaseFile) -> Result<(), SetupError
 }
 
 /// What one application connection needs to be set up for a replicator: the database file it
-/// must open and the replicator's write hold, which the fail-fast busy handler follows. Cheap
-/// to clone, `Send` and `'static`, so a pool's per-connection callback captures it.
+/// must open, the replicator's write hold, which the fail-fast busy handler follows, and the
+/// count of open connections it set up. Cheap to clone, `Send` and `'static`, so a pool's
+/// per-connection callback captures it.
 #[derive(Clone, Debug)]
 pub struct ConnectionSetup {
     database: DatabaseFile,
     held: crate::WritesHeld,
+    open: crate::OpenConnections,
 }
 
 impl ConnectionSetup {
-    /// The setup for connections to `database`, following `held`. A replicator builds it
+    /// The setup for connections to `database`, following `held`, counting each connection it
+    /// sets up in `open` until that connection closes. A replicator builds it
     /// (`lsr_replica::Replicator::connection_setup`).
     #[must_use]
-    pub const fn new(database: DatabaseFile, held: crate::WritesHeld) -> Self {
-        Self { database, held }
+    pub const fn new(
+        database: DatabaseFile,
+        held: crate::WritesHeld,
+        open: crate::OpenConnections,
+    ) -> Self {
+        Self {
+            database,
+            held,
+            open,
+        }
     }
 
     /// Sets up a rusqlite connection: checks that it opens this database (device and inode),
-    /// sets `wal_autocheckpoint = 0`, and installs the fail-fast busy handler.
+    /// sets `wal_autocheckpoint = 0`, installs the fail-fast busy handler, and counts the
+    /// connection as open until it closes (once, however often it is set up).
     ///
     /// # Errors
     /// [`SetupError::NoFile`] for a connection with no file (in-memory or temporary);
@@ -626,11 +638,9 @@ impl ConnectionSetup {
     /// [`app_connection`] and [`crate::fail_fast_while`].
     #[cfg(feature = "rusqlite")]
     pub fn apply(&self, conn: &rusqlite::Connection) -> Result<(), SetupError> {
-        setup_for(
-            Handle::of_rusqlite(conn).map_err(SetupError::Sqlite)?,
-            &self.database,
-        )?;
-        crate::fail_fast_while(conn, &self.held)
+        let conn = Handle::of_rusqlite(conn).map_err(SetupError::Sqlite)?;
+        setup_for(conn, &self.database)?;
+        crate::gate::install(conn, &self.held, Some(&self.open))
     }
 
     /// As [`ConnectionSetup::apply`], on a raw SQLite handle from any binding (sqlx, diesel,
@@ -654,7 +664,7 @@ impl ConnectionSetup {
         let conn = unsafe { Handle::borrow(db) }
             .ok_or_else(|| SetupError::Sqlite(SqliteError::misuse()))?;
         setup_for(conn, &self.database)?;
-        crate::gate::install(conn, &self.held)
+        crate::gate::install(conn, &self.held, Some(&self.open))
     }
 
     /// Whether the replicator holds the application's writes now.

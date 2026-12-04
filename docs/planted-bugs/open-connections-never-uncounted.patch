@@ -1,0 +1,13 @@
+diff --git a/crates/sqlite/src/gate.rs b/crates/sqlite/src/gate.rs
+index 51ba7538e..c28415033 100644
+--- a/crates/sqlite/src/gate.rs
++++ b/crates/sqlite/src/gate.rs
+@@ -95,8 +95,7 @@ struct Counted(OpenConnections);
+ 
+ impl Drop for Counted {
+     fn drop(&mut self) {
+-        let before = (self.0).0.fetch_sub(1, Ordering::AcqRel);
+-        debug_assert!(before > 0, "a count taken back that was never added");
++        let _kept = &self.0;
+     }
+ }

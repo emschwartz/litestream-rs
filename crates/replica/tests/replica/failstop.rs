@@ -230,7 +230,7 @@ fn writes_are_held_while_the_boot_is_pending() {
     assert_eq!(replicator.health().writes, Writes::Allowed);
     assert_eq!(replicator.wait_booted(Duration::ZERO), Readiness::Ready);
     insert(&probe).unwrap();
-    let stopped = replicator.stop(PATIENCE).wait();
+    let stopped = replicator.stop(PATIENCE).wait().outcome;
     assert!(
         matches!(stopped, lsr_replica::StopOutcome::Drained { .. }),
         "{stopped:?}"
@@ -322,7 +322,7 @@ fn writes_go_through_before_the_boot_snapshot_is_staged() {
     assert!(on_replica.is_some(), "{:?}", replicator.health());
     site.assert_restores(site.store().as_ref());
     site.commit(2);
-    let stopped = replicator.stop(PATIENCE).wait();
+    let stopped = replicator.stop(PATIENCE).wait().outcome;
     assert!(
         matches!(stopped, lsr_replica::StopOutcome::Drained { .. }),
         "{stopped:?}"
@@ -350,7 +350,7 @@ fn a_start_over_a_new_meta_directory_names_the_identity_check_while_it_holds() {
         },
     )
     .unwrap();
-    let stopped = first.stop(PATIENCE).wait();
+    let stopped = first.stop(PATIENCE).wait().outcome;
     assert!(
         matches!(stopped, lsr_replica::StopOutcome::Drained { .. }),
         "{stopped:?}"
@@ -417,7 +417,7 @@ fn resize(site: &Site, keep_wal: bool) {
         },
     )
     .unwrap();
-    let stopped = first.stop(PATIENCE).wait();
+    let stopped = first.stop(PATIENCE).wait().outcome;
     assert!(
         matches!(stopped, lsr_replica::StopOutcome::Drained { .. }),
         "{stopped:?}"

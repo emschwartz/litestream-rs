@@ -83,7 +83,7 @@ fn a_restored_database_with_no_write_ticks_by_the_poll_and_snapshots_at_once() {
     assert_eq!(health.counters.retries, 0, "{health:?}");
     assert_eq!(health.resnapshot, None, "{health:?}");
     assert!(health.unreplicated_since.is_none(), "{health:?}");
-    let stopped = replicator.stop(Duration::ZERO).wait();
+    let stopped = replicator.stop(Duration::ZERO).wait().outcome;
     assert!(
         matches!(stopped, StopOutcome::Drained { .. }),
         "{stopped:?}"
