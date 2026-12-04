@@ -231,18 +231,16 @@ impl Runner {
     /// The scripted restore's target, once the replica's level 0 has held its start transaction.
     fn scripted_target(&self, script: &ScriptedRestore) -> Option<RestoreTarget> {
         let put_at = |txid: u64| {
-            self.w
-                .remote_recorder
-                .events()
-                .iter()
-                .find_map(|event| match event {
-                    RecorderEvent::Put {
-                        key, created_at, ..
-                    } if key.level() == Level::ZERO && key.range().max().get() == txid => {
-                        Some(*created_at)
-                    }
-                    _ => None,
-                })
+            self.w.remote_recorder.events().iter().find_map(|event| {
+                let RecorderEvent::Put {
+                    key, created_at, ..
+                } = event
+                else {
+                    return None;
+                };
+                (key.level() == Level::ZERO && key.range().max().get() == txid)
+                    .then_some(*created_at)
+            })
         };
         put_at(script.after_txid)?;
         let at = put_at(script.as_of_txid)?;
