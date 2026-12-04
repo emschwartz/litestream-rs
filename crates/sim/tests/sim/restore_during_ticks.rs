@@ -153,3 +153,124 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
         report.reach
     );
 }
+
+/// The clock steps back, so transaction 10 is stamped after the target instant and 11 and 12
+/// before it. The restore made when this one began went through a snapshot that ended at 12. The
+/// snapshot was deleted before this restore finished, so it stopped at 9. Both answers fit the
+/// stamps the listing held. The excuse for stamps that run backwards must count the start's
+/// restore too (recorded from nightly simulator seed 0x0000126d6dde0688, shortened).
+#[test]
+fn backwards_stamps_excuse_a_restore_whose_start_went_past_them() {
+    use std::io::ErrorKind;
+
+    use lsr_core::{StoreError, StoreOp};
+    use lsr_sim::run::Condition;
+    use lsr_sim::{FaultShape, Hold, Target};
+    let wal = |op, ticks| Op::WalDamage { op, ticks };
+    let process = || Op::Crash(CrashKind::Process);
+    let power = || Op::Crash(CrashKind::Power);
+    let transient = |target, op, ahead, published| {
+        let err = StoreError::Transient {
+            op,
+            kind: ErrorKind::ConnectionReset,
+        };
+        let shape = if published {
+            FaultShape::ErrorAfterPublish(err)
+        } else {
+            FaultShape::Error(err)
+        };
+        Op::StoreFault {
+            target,
+            op,
+            ahead,
+            shape,
+        }
+    };
+    let ops = [
+        wal(WalOp::TearHeader, 1),
+        wal(WalOp::RegrowWithoutCommitMarks(0), 1),
+        Op::ClockJump(54609),
+        wal(WalOp::TearHeader, 1),
+        Op::Hold {
+            hold: Hold::Wal(WalOp::TearHeader),
+            ticks: 164,
+        },
+        process(),
+        process(),
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 2,
+            shape: FaultShape::CorruptPublish,
+        },
+        process(),
+        Op::ClockJump(100401),
+        wal(WalOp::RegrowWithoutCommitMarks(2706953547585138845), 1),
+        process(),
+        Op::Shutdown,
+        wal(WalOp::FlipLastFrameBit, 5),
+        Op::ClockJump(61715),
+        wal(WalOp::TearHeader, 2),
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 164,
+        },
+        Op::ClockJump(58946),
+        Op::CommitInTick { pages: 3 },
+        transient(Target::Staging, StoreOp::Upload, 3, true),
+        process(),
+        wal(WalOp::RegrowWithoutCommitMarks(17754543184289353329), 2),
+        process(),
+        Op::ClockJump(93600000),
+        Op::ClockJump(5776),
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 72,
+        },
+        transient(Target::Remote, StoreOp::Upload, 0, false),
+        Op::Shrink { pages: 2 },
+        process(),
+        wal(WalOp::RegrowSameSalts(15094860991086281503), 7),
+        Op::ClockJump(93600000),
+        process(),
+        transient(Target::Staging, StoreOp::List, 2, false),
+        wal(WalOp::RegrowWithoutCommitMarks(17321865295573020935), 1),
+        Op::Hold {
+            hold: Hold::Wal(WalOp::RegrowWithoutCommitMarks(16456989889877912164)),
+            ticks: 10,
+        },
+        Op::CommitInTick { pages: 2 },
+        Op::CommitInTick { pages: 3 },
+        wal(WalOp::TearHeader, 1),
+        power(),
+        wal(WalOp::TruncateAtFrame(16), 1),
+        power(),
+        transient(Target::Remote, StoreOp::Delete, 2, false),
+        process(),
+        process(),
+        wal(WalOp::FlipLastFrameBit, 7),
+        process(),
+        power(),
+        Op::ClockJump(-40563),
+        wal(WalOp::RegrowWithoutCommitMarks(15803372903205686658), 4),
+        Op::Vacuum { page_size: None },
+        process(),
+        process(),
+    ];
+    let opts = Opts {
+        drawn: true,
+        overlap: true,
+        kill_after_fault: true,
+        remote_parts: lsr_sim::remote::Parts::new(64, 3),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![3745], 11235, 21284, None, 3823)
+                .expect("a drawn ladder"),
+        ),
+        permanent: vec![Condition::ReadersHeld],
+        restore_polls: 3,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x0000126d6dde0688), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(report.reach.get("restore.during.backwards_stamps") > 0);
+}

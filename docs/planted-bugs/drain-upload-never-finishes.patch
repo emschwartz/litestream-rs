@@ -1,0 +1,10 @@
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -2364,6 +2364,7 @@ impl Actor {
+                 Ok(None) if last == Did::Nothing => {
+                     self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
+                     let bytes = self.engine.in_flight.sent().unwrap_or_default();
++                    drop(self.engine.in_flight.stop().await);
+                     return Some(self.ran(Event::Sending { bytes }, now));
+                 }
+                 // The tick published a file before this one ran out of budget: it says that.

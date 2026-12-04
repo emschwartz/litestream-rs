@@ -1,0 +1,9 @@
+# The upload starts its file again every tick, so a file bigger than one slice never finishes:
+# the drain at the end of the run must still fail, on its tick cap, and not run forever
+# (crates/sim/src/run.rs, the drain's slice count).
+name = "drain-upload-never-finishes"
+fix = "claude/soak-checkers"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["drain_backlog::a_drain_of_a_backlog_longer_than_the_tick_cap_finishes"]
+unaided_miss = "Not measured: a guard that a stuck drain still fails once slices no longer count as ticks; the named scenario has files bigger than a slice."

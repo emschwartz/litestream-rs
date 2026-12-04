@@ -78,8 +78,8 @@ pub enum DuringFault {
 }
 
 enum Expect {
-    /// A fixed target: the digest a restore gave at the start.
-    Fixed(Digest),
+    /// A fixed target: the digest a restore gave at the start, and the transaction it reached.
+    Fixed(Digest, Txid),
     /// `Latest`: the digest and transaction it gave at the start.
     Latest { digest: Digest, reached: Txid },
 }
@@ -259,7 +259,7 @@ impl Runner {
         };
         let expect = match target {
             RestoreTarget::Latest => Expect::Latest { digest, reached },
-            RestoreTarget::Txid(_) | RestoreTarget::AsOf(_) => Expect::Fixed(digest),
+            RestoreTarget::Txid(_) | RestoreTarget::AsOf(_) => Expect::Fixed(digest, reached),
         };
         let sink = MemSink::new();
         let replans = Arc::new(AtomicU32::new(0));
@@ -354,7 +354,7 @@ impl Runner {
         let target = active.target;
         let fault = |what| Violation::RestoredDuringTicks { target, what };
         match &active.expect {
-            Expect::Fixed(want) => {
+            Expect::Fixed(want, began) => {
                 if digest == *want {
                     return Ok(());
                 }
@@ -365,7 +365,7 @@ impl Runner {
                     self.report.reach.bump("restore.during.inside_file");
                 } else if self.commit_arrived_stamped_before(active.began, at) {
                     self.report.reach.bump("restore.during.late_file");
-                } else if self.stamps_straddle(at, restored.reached()) {
+                } else if self.stamps_straddle(at, restored.reached().max(*began)) {
                     self.report.reach.bump("restore.during.backwards_stamps");
                 } else {
                     return Err(fault(DuringFault::Differs));
@@ -430,7 +430,9 @@ impl Runner {
     /// Whether the level-0 files put in this run carry created-at times that run backwards
     /// across `instant`: a transaction `a` stamped after it and a later transaction `b`
     /// stamped at or before it (the clock stepped back across a restart, and the first file
-    /// after it was stamped from the earlier time), with the restore having reached `a`.
+    /// after it was stamped from the earlier time), with either restore having reached `a`.
+    /// The caller passes the newer of the two restores' transactions: the restore made at the
+    /// start may be the one that went past `a`, through a file deleted since.
     ///
     /// The judge believed an `AsOf` instant picks the same chain from any listing that holds
     /// the transactions it names. That holds only while stamps rise with transactions. A

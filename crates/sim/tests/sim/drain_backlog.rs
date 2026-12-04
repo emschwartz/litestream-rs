@@ -135,3 +135,31 @@ fn the_backlog_sent_before_a_drain_is_asked_again_is_judged_in_time() {
         assert_eq!(report.reach.get("drain.backlog.unarmed"), 0, "seed {seed}");
     }
 }
+
+/// A hundred and fifty commits of forty new pages each, sent sixteen bytes a tick: the drain at the end
+/// sends more slices than the drain's tick cap. Each slice moves the backlog on, so the run counted
+/// them as ticks and failed a drain that was making steady progress (nightly simulator seed
+/// 0x0000126d6de59e2f, cut to this shape). Slices that send new bytes now have a cap of their own,
+/// set by what is staged, and every other tick counts against the tick cap. The test needs over
+/// ten thousand ticks, so it takes seconds.
+#[test]
+fn a_drain_of_a_backlog_longer_than_the_tick_cap_finishes() {
+    let ops: Vec<Op> = (0..150)
+        .flat_map(|_| {
+            [
+                Op::Commit {
+                    pages: 40,
+                    grow: true,
+                },
+                Op::Tick,
+            ]
+        })
+        .collect();
+    let opts = Opts {
+        slice_bytes: NonZeroU64::new(16),
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(1), &ops, &opts) {
+        panic!("{failure}");
+    }
+}

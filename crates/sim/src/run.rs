@@ -1883,6 +1883,29 @@ impl Runner {
         staged
     }
 
+    /// The most ticks one drain may spend sending new bytes, each a slice of a file: for each
+    /// staged file, one per slice of it and one more. On top come the WAL the drain still has to
+    /// stage (each frame's page with room for its LTX header, and one more slice per frame, as
+    /// each frame may end a file), and a snapshot of the whole database, which a drain may have
+    /// to write. Every slice but a file's last sends a full slice of bytes.
+    fn drain_slices(&self) -> Result<u64, Violation> {
+        let slice = self.limits().slice_bytes.max(1);
+        let page = u64::try_from(self.w.sqlite.page_size().bytes()).unwrap_or(u64::MAX);
+        let db = u64::from(self.w.sqlite.db_size()).saturating_mul(page);
+        let frames = u64::from(self.w.sqlite.mx_frame());
+        let wal = frames.saturating_mul(page.saturating_add(64));
+        let staged = self
+            .w
+            .staged_files()
+            .map_err(|err| bug_fault(format!("the drain could not list staging: {err}")))?;
+        Ok(staged
+            .iter()
+            .map(|file| file.size)
+            .chain([db, wal])
+            .map(|bytes| bytes.div_ceil(slice).saturating_add(1))
+            .fold(frames, u64::saturating_add))
+    }
+
     /// Stops the engine and runs it until it says it is drained.
     ///
     /// A task the scenario's fault keeps degraded may outlast the grace: the
@@ -1892,8 +1915,27 @@ impl Runner {
             .begin_shutdown(self.actor.shutdown_deadline(self.now()));
         let (mut degraded, mut restarts) = (false, 0_u64);
         let mut owed: Vec<FileKey> = Vec::new();
-        for _ in 0..DRAIN_TICKS {
-            match self.step(None)?.0 {
+        // A tick that sends a slice past the furthest byte of the file in flight moves the
+        // backlog on, so it does not count against the tick cap, as in `Self::idle`
+        // (docs/decisions/D284.md). Such slices have their own cap, set by what is staged. A
+        // slice that sends bytes again (a retry from the start, or a tick that sent nothing)
+        // counts as a tick, so an upload that never finishes still fails the run.
+        let (mut ticks, mut slices, mut reached) = (0_u32, 0_u64, 0_u64);
+        let mut slice_cap = self.drain_slices()?;
+        while ticks < DRAIN_TICKS {
+            let (step, stats) = self.step(None)?;
+            match stats.event {
+                Some(Event::Sending { bytes }) if bytes > reached => {
+                    (slices, reached) = (slices.saturating_add(1), bytes);
+                    within(Bound::DrainSlices, slices, slice_cap)?;
+                }
+                // Only a finished file starts the next; a listing is no progress through one.
+                Some(Event::Uploaded(lsr_core::Did::Put(_) | lsr_core::Did::AlreadyPut(_))) => {
+                    (ticks, reached) = (ticks.saturating_add(1), 0);
+                }
+                _ => ticks = ticks.saturating_add(1),
+            }
+            match step {
                 Step::Drained(txid) => {
                     self.drained(txid)?;
                     // A drain that finished after every fault healed ran sync and
@@ -1927,6 +1969,8 @@ impl Runner {
                     self.reboot();
                     let pace = self.backlog_pace();
                     self.settle(Self::drainable, pace)?;
+                    // The new engine sends the backlog that is staged now from its start.
+                    (slices, slice_cap, reached) = (0, self.drain_slices()?, 0);
                     owed = self.staged_past_damaged_tip();
                     if !owed.is_empty() {
                         self.report.reach.bump("drain.damaged_tip");
