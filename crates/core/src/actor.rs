@@ -698,6 +698,19 @@ impl Actor {
                 retries: blocked.count.get(),
             });
         }
+        // Staging held at the cap is a report too: the WAL keeps the commits, and it ends when
+        // uploads drain the backlog below the cap (`docs/decisions/D403.md`).
+        if task == Task::Sync
+            && own.is_none()
+            && let Some(since) = self.engine.held_at_cap
+            && !self.staging_has_room()
+        {
+            return Some(Degraded {
+                cause: DegradedCause::PendingCapReached,
+                since,
+                retries: 1,
+            });
+        }
         match self.kept.staging_short {
             Some(since) if task == Task::Sync && own.is_none() && !self.caught_up() => {
                 Some(Degraded {
@@ -1945,8 +1958,10 @@ impl Actor {
             // Marked as a step cut short, so the sync runs again when room
             // frees up: no new WAL change may come to wake it.
             self.engine.course.set_tail(Tail::More);
+            self.engine.held_at_cap.get_or_insert(now);
             return Ok(Stepped::Held);
         }
+        self.engine.held_at_cap = None;
         let (mut reader, committed, len) = match self.open_wal(env)? {
             Ok(opened) => opened,
             Err(verdict) => return Ok(verdict),

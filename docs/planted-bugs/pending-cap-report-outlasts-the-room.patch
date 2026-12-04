@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 0802f1c34..5f755ad59 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -703,7 +703,6 @@ impl Actor {
+         if task == Task::Sync
+             && own.is_none()
+             && let Some(since) = self.engine.held_at_cap
+-            && !self.staging_has_room()
+         {
+             return Some(Degraded {
+                 cause: DegradedCause::PendingCapReached,

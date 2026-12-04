@@ -529,6 +529,9 @@ pub(super) struct Engine {
     /// The uploader's tokens for the pending staged files (`crate::witness`):
     /// held in memory only, so a new engine witnesses again at boot.
     pub(super) witnesses: Witnesses,
+    /// When the sync step was first held because the pending files hold as many tokens as
+    /// allowed, until a step stages again: health reports the hold from then (D403).
+    pub(super) held_at_cap: Option<Timestamp>,
     /// The tokens of the staged files this engine put on the replica and has not pruned:
     /// what a level-1 compaction knows of the replica's copies without reading them.
     pub(super) sent: Sent,
@@ -631,6 +634,7 @@ impl Engine {
             pruned: None,
             dropped_through: None,
             witnesses: Witnesses::new(),
+            held_at_cap: None,
             sent: Sent::default(),
             known: Known::default(),
             synced_at: None,

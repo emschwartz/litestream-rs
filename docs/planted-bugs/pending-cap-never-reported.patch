@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 0802f1c34..8c39dde50 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1958,7 +1958,6 @@ impl Actor {
+             // Marked as a step cut short, so the sync runs again when room
+             // frees up: no new WAL change may come to wake it.
+             self.engine.course.set_tail(Tail::More);
+-            self.engine.held_at_cap.get_or_insert(now);
+             return Ok(Stepped::Held);
+         }
+         self.engine.held_at_cap = None;

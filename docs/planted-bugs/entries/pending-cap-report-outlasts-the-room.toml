@@ -1,0 +1,9 @@
+# The sync task stays reported as held at the cap on pending staged files after uploads made room,
+# until the next step stages: health names a hold that has already ended.
+name = "pending-cap-report-outlasts-the-room"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "actor::tests::witness::staging_held_at_the_cap_is_reported_until_the_backlog_drains_below_it",
+]
+unaided_miss = "Its decision (boot judgment, read verdict, identity or counter rule, metric) needs one precise read fault or history at one decision point; the swarm's random faults do not line up on it within its seeds, and a core unit test sets the input directly."

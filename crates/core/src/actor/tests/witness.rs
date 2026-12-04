@@ -660,6 +660,50 @@ fn a_replica_outage_past_the_witness_cap_holds_the_position_and_costs_no_snapsho
     );
 }
 
+/// Staging held at the witness cap is reported on the sync task as `PendingCapReached`, dated
+/// from the first step it held, while new commits stay in the WAL. The report ends as soon as
+/// uploads make room, before the next step stages (`docs/decisions/D403.md`).
+#[test]
+fn staging_held_at_the_cap_is_reported_until_the_backlog_drains_below_it() {
+    let (mut rig, mut actor) = caught_up();
+    let cap = crate::witness::MAX_WITNESSED;
+    let fill = |n: usize| u8::try_from(n % 200).unwrap().saturating_add(2);
+    // Room for one more tick's files: the step after these still stages.
+    let below: Vec<u8> = (0..cap.saturating_sub(MOST_STAGED_PER_TICK))
+        .map(fill)
+        .collect();
+    stage_held(&mut rig, &mut actor, &below, T0 + 1);
+    assert_eq!(actor.degraded(Task::Sync), None, "below the cap");
+    rig.commit(2);
+    rig.settle(&mut actor, T0 + 2);
+    assert!(!actor.staging_has_room(), "the last step filled the cap");
+    assert_eq!(actor.degraded(Task::Sync), None, "no step has held yet");
+    let staged_before = staged(&rig).len();
+    for (n, now) in [(3, T0 + 3), (4, T0 + 4)] {
+        rig.commit(n);
+        rig.settle(&mut actor, now);
+        let held = actor.degraded(Task::Sync);
+        assert_eq!(
+            held.map(|held| (held.cause, held.since)),
+            Some((DegradedCause::PendingCapReached, ts(T0 + 3))),
+            "{held:?}"
+        );
+    }
+    assert_eq!(
+        staged(&rig).len(),
+        staged_before,
+        "the held commits stayed in the WAL"
+    );
+    let mut now = T0 + 10_000;
+    while actor.degraded(Task::Sync).is_some() {
+        assert!(!actor.staging_has_room(), "reported with room to stage");
+        rig.tick(&mut actor, now);
+        now = now.saturating_add(1_000);
+        assert!(now < T0 + 10_000_000, "never drained");
+    }
+    assert!(actor.staging_has_room());
+}
+
 /// A staging directory holding more pending files than the witness cap (left
 /// by Go, which has no cap): boot witnesses up to the
 /// cap and deletes the rest as it deletes a file the WAL does not vouch for.
