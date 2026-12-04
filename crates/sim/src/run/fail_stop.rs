@@ -46,6 +46,7 @@ impl Runner {
                 | Event::Resnapshot(_)
                 | Event::Clamped(_)
                 | Event::TakeoverWanted(_)
+                | Event::CounterUncompared { .. }
                 | Event::CheckingIdentity { .. }
                 | Event::StagingShort { .. }
                 | Event::Replaced { .. } => false,

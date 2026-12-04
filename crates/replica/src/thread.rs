@@ -591,6 +591,7 @@ impl Worker {
             | EngineEvent::Sending { .. }
             | EngineEvent::Resnapshot(_)
             | EngineEvent::TakeoverWanted(_)
+            | EngineEvent::CounterUncompared { .. }
             | EngineEvent::CheckingIdentity { .. } => true,
             EngineEvent::Checkpointed { .. }
             | EngineEvent::CheckpointDeferred { .. }
@@ -666,6 +667,7 @@ impl Worker {
             | EngineEvent::TakeoverWanted(_)
             | EngineEvent::StagingShort { .. }
             | EngineEvent::Replaced { .. }
+            | EngineEvent::CounterUncompared { .. }
             | EngineEvent::CheckingIdentity { .. } => {}
         }
     }

@@ -1,13 +1,15 @@
 diff --git a/crates/sim/src/run/create_only.rs b/crates/sim/src/run/create_only.rs
+index 145399f51..bad5e5e6b 100644
 --- a/crates/sim/src/run/create_only.rs
 +++ b/crates/sim/src/run/create_only.rs
-@@ -46,7 +46,8 @@
-     pub(super) fn note_late_sent(&mut self) {
-         let late = self.w.remote_raw.wire().map_or(0, |wire| wire.late());
-         let reported = self.actor.degraded(Task::Upload).is_some();
--        self.late_reported.resize(late, reported);
-+        let ever = reported || self.late_reported.contains(&true) || self.report.crashes > 0;
-+        self.late_reported.resize(late, ever);
-     }
- 
-     /// Delivers the late request at `at` and judges what it replaced by what the process that
+@@ -94,7 +94,9 @@ impl Runner {
+             return;
+         }
+         let sent = LateSent {
+-            reported: self.actor.degraded(Task::Upload).is_some(),
++            reported: self.actor.degraded(Task::Upload).is_some()
++                || self.late_sent.iter().any(|sent| sent.reported)
++                || self.report.crashes > 0,
+             process: self.processes,
+             events: self.w.remote_recorder.events().len(),
+             files: self.w.remote_raw.stored(),

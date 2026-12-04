@@ -288,3 +288,114 @@ fn a_retention_delete_that_lands_late_removes_nothing() {
     assert_eq!(before, held(&runner));
     apply_all(&mut runner, &[Op::Restore]);
 }
+
+/// A file put straight through the replica store, as the running process's own.
+fn put_file(runner: &Runner, key: lsr_core::FileKey) {
+    lsr_core::conformance::block_on(async {
+        let at = Timestamp::from_unix_millis(1);
+        let mode = lsr_core::WriteMode::New;
+        let mut up = runner.w.remote.begin_upload(&key, at, mode).await.unwrap();
+        up.write(b"a file").await.unwrap();
+        up.commit().await.unwrap();
+    });
+}
+
+fn level_key(level: u8, min: u64, max: u64) -> lsr_core::FileKey {
+    let range = lsr_ltx::TxidRange::new(Txid::new(min).unwrap(), Txid::new(max).unwrap());
+    lsr_core::FileKey::new(lsr_core::Level::new(level).unwrap(), range.unwrap())
+}
+
+/// A compaction output kept to land late is judged against the replica its process planned
+/// from. Level 8 holds 1-1, 2-2 and 3-3 when 4-5 is sent; retention then removes 2-2 and 3-3,
+/// and 4-5 lands beside 1-1 with level 7's 2-2 between them. No plan made that hole, so the run
+/// goes on. When 2-2 and 3-3 were never there, the plan made it, and landing late excuses
+/// nothing.
+#[test]
+fn a_late_compaction_output_is_judged_by_the_level_it_was_planned_from() {
+    use lsr_store_s3::{Fault, Shape};
+    for rebuilt in [true, false] {
+        let mut runner = s3_runner(Opts::default());
+        let (late, hole_side) = (level_key(8, 4, 5), level_key(8, 1, 1));
+        let middle = [level_key(8, 2, 2), level_key(8, 3, 3)];
+        put_file(&runner, level_key(7, 2, 2));
+        put_file(&runner, hole_side);
+        if rebuilt {
+            middle.iter().for_each(|key| put_file(&runner, *key));
+        }
+        runner.judge_puts().unwrap();
+        wire(&runner).push(Fault::LandsLate { on: Shape::Put });
+        lsr_core::conformance::block_on(async {
+            let at = Timestamp::from_unix_millis(1);
+            let mode = lsr_core::WriteMode::New;
+            let mut up = runner.w.remote.begin_upload(&late, at, mode).await.unwrap();
+            up.write(b"a late file").await.unwrap();
+            up.commit().await.unwrap_err();
+        });
+        runner.note_late_sent();
+        if rebuilt {
+            lsr_core::conformance::block_on(runner.w.remote.delete(&middle)).unwrap();
+        }
+        assert!(runner.land_late(0).unwrap());
+        let now = crate::oracle::judge_level_put(
+            &runner.w.remote_recorder.events(),
+            &runner.w.remote_raw.stored(),
+            runner.w.remote_recorder.events().last().unwrap(),
+        );
+        assert!(matches!(now, Err(Violation::LevelHole { .. })), "{now:?}");
+        let judged = runner.judge_puts();
+        if rebuilt {
+            judged.unwrap();
+        } else {
+            assert!(
+                matches!(judged, Err(Violation::LevelHole { .. })),
+                "{judged:?}"
+            );
+        }
+    }
+}
+
+/// Process 1's upload of 0000/1-1 is kept to land late. Staging is wiped and process 1 dies;
+/// process 2 boots with nothing staged and stages its own 1-1, then process 1's upload lands.
+/// Nothing process 2 can read tells that object from another writer's, so its stop for another
+/// writer is expected. A late upload of the running process's own excuses no such stop.
+#[test]
+fn a_stop_over_an_earlier_process_late_upload_is_expected() {
+    use lsr_store_s3::{Fault, Shape};
+    for earlier in [true, false] {
+        let mut runner = Runner::configured(
+            Seed::new(1),
+            &Opts {
+                remote_s3: true,
+                ..Opts::default()
+            },
+        );
+        let wire = wire(&runner);
+        let late = || wire.push(Fault::LandsLate { on: Shape::Put });
+        apply_all(&mut runner, &[Op::Tick]);
+        if earlier {
+            late();
+            apply_all(&mut runner, &[commit_op(), Op::Tick, Op::Tick]);
+        }
+        let wipe = [Op::Meta(MetaOp::DeleteAll), Op::Crash(CrashKind::Process)];
+        apply_all(&mut runner, &wipe);
+        apply_all(&mut runner, &[Op::Tick]);
+        assert!(
+            runner.staging_lost_at_boot,
+            "process 2 booted with nothing staged"
+        );
+        if !earlier {
+            late();
+            apply_all(&mut runner, &[commit_op(), Op::Tick, Op::Tick]);
+        }
+        assert_eq!(wire.late(), 1);
+        assert!(runner.land_late(0).unwrap());
+        if earlier {
+            let stop = (0..20).find_map(|_| match runner.step(None).unwrap().0 {
+                Step::Stopped(cause) => Some(cause),
+                Step::Ran | Step::Degraded(_) | Step::Drained(_) | Step::Crashed => None,
+            });
+            assert_eq!(stop, Some(StopCause::OtherWriter));
+        }
+        assert_eq!(runner.stop_expected(StopCause::OtherWriter), earlier);
+    }
+}
