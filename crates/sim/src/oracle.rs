@@ -194,6 +194,15 @@ pub enum PathAnswer {
 /// A property the run broke.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum Violation {
+    /// A barrier SQLite refused because another connection held the write lock, the last call
+    /// of its tick, and the engine reported that tick as something other than a deferred
+    /// checkpoint: the application's write counted as a failure (`crate::barrier`,
+    /// docs/decisions/D225.md).
+    #[error("a barrier refused for a busy write lock ended its tick as {tick:?}")]
+    RefusedBarrierCounted {
+        /// How the engine reported the tick.
+        tick: Box<lsr_core::Tick>,
+    },
     /// A level-0 file's WAL range does not end on a commit.
     #[error("{key} covers part of a transaction")]
     CoversMidTx {

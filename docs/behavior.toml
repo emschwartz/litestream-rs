@@ -863,7 +863,7 @@ response = "The checkpoint is skipped (`LockBusy`) and asked for again after 10 
 signal = "debug \"checkpoint skipped: the database's write lock is busy\""
 at_risk = "None. The WAL is not shortened until an attempt finds the lock free. **assumed**: no test measures the growth under a writer that never frees it"
 recovery = "Automatic"
-detected_by = "core::`a_write_lock_busy_at_the_barrier_is_an_outcome_not_a_fault`, core::`a_busy_write_lock_defers_the_checkpoint_on_a_doubling_wait_and_never_degrades`, core::`the_wait_for_a_busy_write_lock_doubles_to_the_cap`, sqlite::`a_write_lock_held_at_every_barrier_defers_the_checkpoint_and_fails_nothing`, sim::`write_lock_held_at_the_barrier`, sim::`busy_on_barrier`; plant::`busy-write-lock-fails-the-checkpoint`"
+detected_by = "core::`a_write_lock_busy_at_the_barrier_is_an_outcome_not_a_fault`, core::`a_busy_write_lock_defers_the_checkpoint_on_a_doubling_wait_and_never_degrades`, core::`the_wait_for_a_busy_write_lock_doubles_to_the_cap`, sqlite::`a_write_lock_held_at_every_barrier_defers_the_checkpoint_and_fails_nothing`, sim::`write_lock_held_at_the_barrier`, sim::`busy_on_barrier`, sim::`a_barrier_refused_for_a_busy_write_lock_is_a_deferred_checkpoint`, oracle::`RefusedBarrierCounted`; plant::`busy-write-lock-fails-the-checkpoint`"
 recovered_by = "sim::`write_lock_held_at_the_barrier`, sim::`busy_on_barrier`"
 notes = "Go waits its `busy-timeout` inside SQLite and then skips without a word"
 

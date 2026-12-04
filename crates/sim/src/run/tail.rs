@@ -34,7 +34,7 @@
 
 use std::time::Duration;
 
-use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey};
+use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Tick};
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
@@ -42,6 +42,7 @@ use crate::cost::{Allowance, Link, Profile, Spare};
 use crate::oracle::{Bound, Violation, within};
 use crate::resources::{SLICES_AHEAD, TickStats};
 use crate::store::{RecorderCounts, RecorderEvent};
+use crate::world::TickEnd;
 
 /// What ends a tail step, and how it is judged: the healthy tail's, or the permanent-fault
 /// tail's under the conditions it imposes ([`super::permanent`]).
@@ -417,8 +418,27 @@ impl Runner {
     /// Judges what the tick held the write barrier across (`crate::barrier`): no replica
     /// request, a wait within one staged file's price for each barrier, and, when the tick ended without its
     /// process dying, no barrier still held.
-    pub(super) fn judge_barrier(&mut self, done: bool) -> Result<(), Violation> {
+    pub(super) fn judge_barrier(&mut self, ended: &TickEnd<Tick>) -> Result<(), Violation> {
         let held = self.barrier.take();
+        let done = matches!(ended, TickEnd::Done(_));
+        // A busy write lock at the barrier is the application writing: the tick that met it
+        // must end as a deferred checkpoint, with nothing counted (docs/decisions/D225.md).
+        if held.refused
+            && let TickEnd::Done(tick) = ended
+        {
+            self.report.reach.bump("barrier.refusal_judged");
+            if !matches!(
+                tick,
+                Tick::Ran {
+                    event: Event::CheckpointDeferred { .. },
+                    ..
+                }
+            ) {
+                return Err(Violation::RefusedBarrierCounted {
+                    tick: Box::new(tick.clone()),
+                });
+            }
+        }
         if held.holds > 0 {
             self.report.reach.bump("barrier.judged");
             within(Bound::BarrierRemoteRequests, held.remote_requests, 0)?;

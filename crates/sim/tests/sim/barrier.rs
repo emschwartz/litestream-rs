@@ -60,3 +60,45 @@ fn a_backlog_a_reader_held_back_is_not_copied_under_the_barrier() {
     );
     assert!(report.max_wal_frames > 64, "{report:?}");
 }
+
+/// The application holds its write transaction open across a tick whose checkpoint asks for
+/// the barrier: SQLite refuses it, and the engine reports the tick as a deferred checkpoint,
+/// with no retry, backoff or degraded task. The runner's judge of a refused barrier
+/// (`lsr_sim::barrier`) reads that from the engine's own report of the tick; the planted bug
+/// `busy-write-lock-fails-the-checkpoint`, which turns the refusal into a failed checkpoint,
+/// fails this run there.
+#[test]
+fn a_barrier_refused_for_a_busy_write_lock_is_a_deferred_checkpoint() {
+    let ops = [
+        Op::Commit {
+            pages: 3,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Commit {
+            pages: 9,
+            grow: true,
+        },
+        Op::Spill,
+        Op::Tick,
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::ClockJump(10),
+        Op::Tick,
+        Op::Tick,
+    ];
+    let report = match run_ops(Seed::new(1), &ops, &Opts::default()) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        report.reach.get("barrier.refusal_judged") >= 1,
+        "{:?}",
+        report.reach
+    );
+}
