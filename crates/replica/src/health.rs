@@ -76,6 +76,28 @@ pub enum StopOutcome {
     Gone(Gone),
 }
 
+/// What [`crate::Replicator::stop`] reports: how the stop ended, and how many application
+/// connections were still open when it answered.
+///
+/// A connection still open when the replicator's own connections have closed is the
+/// database's last to close, and SQLite then checkpoints and deletes the WAL. The next start
+/// finds no WAL and uploads the whole database as a snapshot (`WalMissing`, or
+/// `GenerationChanged` once the application wrote first; docs/decisions/D123.md). A process
+/// that exits without closing them, or is killed, keeps the WAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StopReport {
+    /// How the stop ended.
+    pub outcome: StopOutcome,
+    /// Connections that [`crate::Replicator::connection_setup`] (or
+    /// `Replicator::app_connection`) set up and that had not closed when the stop answered.
+    /// A lower bound: the setup is optional, so a connection never set up is not counted, nor
+    /// is one in another process (a command-line tool, a second application), nor one set up
+    /// by an earlier replicator of the same database and not set up again. When it is above
+    /// zero, the next start takes a snapshot unless the process ends without closing them.
+    pub open_connections: usize,
+}
+
 /// One store operation's totals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]

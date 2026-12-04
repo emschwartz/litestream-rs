@@ -29,12 +29,14 @@ use std::{fmt, io};
 
 use lsr_core::{Clock, Gate, StopCause, Task, Unfinished, blocks_writes};
 use lsr_ltx::Timestamp;
-use lsr_sqlite::{ConnectionSetup, DatabaseFile, Sqlite, SqliteConfig, WriteGate, WritesHeld};
+use lsr_sqlite::{
+    ConnectionSetup, DatabaseFile, OpenConnections, Sqlite, SqliteConfig, WriteGate, WritesHeld,
+};
 
 use crate::config::Config;
 use crate::error::StartError;
 use crate::events::EventSink;
-use crate::health::{FailStop, Gone, Health, Phase, Readiness, StopOutcome, Writes};
+use crate::health::{FailStop, Gone, Health, Phase, Readiness, StopOutcome, StopReport, Writes};
 use crate::meta::{MetaLock, read_takeover};
 use crate::readers::ReaderGuard;
 use crate::runtime::{CALLER_SLICE, Park, Runtime, later, lock};
@@ -80,6 +82,8 @@ pub(crate) struct Shared {
     /// Whether the write gate holds the application's writes now: the busy handler
     /// `app_connection` installs and the engine's checkpointer read it.
     pub(crate) writes_held: WritesHeld,
+    /// The application connections `connection_setup` set up that are open now.
+    pub(crate) connections: OpenConnections,
     pid: u32,
     state: Mutex<State>,
     changed: Condvar,
@@ -112,6 +116,7 @@ impl Shared {
             readers: Arc::new(AtomicUsize::new(0)),
             meters: Arc::new(Meters::default()),
             writes_held: WritesHeld::new(),
+            connections: OpenConnections::new(),
             pid: std::process::id(),
             state: Mutex::new(State {
                 health: Health::new(now),
@@ -509,6 +514,13 @@ impl Replicator {
     /// The future needs no runtime: `.await` it or call [`StopFuture::wait`]. It resolves at the
     /// deadline on the caller's side even if the thread is still inside a request (which can
     /// take up to that request's own deadline); the thread then finishes in the background.
+    ///
+    /// The report also counts the application connections this replicator set up that are
+    /// still open ([`StopReport::open_connections`]); `Event::ConnectionsStillOpen` says the
+    /// same to the event sink. The stop never waits for them or refuses for them. Each one
+    /// still open when the replicator's connections close makes the next start take a
+    /// snapshot, so an application closes its pool before it stops the replicator. Connections
+    /// in another process are not seen.
     pub fn stop(&self, within: Duration) -> StopFuture {
         if self.shared.forked() {
             return StopFuture::ready(&self.shared, StopOutcome::Gone(Gone::Forked));
@@ -593,6 +605,9 @@ impl Replicator {
     /// checkpoints. SQLite's own error is not changed: an application that wants to say more
     /// listens for `Event::WritesBlocked`.
     ///
+    /// Each connection set up is counted until it closes, and [`Replicator::stop`] reports the
+    /// ones still open ([`crate::StopReport::open_connections`]).
+    ///
     /// The value is cheap to clone, `Send` and `'static`, so a pool's per-connection callback
     /// captures it; it never blocks.
     #[must_use]
@@ -600,6 +615,7 @@ impl Replicator {
         ConnectionSetup::new(
             self.shared.database.clone(),
             self.shared.writes_held.clone(),
+            self.shared.connections.clone(),
         )
     }
 
@@ -794,40 +810,53 @@ impl<T: Copy + Send + 'static> Watched<T> {
     }
 }
 
+/// [`settle_stop`] with the application connections still open when it answers.
+fn settle_report(shared: &Shared, deadline: Timestamp) -> StopReport {
+    let outcome = settle_stop(shared, deadline);
+    StopReport {
+        outcome,
+        open_connections: shared.connections.count(),
+    }
+}
+
 /// The outcome of [`Replicator::stop`]: a future that needs no runtime, or [`StopFuture::wait`]
 /// to block for it.
 #[derive(Debug)]
 #[must_use = "a stop's outcome says whether everything committed reached the replica"]
-pub struct StopFuture(Watched<StopOutcome>);
+pub struct StopFuture(Watched<StopReport>);
 
 impl StopFuture {
     fn new(shared: &Arc<Shared>, deadline: Timestamp) -> Self {
         Self(Watched::new(
             shared,
             deadline,
-            settle_stop,
+            settle_report,
             "lsr-final-sync",
         ))
     }
 
     fn ready(shared: &Arc<Shared>, outcome: StopOutcome) -> Self {
+        let report = StopReport {
+            outcome,
+            open_connections: shared.connections.count(),
+        };
         Self(
-            Watched::new(shared, shared.clock.now(), settle_stop, "lsr-final-sync")
-                .answered(outcome),
+            Watched::new(shared, shared.clock.now(), settle_report, "lsr-final-sync")
+                .answered(report),
         )
     }
 
     /// Blocks until the stop ends, or until its deadline passes with the thread still inside
     /// a request.
-    pub fn wait(self) -> StopOutcome {
+    pub fn wait(self) -> StopReport {
         self.0.wait()
     }
 }
 
 impl Future for StopFuture {
-    type Output = StopOutcome;
+    type Output = StopReport;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StopOutcome> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StopReport> {
         self.0.poll(cx)
     }
 }
@@ -903,7 +932,7 @@ mod tests {
         );
         assert_eq!(forked.wait_until(Duration::from_secs(60), |_| true), None);
         assert_eq!(
-            forked.stop(Duration::from_secs(60)).wait(),
+            forked.stop(Duration::from_secs(60)).wait().outcome,
             StopOutcome::Gone(Gone::Forked)
         );
     }

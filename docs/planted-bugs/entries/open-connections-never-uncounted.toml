@@ -1,0 +1,8 @@
+# A closed application connection never left the count of open ones, so every stop after the
+# first setup warned of connections that were gone (docs/decisions/D402.md).
+name = "open-connections-never-uncounted"
+fix = "claude/open-conns-warn"
+package = "lsr-sqlite"
+tests = [
+    "the_count_follows_each_connection_until_it_closes",
+]

@@ -42,7 +42,7 @@ fn retrying_every(interval: Duration) -> Config {
 /// The stop's outcome, or `None` if it did not end within [`BOUND`] of real time.
 fn ended(sync: StopFuture) -> Option<StopOutcome> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || tx.send(sync.wait()));
+    std::thread::spawn(move || tx.send(sync.wait().outcome));
     rx.recv_timeout(BOUND).ok()
 }
 
@@ -578,7 +578,7 @@ fn a_database_replaced_after_a_panic_is_degraded_and_not_reopened() {
         Some(DegradedCause::WalUnlinked)
     );
     assert!(matches!(
-        replicator.stop(Duration::ZERO).wait(),
+        replicator.stop(Duration::ZERO).wait().outcome,
         StopOutcome::DeadlineReached(_)
     ));
 }
@@ -616,7 +616,7 @@ fn a_database_deleted_after_a_panic_is_degraded_and_not_reopened() {
     );
     assert!(!site.db.exists(), "not reopened, which would create it");
     assert!(matches!(
-        replicator.stop(Duration::ZERO).wait(),
+        replicator.stop(Duration::ZERO).wait().outcome,
         StopOutcome::DeadlineReached(_)
     ));
 }

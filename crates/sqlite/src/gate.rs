@@ -21,11 +21,17 @@
 //! it: the connection then waits out its timeout before "database is locked", and loses
 //! nothing else. The handler's state is the connection's client data
 //! (`sqlite3_set_clientdata`), freed when the connection closes or the handler is set up again.
+//!
+//! The same state carries the connection's place in an [`OpenConnections`] count, when the
+//! setup was given one. SQLite frees client data in `sqlite3_close`, so a connection closed by
+//! its binding's drop, during a panic's unwinding included, leaves the count; one set up twice
+//! is counted once, since the second state replaces the first. Replacing only the busy handler
+//! (`PRAGMA busy_timeout`) leaves the client data, and the count, alone.
 
 use std::ffi::{CStr, c_int};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use lsr_core::SourceError;
 
@@ -53,6 +59,44 @@ impl WritesHeld {
 
     fn set(&self, held: bool) {
         self.0.store(held, Ordering::Release);
+    }
+}
+
+/// How many application connections a [`crate::ConnectionSetup`] set up are open now, in this
+/// process. Cheap to clone: every clone reads the same count, which only a connection's open
+/// setup and its close change.
+#[derive(Clone, Debug, Default)]
+pub struct OpenConnections(Arc<AtomicUsize>);
+
+impl OpenConnections {
+    /// A count of none.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The connections set up and not yet closed.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// One more open connection, until the value is dropped.
+    fn enter(&self) -> Counted {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Counted(self.clone())
+    }
+}
+
+/// One connection's place in an [`OpenConnections`] count: made only by
+/// [`OpenConnections::enter`], which counts it, and never cloned, so each drop takes back
+/// exactly the one it added.
+struct Counted(OpenConnections);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let before = (self.0).0.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(before > 0, "a count taken back that was never added");
     }
 }
 
@@ -151,6 +195,8 @@ const DELAYS: [c_int; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
 struct Busy {
     held: WritesHeld,
     timeout_ms: c_int,
+    /// The connection's place in its setup's count, which goes with this state.
+    _counted: Option<Counted>,
     /// How often SQLite called the handler.
     #[cfg(test)]
     calls: std::sync::atomic::AtomicU32,
@@ -205,11 +251,19 @@ impl BusyState for Busy {
 /// (nothing is changed then).
 #[cfg(feature = "rusqlite")]
 pub fn fail_fast_while(conn: &rusqlite::Connection, held: &WritesHeld) -> Result<(), SetupError> {
-    install(Handle::of_rusqlite(conn).map_err(SetupError::Sqlite)?, held)
+    install(
+        Handle::of_rusqlite(conn).map_err(SetupError::Sqlite)?,
+        held,
+        None,
+    )
 }
 
-/// [`fail_fast_while`] on any handle.
-pub(crate) fn install(conn: Handle<'_>, held: &WritesHeld) -> Result<(), SetupError> {
+/// [`fail_fast_while`] on any handle, counting the connection in `open` while it stays open.
+pub(crate) fn install(
+    conn: Handle<'_>,
+    held: &WritesHeld,
+    open: Option<&OpenConnections>,
+) -> Result<(), SetupError> {
     // A handler of ours already installed set the connection's timeout to 0: keep its own.
     let kept = conn.busy_state(|busy: &Busy| busy.timeout_ms);
     let timeout_ms = match kept {
@@ -222,6 +276,7 @@ pub(crate) fn install(conn: Handle<'_>, held: &WritesHeld) -> Result<(), SetupEr
     conn.install_busy(Busy {
         held: held.clone(),
         timeout_ms,
+        _counted: open.map(OpenConnections::enter),
         #[cfg(test)]
         calls: std::sync::atomic::AtomicU32::new(0),
     })

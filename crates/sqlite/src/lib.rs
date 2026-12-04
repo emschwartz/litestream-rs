@@ -96,6 +96,6 @@ pub use conn::{app_connection, check_app_connection};
 pub use error::{OpenError, Refusal, SetupError, SplitOpen, SqliteError, dotted};
 #[cfg(feature = "rusqlite")]
 pub use gate::fail_fast_while;
-pub use gate::{WriteGate, WritesHeld};
+pub use gate::{OpenConnections, WriteGate, WritesHeld};
 /// SQLite's C interface (`libsqlite3-sys`), for the raw handle [`ConnectionSetup::apply_raw`] takes.
 pub use libsqlite3_sys as ffi;

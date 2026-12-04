@@ -11,8 +11,8 @@ use lsr_core::{CheckpointMode, Checkpointer, PageSource, SourceError, WalSource}
 use lsr_ltx::{PageNo, PageSize};
 use lsr_sqlite::testing::{Effect, Fault, FaultVfs, FileKind, Op};
 use lsr_sqlite::{
-    ConnectionSetup, DatabaseFile, OpenError, SetupError, Sqlite, SqliteConfig, WritesHeld,
-    app_connection, check_app_connection,
+    ConnectionSetup, DatabaseFile, OpenConnections, OpenError, SetupError, Sqlite, SqliteConfig,
+    WritesHeld, app_connection, check_app_connection,
 };
 use rusqlite::Connection;
 use rusqlite::ffi;
@@ -325,7 +325,7 @@ fn a_checkpoint_blocked_by_readers_reports_busy_in_the_run() {
 
 /// The setup a replicator on `database` hands out, its writes never held.
 fn setup(database: &DatabaseFile) -> ConnectionSetup {
-    ConnectionSetup::new(database.clone(), WritesHeld::new())
+    ConnectionSetup::new(database.clone(), WritesHeld::new(), OpenConnections::new())
 }
 
 /// A connection is set up only for the database it names: an in-memory one has no file, one on

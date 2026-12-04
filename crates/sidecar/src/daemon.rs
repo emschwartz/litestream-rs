@@ -541,12 +541,14 @@ impl Daemon {
             let mut replicated = None;
             let end = match (sync, &slot.state) {
                 (Some(sync), Entry::Running(replicator)) => {
-                    let stopped = sync.wait();
+                    // The application's connections are in other processes, which the
+                    // report's count cannot see: it is always zero here.
+                    let stopped = sync.wait().outcome;
                     let health = replicator.health();
                     replicated = health.replicated.map(|(txid, _)| txid);
                     ending(stopped, health.final_snapshot, health.final_retention)
                 }
-                (Some(sync), Entry::Waiting | Entry::Failed) => End::Stopped(sync.wait()),
+                (Some(sync), Entry::Waiting | Entry::Failed) => End::Stopped(sync.wait().outcome),
                 (None, Entry::Waiting) => End::NeverAppeared,
                 (None, Entry::Failed | Entry::Running(_)) => End::DidNotStart,
             };
