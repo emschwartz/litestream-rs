@@ -1,0 +1,9 @@
+name = "kept-folder-counter-skipped-sim"
+patch = "kept-folder-counter-skipped"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "older_copy_with_the_working_folder_kept",
+]
+unaided_miss = "The random generator never draws PutBackDatabase (marked Undrawn in crates/sim/src/marks.rs): only a scenario puts an older copy of the database back."
