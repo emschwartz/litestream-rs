@@ -1868,7 +1868,8 @@ impl Runner {
                     (slices, reached) = (slices.saturating_add(1), bytes);
                     within(Bound::DrainSlices, slices, slice_cap)?;
                 }
-                Some(Event::Uploaded(_)) => {
+                // Only a finished file starts the next; a listing is no progress through one.
+                Some(Event::Uploaded(lsr_core::Did::Put(_) | lsr_core::Did::AlreadyPut(_))) => {
                     (ticks, reached) = (ticks.saturating_add(1), 0);
                 }
                 _ => ticks = ticks.saturating_add(1),
