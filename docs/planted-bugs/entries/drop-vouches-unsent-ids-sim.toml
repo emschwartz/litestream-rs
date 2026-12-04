@@ -7,4 +7,4 @@ fix = "claude/takeover-drop-check"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["listed_foreign::a_staging_failure_after_the_listing_does_not_put_the_stop_off"]
-unaided_miss = "Needs a drop while running, another writer at a staged id the engine never sent, and a staging failure in the same tick; random seeds reached it in none of 2,000 runs."
+unaided_miss = "Needs uploads failing while several commits are staged, staging wiped, and another writer at a staged id the engine never sent, all in one history; the named scenario builds it directly."
