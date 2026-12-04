@@ -66,8 +66,10 @@ pub enum Bound {
     ListCalls,
     /// The most bytes one upload buffered.
     UploadBuffer,
-    /// Ticks the engine took to drain its queue.
+    /// Ticks the engine took to drain its queue, not counting ticks that sent a slice.
     DrainTicks,
+    /// Ticks in one drain that sent a slice of a staged file ([`crate::run`]'s `drain_slices`).
+    DrainSlices,
     /// Times a drain was asked again after its deadline.
     DrainsAskedAgain,
     /// Attempts a commit took to reach the replica under a rate of failing requests.
@@ -121,6 +123,7 @@ impl fmt::Display for Bound {
             Self::ListCalls => "listing calls",
             Self::UploadBuffer => "upload buffer",
             Self::DrainTicks => "ticks to drain",
+            Self::DrainSlices => "slices to drain",
             Self::DrainsAskedAgain => "drains asked again",
             Self::DrainAttempts => "attempts to drain",
             Self::CleanAttemptsUnpublished => {
