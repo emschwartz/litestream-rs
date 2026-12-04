@@ -485,6 +485,115 @@ fn maintenance_after_a_running_drop_waits_for_the_listing_that_confirms_its_uplo
     assert_eq!(super::restored(&rig), 4);
 }
 
+/// The drop leaves the replica's copy of 4 short, so it does not decode: the uploader's listing
+/// cannot confirm it and the upload task degrades `RemoteCorrupt`. Staging refuses the snapshot
+/// for a while, so nothing is staged above 3 when maintenance lists and finds 4. That is the
+/// engine's own upload, which its drop vouched for (UP-10), so maintenance waits; it never stops
+/// for another writer.
+#[test]
+fn maintenance_before_the_snapshot_takes_an_id_a_running_drop_vouched_for_as_its_own() {
+    let (mut rig, mut actor, now) = own_upload_unconfirmed_then_dropped_under(super::go_like());
+    let four = FileKey::staged(tx(4));
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let mut bytes = block_on(rig.remote.inner.read(&four, 0, all)).unwrap();
+    bytes.pop();
+    block_on(async {
+        let mut up = rig
+            .remote
+            .inner
+            .begin_upload(&four, ts(now), WriteMode::Replace)
+            .await
+            .unwrap();
+        up.write(&bytes).await.unwrap();
+        up.commit().await.unwrap();
+    });
+    for _ in 0..8 {
+        rig.staging.inner.inject_failure(
+            StoreOp::Upload,
+            StoreError::Transient {
+                op: StoreOp::Upload,
+                kind: ErrorKind::ConnectionReset,
+            },
+        );
+    }
+    let seen = rig.follow(&mut actor, now, 30);
+    let listed_early = seen.iter().any(|tick| {
+        matches!(
+            event(tick),
+            Some(Event::Maintained {
+                event: MaintainedEvent::Waiting { held: None },
+                ..
+            })
+        )
+    });
+    assert!(
+        !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
+        "{seen:?}"
+    );
+    assert!(
+        listed_early,
+        "maintenance listed before the snapshot: {seen:?}"
+    );
+}
+
+/// Uploads fail, so the engine stages 4, 5 and 6 but sends a put for 4 only. Then staging is
+/// wiped, and another writer puts its own file at 5. The drop vouches only for ids the engine
+/// sent a put for (4), as its takeover record does, so the file at 5 is another writer's: the
+/// engine stops before any listing confirms it or any compaction takes it as input.
+#[test]
+fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(super::go_like());
+    rig.settle(&mut actor, T0);
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
+    for _ in 0..6 {
+        rig.remote.inner.inject_failure(
+            StoreOp::Upload,
+            StoreError::Transient {
+                op: StoreOp::Upload,
+                kind: ErrorKind::ConnectionReset,
+            },
+        );
+    }
+    let mut now = T0 + 2;
+    for n in 4..=6 {
+        rig.commit(n);
+        for _ in 0..3 {
+            if let Tick::Ran {
+                next: Next::At(at), ..
+            } = rig.tick(&mut actor, now)
+            {
+                now = now.max(at.unix_millis());
+            }
+        }
+    }
+    assert_eq!(actor.staged(), Some(tx(6)));
+    assert_eq!(actor.engine.attempted, Some(tx(4)));
+    let staged: Vec<FileKey> = Rig::files(&rig.staging, Level::ZERO)
+        .iter()
+        .map(|f| f.key)
+        .collect();
+    block_on(rig.staging.inner.delete(&staged)).unwrap();
+    super::second_writer::put_foreign(&rig, 5);
+    let seen = rig.follow(&mut actor, now, 400);
+    let stop = seen
+        .iter()
+        .position(|tick| *tick == Tick::Stopped(StopCause::OtherWriter));
+    assert!(stop.is_some(), "{seen:?}");
+    let before = &seen[..stop.unwrap_or(0)];
+    assert!(
+        !before.iter().any(|tick| matches!(
+            event(tick),
+            Some(Event::Maintained {
+                event: MaintainedEvent::Compacted(_),
+                ..
+            }) | Some(Event::Uploaded(_))
+        )),
+        "{seen:?}"
+    );
+}
+
 /// The bucket rolls back: every replica file ending at `newest` is gone.
 fn roll_back_to_before(rig: &Rig, newest: Txid) {
     let all = block_on(crate::Inventory::load(&rig.remote.inner)).unwrap();
