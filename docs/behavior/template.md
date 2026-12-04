@@ -502,7 +502,7 @@ Three other ways replication ends that are not a `StopCause`:
 
 | # | Defect | Rows | Tracking |
 |---|---|---|---|
-| D1 | A crash loop takes one full snapshot per boot with no ceiling; maintenance and retention never run while processes die young; scratch files and open multipart uploads accumulate | BOOT-20, UP-15, MAINT-13 | #97 fixes scratch files and maintenance starvation. The snapshot per boot has no branch |
+| D1 | A crash loop takes one full snapshot per boot with no ceiling; maintenance and retention never run while processes die young; scratch files and open multipart uploads accumulate | BOOT-20, UP-15, MAINT-13 | #97 fixes scratch files and maintenance starvation. The snapshot per boot is accepted (docs/decisions/D401.md) |
 | D2 | **Accepted limit** (`docs/decisions/D173.md`). A failed WAL fsync is not remembered across a restart: the engine goes on as Go does, and a power loss before a later fsync succeeds leaves the database behind what was staged, which the next boot snapshots | RUN-3, BOOT-21 | None open. Issue #99 |
 | D3 | A bucket rolled back while the engine is down is taken as the bucket; freed transaction ids are reused. Accepted as a documented limit (`docs/decisions/D173.md`) | BOOT-19, G1 | None open. Issue #99 |
 | D4 | **Closed by #98.** A restore as of an instant could return a state committed up to one tick's read after the instant | G3 | Merged |

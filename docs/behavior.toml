@@ -238,9 +238,8 @@ signal = "The cause per boot. No rate signal. When the loop keeps anything from 
 at_risk = "Storage and upload volume, not data. Observed on the LazyFS rig while #97 was written: the replica and staging grew to many times the database's size and filled the disk, and maintenance never ran because no process lived long enough for uploads to go idle. The figures are not in the repository, so none is quoted"
 recovery = "An operator stops the loop and clears the files"
 detected_by = "replica::`failstop::a_crash_loop_over_a_staging_disk_that_takes_nothing_reports_a_growing_age`; plant::`age-forgotten-at-restart`"
-no_test = "the snapshot per boot: known wrong (no failing test)"
-notes = "**known wrong** for cost (the ignored cli test `crash_loop::a_boot_snapshot_cut_short_every_boot_still_moves_the_replica` fails, issue #331; it kills the process as the first byte of staging appears, which no design that keeps no state can survive): the replica and staging grew to many times the database's size under the LazyFS rig while #97 was written. The loop's age is now visible on the gauge (D197) and its scratch files and maintenance starvation are fixed (#97), but a boot that owes a snapshot still reads the whole database each time it starts"
-in_review = "#331: resuming a cut-short snapshot needs the staged prefix re-read and compared with the database (no saving in reads) or a record that survives a restart (D173 says the owner decides)"
+no_test = "the snapshot per boot: accepted, undetected (D401)"
+notes = "**accepted cost** (D401: no record survives a restart, as in Go): the replica and staging grew to many times the database's size under the LazyFS rig while #97 was written. The loop's age is now visible on the gauge (D197) and its scratch files and maintenance starvation are fixed (#97), but a boot that owes a snapshot still reads the whole database each time it starts"
 
 [[row]]
 table = "Boot"
