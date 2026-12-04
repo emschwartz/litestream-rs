@@ -38,7 +38,14 @@ pub fn schema_page(size: PageSize) -> Vec<u8> {
     record.extend_from_slice(&[2, b'x']);
     let mut cell = vec![u8::try_from(record.len()).unwrap_or_default(), 1];
     cell.extend(record);
-    leaf(size, 100, &cell)
+    let mut page = leaf(size, 100, &cell);
+    // The database header's page size, as SQLite writes it (1 stands for 65,536): the engine's
+    // counter read checks it before it trusts page 1.
+    let named = u16::try_from(size.bytes()).unwrap_or(1);
+    if let Some(slot) = page.get_mut(16..18) {
+        slot.copy_from_slice(&named.to_be_bytes());
+    }
+    page
 }
 
 /// Page 2: the counter table holding `seq` (below 2^31) in row 1.

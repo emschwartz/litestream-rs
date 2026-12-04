@@ -1,0 +1,11 @@
+# The counter check of a start that kept its working folder stops on a counter equal to the
+# replica's: the application's last close deleting the WAL, an ordinary restart, stops with
+# other_writer.
+name = "kept-folder-counter-stops-on-equal"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "older_copy::the_applications_last_close_with_the_working_folder_kept_carries_on",
+    "older_copy::a_kept_start_over_a_new_wal_generation_checks_the_counter_too",
+]
+unaided_miss = "Its decision (boot judgment, read verdict, identity or counter rule, metric) needs one precise read fault or history at one decision point; the swarm's random faults do not line up on it within its seeds, and a core unit test sets the input directly."

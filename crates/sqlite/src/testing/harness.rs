@@ -783,6 +783,7 @@ impl<B: Backend> Rig<B> {
             | Event::Idle
             | Event::Resnapshot(_)
             | Event::Clamped(_)
+            | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
             | Event::Replaced { .. }

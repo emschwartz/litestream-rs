@@ -1447,6 +1447,7 @@ impl Runner {
             | Event::Resnapshot(_)
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
+            | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
             | Event::Replaced { .. } => Ok(Step::Ran),
@@ -1495,6 +1496,7 @@ impl Runner {
             | Event::WritesHeld { .. }
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
+            | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
             | Event::Replaced { .. } => return Ok(()),
@@ -1543,6 +1545,7 @@ impl Runner {
             | Event::WritesHeld { .. }
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
+            | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
             | Event::Replaced { .. } => {}
@@ -1789,6 +1792,7 @@ impl Runner {
             | Event::Resnapshot(_)
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
+            | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
             | Event::Replaced { .. }
@@ -3608,6 +3612,7 @@ fn capped(event: &Event, began: Timestamp, slack: u64) -> Result<(), Violation> 
         | Event::Resnapshot(_)
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
+        | Event::CounterUncompared { .. }
         | Event::CheckingIdentity { .. }
         | Event::StagingShort { .. }
         | Event::Replaced { .. } => return Ok(()),
