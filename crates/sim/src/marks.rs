@@ -677,6 +677,7 @@ pub fn required_keys() -> Vec<String> {
             "tick_cost.judged",
             "wal_bound.judged",
             "barrier.judged",
+            "barrier.refusal_judged",
         ]
         .iter()
         .map(|key| (*key).to_owned()),

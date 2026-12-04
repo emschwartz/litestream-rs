@@ -1162,7 +1162,7 @@ impl Runner {
         let settled = self.now();
         self.charge(remote0, staging0);
         self.note_gray(hung0, began);
-        self.judge_barrier(matches!(ended, TickEnd::Done(_)))?;
+        self.judge_barrier(&ended)?;
         if matches!(ended, TickEnd::Done(_)) {
             self.keep_takeover();
         }

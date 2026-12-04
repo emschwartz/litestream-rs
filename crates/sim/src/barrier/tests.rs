@@ -45,6 +45,50 @@ fn a_barrier_left_held_is_open_after_its_tick() {
     assert_eq!((held.holds, held.open, held.remote_requests), (1, false, 0));
 }
 
+struct Refuses;
+
+impl Checkpointer for Refuses {
+    fn begin_barrier(&mut self) -> Result<Barrier, SourceError> {
+        Err(SourceError::Busy)
+    }
+
+    fn end_barrier(&mut self, _barrier: Barrier) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, _mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
+        Err(SourceError::Busy)
+    }
+
+    fn renew_read(&mut self) -> Result<ReadLockHold, SourceError> {
+        Ok(ReadLockHold::first())
+    }
+
+    fn bump_seq(&mut self) -> Result<(), SourceError> {
+        Ok(())
+    }
+}
+
+/// A refused barrier is noted only while it is the last call: any call after it, a busy
+/// checkpoint among them, means the tick went on past the refusal.
+#[test]
+fn a_refused_barrier_is_noted_until_another_call() {
+    let watch = BarrierWatch::default();
+    let mut refuses = Watching::new(
+        Refuses,
+        watch.clone(),
+        (RecorderLog::default(), RecorderLog::default()),
+        Box::new(|| 0),
+    );
+    assert_eq!(refuses.begin_barrier(), Err(SourceError::Busy));
+    let held = watch.take();
+    assert!(held.refused && !held.open, "{held:?}");
+    assert!(!watch.take().refused);
+    assert_eq!(refuses.begin_barrier(), Err(SourceError::Busy));
+    drop(refuses.checkpoint(CheckpointMode::Truncate));
+    assert!(!watch.take().refused);
+}
+
 #[test]
 fn a_process_that_dies_takes_its_barrier_with_it() {
     let watch = BarrierWatch::default();

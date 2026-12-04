@@ -14,6 +14,12 @@
 //! copy as long as the snapshot (a drill's writer waited 5.9 s on one). So the wrapper also
 //! counts the frames the engine's own checkpoints copy while it holds the barrier, read from
 //! the model's `nBackfill` around each call, and the runner bounds them per barrier.
+//!
+//! A barrier SQLite refused because another connection held the write lock is the application
+//! writing, not a failure (docs/decisions/D225.md). The wrapper notes when such a refusal was
+//! the checkpointer's last call in a tick, and the runner then requires the engine's own report
+//! of that tick to be a deferred checkpoint: a retry, a degraded task or a stop there is the
+//! refusal counted as a failure.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -37,6 +43,8 @@ pub struct Held {
     pub copied_frames: u64,
     /// A barrier is held now.
     pub open: bool,
+    /// The last call was a barrier refused for a busy write lock: nothing came after it.
+    pub refused: bool,
 }
 
 #[derive(Debug, Default)]
@@ -44,6 +52,8 @@ struct State {
     /// Both stores' counts when the barrier held now was taken.
     open: Option<(RecorderCounts, RecorderCounts)>,
     held: Held,
+    /// The last call was a barrier refused with [`SourceError::Busy`].
+    refused: bool,
 }
 
 /// The record a run keeps across its ticks' checkpointers.
@@ -57,9 +67,11 @@ impl BarrierWatch {
         let mut state = self.0.borrow_mut();
         let held = Held {
             open: state.open.is_some(),
+            refused: state.refused,
             ..state.held
         };
         state.held = Held::default();
+        state.refused = false;
         held
     }
 
@@ -109,12 +121,15 @@ impl<C> Watching<C> {
 
 impl<C: Checkpointer> Checkpointer for Watching<C> {
     fn begin_barrier(&mut self) -> Result<Barrier, SourceError> {
-        let barrier = self.inner.begin_barrier()?;
+        let barrier = self.inner.begin_barrier();
+        self.watch.0.borrow_mut().refused = barrier == Err(SourceError::Busy);
+        let barrier = barrier?;
         self.watch.0.borrow_mut().open = Some((self.remote.counts(), self.staging.counts()));
         Ok(barrier)
     }
 
     fn end_barrier(&mut self, barrier: Barrier) -> Result<(), SourceError> {
+        self.watch.0.borrow_mut().refused = false;
         let open = self.watch.0.borrow_mut().open.take();
         if let Some((remote0, staging0)) = open {
             let remote = delta(remote0, self.remote.counts());
@@ -134,6 +149,7 @@ impl<C: Checkpointer> Checkpointer for Watching<C> {
     }
 
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
+        self.watch.0.borrow_mut().refused = false;
         if self.watch.0.borrow().open.is_none() {
             return self.inner.checkpoint(mode);
         }
@@ -147,10 +163,12 @@ impl<C: Checkpointer> Checkpointer for Watching<C> {
     }
 
     fn renew_read(&mut self) -> Result<ReadLockHold, SourceError> {
+        self.watch.0.borrow_mut().refused = false;
         self.inner.renew_read()
     }
 
     fn bump_seq(&mut self) -> Result<(), SourceError> {
+        self.watch.0.borrow_mut().refused = false;
         self.inner.bump_seq()
     }
 }
