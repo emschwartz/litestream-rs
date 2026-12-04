@@ -371,6 +371,7 @@ fn nothing_decided() -> ShortDecided {
         quiet: Vec::new(),
         snapshot_quiet: None,
         retention_decided: false,
+        retention_settled: false,
         whole: false,
     }
 }
