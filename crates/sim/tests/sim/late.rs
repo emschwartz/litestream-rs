@@ -138,3 +138,56 @@ fn a_short_upload_sends_no_delete_that_could_land_late() {
         "{failure}"
     );
 }
+
+/// A snapshot is stamped when its upload begins and sent over several ticks. Here its put times
+/// out and lands later, after the clock moved on. The judge of created-at times must take the
+/// time the upload began, not the time it landed (recorded from nightly simulator seed
+/// 0x0000126d6dde0888, shortened).
+#[test]
+fn a_snapshot_that_lands_late_keeps_the_time_its_upload_began() {
+    use lsr_core::{SourceError, SourceOp};
+    use lsr_sim::generate::EnvFault;
+    use lsr_sim::run::Condition;
+    let ops = [
+        Op::Shrink { pages: 3 },
+        Op::Shutdown,
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::Shrink { pages: 1 },
+        Op::Shrink { pages: 1 },
+        Op::CommitInTick { pages: 4 },
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::HttpFault(HttpFault::TruncateBody(HttpShape::Get)),
+        Op::EnvFault(EnvFault::Source(SourceOp::BumpSeq, SourceError::Busy)),
+        Op::Shutdown,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::ClockJump(11005),
+        Op::Tick,
+        Op::LandLate(0),
+    ];
+    let opts = Opts {
+        drawn: true,
+        overlap: true,
+        error_domain: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        no_create_only: true,
+        latency_tail: true,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        remote_parts: lsr_sim::remote::Parts::new(256, 2),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![4064, 20320], 40640, 58143, None, 3001)
+                .expect("a drawn ladder"),
+        ),
+        permanent: vec![Condition::DiskFull],
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(0x0000126d6dde0888), &ops, &opts) {
+        panic!("{failure}");
+    }
+}

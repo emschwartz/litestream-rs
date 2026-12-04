@@ -1255,6 +1255,9 @@ struct TapState {
     listed: Listed,
     // Deletes of one key with no successful answer.
     unanswered: Vec<FileKey>,
+    // When each upload began whose commit failed and did not land, by key and digest: a request
+    // that lands late is stamped by when its upload began, not by when it lands.
+    unlanded: BTreeMap<(FileKey, u64), Timestamp>,
 }
 
 impl std::fmt::Debug for TapState {
@@ -1391,6 +1394,8 @@ impl RecorderLog {
                     },
                     Some((bytes, created_at, mode)) => {
                         let header = bytes.get(..HEADER_LEN).and_then(parse_header);
+                        let digest = content_digest(&bytes);
+                        let begun = s.unlanded.remove(&(key, digest)).unwrap_or(at);
                         RecorderEvent::Put {
                             key,
                             mode,
@@ -1398,8 +1403,8 @@ impl RecorderLog {
                             origin: header.and_then(|h| h.fields().wal),
                             created_at: created_at.unwrap_or(at),
                             size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                            digest: content_digest(&bytes),
-                            begun: at,
+                            digest,
+                            begun,
                             at,
                             high,
                         }
@@ -1843,6 +1848,9 @@ impl<S: ObjectStore> TapUpload<S> {
                 }
                 (Err(_), None) => false,
             };
+            if !landed {
+                s.unlanded.insert((key, digest), begun);
+            }
             let held = |s: &TapState| {
                 s.events
                     .iter()
