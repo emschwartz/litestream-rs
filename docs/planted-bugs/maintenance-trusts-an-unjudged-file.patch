@@ -1,7 +1,7 @@
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2435,7 +2435,7 @@
-         if listed > self.staged().max(confirmed) {
+@@ -2925,7 +2925,7 @@ impl Actor {
+         if listed > ours {
              return Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now));
          }
 -        (listed > confirmed).then(|| self.list_again_later(now))

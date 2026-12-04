@@ -1,0 +1,12 @@
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -2539,8 +2539,7 @@ impl Actor {
+         let sent = self.engine.upload.confirmed().max(self.engine.attempted);
+         let vouched = self
+             .staged()
+-            .map(|staged| cap.map_or(staged, |cap| staged.min(cap)))
+-            .min(sent);
++            .map(|staged| cap.map_or(staged, |cap| staged.min(cap)));
+         self.engine.witnesses.drop_from(from);
+         let unsent = self.engine.in_flight.stop().await;
+         if let Err(fault) = drop_staged_from(env.staging, from, &unsent).await {
