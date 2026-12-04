@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/identity.rs b/crates/core/src/identity.rs
+index 7521b5055..c17c483c1 100644
+--- a/crates/core/src/identity.rs
++++ b/crates/core/src/identity.rs
+@@ -403,7 +403,7 @@ pub(crate) async fn older_by_counter<W: WalSource, P: PageSource, L: Role, R: Ro
+     };
+     let theirs = newest_page((staging, remote, inventory), tip, root).await?;
+     Ok(match theirs.as_deref().and_then(counter::value) {
+-        Some(theirs) if mine < theirs => ByCounter::Older,
++        Some(theirs) if mine <= theirs => ByCounter::Older,
+         Some(_) => ByCounter::NotOlder,
+         None => ByCounter::Unknown,
+     })

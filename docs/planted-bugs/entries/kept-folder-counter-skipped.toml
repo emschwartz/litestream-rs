@@ -1,0 +1,12 @@
+# A start that kept its working folder and lost its WAL never compares the replicator's counter:
+# an older copy of the database put back while the engine was down is snapshotted as the
+# replica's newest state (issue 541).
+name = "kept-folder-counter-skipped"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "older_copy::an_older_copy_with_the_working_folder_kept_stops",
+    "older_copy::an_older_copy_kept_stops_when_only_the_replica_holds_the_counter",
+    "older_copy::a_kept_start_over_a_new_wal_generation_checks_the_counter_too",
+]
+unaided_miss = "Its decision (boot judgment, read verdict, identity or counter rule, metric) needs one precise read fault or history at one decision point; the swarm's random faults do not line up on it within its seeds, and a core unit test sets the input directly."
