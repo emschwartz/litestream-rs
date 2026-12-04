@@ -447,9 +447,25 @@ struct Runner {
     allow_stop: bool,
     /// The replica recorder's length at the last unguarded-replace judgment (`run::create_only`).
     unguarded_seen: usize,
-    /// For each request kept to land late, oldest first: whether the process that sent it had
-    /// reported the upload task degraded (`run::create_only`).
-    late_reported: Vec<bool>,
+    /// Each request kept to land late, oldest first, as the runner saw it sent
+    /// (`run::create_only`).
+    late_sent: Vec<create_only::LateSent>,
+    /// The replica recorder's positions a late request filled, with what the runner saw when it
+    /// was sent; kept until the puts there are judged.
+    late_landed: Vec<(std::ops::Range<usize>, create_only::LateSent)>,
+    /// How many processes the run has started; names the process that sent a late request.
+    processes: u32,
+    /// The running process booted without staged copies of what earlier processes put: its boot
+    /// cause says staging was empty, damaged, or held files the WAL could not vouch for.
+    staging_lost_at_boot: bool,
+    /// Level-0 keys a late request from an earlier process put after this process booted
+    /// without staged copies (`Self::staging_lost_at_boot`).
+    /// Nothing this process can read tells such a file from another writer's
+    /// (`run::create_only`).
+    late_from_earlier: Vec<FileKey>,
+    /// The running process stopped for another writer while such a late file stood
+    /// (`run::create_only`): the stop is right, and it stays right while the engine stays stopped.
+    late_stop_excused: bool,
     responses: Responses,
     /// Whether retention deletes, for the running engine and the next boot.
     retention: RetentionMode,
@@ -682,7 +698,12 @@ impl Runner {
             record: false,
             allow_stop: false,
             unguarded_seen: 0,
-            late_reported: Vec::new(),
+            late_sent: Vec::new(),
+            late_landed: Vec::new(),
+            processes: 0,
+            staging_lost_at_boot: false,
+            late_from_earlier: Vec::new(),
+            late_stop_excused: false,
             responses: Responses::GO_LIKE,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -741,6 +762,10 @@ impl Runner {
 
     fn reboot(&mut self) {
         self.note_late_sent();
+        self.processes = self.processes.saturating_add(1);
+        self.staging_lost_at_boot = false;
+        self.late_from_earlier.clear();
+        self.late_stop_excused = false;
         // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
         self.denial_in_flight.clear();
         self.engine_known.forget();
@@ -975,18 +1000,31 @@ impl Runner {
         let remote = self.w.remote_recorder.events();
         let staging = self.w.staging_recorder.events();
         let held = (remote.len() > self.puts_judged).then(|| self.w.remote_raw.stored());
-        for put in remote.iter().skip(self.puts_judged) {
+        let held = held.as_deref().unwrap_or_default();
+        for (position, put) in remote.iter().enumerate().skip(self.puts_judged) {
             let judged = judge_put(&staging, &self.w.remote_raw, put)?;
             self.report.reach.bump(format!("witness.{judged:?}"));
-            let level = judge_level_put_own(
-                &remote,
-                held.as_deref().unwrap_or_default(),
-                put,
-                |first, last| self.foreign_range_holds(first, last),
-            )?;
+            let excuse = |first, last| self.foreign_range_holds(first, last);
+            let sent = self
+                .late_landed
+                .iter()
+                .find(|(at, _)| at.contains(&position));
+            let level = match sent {
+                // A request that landed late is judged against the replica its process saw
+                // when it sent it: a level rebuilt since leaves a hole no plan made.
+                Some((_, sent)) => {
+                    let (events, files) = sent.as_planned(&remote, held, put);
+                    let level = judge_level_put_own(events, &files, put, excuse)?;
+                    self.report.reach.bump(format!("levels.late.{level:?}"));
+                    level
+                }
+                None => judge_level_put_own(&remote, held, put, excuse)?,
+            };
             self.report.reach.bump(format!("levels.{level:?}"));
         }
         self.puts_judged = remote.len();
+        let judged = self.puts_judged;
+        self.late_landed.retain(|(at, _)| at.end > judged);
         Ok(())
     }
 
@@ -1352,6 +1390,12 @@ impl Runner {
         self.report.reach.bump(format!("stop.{}", variant(&cause)));
         if cause == StopCause::OtherWriter {
             self.w.taint.signal();
+            if !self.late_stop_excused && self.late_from_earlier_stands() {
+                self.late_stop_excused = true;
+                self.report
+                    .reach
+                    .bump("stop.other_writer.late_from_earlier");
+            }
         }
         if stop_reports_loss(cause) {
             self.w.history.signal();
@@ -1510,6 +1554,15 @@ impl Runner {
     }
 
     fn note_event(&mut self, event: &Event) {
+        if let Event::Booted { cause } = event {
+            use lsr_core::SnapshotCause::{
+                FirstSync, NewestStagedFileUnreadable, StagedUnverified,
+            };
+            self.staging_lost_at_boot = matches!(
+                cause,
+                Some(FirstSync | NewestStagedFileUnreadable | StagedUnverified { .. })
+            );
+        }
         let reach = &mut self.report.reach;
         reach.bump(format!("event.{}", variant(event)));
         match event {
@@ -2154,6 +2207,7 @@ impl Runner {
         // is real damage in the replica, as a corrupted publish is.
         self.allow_stop
             || (cause == StopCause::RemoteCorrupt && self.remote_damage_stands())
+            || (cause == StopCause::OtherWriter && self.late_stop_excused)
             || self
                 .expected
                 .iter()
