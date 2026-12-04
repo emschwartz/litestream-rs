@@ -85,12 +85,15 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// A tick that lists another writer's file and then fails on staging has not judged the file
-/// yet. The tick puts nothing on the replica, and the next whole listing stops the engine. The
-/// judge believed the listing alone owed the stop, in that tick.
+/// Another writer's file comes up in a listing, and staging fails in the same tick. The engine
+/// used to pass the file in that listing: one of its own drops had marked the file's id as its
+/// own, though the engine never sent a put for it. It then failed reading staging, and stopped
+/// only at the next listing. A drop now marks only ids the engine sent, so the engine stops in
+/// the listing's own tick, and no run here needs the judge's excuse for a stop put off
+/// (`second_writer.owed_after_local_fault`, docs/decisions/D381.md and D397.md).
 #[test]
-fn a_staging_failure_after_the_listing_leaves_the_stop_owed_to_the_next_tick() {
-    let mut put_off = 0;
+fn a_staging_failure_after_the_listing_does_not_put_the_stop_off() {
+    let mut stopped = 0;
     for seed in 1..=64 {
         let ops = [
             Op::Commit {
@@ -141,18 +144,20 @@ fn a_staging_failure_after_the_listing_leaves_the_stop_owed_to_the_next_tick() {
             Ok(report) => report,
             Err(failure) => panic!("seed {seed}: {failure}"),
         };
-        if report.reach.get("second_writer.owed_after_local_fault") > 0 {
-            put_off += 1;
-            assert!(
-                report
-                    .seen
-                    .iter()
-                    .any(|seen| matches!(seen, Seen::Stop(StopCause::OtherWriter))),
-                "seed {seed}: the stop never came"
-            );
+        assert_eq!(
+            report.reach.get("second_writer.owed_after_local_fault"),
+            0,
+            "seed {seed}: the stop was put off past the listing that showed the file"
+        );
+        if report
+            .seen
+            .iter()
+            .any(|seen| matches!(seen, Seen::Stop(StopCause::OtherWriter)))
+        {
+            stopped += 1;
         }
     }
-    assert!(put_off > 0, "no run failed on staging after its listing");
+    assert!(stopped > 0, "no run stopped for the other writer");
 }
 
 /// A running engine that any listing shows another writer's file past its position stops in that
