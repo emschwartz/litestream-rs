@@ -215,6 +215,10 @@ fn a_crash_loop_of_short_boots_with_no_change_leaves_nothing_growing() {
 /// boot that continues takes none. A last process that lives long enough to compact and prune
 /// leaves staging within a few copies of the database, the replica within a copy per
 /// snapshot and level, and no scratch file; the restore is the database.
+///
+/// A kill lands some time after the line it follows, so a boot may get further than its upload.
+/// The last short boot is held to the worst case: it lives until it has pruned staging, leaving
+/// nothing a later boot could prune without a new commit. The last process gets one.
 #[test]
 fn a_crash_loop_with_writes_and_wal_restarts_stays_bounded() {
     let world = World::new();
@@ -234,6 +238,9 @@ fn a_crash_loop_with_writes_and_wal_restarts_stays_bounded() {
         ];
         let mut daemon = replicate(&world.config);
         daemon.wait_for(&["msg=uploaded", "Put("]);
+        if boot == BOOTS {
+            daemon.wait_for(&["msg=maintenance", "Deleted("]);
+        }
         daemon.signal("KILL");
         let (_status, lines) = daemon.finish();
         snapshots.extend(
@@ -251,8 +258,10 @@ fn a_crash_loop_with_writes_and_wal_restarts_stays_bounded() {
         "{} snapshots for {restarts} restarts: {snapshots:#?}",
         snapshots.len()
     );
+    // Without a commit since the last boot's prune, the last process would have nothing to
+    // delete and the wait below nothing to see.
+    write(&app, 30);
     let mut daemon = replicate(&world.config);
-    // No compaction line: the boot snapshots first, and level 1 starts above the snapshot.
     daemon.wait_for(&["msg=maintenance", "Deleted("]);
     daemon.signal("TERM");
     let (status, lines) = daemon.finish();
