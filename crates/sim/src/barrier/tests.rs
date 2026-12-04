@@ -85,7 +85,10 @@ fn a_refused_barrier_is_noted_until_another_call() {
     assert!(held.refused && !held.open, "{held:?}");
     assert!(!watch.take().refused);
     assert_eq!(refuses.begin_barrier(), Err(SourceError::Busy));
-    drop(refuses.checkpoint(CheckpointMode::Truncate));
+    assert_eq!(
+        refuses.checkpoint(CheckpointMode::Truncate).unwrap_err(),
+        SourceError::Busy
+    );
     assert!(!watch.take().refused);
 }
 
