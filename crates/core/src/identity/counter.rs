@@ -135,6 +135,18 @@ fn cells(page: &[u8], header: usize) -> Option<(u8, Vec<usize>)> {
     Some((kind, out))
 }
 
+/// Whether page 1's database header (`page_one`) names `page_size`: offset 16, big-endian,
+/// with 1 standing for 65,536.
+#[must_use]
+pub(super) fn page_size_is(page_one: &[u8], page_size: PageSize) -> bool {
+    let named = match be16(page_one, 16) {
+        Some(1) => 65_536,
+        Some(raw) => raw,
+        None => return false,
+    };
+    named == page_size.bytes()
+}
+
 /// The root page of the counter table: the walk of the schema table's b-tree, reading each page
 /// with `read`. `Ok(None)` when the schema holds no such table or the walk meets a page it does
 /// not understand; `Err` is `read`'s own.

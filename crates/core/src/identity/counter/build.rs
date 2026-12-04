@@ -20,7 +20,11 @@ fn leaf(size: PageSize, header: usize, cell: &[u8]) -> Vec<u8> {
 /// Page 1 holding one schema row, `table _litestream_seq` rooted at `root` (below 128).
 #[must_use]
 pub(crate) fn schema_page(size: PageSize, root: u8) -> Vec<u8> {
-    schema_leaf(size, 100, root)
+    let mut page = schema_leaf(size, 100, root);
+    // The database header's page size field, as SQLite writes it: 1 stands for 65,536.
+    let named = u16::try_from(size.bytes()).unwrap_or(1);
+    page[16..18].copy_from_slice(&named.to_be_bytes());
+    page
 }
 
 /// A schema leaf with b-tree header bytes at `header`: page 1 uses 100, any other page 0.
