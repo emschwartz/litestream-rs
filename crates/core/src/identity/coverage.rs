@@ -10,7 +10,7 @@ use lsr_ltx::{Timestamp, TxidRange};
 
 use super::COUNTER_FILES;
 use crate::inventory::Inventory;
-use crate::layout::{CreatedAt, FileInfo, FileKey, Level, ListedTime};
+use crate::layout::{FileInfo, FileKey, Level, ListedTime};
 use crate::plan::{KeyTarget, plan};
 use lsr_ltx::Txid;
 
@@ -29,9 +29,9 @@ fn info(level: u8, min: u64, max: u64, second: u64) -> FileInfo {
     FileInfo {
         key: FileKey::new(Level::new(level).unwrap(), range),
         size: 1,
-        listed: ListedTime::Created(CreatedAt::mtime(Timestamp::from_unix_millis(
+        listed: ListedTime::LastModified(Timestamp::from_unix_millis(
             i64::try_from(second * 1000).unwrap(),
-        ))),
+        )),
     }
 }
 
