@@ -199,6 +199,7 @@ const fn lists_allowed(event: &Event) -> bool {
         | Event::Resnapshot(_)
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
+        | Event::CounterUncompared { .. }
         | Event::CheckingIdentity { .. }
         | Event::StagingShort { .. }
         | Event::Replaced { .. } => false,
@@ -350,6 +351,7 @@ impl SendTurns {
             }
             Some(
                 Event::Booted { .. }
+                | Event::CounterUncompared { .. }
                 | Event::CheckingIdentity { .. }
                 | Event::StagingShort { .. }
                 | Event::Replaced { .. }

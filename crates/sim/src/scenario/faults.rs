@@ -297,6 +297,7 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
         FaultKind::RemoteCorrupt => &[remote_bitrot_on_list_read],
         FaultKind::RemoteAheadOfLocal => &[
             older_copy_on_a_new_host,
+            older_copy_with_the_working_folder_kept,
             second_writer_mid_run,
             second_writer_survives_restart,
             second_writer_between_whole_listings,
@@ -2320,6 +2321,18 @@ pub fn sealed_then_bump_io() -> Scenario {
 #[must_use]
 pub fn older_copy_on_a_new_host() -> Scenario {
     let mut s = super::older_copy_history("older_copy_on_a_new_host", 2, false);
+    s.expect = vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle];
+    s.check = Some(quiet_after_stop);
+    s
+}
+
+/// Issue 541: the same older copy put back on the same host, the working folder kept. The start
+/// finds the WAL gone or restarted and would snapshot the copy; its counter is below the
+/// replica's, so it stops (`docs/decisions/D397.md`).
+#[must_use]
+pub fn older_copy_with_the_working_folder_kept() -> Scenario {
+    let mut s =
+        super::older_copy_history_with("older_copy_with_the_working_folder_kept", 2, false, false);
     s.expect = vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle];
     s.check = Some(quiet_after_stop);
     s

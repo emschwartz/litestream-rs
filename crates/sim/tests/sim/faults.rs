@@ -285,6 +285,11 @@ fn older_copy_on_a_new_host() {
 }
 
 #[test]
+fn older_copy_with_the_working_folder_kept() {
+    run(scenario::older_copy_with_the_working_folder_kept);
+}
+
+#[test]
 fn older_copy_taken_after_the_last_counter_bump() {
     run(scenario::older_copy_taken_after_the_last_counter_bump);
 }

@@ -472,6 +472,17 @@ pub fn meta_lost_with_commits_not_uploaded() -> Scenario {
 /// replicated; then the backup goes back in place of the database and the working folder is
 /// gone. The expectations are the caller's.
 fn older_copy_history(name: &'static str, later_seq: u32, adopt: bool) -> Scenario {
+    older_copy_history_with(name, later_seq, adopt, true)
+}
+
+/// [`older_copy_history`], with the working folder wiped before the copy goes back or kept.
+fn older_copy_history_with(
+    name: &'static str,
+    later_seq: u32,
+    adopt: bool,
+    wipe_staging: bool,
+) -> Scenario {
+    let wipe = wipe_staging.then_some(Op::EnvFault(EnvFault::WipeStaging));
     build(
         name,
         vec![
@@ -484,11 +495,12 @@ fn older_copy_history(name: &'static str, later_seq: u32, adopt: bool) -> Scenar
                 },
                 Op::Shutdown,
             ],
-            vec![
-                Op::EnvFault(EnvFault::WipeStaging),
-                Op::OurReader { begin: false },
-                Op::PutBackDatabase { adopt },
-            ],
+            wipe.into_iter()
+                .chain([
+                    Op::OurReader { begin: false },
+                    Op::PutBackDatabase { adopt },
+                ])
+                .collect(),
             vec![Op::Tick],
             ticks(SETTLE),
             vec![Op::Restore],

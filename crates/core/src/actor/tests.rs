@@ -479,6 +479,9 @@ struct Rig {
     /// ([`Event::Replaced`], told through [`Env::notice`]): the key, the length put and the
     /// length listed.
     replaced: Vec<(FileKey, u64, u64)>,
+    /// Boots that kept their working folder and could not compare the replicator's counter
+    /// ([`Event::CounterUncompared`], told through [`Env::notice`]): the tip each named.
+    uncompared: Vec<Txid>,
 }
 
 impl Rig {
@@ -507,6 +510,7 @@ impl Rig {
             announced: Vec::new(),
             short: Vec::new(),
             replaced: Vec::new(),
+            uncompared: Vec::new(),
         };
         rig.commit(1);
         rig
@@ -520,6 +524,7 @@ impl Rig {
         let announced = &mut self.announced;
         let short = &mut self.short;
         let replaced = &mut self.replaced;
+        let uncompared = &mut self.uncompared;
         let env = Env {
             wal: &mut self.wal,
             db: &mut self.db,
@@ -536,6 +541,9 @@ impl Rig {
                 }
                 if let Event::Replaced { key, put, listed } = event {
                     replaced.push((*key, *put, *listed));
+                }
+                if let Event::CounterUncompared { tip } = event {
+                    uncompared.push(*tip);
                 }
             },
         };
