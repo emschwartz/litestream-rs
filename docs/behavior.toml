@@ -80,22 +80,22 @@ notes = "The swarm's judge fails a refusal with staging intact and no other writ
 table = "Boot"
 id = "BOOT-7"
 circumstance = "No WAL file, or its header is torn (`actor.rs`, `recover.rs`)"
-response = "snapshot, `WalMissing`. The engine first writes one frame of its own so a WAL header exists"
-signal = "`wal_missing`"
+response = "snapshot, `WalMissing`. The engine first writes one frame of its own so a WAL header exists. When the working folder still held staged files and no takeover record covers the replica's newest transaction, the replicator's counter (`_litestream_seq`) in the database is first compared with the replica's: below it is an older copy put back, and the start stops, `OtherWriter` (BOOT-22, D397). The replica's counter comes from the newest staged files, then at most 4 replica files of at most 4 MiB each (at most 4 GETs, no listing beyond the boot's own). A counter that cannot be read on either side carries on as before"
+signal = "`wal_missing`; on the stop, `other_writer` and the refusal log line; with no counter to compare, log `could not compare the replicator counter with the replica's` (DEBUG, field `tip`)"
 at_risk = "Commits made after the last staged file and already checkpointed are in the snapshot. Their separate restore points are lost"
 recovery = "Automatic"
-detected_by = "core::`rule_4_no_wal_file_is_wal_missing`, core::`rule_4_a_torn_header_is_wal_missing`, sim::`wal_deleted_while_down`, sim::`restored_with_no_wal`, cli::`a_restored_database_snapshots_with_no_write_and_no_retry`"
+detected_by = "core::`rule_4_no_wal_file_is_wal_missing`, core::`rule_4_a_torn_header_is_wal_missing`, core::`older_copy::an_older_copy_with_the_working_folder_kept_stops`, core::`older_copy::an_older_copy_kept_stops_when_only_the_replica_holds_the_counter`, core::`older_copy::the_applications_last_close_with_the_working_folder_kept_carries_on`, core::`older_copy::a_kept_start_with_no_local_counter_carries_on_and_says_so`, core::`older_copy::trust_local_answers_the_stop_for_an_older_copy_kept`, core::`identity::coverage::a_steady_writer_stopped_at_any_second_has_its_bump_within_the_cap`, sim::`older_copy_with_the_working_folder_kept`, sim::`wal_deleted_while_down`, sim::`restored_with_no_wal`, cli::`a_restored_database_snapshots_with_no_write_and_no_retry`"
 recovered_by = "sim::`wal_deleted_while_down`, sim::`restored_with_no_wal`"
 
 [[row]]
 table = "Boot"
 id = "BOOT-8"
 circumstance = "The WAL's salts differ from the newest staged file's (`recover.rs`)"
-response = "snapshot, `GenerationChanged`, always"
-signal = "`generation_changed`"
+response = "snapshot, `GenerationChanged`, after the same counter check as BOOT-7 when the working folder still held staged files: a counter below the replica's stops, `OtherWriter` (BOOT-22, D397)"
+signal = "`generation_changed`; on the stop, `other_writer`"
 at_risk = "As BOOT-7"
 recovery = "Automatic"
-detected_by = "core::`go_parity_a_salt_reset_at_boot_snapshots`, sim::`app_checkpoint_while_down`, sim::`meta_wiped_wal_restarted`, sqlite::`the_apps_last_close_while_the_replicator_is_down_deletes_the_wal`"
+detected_by = "core::`go_parity_a_salt_reset_at_boot_snapshots`, core::`older_copy::a_kept_start_over_a_new_wal_generation_checks_the_counter_too`, sim::`app_checkpoint_while_down`, sim::`meta_wiped_wal_restarted`, sqlite::`the_apps_last_close_while_the_replicator_is_down_deletes_the_wal`"
 recovered_by = "sim::`app_checkpoint_while_down`, sim::`meta_wiped_wal_restarted`"
 
 [[row]]

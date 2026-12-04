@@ -624,6 +624,11 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
             "clock went backwards",
             vec![("clamped", debug(clamped))],
         ),
+        EngineEvent::CounterUncompared { tip } => (
+            LogLevel::Debug,
+            "could not compare the replicator counter with the replica's",
+            vec![("tip", tip.get().into())],
+        ),
         EngineEvent::CheckingIdentity { tip } => (
             LogLevel::Info,
             "comparing the database with the replica before starting",

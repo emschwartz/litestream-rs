@@ -132,7 +132,7 @@ use crate::fault::{
     Action, Backoff, Clamped, DegradedCause, Fault, Next, OtherWriter, Policy, Responses,
     STALLED_AFTER, SnapshotCause, SnapshotCounts, Stall, StopCause, backoff_wait, policy,
 };
-use crate::identity::{self, Check, Identity};
+use crate::identity::{self, ByCounter, Check, Identity};
 
 /// Where the boot's identity check stands between ticks, and the bytes a tick may read.
 type Checks<'a> = (&'a mut Option<Check>, u64);
@@ -273,6 +273,14 @@ pub enum Event {
     Booted {
         /// Why the first sync is a snapshot.
         cause: Option<SnapshotCause>,
+    },
+    /// A start that kept its working folder found the WAL missing or in another generation, and
+    /// could not compare the replicator's counter with the replica's at `tip` (no counter in the
+    /// database, or none in the files it may read): it goes on as it would without the check
+    /// (`docs/decisions/D397.md`).
+    CounterUncompared {
+        /// The replica's newest transaction.
+        tip: Txid,
     },
     /// A sync step ran; `files` is how many it staged (0 or 1).
     Synced {
@@ -3540,6 +3548,7 @@ async fn boot_listing<L: Role, R: Role>(
         diverged,
         gate: BootGate { takeover, local },
         empty,
+        inventory,
     })
 }
 
@@ -3552,6 +3561,8 @@ struct Listed {
     gate: BootGate,
     /// The levels 1 to 8 the listing found empty, which maintenance need not list again.
     empty: EmptyLevels,
+    /// The whole listing, which the counter check plans its walk on.
+    inventory: Inventory,
 }
 
 struct BootStaged {
@@ -3602,6 +3613,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         diverged,
         gate,
         empty: _,
+        inventory: _,
     } = listed;
     let tip = upload.confirmed();
     // The staged files from `from` on cannot continue the replica: unless
@@ -3720,7 +3732,7 @@ async fn boot_seed<R: Role>(
 /// one reader opened after it, and no range past that committed end.
 async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     env: &mut Env<'_, W, P, C, L, R>,
-    listed: Listed,
+    mut listed: Listed,
     (suspect, checks): (&mut Option<FileKey>, Checks<'_>),
     unsent: &Unsent<'_>,
 ) -> Result<Judged, BootStep> {
@@ -3730,6 +3742,7 @@ async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     let committed = env.wal.committed().map_err(Fault::from_source)?;
     let mut reader = open_reader(env.wal)?;
     let gate = listed.gate;
+    let inventory = std::mem::take(&mut listed.inventory);
     let wal = boot_wal_of(reader.as_mut(), committed.end());
     let stores = (env.staging, env.remote);
     let staged = boot_staged(stores, listed, suspect, wal, unsent).await?;
@@ -3737,7 +3750,7 @@ async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>(
         env,
         reader.as_mut(),
         (len, committed),
-        (staged.upload.confirmed(), &staged.scanned),
+        (staged.upload.confirmed(), &staged.scanned, &inventory),
         gate,
         checks,
     )
@@ -3763,7 +3776,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     env: &mut Env<'_, W, P, C, L, R>,
     mut reader: Option<&mut WalReader<W::Wal>>,
     (len, committed): (Option<WalFileLen>, CommittedRead),
-    (confirmed, scanned): (Option<Txid>, &Scanned),
+    (confirmed, scanned, inventory): (Option<Txid>, &Scanned, &Inventory),
     gate: BootGate,
     (checks, budget): Checks<'_>,
 ) -> Result<Booted, BootStep> {
@@ -3829,7 +3842,8 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
                     return Err(BootStep::Checking(tip));
                 }
                 let read = (committed, page_size);
-                let local = identity::local_against_replica(env.wal, reader, read, env.db, check)?;
+                let wal = reader.as_deref_mut();
+                let local = identity::local_against_replica(env.wal, wal, read, env.db, check)?;
                 match local {
                     Identity::Same => (None, None),
                     Identity::Ahead => (None, Some(tip)),
@@ -3841,7 +3855,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
         },
         Some(_) | None => (refused, None),
     };
-    let recovered = match (resized, refused_through, ahead) {
+    let mut recovered = match (resized, refused_through, ahead) {
         (Some((was, now)), _, _) => Recovered::Stop(StopCause::PageSizeChanged { was, now }),
         (None, Some(_), _) => Recovered::Stop(StopCause::OtherWriter),
         // The database reads as the replica's state plus commits it never got: the snapshot
@@ -3861,6 +3875,30 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
             .recovered
         }
     };
+    // A start that kept its working folder and snapshots for a WAL it lost may be over an older
+    // copy put back meanwhile (issue 541): a counter below the replica's stops it as D214 stops a
+    // new working folder's, and `lsr trust-local` (a takeover record through the tip) answers it.
+    let mut refused_through = refused_through;
+    if let Recovered::Snapshot {
+        cause: SnapshotCause::WalMissing | SnapshotCause::GenerationChanged,
+        ..
+    } = recovered
+        && let (Some(tip), Some(page_size)) = (confirmed, page_size)
+        && refused_through.is_none()
+        && gate.local.is_some()
+        && gate.refuses(tip)
+    {
+        let stores = (env.staging, env.remote, inventory);
+        let read = (committed, page_size);
+        match identity::older_by_counter(env.wal, reader, read, env.db, stores, tip).await? {
+            ByCounter::Older => {
+                recovered = Recovered::Stop(StopCause::OtherWriter);
+                refused_through = Some(tip);
+            }
+            ByCounter::NotOlder => {}
+            ByCounter::Unknown => (env.notice)(&Event::CounterUncompared { tip }),
+        }
+    }
     // The reader reads the file as the boot goes, so a TRUNCATE checkpoint that lands during
     // the boot shows as frames gone from a file that is now shorter than the one the boot
     // statted first: what a power loss leaves, with no power loss. The boot judges the WAL

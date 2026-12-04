@@ -6,4 +6,4 @@ fix = "claude/sim-lived-time"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["ladder::an_idle_engine_checking_retention_often_settles_by_the_whole_listing"]
-unaided = 50
+unaided = 300
