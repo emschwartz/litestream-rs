@@ -58,6 +58,7 @@ pub(crate) mod counter;
     clippy::arithmetic_side_effects,
     reason = "a model of a replica's files over small bounded seconds and transaction numbers"
 )]
+#[path = "identity/tests/coverage.rs"]
 mod coverage;
 
 use std::collections::{BTreeMap, VecDeque};
