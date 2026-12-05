@@ -528,6 +528,11 @@ pub enum DegradedCause {
     /// second writer under the same key is no longer refused by the bucket. Stands until the
     /// process restarts, whatever succeeds after it (D79).
     ConditionalWritesUnsupported,
+    /// The pending staged files hold as many upload tokens as allowed (4,096,
+    /// `crate::witness`): the sync step stages nothing, and new commits stay in the WAL until
+    /// uploads drain the backlog below the cap. Never configurable and never a stop: a report on
+    /// the sync task that ends by itself (`docs/decisions/D403.md`).
+    PendingCapReached,
     /// A bug in this program.
     Bug,
     /// A fault whose policy is to retry failed [`STALLED_AFTER`] times in a row on one task:
@@ -678,7 +683,7 @@ impl DegradedCause {
             Self::DatabasePageMismatch { pgno } => StopCause::DatabasePageMismatch { pgno },
             Self::ConditionalWritesUnsupported => StopCause::ConditionalWritesUnsupported,
             Self::Bug => StopCause::Bug,
-            Self::Stalled(_) => return None,
+            Self::Stalled(_) | Self::PendingCapReached => return None,
         })
     }
 }
@@ -823,7 +828,7 @@ impl Responses {
             DegradedCause::PageSizeChanged { .. } => self.page_size_changed,
             DegradedCause::DatabasePageMismatch { .. } => self.database_page_mismatch,
             DegradedCause::ConditionalWritesUnsupported => self.conditional_writes_unsupported,
-            DegradedCause::Stalled(_) => return Action::Retry,
+            DegradedCause::Stalled(_) | DegradedCause::PendingCapReached => return Action::Retry,
             DegradedCause::RemoteRegressed => {
                 return match self.remote_regressed {
                     Response::KeepTrying => Action::Relist,

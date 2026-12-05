@@ -3432,6 +3432,8 @@ impl Runner {
     fn excused(&self, cause: DegradedCause) -> bool {
         match cause {
             DegradedCause::Stalled(stall) if self.settling => still_imposed(stall),
+            // Once every fault has healed the uploads drain the backlog, so the hold must end.
+            DegradedCause::PendingCapReached => !self.settling,
             DegradedCause::Stalled(_)
             | DegradedCause::StoreDenied(_)
             | DegradedCause::StoreRefused
@@ -3939,6 +3941,7 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
         | DegradedCause::Bug
+        | DegradedCause::PendingCapReached
         | DegradedCause::Stalled(_) => false,
     }
 }

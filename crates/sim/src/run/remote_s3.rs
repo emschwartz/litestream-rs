@@ -493,7 +493,7 @@ fn fresh_causes(
 /// Whether a degraded cause cannot come from a refused request, so that a task standing on it is
 /// no failure of one: the local WAL or database, and a store with no conditional writes (a 501 on
 /// a create-only write, which stands for the rest of the process whatever else the store later
-/// refuses).
+/// refuses), and staging held at the cap on pending files.
 const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
     match cause {
         DegradedCause::WalCorrupt
@@ -502,7 +502,9 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
         | DegradedCause::WalSyncFailed
         | DegradedCause::PageSizeChanged { .. }
         | DegradedCause::DatabasePageMismatch { .. }
-        | DegradedCause::ConditionalWritesUnsupported => true,
+        | DegradedCause::ConditionalWritesUnsupported
+        // The count of pending staged files, whatever kept them from going up.
+        | DegradedCause::PendingCapReached => true,
         DegradedCause::StoreDenied(_)
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt

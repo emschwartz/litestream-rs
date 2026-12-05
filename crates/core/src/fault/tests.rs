@@ -317,6 +317,8 @@ fn every_persistent_cause_is_listed() {
         | DegradedCause::Bug => true,
         // Not configurable: `every_retried_fault_stalls_and_no_stall_stops` covers it.
         DegradedCause::Stalled(_) => false,
+        // Not configurable: a report that ends by itself, never a stop.
+        DegradedCause::PendingCapReached => false,
     };
     assert!(every_persistent_cause().into_iter().all(listed));
 }
@@ -364,6 +366,7 @@ fn keeping_trying_rebuilds_where_the_state_cannot_be_trusted() {
             | DegradedCause::PageSizeChanged { .. }
             | DegradedCause::DatabasePageMismatch { .. }
             | DegradedCause::ConditionalWritesUnsupported
+            | DegradedCause::PendingCapReached
             | DegradedCause::Stalled(_) => Action::Retry,
         };
         assert_eq!(all.action(cause), want, "{cause:?}");
@@ -403,7 +406,7 @@ fn each_field_names_one_cause() {
                 one.conditional_writes_unsupported = Response::Stop;
             }
             DegradedCause::Bug => one.bug = Response::Stop,
-            DegradedCause::Stalled(_) => {}
+            DegradedCause::Stalled(_) | DegradedCause::PendingCapReached => {}
         }
         for other in every_persistent_cause() {
             let flipped = Responses::GO_LIKE.stops(other) != one.stops(other);

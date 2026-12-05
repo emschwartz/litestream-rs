@@ -511,6 +511,7 @@ fn degraded_line(task: Task, cause: DegradedCause, until: Timestamp) -> Line {
         | DegradedCause::PageSizeChanged { .. }
         | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
+        | DegradedCause::PendingCapReached
         | DegradedCause::Bug
         | DegradedCause::RootRefused(_)
         | DegradedCause::Stalled(_) => {
