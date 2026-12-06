@@ -1713,13 +1713,25 @@ impl Runner {
 
     /// Ticks until a tick's event is `until`'s ([`Op::Settle`], [`Op::UntilPublished`]), as
     /// many ticks as a drain may take at most. With a `pace`, what is staged must reach the
-    /// replica within its bound.
+    /// replica within its bound. As in [`Self::drain`], a tick that sends a slice past the
+    /// furthest byte of the file in flight moves the backlog on and does not count against the
+    /// tick cap (docs/decisions/D284.md): a backlog that a long outage left (tens of megabytes
+    /// of WAL, a thousand files) takes more slices than the tick cap and is no stuck engine.
+    /// Such slices have a cap of their own: the tick cap, which bounded them before, plus the
+    /// slices of what is staged once for level 0, once for each compaction level and once
+    /// for the level-9 snapshot, since maintenance sends every byte up again at each.
     fn settle(
         &mut self,
         until: fn(&Self, &Event) -> bool,
         mut pace: Option<tail::Pace>,
     ) -> Result<(), Violation> {
-        for _ in 0..DRAIN_TICKS {
+        let (mut ticks, mut slices, mut reached) = (0_u32, 0_u64, 0_u64);
+        let copies = u64::from(self.maintenance.top().get()).saturating_add(2);
+        let slice_cap = self
+            .drain_slices()?
+            .saturating_mul(copies)
+            .saturating_add(u64::from(DRAIN_TICKS));
+        while ticks < DRAIN_TICKS {
             let spins = self.report.spins;
             let faults0 = self.faults_fired();
             let damaged = self.staged_damage_stands();
@@ -1728,6 +1740,16 @@ impl Runner {
             let stepped = self.step(None);
             self.pacing = false;
             let (step, stats) = stepped?;
+            match stats.event {
+                Some(Event::Sending { bytes }) if bytes > reached => {
+                    (slices, reached) = (slices.saturating_add(1), bytes);
+                    within(Bound::DrainSlices, slices, slice_cap)?;
+                }
+                Some(Event::Uploaded(lsr_core::Did::Put(_) | lsr_core::Did::AlreadyPut(_))) => {
+                    (ticks, reached) = (ticks.saturating_add(1), 0);
+                }
+                _ => ticks = ticks.saturating_add(1),
+            }
             if let Some((timed, tick)) = pace.take().zip(tick) {
                 let faulted = self.faults_fired() != faults0 || damaged;
                 if damaged {

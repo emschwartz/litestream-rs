@@ -218,3 +218,21 @@ fn the_backlog_behind_a_damaged_staged_file_is_judged_from_after_the_engine_meet
         report.reach
     );
 }
+
+/// A backlog that takes more slices than the tick cap to send, with every slice moving its file
+/// on, is no stuck engine: in a settle, as in a drain, such slices count against a cap of their
+/// own and not the tick cap (`docs/decisions/D284.md`). The large-profile nightly seed
+/// 0x126d6df4e080 left 33 MB of WAL to a restarted engine, which sent it in some 7,000 slices
+/// and failed "ticks to drain: 10001". Here the first snapshot of a 750 KB database goes up in
+/// 64-byte slices, some 12,000 of them for level 0 alone.
+#[test]
+fn a_settle_whose_backlog_takes_more_slices_than_the_tick_cap_finishes() {
+    let opts = Opts {
+        first_db_pages: NonZeroU32::new(1_500),
+        slice_bytes: NonZeroU64::new(64),
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(1), &[Op::Settle], &opts) {
+        panic!("{failure}");
+    }
+}
