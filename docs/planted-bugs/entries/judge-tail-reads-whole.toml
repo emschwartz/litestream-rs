@@ -6,4 +6,4 @@ package = "lsr-core"
 tests = [
     "upload::tests::a_listed_tail_equal_to_the_staged_file_is_confirmed_by_one_compare",
 ]
-unaided_miss = "provisional: measuring"
+unaided_miss = "The swarm's databases are a few pages, so a whole read of the newest file fits the per-tick bound; only a database past one read (the liveness test's 3,000 pages) shows the cost. Not found in 300 seeds from base 1,000,001."
