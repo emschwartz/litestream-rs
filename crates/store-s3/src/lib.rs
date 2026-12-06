@@ -60,7 +60,7 @@ pub use config::{
 };
 pub use credentials::{S3Credentials, SecretString};
 #[cfg(feature = "testing")]
-pub use fake::FakeS3;
+pub use fake::{FakeS3, ObjectHead};
 #[cfg(feature = "testing")]
 pub use fault::{Fault, FaultTransport, RequestShape, Shape};
 #[cfg(feature = "testing")]

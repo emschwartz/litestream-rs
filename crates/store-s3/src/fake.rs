@@ -83,6 +83,19 @@ struct State {
     parts_after_the_end: u64,
 }
 
+/// What [`FakeS3::heads_under`] reports of one object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectHead {
+    /// The object's key.
+    pub key: String,
+    /// Its length in bytes.
+    pub size: usize,
+    /// What LIST and HEAD report as its last-modified time.
+    pub modified: Timestamp,
+    /// Its metadata as stored, names lower-cased.
+    pub meta: Vec<(String, String)>,
+}
+
 /// An in-memory bucket behind the [`Transport`] trait.
 pub struct FakeS3 {
     bucket: String,
@@ -185,6 +198,26 @@ impl FakeS3 {
         if let Some(object) = self.state().objects.get_mut(key) {
             object.meta.clear();
         }
+    }
+
+    /// Every object whose key starts with `prefix`, in listing order, as one look at the bucket:
+    /// what a LIST and a HEAD of each would report, without a copy of every other key.
+    #[must_use]
+    pub fn heads_under(&self, prefix: &str) -> Vec<ObjectHead> {
+        self.state()
+            .objects
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(key, object)| ObjectHead {
+                key: key.clone(),
+                size: object.body.len(),
+                modified: object.modified,
+                meta: object.meta.clone(),
+            })
+            .collect()
     }
 
     /// Every key, in listing order.

@@ -627,16 +627,27 @@ impl Stored {
         let key = replica_key(object)?;
         let size = u64::try_from(fake.size_of(object)?).ok()?;
         let modified = fake.last_modified_of(object)?;
-        let created = fake.meta_of(object).and_then(|meta| {
-            meta.iter()
-                .find(|(name, _)| name == CREATED_AT)
-                .and_then(|(_, value)| Timestamp::parse_rfc3339(value).ok())
-        });
-        Some(Self {
+        let meta = fake.meta_of(object).unwrap_or_default();
+        Some(Self::from_parts(key, size, modified, &meta))
+    }
+
+    /// [`Self::of`] from what one look at the bucket reported of the object.
+    fn of_head(head: &lsr_store_s3::ObjectHead) -> Option<Self> {
+        let key = replica_key(&head.key)?;
+        let size = u64::try_from(head.size).ok()?;
+        Some(Self::from_parts(key, size, head.modified, &head.meta))
+    }
+
+    fn from_parts(key: FileKey, size: u64, modified: Timestamp, meta: &[(String, String)]) -> Self {
+        let created = meta
+            .iter()
+            .find(|(name, _)| name == CREATED_AT)
+            .and_then(|(_, value)| Timestamp::parse_rfc3339(value).ok());
+        Self {
             key,
             size,
             created_at: created.map_or(CreatedAt::fallback(modified), CreatedAt::mtime),
-        })
+        }
     }
 
     const fn info(&self) -> FileInfo {
@@ -654,11 +665,11 @@ fn list_bucket(fake: &FakeS3, level: Level, after: Option<TxidRange>, limit: Pag
     let prefix = format!("{PREFIX}/{:04x}/", level.get());
     let mut files = Vec::new();
     let mut unrecognized = Vec::new();
-    for object in fake.keys() {
-        let Some(name) = object.strip_prefix(&prefix) else {
+    for head in fake.heads_under(&prefix) {
+        let Some(name) = head.key.strip_prefix(&prefix) else {
             continue;
         };
-        match Stored::of(fake, &object) {
+        match Stored::of_head(&head) {
             Some(stored) => files.push(stored.info()),
             None => unrecognized.push(name.to_owned()),
         }
