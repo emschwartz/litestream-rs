@@ -21,6 +21,8 @@ mod differential;
 mod drain_backlog;
 mod drain_foreign;
 #[cfg(test)]
+mod drain_report;
+#[cfg(test)]
 mod dropped_created_at;
 #[cfg(test)]
 mod empty_replica_boot;

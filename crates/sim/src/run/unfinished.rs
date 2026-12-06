@@ -11,6 +11,7 @@
 //! to: those reports are counted under `drain_report.skipped`, every other under `drain_report.judged`.
 
 use lsr_core::Unfinished;
+use lsr_wal::HEADER_LEN;
 
 use super::Runner;
 use crate::bug_fault;
@@ -29,8 +30,9 @@ pub struct CutDrain {
     /// That commit's frames are in the WAL as it is now.
     pub in_wal: bool,
     /// The WAL bytes from the end of the newest file, staged or on the replica, to the end of
-    /// the newest commit, or to that end from the WAL's start when the two are in different
-    /// generations.
+    /// the newest commit, or to that end from the WAL's first frame when the two are in
+    /// different generations: the WAL header holds no commit, and an engine whose position
+    /// is the new generation's start counts only frames.
     pub unstaged_bytes: u64,
 }
 
@@ -130,7 +132,10 @@ impl Runner {
                 Some((_, Some((salts, end)))) if salts == rec.salts => {
                     rec.end.get().saturating_sub(end)
                 }
-                Some(_) | None => rec.end.get(),
+                Some(_) | None => rec
+                    .end
+                    .get()
+                    .saturating_sub(u64::try_from(HEADER_LEN).unwrap_or(u64::MAX)),
             });
         let in_wal = unstaged
             && newest

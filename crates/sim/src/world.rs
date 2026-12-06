@@ -985,20 +985,34 @@ impl World {
 
     /// The commit the newest file holds that is staged, in a local course's slot or at level 0 of
     /// the replica, and the WAL end its header names. The replica's copy stands for a staged one
-    /// of the same transaction, which may be damaged or gone.
+    /// of the same transaction, which may be damaged or gone. Where both hold the transaction,
+    /// the newer commit of the two counts: the replica may hold an earlier upload of the id whose
+    /// answer was lost, and staging the file the engine made of it again since.
     #[must_use]
     pub fn newest_commit_held(&self) -> Option<(CommitId, Option<crate::model::WalEnd>)> {
         let staged = self.staged_and_slot().ok()?.last().copied();
         let sent = self.remote_level_zero().ok()?.last().map(|info| info.key);
-        let txid = |key: Option<FileKey>| key.map(|key| key.range().max());
-        let (newest, bytes) = if txid(sent) >= txid(staged) {
-            (sent?, read_all(&self.remote_raw, &sent?).ok()?)
-        } else {
-            (staged?, self.read_staged(&staged?).ok()?)
+        let held = |key: FileKey, bytes: Vec<u8>| {
+            let origin = crate::store::wal_end(&bytes);
+            let commit = self.model.staged_commit(key.range().max(), origin)?;
+            Some((commit, origin))
         };
-        let origin = crate::store::wal_end(&bytes);
-        let commit = self.model.staged_commit(newest.range().max(), origin)?;
-        Some((commit, origin))
+        let in_replica = || held(sent?, read_all(&self.remote_raw, &sent?).ok()?);
+        let in_staging = || held(staged?, self.read_staged(&staged?).ok()?);
+        let txid = |key: Option<FileKey>| key.map(|key| key.range().max());
+        match txid(sent).cmp(&txid(staged)) {
+            std::cmp::Ordering::Greater => in_replica(),
+            std::cmp::Ordering::Less => in_staging(),
+            std::cmp::Ordering::Equal => {
+                let replica = in_replica();
+                let staging = in_staging();
+                match (replica, staging) {
+                    (Some(r), Some(s)) if s.0 > r.0 => Some(s),
+                    (Some(r), _) => Some(r),
+                    (None, s) => s,
+                }
+            }
+        }
     }
 
     /// The newest level-0 file in staging: its transaction and header stamp, the date the engine

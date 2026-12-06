@@ -3,12 +3,13 @@
 
 use std::io::ErrorKind;
 
-use lsr_core::{Event, SnapshotCause, StopCause, StoreError, StoreOp};
+use lsr_core::{Denied, Event, SnapshotCause, StopCause, StoreError, StoreOp};
 use lsr_ltx::PageSize;
 use lsr_sim::generate::{MetaOp, Target, WalOp};
-use lsr_sim::run::{Seen, run_ops};
+use lsr_sim::ladder::Ladder;
+use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::store::FaultShape;
-use lsr_sim::{EnvFault, Hold, Op, Opts, Seed};
+use lsr_sim::{AfterRestart, EnvFault, Hold, Op, Opts, Seed};
 
 /// Another writer's file stands past nothing the engine staged because its staging was wiped
 /// and WAL damage stopped it once, so the supervisor's restart boots with no staged file and no
@@ -183,4 +184,55 @@ fn another_writers_file_shown_by_any_listing_stops_the_engine() {
         stops += report.reach.get("stop.OtherWriter");
     }
     assert!(stops > 0, "no run stopped for the other writer");
+}
+
+/// Staging is wiped while the engine sends its put of transaction 4, whose answer is lost: the
+/// running drop vouches for 4, and another writer then puts its own file at 4. No writer identity
+/// tells that file from the engine's own put, so the listing that shows it owes no stop
+/// (docs/decisions/D400.md). The run counted only what the engine staged or confirmed as its own
+/// and failed the listing; it now also counts the ids this process began a put for, read at the
+/// store.
+#[test]
+fn a_file_at_an_id_the_engine_sent_before_a_drop_is_owed_no_stop() {
+    let ops = [
+        Op::Hold {
+            hold: Hold::SlowStaging(973),
+            ticks: 7,
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Read,
+            ahead: 2,
+            shape: FaultShape::Error(StoreError::Denied {
+                op: StoreOp::Read,
+                why: Denied::Permission,
+            }),
+        },
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::SecondWriter { ticks: 7 },
+        Op::Meta(MetaOp::DeleteAll),
+        Op::Hold {
+            hold: Hold::Wal(WalOp::TearHeader),
+            ticks: 6,
+        },
+        Op::SecondWriter { ticks: 1 },
+    ];
+    let opts = Opts {
+        drawn: true,
+        error_domain: true,
+        remote_s3: true,
+        latency_tail: true,
+        after_restart: AfterRestart::Retry,
+        slice_bytes: std::num::NonZeroU64::new(1024),
+        ladder: Some(
+            Ladder::new(vec![4029, 12087, 60435], 241_740, 363_476, None, 3773)
+                .expect("a drawn ladder"),
+        ),
+        permanent: vec![Condition::RequestsFail(23), Condition::ReadersHeld],
+        restore_polls: 1,
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(0x0000_126d_6ded_42f1), &ops, &opts) {
+        panic!("{failure}");
+    }
 }
