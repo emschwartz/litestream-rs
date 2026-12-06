@@ -163,3 +163,58 @@ fn a_drain_of_a_backlog_longer_than_the_tick_cap_finishes() {
         panic!("{failure}");
     }
 }
+
+/// A staged file the run damaged sits at the replica's newest key when a drain runs out of grace.
+/// The process started again reads it, takes one bad read for no verdict and fails the boot to
+/// read it again (`docs/decisions/D207.md`), and waits out the backoff the earlier failures ran up
+/// before it does. That wait is the damage's, as a fault's would be: the backlog is judged in time
+/// from after it, not from before (nightly seed 0x126d6ded48ca).
+#[test]
+fn the_backlog_behind_a_damaged_staged_file_is_judged_from_after_the_engine_meets_it() {
+    use std::io::ErrorKind;
+
+    use lsr_core::StoreError;
+    let ops = [
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Delete,
+            ahead: 2,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::Delete,
+                kind: ErrorKind::ConnectionReset,
+            }),
+        },
+        Op::Hold {
+            hold: Hold::Hang(StoreOp::Read),
+            ticks: 24,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Read,
+            ahead: 0,
+            shape: FaultShape::Hang,
+        },
+        Op::Meta(MetaOp::FlipNewestByte),
+    ];
+    let opts = Opts {
+        drawn: true,
+        overlap: true,
+        staging_fs: true,
+        remote_s3: true,
+        after_restart: lsr_sim::AfterRestart::Redo,
+        slice_bytes: NonZeroU64::new(256),
+        remote_parts: Parts::new(64, 1),
+        permanent: vec![Condition::ReadersHeld],
+        restore_polls: 1,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x0000_126d_6ded_48ca), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        report.reach.get("drain.backlog.excused_by_staged_damage") > 0,
+        "{:?}",
+        report.reach
+    );
+}

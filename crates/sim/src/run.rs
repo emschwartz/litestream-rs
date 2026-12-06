@@ -495,6 +495,12 @@ struct Runner {
     /// staged at least what it confirmed: until then, a boot may find the
     /// replica ahead of staging with no other writer, and refuse.
     staging_disturbed: bool,
+    /// Staged files a meta operation damaged (a flipped byte, a truncation), each with the
+    /// digest it left: while staging still holds those bytes at the replica's newest key or past
+    /// it, or as its newest file (a boot reads those, sent or not), the engine meets the damage in its own time (one read never condemns a file: it fails the
+    /// attempt to read it again, docs/decisions/D207.md), and the wait it announces is the
+    /// world's doing, as a fault's is.
+    damaged_staged: Vec<(lsr_core::FileKey, u64)>,
     /// The newest staged transaction after the last tick: one lower after a
     /// tick means a newest staged file went (prune never deletes it).
     staged_high: Option<Txid>,
@@ -721,6 +727,7 @@ impl Runner {
             takeover: None,
             saved_takeover: None,
             staging_disturbed: false,
+            damaged_staged: Vec::new(),
             staged_high: None,
             app_autocheckpoint: Some(lsr_core::SQLITE_AUTOCHECKPOINT),
             app_before: AppCheckpoints::NONE,
@@ -1715,13 +1722,19 @@ impl Runner {
         for _ in 0..DRAIN_TICKS {
             let spins = self.report.spins;
             let faults0 = self.faults_fired();
+            let damaged = self.staged_damage_stands();
             self.pacing = pace.is_some();
             let tick = pace.as_mut().map(|pace| pace.tick(self));
             let stepped = self.step(None);
             self.pacing = false;
             let (step, stats) = stepped?;
             if let Some((timed, tick)) = pace.take().zip(tick) {
-                let faulted = self.faults_fired() != faults0;
+                let faulted = self.faults_fired() != faults0 || damaged;
+                if damaged {
+                    self.report
+                        .reach
+                        .bump("drain.backlog.excused_by_staged_damage");
+                }
                 pace = self.judge_backlog(timed, &tick, faulted, (&step, &stats))?;
             }
             match step {
@@ -2986,6 +2999,12 @@ impl Runner {
         if op != MetaOp::Save {
             self.staging_disturbed = true;
         }
+        let damages = matches!(op, MetaOp::FlipNewestByte | MetaOp::TruncateNewest);
+        let newest = if damages {
+            self.w.newest_staged().ok().flatten().map(|info| info.key)
+        } else {
+            None
+        };
         let w = &self.w;
         let done = match op {
             MetaOp::Save => w
@@ -3031,7 +3050,26 @@ impl Runner {
                 bytes.truncate(half);
             }),
         };
+        if matches!(done, Ok(true))
+            && let Some(key) = newest
+            && let Some(digest) = self.w.staged_digest(&key)
+        {
+            self.damaged_staged.push((key, digest));
+        }
         self.step_done(&format!("{op:?}"), done)
+    }
+
+    /// Whether staging still holds bytes a meta operation damaged at the replica's newest key or
+    /// past it, or as its newest file ([`Runner::damaged_staged`]); forgets the rest.
+    fn staged_damage_stands(&mut self) -> bool {
+        let frontier = self.replica_frontier();
+        let newest = self.w.newest_staged().ok().flatten().map(|info| info.key);
+        let w = &self.w;
+        self.damaged_staged.retain(|(key, digest)| {
+            w.staged_digest(key) == Some(*digest)
+                && (Some(key.range().max()) >= frontier || newest == Some(*key))
+        });
+        !self.damaged_staged.is_empty()
     }
 
     /// A restored backup holds the files it copied: the oracle maps each

@@ -482,7 +482,7 @@ impl Runner {
         Spare::boot(&Profile::DEFAULT, (files, bytes))
     }
 
-    fn replica_frontier(&self) -> Option<Txid> {
+    pub(super) fn replica_frontier(&self) -> Option<Txid> {
         self.w
             .remote_raw
             .stored()
