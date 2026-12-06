@@ -1,0 +1,15 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -521,10 +521,7 @@
+     // Equal ends at the listed size are the same file (D405): the body is not read, so a
+     // snapshot at the tip costs a restart a few hundred bytes, not the database. One read never
+     // condemns a file, so a difference is read again before the whole-file path.
+-    if size == staged.size
+-        && (same_ends(staging, remote, &key, size, Length::Listed).await?
+-            || same_ends(staging, remote, &key, size, Length::Listed).await?)
+-    {
++    if size == staged.size && same_bytes(staging, remote, &key).await? {
+         return Ok(TailVerdict::Sound);
+     }
+     // One read never condemns a file: a staged copy that fails to verify is

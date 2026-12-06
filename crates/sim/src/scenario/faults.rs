@@ -2115,10 +2115,10 @@ fn damaged_a_snapshot(report: &RunReport) -> Result<(), String> {
 /// The level 0 upload's object rots in the window: after a day's clock jump
 /// the passive checkpoint stages one more file, and its upload is the next
 /// to the replica. The uploader's delete fails and power is lost. The next
-/// boot reads the replica's newest level 0 file back against the staged one
-/// (a listing confirms a file only by content), finds the staged copy whole
-/// and uploads it over the torn object: the key is written twice, the second
-/// time with the bytes the engine staged for it.
+/// boot compares the replica's newest level 0 file with the staged one by their
+/// ends (`docs/decisions/D405.md`): the damage is in the body, the ends are equal,
+/// and the object is taken as the tip and not put again. Level 1 is built from the
+/// staged copy, so the restore after it returns every commit.
 #[must_use]
 pub fn corrupt_l0_publish_then_power_loss() -> Scenario {
     let mut s =
@@ -2128,23 +2128,23 @@ pub fn corrupt_l0_publish_then_power_loss() -> Scenario {
         Expect::Event(EventMatch::Booted(None)),
         Expect::Oracle,
     ];
-    s.check = Some(rewritten_from_staging);
+    s.check = Some(left_for_level_one);
     s
 }
 
-/// The damaged object is a level 0 file the replica accepted twice: the corrupt publish and
-/// the boot's upload of the staged copy.
-fn rewritten_from_staging(report: &RunReport) -> Result<(), String> {
+/// The damaged object is a level 0 file the replica accepted once, at the corrupt publish: the
+/// boot's compare of its ends does not read the body, so nothing writes over it.
+fn left_for_level_one(report: &RunReport) -> Result<(), String> {
     let key = damaged_at(report, 0)?;
     let puts = report
         .remote_events
         .iter()
         .filter(|event| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key))
         .count();
-    if puts == 2 {
+    if puts == 1 {
         Ok(())
     } else {
-        Err(format!("{key} was uploaded {puts} times, want 2"))
+        Err(format!("{key} was uploaded {puts} times, want 1"))
     }
 }
 

@@ -1,13 +1,20 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 581d4fbd2..46315a449 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -901,7 +901,7 @@ async fn taken<L: Role, S: Role>(
-         state: UploadState::At(Some(key.range().max())),
-         did: Did::AlreadyPut(key),
+@@ -1019,14 +1019,8 @@
      };
--    if same_bytes(staging, remote, &key).await.map_err(relist)? {
+     // Most often this process's own put, whose answer was lost: equal ends say so without
+     // reading a body that may be the whole database (D405). A difference is read again.
+-    let size = token.len();
+-    for _ in 0..2 {
+-        if same_ends(staging, remote, &key, size, Length::Unlisted)
+-            .await
+-            .map_err(relist)?
+-        {
+-            return Ok(Some(already));
+-        }
 +    if true {
-         return Ok(Some(already));
++        return Ok(Some(already));
      }
      // One read never condemns a file: the staged copy must verify on a read
+     // of its own before the replica's object is judged against it.

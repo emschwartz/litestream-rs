@@ -1,0 +1,9 @@
+# The boot compares the replica's newest level-0 object with its staged copy whole, so a snapshot
+# at the tip makes every restart read the database from the object store in one tick.
+name = "judge-tail-reads-whole"
+fix = "claude/exciting-gauss-ovy1f2"
+package = "lsr-core"
+tests = [
+    "upload::tests::a_listed_tail_equal_to_the_staged_file_is_confirmed_by_one_compare",
+]
+unaided_miss = "provisional: measuring"

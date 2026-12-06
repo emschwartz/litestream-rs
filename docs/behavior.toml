@@ -154,8 +154,8 @@ response = "At boot: **stop**, `OtherWriter`, before anything is written, unless
 signal = "`other_writer` and the refusal log line; or `newest_staged_file_unreadable`"
 at_risk = "None at a refusal. Otherwise the local commits those staged files held are in the snapshot; their restore points are lost"
 recovery = "Operator (`lsr trust-local` if this database is the right one, `lsr restore` if the replica is, or remove the other writer's file); automatic otherwise"
-detected_by = "core::`a_verifying_listed_key_unlike_the_staged_file_is_never_written_over`, sim::`a_verifying_replica_object_is_not_written_over`; core::`second_writer::a_running_engine_stops_when_another_writer_took_its_next_id`, core::`second_writer::a_restart_keeps_the_stop_for_a_file_put_over_below_the_newest`, core::`second_writer::a_restart_past_a_torn_staged_copy_below_the_newest_is_not_another_writer`; plant::`verifying-object-written-over`, plant::`boot-divergence-snapshots-above-another-writer`, plant::`boot-ignores-a-replaced-staged-key`, plant::`boot-condemns-a-torn-staged-copy`"
-notes = "A staged copy is pruned about one compaction window after level 1 covers it, so once it is gone a restart no longer sees a file put over below the newest and forgets the stop: owner's ruling, no durable stop record (`docs/decisions/D321.md`). The latest restore stays sound, since this engine's level 1 is built from its own bytes"
+detected_by = "core::`a_verifying_listed_key_unlike_the_staged_file_is_never_written_over`, sim::`a_verifying_replica_object_is_not_written_over`; core::`second_writer::a_running_engine_stops_when_another_writer_took_its_next_id`, core::`second_writer::a_restart_keeps_the_stop_for_a_file_put_over_below_the_newest`, core::`second_writer::a_restart_past_a_torn_staged_copy_below_the_newest_is_not_another_writer`; plant::`verifying-object-written-over`, plant::`boot-divergence-snapshots-above-another-writer`, plant::`boot-ignores-a-replaced-staged-key`, plant::`boot-condemns-a-torn-staged-copy`, plant::`judge-tail-reads-whole`, core::`a_listed_tail_equal_to_the_staged_file_is_confirmed_by_one_compare`, sim::`a_boot_over_a_snapshot_at_the_tip_reads_only_its_ends`, sim::`corrupt_l0_publish_then_power_loss`"
+notes = "A staged copy is pruned about one compaction window after level 1 covers it, so once it is gone a restart no longer sees a file put over below the newest and forgets the stop: owner's ruling, no durable stop record (`docs/decisions/D321.md`). The latest restore stays sound, since this engine's level 1 is built from its own bytes. The copies are compared first by their ends, header and tail with the whole-file checksum, at a size known to be equal; only copies whose ends differ twice are read whole (`docs/decisions/D405.md`): a replica body damaged behind sound ends is taken as the tip, and a latest restore refuses it until level 1 covers it"
 recovered_by = "sim::`a_verifying_replica_object_is_not_written_over`"
 
 [[row]]
@@ -185,13 +185,13 @@ notes = "Fixed on this branch (`claude/survival-tests`): with staging gone and t
 [[row]]
 table = "Boot"
 id = "BOOT-16"
-circumstance = "The replica's newest level-0 object is a short or torn object, beside a staged file that verifies"
+circumstance = "The replica's newest level-0 object is a short or torn object (its length, header or tail differs from the staged copy's), beside a staged file that verifies"
 response = "The staged file is uploaded over it under the same key, unless a level 1 to 9 file already holds that transaction: then the boot stops with `RemoteCorrupt` (D63), since the replacement would give it a second content. When the boot then refuses that staged file (BOOT-11), a read (never a listing, which may lag) that finds the key on the replica confirms it as the replica holds it, and the snapshot goes above it: new content never takes a transaction the replica holds"
 signal = "none; `remote_corrupt` when a higher level holds the transaction"
 at_risk = "None"
 recovery = "Automatic"
-detected_by = "sim::`corrupt_l0_publish_then_power_loss`, core::`a_tail_checkpointed_away_behind_a_lagging_listing_leaves_the_key_to_the_replica`, core::`a_torn_tail_a_higher_level_file_already_holds_is_not_replaced`; plant::`torn-tail-replaced-under-a-held-file`"
-recovered_by = "sim::`corrupt_l0_publish_then_power_loss`"
+detected_by = "core::`a_listed_tail_whose_trailer_differs_is_replaced_by_the_staged_file`, core::`a_tail_checkpointed_away_behind_a_lagging_listing_leaves_the_key_to_the_replica`, core::`a_torn_tail_a_higher_level_file_already_holds_is_not_replaced`; plant::`torn-tail-replaced-under-a-held-file`"
+recovered_by = "core::`a_listed_tail_whose_trailer_differs_is_replaced_by_the_staged_file`"
 in_review = "#96: the tail is read twice before it is judged torn"
 
 [[row]]
@@ -1167,6 +1167,17 @@ at_risk = "Three things go unseen. A file put over with the same length and othe
 recovery = "Operator: stop the other writer, then `lsr trust-local` if this database is the right one (the boot drops the staged files from the replaced key on and snapshots above the replica), or `lsr restore` if the replica is"
 detected_by = "core::`second_writer::a_running_engine_stops_when_another_writer_puts_over_its_file`, core::`second_writer::a_whole_listing_sees_a_file_put_over_too`, core::`second_writer::a_running_engine_stops_when_another_writer_puts_over_its_compaction_output`, core::`a_replica_object_of_another_size_than_was_sent_is_another_writers`, sim::`go_puts_over_an_uploaded_file`, sim::`go_puts_another_state_under_an_id_this_engine_wrote`; plant::`replaced-own-file-unseen`, plant::`compaction-takes-a-replaced-input`"
 notes = "The swarm draws a Go-shaped writer that puts over ids this engine wrote, at another length and at the same one, and merges both writers' files; each whole listing of a running engine that saw it start must stop for a file it can tell apart, and restores inside the range its files taint are judged by content (`docs/decisions/D322.md`). Before, nothing judged a key this engine had written: a Go put over one of its files went on unseen, and the next compaction read the replica's object because its length differed from the token's, so Go's file became part of this engine's level 1. The restore allowance is accepted until benbjohnson/litestream#1665 (Go's compactor keeping tracked checksums) lands, which would let this engine write checksums a restore can check (`docs/decisions/D321.md`, `docs/decisions/D002.md`)"
+
+[[row]]
+table = "Upload"
+id = "UP-25"
+circumstance = "A level-0 put whose answer was lost lands after the process stopped, the next start staged other changes under the same id, and retention deleted that newer file: the old put lands under the freed name"
+response = "**Not handled.** The engine does not know the put is still in flight and reuses the id after its drop; the create-only condition refuses the late put only while the newer file stands. Once it lands, the bucket holds the old file at an id below the newest snapshot"
+signal = "none"
+at_risk = "A restore to that transaction id exits 0 with a database that differs from the one the id named. The latest restore, and restores to points the late file does not cover, are sound. Seen only in the simulator (nightly seed 0x0000126d6ded42c2)"
+recovery = "None: the file stays until retention deletes it again"
+detected_by = "sim::`late::a_late_put_after_retention_brings_back_an_older_file_at_a_reused_id`"
+notes = "The cited test asserts the failure, and fails once it is gone. Listed in `docs/limitations.md` beside the late delete (D388). The proposed fix (never reuse an id whose put is in doubt: record the highest dropped id in the takeover record and bridge the gap with the boot snapshot) is an owner decision"
 
 [[row]]
 table = "Maintenance and retention"

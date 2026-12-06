@@ -518,7 +518,13 @@ async fn judge_tail<L: Role, S: Role>(
             .await
             .map(|()| TailVerdict::Sound);
     };
-    if size == staged.size && same_bytes(staging, remote, &key).await? {
+    // Equal ends at the listed size are the same file (D405): the body is not read, so a
+    // snapshot at the tip costs a restart a few hundred bytes, not the database. One read never
+    // condemns a file, so a difference is read again before the whole-file path.
+    if size == staged.size
+        && (same_ends(staging, remote, &key, size, Length::Listed).await?
+            || same_ends(staging, remote, &key, size, Length::Listed).await?)
+    {
         return Ok(TailVerdict::Sound);
     }
     // One read never condemns a file: a staged copy that fails to verify is
@@ -558,6 +564,56 @@ async fn judge_tail<L: Role, S: Role>(
         },
     )
 }
+
+/// Whether the replica's object is known to be `size` bytes long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Length {
+    /// A listing showed it at that size.
+    Listed,
+    /// Nothing did: the tail is read one byte longer, and must end there.
+    Unlisted,
+}
+
+/// Whether the staged copy of `key` and the replica's object are the same file, judged by their
+/// ends (`docs/decisions/D405.md`): both `size` bytes long, with sound ends
+/// ([`crate::maintain::sound_ends`]) that are equal, header and tail, trailer and whole-file
+/// checksum among them. Copies that differ only in a body damaged behind equal ends pass;
+/// D272 accepts the same for the boot's read-back of every other level.
+///
+/// # Errors
+/// Either store's fault when a read fails.
+async fn same_ends<L: Role, S: Role>(
+    staging: &L,
+    remote: &S,
+    key: &FileKey,
+    size: u64,
+    length: Length,
+) -> Result<bool, Fault> {
+    let Some(ours) = crate::maintain::sound_ends(staging, key, size).await? else {
+        return Ok(false);
+    };
+    let Some(theirs) = crate::maintain::sound_ends(remote, key, size).await? else {
+        return Ok(false);
+    };
+    if ours != theirs {
+        return Ok(false);
+    }
+    if length == Length::Listed {
+        return Ok(true);
+    }
+    // Two bytes asked for from the last one: one comes back when the object ends at `size`.
+    let Some(at) = size.checked_sub(1) else {
+        return Ok(false);
+    };
+    let last = remote
+        .read(key, at, END_PROBE)
+        .await
+        .map_err(|err| S::fault(&err))?;
+    Ok(last.len() == 1)
+}
+
+/// The probe of [`same_ends`] for an unlisted object's end: its last byte and one past it.
+const END_PROBE: ReadLen = ReadLen::or_chunk(2);
 
 /// Streams both copies and compares them chunk by chunk.
 pub(crate) async fn same_bytes<L: Role, S: Role>(
@@ -961,8 +1017,16 @@ async fn taken<L: Role, S: Role>(
         state: UploadState::At(Some(key.range().max())),
         did: Did::AlreadyPut(key),
     };
-    if same_bytes(staging, remote, &key).await.map_err(relist)? {
-        return Ok(Some(already));
+    // Most often this process's own put, whose answer was lost: equal ends say so without
+    // reading a body that may be the whole database (D405). A difference is read again.
+    let size = token.len();
+    for _ in 0..2 {
+        if same_ends(staging, remote, &key, size, Length::Unlisted)
+            .await
+            .map_err(relist)?
+        {
+            return Ok(Some(already));
+        }
     }
     // One read never condemns a file: the staged copy must verify on a read
     // of its own before the replica's object is judged against it.

@@ -191,3 +191,60 @@ fn a_snapshot_that_lands_late_keeps_the_time_its_upload_began() {
         panic!("{failure}");
     }
 }
+
+/// A known defect, pinned (`docs/limitations.md`, nightly seed 0x0000126d6ded42c2, shortened):
+/// a put of level-0 file 2 times out and the process shuts down; the next start stages other
+/// changes under id 2, retention deletes that file, and the first put then lands under the
+/// freed name. A restore to transaction 2 returns the old file's database with no error. The
+/// fix waits on the owner; until then this test asserts the failure, and fails once it is gone.
+#[test]
+fn a_late_put_after_retention_brings_back_an_older_file_at_a_reused_id() {
+    use lsr_sim::generate::{Hold, MetaOp, WalOp};
+    let ops = vec![
+        Op::Tick,
+        Op::Tick,
+        Op::Hold {
+            hold: Hold::Wal(WalOp::TearHeader),
+            ticks: 10,
+        },
+        Op::Tick,
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::Tick,
+        commit(),
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Shutdown,
+        Op::LandLate(0),
+    ];
+    let opts = Opts {
+        drawn: true,
+        overlap: true,
+        error_domain: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        latency_tail: true,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        truncate_pages: std::num::NonZeroU32::new(7),
+        slice_bytes: std::num::NonZeroU64::new(1024),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(
+                vec![2858, 8574, 34296],
+                102_888,
+                118_275,
+                Some(20147),
+                2441,
+            )
+            .expect("a drawn ladder"),
+        ),
+        permanent: vec![lsr_sim::run::Condition::RequestsFail(83)],
+        restore_polls: 1,
+        ..Opts::default()
+    };
+    let failure = run_ops(Seed::new(0x0000_126d_6ded_42c2), &ops, &opts)
+        .err()
+        .map(|failure| failure.to_string())
+        .unwrap_or_default();
+    assert!(
+        failure.contains("restoring Txid(Txid(0000000000000002)) differs from commit 2"),
+        "the defect is gone or changed: update docs/limitations.md and this test: {failure}"
+    );
+}

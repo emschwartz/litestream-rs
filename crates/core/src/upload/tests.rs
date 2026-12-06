@@ -1586,17 +1586,19 @@ fn one_torn_read_of_the_replica_copy_does_not_write_over_it() {
 }
 
 /// The replica's object is the staged file's own bytes, and the compares of the two copies
-/// read it wrong (the first and the second, with its one clean verification between). A
-/// compare that differs proves nothing about the object: only a read of it that verifies
-/// whole can be another writer's file, so the listing confirms the object as this engine's.
+/// read it wrong (both compares of their ends, and the whole compare after the one clean
+/// verification). A compare that differs proves nothing about the object: only a read of it
+/// that verifies whole can be another writer's file, so the listing confirms the object as
+/// this engine's.
 #[test]
 fn compares_that_read_the_replica_copy_wrong_do_not_make_it_another_writers() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     let bytes = stage(&staging, 1);
     put_bytes(&remote.inner, key(1), &bytes);
-    // Whole reads of the replica's copy: the first compare, one verification, the second
-    // compare, and the read that verifies and names the file's checksum.
-    remote.log().flip_whole_reads = vec![1, 3];
+    // Reads of the replica's copy from its start: the header of each compare of the ends, one
+    // verification, the whole compare, and the read that verifies and names the file's
+    // checksum.
+    remote.log().flip_whole_reads = vec![1, 2, 4];
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
     assert_eq!(
@@ -1615,15 +1617,15 @@ fn a_replica_copy_that_never_verifies_on_the_deciding_read_is_a_store_fault() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     let bytes = stage(&staging, 1);
     put_bytes(&remote.inner, key(1), &bytes);
-    remote.log().flip_whole_reads = vec![1, 3, 4];
+    remote.log().flip_whole_reads = vec![1, 2, 4, 5];
     let failed = next(UploadState::Unknown, &staging, &remote, 1).unwrap_err();
     assert_eq!(failed.fault, Fault::StoreTransient);
 }
 
 /// A listed tail whose size matches the staged file is confirmed by one
-/// compare of the two copies: the verify-each-copy path is for copies that
-/// differ, and a matching tail never pays for it (one read of the replica's
-/// copy).
+/// compare of the two copies' ends (`docs/decisions/D405.md`): the replica's
+/// header and its tail, two short reads and never its body. The verify-each-copy
+/// path is for copies that differ, and a matching tail never pays for it.
 #[test]
 fn a_listed_tail_equal_to_the_staged_file_is_confirmed_by_one_compare() {
     let (staging, remote) = (MemStore::new(), Probe::default());
@@ -1631,7 +1633,29 @@ fn a_listed_tail_equal_to_the_staged_file_is_confirmed_by_one_compare() {
     put_bytes(&remote.inner, key(1), &bytes);
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
-    assert_eq!(remote.log().reads, 1);
+    assert_eq!(remote.log().reads, 2);
+}
+
+/// The replica's newest level-0 object is the staged file with its last byte, in the
+/// trailer's checksum, changed: the ends differ, so the boot reads both copies whole, finds
+/// the replica's torn, and puts the staged file over it (D405 leaves this path as it was).
+#[test]
+fn a_listed_tail_whose_trailer_differs_is_replaced_by_the_staged_file() {
+    let (staging, remote) = (MemStore::new(), Probe::default());
+    let bytes = stage(&staging, 1);
+    let mut torn = bytes.clone();
+    if let Some(last) = torn.last_mut() {
+        *last ^= 0xff;
+    }
+    put_bytes(&remote.inner, key(1), &torn);
+    let mut state = UploadState::Unknown;
+    for _ in 0..4 {
+        match next(state, &staging, &remote, 1) {
+            Ok(step) => state = step.state,
+            Err(failed) => state = failed.state,
+        }
+    }
+    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
 }
 
 /// A refusal is the bucket saying this key is taken only when it names this
@@ -1682,6 +1706,44 @@ fn a_put_that_lands_after_the_relist_found_nothing_is_confirmed_not_written_twic
     );
 }
 
+/// The bucket refuses a create-only put because this engine's own earlier put of the same
+/// file landed after its answer was lost. The refusal is confirmed by the two copies' ends and
+/// one read that proves the replica's object ends where the staged file does
+/// (`docs/decisions/D405.md`): three short reads of the replica, never its body, which for a
+/// snapshot is the whole database.
+#[test]
+fn a_refused_put_of_this_engines_own_file_is_confirmed_by_its_ends() {
+    let (staging, remote) = (MemStore::new(), Probe::default());
+    let bytes = stage(&staging, 1);
+    put_bytes(&remote.inner, key(1), &bytes);
+    let step = next(UploadState::At(None), &staging, &remote, 1).unwrap();
+    assert_eq!(step.did, Did::AlreadyPut(key(1)));
+    assert_eq!(remote.log().reads, 3);
+}
+
+/// The same refusal, with the replica's object longer than the staged file and ending in the
+/// same header and tail bytes at the staged file's size: the probe past that size finds more,
+/// so the ends prove nothing and the copies are compared whole.
+#[test]
+fn a_refused_put_over_a_longer_object_is_not_confirmed_by_its_ends() {
+    let (staging, remote) = (MemStore::new(), Probe::default());
+    let bytes = stage(&staging, 1);
+    let mut longer = bytes.clone();
+    longer.extend_from_slice(b"more");
+    put_bytes(&remote.inner, key(1), &longer);
+    let step = next(UploadState::At(None), &staging, &remote, 1);
+    assert!(
+        !matches!(
+            step,
+            Ok(Uploaded {
+                did: Did::AlreadyPut(_),
+                ..
+            })
+        ),
+        "{step:?}"
+    );
+}
+
 mod endless;
 mod parts;
 mod reread;
@@ -1715,8 +1777,8 @@ fn a_rejected_write_over_an_object_that_was_there_deletes_nothing() {
 }
 
 /// The same after a refused upload: the bucket refuses the create-only commit, the key holds
-/// another verifying object, and the staged copy's own verification read (its third read: the
-/// upload and the compare come first) comes back torn. One read never condemns a file, and it
+/// another verifying object, and the staged copy's own verification read (its fourth read from
+/// its start: the upload and the header of each compare of the ends come first) comes back torn. One read never condemns a file, and it
 /// never confirms the replica's object either: the step fails on the staged copy
 /// (`StagedLost`) and the other object is not taken for this engine's.
 #[test]
@@ -1726,7 +1788,7 @@ fn one_torn_read_after_a_refusal_confirms_no_other_object() {
     let theirs = encode_pages(1, 200);
     put_bytes(&remote, key(1), &theirs);
     let witnesses = Witnesses::trust_all(&staging);
-    staging.log().flip_read = Some((key(1), 2));
+    staging.log().flip_read = Some((key(1), 3));
     let failed = next_with(UploadState::At(None), &staging, &remote, 1, &witnesses)
         .expect_err("a torn staged read confirmed the replica's object");
     assert_eq!(failed.fault, Fault::StagedLost);

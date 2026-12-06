@@ -178,3 +178,20 @@ fn a_merge_of_large_replica_files_stays_within_the_tick_bound() {
     let report = run(&ops);
     assert!(report.reach.get("put.level.2") > 0, "{:?}", report.reach);
 }
+
+/// The newest level-0 file on the replica is the first snapshot, the whole database, when the
+/// engine restarts. The boot confirms it against its staged copy by their ends, a header and a
+/// tail of each (`docs/decisions/D405.md`): compared whole, the replica's copy was read in the
+/// boot's one tick, 1.6 MB here against a bound of a slice and one read, and the whole database
+/// at any size on every restart while it stays the newest file.
+#[test]
+fn a_boot_over_a_snapshot_at_the_tip_reads_only_its_ends() {
+    let opts = Opts {
+        first_db_pages: NonZeroU32::new(3_000),
+        slice_bytes: NonZeroU64::new(128),
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(1), &[Op::Settle], &opts) {
+        panic!("{failure}");
+    }
+}

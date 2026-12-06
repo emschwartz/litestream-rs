@@ -158,7 +158,9 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
 /// before it. The restore made when this one began went through a snapshot that ended at 12. The
 /// snapshot was deleted before this restore finished, so it stopped at 9. Both answers fit the
 /// stamps the listing held. The excuse for stamps that run backwards must count the start's
-/// restore too (recorded from nightly simulator seed 0x0000126d6dde0688, shortened).
+/// restore too (recorded from nightly simulator seed 0x0000126d6dde0688, shortened; run at seed
+/// 0x0000126d6dde0712 since the boot compares its newest file by its ends, D405, which moved
+/// the first seed's draws past the excuse).
 #[test]
 fn backwards_stamps_excuse_a_restore_whose_start_went_past_them() {
     use std::io::ErrorKind;
@@ -270,7 +272,7 @@ fn backwards_stamps_excuse_a_restore_whose_start_went_past_them() {
         restore_polls: 3,
         ..Opts::default()
     };
-    let report = run_ops(Seed::new(0x0000126d6dde0688), &ops, &opts)
+    let report = run_ops(Seed::new(0x0000126d6dde0712), &ops, &opts)
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert!(report.reach.get("restore.during.backwards_stamps") > 0);
 }

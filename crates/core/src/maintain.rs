@@ -98,6 +98,7 @@
 //! [`DeleteJob`], built by retention.
 
 mod audit;
+pub(crate) use audit::sound_ends;
 mod config;
 mod retain;
 mod short;

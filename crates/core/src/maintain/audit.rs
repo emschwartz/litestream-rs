@@ -5,9 +5,9 @@
 //! is deleted at once, and remembered as distrusted when that delete fails
 //! (`state`). Neither survives the process: a crash between the publish and
 //! the delete leaves an object the listing shows as cover, that no restore can
-//! decode. Level 0 has its own read-back in the uploader (`judge_tail`, which decodes the whole
-//! file where this reads only the head and the tail); this is the same check for every level
-//! above it.
+//! decode. Level 0 has its own read-back in the uploader (`judge_tail`, which compares the same
+//! ends of the replica's newest level-0 file with its staged copy, `docs/decisions/D405.md`);
+//! this is the same check for every level above it.
 //!
 //! The actor owes it again after a store refused an output or a snapshot against
 //! its checksum (`docs/decisions/D280.md`): that refusal deletes nothing, since the
@@ -47,7 +47,7 @@
 
 use std::collections::BTreeMap;
 
-use lsr_ltx::{TRAILER_LEN, Trailer, Txid};
+use lsr_ltx::{Header, TRAILER_LEN, Trailer, Txid};
 
 use crate::fault::Fault;
 use crate::fault::role::Role;
@@ -145,37 +145,53 @@ pub(crate) async fn read_back<R: Role>(
 /// # Errors
 /// The replica's fault when a read fails.
 async fn ends_sound<R: Role>(remote: &R, info: &FileInfo) -> Result<bool, Fault> {
-    let Some(header) = read_header(remote, &info.key, R::fault)
+    Ok(sound_ends(remote, &info.key, info.size).await?.is_some())
+}
+
+/// The ends of `key`'s object in `store`, when it is `size` bytes long and its ends are sound
+/// as [`ends_sound`] judges them: its header, and its last bytes as read, which hold the page
+/// index terminator, the index size and the trailer with the whole file's checksum. Two
+/// copies of a file of one size with equal ends are the same file but for a body damaged
+/// behind them (`docs/decisions/D272.md`, `docs/decisions/D405.md`).
+///
+/// # Errors
+/// The store's fault when a read fails.
+pub(crate) async fn sound_ends<R: Role>(
+    store: &R,
+    key: &FileKey,
+    size: u64,
+) -> Result<Option<(Header, Vec<u8>)>, Fault> {
+    let Some(header) = read_header(store, key, R::fault)
         .await?
-        .filter(|header| header.txids() == info.key.range())
+        .filter(|header| header.txids() == key.range())
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some(at) = info
-        .size
+    let Some(at) = size
         .checked_sub(TAIL.get())
         .filter(|at| *at >= HEADER_READ.get())
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    let tail = remote
-        .read(&info.key, at, TAIL)
+    let tail = store
+        .read(key, at, TAIL)
         .await
         .map_err(|err| R::fault(&err))?;
     let Some((terminator, rest)) = tail.split_first() else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some((size, trailer)) = rest.split_first_chunk::<8>() else {
-        return Ok(false);
+    let Some((index, trailer)) = rest.split_first_chunk::<8>() else {
+        return Ok(None);
     };
     let Ok(trailer) = <&[u8; TRAILER_LEN]>::try_from(trailer) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let index = u64::from_be_bytes(*size);
+    let index = u64::from_be_bytes(*index);
     let fits = index
         .checked_add(HEADER_READ.get())
         .is_some_and(|end| end <= at.saturating_add(1));
-    Ok(*terminator == 0 && index > 0 && fits && Trailer::decode(trailer, &header).is_ok())
+    let sound = *terminator == 0 && index > 0 && fits && Trailer::decode(trailer, &header).is_ok();
+    Ok(sound.then_some((header, tail)))
 }
 
 #[cfg(test)]
