@@ -1046,3 +1046,47 @@ fn a_commit_after_the_engines_own_bump_frame_is_lag() {
     let seen = drive(&mut rig, &mut actor, T0 + 62_000, T0 + 62_000 + 2 * BOUND);
     assert!(first_trip(&seen).is_some(), "{seen:?}");
 }
+
+/// An operator's snapshot staged under a wal-index reset ahead of the WAL header, where the
+/// position is the one the snapshot before it left under the same reset, holds no commit that
+/// snapshot did not: a commit after a reset writes a new header, so the same header and offset
+/// say none came. The step ends unproven (`crate::sync::StepEnd::Unproven`), not through, and it
+/// is still quiet: dated by its stamp, a long pause with the replica down tripped over a replica
+/// that held every commit (nightly seed 0x126d6ded44c6).
+#[test]
+fn an_operator_snapshot_under_the_same_reset_index_is_not_lag() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(go_like());
+    rig.settle(&mut actor, T0);
+    // Committed and backfilled before the reset: the generation's snapshot takes it in.
+    rig.commit(2);
+    let salts = rig.wal.salts();
+    let next = Salts {
+        salt1: salts.salt1.wrapping_add(1),
+        salt2: 77,
+    };
+    rig.wal.script_committed(Some(
+        CommittedRead::new(lsr_wal::CommittedEnd::new(0, next, PS), 0, rig.wal.epoch()).unwrap(),
+    ));
+    rig.settle(&mut actor, T0 + 10);
+    assert_eq!(
+        actor.replicated(),
+        actor.staged(),
+        "the generation's snapshot landed"
+    );
+    assert_eq!(actor.unreplicated_since(), None);
+    remote_down(&rig, 10_000);
+    let landed = actor.staged();
+    actor.request_snapshot();
+    let mut ticks = Vec::new();
+    while actor.staged() == landed && ticks.len() < 10 {
+        ticks.push(rig.tick(&mut actor, T0 + 1_000));
+    }
+    assert!(
+        actor.staged() > actor.replicated(),
+        "the snapshot is staged, not uploaded: {ticks:?}"
+    );
+    assert_eq!(actor.unreplicated_since(), None);
+    let seen = drive(&mut rig, &mut actor, T0 + 1_000, T0 + 2 * BOUND);
+    assert_eq!(first_trip(&seen), None, "{seen:?}");
+}

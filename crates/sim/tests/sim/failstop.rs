@@ -800,3 +800,60 @@ fn a_trip_on_a_snapshot_for_a_rewind_stands_until_it_is_confirmed() {
         "no age trip was judged on the rewind's snapshot"
     );
 }
+
+/// An operator's snapshot staged under a wal-index reset ahead of the WAL header, at the
+/// position the boot's snapshot left under the same reset, holds no commit: a pause past the
+/// bound before it lands, with the next commit's tick failing, trips nothing (nightly seed
+/// 0x126d6ded44c6; `lsr_core` test `an_operator_snapshot_under_the_same_reset_index_is_not_lag`).
+#[test]
+fn an_operator_snapshot_under_a_reset_index_is_no_lag_across_a_long_pause() {
+    use lsr_core::{SourceError, SourceOp};
+    use lsr_sim::CrashKind;
+    use lsr_sim::generate::{EnvFault, WalOp};
+    let ops = [
+        Op::Vacuum { page_size: None },
+        Op::EnvFault(EnvFault::Source(SourceOp::BumpSeq, SourceError::Busy)),
+        Op::Shrink { pages: 0 },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 0,
+        },
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::Crash(CrashKind::Power),
+        Op::SecondWriter { ticks: 3 },
+        Op::RequestSnapshot,
+        Op::Pause {
+            read: 4,
+            millis: 637_897,
+        },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 6,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        overlap: true,
+        error_domain: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        latency_tail: true,
+        clock_law: ClockLaw::EachRead,
+        slice_bytes: std::num::NonZeroU64::new(1024),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![4859], 14577, 15389, Some(28580), 1057)
+                .expect("a drawn ladder"),
+        ),
+        permanent: vec![lsr_sim::run::Condition::ReadersHeld],
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(0x0000_126d_6ded_44c6), &ops, &opts) {
+        panic!("{failure}");
+    }
+}

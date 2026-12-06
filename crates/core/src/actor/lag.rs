@@ -220,16 +220,19 @@ impl Actor {
     /// Whether a snapshot step ended where the WAL held nothing past the synced position: the
     /// same generation and offset. A commit made since the last tick is in the snapshot, and
     /// then the snapshot is lag; so is one over a new generation, which the engine sees only
-    /// once it holds a commit.
+    /// once it holds a commit. A step under a wal-index reset ahead of the WAL header ends
+    /// unproven, in the header's generation: at the same header and offset as the position
+    /// it is just as quiet, since the first commit after a reset writes a new header.
     fn ended_where_synced(&self, end: &StepEnd) -> bool {
-        let StepEnd::Through(reached) = end else {
-            return false;
+        let reached = match end {
+            StepEnd::Through(reached) => reached.position(),
+            StepEnd::Unproven(position) => position,
+            StepEnd::Limited(_) => return false,
         };
         let at = |position: &crate::position::Position| {
             (position.cursor().salts(), position.synced().offset())
         };
-        self.position()
-            .is_some_and(|was| at(&was) == at(reached.position()))
+        self.position().is_some_and(|was| at(&was) == at(reached))
     }
 
     /// Whether a snapshot step with no synced position before it ended where the WAL ended when
