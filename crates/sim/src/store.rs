@@ -32,7 +32,7 @@ use lsr_core::{
     StoreError, StoreOp, Upload,
 };
 use lsr_core::{Clock, CreatedAt, FakeClock};
-use lsr_ltx::{HEADER_LEN, Header, Timestamp, TxidRange, WalOrigin};
+use lsr_ltx::{HEADER_LEN, Header, Timestamp, Txid, TxidRange, WalOrigin};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // No guarded section panics, so poison carries no half-written state.
@@ -1258,6 +1258,9 @@ struct TapState {
     // When each upload began whose commit failed and did not land, by key and digest: a request
     // that lands late is stamped by when its upload began, not by when it lands.
     unlanded: BTreeMap<(FileKey, u64), Timestamp>,
+    // The newest transaction of each level-0 upload begun, in order, noted before the store
+    // answers: a put whose answer is lost may still hold its id on the replica.
+    begun_level_zero: Vec<Txid>,
 }
 
 impl std::fmt::Debug for TapState {
@@ -1336,6 +1339,22 @@ impl RecorderLog {
     #[must_use]
     pub fn counts(&self) -> RecorderCounts {
         lock(&self.state).counts
+    }
+
+    /// How many level-0 uploads have begun: a reading for [`Self::newest_level_zero_begun`].
+    #[must_use]
+    pub fn level_zero_begun(&self) -> usize {
+        lock(&self.state).begun_level_zero.len()
+    }
+
+    /// The newest transaction of a level-0 upload begun after `from` (a
+    /// [`Self::level_zero_begun`] reading), whether or not the store took it.
+    #[must_use]
+    pub fn newest_level_zero_begun(&self, from: usize) -> Option<Txid> {
+        lock(&self.state)
+            .begun_level_zero
+            .get(from..)
+            .and_then(|begun| begun.iter().max().copied())
     }
 
     /// The id the next upload to begin takes: every upload begun after this reading has one at
@@ -1552,6 +1571,9 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         self.log.with(|s| {
             bump(&mut s.counts.begins);
             begun = s.times().0;
+            if key.level() == Level::ZERO {
+                s.begun_level_zero.push(key.range().max());
+            }
         });
 
         let inner = self

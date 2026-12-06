@@ -805,9 +805,10 @@ pub(crate) struct Sending {
     waits: bool,
 }
 
-/// The upload task's file part-way sent, if any: at most one, kept between steps.
+/// The upload task's file part-way sent, if any: at most one, kept between steps; and the
+/// newest transaction a commit was sent for, which only grows.
 #[derive(Debug, Default)]
-pub(crate) struct InFlight(Option<Box<Sending>>);
+pub(crate) struct InFlight(Option<Box<Sending>>, Option<Txid>);
 
 /// The upload task's word that no send in flight is reading the staged files a caller is
 /// about to delete. Only an [`InFlight`] gives it, and no send starts while it is held.
@@ -815,6 +816,16 @@ pub(crate) struct InFlight(Option<Box<Sending>>);
 pub(crate) struct Unsent<'a>(PhantomData<&'a mut InFlight>);
 
 impl InFlight {
+    /// The newest level-0 transaction whose upload this engine asked the store to commit,
+    /// whatever it answered. A put that fails before its commit published nothing
+    /// (`PutError::Before`: a staged file read wrong, a refused begin). Past this id and what
+    /// a listing or a commit confirmed, only puts whose answer was lost can be this engine's
+    /// on the replica, since a boot's listing showed everything earlier processes put; so a
+    /// takeover record before a running drop vouches for no id past it.
+    pub(crate) const fn committed(&self) -> Option<Txid> {
+        self.1
+    }
+
     /// How many bytes of the file in flight were read and handed to the replica.
     pub(crate) fn sent(&self) -> Option<u64> {
         self.0.as_ref().map(|sending| sending.offset)
@@ -886,7 +897,10 @@ async fn put_step<L: Role, S: Role>(
             in_flight.0 = Some(sending);
             return Ok(None);
         }
-        Ok(Reached::End) => sending.commit::<L, S>().await,
+        Ok(Reached::End) => {
+            in_flight.1 = in_flight.1.max(Some(token.key().range().max()));
+            sending.commit::<L, S>().await
+        }
         Err(err) => {
             abort(sending.open.take()).await;
             Err(err)

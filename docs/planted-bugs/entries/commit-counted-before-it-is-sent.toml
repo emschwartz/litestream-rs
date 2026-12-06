@@ -1,0 +1,11 @@
+# The upload counts a put as sent when it starts reading the staged file, before its commit: a
+# staged copy that reads wrong then leaves an id the engine never sent counted as its own, a
+# running drop vouches for it, and another writer's file there passes the listing as the
+# engine's own upload.
+name = "commit-counted-before-it-is-sent"
+fix = "claude/exciting-gauss-ovy1f2"
+package = "lsr-core"
+tests = [
+    "vouch::a_running_drop_vouches_for_no_id_whose_put_failed_before_its_commit",
+]
+unaided_miss = "Needs a put whose staged copy reads wrong twice before its commit, a running drop, and another writer at that id before the next listing, all in one history: not found in 300 seeds from base 1,000,001; the nightly rotating set found the same defect in 7 of 5,680 seeds."

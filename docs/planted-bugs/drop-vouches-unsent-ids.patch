@@ -1,7 +1,8 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2539,8 +2539,7 @@ impl Actor {
-         let sent = self.engine.upload.confirmed().max(self.engine.attempted);
+@@ -2561,8 +2561,7 @@
+             .max(self.engine.in_flight.committed());
          let vouched = self
              .staged()
 -            .map(|staged| cap.map_or(staged, |cap| staged.min(cap)))

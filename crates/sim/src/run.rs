@@ -396,6 +396,9 @@ struct Runner {
     go_rng: SeededEntropy,
     // What the running engine was told it put, for what another writer's put over it owes.
     engine_known: crate::go_writer::EngineKnown,
+    // The replica recorder's count of level-0 uploads begun when the running process started:
+    // the puts it sent are those after (`Runner::go_owed`).
+    level_zero_begun_at_boot: usize,
     // The running engine was up when the other writer started, and has not booted since: each
     // of its whole listings owes the stop (`Runner::judge_go_owed`).
     go_watch: bool,
@@ -665,6 +668,7 @@ impl Runner {
             rng: SeededEntropy::new(seed.stream(11)),
             go_rng: SeededEntropy::new(seed.stream(27)),
             engine_known: crate::go_writer::EngineKnown::default(),
+            level_zero_begun_at_boot: 0,
             go_watch: false,
             denials_seen: (0, 0, 0),
             rereads_judged: SecondReads::default(),
@@ -773,6 +777,7 @@ impl Runner {
         // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
         self.denial_in_flight.clear();
         self.engine_known.forget();
+        self.level_zero_begun_at_boot = self.w.remote_recorder.level_zero_begun();
         self.go_watch = false;
         self.barrier.process_died();
         self.fail_stop.started();
@@ -2471,16 +2476,23 @@ impl Runner {
     }
 
     /// A file the other writer put that a listing in this tick showed (`shown`) and must have
-    /// stopped the running engine for: one standing as it was put, either past everything the engine staged
-    /// or confirmed (no writer identity tells it from the engine's own at an id the engine
-    /// already holds), or over a key the engine remembers putting at another length.
+    /// stopped the running engine for: one standing as it was put, either past everything the
+    /// engine staged, confirmed or sent a put for (no writer identity tells it from the engine's
+    /// own at an id the engine already holds, and a put whose answer was lost may hold its id on
+    /// the replica after a drop has emptied staging below it: docs/decisions/D400.md), or over a
+    /// key the engine remembers putting at another length. What this process sent is read at
+    /// the store, below the engine.
     fn go_owed(
         &self,
         shown: &[(lsr_core::FileKey, u64)],
     ) -> Result<Option<lsr_core::FileKey>, Violation> {
         let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
             .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
-        let ours = self.actor.staged().max(self.actor.replicated());
+        let sent = self
+            .w
+            .remote_recorder
+            .newest_level_zero_begun(self.level_zero_begun_at_boot);
+        let ours = self.actor.staged().max(self.actor.replicated()).max(sent);
         Ok(held.files().iter().find_map(|info| {
             if !self.w.go.stands(&info.key, info.size) || !shown.contains(&(info.key, info.size)) {
                 return None;

@@ -542,11 +542,6 @@ pub(super) struct Engine {
     pub(super) synced_at: Option<Timestamp>,
     /// When the sync step this tick held back may run: the tick's wake.
     pub(super) sync_due: Option<Timestamp>,
-    /// The newest level-0 transaction this engine sent a put for. Past what a listing or a
-    /// commit confirmed, only its own puts whose answer was lost can be on the replica: a
-    /// boot's listing showed everything earlier processes put. So a takeover record before
-    /// a running drop vouches for no id past this one.
-    pub(super) attempted: Option<Txid>,
     /// Ticks in a row that ended in the WAL step since the upload step last ran; at
     /// [`super::state::FAIR_SHARE`] the upload step runs first. An app that commits before
     /// every tick keeps the WAL step busy on each one, and the upload step that follows it
@@ -639,7 +634,6 @@ impl Engine {
             known: Known::default(),
             synced_at: None,
             sync_due: None,
-            attempted: None,
             syncs_ahead: 0,
             slices_ahead: 0,
             sliced: None,

@@ -1,9 +1,9 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -849,7 +849,7 @@
+@@ -902,7 +902,7 @@
+             sending.commit::<L, S>().await
          }
-         Ok(Reached::End) => sending.commit::<L, S>().await,
          Err(err) => {
 -            abort(sending.open.take()).await;
 +            in_flight.0 = Some(sending);

@@ -1,0 +1,11 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -891,6 +891,7 @@
+     (in_flight, budget): (&mut InFlight, &mut u64),
+ ) -> Result<Option<Uploaded>, UploadFailed> {
+     let token = sending.token;
++    in_flight.1 = in_flight.1.max(Some(token.key().range().max()));
+     let outcome = match sending.advance(staging, remote, budget).await {
+         Ok(stopped @ (Reached::Budget | Reached::Full)) => {
+             sending.waits = matches!(stopped, Reached::Full);

@@ -1,8 +1,7 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 935cb39ce..2870f1c48 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -310,9 +310,12 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
+@@ -312,9 +312,12 @@
              state,
              did: Did::Nothing,
          })),
@@ -10,7 +9,7 @@ index 935cb39ce..2870f1c48 100644
 -            .await
 -            .map(|(listed, _, _)| Some(listed)),
 +        (UploadPlan::List, _) => {
-+            in_flight.1 = matches!(state, UploadState::ListFirst { .. });
++            in_flight.2 = matches!(state, UploadState::ListFirst { .. });
 +            list_step(state, staging, remote, newest_staged, vouched)
 +                .await
 +                .map(|(listed, _, _)| Some(listed))
@@ -18,20 +17,20 @@ index 935cb39ce..2870f1c48 100644
          (UploadPlan::Upload(_), Some(sending)) => {
              let stores = (staging, remote);
              put_step(state, stores, sending, newest_staged, (in_flight, budget)).await
-@@ -768,7 +771,7 @@ pub(crate) struct Sending {
- 
- /// The upload task's file part-way sent, if any: at most one, kept between steps.
+@@ -808,7 +811,7 @@
+ /// The upload task's file part-way sent, if any: at most one, kept between steps; and the
+ /// newest transaction a commit was sent for, which only grows.
  #[derive(Debug, Default)]
--pub(crate) struct InFlight(Option<Box<Sending>>);
-+pub(crate) struct InFlight(Option<Box<Sending>>, bool);
+-pub(crate) struct InFlight(Option<Box<Sending>>, Option<Txid>);
++pub(crate) struct InFlight(Option<Box<Sending>>, Option<Txid>, bool);
  
  /// The upload task's word that no send in flight is reading the staged files a caller is
  /// about to delete. Only an [`InFlight`] gives it, and no send starts while it is held.
-@@ -840,6 +843,10 @@ async fn put_step<L: Role, S: Role>(
+@@ -890,6 +893,10 @@
      newest_staged: Option<Txid>,
      (in_flight, budget): (&mut InFlight, &mut u64),
  ) -> Result<Option<Uploaded>, UploadFailed> {
-+    if in_flight.1 && sending.offset > 0 {
++    if in_flight.2 && sending.offset > 0 {
 +        abort(sending.open.take()).await;
 +        return Err(fail(list_first(state), Fault::StoreTransient));
 +    }

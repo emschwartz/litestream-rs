@@ -536,10 +536,11 @@ fn maintenance_before_the_snapshot_takes_an_id_a_running_drop_vouched_for_as_its
     );
 }
 
-/// Uploads fail, so the engine stages 4, 5 and 6 but sends a put for 4 only. Then staging is
-/// wiped, and another writer puts its own file at 5. The drop vouches only for ids the engine
-/// sent a put for (4), as its takeover record does, so the file at 5 is another writer's: the
-/// engine stops before any listing confirms it or any compaction takes it as input.
+/// The replica refuses every begin, so the engine stages 4, 5 and 6 but sends no put past 3.
+/// Then staging is wiped, and another writer puts its own file at 5. The drop vouches only for
+/// ids the engine sent a put's commit for, as its takeover record does, so the file at 5 is
+/// another writer's: the engine stops before any listing confirms it or any compaction takes it
+/// as input.
 #[test]
 fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
     let mut rig = Rig::new();
@@ -569,7 +570,7 @@ fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
         }
     }
     assert_eq!(actor.staged(), Some(tx(6)));
-    assert_eq!(actor.engine.attempted, Some(tx(4)));
+    assert_eq!(actor.engine.in_flight.committed(), Some(tx(3)));
     let staged: Vec<FileKey> = Rig::files(&rig.staging, Level::ZERO)
         .iter()
         .map(|f| f.key)
@@ -588,7 +589,72 @@ fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
             Some(Event::Maintained {
                 event: MaintainedEvent::Compacted(_),
                 ..
-            }) | Some(Event::Uploaded(_))
+            }) | Some(Event::Uploaded(Did::Listed { .. }))
+        )),
+        "{seen:?}"
+    );
+}
+
+/// The replica refuses the first begin of 4, so 4 stays staged. Then its staged copy reads
+/// wrong, so no put of 4 reaches its commit, and the engine drops it, while another writer
+/// puts its own file at 4. A put that fails before its commit published nothing, so the drop
+/// vouches only through 3 and the file at 4 is another writer's: the engine stops, and never
+/// takes it as its own.
+#[test]
+fn a_running_drop_vouches_for_no_id_whose_put_failed_before_its_commit() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(super::go_like());
+    rig.settle(&mut actor, T0);
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
+    rig.remote.inner.inject_failure(
+        StoreOp::Upload,
+        StoreError::Transient {
+            op: StoreOp::Upload,
+            kind: ErrorKind::ConnectionReset,
+        },
+    );
+    rig.commit(4);
+    let mut now = T0 + 2;
+    let refused = (0..10).any(|_| {
+        let tick = rig.tick(&mut actor, now);
+        if let Tick::Ran {
+            next: Next::At(at), ..
+        } = &tick
+        {
+            now = now.max(at.unix_millis());
+        }
+        matches!(
+            event(&tick),
+            Some(Event::Retrying {
+                fault: Fault::StoreTransient,
+                ..
+            })
+        )
+    });
+    assert!(refused, "the begin of 4 was refused");
+    assert_eq!(actor.staged(), Some(tx(4)));
+    assert_eq!(actor.replicated(), Some(tx(3)));
+    super::tear(&rig, 4, super::flipped);
+    super::second_writer::put_foreign(&rig, 4);
+    let seen = rig.follow(&mut actor, now, 400);
+    assert!(
+        seen.iter()
+            .any(|tick| matches!(event(tick), Some(Event::Resnapshot(_)))),
+        "the engine dropped its staged 4: {seen:?}"
+    );
+    let stop = seen
+        .iter()
+        .position(|tick| *tick == Tick::Stopped(StopCause::OtherWriter));
+    assert!(stop.is_some(), "{seen:?}");
+    let before = &seen[..stop.unwrap_or(0)];
+    assert!(
+        !before.iter().any(|tick| matches!(
+            event(tick),
+            Some(Event::Maintained {
+                event: MaintainedEvent::Compacted(_),
+                ..
+            }) | Some(Event::Uploaded(Did::Listed { .. }))
         )),
         "{seen:?}"
     );
@@ -957,6 +1023,9 @@ fn a_power_loss_boot_over_puts_the_record_covers_does_not_stop() {
     assert_eq!(next.refused_through(), None);
 }
 
+/// The replica refuses every begin, so 4, 5 and 6 stay staged and no put past 3 reaches its
+/// commit. The takeover record the drop of 4 asks for reaches 3 and no further, so another
+/// writer's file at 5 stops the next boot.
 #[test]
 fn a_takeover_before_a_running_drop_reaches_no_further_than_the_puts_it_sent() {
     let (mut rig, mut actor) = caught_up();
@@ -985,7 +1054,7 @@ fn a_takeover_before_a_running_drop_reaches_no_further_than_the_puts_it_sent() {
         )
     });
     assert!(dropped, "{seen:?}");
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(4)));
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(3)));
     let probe = FileKey::new(Level::ZERO, TxidRange::single(tx(99)));
     let begin = || {
         block_on(

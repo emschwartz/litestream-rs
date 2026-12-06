@@ -1373,14 +1373,6 @@ impl Actor {
         true
     }
 
-    /// Notes the put `plan` is about to send: its id may reach the replica though its answer
-    /// is lost, so a takeover record before a running drop may vouch for it.
-    fn note_attempt(&mut self, plan: UploadPlan) {
-        if let UploadPlan::Upload(key) = plan {
-            self.engine.attempted = self.engine.attempted.max(Some(key.range().max()));
-        }
-    }
-
     /// The takeover a running task needs before it deletes staged files the
     /// replica may hold: through the staged position, or `cap` if that is
     /// lower, unless one held already covers it or the configuration checks
@@ -1395,7 +1387,11 @@ impl Actor {
             return None;
         }
         let staged = self.staged()?;
-        let reach = self.engine.upload.confirmed().max(self.engine.attempted)?;
+        let reach = self
+            .engine
+            .upload
+            .confirmed()
+            .max(self.engine.in_flight.committed())?;
         let through = cap.map_or(staged, |cap| staged.min(cap)).min(reach);
         if self.kept.takeover.is_some_and(|held| held.covers(through)) {
             return None;
@@ -2356,7 +2352,6 @@ impl Actor {
         let mut budget = self.kept.cfg.upload.bytes_per_tick.get();
         for _ in 0..limit {
             let plan = plan_upload(&self.engine.upload, self.staged());
-            self.note_attempt(plan);
             let bound = self.upload_bound(plan);
             let with = (&self.engine.witnesses, self.guard());
             let uploaded = upload_step(
@@ -2559,7 +2554,11 @@ impl Actor {
         // those files unconfirmed, and they stay this engine's own. An id past
         // every put this engine sent and every confirmed one cannot hold its own
         // upload, so a file there is another writer's.
-        let sent = self.engine.upload.confirmed().max(self.engine.attempted);
+        let sent = self
+            .engine
+            .upload
+            .confirmed()
+            .max(self.engine.in_flight.committed());
         let vouched = self
             .staged()
             .map(|staged| cap.map_or(staged, |cap| staged.min(cap)))
