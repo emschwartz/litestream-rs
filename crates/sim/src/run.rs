@@ -3924,6 +3924,7 @@ pub fn run_ops(seed: Seed, ops: &[Op], opts: &Opts) -> Result<RunReport, Failure
     })?;
     runner.tally_stores();
     runner.tally_parts();
+    crate::marks::tally_depth(&mut runner.report.reach, &runner.w.remote_recorder.events());
     runner.w.history.tally(&mut runner.report.reach);
     runner.w.restores.tally(&mut runner.report.reach);
     runner.w.taint.tally(&mut runner.report.reach);

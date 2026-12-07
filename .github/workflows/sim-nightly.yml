@@ -82,7 +82,8 @@ jobs:
   # The large profile (docs/decisions/D277.md): 5,000-step histories with larger transactions, in
   # four shards that run disjoint seeds from the upper half of the night's range. Each shard
   # uploads its own reach; the marks are gated by the job above, not here, since a shard runs
-  # tens of seeds.
+  # tens of seeds. The depth only a long history reaches is gated by long-reach below, over the
+  # four shards summed (docs/decisions/D420.md).
   long:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -114,6 +115,22 @@ jobs:
           name: sim-failed-long-${{ strategy.job-index }}
           path: target/sim-failed.txt
           if-no-files-found: ignore
+
+  # The long tier's reach gate (docs/decisions/D420.md): the four shards' reach summed, each deep
+  # situation required at least once. Not per shard, where a few seeds miss one by chance. Runs
+  # after a failing shard too, whose reach was uploaded all the same.
+  long-reach:
+    needs: long
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: sim-reach-long-*
+          path: long-reach
+      - run: python3 scripts/long-reach-gate.py long-reach
 
   # Each failing seed of the soak and the large profile, replayed on the previous scheduled run's
   # commit (docs/decisions/D408.md) and labelled in the job summary: "regression" (it passes

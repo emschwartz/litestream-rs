@@ -2,7 +2,7 @@
 default: check
 
 # The land gate: format, lints, tests. A branch lands only when this is green.
-check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test
+check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test
 
 fmt-check:
     cargo fmt --all -- --check
@@ -119,7 +119,8 @@ sim-pr sha=`git rev-parse HEAD` seeds="1000" $LSR_SIM_SECONDS="1500":
 # The nightly's large-profile set (docs/decisions/D277.md): long histories and larger transactions
 # from the upper half of the night's seeds, one shard of n jobs: `just sim-long <seconds>
 # <YYYYMMDD> <i>/<n>`. Same rules as sim-nightly; a failing seed is printed last with its replay
-# line. The summed reach goes to target/sim-reach-long.json and is not gated.
+# line. The shard's reach goes to target/sim-reach-long.json; a shard is not gated, the nightly's final
+# job sums the shards (`python3 scripts/long-reach-gate.py <dir of the files>`, D420).
 sim-long $LSR_SIM_SECONDS="900" $LSR_SIM_DAY=`date -u +%Y%m%d` $LSR_SIM_SHARD="0/1":
     env -u LSR_SIM_BASE_SEED LSR_SIM_COMMIT="$(git rev-parse HEAD)" LSR_SIM_TREE="$(git rev-parse HEAD:crates/sim)" LSR_SIM_REACH_OUT="${LSR_SIM_REACH_OUT:-$PWD/target/sim-reach-long.json}" cargo nextest run --profile long --cargo-profile sim -p lsr-sim --test sim -E 'test(=soak::long_seeds)' --run-ignored only --no-capture --locked
 
@@ -216,6 +217,10 @@ sim-classify-test:
 # that is found fails.
 planted-bugs-judge-test:
     python3 scripts/test_planted_bugs.py
+
+# The long tier's reach gate can fail: fake shards, no build (docs/decisions/D420.md).
+long-reach-gate-test:
+    python3 scripts/test_long_reach_gate.py
 
 # The planted bugs a pull request against `base` can have stopped catching (its diff touches the
 # entry, its patch, a file the patch edits or a file defining a named test, or the patch no longer

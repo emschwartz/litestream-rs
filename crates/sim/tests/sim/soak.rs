@@ -478,6 +478,10 @@ fn write_reach(
         "stride": span.stride,
         "shard": std::env::var("LSR_SIM_SHARD").unwrap_or_default(),
         "seeds_run": span.ran,
+        "depth": {
+            "required": lsr_sim::marks::DEPTH_KEYS,
+            "min_runs": lsr_sim::marks::DEPTH_MIN_RUNS,
+        },
         "gate": gate.map(|gate| serde_json::json!({
             "passed": gate.passed(),
             "zeros": gate.zeros,

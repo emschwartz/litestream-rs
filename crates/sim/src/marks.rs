@@ -687,6 +687,61 @@ pub fn required_keys() -> Vec<String> {
     keys
 }
 
+/// The txid a history must pass to have lived what only depth reaches: Go's drain bug of
+/// 2026-11 showed past 1000 and nowhere below it (docs/decisions/D420.md).
+pub const DEEP_TXID: u64 = 1_000;
+
+/// The compaction level a deep history reaches (level 9 is the snapshot level).
+pub const DEEP_LEVEL: u8 = 3;
+
+/// Delete calls to the replica that make a history one in which retention ran more than once.
+pub const DEEP_DELETE_CALLS: u64 = 3;
+
+/// Per run, counted once each, the situations only a deep history reaches. The nightly's final
+/// job (`scripts/long-reach-gate.py`) requires each at least once in the long shards' summed
+/// reach, over at least [`DEPTH_MIN_RUNS`] runs (`depth.runs`, every run's own count).
+pub const DEPTH_KEYS: [&str; 4] = [
+    "depth.txid_past_1000",
+    "depth.level_3",
+    "depth.retention_repeated",
+    "depth.multipart",
+];
+
+/// Counts what one finished run's puts and deletes reached in depth, each once.
+pub fn tally_depth(reach: &mut Reach, events: &[crate::RecorderEvent]) {
+    let mut top_txid = 0_u64;
+    let mut top_level = 0_u8;
+    let mut deletes = 0_u64;
+    for event in events {
+        match event {
+            crate::RecorderEvent::Put { key, .. } => {
+                top_txid = top_txid.max(key.range().max().get());
+                // A snapshot is level 9, no deeper compaction than level 3.
+                if key.level().get() < 9 {
+                    top_level = top_level.max(key.level().get());
+                }
+            }
+            crate::RecorderEvent::Delete { .. } => deletes = deletes.saturating_add(1),
+        }
+    }
+    reach.bump("depth.runs");
+    for (key, reached) in [
+        (DEPTH_KEYS[0], top_txid >= DEEP_TXID),
+        (DEPTH_KEYS[1], top_level >= DEEP_LEVEL),
+        (DEPTH_KEYS[2], deletes >= DEEP_DELETE_CALLS),
+        (DEPTH_KEYS[3], reach.get("parts.landed") > 0),
+    ] {
+        if reached {
+            reach.bump(key);
+        }
+    }
+}
+
+/// How many runs the four long shards together must have finished for the deep keys to be
+/// judged: a night with fewer says its runner was too slow, not that depth went unreached
+/// (docs/decisions/D420.md).
+pub const DEPTH_MIN_RUNS: u64 = 40;
+
 /// Judges a soak's summed reach.
 #[must_use]
 pub fn gate(reach: &Reach) -> Gate {
@@ -739,6 +794,66 @@ mod tests {
         let empty = gate(&Reach::default());
         assert!(!empty.passed());
         assert_eq!(empty.zeros.len(), required_keys().len());
+    }
+
+    fn put(level: u8, txid: u64) -> crate::RecorderEvent {
+        let zero = lsr_ltx::Timestamp::from_unix_millis(0);
+        crate::RecorderEvent::Put {
+            key: lsr_core::FileKey::new(
+                lsr_core::Level::new(level).unwrap(),
+                lsr_ltx::TxidRange::single(lsr_ltx::Txid::new(txid).unwrap()),
+            ),
+            mode: lsr_core::WriteMode::New,
+            header: None,
+            origin: None,
+            created_at: zero,
+            size: 0,
+            digest: 0,
+            begun: zero,
+            at: zero,
+            high: zero,
+        }
+    }
+
+    fn delete() -> crate::RecorderEvent {
+        let zero = lsr_ltx::Timestamp::from_unix_millis(0);
+        crate::RecorderEvent::Delete {
+            keys: Vec::new(),
+            at: zero,
+            high: zero,
+        }
+    }
+
+    fn depth_of(events: &[crate::RecorderEvent], parts: u64) -> Vec<&'static str> {
+        let mut reach = Reach::default();
+        reach.add("parts.landed", parts);
+        tally_depth(&mut reach, events);
+        assert_eq!(reach.get("depth.runs"), 1);
+        DEPTH_KEYS
+            .into_iter()
+            .filter(|key| reach.get(key) > 0)
+            .collect()
+    }
+
+    /// A shallow history counts as a run and reaches none of the deep keys; each key is earned
+    /// by its own situation and by nothing near it (a snapshot is not level 3, 999 is not 1000).
+    #[test]
+    fn each_deep_key_is_earned_by_its_own_situation() {
+        let shallow = [
+            put(0, DEEP_TXID - 1),
+            put(9, 5),
+            put(2, 3),
+            delete(),
+            delete(),
+        ];
+        assert!(depth_of(&shallow, 0).is_empty());
+        assert_eq!(depth_of(&[put(0, DEEP_TXID)], 0), ["depth.txid_past_1000"]);
+        assert_eq!(depth_of(&[put(DEEP_LEVEL, 2)], 0), ["depth.level_3"]);
+        assert_eq!(
+            depth_of(&[delete(), delete(), delete()], 0),
+            ["depth.retention_repeated"]
+        );
+        assert_eq!(depth_of(&[], 1), ["depth.multipart"]);
     }
 
     #[test]
