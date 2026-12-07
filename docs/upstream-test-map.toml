@@ -415,12 +415,12 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 
 ["litestream/cmd/litestream/replicate_test.go"]
 "TestReplicateCommand_ParseFlags_EmptyDatabasePath" = { missing = "an empty database path on the command line is refused with a clear error (upstream #1669); a config entry with no path is refused at load, but the two-argument form is untested" }
-"TestReplicateCommand_Run_PathIsDirectory" = { counterpart = "lsr-cli::cli::daemon::a_directory_as_the_database_is_refused_and_fails_the_run" }
-"TestReplicateCommand_Run_PathIsDirectory/CLIPathIsDirectory" = { counterpart = "lsr-cli::cli::daemon::a_directory_as_the_database_is_refused_and_fails_the_run" }
-"TestReplicateCommand_Run_PathIsDirectory/ConfigPathIsDirectory" = { counterpart = "lsr-cli::cli::daemon::a_directory_as_the_database_is_refused_and_fails_the_run" }
+"TestReplicateCommand_Run_PathIsDirectory" = { counterpart = "lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused" }
+"TestReplicateCommand_Run_PathIsDirectory/CLIPathIsDirectory" = { counterpart = "lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused" }
+"TestReplicateCommand_Run_PathIsDirectory/ConfigPathIsDirectory" = { counterpart = "lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused" }
 "TestReplicateCommand_Run_PathIsDirectory/ExistingFile" = { counterpart = "lsr-cli::cli::daemon::one_database_failing_to_start_leaves_the_other_replicating" }
 "TestReplicateCommand_Run_PathIsDirectory/MCPEnabled" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
-"TestReplicateCommand_Run_PathIsDirectory/NonexistentPath" = { counterpart = "lsr-cli::cli::daemon::a_database_created_after_start_is_picked_up" }
+"TestReplicateCommand_Run_PathIsDirectory/NonexistentPath" = { counterpart = "lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused" }
 "TestReplicateCommand_ParseFlags_FlagPositioning" = { counterpart = "lsr-sidecar::flags::tests::flags_come_before_the_positional_arguments" }
 "TestReplicateCommand_ParseFlags_FlagPositioning/ConfigFlagAfterPositionalArgs" = { counterpart = "lsr-sidecar::flags::tests::flags_come_before_the_positional_arguments" }
 "TestReplicateCommand_ParseFlags_FlagPositioning/ExecFlagAfterPositionalArgs" = { counterpart = "lsr-sidecar::flags::tests::flags_come_before_the_positional_arguments" }
