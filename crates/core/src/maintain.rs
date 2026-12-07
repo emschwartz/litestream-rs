@@ -910,6 +910,16 @@ fn delete_first(bad: FileKey) -> Step {
 fn contiguous_run<'a>(files: impl Iterator<Item = &'a FileInfo>) -> Vec<FileInfo> {
     let mut run: Vec<FileInfo> = Vec::new();
     for info in files {
+        // A file that starts where the one before it starts and ends past it holds it: a
+        // bridge over the single-id file a put in doubt left (`docs/decisions/D425.md`). It
+        // takes that file's place, so no run ends at a burned id.
+        if let Some(prev) = run.last_mut()
+            && prev.key.range().min() == info.key.range().min()
+            && prev.key.range().max() < info.key.range().max()
+        {
+            *prev = *info;
+            continue;
+        }
         if run.len() == MAX_INPUTS {
             break;
         }

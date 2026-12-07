@@ -1,9 +1,10 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index 2cb5fbd3a..81231c54f 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -376,7 +376,7 @@
-                 }
-                 TailVerdict::Replace => tail.prev().max(confirmed),
+@@ -404,7 +404,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
+                     .prev()
+                     .max(confirmed),
                  TailVerdict::Diverged => {
 -                    return Ok((diverged(tail), empty, inventory));
 +                    tail.prev().max(confirmed)

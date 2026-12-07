@@ -493,6 +493,9 @@ struct Runner {
     takeover: Option<lsr_core::TakeoverRecord>,
     /// The takeover record saved with [`Runner::saved`].
     saved_takeover: Option<lsr_core::TakeoverRecord>,
+    /// The newest id this process took as its own through a takeover record, the ones a
+    /// bridge burns among them: kept for the process's life, whatever becomes of the record.
+    taken_through: Option<lsr_ltx::Txid>,
     /// Staging was damaged, wiped or put back since the engine last had
     /// staged at least what it confirmed: until then, a boot may find the
     /// replica ahead of staging with no other writer, and refuse.
@@ -728,6 +731,7 @@ impl Runner {
             saved_notes: Vec::new(),
             takeover: None,
             saved_takeover: None,
+            taken_through: None,
             staging_disturbed: false,
             damaged_staged: Vec::new(),
             staged_high: None,
@@ -820,6 +824,7 @@ impl Runner {
         if let Some(record) = self.takeover {
             self.actor.remember_takeover(record);
         }
+        self.taken_through = self.takeover.map(|record| record.txid());
         self.unwatched = true;
         self.degraded = [false; 5];
         self.latest = None;
@@ -1183,6 +1188,7 @@ impl Runner {
         self.note_boot(booting, remote0.lists);
         self.judge_stores()?;
         self.judge_unguarded()?;
+        self.judge_burned_ids()?;
         let crashed = matches!(ended, TickEnd::Crashed { .. });
         self.forcings_mid_tick(hits0, crashed)?;
         self.report.ticks = self.report.ticks.saturating_add(1);
@@ -1288,6 +1294,7 @@ impl Runner {
             return;
         };
         self.report.reach.bump("takeover.wanted");
+        self.taken_through = self.taken_through.max(Some(wanted.txid()));
         let held = self.takeover.filter(|held| held.txid() > wanted.txid());
         self.takeover = Some(held.unwrap_or(wanted));
         self.actor.remember_takeover(wanted);
@@ -2519,7 +2526,8 @@ impl Runner {
     /// own at an id the engine already holds, and a put whose answer was lost may hold its id on
     /// the replica after a drop has emptied staging below it: docs/decisions/D400.md), or over a
     /// key the engine remembers putting at another length. What this process sent is read at
-    /// the store, below the engine.
+    /// the store, below the engine; the ids a bridge burned, from the takeover records this
+    /// process held.
     fn go_owed(
         &self,
         shown: &[(lsr_core::FileKey, u64)],
@@ -2530,7 +2538,16 @@ impl Runner {
             .w
             .remote_recorder
             .newest_level_zero_begun(self.level_zero_begun_at_boot);
-        let ours = self.actor.staged().max(self.actor.replicated()).max(sent);
+        // A bridge's ids are the engine's own from before it is staged, through the takeover
+        // record it asks for: another writer's file at one goes unseen until the cap after the
+        // bridge meets that writer's next id (docs/decisions/D425.md).
+        let burned = self.taken_through;
+        let ours = self
+            .actor
+            .staged()
+            .max(self.actor.replicated())
+            .max(sent)
+            .max(burned);
         Ok(held.files().iter().find_map(|info| {
             if !self.w.go.stands(&info.key, info.size) || !shown.contains(&(info.key, info.size)) {
                 return None;

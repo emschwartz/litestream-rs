@@ -607,6 +607,7 @@ pub fn snapshot_run(pages: u32) -> SnapshotRun {
         after: None,
         prev_timestamp: None,
         cause: lsr_core::SnapshotCause::FirstSync,
+        burn: false,
     };
     let (synced, peak) = peak_of(|| {
         block_on(sync_step(

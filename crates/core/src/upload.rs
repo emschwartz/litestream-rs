@@ -232,16 +232,21 @@ pub struct UploadFailed {
     pub fault: Fault,
 }
 
-/// The next step from a state, given the newest staged transaction. Pure.
+/// The next step from a state, given the newest staged transaction and the pending files'
+/// tokens, which name the file that starts at the next id (one id, or two for a bridge). Pure.
 #[must_use]
-pub(crate) fn plan_upload(state: &UploadState, newest_staged: Option<Txid>) -> UploadPlan {
+pub(crate) fn plan_upload(
+    state: &UploadState,
+    newest_staged: Option<Txid>,
+    witnesses: &Witnesses,
+) -> UploadPlan {
     match state {
         UploadState::Unknown | UploadState::ListFirst { .. } => UploadPlan::List,
         UploadState::At(confirmed) => {
             let next = confirmed.map_or(Some(Txid::MIN), Txid::next);
             match (next, newest_staged) {
                 (Some(next), Some(position)) if next <= position => {
-                    UploadPlan::Upload(FileKey::staged(next))
+                    UploadPlan::Upload(witnesses.starting_at(next).unwrap_or(FileKey::staged(next)))
                 }
                 _ => UploadPlan::Idle,
             }
@@ -301,7 +306,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
     (witnesses, mode): (&Witnesses, WriteMode),
     (in_flight, budget): (&mut InFlight, &mut u64),
 ) -> Result<Option<Uploaded>, UploadFailed> {
-    let plan = plan_upload(&state, newest_staged);
+    let plan = plan_upload(&state, newest_staged, witnesses);
     let token = match plan {
         UploadPlan::Upload(key) => witnesses.get(&key),
         UploadPlan::Idle | UploadPlan::List => None,
@@ -367,8 +372,9 @@ pub(crate) async fn list_step<L: Role, S: Role>(
     }
     let known = match newest {
         Some(tail) if newest > confirmed => {
-            let verdict = match listed_size(&inventory, tail) {
-                Some(size) => judge_tail(staging, remote, tail, size)
+            let listed = listed_tail(&inventory, tail);
+            let verdict = match listed {
+                Some(info) => judge_tail(staging, remote, info.key, info.size)
                     .await
                     .map_err(|fault| fail(state, fault))?,
                 // The newest transaction is in a higher level only: nothing
@@ -391,7 +397,12 @@ pub(crate) async fn list_step<L: Role, S: Role>(
                 TailVerdict::Replace if Some(tail) <= vouched => {
                     return Ok((diverged(tail), empty, inventory));
                 }
-                TailVerdict::Replace => tail.prev().max(confirmed),
+                // The replica stands confirmed below the file that goes over the tail: a bridge's
+                // first id is in it.
+                TailVerdict::Replace | TailVerdict::Bridged => listed
+                    .map_or(tail, |info| info.key.range().min())
+                    .prev()
+                    .max(confirmed),
                 TailVerdict::Diverged => {
                     return Ok((diverged(tail), empty, inventory));
                 }
@@ -437,7 +448,7 @@ pub(crate) async fn staged_replaced<L: Role>(
 ) -> Result<Option<Txid>, Fault> {
     let Some(judged) = inventory
         .newest()
-        .filter(|newest| listed_size(inventory, *newest).is_some())
+        .filter(|newest| listed_tail(inventory, *newest).is_some())
     else {
         return Ok(None);
     };
@@ -446,10 +457,7 @@ pub(crate) async fn staged_replaced<L: Role>(
         .await
         .map_err(|err| inventory_fault::<L>(&err))?;
     let staged = staged.level(Level::ZERO);
-    if !staged
-        .iter()
-        .any(|file| file.key == FileKey::staged(judged))
-    {
+    if !staged.iter().any(|file| file.key.range().max() == judged) {
         return Ok(None);
     }
     let differs = staged.iter().filter(|staged| {
@@ -469,14 +477,15 @@ pub(crate) async fn staged_replaced<L: Role>(
     Ok(None)
 }
 
-/// The size a listing shows for the level-0 file of `txid`, when it shows one.
-fn listed_size(inventory: &Inventory, txid: Txid) -> Option<u64> {
-    let key = FileKey::staged(txid);
+/// The level-0 file a listing shows ending at `txid`, when it shows one: the one that starts
+/// first, a bridge over a single-id file a put in doubt left at its first id.
+pub(crate) fn listed_tail(inventory: &Inventory, txid: Txid) -> Option<FileInfo> {
     inventory
         .level(Level::ZERO)
         .iter()
-        .find(|info| info.key == key)
-        .map(|info| info.size)
+        .filter(|info| info.key.range().max() == txid)
+        .min_by_key(|info| info.key.range().min())
+        .copied()
 }
 
 fn diverged(confirmed: Txid) -> Uploaded {
@@ -497,6 +506,10 @@ enum TailVerdict {
     Replace,
     /// Both copies verify and differ: the replica's object stands.
     Diverged,
+    /// A single-id file at the id a staged bridge starts at: the put that was in doubt when
+    /// the bridge was staged (`docs/decisions/D425.md`). The bridge holds every page and goes
+    /// over it, so it is not confirmed and nothing is judged from it.
+    Bridged,
 }
 
 /// Judges the replica's newest level-0 file against the staged file under
@@ -506,16 +519,24 @@ enum TailVerdict {
 async fn judge_tail<L: Role, S: Role>(
     staging: &L,
     remote: &S,
-    tail: Txid,
+    key: FileKey,
     size: u64,
 ) -> Result<TailVerdict, Fault> {
-    let key = FileKey::staged(tail);
-    let after = tail.prev().map(TxidRange::single);
+    let tail = key.range().max();
+    let after = key.range().min().prev().map(TxidRange::single);
     let limit = PageLimit::ONE;
     let page = staging
         .list(Level::ZERO, after, limit)
         .await
         .map_err(|err| L::fault(&err))?;
+    let bridged = page.files.first().is_some_and(|staged| {
+        key.range().min() == tail
+            && staged.key.range().min() == tail
+            && staged.key.range().max() > tail
+    });
+    if bridged {
+        return Ok(TailVerdict::Bridged);
+    }
     let Some(staged) = page.files.first().filter(|staged| staged.key == key) else {
         return remote_decodes(remote, &key)
             .await

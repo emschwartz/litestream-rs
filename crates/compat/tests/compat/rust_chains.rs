@@ -402,4 +402,105 @@ mod live {
             compacts_and_prunes(&build);
         }
     }
+    /// A bridge (docs/decisions/D425.md): after a kill, the next start found the replica's tip
+    /// `T`, could not show that the dead process sent nothing at `T + 1`, and staged the
+    /// whole database as one file of two ids, `T + 1` to `T + 2`, then a one-page cap at
+    /// `T + 3`. The dead process's put of `T + 1` landed late beside it with other pages.
+    /// Every block build restores the bridge's database at the end and at each of its ids, as
+    /// this engine does: a restore takes the file that reaches furthest, never the stale one.
+    #[test]
+    #[ignore = "runs the Go binaries; just compat"]
+    fn go_restores_over_a_bridge_beside_a_late_put() {
+        use lsr_core::conformance::block_on;
+        use lsr_core::{FileKey, ObjectStore, Upload, WriteMode};
+        use lsr_ltx::{Encoder, Header, HeaderFields, PageNo, PageSize, TxidRange};
+
+        const PAGE: u32 = 4096;
+        let written = write_chain(40, PAGE, 23);
+        let replica = &written.fixture.replica;
+        let tip = list(replica)
+            .expect("list")
+            .files
+            .iter()
+            .map(|f| f.key.range().max())
+            .max()
+            .expect("a tip");
+        let dir = written.fixture.dir();
+        let (now, old) = (dir.join("bridge-now.db"), dir.join("bridge-old.db"));
+        restore_replica(replica, RestoreTarget::Latest, &now)
+            .expect("sink")
+            .expect("restore the tip");
+        let earlier = written.points.first().expect("points").txid;
+        restore_replica(replica, RestoreTarget::Txid(earlier), &old)
+            .expect("sink")
+            .expect("restore an earlier point");
+        let want = restored_pages(&now);
+        assert_ne!(restored_pages(&old), want, "the late put holds other pages");
+        let ps = PageSize::new(PAGE).expect("page size");
+        let at = written.points.last().expect("points").at_ms;
+        let id = |n: u64| Txid::new(tip.get() + n).expect("an id");
+        let file = |min: u64, max: u64, db: &Path, only_first: bool, after_ms: i64| {
+            let bytes = std::fs::read(db).expect("read the database");
+            let pages: Vec<&[u8]> = bytes.chunks(ps.bytes()).collect();
+            let header = Header::new(HeaderFields {
+                tracked: false,
+                page_size: ps,
+                commit: u32::try_from(pages.len()).expect("pages"),
+                txids: TxidRange::new(id(min), id(max)).expect("range"),
+                timestamp: Timestamp::from_unix_millis(at + after_ms),
+                pre_apply: None,
+                wal: None,
+                node_id: 0,
+            })
+            .expect("header");
+            let mut encoder = Encoder::new(Vec::new(), header).expect("encoder");
+            let take = if only_first { 1 } else { pages.len() };
+            for (n, page) in pages.iter().take(take).enumerate() {
+                let pgno = PageNo::new(u32::try_from(n + 1).expect("pgno"), ps).expect("pgno");
+                encoder.write_page(pgno, page).expect("page");
+            }
+            let key = FileKey::new(
+                Level::ZERO,
+                TxidRange::new(id(min), id(max)).expect("range"),
+            );
+            let store = lsr_store_fs::FsStore::new(replica);
+            block_on(async {
+                let created = Timestamp::from_unix_millis(at + after_ms);
+                let mut up = store.begin_upload(&key, created, WriteMode::New).await?;
+                up.write(&encoder.finish(None).expect("finish").0).await?;
+                up.commit().await
+            })
+            .expect("put");
+        };
+        file(1, 2, &now, false, 1000);
+        file(3, 3, &now, true, 2000);
+        file(1, 1, &old, false, 3000);
+        let config = go_config(&written);
+        let targets = [
+            ("bridge-latest.db", Target::Latest, RestoreTarget::Latest),
+            (
+                "bridge-t2.db",
+                Target::Txid { txid: id(2).get() },
+                RestoreTarget::Txid(id(2)),
+            ),
+            (
+                "bridge-t3.db",
+                Target::Txid { txid: id(3).get() },
+                RestoreTarget::Txid(id(3)),
+            ),
+        ];
+        for (name, go_target, rs_target) in targets {
+            let rs = dir.join(format!("rs-{name}"));
+            clear(&rs);
+            restore_replica(replica, rs_target, &rs)
+                .expect("sink")
+                .expect("Rust restores over the bridge");
+            assert_eq!(restored_pages(&rs), want, "Rust {name}");
+            for build in builds_in(PageEncoding::Block) {
+                let (result, out) = go_restore(&build, &written, &config, name, go_target);
+                assert_eq!(result, GoRestore::Restored, "{} {name}", build.name());
+                assert_eq!(restored_pages(&out), want, "{} {name}", build.name());
+            }
+        }
+    }
 }

@@ -46,16 +46,16 @@ impl NewestStagedFile {
         wal: Option<BootWal<'_, R>>,
         newest: Txid,
     ) -> Result<Option<Self>, Fault> {
-        Self::load_remote_in(&Replica(remote), wal, newest).await
+        Self::load_remote_in(&Replica(remote), wal, FileKey::staged(newest)).await
     }
 
-    /// [`Self::load_remote`] with each store as its role.
+    /// [`Self::load_remote`] with each store as its role, for the replica's level-0 file
+    /// `key` (one id, or a bridge's two).
     pub(crate) async fn load_remote_in<S: Role, R: Read + Seek>(
         remote: &S,
         wal: Option<BootWal<'_, R>>,
-        newest: Txid,
+        key: FileKey,
     ) -> Result<Option<Self>, Fault> {
-        let key = FileKey::staged(newest);
         let len = NEWEST_STAGED_READ;
         let first = match remote.read(&key, 0, len).await {
             Ok(first) => first,

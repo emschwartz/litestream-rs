@@ -1,13 +1,20 @@
 diff --git a/crates/core/src/witness.rs b/crates/core/src/witness.rs
-index d55b812b1..12897c71a 100644
+index 081825cb6..8d6675c37 100644
 --- a/crates/core/src/witness.rs
 +++ b/crates/core/src/witness.rs
-@@ -493,7 +493,7 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
-             // Past the cap a file could get no token: it goes as a file that leaves a gap
-             // does, unread, and the WAL stages it again once uploads make room.
-             let wanted = expect.map(FileKey::staged);
--            if pending && (scan.tokens.len() >= MAX_WITNESSED || Some(info.key) != wanted) {
-+            if pending && (scan.tokens.len() >= usize::MAX || Some(info.key) != wanted) {
+@@ -444,7 +444,7 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
+                         .next()
+                         .is_some_and(|next| info.key.range().max() <= next)
+             });
+-            if pending && (scan.tokens.len() >= MAX_WITNESSED || !follows) {
++            if pending && (scan.tokens.len() >= usize::MAX || !follows) {
                  scan.bad = Some((info.key, Bad::Unchained));
                  return Ok(scan);
              }
+@@ -624,4 +624,4 @@ async fn walk<S: ObjectStore>(
+ }
+ 
+ #[cfg(test)]
+-mod tests;
++mod tests;
+\ No newline at end of file

@@ -804,7 +804,14 @@ pub(super) fn encode_newest_staged(
         head.salts().salt2,
     )
     .unwrap();
-    let fields = crate::sync::header_fields(txid(id), nz(commit_size), PS, origin, ts(7), 0);
+    let fields = crate::sync::header_fields(
+        lsr_ltx::TxidRange::single(txid(id)),
+        nz(commit_size),
+        PS,
+        origin,
+        ts(7),
+        0,
+    );
     let mut enc = lsr_ltx::Encoder::new(Vec::new(), lsr_ltx::Header::new(fields).unwrap()).unwrap();
     for (n, fill) in page_bytes {
         enc.write_page(pg(*n), &vec![*fill; PS.bytes()]).unwrap();
@@ -1427,7 +1434,14 @@ fn a_newest_staged_file_ending_at_frame_zero_continues_over_a_wal_that_has_since
     let wal = fresh();
     let head = *reader(wal.file_bytes()).header();
     let origin = WalOrigin::new(32, 0, head.salts().salt1, head.salts().salt2).unwrap();
-    let fields = crate::sync::header_fields(txid(2), nz(1), PS, origin, ts(7), 0);
+    let fields = crate::sync::header_fields(
+        lsr_ltx::TxidRange::single(txid(2)),
+        nz(1),
+        PS,
+        origin,
+        ts(7),
+        0,
+    );
     let mut enc = lsr_ltx::Encoder::new(Vec::new(), lsr_ltx::Header::new(fields).unwrap()).unwrap();
     enc.write_page(pg(1), &vec![0x42; PS.bytes()]).unwrap();
     let bytes = enc.finish(None).unwrap().0;

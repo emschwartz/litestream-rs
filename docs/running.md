@@ -159,6 +159,8 @@ With Go stopped, `lsr` reads the same config and the same working folder (`.<nam
 
 Go back only with the application stopped across the swap: stop the application, stop `lsr`, confirm it has exited, start Go v0.5.16 or later, and only then start the application.
 
+If `lsr` was killed rather than stopped, start it once and stop it cleanly before starting Go. A start after a kill may stage the database as one file of two transaction ids, and it then writes a small single-id file after it. Go can only resume from a single-id file, so a kill between the two leaves a working folder Go cannot continue ([decisions/D424.md](decisions/D424.md)).
+
 With the application running, Go can lose commits and report nothing. When the application restarts the WAL while no replicator runs (a checkpoint that completes, then a write, which SQLite's automatic checkpoint does on its own), Go continues from the start of the new WAL without a snapshot. The changes it had not copied from the old WAL never reach the replica. A restore, by Go or by `lsr`, then returns a database with later rows present and earlier ones missing, exits 0, and passes `integrity_check`.
 
 This is a defect in Go, reported as [upstream#1540](https://github.com/benbjohnson/litestream/issues/1540) and still open on 2026-12-03, with two proposed fixes not merged. We reproduced it on v0.5.18, v0.5.19 and upstream main at 0f67d7c ([#542](https://github.com/emschwartz/litestream-rs/issues/542)). It is not limited to the swap: Go started after `lsr` was killed, or after a stop of its own during which the application wrote, resumes the same way. `lsr` takes a snapshot in that case.

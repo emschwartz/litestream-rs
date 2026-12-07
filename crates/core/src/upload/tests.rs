@@ -47,7 +47,7 @@ async fn upload_tick<L: ObjectStore, S: ObjectStore>(
     let mut put = 0_u32;
     loop {
         let full = config.files_per_tick.is_some_and(|cap| put >= cap.get());
-        if full && plan_upload(&state, newest_staged) != UploadPlan::Idle {
+        if full && plan_upload(&state, newest_staged, &Witnesses::new()) != UploadPlan::Idle {
             return Ok(Ticked {
                 state,
                 put,
@@ -501,37 +501,43 @@ fn failure(result: Result<Uploaded, UploadFailed>) -> UploadFailed {
 fn plan_lists_before_anything_when_the_replica_is_not_known() {
     let position = Some(txid(5));
     assert_eq!(
-        plan_upload(&UploadState::Unknown, position),
+        plan_upload(&UploadState::Unknown, position, &Witnesses::new()),
         UploadPlan::List
     );
     let after_error = UploadState::ListFirst {
         confirmed: Some(txid(2)),
     };
-    assert_eq!(plan_upload(&after_error, position), UploadPlan::List);
+    assert_eq!(
+        plan_upload(&after_error, position, &Witnesses::new()),
+        UploadPlan::List
+    );
 }
 
 #[test]
 fn plan_uploads_the_next_transaction_until_the_position() {
     let at = |c| UploadState::At(c);
     assert_eq!(
-        plan_upload(&at(None), Some(txid(3))),
+        plan_upload(&at(None), Some(txid(3)), &Witnesses::new()),
         UploadPlan::Upload(key(1))
     );
     assert_eq!(
-        plan_upload(&at(Some(txid(2))), Some(txid(3))),
+        plan_upload(&at(Some(txid(2))), Some(txid(3)), &Witnesses::new()),
         UploadPlan::Upload(key(3))
     );
     assert_eq!(
-        plan_upload(&at(Some(txid(3))), Some(txid(3))),
+        plan_upload(&at(Some(txid(3))), Some(txid(3)), &Witnesses::new()),
         UploadPlan::Idle
     );
     assert_eq!(
-        plan_upload(&at(Some(txid(4))), Some(txid(3))),
+        plan_upload(&at(Some(txid(4))), Some(txid(3)), &Witnesses::new()),
         UploadPlan::Idle
     );
-    assert_eq!(plan_upload(&at(None), None), UploadPlan::Idle);
     assert_eq!(
-        plan_upload(&at(Some(Txid::MAX)), Some(Txid::MAX)),
+        plan_upload(&at(None), None, &Witnesses::new()),
+        UploadPlan::Idle
+    );
+    assert_eq!(
+        plan_upload(&at(Some(Txid::MAX)), Some(Txid::MAX), &Witnesses::new()),
         UploadPlan::Idle
     );
 }
@@ -670,7 +676,7 @@ fn a_checksum_mismatch_writes_the_key_again_without_trusting_a_listing() {
     assert_eq!(failed.fault, Fault::UploadChecksumMismatch);
     assert_eq!(failed.state, UploadState::At(None));
     assert_eq!(
-        plan_upload(&failed.state, Txid::new(1)),
+        plan_upload(&failed.state, Txid::new(1), &Witnesses::new()),
         UploadPlan::Upload(key(1))
     );
     let put = next(failed.state, &staging, &remote, 1).unwrap();
@@ -1822,4 +1828,77 @@ fn a_tail_that_fails_two_reads_beside_a_vouched_id_is_not_written_over() {
     let listed = list(Some(txid(2)));
     assert_eq!(listed.did, Did::Diverged { confirmed: txid(2) });
     assert_eq!(listed.state, UploadState::At(Some(txid(2))));
+}
+
+/// A bridge over transactions `n` and `n + 1`: a whole-database file of two ids.
+fn encode_bridge(n: u64) -> Vec<u8> {
+    let page_size = ps();
+    let header = Header::new(HeaderFields {
+        tracked: false,
+        page_size,
+        commit: 2,
+        txids: TxidRange::new(txid(n), txid(n.saturating_add(1))).unwrap(),
+        timestamp: created_at(n.saturating_add(1)),
+        pre_apply: None,
+        wal: None,
+        node_id: 0,
+    })
+    .unwrap();
+    let mut encoder = Encoder::new(Vec::new(), header).unwrap();
+    for pgno in 1..=2_u32 {
+        encoder
+            .write_page(
+                PageNo::new(pgno, page_size).unwrap(),
+                &vec![9; page_size.bytes()],
+            )
+            .unwrap();
+    }
+    encoder.finish(None).unwrap().0
+}
+
+fn bridge_key(n: u64) -> FileKey {
+    FileKey::new(
+        Level::ZERO,
+        TxidRange::new(txid(n), txid(n.saturating_add(1))).unwrap(),
+    )
+}
+
+/// The replica's newest file is the staged bridge's key, torn. The staged copy replaces it, and
+/// the replica stands confirmed below the bridge's first id: that id was the put in doubt the
+/// bridge was made for, and confirming it would skip the bridge and take the next file for one
+/// that follows it.
+#[test]
+fn a_torn_bridge_at_the_tail_is_confirmed_below_its_first_id() {
+    let (staging, remote) = (MemStore::new(), Probe::default());
+    stage(&staging, 1);
+    let bridge = encode_bridge(2);
+    put_bytes(&staging, bridge_key(2), &bridge);
+    put_bytes(&remote.inner, key(1), &encode(1));
+    put_bytes(&remote.inner, bridge_key(2), b"torn");
+    let listed = next(UploadState::Unknown, &staging, &remote, 3).unwrap();
+    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
+    let step = next(listed.state, &staging, &remote, 3).unwrap();
+    assert!(matches!(step.did, Did::Put(_)), "{:?}", step.did);
+    assert_eq!(read_all(&remote.inner, &bridge_key(2)), bridge);
+}
+
+/// The replica's newest file is a single-id file at the id the staged bridge starts at: the put
+/// that was in doubt when the bridge was made, landed late with its own pages. It is neither
+/// confirmed nor judged another writer's: the replica stands confirmed below it, and the bridge
+/// goes up beside it and reaches past it.
+#[test]
+fn a_late_single_id_file_under_a_staged_bridge_is_gone_over() {
+    let (staging, remote) = (MemStore::new(), Probe::default());
+    stage(&staging, 1);
+    let bridge = encode_bridge(2);
+    put_bytes(&staging, bridge_key(2), &bridge);
+    put_bytes(&remote.inner, key(1), &encode(1));
+    put_bytes(&remote.inner, key(2), &encode_pages(2, 200));
+    let listed = next(UploadState::Unknown, &staging, &remote, 3).unwrap();
+    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
+    let step = next(listed.state, &staging, &remote, 3).unwrap();
+    assert!(matches!(step.did, Did::Put(_)), "{:?}", step.did);
+    assert_eq!(step.state, UploadState::At(Some(txid(3))));
+    assert_eq!(read_all(&remote.inner, &bridge_key(2)), bridge);
+    assert_eq!(read_all(&remote.inner, &key(2)), encode_pages(2, 200));
 }

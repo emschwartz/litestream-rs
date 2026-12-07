@@ -2720,8 +2720,13 @@ fn a_torn_staged_file_the_replica_holds_is_dropped_and_the_snapshot_takes_the_ne
         assert_eq!(staged(&rig), vec![2]);
         let seen = rig.settle(&mut actor, again);
         no_stop(&seen);
-        assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3), (4, 4)]);
-        assert_eq!(snapshots(&rig), vec![1, 4]);
+        // The put of 4 may still be in flight from the process before, so the snapshot takes
+        // 4 and 5 and a cap follows at 6 (`docs/decisions/D425.md`).
+        assert_eq!(
+            ranges(&rig.remote),
+            vec![(1, 1), (2, 2), (3, 3), (4, 5), (6, 6)]
+        );
+        assert_eq!(snapshots(&rig), vec![1, 5]);
         assert_eq!(restored(&rig), 4);
     }
 }

@@ -550,3 +550,75 @@ fn a_delete_syncs_the_directory_as_the_directory_store_does() {
         assert_eq!(listed(&raw), 0);
     }
 }
+
+async fn put_bytes<S: ObjectStore>(
+    store: &S,
+    key: FileKey,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    let mut up = store
+        .begin_upload(&key, Timestamp::from_unix_millis(5), WriteMode::New)
+        .await?;
+    up.write(bytes).await?;
+    up.commit().await.map(drop)
+}
+
+/// The canary of `Violation::KeySentWithOtherPages`: a put whose answer failed after the store
+/// took it, then a put of the key with other pages, is noted; the same pages again is not, and
+/// neither is a put after one the store answered.
+#[test]
+fn a_key_sent_again_with_other_pages_after_a_failed_answer_is_noted() {
+    let failing = || {
+        Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        )
+    };
+    let key = fkey(0, 1, 1);
+    let recorder = Recorder::new(failing());
+    let log = recorder.log();
+    assert!(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).is_err());
+    drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))));
+    assert!(log.sent_other_pages().is_empty(), "the same pages again");
+    drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+    assert_eq!(log.sent_other_pages(), vec![key]);
+    let answered = Recorder::new(MemStore::new());
+    let log = answered.log();
+    block_on(put_bytes(&answered, key, &ltx(1, 1, 1, 1, None))).unwrap();
+    drop(block_on(put_bytes(&answered, key, &ltx(1, 1, 1, 2, None))));
+    assert!(
+        log.sent_other_pages().is_empty(),
+        "the first put was answered"
+    );
+}
+
+/// The canary of `Violation::BridgeLandedAfterSweep`: a level-0 upload of two ids sent before
+/// a boot sweep that lands after it is noted; one that lands before the sweep, or a single-id
+/// file, is not.
+#[test]
+fn a_two_id_level_zero_file_landing_after_a_later_sweep_is_noted() {
+    let recorder = Recorder::new(Faults::new(
+        MemStore::new(),
+        vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+        1,
+    ));
+    let log = recorder.log();
+    let land = |key: FileKey, bytes: &[u8]| {
+        log.landed_late(vec![(key, Some((bytes.to_vec(), None, WriteMode::New)))]);
+    };
+    let bridge = ltx(2, 3, 1, 1, None);
+    assert!(block_on(put_bytes(&recorder, fkey(0, 2, 3), &bridge)).is_err());
+    land(fkey(0, 2, 3), &bridge);
+    assert!(
+        log.landed_after_sweep().is_empty(),
+        "landed before any sweep"
+    );
+    let single = ltx(4, 4, 1, 1, None);
+    drop(block_on(put_bytes(&recorder, fkey(0, 4, 4), &single)));
+    block_on(recorder.remove_scratch()).unwrap();
+    land(fkey(0, 4, 4), &single);
+    assert!(log.landed_after_sweep().is_empty(), "one id");
+    land(fkey(0, 2, 3), &bridge);
+    assert_eq!(log.landed_after_sweep(), vec![fkey(0, 2, 3)]);
+}

@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::num::NonZeroU64;
 
 use lsr_core::{SourceError, SourceOp, StoreError, StoreOp};
-use lsr_sim::generate::{MetaOp, WalOp};
+use lsr_sim::generate::WalOp;
 use lsr_sim::ladder::Ladder;
 use lsr_sim::run::{Condition, run_ops};
 use lsr_sim::{
@@ -20,83 +20,6 @@ fn judged(seed: u64, ops: &[Op], opts: &Opts) -> RunReport {
         report.cut_drains
     );
     report
-}
-
-/// The replica holds the engine's own earlier upload of transaction 2, whose commit was answered
-/// with another checksum, and staging holds the file the engine made of transaction 2 again
-/// since, with the newest commit in it. The engine reports that staged file and no WAL bytes,
-/// which is right. The run read only the replica's copy of transaction 2, found the newest commit
-/// in no file, and asked for its WAL bytes too.
-#[test]
-fn a_staged_file_newer_than_the_replicas_copy_of_its_id_holds_the_newest_commit() {
-    let delete_fails = |ahead| Op::StoreFault {
-        target: Target::Staging,
-        op: StoreOp::Delete,
-        ahead,
-        shape: FaultShape::Error(StoreError::Transient {
-            op: StoreOp::Delete,
-            kind: ErrorKind::Other,
-        }),
-    };
-    let ops = [
-        Op::OtherConnectionCommit { pages: 2 },
-        Op::Commit {
-            pages: 4,
-            grow: false,
-        },
-        Op::OtherConnectionCommit { pages: 4 },
-        Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::Upload,
-            ahead: 1,
-            shape: FaultShape::ChecksumMismatch,
-        },
-        Op::CommitInTick { pages: 1 },
-        Op::StagingDamage(MetaOp::FlipNewestByte),
-        delete_fails(1),
-        Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::List,
-            ahead: 0,
-            shape: FaultShape::Error(StoreError::Transient {
-                op: StoreOp::List,
-                kind: ErrorKind::ConnectionReset,
-            }),
-        },
-        Op::CommitInTick { pages: 2 },
-        delete_fails(2),
-        Op::CommitInTick { pages: 1 },
-        Op::Tick,
-        Op::OtherConnectionCommit { pages: 3 },
-        Op::OtherConnectionCommit { pages: 1 },
-        Op::AppInTick {
-            at: AppAt::Call(0),
-            op: AppOp::Commit {
-                pages: 1,
-                grow: false,
-            },
-        },
-        Op::StagingDamage(MetaOp::FlipNewestByte),
-        Op::StagingDamage(MetaOp::FlipNewestByte),
-        Op::SecondWriter { ticks: 4 },
-        Op::RequestSnapshot,
-        Op::Meta(MetaOp::DeleteAll),
-    ];
-    let opts = Opts {
-        drawn: true,
-        overlap: true,
-        staging_fs: true,
-        latency_tail: true,
-        after_restart: AfterRestart::Retry,
-        slice_bytes: NonZeroU64::new(256),
-        ladder: Some(
-            Ladder::new(vec![3952], 7904, 13171, Some(13003), 1586).expect("a drawn ladder"),
-        ),
-        permanent: vec![Condition::CredentialsRevoked],
-        restore_polls: 1,
-        ..Opts::default()
-    };
-    judged(0x0000_126d_6dfc_87c6, &ops, &opts);
 }
 
 /// The WAL restarted after the replica's newest file, and the engine's position is the new

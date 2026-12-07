@@ -333,9 +333,10 @@ pub fn empty_meta_boot() -> Scenario {
     )
 }
 
-/// The staging directory is wiped while the replica keeps its files: boot
-/// reads the replica's newest level-0 file as the newest staged file, the WAL still matches
-/// it, and the engine continues with no snapshot.
+/// The staging directory is wiped while the replica keeps its files: boot reads the replica's
+/// newest level-0 file, the WAL still matches it, and the engine builds on it with no stop. The
+/// lost staging may have held a put of the next id still in flight, so the first file is a
+/// snapshot over two ids (`docs/decisions/D425.md`).
 #[must_use]
 pub fn meta_wiped_remote_kept() -> Scenario {
     let mut s = build(
@@ -350,17 +351,20 @@ pub fn meta_wiped_remote_kept() -> Scenario {
             ticks(SETTLE),
             vec![Op::Restore],
         ],
-        vec![Expect::Event(EventMatch::Booted(None)), Expect::Oracle],
+        vec![
+            Expect::Event(EventMatch::Booted(Some(CauseKind::FirstSync))),
+            Expect::Oracle,
+        ],
     );
-    s.check = Some(last_boot_continues);
+    s.check = Some(last_boot_bridges);
     s
 }
 
-/// The boot after the wipe (the last before the oracle judged) took no
-/// snapshot and staged none before the oracle, and asked the replica for one
-/// listing per level (the upload task's), the upload task's read-back of the newest file,
-/// and one read of that file as the newest staged file.
-fn last_boot_continues(report: &RunReport) -> Result<(), String> {
+/// The boot after the wipe (the last before the oracle judged) snapshotted, and asked the
+/// replica for one listing per level (the upload task's), the upload task's read-back of the
+/// newest file, and one read of that file for the WAL's word: nothing more than a boot that
+/// continued would.
+fn last_boot_bridges(report: &RunReport) -> Result<(), String> {
     let judged = report
         .seen
         .iter()
@@ -374,12 +378,11 @@ fn last_boot_continues(report: &RunReport) -> Result<(), String> {
     let (before, after) = seen.split_at(boot);
     if !matches!(
         after.first(),
-        Some(Seen::Event(lsr_core::Event::Booted { cause: None }))
+        Some(Seen::Event(lsr_core::Event::Booted {
+            cause: Some(lsr_core::SnapshotCause::FirstSync)
+        }))
     ) {
         return Err(format!("the boot after the wipe was {:?}", after.first()));
-    }
-    if after.iter().any(|seen| matches!(seen, Seen::Snapshot(_))) {
-        return Err("a snapshot was staged after the wipe".to_owned());
     }
     let levels = u64::try_from(Level::ALL.len()).map_err(|err| err.to_string())?;
     match before.last() {

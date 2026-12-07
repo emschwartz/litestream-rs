@@ -1,5 +1,6 @@
-//! A boot whose staging directory holds no level-0 file continues from the
-//! replica's newest level-0 file when the WAL still matches it.
+//! A boot whose staging directory holds no level-0 file builds on the replica's newest level-0
+//! file when the WAL still matches it. The lost staging may have held a put of the next id still
+//! in flight, so the boot snapshots above the replica on two ids (`docs/decisions/D425.md`).
 
 use super::*;
 use crate::store::WriteMode;
@@ -19,7 +20,7 @@ fn newest_staged_file_key() -> FileKey {
 }
 
 #[test]
-fn with_staging_gone_boot_continues_from_the_replicas_newest_staged_file() {
+fn with_staging_gone_boot_bridges_above_the_replicas_newest_file() {
     let (mut rig, mut actor) = wiped();
     // Under one read's length, so the newest staged file's one read is the whole object.
     let size = Rig::files(&rig.remote, Level::ZERO)[1].size;
@@ -27,7 +28,12 @@ fn with_staging_gone_boot_continues_from_the_replicas_newest_staged_file() {
     let before = rig.remote.calls();
     let reads_before = rig.remote.reads_of(&newest_staged_file_key());
     let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
+    assert_eq!(
+        event(&boot),
+        Some(&Event::Booted {
+            cause: Some(SnapshotCause::FirstSync)
+        })
+    );
     let calls = rig.remote.calls() - before;
     // The upload task's listing (one page per level) and its read-back of the newest file,
     // then one read of that file as the newest staged file, from byte 0.
@@ -40,8 +46,9 @@ fn with_staging_gone_boot_continues_from_the_replicas_newest_staged_file() {
     rig.commit(3);
     let seen = rig.settle(&mut actor, T0 + 2);
     no_stop(&seen);
-    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3)]);
-    assert_eq!(snapshots(&rig), vec![1]);
+    // The commit made before the first sync rides in the bridge.
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 4), (5, 5)]);
+    assert_eq!(snapshots(&rig), vec![1, 4]);
     assert_eq!(restored(&rig), 3);
 }
 

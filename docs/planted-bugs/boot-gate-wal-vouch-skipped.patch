@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index b73641a1..8bb77844 100644
+index 24fc0c13d..3a0a0674c 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2851,7 +2851,7 @@ async fn boot_recover<W: WalSource, P, C, L: ObjectStore, R: ObjectStore>(
+@@ -3977,7 +3977,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
          matches!(
              verdict.recovered,
              Recovered::Continue(_) | Recovered::WalRestarted(_)
@@ -10,4 +10,4 @@ index b73641a1..8bb77844 100644
 +        ) && false
      });
      let unvouched = confirmed.filter(|tip| !vouched && gate.above(*tip));
-     let newest_staged = if vouched {
+     // A WAL that vouches for the replica's newest file makes it this engine's to build on, but

@@ -36,7 +36,7 @@ use std::io::{Read, Seek};
 
 use crate::fault::role::{Role, Staging};
 use crate::fault::{BugSite, Clamped, Fault, SnapshotCause};
-use crate::layout::{FileInfo, FileKey};
+use crate::layout::{FileInfo, FileKey, Level};
 use crate::pages::{PageChecksumTable, snapshot_clears};
 use crate::position::{Continuity, LastPage, Position, ReachedEnd, ReadLockHold};
 use crate::publish::Writer;
@@ -85,7 +85,19 @@ pub enum Step {
         prev_timestamp: Option<Timestamp>,
         /// Why.
         cause: SnapshotCause,
+        /// The id after `after` may hold another put of this engine's or of a process before
+        /// it, still in flight: the copy takes that id and the next, as one level-0 file (the
+        /// bridge), so no new content is ever sent under a name an older put may still land at
+        /// (`docs/decisions/D425.md`).
+        burn: bool,
     },
+    /// As [`Self::Incremental`], except that a WAL with nothing new still stages one file: a
+    /// single-id file of one page as the database already holds it, at the position's WAL end
+    /// (the cap). It follows a bridge, so that the replica's newest level-0 file names one id
+    /// again: Go's `verify` opens the newest file by its last id alone (`db.go:1816`) and
+    /// cannot resume over a two-id one. A put Go does not send, for that Go defect
+    /// (`docs/decisions/D424.md`).
+    Cap(Position),
 }
 
 /// Where a step ended.
@@ -180,6 +192,8 @@ pub(crate) struct Plan<'a> {
     page_size: PageSize,
     /// The first page listed: 1, or where a snapshot part-way through it reads on.
     from: u32,
+    /// The last page listed: `commit`, or the one page of a cap (`stage_cap`).
+    through: u32,
 }
 
 impl<'a> Plan<'a> {
@@ -197,12 +211,24 @@ impl<'a> Plan<'a> {
             commit,
             page_size,
             from: 1,
+            through: u32::MAX,
+        }
+    }
+
+    /// The same plan, listing only page `page`.
+    #[must_use]
+    pub(crate) const fn only(self, page: u32) -> Self {
+        Self {
+            from: page,
+            through: page,
+            ..self
         }
     }
 
     /// The same plan, listing only its pages from `from` on.
     #[must_use]
     pub(crate) const fn starting_at(self, from: u32) -> Self {
+        let from = if from > self.from { from } else { self.from };
         Self { from, ..self }
     }
 
@@ -227,7 +253,7 @@ impl<'a> Plan<'a> {
 
     /// The pages, in ascending page order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = PageFrom> + '_ {
-        let commit = self.commit.get();
+        let commit = self.commit.get().min(self.through);
         let from = self.from;
         let mut raw = self
             .prev_commit
@@ -283,7 +309,7 @@ impl<'a> Plan<'a> {
 /// The header Go writes (`db.go:2294-2311`): untracked, with no pre-apply checksum.
 #[must_use]
 pub(crate) const fn header_fields(
-    txid: Txid,
+    txids: TxidRange,
     commit: NonZeroU32,
     page_size: PageSize,
     origin: WalOrigin,
@@ -294,7 +320,7 @@ pub(crate) const fn header_fields(
         tracked: false,
         page_size,
         commit: commit.get(),
-        txids: TxidRange::single(txid),
+        txids,
         timestamp,
         pre_apply: None,
         wal: Some(origin),
@@ -316,6 +342,8 @@ pub fn clamp(prev: Option<Timestamp>, now: Timestamp) -> (Timestamp, Option<Clam
 struct Start {
     cursor: FrameCursor,
     begin: u64,
+    /// The file's first id: `txid`, or the one before it for a bridge.
+    min: Txid,
     txid: Txid,
     prev_timestamp: Option<Timestamp>,
     held: Option<Position>,
@@ -325,25 +353,43 @@ impl Start {
     fn of<R: Read + Seek>(step: &Step, wal: &WalReader<R>) -> Result<Self, Fault> {
         let from_start = wal.cursor_at_start();
         let held = |position: &Position, cursor: FrameCursor| {
+            let txid = position
+                .txid()
+                .next()
+                .ok_or_else(|| BugSite::TxidExhausted.hit())?;
             Ok(Self {
                 cursor,
                 begin: cursor.next().get(),
-                txid: position
-                    .txid()
-                    .next()
-                    .ok_or_else(|| BugSite::TxidExhausted.hit())?,
+                min: txid,
+                txid,
                 prev_timestamp: Some(position.timestamp()),
                 held: Some(*position),
             })
         };
         match step {
-            Step::Incremental(position) => held(position, seeded(position.cursor(), from_start)),
+            Step::Incremental(position) | Step::Cap(position) => {
+                held(position, seeded(position.cursor(), from_start))
+            }
             Step::NewGeneration(position) => held(position, from_start),
             Step::Snapshot {
                 after,
                 prev_timestamp,
+                burn,
                 ..
-            } => Self::snapshot(wal, *after, *prev_timestamp),
+            } => {
+                let start = Self::snapshot(wal, *after, *prev_timestamp)?;
+                if !*burn {
+                    return Ok(start);
+                }
+                // A bridge needs an id before it to follow: an empty replica has no put
+                // in doubt (its first file is `1-1`, as Go's is).
+                crate::invariant!(after.is_some(), BugSite::Encode);
+                let txid = start
+                    .txid
+                    .next()
+                    .ok_or_else(|| BugSite::TxidExhausted.hit())?;
+                Ok(Self { txid, ..start })
+            }
         }
     }
 
@@ -354,13 +400,15 @@ impl Start {
         prev_timestamp: Option<Timestamp>,
     ) -> Result<Self, Fault> {
         let cursor = wal.cursor_at_start();
+        let txid = match after {
+            Some(after) => after.next().ok_or_else(|| BugSite::TxidExhausted.hit())?,
+            None => Txid::MIN,
+        };
         Ok(Self {
             cursor,
             begin: cursor.next().get(),
-            txid: match after {
-                Some(after) => after.next().ok_or_else(|| BugSite::TxidExhausted.hit())?,
-                None => Txid::MIN,
-            },
+            min: txid,
+            txid,
             prev_timestamp,
             held: None,
         })
@@ -882,6 +930,19 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
         return Ok(Synced::IndexReset);
     }
     if nothing && let Some(held) = start.held {
+        if matches!(step, Step::Cap(_)) {
+            let stores = (staging, db, pages);
+            return stage_cap(
+                &start,
+                held,
+                scanned.cursor,
+                (wal, committed),
+                stores,
+                cfg,
+                now,
+            )
+            .await;
+        }
         return Ok(Synced::Idle(ReachedEnd::new(
             held.with_cursor(scanned.cursor),
             epoch,
@@ -891,7 +952,7 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
     let commit = commit_of(&scanned.map, db)?;
     let plan = Plan::new(&scanned.map, start.prev_commit(), commit, page_size);
     let header = created_at(&start, &scanned, wal, commit, cfg.node_id, now)?;
-    let key = FileKey::staged(start.txid);
+    let key = FileKey::new(Level::ZERO, header.txids());
     let (file, last_written, witness, changes) = stage_recorded(
         staging,
         &key,
@@ -924,6 +985,52 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
         witness,
         end,
         txs: scanned.txs,
+        changes,
+    })
+}
+
+/// Stages the cap ([`Step::Cap`]) over a WAL with nothing past `held`: one page, the one
+/// `held` ended on, as the database holds it (from the WAL where the generation has it, else
+/// from the database file), at `held`'s WAL end and covering no WAL bytes. Its page and
+/// commit size are the database's already, so it changes nothing, and a boot that checks it
+/// against the WAL finds its one page as the frame before its end, as for any file.
+async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
+    start: &Start,
+    held: Position,
+    cursor: FrameCursor,
+    (wal, committed): (&mut WalReader<R>, CommittedRead),
+    (staging, db, pages): (&L, &mut P, &mut PageChecksumTable),
+    cfg: &SyncConfig,
+    now: Timestamp,
+) -> Result<Synced, Fault> {
+    let whole = scan_whole(wal, committed)?;
+    let (commit, page_size) = (held.commit(), wal.header().page_size());
+    let page = held.last_page().pgno().get().min(commit.get());
+    let plan = Plan::new(&whole, None, commit, page_size).only(page);
+    let salts = wal.header().salts();
+    let origin = WalOrigin::new(start.begin, 0, salts.salt1, salts.salt2)
+        .ok_or_else(|| BugSite::Encode.hit())?;
+    let (timestamp, _clamped) = clamp(start.prev_timestamp, now);
+    let txids = TxidRange::single(start.txid);
+    let fields = header_fields(txids, commit, page_size, origin, timestamp, cfg.node_id);
+    let header = Header::new(fields).map_err(|_err| BugSite::Encode.hit())?;
+    let key = FileKey::staged(start.txid);
+    let prev = Some(commit.get());
+    let (file, _, witness, changes) =
+        stage_recorded(staging, &key, header, &plan, wal, db, pages, prev).await?;
+    let position = Position::new(
+        start.txid,
+        cursor,
+        commit,
+        held.last_page(),
+        timestamp,
+        Continuity::Broken,
+    );
+    Ok(Synced::Wrote {
+        file,
+        witness,
+        end: StepEnd::Through(ReachedEnd::new(position, committed.epoch())),
+        txs: 0,
         changes,
     })
 }
@@ -1025,8 +1132,9 @@ fn created_at<R: Read + Seek>(
     let origin = WalOrigin::new(start.begin, size, salts.salt1, salts.salt2)
         .ok_or_else(|| BugSite::Encode.hit())?;
     let (timestamp, _clamped) = clamp(start.prev_timestamp, now);
+    let txids = TxidRange::new(start.min, start.txid).ok_or_else(|| BugSite::Encode.hit())?;
     let fields = header_fields(
-        start.txid,
+        txids,
         commit,
         wal.header().page_size(),
         origin,

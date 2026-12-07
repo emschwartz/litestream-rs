@@ -29,21 +29,32 @@ fn booted(tick: &Tick) -> Option<Option<SnapshotCause>> {
     }
 }
 
-/// Wiped staging, the same WAL generation: the WAL holds the replica's
-/// newest file, so the boot continues from it with no takeover and no
-/// snapshot.
+/// Wiped staging, the same WAL generation: the WAL holds the replica's newest file, so the boot
+/// builds on it with no stop. The lost staging may have held a put of 4 still in flight, so the
+/// boot snapshots above the replica on two ids and a cap follows (`docs/decisions/D425.md`).
 #[test]
 fn a_wiped_staging_in_the_same_wal_generation_continues() {
     let mut rig = three();
     rig.staging = Counting::default();
     let mut actor = go_like_actor();
     let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(booted(&boot), Some(None), "{boot:?}");
+    assert_eq!(
+        booted(&boot),
+        Some(Some(SnapshotCause::FirstSync)),
+        "{boot:?}"
+    );
     assert_eq!(actor.refused_through(), None);
+    no_stop(&rig.settle(&mut actor, T0 + 2));
+    assert_eq!(
+        ranges(&rig.remote),
+        vec![(1, 1), (2, 2), (3, 3), (4, 5), (6, 6)]
+    );
+    assert_eq!(super::restored(&rig), 3);
 }
 
 /// Wiped staging, and the database committed once more since the replica's newest file: the
-/// WAL vouches for that file, so the boot continues and stages the new commit. The identity
+/// WAL vouches for that file, so the boot builds on it and snapshots above it on two ids, as
+/// above. The identity
 /// check cannot answer this one (the database is ahead of the replica, so it differs), which
 /// is what tells the WAL's vouching apart from it.
 #[test]
@@ -53,12 +64,19 @@ fn a_wiped_staging_with_commits_the_replica_lacks_continues_on_the_wals_word() {
     rig.commit(4);
     let mut actor = go_like_actor();
     let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(booted(&boot), Some(None), "{boot:?}");
+    assert_eq!(
+        booted(&boot),
+        Some(Some(SnapshotCause::FirstSync)),
+        "{boot:?}"
+    );
     assert_eq!(actor.refused_through(), None);
+    no_stop(&rig.settle(&mut actor, T0 + 2));
+    assert_eq!(super::restored(&rig), 4);
 }
 
-/// Staging lost its newest files but the WAL still holds the replica's
-/// newest: vouched, so the boot continues from it with no `BehindRemote` snapshot.
+/// Staging lost its newest files but the WAL still holds the replica's newest: vouched, so the
+/// boot builds on it with no stop. What staging lost may have included a put of 4 still in
+/// flight, so the snapshot above the replica takes two ids (`docs/decisions/D425.md`).
 #[test]
 fn staging_behind_a_replica_the_wal_vouches_for_continues() {
     let mut rig = three();
@@ -88,7 +106,12 @@ fn staging_behind_a_replica_the_wal_vouches_for_continues() {
     assert_eq!(staged(&rig), vec![1], "staging is behind, not empty");
     let mut actor = go_like_actor();
     let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(booted(&boot), Some(None), "{boot:?}");
+    assert_eq!(
+        booted(&boot),
+        Some(Some(SnapshotCause::BehindRemote { local: tx(1) })),
+        "{boot:?}"
+    );
+    assert_eq!(actor.refused_through(), None);
 }
 
 /// A foreign writer put a file above everything while the engine was down
@@ -355,7 +378,9 @@ fn a_listing_after_a_running_drop_takes_the_vouched_upload_as_its_own() {
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
         "{seen:?}"
     );
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(4)));
+    // The put of 4 was in doubt, so the snapshot took 4 and 5 and the record reaches both
+    // (`docs/decisions/D425.md`).
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(5)));
     assert_eq!(super::restored(&rig), 4);
 }
 
@@ -382,10 +407,11 @@ fn a_snapshot_on_an_id_a_running_drop_vouched_for_gives_way_to_the_replicas_copy
     assert_eq!(super::restored(&rig), 4);
 }
 
-/// A drop vouched for 4, the replica lacks it, and the snapshot put at 4 is taken one byte short.
-/// Two failed reads of it read as a divergence (`docs/decisions/D351.md`), so it stands. Restores
-/// of 4 and above refuse it, never giving an earlier state, until the next level-9 snapshot;
-/// those below it are exact (`docs/decisions/D377.md`).
+/// A drop vouched for 4, the replica lacks it, and the snapshot put over 4 and 5 (a bridge: the
+/// put of 4 was in doubt, `docs/decisions/D425.md`) is taken one byte short. Two failed reads of
+/// it read as a divergence (`docs/decisions/D351.md`), so it stands. Restores of 5 and above
+/// refuse it, never giving an earlier state, until the next level-9 snapshot; those below it are
+/// exact (`docs/decisions/D377.md`).
 #[test]
 fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_snapshot() {
     let day: i64 = 86_400_000;
@@ -415,15 +441,16 @@ fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_s
             }
         }
     }
-    assert!(short, "the put of 4 was acknowledged short");
+    assert!(short, "the put of 4 and 5 was acknowledged short");
+    let bridge = FileKey::new(Level::ZERO, TxidRange::new(tx(4), tx(5)).unwrap());
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let mut bytes = block_on(rig.remote.inner.read(&four, 0, all)).unwrap();
+    let mut bytes = block_on(rig.remote.inner.read(&bridge, 0, all)).unwrap();
     bytes.pop();
     block_on(async {
         let mut up = rig
             .remote
             .inner
-            .begin_upload(&four, ts(now), WriteMode::Replace)
+            .begin_upload(&bridge, ts(now), WriteMode::Replace)
             .await
             .unwrap();
         up.write(&bytes).await.unwrap();
@@ -436,19 +463,19 @@ fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_s
     };
     rig.follow(&mut actor, now, 10);
     assert_eq!(
-        block_on(rig.remote.inner.read(&four, 0, all)).unwrap(),
+        block_on(rig.remote.inner.read(&bridge, 0, all)).unwrap(),
         bytes,
         "the short object stands"
     );
     for target in [
         RestoreTarget::Latest,
-        RestoreTarget::Txid(tx(4)),
         RestoreTarget::Txid(tx(5)),
+        RestoreTarget::Txid(tx(6)),
         RestoreTarget::AsOf(ts(now + 1)),
     ] {
         let refused = get(&rig, target);
         assert!(
-            matches!(&refused, Err(crate::RestoreError::File { key, .. }) if *key == four),
+            matches!(&refused, Err(crate::RestoreError::File { key, .. }) if *key == bridge),
             "{target:?}: {refused:?}"
         );
     }
@@ -481,7 +508,7 @@ fn maintenance_after_a_running_drop_waits_for_the_listing_that_confirms_its_uplo
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
         "{seen:?}"
     );
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(4)));
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(5)));
     assert_eq!(super::restored(&rig), 4);
 }
 
@@ -986,8 +1013,10 @@ fn a_takeover_record_is_spent_once_a_snapshot_above_it_is_confirmed() {
             .last()
             .is_some_and(|f| f.key.range().max() > tx(3))
     );
-    assert_eq!(actor.takeover_spent(), Some(record));
-    actor.forget_takeover(record);
+    // The snapshot took two ids, so the record it asked for reaches both (`docs/decisions/D425.md`).
+    let bridged = TakeoverRecord::through(tx(5));
+    assert_eq!(actor.takeover_spent(), Some(bridged));
+    actor.forget_takeover(bridged);
     assert_eq!(actor.takeover_spent(), None);
 }
 
@@ -1190,9 +1219,25 @@ fn the_gate_vouches_for_the_lower_of_staging_and_the_replica() {
             takeover,
             local: local.map(tx),
         };
-        let got = block_on(gate.vouch(&Replica(&empty), tip.map(tx)));
+        let got = block_on(gate.vouch(&Replica(&empty), tip.map(tx), Txid::MAX));
         assert_eq!(got, want, "{gate:?} over tip {tip:?}");
     }
+}
+
+/// A drop that starts above the replica's next id burns nothing, and the record it asks for
+/// still reaches the replica's newest listed key past the confirmed one (read wrong, so maybe
+/// this engine's own upload), not just the confirmed one: a record capped there made a later
+/// boot refuse the engine's own file.
+#[test]
+fn a_drop_above_the_next_id_vouches_through_the_newest_listed_key() {
+    let listed = MemStore::default();
+    super::witness::put_l0(&listed, 5, b"read wrong");
+    let gate = BootGate {
+        takeover: Takeover::Vouch(None),
+        local: Some(tx(6)),
+    };
+    let got = block_on(gate.vouch(&Replica(&listed), Some(tx(2)), tx(4)));
+    assert_eq!(got, Err(BootStep::Vouch(TakeoverRecord::through(tx(5)))));
 }
 
 /// A tick's bytes so small that the identity check's restore of the replica's state takes many
@@ -1284,7 +1329,7 @@ fn a_replica_that_moves_under_a_sliced_identity_check_stops_the_boot() {
 /// torn: the listing leaves 3 unconfirmed, for the staged copy to be put over it. Staging is then
 /// wiped before that put, and the reads come back whole. The staged copy is gone, so 3 can only
 /// be the engine's own earlier upload: the drop's takeover record covers it, the replica's copy
-/// stands and the snapshot goes above it, never a stop for another writer.
+/// stands and the snapshot goes past it, never a stop for another writer.
 #[test]
 fn a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_lost() {
     let mut rig = three();
@@ -1306,15 +1351,18 @@ fn a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_los
     rig.commit(4);
     let seen = rig.follow(&mut actor, T0 + 2, 60);
     no_stop(&seen);
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(3)));
-    // The replica's 3 is never written over: the one put is the snapshot above it.
-    let puts: Vec<u64> = seen
+    // A put of 3 may still be in flight, so the snapshot takes 3 and 4 as a bridge, the record
+    // reaching both, and a cap follows at 5 (`docs/decisions/D425.md`).
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(4)));
+    // The replica's 3 is never written over: no put names its key.
+    let puts: Vec<FileKey> = seen
         .iter()
         .filter_map(|tick| match event(tick) {
-            Some(Event::Uploaded(Did::Put(info))) => Some(info.key.range().max().get()),
+            Some(Event::Uploaded(Did::Put(info))) => Some(info.key),
             Some(_) | None => None,
         })
         .collect();
-    assert_eq!(puts, vec![4], "{seen:?}");
+    assert!(!puts.contains(&key), "{seen:?}");
+    assert!(puts.contains(&FileKey::staged(tx(5))), "{seen:?}");
     assert_eq!(super::restored(&rig), 4);
 }

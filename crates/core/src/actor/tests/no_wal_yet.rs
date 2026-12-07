@@ -88,12 +88,13 @@ fn a_restored_database_with_no_wal_header_ticks_by_the_poll_not_the_cpu() {
         assert!(seen.len() <= BOUND, "{snapshot_due}: {} ticks", seen.len());
         no_stop(&seen);
         assert_eq!(retries(&seen), 0, "{snapshot_due}: {seen:?}");
-        // The pending snapshot ran on the header the bump wrote, and reached
-        // the replica after the restored newest staged file.
+        // The pending snapshot ran on the header the bump wrote, and reached the replica after
+        // the restored newest staged file. The writer before the restore may have left a put of
+        // 2 in flight, so the snapshot takes 2 and 3 (`docs/decisions/D425.md`).
         assert_eq!(bumps(&rig), 1, "{snapshot_due}: {:?}", rig.ck.calls());
         assert_eq!(actor.pending_snapshot(), None, "{snapshot_due}");
-        assert_eq!(snapshots(&rig), vec![1, 2], "{snapshot_due}");
-        assert_eq!(actor.replicated(), Some(Txid::new(2).unwrap()));
+        assert_eq!(snapshots(&rig), vec![1, 3], "{snapshot_due}");
+        assert_eq!(actor.replicated(), Some(Txid::new(4).unwrap()), "the cap");
     }
 }
 
@@ -129,7 +130,7 @@ fn a_header_write_that_failed_once_snapshots_on_the_retry() {
     let seen = run_like_the_thread(&mut rig, &mut actor, T0 + 10, MINUTE);
     assert_eq!(retries(&seen), 1, "{seen:?}");
     assert_eq!(actor.pending_snapshot(), None);
-    assert_eq!(snapshots(&rig), vec![1, 2]);
+    assert_eq!(snapshots(&rig), vec![1, 3]);
 }
 
 #[test]
@@ -140,7 +141,7 @@ fn a_drain_of_a_restored_database_with_no_wal_header_finishes() {
     assert_eq!(
         seen.last(),
         Some(&Tick::Drained {
-            txid: Some(Txid::new(2).unwrap())
+            txid: Some(Txid::new(4).unwrap())
         }),
         "{seen:?}"
     );

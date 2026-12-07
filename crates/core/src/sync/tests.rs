@@ -174,6 +174,7 @@ impl Rig {
             after: None,
             prev_timestamp: None,
             cause: SnapshotCause::FirstSync,
+            burn: false,
         };
         self.step(step, &SyncConfig::default(), now).unwrap()
     }
@@ -315,6 +316,7 @@ fn an_empty_wal_and_an_empty_database_have_nothing_to_snapshot() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
+        burn: false,
     };
     let failed = rig.step(step, &SyncConfig::default(), 1).unwrap_err();
     assert!(matches!(failed.fault, Fault::NothingToSnapshot));
@@ -432,6 +434,7 @@ fn operator_snapshot(after: &Position) -> Step {
         after: Some(after.txid()),
         prev_timestamp: Some(after.timestamp()),
         cause: SnapshotCause::OperatorRequested,
+        burn: false,
     }
 }
 
@@ -502,6 +505,7 @@ fn a_local_rewind_empties_the_table_and_raises_no_mismatch() {
             synced: position.synced().offset(),
             committed: position.synced().offset(),
         },
+        burn: false,
     };
     rig.step_at(rewound).unwrap();
     assert_eq!(rig.pages.mismatch(), None);
@@ -736,6 +740,7 @@ fn a_cap_never_cuts_a_snapshot_short() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
+        burn: false,
     };
     let synced = rig.step(step, &capped(1), 1).unwrap();
     assert!(
@@ -825,6 +830,7 @@ fn a_page_that_changes_between_scan_and_read_is_a_retry_and_stages_nothing() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
+        burn: false,
     };
     let committed = CommittedRead::new(rig.wal.committed_end(), 0, rig.wal.epoch()).unwrap();
     let failed = block_on(sync_step(
@@ -851,6 +857,7 @@ fn a_staging_commit_error_returns_the_same_step_and_the_retry_overwrites_the_fil
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
+        burn: false,
     };
     rig.store
         .inject_failure_after_publish(StoreError::Transient {
@@ -885,6 +892,7 @@ fn a_corrupt_committed_frame_stops() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
+        burn: false,
     };
     let failed = rig.step(step, &SyncConfig::default(), 1).unwrap_err();
     assert!(matches!(failed.fault, Fault::WalCorruptBelowCommitted));
@@ -949,7 +957,15 @@ fn a_large_file_reaches_the_upload_in_writes_of_the_flush_size() {
     let map = PageMap::new(PS);
     let plan = Plan::new(&map, None, nz(pages), PS);
     let origin = WalOrigin::new(32, 0, 1, 2).unwrap();
-    let header = Header::new(header_fields(Txid::MIN, nz(pages), PS, origin, ts(1), 0)).unwrap();
+    let header = Header::new(header_fields(
+        TxidRange::single(Txid::MIN),
+        nz(pages),
+        PS,
+        origin,
+        ts(1),
+        0,
+    ))
+    .unwrap();
     let mut chunks = Chunks::default();
     let mut wal = reader(wal.file_bytes());
     block_on(fill(
@@ -988,7 +1004,15 @@ fn a_small_file_reaches_the_upload_in_one_write() {
     let map = PageMap::new(PS);
     let plan = Plan::new(&map, None, nz(4), PS);
     let origin = WalOrigin::new(32, 0, 1, 2).unwrap();
-    let header = Header::new(header_fields(Txid::MIN, nz(4), PS, origin, ts(1), 0)).unwrap();
+    let header = Header::new(header_fields(
+        TxidRange::single(Txid::MIN),
+        nz(4),
+        PS,
+        origin,
+        ts(1),
+        0,
+    ))
+    .unwrap();
     let mut chunks = Chunks::default();
     let mut wal = reader(wal.file_bytes());
     block_on(fill(
@@ -1074,7 +1098,7 @@ proptest! {
     ) {
         let txid = Txid::new(txid).unwrap();
         let origin = WalOrigin::new(offset, size, salts.0, salts.1).unwrap();
-        let fields = header_fields(txid, nz(commit), PS, origin, ts(millis), node);
+        let fields = header_fields(TxidRange::single(txid), nz(commit), PS, origin, ts(millis), node);
         prop_assert!(!fields.tracked);
         prop_assert_eq!(fields.pre_apply, None);
         prop_assert_eq!(fields.wal, Some(origin));
@@ -1239,6 +1263,7 @@ fn sync_copy(chain: &mut Chain, copy: &Copy, ps: PageSize, cap: Option<NonZeroU6
                 after: None,
                 prev_timestamp: None,
                 cause: SnapshotCause::FirstSync,
+                burn: false,
             },
             Step::Incremental,
         );
@@ -1524,6 +1549,7 @@ fn snapshot_step() -> Step {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
+        burn: false,
     }
 }
 

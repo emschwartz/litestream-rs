@@ -177,7 +177,14 @@ fn no_level_zero_file_at_the_newest_transaction_is_no_newest_staged_file() {
 fn a_replica_newest_staged_file_without_a_wal_origin_is_no_newest_staged_file() {
     let wal = fresh();
     let origin = WalOrigin::new(32, 0, 1, 2).unwrap();
-    let mut fields = crate::sync::header_fields(txid(2), nz(3), PS, origin, ts(7), 0);
+    let mut fields = crate::sync::header_fields(
+        lsr_ltx::TxidRange::single(txid(2)),
+        nz(3),
+        PS,
+        origin,
+        ts(7),
+        0,
+    );
     fields.wal = None;
     let mut enc = Encoder::new(Vec::new(), Header::new(fields).unwrap()).unwrap();
     enc.write_page(pg(1), &vec![1; PS.bytes()]).unwrap();
@@ -207,7 +214,14 @@ fn a_replica_newest_staged_file_over_one_read_is_checked_whole() {
     let end = 32 + u64::from(count) * FRAME;
     let head = *reader(wal.file_bytes()).header();
     let origin = WalOrigin::new(32, end - 32, head.salts().salt1, head.salts().salt2).unwrap();
-    let fields = crate::sync::header_fields(txid(2), nz(count), PS, origin, ts(7), 0);
+    let fields = crate::sync::header_fields(
+        lsr_ltx::TxidRange::single(txid(2)),
+        nz(count),
+        PS,
+        origin,
+        ts(7),
+        0,
+    );
     let mut enc = Encoder::new(Vec::new(), Header::new(fields).unwrap()).unwrap();
     for (pgno, data) in &pages {
         enc.write_page(*pgno, data).unwrap();
@@ -252,7 +266,14 @@ fn review_a_rewind_of_two_transactions_regrowing_an_identical_newest_staged_file
         head.salts().salt2,
     )
     .unwrap();
-    let fields = crate::sync::header_fields(txid(2), nz(3), PS, origin, ts(7), 0);
+    let fields = crate::sync::header_fields(
+        lsr_ltx::TxidRange::single(txid(2)),
+        nz(3),
+        PS,
+        origin,
+        ts(7),
+        0,
+    );
     let mut enc = Encoder::new(Vec::new(), Header::new(fields).unwrap()).unwrap();
     enc.write_page(pg(2), &vec![2; PS.bytes()]).unwrap();
     enc.write_page(pg(3), &vec![3; PS.bytes()]).unwrap();

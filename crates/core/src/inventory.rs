@@ -157,6 +157,26 @@ impl Inventory {
         Self::from_parts(files.into_iter().collect(), BTreeMap::new())
     }
 
+    /// This inventory without the level-0 files that end inside `doubted`: what maintenance
+    /// plans from while a put whose answer was lost may still land there
+    /// (`docs/decisions/D425.md`). A file ending past it stays, for the other-writer check.
+    /// Part of a sorted list of distinct keys is one.
+    #[must_use]
+    pub(crate) fn hiding(&self, doubted: lsr_ltx::TxidRange) -> Self {
+        let files = self
+            .files
+            .iter()
+            .filter(|info| {
+                info.key.level() != Level::ZERO || !doubted.contains(info.key.range().max())
+            })
+            .copied()
+            .collect();
+        Self {
+            files,
+            skipped: self.skipped.clone(),
+        }
+    }
+
     /// This inventory with the files and unrecognized-name counts of `levels` taken from
     /// `fetched` instead: a kept listing refreshed where a newer one was made.
     ///

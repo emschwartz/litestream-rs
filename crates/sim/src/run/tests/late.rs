@@ -449,3 +449,47 @@ fn a_stop_over_a_late_upload_older_than_the_staging_the_process_booted_from_is_e
     assert_eq!(stop, Some(StopCause::OtherWriter));
     assert!(runner.stop_expected(StopCause::OtherWriter));
 }
+
+/// Process 1 put 0000/1-1 and its put of 0000/2-2 is kept to land late; staging is wiped and
+/// process 1 dies. Process 2 boots over the replica's 1-1 with nothing staged, so the id after
+/// it may still be taken by process 1's put: it bridges that id (0000/2-3) instead of staging
+/// its own 2-2, and the late 2-2 lands beside the bridge, which reaches past it, so nothing
+/// stops for another writer and the run passes (docs/decisions/D425.md). Before the bridge,
+/// process 2 staged 2-2 with other bytes and the late put stopped it.
+#[test]
+fn a_late_put_of_a_dead_process_lands_beside_the_next_process_bridge() {
+    use lsr_store_s3::{Fault, Shape};
+    let starts = [vec![Op::Shutdown], vec![Op::Tick, Op::Tick, Op::Tick]];
+    for start in starts {
+        for after_boot in 0..4 {
+            let mut runner = Runner::configured(
+                Seed::new(1),
+                &Opts {
+                    remote_s3: true,
+                    ..Opts::default()
+                },
+            );
+            let wire = wire(&runner);
+            apply_all(&mut runner, &start);
+            apply_all(&mut runner, &[Op::Tick]);
+            wire.push(Fault::LandsLate { on: Shape::Put });
+            apply_all(&mut runner, &[commit_op(), Op::Tick, Op::Tick]);
+            let wipe = [Op::Meta(MetaOp::DeleteAll), Op::Crash(CrashKind::Process)];
+            apply_all(&mut runner, &wipe);
+            apply_all(&mut runner, &[Op::Tick]);
+            for _ in 0..after_boot {
+                apply_all(&mut runner, &[Op::Tick]);
+            }
+            assert_eq!(wire.late(), 1, "{start:?} {after_boot}");
+            assert!(runner.land_late(0).unwrap());
+            for _ in 0..20 {
+                if let Step::Stopped(cause) = runner.step(None).unwrap().0 {
+                    panic!("{start:?} {after_boot}: stopped {cause:?}");
+                }
+            }
+            runner
+                .finish()
+                .unwrap_or_else(|v| panic!("{start:?} {after_boot}: {v}"));
+        }
+    }
+}

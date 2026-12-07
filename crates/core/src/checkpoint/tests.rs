@@ -390,6 +390,7 @@ impl Rig {
             after: None,
             prev_timestamp: None,
             cause: SnapshotCause::FirstSync,
+            burn: false,
         };
         match self.step(step, 1000) {
             Synced::Wrote {

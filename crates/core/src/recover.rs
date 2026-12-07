@@ -187,7 +187,10 @@ impl NewestStagedFile {
         let known = scanned.get(&txid);
         let header = header_known_or_read(staging, known, &newest.key).await?;
         let unreadable = Self::Unreadable { txid };
-        let Some(header) = header.filter(|_| newest.key.range().min() == txid) else {
+        // One id, or two for a bridge (`crate::sync::Step::Snapshot`).
+        let span =
+            newest.key.range().min() == txid || newest.key.range().min().next() == Some(txid);
+        let Some(header) = header.filter(|_| span) else {
             return Ok(Some(unreadable));
         };
         let Some(origin) = Origin::of(&header) else {

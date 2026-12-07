@@ -1139,7 +1139,8 @@ pub fn bucket_rolled_back() -> Scenario {
                 Op::Remote(RemoteOp::RollBack),
                 Op::Remote(RemoteOp::RollBack),
             ],
-            ticks(SETTLE),
+            // Room for the snapshot over two ids and its cap that follow the drop.
+            ticks(SETTLE * 2),
             vec![Op::Restore],
         ],
         vec![
@@ -1156,8 +1157,10 @@ pub fn bucket_rolled_back() -> Scenario {
 /// the maintenance listing that follows it. The settling ticks first give the engine a whole
 /// listing, so the listing that follows is a short pass, whose own check reports it (a whole
 /// listing is checked separately, and would report it first on a fresh engine): the listing ends below what the engine confirmed,
-/// the regression is reported and, as configured, replication goes on. The staged copy is
-/// still there, so the engine sends it again, and a restore finds the replica whole.
+/// the regression is reported and, as configured, replication goes on. The engine let go of
+/// the confirmed file's token, so it drops the staged copy; it had sent that id, so the
+/// snapshot that follows takes two ids and a cap follows (`docs/decisions/D425.md`), and a
+/// restore finds the replica whole.
 #[must_use]
 pub fn bucket_rolled_back_while_idle() -> Scenario {
     build(
@@ -1171,7 +1174,7 @@ pub fn bucket_rolled_back_while_idle() -> Scenario {
                 Op::Tick,
                 Op::Remote(RemoteOp::RollBack),
             ],
-            ticks(SETTLE),
+            ticks(SETTLE * 2),
             vec![Op::Restore],
         ],
         vec![

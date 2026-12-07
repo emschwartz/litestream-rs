@@ -396,6 +396,7 @@ fn rust_chain(ps: u32, cap: Option<u64>) -> (Vec<Vec<u8>>, Vec<u8>) {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
+        burn: false,
     };
     let mut synced = run(step, &wal, 1000);
     for (i, pages) in [vec![3], vec![1, 2, 3, 4], vec![2], vec![5, 1]]

@@ -170,9 +170,10 @@ fn regressed(seen: &[Tick]) -> bool {
 
 /// A replica that lost its newest file while the engine ran: the next maintenance listing ends
 /// below what the engine confirmed, the regression is reported, and replication goes on. The
-/// staged copy of the lost file is still there, so the listing's relist sends it again, and the
-/// replica holds it once more. A hole below the newest file is not watched here (restore reports
-/// it, `docs/decisions/D173.md`).
+/// engine let go of the confirmed file's token, so it drops the staged copy and snapshots; the
+/// id it had sent is never sent again with other pages, so the snapshot takes 2 and 3 and a cap
+/// follows (`docs/decisions/D425.md`). A hole below the newest file is not watched here (restore
+/// reports it, `docs/decisions/D173.md`).
 #[test]
 fn a_rollback_while_running_is_seen_by_the_next_maintenance_listing() {
     let mut rig = Rig::new();
@@ -188,11 +189,9 @@ fn a_rollback_while_running_is_seen_by_the_next_maintenance_listing() {
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
         "{seen:?}"
     );
-    assert_eq!(
-        newest_l0(&rig),
-        Some(lost),
-        "the staged copy is sent again: {seen:?}"
-    );
+    assert_eq!(lost, 2);
+    assert_eq!(newest_l0(&rig), Some(4), "{seen:?}");
+    assert_eq!(restored(&rig), 2);
 }
 
 /// A whole listing, which the short pass's own check does not stand in for, reports a replica

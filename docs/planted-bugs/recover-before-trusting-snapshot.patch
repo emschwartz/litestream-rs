@@ -1,18 +1,14 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index a123e624..99364f92 100644
+index 24fc0c13d..79ba29b79 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1563,13 +1563,6 @@ impl Actor {
+@@ -2131,9 +2131,6 @@ impl Actor {
              // database, which holds only while the WAL still follows the
              // position: recovery first, and a verdict (a WAL that moved
              // under the position) replaces the cause with one that clears it.
 -            (Some(cause), Some(position)) if !snapshot_clears(&cause) => Ok(self
 -                .recovered(len, reader, committed, &position)?
--                .map(|_| Step::Snapshot {
--                    after: self.snapshot_after(),
--                    prev_timestamp: Some(position.timestamp()),
--                    cause,
--                })),
-             (Some(cause), position) => Ok(Ok(Step::Snapshot {
-                 after: self.snapshot_after(),
-                 prev_timestamp: position.map(|position| position.timestamp()),
+-                .map(|_| self.snapshot_step(Some(position.timestamp()), cause))),
+             (Some(cause), position) => Ok(Ok(
+                 self.snapshot_step(position.map(|position| position.timestamp()), cause)
+             )),

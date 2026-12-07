@@ -47,6 +47,17 @@ fn newest(replica: &Path) -> u64 {
         .unwrap()
 }
 
+/// Whether `txid` is a first id a two-id level-0 file covers: the snapshot the start takes over
+/// an id a put of the killed process may still have in flight (`docs/decisions/D425.md`). No
+/// state is named there.
+fn inside_a_bridge(replica: &Path, txid: u64) -> bool {
+    let inventory = block_on(Inventory::load(&FsStore::new(replica))).unwrap();
+    inventory.level(Level::ZERO).iter().any(|info| {
+        let range = info.key.range();
+        range.min().get() <= txid && txid < range.max().get()
+    })
+}
+
 /// Points the name the configuration gives the replica at `to`, in one step: a new link renamed
 /// over the old one. Whatever the replicator is in the middle of, it finds the old place or the
 /// new one, never a missing directory, which an upload would create again under the test.
@@ -141,7 +152,7 @@ fn a_new_meta_directory_after_an_unreachable_replica_and_a_kill_carries_on() {
     let newest = newest(&replica);
     assert!(newest > tip, "nothing uploaded above {tip}");
     let mut last = 0;
-    for n in 1..=newest {
+    for n in (1..=newest).filter(|n| !inside_a_bridge(&replica, *n)) {
         let txid = Txid::new(n).unwrap();
         let got = restored(
             dir.path(),

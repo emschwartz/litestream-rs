@@ -101,3 +101,32 @@ fn an_object_that_fits_is_cut_at_the_configured_part() {
         drop(upload);
     }
 }
+
+/// A level-0 file of two ids (a bridge) goes as a multipart upload however small it is, and a
+/// one-id file of the same bytes as one PUT: a bridge still in flight when its process dies is
+/// aborted by the next boot's sweep of open uploads (docs/decisions/D425.md).
+#[test]
+fn a_small_level_zero_file_of_two_ids_goes_in_parts() {
+    use lsr_store_s3::Shape;
+    for (min, max, want) in [
+        (1, 1, vec![Shape::Put]),
+        (
+            1,
+            2,
+            vec![Shape::CreateMultipart, Shape::UploadPart, Shape::Complete],
+        ),
+    ] {
+        let (store, wire) = store();
+        let mut upload = block_on(store.begin_sized_upload(
+            &key(0, min, max),
+            Timestamp::from_unix_millis(5),
+            WriteMode::New,
+            Some(64),
+        ))
+        .unwrap();
+        block_on(upload.write(&[7_u8; 64])).unwrap();
+        block_on(upload.commit()).unwrap();
+        let shapes: Vec<_> = wire.requests().iter().filter_map(|r| r.shape).collect();
+        assert_eq!(shapes, want, "{min}-{max}");
+    }
+}

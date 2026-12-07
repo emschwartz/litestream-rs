@@ -223,8 +223,8 @@ fn pending_files_from_a_gone_generation_are_uploaded_before_the_snapshot() {
 
 /// The replica's newest level-0 object is torn and its staged copy, which
 /// boot's listing would upload over it, does not chain to the file before it: the object stays as
-/// listed and is confirmed, and the snapshot takes the transaction after it,
-/// never the listed one.
+/// listed and is confirmed, and the snapshot starts at the transaction after it, never the
+/// listed one.
 #[test]
 fn a_refused_copy_of_a_torn_tail_leaves_the_listed_key_to_the_replica() {
     let (mut rig, mut actor) = caught_up();
@@ -258,10 +258,10 @@ fn a_refused_copy_of_a_torn_tail_leaves_the_listed_key_to_the_replica() {
     );
     rig.settle(&mut actor, T0 + 2);
     assert!(replica_holds(&rig, 3, &torn));
-    // The snapshot took 4 (the torn object keeps a full decode of every
-    // level-0 file from running here).
+    // The snapshot took 4 and 5, since the staged tail that never chained says nothing of a put
+    // of 4 (the torn object keeps a full decode of every level-0 file from running here).
     assert!(
-        ranges(&rig.remote).contains(&(4, 4)),
+        ranges(&rig.remote).contains(&(4, 5)),
         "{:?}",
         ranges(&rig.remote)
     );

@@ -1,14 +1,14 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 2277d4143..d2715b048 100644
+index 24fc0c13d..4d1e02358 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1270,7 +1270,8 @@ impl Actor {
+@@ -1563,7 +1563,8 @@ impl Actor {
              Ok(seeded) => seeded,
              Err(fault) => return self.boot_failed(fault, took(), now),
          };
 -        self.quiet_at_boot(quiet);
 +        let _ = quiet;
 +        self.quiet_at_boot(BTreeSet::new());
-         // Every step succeeded: the engine is assigned whole.
-         self.engine = Engine {
-             course,
+         // A bridge the boot continues from is owed its cap; a boot that snapshots stages its
+         // own course (`absorb`).
+         let cap_owed = bridge

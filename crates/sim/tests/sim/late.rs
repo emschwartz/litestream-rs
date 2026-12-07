@@ -192,13 +192,14 @@ fn a_snapshot_that_lands_late_keeps_the_time_its_upload_began() {
     }
 }
 
-/// A known defect, pinned (`docs/limitations.md`, nightly seed 0x0000126d6ded42c2, shortened):
-/// a put of level-0 file 2 times out and the process shuts down; the next start stages other
-/// changes under id 2, retention deletes that file, and the first put then lands under the
-/// freed name. A restore to transaction 2 returns the old file's database with no error. The
-/// fix waits on the owner; until then this test asserts the failure, and fails once it is gone.
+/// Nightly seed 0x0000126d6ded42c2, shortened: a put of level-0 file 2 times out and the process
+/// shuts down, and the put lands late. The next start cannot show the put is over, so it never
+/// stages other changes under id 2: its snapshot takes 2 and 3 and a cap follows
+/// (`docs/decisions/D425.md`). Before that, retention deleted the next start's own file 2 and the
+/// late put came back under the freed name, and a restore to transaction 2 returned the old
+/// file's database with no error.
 #[test]
-fn a_late_put_after_retention_brings_back_an_older_file_at_a_reused_id() {
+fn a_late_put_after_retention_never_brings_back_an_older_file_at_a_reused_id() {
     use lsr_sim::generate::{Hold, MetaOp, WalOp};
     let ops = vec![
         Op::Tick,
@@ -239,12 +240,7 @@ fn a_late_put_after_retention_brings_back_an_older_file_at_a_reused_id() {
         restore_polls: 1,
         ..Opts::default()
     };
-    let failure = run_ops(Seed::new(0x0000_126d_6ded_42c2), &ops, &opts)
-        .err()
-        .map(|failure| failure.to_string())
-        .unwrap_or_default();
-    assert!(
-        failure.contains("restoring Txid(Txid(0000000000000002)) differs from commit 2"),
-        "the defect is gone or changed: update docs/limitations.md and this test: {failure}"
-    );
+    if let Err(failure) = run_ops(Seed::new(0x0000_126d_6ded_42c2), &ops, &opts) {
+        panic!("{failure}");
+    }
 }

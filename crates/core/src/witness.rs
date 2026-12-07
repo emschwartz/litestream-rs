@@ -44,12 +44,14 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 
-use lsr_ltx::{Decoder, Event, FileChecksum, Header, PageChecksum, PageNo, Timestamp, Txid};
+use lsr_ltx::{
+    Decoder, Event, FileChecksum, Header, PageChecksum, PageNo, Timestamp, Txid, TxidRange,
+};
 use lsr_wal::{Salts, WalOffset};
 
 use crate::fault::role::Role;
 use crate::fault::{BugSite, Fault};
-use crate::layout::FileKey;
+use crate::layout::{FileKey, Level};
 use crate::pages::Seeding;
 use crate::recover::{BootWal, Compare, NewestStagedFile, Origin, Scanned};
 use crate::store::{ObjectStore, ReadLen, Seeing, Seen, StoreError};
@@ -204,6 +206,20 @@ impl Witnesses {
         self.by_txid
             .get(&key.range().max())
             .filter(|token| token.key == *key)
+    }
+
+    /// The key of the pending file that starts at `txid`: one id, or two for a bridge.
+    pub(crate) fn starting_at(&self, txid: Txid) -> Option<FileKey> {
+        self.by_txid
+            .range(txid..)
+            .next()
+            .map(|(_, token)| token.key)
+            .filter(|key| key.range().min() == txid)
+    }
+
+    /// The key of the pending file that ends at `txid`.
+    pub(crate) fn ending_at(&self, txid: Txid) -> Option<FileKey> {
+        self.by_txid.get(&txid).map(|token| token.key)
     }
 
     /// Lets go of every token through `confirmed`.
@@ -418,17 +434,22 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
                 confirmed = Some(info.key.range().max());
                 expect = info.key.range().max().next();
             }
-            let tail = confirmed.map(FileKey::staged);
             let pending = confirmed.is_none_or(|tip| info.key.range().max() > tip);
             // Past the cap a file could get no token: it goes as a file that leaves a gap
-            // does, unread, and the WAL stages it again once uploads make room.
-            let wanted = expect.map(FileKey::staged);
-            if pending && (scan.tokens.len() >= MAX_WITNESSED || Some(info.key) != wanted) {
+            // does, unread, and the WAL stages it again once uploads make room. A file follows
+            // when it starts at the id expected: one id, or two for a bridge.
+            let follows = expect.is_some_and(|expect| {
+                info.key.range().min() == expect
+                    && expect
+                        .next()
+                        .is_some_and(|next| info.key.range().max() <= next)
+            });
+            if pending && (scan.tokens.len() >= MAX_WITNESSED || !follows) {
                 scan.bad = Some((info.key, Bad::Unchained));
                 return Ok(scan);
             }
-            if let (true, false, Some(tail), Some(remote)) = (pending, linked, tail, remote) {
-                prev = walk(remote, tail, S::fault, |_| Ok(()))
+            if let (true, false, Some(tip), Some(remote)) = (pending, linked, confirmed, remote) {
+                prev = replica_tip(remote, tip)
                     .await?
                     .and_then(|file| link_of(&file.header));
                 linked = true;
@@ -457,7 +478,7 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
                 scan.tokens.push(Witnessed::of_read(info.key, &read.file));
                 expect = info.key.range().max().next();
             }
-            linked |= Some(info.key) == tail;
+            linked |= Some(info.key.range().max()) == confirmed;
             prev = link;
             scan.seeding.add(&info.key, &header, &read.pages);
             scan.scanned
@@ -465,6 +486,21 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
         }
     }
     Ok(scan)
+}
+
+/// The replica's file at its newest transaction `tip`, read whole: the single-id key, or a
+/// bridge's (`crate::sync::Step::Snapshot`) when the replica holds no single-id file there.
+async fn replica_tip<S: Role>(remote: &S, tip: Txid) -> Result<Option<Decoded>, Fault> {
+    if let Some(file) = walk(remote, FileKey::staged(tip), S::fault, |_| Ok(())).await? {
+        return Ok(Some(file));
+    }
+    let Some(bridge) = tip.prev().and_then(|min| TxidRange::new(min, tip)) else {
+        return Ok(None);
+    };
+    walk(remote, FileKey::new(Level::ZERO, bridge), S::fault, |_| {
+        Ok(())
+    })
+    .await
 }
 
 /// Reads the staged file `key` whole, once: verified, with its pages and what it is as a

@@ -986,22 +986,26 @@ fn course_begun_behind() -> (Rig, Actor, i64) {
 /// A course that began with staging behind the replica staged its files at transactions
 /// the replica already holds. The boot that lists the replica deletes them before it judges
 /// anything, and decides as if the course had not run: the WAL still vouches for the
-/// replica's newest file, so it continues from there, and the replica's file is untouched.
+/// replica's newest file, so it builds on it, and the replica's file is untouched.
 #[test]
 fn a_course_begun_behind_the_replica_is_dropped_when_the_replica_is_listed() {
     let (mut rig, mut actor, at) = course_begun_behind();
     up(&rig);
     let seen = run(&mut rig, &mut actor, at + 600_000, at + 600_000);
     no_stop(&seen);
+    let behind = Some(SnapshotCause::BehindRemote {
+        local: Txid::new(2).unwrap(),
+    });
     assert!(
         seen.iter()
-            .any(|tick| event(tick) == Some(&Event::Booted { cause: None })),
+            .any(|tick| event(tick) == Some(&Event::Booted { cause: behind })),
         "{seen:?}"
     );
     assert_eq!(actor.kept.local, LocalTry::Spent);
-    // Commits 4 and 5 go up as the one file the boot's engine staged for them, above the
-    // replica's own transaction 3.
-    assert_eq!(uploaded(&seen), vec![4]);
+    // Staging behind the replica cannot show that nothing was sent past it, so commits 4 and
+    // 5 go up in a snapshot over 4 and 5 above the replica's own transaction 3, and a cap
+    // follows at 6 (`docs/decisions/D425.md`).
+    assert_eq!(uploaded(&seen), vec![6], "the bridge's cap");
     assert_eq!(restored(&rig), 5);
 }
 
@@ -1051,7 +1055,7 @@ fn a_courses_file_is_never_written_over_an_unreadable_replica_file() {
         no_stop(&seen);
         assert!(actor.booted(), "{seen:?}");
         assert!(apart(&rig).is_empty());
-        assert_eq!(uploaded(&seen), vec![4]);
+        assert_eq!(uploaded(&seen), vec![6], "the bridge's cap");
         assert_eq!(restored(&rig), 5);
     }
 }
@@ -1068,7 +1072,7 @@ fn the_files_of_a_course_that_ended_early_are_still_judged() {
     no_stop(&seen);
     assert!(actor.booted(), "{seen:?}");
     assert_eq!(actor.kept.local, LocalTry::Spent);
-    assert_eq!(uploaded(&seen), vec![4]);
+    assert_eq!(uploaded(&seen), vec![6], "the bridge's cap");
     assert_eq!(restored(&rig), 5);
 }
 
@@ -1103,7 +1107,7 @@ fn a_failed_delete_of_the_courses_files_is_tried_again() {
     no_stop(&seen);
     assert!(actor.booted(), "{seen:?}");
     assert_eq!(actor.kept.local, LocalTry::Spent);
-    assert_eq!(uploaded(&seen), vec![4]);
+    assert_eq!(uploaded(&seen), vec![6], "the bridge's cap");
     assert_eq!(restored(&rig), 5);
 }
 

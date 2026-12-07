@@ -282,6 +282,10 @@ pub struct Forcings {
     uploaded: BTreeSet<FileKey>,
     staging_seen: usize,
     remote_seen: usize,
+    /// The last id of the newest two-id level-0 file staged (a bridge): the single-id file
+    /// after it is its cap, which holds one page and no WAL range and is no snapshot
+    /// (`docs/decisions/D425.md`).
+    bridged: Option<u64>,
     /// The WAL header's salts when last looked at.
     wal: Option<(u32, u32)>,
     /// Whether our read transaction pinned the WAL when last looked at.
@@ -308,6 +312,7 @@ impl Forcings {
             uploaded: BTreeSet::new(),
             staging_seen: 0,
             remote_seen: 0,
+            bridged: None,
             wal: None,
             pinned: false,
             snapshots: NeedlessSnapshot::default(),
@@ -491,7 +496,18 @@ impl Forcings {
                     ..
                 } if key.level().get() == 0 => {
                     staged.any = true;
-                    if origin.is_none_or(|origin| origin.size() == 0) {
+                    let (min, max) = (key.range().min().get(), key.range().max().get());
+                    let cap =
+                        min == max && self.bridged.and_then(|end| end.checked_add(1)) == Some(min);
+                    if min != max {
+                        self.bridged = Some(max);
+                    }
+                    if cap {
+                        // A cap bounds the counter only when it happens to hold every page.
+                        if world.full_image(key) {
+                            staged.full = staged.full.saturating_add(1);
+                        }
+                    } else if origin.is_none_or(|origin| origin.size() == 0) {
                         staged.bare = staged.bare.saturating_add(1);
                     } else if world.full_image(key) {
                         staged.full = staged.full.saturating_add(1);

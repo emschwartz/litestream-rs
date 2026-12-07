@@ -1,8 +1,10 @@
 # A boot drop records only through the confirmed transaction, short of a tail judged torn.
 # Seed 0x3ed killed it until the boot witness's read of a refused key moved that history; the
-# core test that keeps a torn-looking tail kills it now.
+# core test that keeps a torn-looking tail killed it until a drop at the replica's next id began
+# to burn the id after it (docs/decisions/D425.md), which reaches past a torn-looking tail anyway;
+# the gate case with a drop above the next id kills it now.
 name = "boot-drop-record-capped-at-confirmed"
 fix = "88577ff"
 package = "lsr-core"
-tests = ["the_takeover_before_a_refused_copy_drop_covers_a_torn_looking_tail"]
+tests = ["a_drop_above_the_next_id_vouches_through_the_newest_listed_key"]
 unaided_miss = "Its decision (boot judgment, read verdict, identity or counter rule, metric) needs one precise read fault or history at one decision point; the swarm's random faults do not line up on it within its seeds, and a core unit test sets the input directly."

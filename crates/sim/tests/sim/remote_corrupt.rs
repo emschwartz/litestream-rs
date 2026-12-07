@@ -92,10 +92,12 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
             op: WalOp::RegrowSameSalts(0),
             ticks: 1,
         },
+        // The fourth upload: the third is the boot's bridge, sent in parts whose checksums
+        // catch the damage, and the store must keep a whole put's corrupted bytes.
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
-            ahead: 2,
+            ahead: 3,
             shape: FaultShape::CorruptPublish,
         },
         Op::SecondWriter { ticks: 1 },

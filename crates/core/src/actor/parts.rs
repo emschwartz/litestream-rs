@@ -523,9 +523,20 @@ pub(super) struct Engine {
     /// files vouched for, through the takeover record it kept first: the
     /// replica may hold those files unconfirmed (an upload whose answer was
     /// lost), so a listing never calls them another writer's; one that finds
-    /// them confirms them, and the snapshot goes above them. Only this
-    /// engine's own drops set it, never an operator's or a boot's record.
+    /// them confirms them, and the snapshot goes above them. This engine's
+    /// own drops set it, and a bridge it is about to stage (the ids it burns are
+    /// its own, `docs/decisions/D425.md`), never an operator's or a boot's record.
     pub(super) dropped_through: Option<Txid>,
+    /// The replica's next level-0 id when a put of it may still be in flight from this engine
+    /// or a process before it, with content the replica does not hold as confirmed: a drop
+    /// took the staged file a put was sent from, or a boot could not show that nothing was
+    /// sent there. A snapshot that would take this id takes it and the next as one file (the
+    /// bridge, [`crate::sync::Step::Snapshot`]), so no new content is ever sent under a name
+    /// an older put may still land at (`docs/decisions/D425.md`).
+    pub(super) doubt: Option<Txid>,
+    /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
+    /// holds nothing new (the cap, [`crate::sync::Step::Cap`]).
+    pub(super) cap_owed: bool,
     /// The uploader's tokens for the pending staged files (`crate::witness`):
     /// held in memory only, so a new engine witnesses again at boot.
     pub(super) witnesses: Witnesses,
@@ -628,6 +639,8 @@ impl Engine {
             maintain: Maintain::default(),
             pruned: None,
             dropped_through: None,
+            doubt: None,
+            cap_owed: false,
             witnesses: Witnesses::new(),
             held_at_cap: None,
             sent: Sent::default(),

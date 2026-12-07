@@ -84,6 +84,24 @@ impl Runner {
         self.judge_replaces(events.get(from..).unwrap_or_default(), reported)
     }
 
+    /// No key went out twice with other pages, and no level-0 file of more than one id landed
+    /// after a later process's boot sweep: the two ways an id whose put is in doubt could be
+    /// taken again (`docs/decisions/D425.md`). Both are read at the store, below the engine.
+    pub(super) fn judge_burned_ids(&self) -> Result<(), Violation> {
+        let log = &self.w.remote_recorder;
+        if let Some(key) = log.sent_other_pages().first() {
+            return Err(Violation::KeySentWithOtherPages {
+                key: key.to_string(),
+            });
+        }
+        match log.landed_after_sweep().first() {
+            Some(key) => Err(Violation::BridgeLandedAfterSweep {
+                key: key.to_string(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Notes, for each request newly kept to land late, which process sent it, whether that
     /// process has reported, and what the replica held. Asked after each tick and before a
     /// process is replaced, so one process's report never stands for another's request.

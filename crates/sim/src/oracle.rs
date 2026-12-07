@@ -539,6 +539,22 @@ pub enum Violation {
         /// The file.
         key: String,
     },
+    /// The engine sent a put of a key it had sent before with other pages: when the answer to
+    /// the first was lost, either may be what the key holds, and a restore that reads one
+    /// builds another database than one that reads the other (`docs/decisions/D425.md`).
+    #[error("{key} was sent again with other pages")]
+    KeySentWithOtherPages {
+        /// The file.
+        key: String,
+    },
+    /// A level-0 file of more than one id landed after a later process swept the open
+    /// uploads at its boot: a bridge goes in parts so that the sweep aborts a stale one,
+    /// which then lands in no listing that process plans from (`docs/decisions/D425.md`).
+    #[error("{key} landed after a later process swept the open uploads")]
+    BridgeLandedAfterSweep {
+        /// The file.
+        key: String,
+    },
     /// After every injected fault healed and the app let go, a task was
     /// still stalled on a retried fault the world no longer imposes: the
     /// engine is stuck retrying, and health says degraded for nothing.

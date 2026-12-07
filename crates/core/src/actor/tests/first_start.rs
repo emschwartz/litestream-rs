@@ -313,7 +313,11 @@ fn a_first_start_after_a_restore_does_not_hold_the_levels_or_write_another_snaps
     now += 60_000;
     let hour = now + 3_600_000;
     let after = written(&mut rig, &mut actor, &mut now, hour, &mut |_| {});
-    assert_eq!(after, vec![0, 1, 2, 3]);
+    assert_eq!(
+        after,
+        vec![0, 0, 1, 2, 3],
+        "a bridge and its cap, then the levels"
+    );
     for level in [1, 2, 3] {
         let files = Rig::files(&rig.remote, Level::new(level).unwrap());
         let ranges: Vec<_> = files
@@ -322,8 +326,8 @@ fn a_first_start_after_a_restore_does_not_hold_the_levels_or_write_another_snaps
             .collect();
         assert_eq!(
             ranges,
-            vec![(2, 2)],
-            "level {level} starts above the snapshot"
+            vec![(2, 4)],
+            "level {level} starts above the snapshot, at the bridge"
         );
     }
     assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
@@ -462,7 +466,7 @@ mod other_copies {
     /// read of page 1, the schema's root, which here holds no b-tree, so the walk ends there. A
     /// schema with more pages costs one read of each, never of the data pages. Only a start
     /// that runs the check (a fresh working folder over a replica it cannot account for) pays
-    /// it; a start that continues from its own staging reads nothing extra.
+    /// it; a start that continues from its own staging reads nothing extra but the cap's page.
     #[test]
     fn a_start_with_an_empty_working_folder_reads_each_page_twice_and_the_schema_once() {
         let mut rig = redeployed_with_a_new_meta_directory();
@@ -470,7 +474,10 @@ mod other_copies {
         let reads = reads_after(&mut rig, |rig| {
             rig.settle(&mut actor, T0 + 2);
         });
-        let (pages, schema_reads) = (3, 1);
-        assert_eq!(reads, 2 * pages + schema_reads);
+        // Such a start cannot show that no put of the replica's next id is still in flight,
+        // so its snapshot takes two ids and a one-page cap follows it (`docs/decisions/D425.md`):
+        // one more read, of the page the cap holds.
+        let (pages, schema_reads, cap_reads) = (3, 1, 1);
+        assert_eq!(reads, 2 * pages + schema_reads + cap_reads);
     }
 }

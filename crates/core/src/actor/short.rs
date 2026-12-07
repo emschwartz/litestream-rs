@@ -21,6 +21,7 @@ impl Actor {
             && !maintain.read_back_owed
             && !maintain.state.has_distrusted()
             && self.kept.kept_restore_point().is_none()
+            && !self.doubt_open()
     }
 
     /// One maintenance pass's decision over a short listing, or the tick of the fault it found.

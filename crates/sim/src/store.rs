@@ -1261,6 +1261,19 @@ struct TapState {
     // The newest transaction of each level-0 upload begun, in order, noted before the store
     // answers: a put whose answer is lost may still hold its id on the replica.
     begun_level_zero: Vec<Txid>,
+    // The pages of each key's first put answered with a failure that may still have landed
+    // (`pages_digest`), and the keys sent again with others after one, in order.
+    doubted_pages: BTreeMap<FileKey, u64>,
+    sent_other_pages: Vec<FileKey>,
+    // Counts begun uploads and boot sweeps, so each knows which came first.
+    seq: u64,
+    // Where the newest boot sweep of open uploads that succeeded came.
+    last_sweep: Option<u64>,
+    // Where each level-0 upload of more than one id began, by key and digest.
+    multi_sent: BTreeMap<(FileKey, u64), u64>,
+    // Level-0 files of more than one id that landed after a boot sweep that came after their
+    // upload began, in order.
+    after_sweep: Vec<FileKey>,
 }
 
 impl std::fmt::Debug for TapState {
@@ -1302,6 +1315,27 @@ impl RecorderLog {
     #[must_use]
     pub fn rejected(&self) -> Vec<FileKey> {
         lock(&self.state).rejected.clone()
+    }
+
+    /// The keys sent again with other pages after a put of them was answered with a failure
+    /// that may still have landed, in order (`docs/decisions/D425.md`).
+    #[must_use]
+    pub fn sent_other_pages(&self) -> Vec<FileKey> {
+        lock(&self.state).sent_other_pages.clone()
+    }
+
+    /// The level-0 files of more than one id that landed after a boot sweep of a later
+    /// process: a bridge is sent in parts so that the sweep aborts it (`docs/decisions/D425.md`).
+    #[must_use]
+    pub fn landed_after_sweep(&self) -> Vec<FileKey> {
+        lock(&self.state).after_sweep.clone()
+    }
+
+    /// The next place among begun uploads and boot sweeps.
+    fn next_seq(&self) -> u64 {
+        let mut s = lock(&self.state);
+        s.seq = s.seq.saturating_add(1);
+        s.seq
     }
 
     /// The keys of the deletes of one key alone that reached the store and were not answered
@@ -1415,6 +1449,12 @@ impl RecorderLog {
                         let header = bytes.get(..HEADER_LEN).and_then(parse_header);
                         let digest = content_digest(&bytes);
                         let begun = s.unlanded.remove(&(key, digest)).unwrap_or(at);
+                        if s.multi_sent
+                            .get(&(key, digest))
+                            .is_some_and(|began| s.last_sweep > Some(*began))
+                        {
+                            s.after_sweep.push(key);
+                        }
                         RecorderEvent::Put {
                             key,
                             mode,
@@ -1587,6 +1627,8 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             created_at,
             begun,
             head: Vec::new(),
+            body: Vec::new(),
+            begun_seq: self.log.next_seq(),
             wrote: 0,
             digest: DIGEST_SEED,
             first: Arc::default(),
@@ -1631,7 +1673,12 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 
     async fn remove_scratch(&self) -> Result<u64, StoreError> {
-        self.inner.remove_scratch().await
+        let swept = self.inner.remove_scratch().await;
+        if swept.is_ok() {
+            let seq = self.log.next_seq();
+            self.log.with(|s| s.last_sweep = Some(seq));
+        }
+        swept
     }
 }
 
@@ -1645,6 +1692,10 @@ pub struct TapUpload<S: ObjectStore> {
     /// The simulator's clock when the upload began.
     begun: Timestamp,
     head: Vec<u8>,
+    /// Every byte written, which the commit decodes for the pages it sends.
+    body: Vec<u8>,
+    /// Where the upload began among begun uploads and boot sweeps (`TapState::seq`).
+    begun_seq: u64,
     wrote: u64,
     digest: u64,
     /// The bytes handed over with a source to read them back from: the first read, which
@@ -1752,6 +1803,30 @@ fn digest_more(hash: u64, bytes: &[u8]) -> u64 {
     })
 }
 
+/// FNV-1a over the pages an LTX file holds and the size it commits, in order; `None` for bytes
+/// that do not decode whole. Two files of one key with equal digests restore alike.
+fn pages_digest(bytes: &[u8]) -> Option<u64> {
+    let mut decoder = lsr_ltx::Decoder::new();
+    let mut hash = DIGEST_SEED;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (used, event) = decoder.feed(rest).ok()?;
+        match event {
+            Some(lsr_ltx::Event::Header(header)) => {
+                hash = digest_more(hash, &header.fields().commit.to_le_bytes());
+            }
+            Some(lsr_ltx::Event::Page(page)) => {
+                hash = digest_more(hash, &page.pgno().get().to_le_bytes());
+                hash = digest_more(hash, page.data());
+            }
+            None => {}
+        }
+        rest = rest.get(used..)?;
+    }
+    decoder.finish().ok()?;
+    Some(hash)
+}
+
 /// FNV-1a over an object's bytes, as [`RecorderEvent::Put`] records it.
 #[must_use]
 pub fn content_digest(bytes: &[u8]) -> u64 {
@@ -1819,6 +1894,7 @@ impl<S: ObjectStore> TapUpload<S> {
             None => self.inner.write(chunk).await?,
         }
         self.digest = digest_more(self.digest, chunk);
+        self.body.extend_from_slice(chunk);
         let room = HEADER_LEN.saturating_sub(self.head.len());
         self.head
             .extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
@@ -1845,6 +1921,8 @@ impl<S: ObjectStore> TapUpload<S> {
             created_at,
             begun,
             head,
+            body,
+            begun_seq,
             wrote,
             digest,
             first,
@@ -1852,10 +1930,28 @@ impl<S: ObjectStore> TapUpload<S> {
             open,
         } = self;
         let header = parse_header(&head);
+        let pages = pages_digest(&body);
         drop((first, open));
         let outcome = inner.commit().await;
         log.with(|s| {
             bump(&mut s.counts.commits);
+            if key.level() == Level::ZERO && key.range().min() < key.range().max() {
+                s.multi_sent.insert((key, digest), begun_seq);
+            }
+            // A put answered with a failure other than a refusal may still land, any time: a later
+            // put of the key with other pages races it, and either may be what the key holds.
+            if let Some(pages) = pages {
+                if s.doubted_pages
+                    .get(&key)
+                    .is_some_and(|first| *first != pages)
+                {
+                    s.sent_other_pages.push(key);
+                }
+                if matches!(&outcome, Err(err) if !matches!(err, StoreError::AlreadyExists { .. }))
+                {
+                    s.doubted_pages.entry(key).or_insert(pages);
+                }
+            }
             // An object the store accepted is recorded. The recorder sits below `Faults`, so a
             // commit it sees fail published only if the store failed after the bucket took it,
             // which the bucket itself says (`Recorder::landed_through`).

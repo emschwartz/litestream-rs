@@ -79,8 +79,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, Waker};
 
 use lsr_core::{
-    CorruptCause, CreatedAt, FileInfo, FileKey, Flight, ListedTime, PartNumber, ReadLen, Reread,
-    Rest, StoreError, StoreOp, Upload, WriteMode,
+    CorruptCause, CreatedAt, FileInfo, FileKey, Flight, Level, ListedTime, PartNumber, ReadLen,
+    Reread, Rest, StoreError, StoreOp, Upload, WriteMode,
 };
 use lsr_ltx::Timestamp;
 
@@ -892,10 +892,23 @@ impl<T: Transport> Upload for S3Upload<T> {
             return Err(ended());
         }
         self.over = true;
-        if self.multi.is_none() {
+        let bridge = self.key.level() == Level::ZERO
+            && self.key.range().min() != self.key.range().max()
+            && self.filling.len() > 0;
+        if self.multi.is_none() && !bridge {
             // Nothing written from a source yet is an empty object.
             let whole = self.filling.seal().unwrap_or(Bytes::Held(Vec::new()));
             return self.inner.put(&self.key, self.created_at, whole, self.mode);
+        }
+        // A bridge (a level-0 file of two ids) goes as a multipart upload whatever its size:
+        // one still in flight when its process ends is aborted by the next boot's sweep of
+        // open uploads, where nothing revokes a single PUT already sent
+        // (`docs/decisions/D425.md`).
+        if self.multi.is_none()
+            && let Err(err) = self.seal()
+        {
+            self.settle();
+            return Err(err);
         }
         let finished = self.finish();
         if finished.is_err() {

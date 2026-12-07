@@ -1,6 +1,6 @@
 //! Coverage marks for the soak: per fault class, counts a nightly gate can fail on.
 //!
-//! [`crate::reach`] counts states by name and gates the 96 fixed seeds. This
+//! [`crate::reach`] counts states by name and gates the 128 fixed seeds. This
 //! module adds the keying the soak is accountable for:
 //!
 //! - **Fault classes.** Every variant of every injector (`Op`, `MetaOp`,

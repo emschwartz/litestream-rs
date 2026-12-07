@@ -71,7 +71,9 @@ fn a_new_meta_directory_over_the_replica_plus_more_snapshots_above_it() {
         let at = page_one(&rig, RestoreTarget::Txid(tx(n)));
         assert_eq!(u64::from(at), n, "transaction {n}");
     }
-    assert_eq!(page_one(&rig, RestoreTarget::Txid(tx(4))), 4);
+    // The lost meta directory may have left a put of 4 in flight, so the snapshot takes 4 and 5
+    // (`docs/decisions/D425.md`): 4 is inside it, and 5 is the database as it is.
+    assert_eq!(page_one(&rig, RestoreTarget::Txid(tx(5))), 4);
     assert_eq!(page_one(&rig, RestoreTarget::Latest), 4);
 }
 
