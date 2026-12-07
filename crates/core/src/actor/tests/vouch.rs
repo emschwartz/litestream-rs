@@ -570,7 +570,7 @@ fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
         }
     }
     assert_eq!(actor.staged(), Some(tx(6)));
-    assert_eq!(actor.engine.in_flight.committed(), Some(tx(3)));
+    assert_eq!(actor.engine.in_flight.own_reach(), Some(tx(3)));
     let staged: Vec<FileKey> = Rig::files(&rig.staging, Level::ZERO)
         .iter()
         .map(|f| f.key)
@@ -1278,4 +1278,43 @@ fn a_replica_that_moves_under_a_sliced_identity_check_stops_the_boot() {
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
+}
+
+/// A restart whose reads of the replica's newest file (3, this engine's own upload) found it
+/// torn: the listing leaves 3 unconfirmed, for the staged copy to be put over it. Staging is then
+/// wiped before that put, and the reads come back whole. The staged copy is gone, so 3 can only
+/// be the engine's own earlier upload: the drop's takeover record covers it, the replica's copy
+/// stands and the snapshot goes above it, never a stop for another writer.
+#[test]
+fn a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_lost() {
+    let mut rig = three();
+    let key = FileKey::new(Level::ZERO, TxidRange::single(tx(3)));
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let stored = block_on(rig.remote.inner.read(&key, 0, all)).unwrap();
+    let mut short = stored.clone();
+    short.truncate(stored.len() / 2);
+    super::witness::put_l0(&rig.remote.inner, 3, &short);
+    let mut actor = go_like_actor();
+    let boot = rig.tick(&mut actor, T0 + 2);
+    assert_eq!(booted(&boot), Some(None), "{boot:?}");
+    super::witness::put_l0(&rig.remote.inner, 3, &stored);
+    let wiped: Vec<FileKey> = Rig::files(&rig.staging, Level::ZERO)
+        .iter()
+        .map(|f| f.key)
+        .collect();
+    block_on(rig.staging.inner.delete(&wiped)).unwrap();
+    rig.commit(4);
+    let seen = rig.follow(&mut actor, T0 + 2, 60);
+    no_stop(&seen);
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(3)));
+    // The replica's 3 is never written over: the one put is the snapshot above it.
+    let puts: Vec<u64> = seen
+        .iter()
+        .filter_map(|tick| match event(tick) {
+            Some(Event::Uploaded(Did::Put(info))) => Some(info.key.range().max().get()),
+            Some(_) | None => None,
+        })
+        .collect();
+    assert_eq!(puts, vec![4], "{seen:?}");
+    assert_eq!(super::restored(&rig), 4);
 }

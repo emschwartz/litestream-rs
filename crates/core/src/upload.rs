@@ -312,9 +312,12 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             state,
             did: Did::Nothing,
         })),
-        (UploadPlan::List, _) => list_step(state, staging, remote, newest_staged, vouched)
-            .await
-            .map(|(listed, _, _)| Some(listed)),
+        (UploadPlan::List, _) => {
+            let (listed, _, inventory) =
+                list_step(state, staging, remote, newest_staged, vouched).await?;
+            in_flight.hold_tail(listed.state, &inventory);
+            Ok(Some(listed))
+        }
         (UploadPlan::Upload(_), Some(sending)) => {
             let stores = (staging, remote);
             put_step(state, stores, sending, newest_staged, (in_flight, budget)).await
@@ -862,7 +865,8 @@ pub(crate) struct Sending {
 }
 
 /// The upload task's file part-way sent, if any: at most one, kept between steps; and the
-/// newest transaction a commit was sent for, which only grows.
+/// newest transaction the replica may hold this engine's own put of ([`InFlight::own_reach`]),
+/// which only grows.
 #[derive(Debug, Default)]
 pub(crate) struct InFlight(Option<Box<Sending>>, Option<Txid>);
 
@@ -872,14 +876,29 @@ pub(crate) struct InFlight(Option<Box<Sending>>, Option<Txid>);
 pub(crate) struct Unsent<'a>(PhantomData<&'a mut InFlight>);
 
 impl InFlight {
-    /// The newest level-0 transaction whose upload this engine asked the store to commit,
-    /// whatever it answered. A put that fails before its commit published nothing
-    /// (`PutError::Before`: a staged file read wrong, a refused begin). Past this id and what
-    /// a listing or a commit confirmed, only puts whose answer was lost can be this engine's
-    /// on the replica, since a boot's listing showed everything earlier processes put; so a
-    /// takeover record before a running drop vouches for no id past it.
-    pub(crate) const fn committed(&self) -> Option<Txid> {
+    /// The newest level-0 transaction the replica may hold this engine's own put of with no
+    /// listing or commit confirming it: one whose upload this engine asked the store to commit,
+    /// whatever it answered, or a tail a listing judged torn and left unconfirmed for the staged
+    /// copy to be put over ([`InFlight::hold_tail`]). A put that fails before its commit
+    /// published nothing (`PutError::Before`: a staged file read wrong, a refused begin). Past
+    /// this id and what a listing or a commit confirmed, only puts whose answer was lost can be
+    /// this engine's on the replica, since a boot's listing showed everything earlier processes
+    /// put; so a takeover record before a running drop vouches for no id past it.
+    pub(crate) const fn own_reach(&self) -> Option<Txid> {
         self.1
+    }
+
+    /// A listing that ended at `state` showed `inventory`. A newest level-0 file above what it
+    /// confirmed is a tail it judged torn ([`TailVerdict::Replace`]): the replica holds an object
+    /// there that the engine takes for its own put, since it would write its staged copy over
+    /// it. Should that copy be lost first, the object is still the engine's own, and a drop's
+    /// takeover record must vouch for it, or the snapshot that replaces the copy takes its id
+    /// and reads as another writer's file.
+    pub(crate) fn hold_tail(&mut self, state: UploadState, inventory: &Inventory) {
+        let tail = inventory
+            .newest()
+            .filter(|newest| Some(*newest) > state.confirmed());
+        self.1 = self.1.max(tail);
     }
 
     /// How many bytes of the file in flight were read and handed to the replica.
@@ -1047,7 +1066,9 @@ async fn taken<L: Role, S: Role>(
         return Ok(Some(already));
     }
     // The relist judges the refused key from a fresh listing and a byte compare.
-    let (listed, _, _) = list_step(list_first(state), staging, remote, newest_staged, None).await?;
+    let (listed, _, inventory) =
+        list_step(list_first(state), staging, remote, newest_staged, None).await?;
+    in_flight.hold_tail(listed.state, &inventory);
     // The bucket just refused the key as taken, yet the listing ends below it: a listing that
     // hides the newest file. Taken as it stands, it would plan the same key again, and the
     // refusal, the read-back and the relist would repeat with no wait inside one tick (issue

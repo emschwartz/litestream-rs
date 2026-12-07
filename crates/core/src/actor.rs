@@ -1377,26 +1377,31 @@ impl Actor {
     /// replica may hold: through the staged position, or `cap` if that is
     /// lower, unless one held already covers it or the configuration checks
     /// nothing at boot. A staged file this engine sent a put for may be on the
-    /// replica unconfirmed (an upload whose answer was lost), so the record
-    /// reaches the newest one it sent, and no further: an id past every put it
-    /// sent and every confirmed one is not its own on the replica, and a record
-    /// that vouched for it would let another writer's file there pass the next
-    /// boot. With nothing confirmed and nothing sent, no record is needed.
+    /// replica unconfirmed (an upload whose answer was lost, or a tail a listing
+    /// judged torn), so the record reaches [`Self::own_reach`], and no further:
+    /// an id past it is not its own on the replica, and a record that vouched
+    /// for it would let another writer's file there pass the next boot. With nothing confirmed and nothing sent, no record is needed.
     fn vouch_before_drop(&mut self, task: Task, cap: Option<Txid>, now: Timestamp) -> Option<Tick> {
         if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories {
             return None;
         }
         let staged = self.staged()?;
-        let reach = self
-            .engine
-            .upload
-            .confirmed()
-            .max(self.engine.in_flight.committed())?;
+        let reach = self.own_reach()?;
         let through = cap.map_or(staged, |cap| staged.min(cap)).min(reach);
         if self.kept.takeover.is_some_and(|held| held.covers(through)) {
             return None;
         }
         Some(self.want_takeover(task, TakeoverRecord::through(through), now))
+    }
+
+    /// The newest transaction the replica may hold this engine's own put of: the confirmed one,
+    /// a put sent whose answer was lost, or a tail a listing judged torn and left for the staged
+    /// copy to be put over (`InFlight::own_reach`). A drop's takeover record reaches this far.
+    fn own_reach(&self) -> Option<Txid> {
+        self.engine
+            .upload
+            .confirmed()
+            .max(self.engine.in_flight.own_reach())
     }
 
     /// A boot about to snapshot because one read of the newest staged file disagreed with
@@ -1509,6 +1514,8 @@ impl Actor {
         // After the listing: it may have ended a local course, whose attempts wait elsewhere.
         let task = self.boot_task();
         let empty = std::mem::take(&mut listed.empty);
+        let mut reach = InFlight::default();
+        reach.hold_tail(listed.upload, &listed.inventory);
         let suspect = &mut self.kept.suspect_staged;
         let checks = (
             &mut self.engine.identity,
@@ -1575,6 +1582,7 @@ impl Actor {
                 empty,
                 ..state::Maintain::default()
             },
+            in_flight: reach,
             ..Engine::fresh()
         };
         // The boot listing found nothing to confirm: maintenance plans its first job from what
@@ -2552,17 +2560,12 @@ impl Actor {
         // What the takeover record kept before this drop vouches for
         // (`Self::vouch_before_drop`, with the same caps): the replica may hold
         // those files unconfirmed, and they stay this engine's own. An id past
-        // every put this engine sent and every confirmed one cannot hold its own
-        // upload, so a file there is another writer's.
-        let sent = self
-            .engine
-            .upload
-            .confirmed()
-            .max(self.engine.in_flight.committed());
+        // `Self::own_reach` cannot hold its own upload, so a file there is another
+        // writer's.
         let vouched = self
             .staged()
             .map(|staged| cap.map_or(staged, |cap| staged.min(cap)))
-            .min(sent);
+            .min(self.own_reach());
         self.engine.witnesses.drop_from(from);
         let unsent = self.engine.in_flight.stop().await;
         if let Err(fault) = drop_staged_from(env.staging, from, &unsent).await {

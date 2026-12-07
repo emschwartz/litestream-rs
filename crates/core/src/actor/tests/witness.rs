@@ -443,7 +443,7 @@ fn a_staged_file_the_disk_lost_the_frames_of_is_uploaded_before_the_snapshot() {
 }
 
 /// Writes `bytes` under level-0 key `n` in `store`, replacing what is there.
-fn put_l0(store: &MemStore, n: u64, bytes: &[u8]) {
+pub(super) fn put_l0(store: &MemStore, n: u64, bytes: &[u8]) {
     let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(n).unwrap()));
     block_on(async {
         let mut up = store
