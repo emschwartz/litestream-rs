@@ -1,5 +1,5 @@
 # The upstream test map: every Go test at the pinned upstream commits (litestream
-# d642746, ltx v0.5.3), as listed in docs/upstream-test-map/upstream-tests.txt by
+# 1da5cb2, ltx v0.5.3), as listed in docs/upstream-test-map/upstream-tests.txt by
 # scripts/upstream-tests.sh, mapped to exactly one of:
 #   counterpart = "<nextest binary id>::<test path>" (or a list): Rust tests that check
 #                 the same behaviour, each one `cargo nextest list` prints;
@@ -45,7 +45,7 @@ go-replica-helper = "Go-only helper: Replica.TimeBounds computes a replica's old
 go-file-resolver = "Go-only: resolving a file:// replica path written with the pre-0.5 percent-escaping. The Rust CLI takes a directory path as given."
 backend-azure = "Azure Blob Storage backend: backends other than S3 and a local directory are not in v1 (docs/PLAN.md section 1)."
 go-reset = "`litestream reset` is one of Go's subcommands v1 does not have. The replicator recovers from a missing staging directory by itself (lsr-sim::faults meta_dir_deleted_mid_run)."
-go-library-api = "Go library API (DB.EnsureExists) with no caller in cmd/ at d642746. A Rust replicator never restores implicitly: restore is the caller's explicit call (lsr-core restore), and starting on a missing database is the caller's choice."
+go-library-api = "Go library API (DB.EnsureExists) with no caller in cmd/ at 1da5cb2. A Rust replicator never restores implicitly: restore is the caller's explicit call (lsr-core restore), and starting on a missing database is the caller's choice."
 go-ltx-encode = "Go-only: the `ltx encode-db` debugging command (a database file to a snapshot LTX file, written over a chosen output). Rust snapshots only from a live WAL source (lsr-core snapshot::tests::snapshot_equals_model) and has no such command."
 go-encoder = "Go-only: the encoder's runtime state machine. Rust's Encoder takes the header in Encoder::new and finish(self) consumes it (crates/ltx/src/encoder.rs), so a page before the header or a call after close does not compile."
 event-sink = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and a database's series exist exactly while it is in the daemon (the lsr-sidecar metrics module doc lists every Go series and why)."
@@ -414,6 +414,13 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestRegisterCommand_Run/TooManyArguments" = { reason = "@control-socket-cli" }
 
 ["litestream/cmd/litestream/replicate_test.go"]
+"TestReplicateCommand_ParseFlags_EmptyDatabasePath" = { missing = "an empty database path on the command line is refused with a clear error (upstream #1669); a config entry with no path is refused at load, but the two-argument form is untested" }
+"TestReplicateCommand_Run_PathIsDirectory" = { counterpart = "lsr-cli::cli::daemon::a_directory_as_the_database_is_refused_and_fails_the_run" }
+"TestReplicateCommand_Run_PathIsDirectory/CLIPathIsDirectory" = { counterpart = "lsr-cli::cli::daemon::a_directory_as_the_database_is_refused_and_fails_the_run" }
+"TestReplicateCommand_Run_PathIsDirectory/ConfigPathIsDirectory" = { counterpart = "lsr-cli::cli::daemon::a_directory_as_the_database_is_refused_and_fails_the_run" }
+"TestReplicateCommand_Run_PathIsDirectory/ExistingFile" = { counterpart = "lsr-cli::cli::daemon::one_database_failing_to_start_leaves_the_other_replicating" }
+"TestReplicateCommand_Run_PathIsDirectory/MCPEnabled" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestReplicateCommand_Run_PathIsDirectory/NonexistentPath" = { counterpart = "lsr-cli::cli::daemon::a_database_created_after_start_is_picked_up" }
 "TestReplicateCommand_ParseFlags_FlagPositioning" = { counterpart = "lsr-sidecar::flags::tests::flags_come_before_the_positional_arguments" }
 "TestReplicateCommand_ParseFlags_FlagPositioning/ConfigFlagAfterPositionalArgs" = { counterpart = "lsr-sidecar::flags::tests::flags_come_before_the_positional_arguments" }
 "TestReplicateCommand_ParseFlags_FlagPositioning/ExecFlagAfterPositionalArgs" = { counterpart = "lsr-sidecar::flags::tests::flags_come_before_the_positional_arguments" }
@@ -446,6 +453,9 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestResetCommand_RunWithMissingDefaultConfig" = { reason = "@go-reset" }
 
 ["litestream/cmd/litestream/restore_test.go"]
+"TestRestoreCommand_FollowLockTimeoutFlag" = { reason = "@restore-follow" }
+"TestRestoreCommand_FollowLockTimeoutFlag/AcceptsPositiveDuration" = { reason = "@restore-follow" }
+"TestRestoreCommand_FollowLockTimeoutFlag/RejectsNonPositiveAndInvalid" = { reason = "@restore-follow" }
 "TestNewS3ReplicaClientFromConfig_SuggestedHintExample" = { counterpart = "lsr-config::config::map::an_s3_url_names_the_bucket_and_prefix" }
 "TestRestoreCommand_FollowIntervalFlag" = { reason = "@restore-follow" }
 "TestRestoreCommand_ParallelismDeprecated" = { reason = "Go-only: a deprecated -parallelism flag kept for old scripts. Rust's restore reads sequentially and never had the flag." }
@@ -509,6 +519,13 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestResolveVersion" = { reason = "Go-only: reading the version from Go's embedded build info." }
 
 ["litestream/compactor_test.go"]
+"TestCompactor_Compact/L0GapAtSeek" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestCompactor_Compact/L0GapAtStart" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestCompactor_Compact/L0GapStopsAtGap" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestCompactor_Compact/L0OverlapReturnsError" = { counterpart = "lsr-core::compact::tests::inputs_must_start_right_after_the_previous_one_ends" }
+"TestCompactor_Compact/L1Gap" = { counterpart = "lsr-core::maintain::tests::a_hole_is_closed_before_a_lower_level_compacts" }
+"TestCompactor_Compact/L1Overlap" = { counterpart = "lsr-core::compact::tests::inputs_must_start_right_after_the_previous_one_ends" }
+"TestCompactor_Compact/L1SeekGapStillCompacts" = { counterpart = "lsr-core::maintain::tests::a_hole_is_closed_before_a_lower_level_compacts" }
 "TestCompactor_Compact" = { counterpart = "lsr-core::maintain::tests::level_one_compacts_the_whole_source_when_the_destination_is_empty" }
 "TestCompactor_Compact/L0ToL1" = { counterpart = "lsr-core::maintain::tests::level_one_compacts_the_whole_source_when_the_destination_is_empty" }
 "TestCompactor_Compact/L1ToL2" = { counterpart = "lsr-core::maintain::tests::only_files_above_the_destination_max_are_inputs" }
@@ -543,6 +560,16 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestCompactor_CompactCorruptMixedInput" = { counterpart = "lsr-core::compact::tests::a_flipped_byte_in_any_input_names_that_input_and_publishes_nothing" }
 
 ["litestream/db_internal_test.go"]
+"TestDB_Compact_ReturnsL0RetentionError" = { reason = "Go-only plumbing: DB.Compact runs the level-0 retention sweep and returns its error. In Rust retention is its own job of the maintenance step with its own error path." }
+"TestDB_EnforceL0RetentionByTime_CachedL1" = { reason = "Go-only: a cache of the newest level-1 file the retention sweep reads instead of listing. Rust keeps no such cache (AGENTS.md: no caching without a measurement)." }
+"TestDB_EnforceL0RetentionByTime_Cancellation" = { reason = "@go-context" }
+"TestDB_EnforceL0RetentionByTime_IteratorError" = { reason = "Go-only plumbing: an iterator error returned by the compactor's source listing. Rust lists with one fallible call per page, so no deferred iterator error exists." }
+"TestStore_L0RetentionMonitor_Expiry" = { counterpart = "lsr-core::maintain::retain::tests::a_covered_level_zero_file_wakes_when_it_is_old_enough" }
+"TestStore_L0RetentionMonitor_ExplicitSweep" = { reason = "Go-only: the store monitor's explicit-sweep entry point. Rust retention runs only inside the maintenance step." }
+"TestStore_L0RetentionMonitor_IdleBound" = { counterpart = "lsr-core::actor::tests::listing::an_idle_hour_lists_a_bounded_number_of_requests" }
+"TestStore_L0RetentionMonitor_LocalError" = { reason = "Go-only plumbing: a local file error during the monitor's sweep. Rust deletes staged level-0 files through ObjectStore, whose errors are typed." }
+"TestStore_L0RetentionMonitor_Reset" = { reason = "@go-reset" }
+"TestStore_L0RetentionMonitor_RetryFailure" = { reason = "Go-only: the monitor's retry of a failed sweep on its next tick. Rust reports a failing job as a degraded state with a capped wait (D7)." }
 "TestAddDurationToCounter" = { reason = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and litestream_sync_seconds and litestream_checkpoint_seconds are not emitted: the health handle keeps no time totals for them (the lsr-sidecar metrics module doc lists every Go series and why)." }
 "TestApplySyncExecutor_PreservesInvalidatedPosCache" = { reason = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs." }
 "TestApplySyncResult" = { reason = "Go-only: copying a sync result into the DB's mutable fields. Rust's sync step is a pure function returning the next position (lsr-core sync::tests::a_staging_commit_error_returns_the_same_step_and_the_retry_overwrites_the_file)." }
@@ -640,6 +667,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestDB_Close_SyncRetry/ZeroTimeoutNoRetry" = { counterpart = ["lsr-replica::replica::replicator::a_zero_deadline_reports_what_was_left_and_the_next_start_continues", "lsr-core::actor::tests::a_zero_deadline_reports_unsynced_bytes_and_does_no_work"] }
 
 ["litestream/db_test.go"]
+"TestDB_Compact/L0GapHealsViaReplica" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestDB_SyncPathWithHash" = { missing = "a database whose name holds #, ? or % opens, replicates and restores byte for byte (#483, upstream #1647)" }
 "TestCompaction_PreservesLastTimestamp" = { counterpart = "lsr-core::compact::tests::the_output_header_takes_the_first_and_last_inputs_as_go_does" }
 "TestDB_CRC64" = { counterpart = "lsr-replica::local::tests::checksum_reads_back_what_the_file_holds" }
@@ -768,6 +796,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestFsyncDir_NotExist" = { counterpart = "lsr-store-fs::tests::a_failed_directory_sync_fails_the_upload_before_it_can_commit" }
 
 ["litestream/internal/internal_windows_test.go"]
+"TestLockFileExclusive_Windows" = { reason = "Windows is not supported (docs/PLAN.md section 1): drive-letter file URLs and Windows file locks have no counterpart." }
 "TestFsyncDir_Windows" = { reason = "Go-only: Windows directory fsync. The Rust port targets Unix only (the SQLite backend reads through the unix VFS)." }
 
 ["litestream/internal/log_test.go"]
@@ -900,6 +929,17 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplicaClient_WriteLTXFile" = { counterpart = ["lsr-store-fs::tests::commit_lands_where_go_looks_with_the_created_at_as_mtime", "lsr-store-s3::store-s3::store::cases::conformance_cases::chunks_concatenate_and_created_at_survives"] }
 
 ["litestream/replica_internal_test.go"]
+"TestApplyLTXFile_CorruptOrTruncatedLeavesDBUntouched" = { reason = "@restore-follow" }
+"TestApplyLTXFile_Readers" = { reason = "@restore-follow" }
+"TestCompactor_Compact_SourceListingError" = { reason = "Go-only plumbing: an iterator error returned by the compactor's source listing. Rust lists with one fallible call per page, so no deferred iterator error exists." }
+"TestReplica_CalcPos" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_CalcPos/L0ListingErrorPropagates" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_Follow_ApplyError" = { reason = "@restore-follow" }
+"TestReplica_Follow_GapFillPartialProgress" = { reason = "@restore-follow" }
+"TestReplica_Follow_NormalizesWALHeaderOnResume" = { reason = "@restore-follow" }
+"TestReplica_Follow_PartialProgressPersisted" = { reason = "@restore-follow" }
+"TestReplica_SyncOnce_GapHealClearsListingOnError" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_SyncOnce_GapHealLimitedBatches" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestApplyLTXFile_ChangeCounter" = { reason = "@restore-follow" }
 "TestApplyLTXFile_MultiplePages" = { reason = "@restore-follow" }
 "TestApplyLTXFile_OpenConnection" = { reason = "@restore-follow" }
@@ -928,6 +968,8 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplica_UploadLTXFile_OpenErrorReturnsLTXError/PermissionDenied" = { counterpart = "lsr-core::fault::tests::from_staging_refused_is_local_io_and_checksum_is_fsync" }
 
 ["litestream/replica_test.go"]
+"TestReplica_InvalidatePos_HealsL0Gap" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_InvalidatePos_MissingLocalFileReturnsLTXError" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestReadTXIDFile" = { reason = "@restore-follow" }
 "TestReadTXIDFile/EmptyFile" = { reason = "@restore-follow" }
 "TestReadTXIDFile/MalformedFile" = { reason = "@restore-follow" }
@@ -1022,6 +1064,9 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestWriteTXIDFile/WritesCorrectFormat" = { reason = "@restore-follow" }
 
 ["litestream/replica_url_test.go"]
+"TestParseReplicaURL_WindowsDrivePath" = { reason = "Windows is not supported (docs/PLAN.md section 1): drive-letter file URLs and Windows file locks have no counterpart." }
+"TestParseReplicaURL_WindowsDrivePath/CreatesDirectoryOnWindows" = { reason = "Windows is not supported (docs/PLAN.md section 1): drive-letter file URLs and Windows file locks have no counterpart." }
+"TestParseReplicaURL_WindowsDrivePath/Escaped" = { reason = "Windows is not supported (docs/PLAN.md section 1): drive-letter file URLs and Windows file locks have no counterpart." }
 "TestBoolQueryValue" = { reason = "@go-url-helper" }
 "TestBoolQueryValue/False values" = { reason = "@go-url-helper" }
 "TestBoolQueryValue/Invalid value returns false with ok" = { reason = "@go-url-helper" }
@@ -1301,6 +1346,8 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestStore_SyncDB_ConcurrentCapture" = { reason = "Go-only: fairness and context handling of Go mutexes shared between goroutines (the exec, sync and checkpoint locks). The Rust engine is one actor driven tick by tick with no shared locks (docs/PLAN.md section 3)." }
 
 ["litestream/store_test.go"]
+"TestStore_CompactDB/L0GapHealsViaReplica" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestStore_EnforceSnapshotRetention_ExistingGap" = { missing = "retention keeps every file the next level has not consumed even when a level has a hole (#593, upstream #1627)" }
 "TestStore_Close_StopsMonitorsBeforeClosingDBs" = { reason = "v1's shutdown drains what is in flight up to `shutdown-sync-timeout` instead of cancelling it: a drain past its deadline stops (lsr-core::actor::tests::drain_deadline_stops) and a second signal cuts it at once (lsr-cli::cli::daemon::a_second_signal_cuts_the_drain)." }
 "TestStore_CompactDB" = { counterpart = "lsr-core::maintain::tests::level_one_goes_before_level_two_and_both_before_the_snapshot" }
 "TestStore_CompactDB/DBNotReady" = { counterpart = "lsr-core::maintain::tests::an_empty_replica_with_nothing_published_has_nothing_to_do" }
@@ -1810,3 +1857,9 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestTrailer_Validate/ErrPostApplyChecksumNotAllowed" = { counterpart = "lsr-ltx::ltx::errors::trailer_rules" }
 "TestTrailer_Validate/ErrPostApplyChecksumRequired" = { counterpart = "lsr-ltx::ltx::errors::trailer_rules" }
 "TestTrailer_Validate/OK" = { counterpart = "lsr-ltx::ltx::errors::hand_built_files_decode" }
+
+["litestream/replica_url_other_test.go"]
+"TestCleanFileURLPath" = { reason = "Windows is not supported (docs/PLAN.md section 1): drive-letter file URLs and Windows file locks have no counterpart." }
+
+["litestream/replica_url_windows_test.go"]
+"TestCleanFileURLPath" = { reason = "Windows is not supported (docs/PLAN.md section 1): drive-letter file URLs and Windows file locks have no counterpart." }

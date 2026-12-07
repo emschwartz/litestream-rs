@@ -10,7 +10,7 @@
 //!
 //! At 041a8c3 Go's compactor refused both with "post-apply checksum not allowed", the evidence
 //! D2 records for not tracking: Go through v0.5.18 has that compactor, so rollback
-//! to v0.5.16 to v0.5.18 needs untracked files. The pinned d642746, which is v0.5.19, compacts
+//! to v0.5.16 to v0.5.18 needs untracked files. Go v0.5.19 (d642746) and the pinned 1da5cb2 compact
 //! both (upstream #1666), which these tests now show.
 
 #![expect(

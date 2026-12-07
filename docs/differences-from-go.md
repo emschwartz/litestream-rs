@@ -1,6 +1,6 @@
 # How litestream-rs differs from Go Litestream
 
-Compared with Go Litestream 0.5.x at v0.5.19 (upstream d642746). This page describes v1 as decided in [decisions/D173.md](decisions/D173.md).
+Compared with Go Litestream 0.5.x at upstream 1da5cb2 (v0.5.19, d642746, plus eight later commits). This page describes v1 as decided in [decisions/D173.md](decisions/D173.md).
 "S3" here means any S3-compatible object storage: AWS S3, Cloudflare R2, Tigris, MinIO and the like.
 
 The replica is the same: the bucket layout and the LTX files. Either implementation restores what the other wrote (Go from v0.5.16 for files written here), and either takes over the other's bucket and local files with a restart, once the other has fully stopped.

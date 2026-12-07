@@ -22,8 +22,9 @@ pub enum GoVersion {
     V0_5_16,
     /// A later release on the block encoding.
     V0_5_18,
-    /// The pinned upstream commit d642746 the research read, which is the tag v0.5.19
-    /// (`git rev-parse v0.5.19^{commit}`), so the newest release has no fixtures of its own.
+    /// The pinned upstream commit 1da5cb2, upstream's main when the pin moved: eight commits past
+    /// the tag v0.5.19 (d642746, the previous pin), so no release has fixtures of its own at this
+    /// commit.
     Head,
 }
 
@@ -44,7 +45,7 @@ impl GoVersion {
             Self::V0_5_15 => "v0.5.15",
             Self::V0_5_16 => "v0.5.16",
             Self::V0_5_18 => "v0.5.18",
-            Self::Head => "d642746",
+            Self::Head => "1da5cb2",
         }
     }
 
@@ -177,7 +178,7 @@ impl GoBuild {
     /// `mxFrame` first (`walIndexMaxFrame`, `db.go`), from v0.5.19
     /// ([`FIRST_WAL_INDEX_END_PATCH`]).
     ///
-    /// A commit or `main` counts as containing it: the pinned d642746 and upstream's newest commit both
+    /// A commit or `main` counts as containing it: the pinned 1da5cb2 and upstream's newest commit both
     /// do. A commit older than the fix is then held to the strict expectation, so it can fail
     /// loudly on the bug but never pass by an exception it should not get.
     pub fn reads_wal_index_end(&self) -> bool {
@@ -188,17 +189,14 @@ impl GoBuild {
     /// before the hole, warns, and starts after the hole at its next run
     /// ([`HOLE_PASSED_COMMIT`]). Earlier builds refuse the whole set at every tick.
     ///
-    /// The pinned commit does not hold it. Any other commit and `main` count as holding it, so
-    /// a commit older than it fails loudly.
+    /// The pinned commit holds it (27b5e33, #1673). Any other commit and `main` count as holding
+    /// it too, so a commit older than it fails loudly.
     pub fn compacts_past_a_hole(&self) -> bool {
         match GoVersion::parse(&self.name) {
             Some(
-                GoVersion::V0_5_0
-                | GoVersion::V0_5_15
-                | GoVersion::V0_5_16
-                | GoVersion::V0_5_18
-                | GoVersion::Head,
+                GoVersion::V0_5_0 | GoVersion::V0_5_15 | GoVersion::V0_5_16 | GoVersion::V0_5_18,
             ) => false,
+            Some(GoVersion::Head) => true,
             None => release_patch(&self.name).is_none_or(|n| n >= FIRST_HOLE_PASSED_PATCH),
         }
     }
@@ -442,7 +440,7 @@ mod tests {
             ("v0.5.16", PageEncoding::Block),
             ("v0.5.19", PageEncoding::Block),
             ("v0.5.100", PageEncoding::Block),
-            ("d642746", PageEncoding::Block),
+            ("1da5cb2", PageEncoding::Block),
             ("main", PageEncoding::Block),
             ("v0.5.3-beta3", PageEncoding::Block),
         ] {
@@ -458,7 +456,7 @@ mod tests {
             ("v0.5.16", true),
             ("v0.5.18", true),
             ("v0.5.19", true),
-            ("d642746", true),
+            ("1da5cb2", true),
             ("main", true),
         ] {
             assert_eq!(
@@ -478,7 +476,7 @@ mod tests {
             ("v0.5.15", true),
             ("v0.5.18", true),
             ("v0.5.19", true),
-            ("d642746", true),
+            ("1da5cb2", true),
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).vfs_reads_files(), files, "{name}");
@@ -492,7 +490,7 @@ mod tests {
             ("v0.5.16", false),
             ("v0.5.18", false),
             ("v0.5.19", true),
-            ("d642746", true),
+            ("1da5cb2", true),
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).reads_wal_index_end(), fixed, "{name}");
@@ -507,7 +505,7 @@ mod tests {
             ("v0.5.18", false),
             ("v0.5.19", false),
             ("v0.5.20", true),
-            ("d642746", false),
+            ("1da5cb2", true),
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).compacts_past_a_hole(), passes, "{name}");
