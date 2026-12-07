@@ -745,6 +745,27 @@ fn a_database_named_by_a_path_and_a_dir_is_refused() {
     );
 }
 
+/// Go (#1669) refuses a `path` entry that is an existing directory at startup; a path that does
+/// not exist yet is allowed (restore-if-db-not-exists creates it).
+#[test]
+fn a_path_entry_that_is_a_directory_is_refused() {
+    let tree = Tree::new(&["app.db"]);
+    let root = tree.root().display();
+    let problems = unmapped(&format!(
+        "dbs:\n  - path: {root}\n    replica:\n      path: /r/one\n"
+    ));
+    assert!(
+        matches!(problems.as_slice(), [(at, MapProblemKind::PathIsDirectory { path })]
+            if at == "dbs[0].path" && path == tree.root()),
+        "{problems:#?}"
+    );
+    // A file and a path that does not exist yet map.
+    let plan = planned(&format!(
+        "dbs:\n  - path: {root}/app.db\n    replica:\n      path: /r/a\n  - path: {root}/new.db\n    replica:\n      path: /r/b\n"
+    ));
+    assert_eq!(plan.dbs().len(), 2);
+}
+
 #[test]
 fn an_entry_without_a_replica_is_refused() {
     let problems = unmapped("dbs:\n  - path: /a.db\n");

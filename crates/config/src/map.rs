@@ -273,6 +273,13 @@ pub enum MapProblemKind {
     /// The replica is refused; see the reason.
     #[error("{0}")]
     Replica(replica::ReplicaProblem),
+    /// A `path` entry names a directory. A directory is never a database, and the engine
+    /// would otherwise fail in its first sync (Go before #1669 retried it forever).
+    #[error("database path is a directory, not a SQLite database file: {}", .path.display())]
+    PathIsDirectory {
+        /// The path as expanded.
+        path: PathBuf,
+    },
     /// A `dir` scan failed.
     #[error("{0}")]
     Dir(dir::DirProblem),
@@ -341,6 +348,10 @@ pub fn plan(config: &GoConfig, env: &dyn Env) -> Result<Plan, MapError> {
         }
         match db.source() {
             DbSource::Path(path) => {
+                if path.is_dir() {
+                    let path = path.clone();
+                    found.problem(&entry.key("path"), MapProblemKind::PathIsDirectory { path });
+                }
                 let meta = path_meta(&entry, db, path, env, &mut found);
                 let replica = db
                     .replica()

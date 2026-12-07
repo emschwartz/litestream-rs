@@ -2309,6 +2309,16 @@ detected_by = "core::`one_off::the_daemon_s_engine_compacts_an_idle_replica`, co
 notes = "The race was one run in fifty to a hundred of `dropin_retention` (#376)"
 
 [[row]]
+table = "Config and startup"
+id = "CFG-54"
+circumstance = "A `path` entry (or the command line's database path) names an existing directory"
+response = "**refuse** at start with `database path is a directory, not a SQLite database file: <path>`, before anything is opened, as Go does since #1669 (Go before it retried the open for ever and overran its own 30 s shutdown). A path that does not exist yet is allowed (`restore-if-db-not-exists`). `dir` entries are unaffected: a directory is what they name"
+signal = "error, exit 2"
+at_risk = "None"
+recovery = "An operator corrects the path"
+detected_by = "config::`map::a_path_entry_that_is_a_directory_is_refused`"
+
+[[row]]
 table = "Circumstances the code does not distinguish"
 id = "WORLD-1"
 circumstance = "Two processes replicate one database through one staging directory (an overlapping rolling deploy; `lsr replicate` run by hand beside the daemon; two databases configured with one `meta_dir`)"
