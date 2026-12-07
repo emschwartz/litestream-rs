@@ -63,6 +63,8 @@ mod liveness;
 #[cfg(test)]
 mod marks;
 #[cfg(test)]
+mod metamorphic;
+#[cfg(test)]
 mod needless_snapshot;
 #[cfg(test)]
 mod paged_boot;

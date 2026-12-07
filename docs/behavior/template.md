@@ -88,6 +88,7 @@ Version 0.0.0: these are what the code is built to deliver.
 |---|---|---|
 | Simulator fixed seeds: sim `seeds_1_to_8` through `seeds_57_to_64`, each judged by oracle `RestoreMismatch`, `WrongAnswer`, `RestoreRefused`, `CoversMidTx`, `UnstagedPut` and by the history judge through oracle `History(NotInHistory, Broken)` | 64 seeds of the default mix: commits, crashes, power loss (prefix law), store faults, clock jumps, staging damage, second writer, rollback. No lagging listings | Every commit (the gate) |
 | Simulator regression seeds in `sim/tests/sim/fixed_seeds.rs` (about 30 named) | One history each | The gate |
+| Simulator metamorphic reruns: sim `metamorphic::seeds_1_to_4` through `seeds_13_to_16` | Seeds 1 to 16 again with one clean restart, one repeated idempotent fault or idle ticks added (`lsr_sim::metamorph`); the verdict must not change | The gate |
 | Simulator rotating seeds: sim `soak` | Default and swarm mixes for a time budget (`just sim-nightly`, 900 s) | Nightly. `#[ignore]` in the gate |
 | Real engine, directory store: history `every_restore_of_a_file_replica_is_a_node_of_the_history` | **One seed (7), 60 steps, no faults, clean drained stops only** | The gate |
 | Real engine, MinIO: history `every_restore_of_a_minio_replica_is_a_node_of_the_history` | The same driver against MinIO | **`#[ignore]`**. Run by `just test-s3`, which CI runs on pull requests |

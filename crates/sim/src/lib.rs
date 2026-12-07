@@ -40,6 +40,7 @@ pub mod history;
 pub mod ladder;
 pub mod marks;
 pub mod memfs;
+pub mod metamorph;
 pub mod model;
 pub mod needless_snapshot;
 pub mod oracle;
