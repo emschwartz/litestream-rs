@@ -3509,6 +3509,8 @@ impl Runner {
             DegradedCause::Stalled(stall) if self.settling => still_imposed(stall),
             // Once every fault has healed the uploads drain the backlog, so the hold must end.
             DegradedCause::PendingCapReached => !self.settling,
+            // A hole stands until the next snapshot, which may be a day away.
+            DegradedCause::ReplicaHole => true,
             DegradedCause::Stalled(_)
             | DegradedCause::StoreDenied(_)
             | DegradedCause::StoreRefused
@@ -4008,7 +4010,8 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         | DegradedCause::WalCorrupt
         | DegradedCause::WalTruncated
         | DegradedCause::WalUnlinked
-        | DegradedCause::WalSyncFailed => true,
+        | DegradedCause::WalSyncFailed
+        | DegradedCause::ReplicaHole => true,
         DegradedCause::StoreDenied(_)
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt

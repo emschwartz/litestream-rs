@@ -162,6 +162,7 @@ impl Actor {
         match due {
             Due::Wait { until, held } => {
                 self.maintained(now);
+                self.note_hole(held.as_ref(), after_delete.is_none(), now);
                 let wake = self.engine.maintain.remembered.retention_wake();
                 self.engine.maintain.until = [until, wake].into_iter().flatten().min();
                 self.ran_maintained(MaintainedEvent::Waiting { held }, created_at_read, now)
@@ -192,6 +193,21 @@ impl Actor {
                 self.after_job(&job, &tick, after_delete, now);
                 tick
             }
+        }
+    }
+
+    /// Keeps what retention's trust gate said of the replica's history (D423): a hole after the
+    /// newest snapshot is reported from the pass that first holds on it. Only a whole listing
+    /// that holds on nothing ends the report: a short pass lists a tail, and one that lists
+    /// nothing says nothing of the history.
+    fn note_hole(&mut self, held: Option<&RetentionHold>, whole: bool, now: Timestamp) {
+        let maintain = &mut self.engine.maintain;
+        match held {
+            Some(RetentionHold::Hole { .. }) => {
+                maintain.hole_since.get_or_insert(now);
+            }
+            None if whole => maintain.hole_since = None,
+            Some(_) | None => {}
         }
     }
 

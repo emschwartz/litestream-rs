@@ -12,7 +12,7 @@
 )]
 
 use super::*;
-use crate::L0Retention;
+use crate::{DegradedCause, L0Retention, PlanOutcome, RestoreError, Restored};
 
 /// The trial drill's levels: 10, 20 and 40 seconds.
 fn drill_levels() -> Maintenance {
@@ -247,6 +247,103 @@ fn a_level_one_file_deleted_under_the_engine_is_written_again_from_level_zero() 
     let two = ranges_at(&rig, 2);
     assert_eq!(first_hole(&two), None, "{two:?}");
     assert!(two.last().unwrap().1 > first_above.range().max().get());
+}
+
+/// Levels of 10, 20 and 40 seconds and a snapshot every 100 seconds.
+fn quick_snapshots() -> ActorConfig {
+    ActorConfig {
+        maintenance: Maintenance::new(
+            vec![
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+                Duration::from_secs(40),
+            ],
+            Duration::from_secs(100),
+            Duration::from_secs(86_400),
+            L0Retention::After(Duration::from_secs(300)),
+        )
+        .unwrap(),
+        ..cfg()
+    }
+}
+
+/// Writes through compactions, then deletes a level-0 file above level 1's newest from the
+/// replica from outside, the staged copy still on disk, and writes on until `until`. lsr never
+/// makes such a hole itself (uploads are ordered and confirmed) and does not repair one
+/// (docs/decisions/D423.md).
+fn delete_a_level_zero_file_and_write_on(
+    rig: &mut Rig,
+    actor: &mut Actor,
+    until: i64,
+) -> (FileKey, Vec<Tick>) {
+    rig.settle(actor, T0);
+    write_through_compactions(rig, actor, 0, 35);
+    let one_max = ranges_at(rig, 1).last().unwrap().1;
+    let above: Vec<FileInfo> = Rig::files(&rig.remote, Level::ZERO)
+        .into_iter()
+        .filter(|f| f.key.range().min().get() > one_max)
+        .collect();
+    assert!(above.len() >= 3, "{above:?}");
+    let gone = above[1].key;
+    block_on(rig.remote.inner.delete(&[gone])).unwrap();
+    let seen = write_through_compactions(rig, actor, 35, until);
+    (gone, seen)
+}
+
+fn is_gap(latest: &Result<Restored, RestoreError>) -> bool {
+    matches!(latest, Err(RestoreError::NoPlan(no)) if matches!(no.outcome(), PlanOutcome::Gap { .. }))
+}
+
+/// A level-0 file deleted from the replica from outside: a restore of the latest state
+/// refuses with a gap, never a shorter history, and the engine keeps running with the hole on
+/// its maintenance task's health.
+#[test]
+fn a_level_zero_file_deleted_from_outside_makes_restore_refuse_with_a_gap() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(slow_level_three());
+    let (_, seen) = delete_a_level_zero_file_and_write_on(&mut rig, &mut actor, 60);
+    no_stop(&seen);
+    let latest = block_on(restore(
+        &rig.remote.inner,
+        RestoreTarget::Latest,
+        MemSink::new(),
+    ));
+    assert!(is_gap(&latest), "{:?}", latest.map(|_| ()));
+    let reports = Task::ALL.map(|task| actor.degraded(task).map(|d| d.cause));
+    assert_eq!(
+        reports,
+        [None, None, None, None, Some(DegradedCause::ReplicaHole)]
+    );
+}
+
+/// The report ends when a snapshot passes the hole: a whole listing then holds on nothing, and
+/// a restore of the latest state works again.
+#[test]
+fn the_hole_report_ends_when_a_snapshot_passes_the_hole() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(quick_snapshots());
+    let (gone, seen) = delete_a_level_zero_file_and_write_on(&mut rig, &mut actor, 50);
+    no_stop(&seen);
+    assert_eq!(
+        actor.degraded(Task::Maintenance).map(|d| d.cause),
+        Some(DegradedCause::ReplicaHole)
+    );
+    let seen = write_through_compactions(&mut rig, &mut actor, 50, 200);
+    no_stop(&seen);
+    let snapshot_end = Rig::files(&rig.remote, Level::SNAPSHOT)
+        .last()
+        .map(|f| f.key.range().max().get());
+    assert!(
+        snapshot_end > Some(gone.range().max().get()),
+        "{snapshot_end:?}"
+    );
+    assert_eq!(actor.degraded(Task::Maintenance), None);
+    let latest = block_on(restore(
+        &rig.remote.inner,
+        RestoreTarget::Latest,
+        MemSink::new(),
+    ));
+    assert!(latest.is_ok(), "{:?}", latest.map(|_| ()));
 }
 
 fn act_on_short(rig: &mut Rig, actor: &mut Actor, due: Due, now: i64) -> Tick {

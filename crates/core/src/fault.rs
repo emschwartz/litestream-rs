@@ -533,6 +533,13 @@ pub enum DegradedCause {
     /// uploads drain the backlog below the cap. Never configurable and never a stop: a report on
     /// the sync task that ends by itself (`docs/decisions/D403.md`).
     PendingCapReached,
+    /// A transaction after the newest snapshot that no file of the replica covers (a file was
+    /// deleted or expired from outside, which `lsr` never does: its uploads are ordered and
+    /// confirmed): a restore of the latest state refuses with a gap until the next snapshot.
+    /// Report only, on the maintenance task: no repair, no retry, never configurable and never a
+    /// stop. It ends when a whole listing shows no hole, as the next snapshot makes it
+    /// (`docs/decisions/D423.md`).
+    ReplicaHole,
     /// A bug in this program.
     Bug,
     /// A fault whose policy is to retry failed [`STALLED_AFTER`] times in a row on one task:
@@ -683,7 +690,7 @@ impl DegradedCause {
             Self::DatabasePageMismatch { pgno } => StopCause::DatabasePageMismatch { pgno },
             Self::ConditionalWritesUnsupported => StopCause::ConditionalWritesUnsupported,
             Self::Bug => StopCause::Bug,
-            Self::Stalled(_) | Self::PendingCapReached => return None,
+            Self::Stalled(_) | Self::PendingCapReached | Self::ReplicaHole => return None,
         })
     }
 }
@@ -828,7 +835,9 @@ impl Responses {
             DegradedCause::PageSizeChanged { .. } => self.page_size_changed,
             DegradedCause::DatabasePageMismatch { .. } => self.database_page_mismatch,
             DegradedCause::ConditionalWritesUnsupported => self.conditional_writes_unsupported,
-            DegradedCause::Stalled(_) | DegradedCause::PendingCapReached => return Action::Retry,
+            DegradedCause::Stalled(_)
+            | DegradedCause::PendingCapReached
+            | DegradedCause::ReplicaHole => return Action::Retry,
             DegradedCause::RemoteRegressed => {
                 return match self.remote_regressed {
                     Response::KeepTrying => Action::Relist,

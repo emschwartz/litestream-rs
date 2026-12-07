@@ -172,6 +172,7 @@ pub(crate) const fn cause_name(cause: DegradedCause) -> &'static str {
         DegradedCause::DatabasePageMismatch { .. } => "database_page_mismatch",
         DegradedCause::ConditionalWritesUnsupported => "conditional_writes_unsupported",
         DegradedCause::PendingCapReached => "pending_cap_reached",
+        DegradedCause::ReplicaHole => "replica_hole",
         DegradedCause::Bug => "bug",
         DegradedCause::Stalled(stall) => stall_name(stall),
     }

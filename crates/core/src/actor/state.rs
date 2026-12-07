@@ -95,6 +95,7 @@ const fn outlasts_success(cause: DegradedCause) -> bool {
         | DegradedCause::PageSizeChanged { .. }
         | DegradedCause::Bug
         | DegradedCause::PendingCapReached
+        | DegradedCause::ReplicaHole
         | DegradedCause::Stalled(_) => false,
     }
 }
@@ -416,6 +417,9 @@ pub(super) struct Maintain {
     /// every level on: a whole listing leaves out those above the configured top. Kept across
     /// faults, as Go never lists those levels at all; each boot learns it again.
     pub(super) empty: EmptyLevels,
+    /// When a maintenance pass first saw a hole after the newest snapshot, until a whole
+    /// listing shows none: health reports it (`DegradedCause::ReplicaHole`, D423).
+    pub(super) hole_since: Option<Timestamp>,
 }
 
 /// How many uploads in a row run before prune or maintenance, when either has work, takes
@@ -438,6 +442,7 @@ impl Default for Maintain {
             snapshot_retry: None,
             remembered: Remembered::default(),
             empty: EmptyLevels::default(),
+            hole_since: None,
         }
     }
 }

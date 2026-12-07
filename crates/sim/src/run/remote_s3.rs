@@ -504,7 +504,9 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
         | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
         // The count of pending staged files, whatever kept them from going up.
-        | DegradedCause::PendingCapReached => true,
+        | DegradedCause::PendingCapReached
+        // What a listing shows of the history, whatever removed the file.
+        | DegradedCause::ReplicaHole => true,
         DegradedCause::StoreDenied(_)
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt

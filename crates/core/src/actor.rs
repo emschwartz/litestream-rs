@@ -712,6 +712,18 @@ impl Actor {
                 retries: 1,
             });
         }
+        // A hole in the replica's history is a report too: replication goes on, and nothing
+        // repairs it but the next snapshot (`docs/decisions/D423.md`).
+        if task == Task::Maintenance
+            && own.is_none()
+            && let Some(since) = self.engine.maintain.hole_since
+        {
+            return Some(Degraded {
+                cause: DegradedCause::ReplicaHole,
+                since,
+                retries: 1,
+            });
+        }
         match self.kept.staging_short {
             Some(since) if task == Task::Sync && own.is_none() && !self.caught_up() => {
                 Some(Degraded {
