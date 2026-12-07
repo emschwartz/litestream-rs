@@ -10,6 +10,14 @@ on:
       - "crates/core/src/**"
       - "crates/sim/src/**"
       - ".github/workflows/sim-pr.yml"
+  # The repository lands verified commits straight on main, so a pull request trigger alone
+  # would never fire; the seeds then follow from the pushed commit's hash.
+  push:
+    branches: [main]
+    paths:
+      - "crates/core/src/**"
+      - "crates/sim/src/**"
+      - ".github/workflows/sim-pr.yml"
 
 permissions:
   contents: read
@@ -22,11 +30,11 @@ jobs:
       # The head commit, not the merge with the base: a failure replays at a commit that stays.
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions-rust-lang/setup-rust-toolchain@v1
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest,just
       - run: just sim-pr "$HEAD_SHA" 1000 1500
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
