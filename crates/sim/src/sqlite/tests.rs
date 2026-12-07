@@ -421,6 +421,42 @@ fn after_another_process_truncates_a_first_write_at_count_0_takes_both_salts() {
     assert_eq!(db.salts(), fresh);
 }
 
+/// SQLite's recovery reads a WAL header's checkpoint count and salts only from a file longer than
+/// the header (walIndexRecover). A power loss that leaves the header alone (every frame after it
+/// unsynced) leaves the count 0, so the next write draws fresh salts: frames of the lost
+/// generation that a later crash shows again cannot chain to the new header. The old model kept
+/// the header's count and wrote the wal-index's zero salts, the same header as before.
+#[test]
+fn a_wal_left_as_its_header_alone_restarts_with_fresh_salts() {
+    let db = sim();
+    db.commit(&tx(&[1], 1), 4).unwrap();
+    assert!(
+        !db.other_process_checkpoint(OtherProcessMode::Passive)
+            .unwrap()
+            .busy
+    );
+    // The app restarts the log: count 1. A crash that kept the header and none of the frames
+    // after it (the block law can) is the log cut back to its header.
+    db.commit(&tx(&[1], 2), 4).unwrap();
+    assert!(db.truncate_wal_at(32));
+    let seq =
+        |db: &SimSqlite| u32::from_be_bytes(db.wal_file().unwrap()[12..16].try_into().unwrap());
+    assert_eq!(seq(&db), 1, "the restarted log counts one");
+    db.crash(CrashKind::Power);
+    assert_eq!(
+        db.wal_file().unwrap().len(),
+        32,
+        "only the header is durable"
+    );
+    db.commit(&tx(&[1], 3), 4).unwrap();
+    assert_eq!(seq(&db), 0, "recovery read no count from a bare header");
+    assert_ne!(
+        db.salts(),
+        Salts { salt1: 0, salt2: 0 },
+        "fresh salts, not the wal-index's zeros"
+    );
+}
+
 #[test]
 fn a_page_rewritten_above_the_safe_frame_is_not_copied() {
     let db = sim();

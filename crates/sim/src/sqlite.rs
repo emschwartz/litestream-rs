@@ -938,7 +938,11 @@ impl State {
     fn parse_recovery(&self) -> (Index, u32) {
         let mut index = Index::empty(self.index.salts, self.db_pages());
         let mut seq = 0;
-        if let Ok(mut reader) = WalReader::open(Cursor::new(self.wal.as_slice()))
+        // SQLite's recovery reads the header's checkpoint count and salts only from a file longer
+        // than the header (walIndexRecover): a header alone leaves the count 0, so the next write
+        // draws fresh salts and no stale frame of the old generation can chain to the header.
+        if self.wal.len() > HEADER_LEN
+            && let Ok(mut reader) = WalReader::open(Cursor::new(self.wal.as_slice()))
             && reader.header().page_size() == self.page_size
         {
             index.salts = reader.header().salts();
