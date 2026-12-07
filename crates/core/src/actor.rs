@@ -1727,8 +1727,9 @@ impl Actor {
 
     /// What is not on the replica. A failed read counts high, never low: the
     /// WAL file's length for the bytes, every staged transaction past the
-    /// confirmed one for the files. With nothing to count from (the length
-    /// cannot be read either, or no boot has run) the answer is unknown.
+    /// confirmed one for the files, and one more when a sync step failed (its file may be there
+    /// unrecorded). With nothing to count from (the length cannot be read either, or no boot has
+    /// run) the answer is unknown.
     async fn unfinished<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
         &self,
         env: &mut Env<'_, W, P, C, L, R>,
@@ -1748,7 +1749,11 @@ impl Actor {
             Course::Local(_) | Course::Snapshot { .. } | Course::At { .. } => {
                 let staged = self.staged().map_or(0, Txid::get);
                 let confirmed = confirmed.map_or(0, Txid::get);
-                Some(u32::try_from(staged.saturating_sub(confirmed)).unwrap_or(u32::MAX))
+                // A sync step that failed may have left a file the engine has no record of (a
+                // commit whose fsync failed after the file landed): count it, high not low.
+                let unrecorded = u64::from(self.kept.tasks.get(Task::Sync).failures() > 0);
+                let past = staged.saturating_sub(confirmed).saturating_add(unrecorded);
+                Some(u32::try_from(past).unwrap_or(u32::MAX))
             }
         });
         let unsynced_wal_bytes = match env.wal.committed() {

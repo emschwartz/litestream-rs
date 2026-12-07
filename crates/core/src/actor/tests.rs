@@ -1640,6 +1640,39 @@ fn a_deadline_after_the_newest_staged_file_is_gone_counts_the_whole_wal() {
     }
 }
 
+/// A staging write that failed after its file landed (the commit's fsync failed) leaves a file
+/// the engine has no record of. With staging unlistable too, the count cannot tell, so it counts
+/// the file: high, never low.
+#[test]
+fn a_deadline_with_staging_unlistable_after_a_failed_stage_counts_the_file_it_may_have_left() {
+    let (mut rig, mut actor) = caught_up();
+    rig.staging
+        .inner
+        .inject_failure_after_publish(StoreError::Transient {
+            op: StoreOp::Upload,
+            kind: ErrorKind::ConnectionReset,
+        });
+    rig.commit(2);
+    let failed = rig.tick(&mut actor, T0 + 1);
+    assert!(
+        matches!(event(&failed), Some(Event::Retrying { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(Rig::files(&rig.staging, Level::ZERO).len(), 2);
+    rig.staging
+        .inner
+        .inject_failure(StoreOp::List, transient(StoreOp::List));
+    actor.begin_shutdown(ts(T0 + 1));
+    let tick = rig.tick(&mut actor, T0 + 1);
+    assert!(
+        matches!(
+            tick,
+            Tick::DeadlineReached(Unfinished { staged_not_uploaded: Some(files), .. }) if files >= 1
+        ),
+        "{tick:?}"
+    );
+}
+
 /// Before a boot the engine has no position to count from. A listing of staging that fails
 /// leaves the number of files unknown, not 0.
 #[test]
