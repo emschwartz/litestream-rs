@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index cdd3d12f3..e33b3b1c8 100644
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -898,7 +898,7 @@ impl InFlight {
+         let tail = inventory
+             .newest()
+             .filter(|newest| Some(*newest) > state.confirmed());
+-        self.1 = self.1.max(tail);
++        let _ = tail;
+     }
+ 
+     /// How many bytes of the file in flight were read and handed to the replica.

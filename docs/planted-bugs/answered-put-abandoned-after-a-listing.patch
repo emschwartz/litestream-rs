@@ -1,32 +1,25 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index cdd3d12f3..17b30a7d2 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -312,9 +312,12 @@
-             state,
+@@ -313,6 +313,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
              did: Did::Nothing,
          })),
--        (UploadPlan::List, _) => list_step(state, staging, remote, newest_staged, vouched)
--            .await
--            .map(|(listed, _, _)| Some(listed)),
-+        (UploadPlan::List, _) => {
+         (UploadPlan::List, _) => {
 +            in_flight.2 = matches!(state, UploadState::ListFirst { .. });
-+            list_step(state, staging, remote, newest_staged, vouched)
-+                .await
-+                .map(|(listed, _, _)| Some(listed))
-+        }
-         (UploadPlan::Upload(_), Some(sending)) => {
-             let stores = (staging, remote);
-             put_step(state, stores, sending, newest_staged, (in_flight, budget)).await
-@@ -808,7 +811,7 @@
- /// The upload task's file part-way sent, if any: at most one, kept between steps; and the
- /// newest transaction a commit was sent for, which only grows.
+             let (listed, _, inventory) =
+                 list_step(state, staging, remote, newest_staged, vouched).await?;
+             in_flight.hold_tail(listed.state, &inventory);
+@@ -868,7 +869,7 @@ pub(crate) struct Sending {
+ /// newest transaction the replica may hold this engine's own put of ([`InFlight::own_reach`]),
+ /// which only grows.
  #[derive(Debug, Default)]
 -pub(crate) struct InFlight(Option<Box<Sending>>, Option<Txid>);
 +pub(crate) struct InFlight(Option<Box<Sending>>, Option<Txid>, bool);
  
  /// The upload task's word that no send in flight is reading the staged files a caller is
  /// about to delete. Only an [`InFlight`] gives it, and no send starts while it is held.
-@@ -890,6 +893,10 @@
+@@ -965,6 +966,10 @@ async fn put_step<L: Role, S: Role>(
      newest_staged: Option<Txid>,
      (in_flight, budget): (&mut InFlight, &mut u64),
  ) -> Result<Option<Uploaded>, UploadFailed> {

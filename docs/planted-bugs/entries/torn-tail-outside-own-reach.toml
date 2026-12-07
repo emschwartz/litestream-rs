@@ -1,0 +1,11 @@
+# A listing that judges the replica's newest level-0 file torn leaves it unconfirmed, and the
+# engine's own reach stays below it: when the staged copy is lost before it is put again, the drop
+# keeps a takeover record short of the tail, the snapshot takes the tail's id, and the engine stops
+# for another writer over its own earlier upload (docs/decisions/D406.md).
+name = "torn-tail-outside-own-reach"
+fix = "claude/nightly-drain-otherwriter"
+package = "lsr-core"
+tests = [
+    "vouch::a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_lost",
+]
+unaided_miss = "Needs a boot whose reads of the replica's newest file lie twice, then staging wiped before the staged copy is put again, in one history; the nightly swarm met it in a rotating seed, too rarely for a fixed budget."

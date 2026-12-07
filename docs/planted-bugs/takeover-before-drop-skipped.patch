@@ -1,16 +1,17 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index b716fd07c..95cbbb8d9 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1035,7 +1035,7 @@
-     /// that vouched for it would let another writer's file there pass the next
-     /// boot. With nothing confirmed and nothing sent, no record is needed.
+@@ -1382,7 +1382,7 @@ impl Actor {
+     /// an id past it is not its own on the replica, and a record that vouched
+     /// for it would let another writer's file there pass the next boot. With nothing confirmed and nothing sent, no record is needed.
      fn vouch_before_drop(&mut self, task: Task, cap: Option<Txid>, now: Timestamp) -> Option<Tick> {
 -        if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories {
 +        if self.kept.cfg.responses.other_writer != OtherWriter::Stop || task == task {
              return None;
          }
          let staged = self.staged()?;
-@@ -2500,6 +2500,9 @@
+@@ -3432,6 +3432,9 @@ impl BootGate {
          let Takeover::Vouch(record) = self.takeover else {
              return Ok(());
          };
