@@ -1,12 +1,12 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1743,7 +1743,7 @@ impl Actor {
-         });
-         let unsynced_wal_bytes = match env.wal.committed() {
-             Ok(committed) => Some(Self::bytes_past(synced.filter(|_| held), committed)),
--            Err(_) => env.wal.len().ok().flatten().map(WalFileLen::bytes),
-+            Err(_) => Some(env.wal.len().ok().flatten().map_or(0, WalFileLen::bytes)),
-         };
-         Unfinished {
-             unsynced_wal_bytes,
+diff --git a/crates/core/src/actor/drain.rs b/crates/core/src/actor/drain.rs
+--- a/crates/core/src/actor/drain.rs
++++ b/crates/core/src/actor/drain.rs
+@@ -125,7 +125,7 @@ pub(super) fn report(facts: Facts) -> Unfinished {
+     };
+     let unsynced_wal_bytes = match committed {
+         Committed::End(end) => Some(bytes_past(synced.filter(|_| held), end)),
+-        Committed::Unread { len } => len,
++        Committed::Unread { len } => Some(len.unwrap_or(0)),
+     };
+     Unfinished {
+         unsynced_wal_bytes,

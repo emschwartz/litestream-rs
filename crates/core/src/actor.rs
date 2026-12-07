@@ -95,6 +95,7 @@
 
 mod apart;
 mod clock;
+mod drain;
 mod lag;
 mod local;
 mod once;
@@ -827,18 +828,10 @@ impl Actor {
     /// the position is unknown or in another generation.
     #[must_use]
     pub fn unsynced_bytes(&self, committed: CommittedRead) -> u64 {
-        Self::bytes_past(self.position(), committed)
-    }
-
-    fn bytes_past(position: Option<Position>, committed: CommittedRead) -> u64 {
-        let end = committed.end();
-        let total = end.offset().get();
-        match position {
-            Some(position) if position.cursor().salts() == end.salts() => {
-                total.saturating_sub(position.synced().offset().get())
-            }
-            Some(_) | None => total,
-        }
+        drain::bytes_past(
+            self.position().as_ref().map(drain::SyncedAt::from),
+            committed.end().into(),
+        )
     }
 
     /// Asks for the live database's pages, one checksum each, at the next
@@ -1725,45 +1718,47 @@ impl Actor {
         }
     }
 
-    /// What is not on the replica. A failed read counts high, never low: the
-    /// WAL file's length for the bytes, every staged transaction past the
-    /// confirmed one for the files, and one more when a sync step failed (its file may be there
-    /// unrecorded). With nothing to count from (the length cannot be read either, or no boot has
-    /// run) the answer is unknown.
+    /// What is not on the replica ([`drain::report`]): this gathers the facts, and a failed read
+    /// counts high, never low.
     async fn unfinished<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
         &self,
         env: &mut Env<'_, W, P, C, L, R>,
     ) -> Unfinished {
         let confirmed = self.engine.upload.confirmed();
-        // The position holds only while its file does: the replica's, or one the listing shows.
-        // A staged file can be gone (deleted from outside, or by a drop of staged files that
-        // failed part-way) while the engine still has its position.
         let synced = self.position();
-        let mut held = synced.is_none_or(|position| Some(position.txid()) <= confirmed);
+        let mut saw_synced = false;
         let listed = staged_past(env.staging, confirmed, |info| {
-            held |= synced.as_ref().map(Position::txid) == Some(info.key.range().max());
+            saw_synced |= synced.as_ref().map(Position::txid) == Some(info.key.range().max());
         })
         .await;
-        let staged_not_uploaded = listed.or_else(|| match self.engine.course {
-            Course::Unbooted => None,
+        let record = match self.engine.course {
+            Course::Unbooted => drain::Record::Unbooted,
             Course::Local(_) | Course::Snapshot { .. } | Course::At { .. } => {
-                let staged = self.staged().map_or(0, Txid::get);
-                let confirmed = confirmed.map_or(0, Txid::get);
-                // A sync step that failed may have left a file the engine has no record of (a
-                // commit whose fsync failed after the file landed): count it, high not low.
-                let unrecorded = u64::from(self.kept.tasks.get(Task::Sync).failures() > 0);
-                let past = staged.saturating_sub(confirmed).saturating_add(unrecorded);
-                Some(u32::try_from(past).unwrap_or(u32::MAX))
+                drain::Record::Booted {
+                    staged: self.staged(),
+                    // A sync step that failed may have left a file the engine has no record of (a
+                    // commit whose fsync failed after the file landed).
+                    stage: if self.kept.tasks.get(Task::Sync).failures() > 0 {
+                        drain::Stage::MayHaveLanded
+                    } else {
+                        drain::Stage::Settled
+                    },
+                }
             }
-        });
-        let unsynced_wal_bytes = match env.wal.committed() {
-            Ok(committed) => Some(Self::bytes_past(synced.filter(|_| held), committed)),
-            Err(_) => env.wal.len().ok().flatten().map(WalFileLen::bytes),
         };
-        Unfinished {
-            unsynced_wal_bytes,
-            staged_not_uploaded,
-        }
+        drain::report(drain::Facts {
+            confirmed,
+            files: listed.map_or(drain::Files::Unreadable, drain::Files::Counted),
+            saw_synced,
+            record,
+            committed: match env.wal.committed() {
+                Ok(committed) => drain::Committed::End(committed.end().into()),
+                Err(_) => drain::Committed::Unread {
+                    len: env.wal.len().ok().flatten().map(|len| len.bytes()),
+                },
+            },
+            synced: synced.as_ref().map(drain::SyncedAt::from),
+        })
     }
 
     /// Everything committed is staged and everything staged is on the replica.

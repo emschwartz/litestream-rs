@@ -1,12 +1,12 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1713,7 +1713,7 @@ impl Actor {
-         })
-         .await;
-         let staged_not_uploaded = listed.or_else(|| match self.engine.course {
--            Course::Unbooted => None,
-+            Course::Unbooted => Some(0),
-             Course::Local(_) | Course::Snapshot { .. } | Course::At { .. } => {
-                 let staged = self.staged().map_or(0, Txid::get);
-                 let confirmed = confirmed.map_or(0, Txid::get);
+diff --git a/crates/core/src/actor/drain.rs b/crates/core/src/actor/drain.rs
+--- a/crates/core/src/actor/drain.rs
++++ b/crates/core/src/actor/drain.rs
+@@ -114,7 +114,7 @@ pub(super) fn report(facts: Facts) -> Unfinished {
+     let held = saw_synced || synced.is_none_or(|synced| Some(synced.txid) <= confirmed);
+     let staged_not_uploaded = match (files, record) {
+         (Files::Counted(files), _) => Some(files),
+-        (Files::Unreadable, Record::Unbooted) => None,
++        (Files::Unreadable, Record::Unbooted) => Some(0),
+         (Files::Unreadable, Record::Booted { staged, stage }) => {
+             let past = staged
+                 .map_or(0, Txid::get)
