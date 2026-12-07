@@ -1673,6 +1673,47 @@ fn a_deadline_with_staging_unlistable_after_a_failed_stage_counts_the_file_it_ma
     );
 }
 
+/// A stage that failed after its file landed and was then written again whole leaves nothing the
+/// engine has no record of: with staging unlistable, the count is the file, not one more or fewer.
+#[test]
+fn a_deadline_after_a_failed_stage_that_was_staged_again_counts_the_file_once() {
+    let (mut rig, mut actor) = caught_up();
+    rig.staging
+        .inner
+        .inject_failure_after_publish(StoreError::Transient {
+            op: StoreOp::Upload,
+            kind: ErrorKind::ConnectionReset,
+        });
+    for _ in 0..20 {
+        rig.remote
+            .inner
+            .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
+    }
+    rig.commit(2);
+    let failed = rig.tick(&mut actor, T0 + 1);
+    assert!(
+        matches!(event(&failed), Some(Event::Retrying { .. })),
+        "{failed:?}"
+    );
+    rig.settle(&mut actor, T0 + 60_000);
+    assert_eq!(Rig::files(&rig.staging, Level::ZERO).len(), 1);
+    rig.staging
+        .inner
+        .inject_failure(StoreOp::List, transient(StoreOp::List));
+    actor.begin_shutdown(ts(T0 + 60_000));
+    let tick = rig.tick(&mut actor, T0 + 60_000);
+    assert!(
+        matches!(
+            tick,
+            Tick::DeadlineReached(Unfinished {
+                staged_not_uploaded: Some(1),
+                ..
+            })
+        ),
+        "{tick:?}"
+    );
+}
+
 /// Before a boot the engine has no position to count from. A listing of staging that fails
 /// leaves the number of files unknown, not 0.
 #[test]
