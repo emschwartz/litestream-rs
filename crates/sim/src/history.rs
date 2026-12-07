@@ -36,7 +36,7 @@ use lsr_ltx::{Timestamp, Txid};
 use crate::model::{Model, PageImage};
 use crate::oracle::{Violation, bug_fault};
 use crate::reach::Reach;
-use crate::restores::Restores;
+use crate::restores::{Refused, Restores};
 
 /// One step in this many judges the replica at random.
 pub const ONE_IN: u64 = 8;
@@ -95,11 +95,11 @@ fn restore(
 ) -> Result<Restored, Violation> {
     let built = match restores.restore(remote, target)? {
         Ok(built) => built,
-        Err(RestoreError::NoPlan(_)) => return Ok(Restored::Unjudged),
-        Err(RestoreError::File { key, .. }) if damaged.contains(&key) => {
+        Err(Refused::NoPlan(_)) => return Ok(Restored::Unjudged),
+        Err(Refused::Unusable { key, .. }) if damaged.contains(&key) => {
             return Ok(Restored::Unjudged);
         }
-        Err(RestoreError::File { key, .. })
+        Err(Refused::Unusable { key, .. })
             if taint.is_some_and(|span| span.touches(key.range())) =>
         {
             return Ok(Restored::TaintRefused);

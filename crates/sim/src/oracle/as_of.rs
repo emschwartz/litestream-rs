@@ -22,12 +22,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lsr_core::{CreatedAtSource, FileInfo, FileKey, PlanOutcome, RestoreError, RestoreTarget};
+use lsr_core::{CreatedAtSource, FileInfo, FileKey, PlanOutcome, RestoreTarget};
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{Checked, Violation, bug_fault, first_diff};
 use crate::contract::{self, Answer};
 use crate::model::{CommitId, Model};
+use crate::restores::Refused;
 use crate::store::{RecorderEvent, RecorderLog};
 
 /// Instants asked per check, at most: each is a whole restore.
@@ -376,7 +377,7 @@ impl Judge<'_> {
         let restored = self.restores.restore(self.remote, target)?;
         // A file another writer put may not follow the engine's chain (another page size,
         // say): the restore's typed refusal of it is counted as one inside the range.
-        if let Err(RestoreError::File { key, .. }) = &restored
+        if let Err(Refused::Unusable { key, .. }) = &restored
             && let Some((taint, span)) = self.taint.filter(|(_, span)| span.touches(key.range()))
         {
             taint.judge(span, crate::taint::Verdict::Refused);
@@ -384,8 +385,8 @@ impl Judge<'_> {
         }
         let done = match restored {
             Ok(done) => done,
-            Err(RestoreError::NoPlan(no)) => return Ok(Answer::Refused(no.outcome().clone())),
-            Err(RestoreError::File { key, .. }) if self.damaged.contains(&key) => {
+            Err(Refused::NoPlan(no)) => return Ok(Answer::Refused(no.outcome().clone())),
+            Err(Refused::Unusable { key, .. }) if self.damaged.contains(&key) => {
                 return Ok(Answer::Unreadable(key));
             }
             Err(other) => return Err(bug_fault(format!("restore {target:?}: {other}"))),

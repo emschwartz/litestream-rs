@@ -26,8 +26,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use lsr_core::conformance::block_on;
 use lsr_core::{
-    AsOfInside, Database, FileKey, Inventory, MemSink, ObjectStore, RestoreError, RestoreOptions,
-    RestoreTarget, restore_with,
+    AsOfInside, Database, FileKey, Inventory, MemSink, NoPlan, ObjectStore, RestoreError,
+    RestoreOptions, RestoreTarget, restore_with,
 };
 use lsr_history::Digest;
 use lsr_ltx::Txid;
@@ -48,6 +48,40 @@ pub struct Built {
     pub inside: Option<FileKey>,
 }
 
+/// Why a restore gave no database.
+#[derive(Debug)]
+pub enum Refused {
+    /// The replica has no exact plan for the target.
+    NoPlan(NoPlan),
+    /// A file the plan chose is unusable. Kept for a transaction like a database is: which
+    /// file, and how, is a function of the chain's bytes. `why` is the restore's own message.
+    Unusable {
+        /// The file.
+        key: FileKey,
+        /// What the restore said of it.
+        why: String,
+    },
+    /// Any other failure, which is run again.
+    Other(RestoreError),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoPlan(no) => write!(f, "no exact restore plan: {:?}", no.outcome()),
+            Self::Unusable { why, .. } => f.write_str(why),
+            Self::Other(err) => err.fmt(f),
+        }
+    }
+}
+
+/// What a kept answer is: a database, or the file that stopped the chain.
+#[derive(Clone, Debug)]
+enum Answer {
+    Built(Built),
+    Unusable { key: FileKey, why: String },
+}
+
 /// A transaction and the fingerprint of every listed file that ends at or before it: each
 /// file's key, size and content digest.
 type Key = (Txid, [u8; 32]);
@@ -65,9 +99,9 @@ struct State {
     /// between sweeps, when nothing is reused.
     prefixes: BTreeMap<Txid, Option<[u8; 32]>>,
     /// Answers the sweep under way asked for.
-    asked: HashMap<Key, Built>,
+    asked: HashMap<Key, Answer>,
     /// Answers the sweep before asked for.
-    before: HashMap<Key, Built>,
+    before: HashMap<Key, Answer>,
     /// Each commit's image digest: a commit's image never changes.
     images: HashMap<CommitId, Digest>,
     /// Restores run, and answers reused.
@@ -131,26 +165,38 @@ impl Restores {
         &self,
         remote: &Bucket,
         target: RestoreTarget,
-    ) -> Result<Result<Built, RestoreError>, Violation> {
+    ) -> Result<Result<Built, Refused>, Violation> {
         let key = match target {
             RestoreTarget::Txid(txid) => self.key(txid),
             RestoreTarget::Latest | RestoreTarget::AsOf(_) => None,
         };
         if let Some(key) = key
-            && let Some(built) = self.reuse(key)
+            && let Some(answer) = self.reuse(key)
         {
-            return Ok(Ok(built));
+            return Ok(match answer {
+                Answer::Built(built) => Ok(built),
+                Answer::Unusable { key, why } => Err(Refused::Unusable { key, why }),
+            });
         }
-        let (built, _) = match run(remote, target)? {
-            Ok(done) => done,
-            Err(err) => return Ok(Err(err)),
-        };
+        let done = run(remote, target)?;
         let mut state = self.state.borrow_mut();
         state.ran = state.ran.saturating_add(1);
+        let answer = match done {
+            Ok((built, _)) => Answer::Built(built),
+            Err(RestoreError::NoPlan(no)) => return Ok(Err(Refused::NoPlan(no))),
+            Err(err @ RestoreError::File { key, .. }) => Answer::Unusable {
+                key,
+                why: err.to_string(),
+            },
+            Err(err) => return Ok(Err(Refused::Other(err))),
+        };
         if let Some(key) = key {
-            state.asked.insert(key, built);
+            state.asked.insert(key, answer.clone());
         }
-        Ok(Ok(built))
+        Ok(match answer {
+            Answer::Built(built) => Ok(built),
+            Answer::Unusable { key, why } => Err(Refused::Unusable { key, why }),
+        })
     }
 
     /// The digest of `commit`'s image.
@@ -177,18 +223,18 @@ impl Restores {
         (state.ran, state.reused)
     }
 
-    fn reuse(&self, key: Key) -> Option<Built> {
+    fn reuse(&self, key: Key) -> Option<Answer> {
         let mut state = self.state.borrow_mut();
-        let built = match state.asked.get(&key) {
-            Some(built) => *built,
+        let answer = match state.asked.get(&key) {
+            Some(answer) => answer.clone(),
             None => {
-                let built = state.before.remove(&key)?;
-                state.asked.insert(key, built);
-                built
+                let answer = state.before.remove(&key)?;
+                state.asked.insert(key, answer.clone());
+                answer
             }
         };
         state.reused = state.reused.saturating_add(1);
-        Some(built)
+        Some(answer)
     }
 
     /// The fingerprint of the files listed at the sweep's start that end at or before `txid`:

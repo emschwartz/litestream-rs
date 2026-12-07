@@ -147,3 +147,42 @@ fn nothing_is_reused_between_checks() {
     sweep(&restores, &remote, 3);
     assert_eq!(restores.counts(), (6, 0));
 }
+
+/// A chain stopped by an unusable file stops the same way until a listed file changes, so the
+/// sweeps after the first answer it from the first, as they do a chain that built a database:
+/// every transaction whose chain holds the bad file asked the restore to read the whole chain up
+/// to it, once per judge per check.
+#[test]
+fn a_chain_stopped_by_a_bad_file_is_answered_once() {
+    let restores = Restores::default();
+    let (store, remote) = replica(5);
+    put(&store, 0, 3, 3, &[0; 8]);
+    let ask = || {
+        for t in 1..=5 {
+            let asked = restores
+                .restore(&remote, RestoreTarget::Txid(txid(t)))
+                .unwrap();
+            match asked {
+                Ok(_) => assert!(t < 3, "transaction {t} holds the bad file"),
+                Err(Refused::Unusable { key, .. }) => {
+                    assert!(t >= 3, "transaction {t} does not hold the bad file");
+                    assert_eq!(key.range().min(), txid(3));
+                }
+                Err(other) => panic!("transaction {t}: {other}"),
+            }
+        }
+    };
+    restores.begin(&remote);
+    ask();
+    assert_eq!(
+        restores.counts(),
+        (5, 0),
+        "the first sweep runs every restore"
+    );
+    ask();
+    assert_eq!(
+        restores.counts(),
+        (5, 5),
+        "the second answers every one, the failed too"
+    );
+}
