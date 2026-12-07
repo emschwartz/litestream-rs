@@ -2,7 +2,7 @@
 //! every run; these runs give it something to judge on purpose.
 
 use lsr_core::SourceOp;
-use lsr_sim::generate::{AppAt, AppOp};
+use lsr_sim::generate::{AppAt, AppOp, EnvFault, WalOp};
 use lsr_sim::run::run_ops;
 use lsr_sim::{CrashKind, Op, Opts, Seed};
 
@@ -336,4 +336,47 @@ fn a_restart_after_a_sync_step_stopped_short_of_a_boot_backlog_justifies_a_snaps
         "{:#?}",
         report.trace
     );
+}
+
+/// A running engine's snapshot is staged in a tick, and in the same tick the WAL is emptied again
+/// (the engine's own TRUNCATE checkpoint over a WAL an earlier step had already lost) while an
+/// injected failure stops the step. The next tick finds no WAL and snapshots for `WalMissing`.
+/// The first emptying's forcing was already in the
+/// window, so the judge took the second as nothing new and forgot both with the staging. A
+/// change to the WAL a tick sees outlives that tick's staging, new to the window or not.
+#[test]
+fn a_wal_emptied_again_in_the_tick_that_staged_a_snapshot_justifies_the_next_one() {
+    let ops = [
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::ReaderBegin,
+        },
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 1,
+        },
+        Op::EnvFault(EnvFault::DeleteWal),
+        Op::EnvFault(EnvFault::Source(
+            SourceOp::BumpSeq,
+            lsr_core::SourceError::Io(std::io::ErrorKind::Other),
+        )),
+        Op::Commit {
+            pages: 0,
+            grow: true,
+        },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 3,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        error_domain: true,
+        truncate_pages: std::num::NonZeroU32::new(2),
+        slice_bytes: std::num::NonZeroU64::new(256),
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(1), &ops, &opts) {
+        panic!("{failure}");
+    }
 }

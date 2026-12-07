@@ -350,11 +350,13 @@ impl Forcings {
     /// As [`Self::see_wal`], after a tick: its order against what the tick
     /// staged is not known, so the change outlives that staging.
     pub fn see_wal_after_tick(&mut self, now: Option<(u32, u32)>, pinned: bool) {
-        let before = self.window.clone();
+        // Every forcing this look notes outlives the staging, also one already in the window
+        // from before the tick: the same damage twice (a WAL emptied again) is a second change
+        // the staging in this tick may predate.
+        let before = std::mem::take(&mut self.window);
         self.see_wal(now, pinned);
-        for why in self.window.difference(&before).copied().collect::<Vec<_>>() {
-            self.in_tick.insert(why);
-        }
+        self.in_tick.extend(self.window.iter().copied());
+        self.window.extend(before);
     }
 
     /// Notes a change of the WAL's header across a step.
@@ -658,6 +660,18 @@ struct Staged {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A WAL emptied a second time in a tick keeps its forcing past that tick's staging, though
+    /// the first emptying is still in the window.
+    #[test]
+    fn a_wal_emptied_again_in_a_tick_is_noted_for_after_the_staging() {
+        let mut forcings = Forcings::default();
+        forcings.see_wal(Some((1, 2)), true);
+        forcings.note(Forcing::WalEmptied);
+        forcings.see_wal_after_tick(None, true);
+        assert!(forcings.in_tick.contains(&Forcing::WalEmptied));
+        assert!(forcings.window.contains(&Forcing::WalEmptied));
+    }
 
     /// The stores after a staging backup was put back: staging's newest is
     /// 25, the engine's own newest, 26, is gone from it.
