@@ -141,6 +141,29 @@ fn one_database_failing_to_start_leaves_the_other_replicating() {
     restores_to(dir.path(), &rg, &app);
 }
 
+/// A directory as the database path never opens. Go before upstream #1669 retried it until its
+/// shutdown timed out and now exits at start; here the database is refused once, logged as not
+/// retried, and the run ends with exit 1 at the stop signal. Whether a daemon with nothing left
+/// to replicate should exit by itself is an open owner call.
+#[test]
+fn a_directory_as_the_database_is_refused_and_fails_the_run() {
+    let dir = TempDir::new().unwrap();
+    let (bad, replica) = (dir.path().join("bad.db"), dir.path().join("replica"));
+    std::fs::create_dir(&bad).unwrap();
+    let cfg = config(dir.path(), &format!("dbs:\n{}", entry(&bad, &replica)));
+    let mut daemon = with_config(&cfg);
+    daemon.wait_for(&[
+        "level=ERROR",
+        "msg=\"cannot start database\"",
+        "retrying=false",
+        "bad.db",
+    ]);
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("msg=\"database did not start\""), "{out}");
+}
+
 /// The first signal drains with the shared deadline (an hour here); the second cuts
 /// it, as Go's second signal interrupts its shutdown.
 #[test]
