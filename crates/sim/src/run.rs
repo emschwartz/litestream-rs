@@ -461,11 +461,13 @@ struct Runner {
     late_landed: Vec<(std::ops::Range<usize>, create_only::LateSent)>,
     /// How many processes the run has started; names the process that sent a late request.
     processes: u32,
-    /// The running process booted without staged copies of what earlier processes put: its boot
-    /// cause says staging was empty, damaged, or held files the WAL could not vouch for.
-    staging_lost_at_boot: bool,
-    /// Level-0 keys a late request from an earlier process put after this process booted
-    /// without staged copies (`Self::staging_lost_at_boot`).
+    /// The newest process that booted without staged copies of what earlier processes put: its
+    /// boot cause says staging was empty, damaged, or held files the WAL could not vouch for.
+    /// Kept across restarts: a later process that boots from the staging that process left holds
+    /// no copies of what the processes before it put either.
+    staging_lost_at: Option<u32>,
+    /// Level-0 keys a late request put after this process booted, sent by a process older than
+    /// the newest boot without staged copies (`Self::staging_lost_at`).
     /// Nothing this process can read tells such a file from another writer's
     /// (`run::create_only`).
     late_from_earlier: Vec<FileKey>,
@@ -715,7 +717,7 @@ impl Runner {
             late_sent: Vec::new(),
             late_landed: Vec::new(),
             processes: 0,
-            staging_lost_at_boot: false,
+            staging_lost_at: None,
             late_from_earlier: Vec::new(),
             late_stop_excused: false,
             responses: Responses::GO_LIKE,
@@ -778,7 +780,6 @@ impl Runner {
     fn reboot(&mut self) {
         self.note_late_sent();
         self.processes = self.processes.saturating_add(1);
-        self.staging_lost_at_boot = false;
         self.late_from_earlier.clear();
         self.late_stop_excused = false;
         // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
@@ -1576,10 +1577,12 @@ impl Runner {
             use lsr_core::SnapshotCause::{
                 FirstSync, NewestStagedFileUnreadable, StagedUnverified,
             };
-            self.staging_lost_at_boot = matches!(
+            if matches!(
                 cause,
                 Some(FirstSync | NewestStagedFileUnreadable | StagedUnverified { .. })
-            );
+            ) {
+                self.staging_lost_at = Some(self.processes);
+            }
         }
         let reach = &mut self.report.reach;
         reach.bump(format!("event.{}", variant(event)));

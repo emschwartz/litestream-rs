@@ -379,8 +379,9 @@ fn a_stop_over_an_earlier_process_late_upload_is_expected() {
         let wipe = [Op::Meta(MetaOp::DeleteAll), Op::Crash(CrashKind::Process)];
         apply_all(&mut runner, &wipe);
         apply_all(&mut runner, &[Op::Tick]);
-        assert!(
-            runner.staging_lost_at_boot,
+        assert_eq!(
+            runner.staging_lost_at,
+            Some(runner.processes),
             "process 2 booted with nothing staged"
         );
         if !earlier {
@@ -398,4 +399,53 @@ fn a_stop_over_an_earlier_process_late_upload_is_expected() {
         }
         assert_eq!(runner.stop_expected(StopCause::OtherWriter), earlier);
     }
+}
+
+/// As [`a_stop_over_an_earlier_process_late_upload_is_expected`], with one more restart: process
+/// 2 boots with nothing staged and stages its own 1-1, then dies before it uploads it. Process 3
+/// boots from that staging, so its boot says nothing was lost, yet it holds no copy of process
+/// 1's upload either. When that upload lands, process 3's stop for another writer is expected.
+#[test]
+fn a_stop_over_a_late_upload_older_than_the_staging_the_process_booted_from_is_expected() {
+    use lsr_store_s3::{Fault, Shape};
+    let mut runner = Runner::configured(
+        Seed::new(1),
+        &Opts {
+            remote_s3: true,
+            ..Opts::default()
+        },
+    );
+    let wire = wire(&runner);
+    apply_all(&mut runner, &[Op::Tick]);
+    wire.push(Fault::LandsLate { on: Shape::Put });
+    apply_all(&mut runner, &[commit_op(), Op::Tick, Op::Tick]);
+    let wipe = [Op::Meta(MetaOp::DeleteAll), Op::Crash(CrashKind::Process)];
+    apply_all(&mut runner, &wipe);
+    apply_all(&mut runner, &[Op::Tick]);
+    let lost = runner.staging_lost_at;
+    assert_eq!(
+        lost,
+        Some(runner.processes),
+        "process 2 booted with nothing staged"
+    );
+    // Process 2 stages its snapshot, and dies before it uploads it.
+    apply_all(&mut runner, &[Op::Tick]);
+    assert!(
+        runner.w.remote_raw.stored().is_empty(),
+        "process 2 uploaded nothing"
+    );
+    apply_all(&mut runner, &[Op::Crash(CrashKind::Process), Op::Tick]);
+    assert_eq!(
+        runner.staging_lost_at, lost,
+        "process 3 booted from process 2's staging"
+    );
+    assert!(runner.processes > lost.unwrap());
+    assert_eq!(wire.late(), 1);
+    assert!(runner.land_late(0).unwrap());
+    let stop = (0..20).find_map(|_| match runner.step(None).unwrap().0 {
+        Step::Stopped(cause) => Some(cause),
+        Step::Ran | Step::Degraded(_) | Step::Drained(_) | Step::Crashed => None,
+    });
+    assert_eq!(stop, Some(StopCause::OtherWriter));
+    assert!(runner.stop_expected(StopCause::OtherWriter));
 }
