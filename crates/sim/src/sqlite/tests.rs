@@ -457,6 +457,31 @@ fn a_wal_left_as_its_header_alone_restarts_with_fresh_salts() {
     );
 }
 
+/// The other half of the same rule: a file longer than the header hands over the header's count
+/// even when the header's checksum is bad (the log is then empty), so the next write keeps it.
+#[test]
+fn a_header_with_a_bad_checksum_still_hands_over_its_count() {
+    let db = sim();
+    db.commit(&tx(&[1], 1), 4).unwrap();
+    assert!(
+        !db.other_process_checkpoint(OtherProcessMode::Passive)
+            .unwrap()
+            .busy
+    );
+    db.commit(&tx(&[1], 2), 4).unwrap();
+    let seq =
+        |db: &SimSqlite| u32::from_be_bytes(db.wal_file().unwrap()[12..16].try_into().unwrap());
+    assert_eq!(seq(&db), 1, "the restarted log counts one");
+    assert!(db.flip_bit(24 * 8), "a bit of the header's checksum");
+    db.crash(CrashKind::Power);
+    db.commit(&tx(&[1], 3), 4).unwrap();
+    assert_eq!(
+        seq(&db),
+        1,
+        "recovery took the count from the damaged header"
+    );
+}
+
 #[test]
 fn a_page_rewritten_above_the_safe_frame_is_not_copied() {
     let db = sim();

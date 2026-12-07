@@ -933,20 +933,37 @@ impl State {
         self.writer_checkpoints = 0;
     }
 
+    /// The checkpoint count SQLite's recovery takes from the WAL (walIndexRecover): only from a
+    /// file longer than the header, whose magic and page size are sane, and whatever its
+    /// checksum says. A header alone leaves the count 0, so the next write draws fresh salts and
+    /// no stale frame of the old generation can chain to the header; a header with a bad
+    /// checksum still hands over its count (and salts), and the log is then empty.
+    fn recovered_count(&self) -> u32 {
+        let word = |at: usize| -> Option<u32> {
+            let bytes: [u8; 4] = self.wal.get(at..at.checked_add(4)?)?.try_into().ok()?;
+            Some(u32::from_be_bytes(bytes))
+        };
+        let sane = |magic: u32, page: u32| {
+            magic & 0xffff_fffe == MAGIC_LITTLE
+                && page.is_power_of_two()
+                && (512..=65_536).contains(&page)
+        };
+        match (self.wal.len() > HEADER_LEN, word(0), word(8), word(12)) {
+            (true, Some(magic), Some(page), Some(count)) if sane(magic, page) => count,
+            _ => 0,
+        }
+    }
+
     /// The engine's parser's reading of the file: the index it would recover
     /// and the header's checkpoint sequence.
     fn parse_recovery(&self) -> (Index, u32) {
         let mut index = Index::empty(self.index.salts, self.db_pages());
-        let mut seq = 0;
-        // SQLite's recovery reads the header's checkpoint count and salts only from a file longer
-        // than the header (walIndexRecover): a header alone leaves the count 0, so the next write
-        // draws fresh salts and no stale frame of the old generation can chain to the header.
+        let seq = self.recovered_count();
         if self.wal.len() > HEADER_LEN
             && let Ok(mut reader) = WalReader::open(Cursor::new(self.wal.as_slice()))
             && reader.header().page_size() == self.page_size
         {
             index.salts = reader.header().salts();
-            seq = reader.header().checkpoint_seq();
             let mut cursor = reader.cursor_at_start();
             while let Ok(TxOutcome::Tx(tx)) = reader.next_tx(&cursor, ScanLimit::FirstInvalidFrame)
             {
