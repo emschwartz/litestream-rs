@@ -688,6 +688,9 @@ pub struct Weights {
     /// the draws are the same at any scale. 1 in every mix; [`Weights::with_large_sizes`] sets
     /// the large profile's (`docs/decisions/D277.md`).
     pub size_scale: u8,
+    /// Which constructors made this mix, so a replay line can be rendered from the mix the run
+    /// had instead of written beside it ([`Weights::replay_line`]). Not an operation.
+    pub origin: Origin,
     /// The maintenance schedule the run's engine follows and its retention oracle judges
     /// against, when not Go's defaults (`crate::ladder`). Not an operation, for the same
     /// reason as `block_crash_law`; drawn last in the swarm mix, in two seeds of three.
@@ -770,6 +773,53 @@ pub enum AfterRestart {
     Retry,
 }
 
+/// The base mix a [`Weights`] came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Base {
+    /// [`Weights::default`].
+    Default,
+    /// [`Weights::swarm`].
+    Swarm,
+    /// [`Weights::mixed`]: the default or a swarm, chosen by the seed.
+    Mixed,
+}
+
+/// What built a [`Weights`]: its base and the settings put on top of it. Every constructor
+/// and every `with_*` sets it, so [`Weights::replay_line`] cannot drift from the mix a run had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    base: Base,
+    nightly_laws: bool,
+    large: bool,
+}
+
+impl Origin {
+    const fn of(base: Base) -> Self {
+        Self {
+            base,
+            nightly_laws: false,
+            large: false,
+        }
+    }
+
+    /// The environment settings that make `just sim-replay` build this mix, each followed by
+    /// a space. `Mixed` is the bare replay's own mix, so it names nothing.
+    fn env(self) -> String {
+        let base = match self.base {
+            Base::Default => "LSR_SIM_DEFAULT=1 ",
+            Base::Swarm => "LSR_SIM_SWARM=1 ",
+            Base::Mixed => "",
+        };
+        let large = if self.large { "LSR_SIM_LARGE=1 " } else { "" };
+        let laws = if self.nightly_laws {
+            "LSR_SIM_NIGHTLY_LAWS=1 "
+        } else {
+            ""
+        };
+        format!("{large}{base}{laws}")
+    }
+}
+
 /// The large profile's [`Weights::size_scale`] (`docs/decisions/D277.md`).
 pub const LARGE_SIZE_SCALE: u8 = 8;
 
@@ -838,6 +888,7 @@ impl Default for Weights {
             late: 0,
             latency_tail: false,
             size_scale: 1,
+            origin: Origin::of(Base::Default),
             ladder: None,
             permanent: Vec::new(),
             restore_polls: 0,
@@ -987,6 +1038,7 @@ impl Weights {
             late: 0,
             latency_tail: false,
             size_scale: 1,
+            origin: Origin::of(Base::Swarm),
             ladder: None,
             permanent: Vec::new(),
             restore_polls: 0,
@@ -1096,6 +1148,7 @@ impl Weights {
         if self.truncate_pages.is_some() {
             self.other_process_reader = self.other_process_reader.max(10);
         }
+        self.origin.nightly_laws = true;
         self
     }
 
@@ -1107,6 +1160,7 @@ impl Weights {
     pub fn with_large_sizes(mut self) -> Self {
         self.size_scale = LARGE_SIZE_SCALE;
         self.vacuum_resizes = false;
+        self.origin.large = true;
         self
     }
 
@@ -1114,11 +1168,34 @@ impl Weights {
     /// and a swarm mix for the other half, chosen by the seed.
     #[must_use]
     pub fn mixed(seed: Seed) -> Self {
-        if seed.stream(13).is_multiple_of(2) {
+        let mut mix = if seed.stream(13).is_multiple_of(2) {
             Self::default()
         } else {
             Self::swarm(seed)
+        };
+        mix.origin = Origin::of(Base::Mixed);
+        mix
+    }
+
+    /// The command that replays a run of `seed` under this mix: `just sim-replay` with the
+    /// environment settings the replay needs to build it. Derived from how the mix was made,
+    /// never written by hand, so a line cannot name a mix other than the one that ran. It carries
+    /// the base, the laws, the large sizes, and `hold`, `remote_s3` and `http_fault`; any other
+    /// field set directly after construction is not part of it.
+    #[must_use]
+    pub fn replay_line(&self, seed: Seed, steps: Option<u32>) -> String {
+        let mut env = self.origin.env();
+        // Settings that replay reads back from the environment onto any base mix.
+        if self.hold > 0 {
+            env.push_str(&format!("LSR_SIM_HOLD={} ", self.hold));
         }
+        if self.remote_s3 {
+            env.push_str("LSR_SIM_REMOTE_S3=1 ");
+        }
+        if self.http_fault > 0 {
+            env.push_str(&format!("LSR_SIM_HTTP_FAULT={} ", self.http_fault));
+        }
+        format!("{env}{}", crate::seed::replay_line(seed, steps))
     }
 }
 

@@ -4,7 +4,7 @@
 //! kept a block after one they lost, and the first failing seed. Run by hand; the law and its
 //! swarm weight were frozen before the first run against an engine with a known defect.
 
-use lsr_sim::{Seed, Weights, replay_line, run};
+use lsr_sim::{Seed, Weights, run};
 
 const STEPS: u32 = 300;
 
@@ -33,7 +33,7 @@ fn block_law_campaign() {
             }
             Err(failure) => {
                 println!("sim-crash seed {n} law {} FAILED", weights.block_crash_law);
-                println!("{}\n{failure}", replay_line(seed, Some(STEPS)));
+                println!("{}\n{failure}", weights.replay_line(seed, Some(STEPS)));
                 failed.push((n, weights.block_crash_law));
             }
         }

@@ -24,7 +24,7 @@
 
 use lsr_sim::generate::WalOp;
 use lsr_sim::run::run_ops;
-use lsr_sim::{Hold, Op, Opts, RunReport, Seed, Weights, replay_line, run};
+use lsr_sim::{Hold, Op, Opts, RunReport, Seed, Weights, run};
 
 const STEPS: u32 = 300;
 
@@ -321,7 +321,7 @@ fn campaign(base: u64, seeds: u64, mix: impl Fn(Seed) -> Weights) -> usize {
                 failed += 1;
                 println!(
                     "survival FAIL {}: {failure}",
-                    replay_line(seed, Some(failure.steps))
+                    weights.replay_line(seed, Some(failure.steps))
                 );
             }
         }

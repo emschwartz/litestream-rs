@@ -11,7 +11,7 @@ mod swarm {
 
     use lsr_ltx::PageSize;
     use lsr_sim::side::{SideMaker, SqliteSide};
-    use lsr_sim::{Failure, Opts, Seed, Weights, replay_line, run_with};
+    use lsr_sim::{Failure, Opts, Seed, Weights, run_with};
     use lsr_sqlite::testing::RealSide;
     use tempfile::TempDir;
 
@@ -64,7 +64,7 @@ mod swarm {
             ran += 1;
             let root = Arc::new(TempDir::new().unwrap());
             let report = run(&root, seed, 120, &weights)
-                .unwrap_or_else(|failure| panic!("{failure}\n{}", replay_line(seed, None)));
+                .unwrap_or_else(|failure| panic!("{failure}\n{}", weights.replay_line(seed, None)));
             checks += report.checks;
             frames = frames.max(report.max_wal_frames);
         }
@@ -95,7 +95,7 @@ mod swarm {
                 continue;
             };
             println!("FAILED after {} seeds: {failure}", n - base + 1);
-            println!("{}", replay_line(seed, Some(failure.steps)));
+            println!("{}", weights.replay_line(seed, Some(failure.steps)));
             failed.push(n);
             if !all {
                 break;

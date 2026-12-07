@@ -7,7 +7,7 @@
 use lsr_sim::generate::{DenialCode, Hold, HttpFault, HttpShape, Op, WalOp};
 use lsr_sim::run::run_ops;
 use lsr_sim::{ClockLaw, CrashKind};
-use lsr_sim::{Opts, Seed, Weights, replay_line, run_with};
+use lsr_sim::{Opts, Seed, Weights, run_with};
 
 const STEPS: u32 = 120;
 const HTTP_FAULT: u32 = 40;
@@ -28,8 +28,9 @@ fn swarm_seeds_pass_on_the_s3_replica_as_on_memstore() {
             continue;
         }
         ran += 1;
-        let report = run_with(seed, STEPS, &weights(seed, true), &Opts::default())
-            .unwrap_or_else(|failure| panic!("{failure}\n{}", replay_line(seed, None)));
+        let s3 = weights(seed, true);
+        let report = run_with(seed, STEPS, &s3, &Opts::default())
+            .unwrap_or_else(|failure| panic!("{failure}\n{}", s3.replay_line(seed, None)));
         s3_runs += report.reach.get("remote_s3.runs");
         read_back += u64::from(report.reach.get("reread.given") > 0);
     }

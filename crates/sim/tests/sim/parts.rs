@@ -6,7 +6,7 @@
 //! states only parts reach are asserted of them (`lsr_sim::reach::UNREQUIRED` names each).
 
 use lsr_sim::remote::Parts;
-use lsr_sim::{Opts, Reach, Seed, Weights, replay_line, run_with};
+use lsr_sim::{Opts, Reach, Seed, Weights, run_with};
 
 const STEPS: u32 = 150;
 const SEEDS: u64 = 16;
@@ -41,7 +41,7 @@ fn swarm_seeds_pass_with_the_s3_replica_sending_in_parts() {
                 panic!(
                     "{failure}\nparts {:?}; {}",
                     weights(n).remote_parts,
-                    replay_line(seed, Some(STEPS))
+                    weights(n).replay_line(seed, Some(STEPS))
                 )
             });
         reach.merge(&report.reach);

@@ -47,7 +47,7 @@
 //! (126, under the history configuration) had the boot witness accept a pending file on the
 //! anchor alone; a staging fault four steps later forced a snapshot over it.
 
-use lsr_sim::{AfterRestart, Judges, Opts, Seed, Weights, replay_line, run_with};
+use lsr_sim::{AfterRestart, Judges, Opts, Seed, Weights, run_with};
 
 const STEPS: u32 = 300;
 
@@ -82,38 +82,46 @@ fn env(name: &str, default: u64) -> u64 {
 /// with no WAL damage drawn when `LSR_SIM_NO_WAL_DAMAGE` is set: damage regrows the WAL with
 /// other bytes by fiat, so leaving it out shows what the application's own behaviour reaches.
 pub fn weights(seed: Seed) -> Weights {
-    let mut weights = if std::env::var("LSR_SIM_SWARM").is_ok() {
+    weights_with(seed, &|name| std::env::var(name))
+}
+
+/// [`weights`] reading its settings through `var`, so a test can hand it a replay line's.
+pub fn weights_with(
+    seed: Seed,
+    var: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+) -> Weights {
+    let mut weights = if var("LSR_SIM_SWARM").is_ok() {
         Weights::swarm(seed)
-    } else if std::env::var("LSR_SIM_DEFAULT").is_ok() {
+    } else if var("LSR_SIM_DEFAULT").is_ok() {
         Weights::default()
     } else {
         Weights::mixed(seed)
     };
-    if let Ok(hold) = std::env::var("LSR_SIM_HOLD") {
+    if let Ok(hold) = var("LSR_SIM_HOLD") {
         weights.hold = weights
             .hold
             .max(hold.parse().expect("LSR_SIM_HOLD is a rate in 1000"));
     }
-    weights.block_crash_law |= std::env::var("LSR_SIM_BLOCK_LAW").is_ok();
-    if std::env::var("LSR_SIM_NIGHTLY_LAWS").is_ok() {
+    weights.block_crash_law |= var("LSR_SIM_BLOCK_LAW").is_ok();
+    if var("LSR_SIM_NIGHTLY_LAWS").is_ok() {
         weights = weights.with_nightly_laws(seed);
     }
-    if std::env::var("LSR_SIM_LARGE").is_ok() {
+    if var("LSR_SIM_LARGE").is_ok() {
         weights = weights.with_large_sizes();
     }
-    weights.lying_wal_sync |= std::env::var("LSR_SIM_LYING_SYNC").is_ok();
-    if let Ok(weight) = std::env::var("LSR_SIM_APP_IN_TICK") {
+    weights.lying_wal_sync |= var("LSR_SIM_LYING_SYNC").is_ok();
+    if let Ok(weight) = var("LSR_SIM_APP_IN_TICK") {
         weights.app_in_tick = weight.parse().expect("LSR_SIM_APP_IN_TICK is a weight");
     }
-    weights.remote_s3 |= std::env::var("LSR_SIM_REMOTE_S3").is_ok();
-    weights.remote_s3 &= std::env::var("LSR_SIM_REMOTE_MEM").is_err();
-    if let Ok(weight) = std::env::var("LSR_SIM_HTTP_FAULT") {
+    weights.remote_s3 |= var("LSR_SIM_REMOTE_S3").is_ok();
+    weights.remote_s3 &= var("LSR_SIM_REMOTE_MEM").is_err();
+    if let Ok(weight) = var("LSR_SIM_HTTP_FAULT") {
         weights.http_fault = weight.parse().expect("LSR_SIM_HTTP_FAULT is a weight");
     }
-    if std::env::var("LSR_SIM_NO_WAL_DAMAGE").is_ok() {
+    if var("LSR_SIM_NO_WAL_DAMAGE").is_ok() {
         weights.wal_damage = 0;
     }
-    match std::env::var("LSR_SIM_AFTER_RESTART").as_deref() {
+    match var("LSR_SIM_AFTER_RESTART").as_deref() {
         Err(_) => {}
         Ok("redo") => weights.after_restart = AfterRestart::Redo,
         Ok("retry") => weights.after_restart = AfterRestart::Retry,
@@ -163,7 +171,7 @@ fn seeds_to_first_failure() {
                 "FAILED after {} seeds: {failure}",
                 n.saturating_sub(base).saturating_add(1)
             );
-            println!("{}", replay_line(seed, Some(failure.steps)));
+            println!("{}", weights.replay_line(seed, Some(failure.steps)));
             failed.push(n);
             if stop_at_first {
                 break;
@@ -176,4 +184,60 @@ fn seeds_to_first_failure() {
         "{judges:?}: {} failed of seeds from {base}: {failed:?}",
         failed.len()
     );
+}
+/// The settings a replay line names, as `just sim-replay` would see them in its environment.
+fn env_of(line: &str) -> std::collections::HashMap<String, String> {
+    line.split(' ')
+        .take_while(|word| *word != "just")
+        .map(|word| {
+            let (name, value) = word.split_once('=').expect("NAME=value");
+            (name.to_owned(), value.to_owned())
+        })
+        .collect()
+}
+
+/// The line printed for a run replays the mix that run had, for every way the sets build one.
+#[test]
+fn a_replay_line_rebuilds_the_mix_it_was_printed_for() {
+    type Build = (&'static str, fn(Seed) -> Weights);
+    let builds: [Build; 10] = [
+        ("mixed", Weights::mixed),
+        ("mixed + laws (the go judge)", |s| {
+            Weights::mixed(s).with_nightly_laws(s)
+        }),
+        ("swarm", Weights::swarm),
+        ("swarm + laws (the soak)", |s| {
+            Weights::swarm(s).with_nightly_laws(s)
+        }),
+        ("swarm + laws + large (the long set)", |s| {
+            Weights::swarm(s).with_nightly_laws(s).with_large_sizes()
+        }),
+        ("default", |_| Weights::default()),
+        ("default + laws", |s| {
+            Weights::default().with_nightly_laws(s)
+        }),
+        ("mixed + large", |s| Weights::mixed(s).with_large_sizes()),
+        ("default + hold (survival)", |_| Weights {
+            hold: 40,
+            ..Weights::default()
+        }),
+        ("swarm on s3 with faults (remote_s3)", |s| {
+            let mut weights = Weights::swarm(s);
+            weights.remote_s3 = true;
+            weights.http_fault = 40;
+            weights
+        }),
+    ];
+    for n in 1..=40 {
+        let seed = Seed::new(n);
+        for (name, build) in builds {
+            let ran = build(seed);
+            let line = ran.replay_line(seed, Some(300));
+            let env = env_of(&line);
+            let replayed = weights_with(seed, &|name| {
+                env.get(name).cloned().ok_or(std::env::VarError::NotPresent)
+            });
+            assert_eq!(ran, replayed, "{name}, seed {n}: {line}");
+        }
+    }
 }

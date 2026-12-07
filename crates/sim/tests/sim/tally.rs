@@ -6,7 +6,7 @@
 //! reaches; see `crates/sim/src/reach.rs`. Every required and watched key is
 //! printed, zeros included, and the fixed seed set must reach every required one.
 
-use lsr_sim::{Reach, Seed, Weights, replay_line, run};
+use lsr_sim::{Reach, Seed, Weights, run};
 
 const STEPS: u32 = 300;
 
@@ -35,7 +35,7 @@ fn tally() {
             Ok(report) => sum.merge(&report.reach),
             Err(failure) => {
                 println!("FAILED {failure}");
-                failed.push(replay_line(failure.seed, Some(failure.steps)));
+                failed.push(weights.replay_line(failure.seed, Some(failure.steps)));
             }
         }
     }

@@ -29,22 +29,26 @@
 use std::time::{Duration, Instant};
 
 use lsr_sim::scenario::coverage;
-use lsr_sim::{
-    Failure, Reach, RunReport, Seed, Shard, Weights, long_base, nightly_base, replay_line, run,
-};
+use lsr_sim::{Failure, Reach, RunReport, Seed, Shard, Weights, long_base, nightly_base, run};
 
 const STEPS: u32 = 300;
 
 /// The large profile's step count (`docs/decisions/D277.md`).
 const LONG_STEPS: u32 = 5_000;
 
-/// The replay line of a soak run: the soak runs the swarm mix with the nightly's laws, and replay
-/// runs `Weights::mixed` unless told otherwise, so its replay must say both.
+/// The mix the rotating soak runs a seed under.
+fn mix(seed: Seed) -> Weights {
+    Weights::swarm(seed).with_nightly_laws(seed)
+}
+
+/// The mix the long set runs a seed under.
+fn long_mix(seed: Seed) -> Weights {
+    mix(seed).with_large_sizes()
+}
+
+/// The replay line of a rotating soak run, derived from the mix it ran.
 fn replay(seed: Seed, steps: u32) -> String {
-    format!(
-        "LSR_SIM_SWARM=1 LSR_SIM_NIGHTLY_LAWS=1 {}",
-        replay_line(seed, Some(steps))
-    )
+    mix(seed).replay_line(seed, Some(steps))
 }
 
 /// A rotating seed's failure, with the line that replays it under the mix it ran.
@@ -195,7 +199,7 @@ fn rotating_seeds() {
         }
         let seed = Seed::new(n);
         println!("{}", replay(seed, STEPS));
-        let weights = Weights::swarm(seed).with_nightly_laws(seed);
+        let weights = mix(seed);
         let Some(outcome) = watched(seed, STEPS, weights, deadline(until, seconds)) else {
             println!(
                 "OVERRAN: seed 0x{seed} is still running past the soak's budget and half again"
@@ -246,7 +250,7 @@ fn rotating_seeds() {
 }
 
 fn replay_long(seed: Seed) -> String {
-    format!("LSR_SIM_LARGE=1 {}", replay(seed, LONG_STEPS))
+    long_mix(seed).replay_line(seed, Some(LONG_STEPS))
 }
 
 /// The base of a long run: `LSR_SIM_DAY` names the upper half of a night's range, else
@@ -289,9 +293,7 @@ fn long_seeds() {
         }
         println!("{}", replay_long(seed));
         let started = Instant::now();
-        let weights = Weights::swarm(seed)
-            .with_nightly_laws(seed)
-            .with_large_sizes();
+        let weights = long_mix(seed);
         let Some(outcome) = watched(seed, LONG_STEPS, weights, deadline(until, seconds)) else {
             println!(
                 "OVERRAN: seed 0x{seed} is still running after {:.1} s, past the soak's budget and half again",

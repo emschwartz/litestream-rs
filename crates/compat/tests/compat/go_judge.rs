@@ -19,9 +19,7 @@ use std::time::{Duration, Instant};
 
 use lsr_compat::{GoRestore, GoVersion, Target, go_binary, restore_with_go, write_config};
 use lsr_core::needs::{Resource, need};
-use lsr_sim::{
-    Failure, GoAnswer, GoJudge, Opts, Reach, Seed, Violation, Weights, nightly_base, replay_line,
-};
+use lsr_sim::{Failure, GoAnswer, GoJudge, Opts, Reach, Seed, Violation, Weights, nightly_base};
 
 /// Seeds of the fixed set, from 1: each costs about a second with Go's restore.
 const FIXED_SEEDS: u64 = 12;
@@ -50,12 +48,17 @@ fn pinned() -> Option<GoJudge> {
     Some(GoJudge::new(move |replica| ask_go(&binary, replica)))
 }
 
+/// The mix a seed runs under: the mixed set with the nightly's laws.
+fn weights(seed: Seed) -> Weights {
+    Weights::mixed(seed).with_nightly_laws(seed)
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "a failure is reported once, at the end of a run"
 )]
 fn run_seed(seed: Seed, go: &GoJudge) -> Result<lsr_sim::RunReport, Failure> {
-    let weights = Weights::mixed(seed).with_nightly_laws(seed);
+    let weights = weights(seed);
     let opts = Opts {
         go: Some(go.clone()),
         ..Opts::default()
@@ -83,26 +86,9 @@ fn seeds() -> Box<dyn Iterator<Item = Seed>> {
     )
 }
 
-/// The replay line of a seed this test ran. The test runs `Weights::mixed` with the nightly's laws,
-/// and replay runs the bare mix unless the environment says otherwise, so the line must say so.
-/// Not `LSR_SIM_SWARM`: that would replay another mix than the one that failed.
-fn replay(seed: Seed) -> String {
-    format!("LSR_SIM_NIGHTLY_LAWS=1 {}", replay_line(seed, Some(STEPS)))
-}
-
 /// A seed's failure with the line that replays it under the mix it ran.
 fn told(failure: &Failure) -> String {
-    failure.told(&replay(failure.seed))
-}
-
-/// The replay line carries the laws `run_seed` applies and nothing that would change the mix.
-#[test]
-fn the_replay_line_names_the_mix_the_seed_ran() {
-    let line = replay(Seed::new(0x2a));
-    assert_eq!(
-        line,
-        "LSR_SIM_NIGHTLY_LAWS=1 just sim-replay 0x000000000000002a 300"
-    );
+    failure.told(&weights(failure.seed).replay_line(failure.seed, Some(failure.steps)))
 }
 
 /// Go restores, to the model's pages, the replica of every seed the contract plans, and the
@@ -113,7 +99,7 @@ fn go_restores_the_pages_the_model_holds() {
     let Some(go) = pinned() else { return };
     let (mut reach, mut ran, mut failed) = (Reach::default(), 0_u64, Vec::new());
     for seed in seeds() {
-        println!("{}", replay(seed));
+        println!("{}", weights(seed).replay_line(seed, Some(STEPS)));
         match run_seed(seed, &go) {
             Ok(report) => reach.merge(&report.reach),
             Err(failure) => {

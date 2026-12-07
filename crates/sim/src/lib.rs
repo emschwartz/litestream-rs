@@ -66,7 +66,9 @@ pub mod world;
 
 pub use clock::{ClockLaw, SimClock};
 pub use exec::{Polls, RunEnd, count_polls, run_until};
-pub use generate::{AfterRestart, AppAt, AppOp, EnvFault, Hold, Op, Target, Weights, history};
+pub use generate::{
+    AfterRestart, AppAt, AppOp, EnvFault, Hold, Op, Origin, Target, Weights, history,
+};
 pub use go_judge::{GoAnswer, GoJudge};
 pub use model::{CommitId, CommitRec, Model, PageImage, Recovery};
 pub use oracle::{
