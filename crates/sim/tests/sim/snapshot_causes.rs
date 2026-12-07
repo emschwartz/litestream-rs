@@ -4,8 +4,8 @@
 use lsr_core::SnapshotCause;
 use lsr_ltx::{PageSize, Txid};
 use lsr_sim::scenario::{
-    Scenario, meta_wiped_remote_kept, restored_with_no_wal, run_scenario, scenario_of,
-    vacuum_page_size_change,
+    Scenario, meta_wiped_remote_kept, meta_wiped_remote_kept_with_commits, restored_with_no_wal,
+    run_scenario, scenario_of, vacuum_page_size_change,
 };
 use lsr_wal::WalOffset;
 
@@ -81,11 +81,18 @@ fn a_page_size_change_stops_and_the_old_states_restore() {
     run(vacuum_page_size_change);
 }
 
-/// With the staging directory wiped and the replica kept, boot builds on the replica's newest
-/// file with a snapshot over two ids, and the oracle holds.
+/// With the staging directory wiped and the replica kept, boot continues from the replica's
+/// newest file, the next file takes two ids with no copy of the whole database, and the oracle
+/// holds.
 #[test]
 fn a_wiped_meta_builds_on_the_replicas_newest_file_with_a_bridge() {
     run(meta_wiped_remote_kept);
+}
+
+/// The same with commits the replica lacks waiting in the WAL: the bridge carries them.
+#[test]
+fn a_wiped_meta_with_commits_waiting_bridges_them_without_a_whole_copy() {
+    run(meta_wiped_remote_kept_with_commits);
 }
 
 /// A database a restore just published, whose WAL has no header and whose

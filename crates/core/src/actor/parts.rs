@@ -530,9 +530,11 @@ pub(super) struct Engine {
     /// The replica's next level-0 id when a put of it may still be in flight from this engine
     /// or a process before it, with content the replica does not hold as confirmed: a drop
     /// took the staged file a put was sent from, or a boot could not show that nothing was
-    /// sent there. A snapshot that would take this id takes it and the next as one file (the
-    /// bridge, [`crate::sync::Step::Snapshot`]), so no new content is ever sent under a name
-    /// an older put may still land at (`docs/decisions/D425.md`).
+    /// sent there. The step that would take this id takes it and the next as one file (the
+    /// bridge), so no new content is ever sent under a name an older put may still land at
+    /// (`docs/decisions/D425.md`): the changes since a position in the WAL generation of the
+    /// replica's newest file ([`crate::sync::Step::Bridge`], `docs/decisions/D426.md`), else
+    /// a whole copy ([`crate::sync::Step::Snapshot`]).
     pub(super) doubt: Option<Txid>,
     /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
     /// holds nothing new (the cap, [`crate::sync::Step::Cap`]).

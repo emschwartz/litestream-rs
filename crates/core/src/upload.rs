@@ -507,8 +507,9 @@ enum TailVerdict {
     /// Both copies verify and differ: the replica's object stands.
     Diverged,
     /// A single-id file at the id a staged bridge starts at: the put that was in doubt when
-    /// the bridge was staged (`docs/decisions/D425.md`). The bridge holds every page and goes
-    /// over it, so it is not confirmed and nothing is judged from it.
+    /// the bridge was staged (`docs/decisions/D425.md`). Every restore and compaction prefers
+    /// the file that reaches further, so the bridge goes over it: it is not confirmed and
+    /// nothing is judged from it.
     Bridged,
 }
 

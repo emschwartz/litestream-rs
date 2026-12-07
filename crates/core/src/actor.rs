@@ -1806,6 +1806,21 @@ impl Actor {
         })
     }
 
+    /// Whether the next step from the position takes the replica's next id while a put of it
+    /// may still be in flight (`Engine::doubt`), and can run now: it is staged as a bridge
+    /// (`Step::Bridge`) even when the WAL holds nothing new, on the same terms as the cap
+    /// (`Self::cap_due`).
+    fn bridge_due(&self) -> bool {
+        self.pending().is_none()
+            && self
+                .position()
+                .is_some_and(|position| self.burns(Some(position.txid())))
+            && match self.engine.course.tail() {
+                Tail::Synced | Tail::More => true,
+                Tail::Reset(_) => false,
+            }
+    }
+
     /// Whether the cap a bridge is owed can be staged now (`Step::Cap`): not while the
     /// wal-index reads reset ahead of the WAL header, when no step reads the WAL until the index
     /// changes, and the step that follows stages the commit that changed it in the cap's place.
@@ -1845,14 +1860,27 @@ impl Actor {
             .is_some_and(|id| Some(id) <= self.engine.doubt)
     }
 
-    /// The step from a position stages the cap while one is owed (`Step::Cap`).
-    const fn capped(&self, step: Step) -> Step {
+    /// The step from a position: a bridge over an id in doubt, the cap while one is owed.
+    ///
+    /// Only a step in the position's own WAL generation bridges incrementally: the frames an
+    /// older put of the id in doubt was built from are then a prefix of the ones the bridge
+    /// takes (`Step::Bridge`). A new generation's first file holds none of the frames before
+    /// the restart, so over an id in doubt it gives way to a whole copy, the bridge
+    /// `docs/decisions/D425.md` describes.
+    fn fenced(&self, step: Step) -> Result<Step, Stepped> {
         match step {
-            Step::Incremental(position) if self.engine.cap_owed => Step::Cap(position),
+            Step::Incremental(position) if self.burns(Some(position.txid())) => {
+                Ok(Step::Bridge(position))
+            }
+            Step::NewGeneration(position) if self.burns(Some(position.txid())) => {
+                Err(Stepped::Resnapshot(SnapshotCause::GenerationChanged))
+            }
+            Step::Incremental(position) if self.engine.cap_owed => Ok(Step::Cap(position)),
             other @ (Step::Incremental(_)
             | Step::NewGeneration(_)
             | Step::Snapshot { .. }
-            | Step::Cap(_)) => other,
+            | Step::Cap(_)
+            | Step::Bridge(_)) => Ok(other),
         }
     }
 
@@ -1863,7 +1891,6 @@ impl Actor {
     /// before anything is staged; `None` once it is held, or when the configuration checks
     /// nothing.
     fn vouch_bridge(&mut self, now: Timestamp) -> Option<Tick> {
-        self.pending()?;
         let after = self.snapshot_after();
         if !self.burns(after) {
             return None;
@@ -1929,7 +1956,11 @@ impl Actor {
         // Without one of these a step has only new commits to stage, and those wait out the
         // sync interval: every tick that follows another at once (a file to upload, a
         // compaction) would else stage the commits made since the last as a file of their own.
-        let forced = wants_proof || self.pending().is_some() || self.more_wal() || self.cap_due();
+        let forced = wants_proof
+            || self.pending().is_some()
+            || self.more_wal()
+            || self.cap_due()
+            || self.bridge_due();
         if !forced {
             if !self.wal_moved(committed) {
                 return None;
@@ -2151,7 +2182,7 @@ impl Actor {
             )),
             (None, Some(position)) => Ok(self
                 .recovered(len, reader, committed, &position)?
-                .map(|step| self.capped(step))),
+                .and_then(|step| self.fenced(step))),
             // Unreachable by construction: no position means a `Course`
             // that names a snapshot's cause. Retried as the WAL having moved.
             (None, None) => Err(Fault::WalMoved),
@@ -3736,7 +3767,8 @@ struct Listed {
     diverged: Option<Txid>,
     /// What replica files above the local position need.
     gate: BootGate,
-    /// The newest staged file when the boot began is a bridge (`crate::sync::Step::Snapshot`).
+    /// The newest staged file when the boot began is a bridge (`crate::sync::Step::Snapshot`,
+    /// `crate::sync::Step::Bridge`).
     bridge: bool,
     /// The levels 1 to 8 the listing found empty, which maintenance need not list again.
     empty: EmptyLevels,
@@ -3984,17 +4016,20 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
         None => None,
     };
     let view = wal_view(len, reader.as_deref(), committed);
-    let vouched = tip_file.as_ref().is_some_and(|file| {
-        let verdict = recover_traced(Some(PositionSource::Boot(file)), &view, confirmed);
-        matches!(
-            verdict.recovered,
-            Recovered::Continue(_) | Recovered::WalRestarted(_)
-        )
-    });
+    let verdict = tip_file
+        .as_ref()
+        .map(|file| recover_traced(Some(PositionSource::Boot(file)), &view, confirmed).recovered);
+    let vouched = matches!(
+        verdict,
+        Some(Recovered::Continue(_) | Recovered::WalRestarted(_))
+    );
     let unvouched = confirmed.filter(|tip| !vouched && gate.above(*tip));
     // A WAL that vouches for the replica's newest file makes it this engine's to build on, but
-    // staging behind it cannot show that nothing was sent past it: the next file is a
-    // snapshot over the id in doubt, not an incremental under its name.
+    // staging behind it cannot show that nothing was sent past it. In the file's own WAL
+    // generation the engine continues from it, and its next file is a bridge of the changes
+    // since (`Step::Bridge`, `docs/decisions/D426.md`); over a WAL restarted since, it is a
+    // whole copy over the id in doubt (`docs/decisions/D425.md`), not an incremental under
+    // its name.
     // The page size comes from the file a boot without the doubt would build on, already read.
     let sized = if vouched {
         tip_file.as_ref()
@@ -4004,6 +4039,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     let page_size = prefix_page_size(sized, confirmed, remote).await?;
     let newest_staged = match (vouched, gate.doubt(confirmed)) {
         (true, None) => tip_file,
+        (true, Some(_)) if matches!(verdict, Some(Recovered::Continue(_))) => tip_file,
         (true, Some(_)) => staged,
         (false, _) => staged.or(tip_file),
     };

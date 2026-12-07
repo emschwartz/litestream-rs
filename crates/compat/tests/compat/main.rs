@@ -40,6 +40,8 @@ mod go_judge;
 #[cfg(test)]
 mod handover;
 #[cfg(test)]
+mod incremental_bridge;
+#[cfg(test)]
 mod layout;
 #[cfg(test)]
 mod live_matches_sim;

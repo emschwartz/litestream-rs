@@ -284,7 +284,8 @@ pub struct Forcings {
     remote_seen: usize,
     /// The last id of the newest two-id level-0 file staged (a bridge): the single-id file
     /// after it is its cap, which holds one page and no WAL range and is no snapshot
-    /// (`docs/decisions/D425.md`).
+    /// (`docs/decisions/D425.md`). A bridge with no WAL range is a snapshot or, where the WAL
+    /// had nothing new, one page (`docs/decisions/D426.md`).
     bridged: Option<u64>,
     /// The WAL header's salts when last looked at.
     wal: Option<(u32, u32)>,
@@ -502,8 +503,11 @@ impl Forcings {
                     if min != max {
                         self.bridged = Some(max);
                     }
-                    if cap {
-                        // A cap bounds the counter only when it happens to hold every page.
+                    // A cap, and a bridge with no WAL range, bound the counter only when they
+                    // hold every page: such a bridge is a snapshot, or one page where the WAL
+                    // held nothing new, which over a database of one page is every page too.
+                    let bare_bridge = min != max && origin.is_none_or(|origin| origin.size() == 0);
+                    if cap || bare_bridge {
                         if world.full_image(key) {
                             staged.full = staged.full.saturating_add(1);
                         }

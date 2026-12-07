@@ -30,31 +30,31 @@ fn booted(tick: &Tick) -> Option<Option<SnapshotCause>> {
 }
 
 /// Wiped staging, the same WAL generation: the WAL holds the replica's newest file, so the boot
-/// builds on it with no stop. The lost staging may have held a put of 4 still in flight, so the
-/// boot snapshots above the replica on two ids and a cap follows (`docs/decisions/D425.md`).
+/// continues from it with no stop and no snapshot. The lost staging may have held a put of 4
+/// still in flight, so with nothing new to stage the engine puts one page as the database holds
+/// it over 4 and 5 (the bridge), and a cap follows (`docs/decisions/D426.md`).
 #[test]
 fn a_wiped_staging_in_the_same_wal_generation_continues() {
     let mut rig = three();
     rig.staging = Counting::default();
     let mut actor = go_like_actor();
     let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(
-        booted(&boot),
-        Some(Some(SnapshotCause::FirstSync)),
-        "{boot:?}"
-    );
+    assert_eq!(booted(&boot), Some(None), "{boot:?}");
     assert_eq!(actor.refused_through(), None);
     no_stop(&rig.settle(&mut actor, T0 + 2));
     assert_eq!(
         ranges(&rig.remote),
         vec![(1, 1), (2, 2), (3, 3), (4, 5), (6, 6)]
     );
+    assert_eq!(snapshots(&rig), vec![1], "no copy of the whole database");
+    // The bridge's ids are the engine's own before it is staged (`docs/decisions/D425.md`).
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(5)));
     assert_eq!(super::restored(&rig), 3);
 }
 
 /// Wiped staging, and the database committed once more since the replica's newest file: the
-/// WAL vouches for that file, so the boot builds on it and snapshots above it on two ids, as
-/// above. The identity
+/// WAL vouches for that file, so the boot continues from it and stages the new commit on two
+/// ids, as above. The identity
 /// check cannot answer this one (the database is ahead of the replica, so it differs), which
 /// is what tells the WAL's vouching apart from it.
 #[test]
@@ -64,19 +64,38 @@ fn a_wiped_staging_with_commits_the_replica_lacks_continues_on_the_wals_word() {
     rig.commit(4);
     let mut actor = go_like_actor();
     let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(
-        booted(&boot),
-        Some(Some(SnapshotCause::FirstSync)),
-        "{boot:?}"
-    );
+    assert_eq!(booted(&boot), Some(None), "{boot:?}");
     assert_eq!(actor.refused_through(), None);
     no_stop(&rig.settle(&mut actor, T0 + 2));
+    assert_eq!(snapshots(&rig), vec![1], "no copy of the whole database");
+    assert_eq!(super::restored(&rig), 4);
+}
+
+/// Wiped staging, and the WAL restarts between the boot that continued from the replica's newest
+/// file and the first step: the new generation's first file would hold none of the frames an
+/// older put of 4 may hold, so the step over 4 gives way to a whole copy over 4 and 5, then the
+/// cap (`docs/decisions/D426.md`).
+#[test]
+fn a_wal_restart_before_an_incremental_bridge_bridges_with_a_whole_copy() {
+    let mut rig = three();
+    rig.staging = Counting::default();
+    let mut actor = go_like_actor();
+    let boot = rig.tick(&mut actor, T0 + 2);
+    assert_eq!(booted(&boot), Some(None), "{boot:?}");
+    rig.wal.force_restart();
+    rig.commit(4);
+    no_stop(&rig.settle(&mut actor, T0 + 2));
+    assert_eq!(
+        ranges(&rig.remote),
+        vec![(1, 1), (2, 2), (3, 3), (4, 5), (6, 6)]
+    );
+    assert_eq!(snapshots(&rig), vec![1, 5]);
     assert_eq!(super::restored(&rig), 4);
 }
 
 /// Staging lost its newest files but the WAL still holds the replica's newest: vouched, so the
-/// boot builds on it with no stop. What staging lost may have included a put of 4 still in
-/// flight, so the snapshot above the replica takes two ids (`docs/decisions/D425.md`).
+/// boot continues from it with no `BehindRemote` snapshot. What staging lost may have included a
+/// put of 4 still in flight, so the next file takes two ids (`docs/decisions/D426.md`).
 #[test]
 fn staging_behind_a_replica_the_wal_vouches_for_continues() {
     let mut rig = three();
@@ -106,11 +125,7 @@ fn staging_behind_a_replica_the_wal_vouches_for_continues() {
     assert_eq!(staged(&rig), vec![1], "staging is behind, not empty");
     let mut actor = go_like_actor();
     let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(
-        booted(&boot),
-        Some(Some(SnapshotCause::BehindRemote { local: tx(1) })),
-        "{boot:?}"
-    );
+    assert_eq!(booted(&boot), Some(None), "{boot:?}");
     assert_eq!(actor.refused_through(), None);
 }
 
