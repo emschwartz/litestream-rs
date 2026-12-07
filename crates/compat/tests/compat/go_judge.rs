@@ -83,6 +83,28 @@ fn seeds() -> Box<dyn Iterator<Item = Seed>> {
     )
 }
 
+/// The replay line of a seed this test ran. The test runs `Weights::mixed` with the nightly's laws,
+/// and replay runs the bare mix unless the environment says otherwise, so the line must say so.
+/// Not `LSR_SIM_SWARM`: that would replay another mix than the one that failed.
+fn replay(seed: Seed) -> String {
+    format!("LSR_SIM_NIGHTLY_LAWS=1 {}", replay_line(seed, Some(STEPS)))
+}
+
+/// A seed's failure with the line that replays it under the mix it ran.
+fn told(failure: &Failure) -> String {
+    failure.told(&replay(failure.seed))
+}
+
+/// The replay line carries the laws `run_seed` applies and nothing that would change the mix.
+#[test]
+fn the_replay_line_names_the_mix_the_seed_ran() {
+    let line = replay(Seed::new(0x2a));
+    assert_eq!(
+        line,
+        "LSR_SIM_NIGHTLY_LAWS=1 just sim-replay 0x000000000000002a 300"
+    );
+}
+
 /// Go restores, to the model's pages, the replica of every seed the contract plans, and the
 /// run reaches enough of them for that to mean something.
 #[test]
@@ -91,11 +113,11 @@ fn go_restores_the_pages_the_model_holds() {
     let Some(go) = pinned() else { return };
     let (mut reach, mut ran, mut failed) = (Reach::default(), 0_u64, Vec::new());
     for seed in seeds() {
-        println!("{}", replay_line(seed, Some(STEPS)));
+        println!("{}", replay(seed));
         match run_seed(seed, &go) {
             Ok(report) => reach.merge(&report.reach),
             Err(failure) => {
-                println!("{failure}");
+                println!("{}", told(&failure));
                 failed.push(failure);
             }
         }
@@ -110,9 +132,13 @@ fn go_restores_the_pages_the_model_holds() {
         println!("  {name}: {count}");
     }
     for failure in &failed {
-        println!("FAILED {failure}");
+        println!("FAILED {}", told(failure));
     }
-    assert!(failed.is_empty(), "Go disagrees with the model: {failed:?}");
+    assert!(
+        failed.is_empty(),
+        "Go disagrees with the model: {:?}",
+        failed.iter().map(told).collect::<Vec<_>>()
+    );
     // The floor: a judge that skips every seed passes vacuously.
     assert!(
         judged * 3 >= ran,
