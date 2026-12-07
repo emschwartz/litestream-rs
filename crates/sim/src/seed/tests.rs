@@ -54,6 +54,40 @@ fn a_night_owns_a_million_seeds_of_its_own() {
 }
 
 #[test]
+fn a_pull_request_runs_seeds_no_night_and_no_other_commit_runs() {
+    let a = fresh_base("0123456789abcdef0123456789abcdef01234567").unwrap();
+    let b = fresh_base("0123456789acdef0123456789abcdef012345678").unwrap();
+    assert_ne!(a, b);
+    assert!(a.abs_diff(b) >= FRESH_SEEDS_MAX);
+    // The same hash is the same range, in either case, and a longer hash adds nothing.
+    assert_eq!(
+        fresh_base("0123456789ABCDEF").unwrap(),
+        fresh_base("0123456789abcdef0").unwrap()
+    );
+    // The whole range stays clear of every night up to the year 9999, and of the large halves.
+    let last_night = nightly_base("99991231").unwrap() + SEEDS_PER_NIGHT;
+    for sha in ["000000000000", "ffffffffffff"] {
+        let base = fresh_base(sha).unwrap();
+        assert!(base >= last_night);
+        assert!(base.checked_add(FRESH_SEEDS_MAX).is_some());
+    }
+}
+
+#[test]
+fn text_that_is_not_a_commit_hash_is_no_base() {
+    for text in [
+        "",
+        "abc",
+        "0123456789a",
+        "0123456789ag",
+        "0123456789ab cd",
+        "0x0123456789ab",
+    ] {
+        assert!(fresh_base(text).is_err(), "{text:?}");
+    }
+}
+
+#[test]
 fn text_that_is_not_a_date_is_no_base() {
     for text in [
         "",

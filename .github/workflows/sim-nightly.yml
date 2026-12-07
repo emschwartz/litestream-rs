@@ -23,6 +23,8 @@ on:
 
 permissions:
   contents: read
+  # The classify job reads the previous scheduled run's commit.
+  actions: read
 
 env:
   NEXTEST_PROFILE: ci
@@ -42,6 +44,14 @@ jobs:
         env:
           SECONDS_INPUT: ${{ inputs.seconds }}
           DAY_INPUT: ${{ inputs.day }}
+          LSR_SIM_FAILED_OUT: ${{ github.workspace }}/target/sim-failed.txt
+      # The replay commands of the failing seeds, for the classify job.
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: sim-failed
+          path: target/sim-failed.txt
+          if-no-files-found: ignore
       # What the night reached, per behaviour-table row and fault class, whether it passed or not.
       - uses: actions/upload-artifact@v5
         if: always()
@@ -91,9 +101,51 @@ jobs:
           SECONDS_INPUT: ${{ inputs.long_seconds }}
           DAY_INPUT: ${{ inputs.day }}
           SHARD: ${{ matrix.shard }}
+          LSR_SIM_FAILED_OUT: ${{ github.workspace }}/target/sim-failed.txt
       - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: sim-reach-long-${{ strategy.job-index }}
           path: target/sim-reach-long.json
           if-no-files-found: warn
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: sim-failed-long-${{ strategy.job-index }}
+          path: target/sim-failed.txt
+          if-no-files-found: ignore
+
+  # Each failing seed of the soak and the large profile, replayed on the previous scheduled run's
+  # commit (docs/decisions/D408.md) and labelled in the job summary: "regression" (it passes
+  # there: a change since then broke it, and the commits between are listed) or "latent" (it fails
+  # there too: a bug the seeds had not reached, or a judge wrong on a right run). The Go-judged
+  # job is not replayed (its seeds replay through the compat test, not `just sim-replay`).
+  classify:
+    needs: [soak, long]
+    if: ${{ always() && (needs.soak.result == 'failure' || needs.long.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,just
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: sim-failed*
+          path: failed
+      - name: Replay on the previous night's commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh run list --workflow sim-nightly.yml --event schedule --status completed --limit 10 --json headSha --jq ".[].headSha" | grep -v "$GITHUB_SHA" | head -n 1 || true)
+          if [ -z "$previous" ]; then
+            echo "no earlier scheduled run on another commit: nothing to compare with" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git cat-file -e "$previous^{commit}"
+          uv run scripts/sim_classify.py --previous "$previous" --current "$GITHUB_SHA" $(find failed -type f)

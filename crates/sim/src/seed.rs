@@ -111,6 +111,37 @@ pub fn long_base(day: &str) -> Result<u64, ParseDayError> {
         .ok_or_else(|| ParseDayError(day.to_owned()))
 }
 
+/// Text that is not a commit hash: fewer than 12 hex digits, or a character that is not one.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("not a commit hash: expected at least 12 hex digits, got {0:?}")]
+pub struct ParseShaError(String);
+
+/// How many seeds a pull request's fresh set may run: the room [`fresh_base`] leaves each commit.
+pub const FRESH_SEEDS_MAX: u64 = 4_096;
+
+/// Bit 62, set on every pull request seed. A night's seeds are a date times [`SEEDS_PER_NIGHT`]
+/// (below 2^47 for any year up to 9999), so no pull request seed is a night's.
+const FRESH_FLAG: u64 = 1 << 62;
+
+/// The first seed of a pull request's fresh set (`docs/decisions/D408.md`), from the head commit's
+/// hash: its first 12 hex digits times [`FRESH_SEEDS_MAX`], under [`FRESH_FLAG`]. A new push has a
+/// new hash and so new seeds, the same push is run again from its hash alone, and no two commits
+/// (that differ in their first 12 digits) share a seed.
+///
+/// # Errors
+/// [`ParseShaError`] unless `sha` is at least 12 characters, all hex digits.
+pub fn fresh_base(sha: &str) -> Result<u64, ParseShaError> {
+    let bad = || ParseShaError(sha.to_owned());
+    if !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let prefix = sha.get(..12).ok_or_else(bad)?;
+    let number = u64::from_str_radix(prefix, 16).map_err(|_err| bad())?;
+    // 48 bits times 2^12 is 60 bits: it cannot overflow, and stays under the flag bit.
+    let room = number.checked_mul(FRESH_SEEDS_MAX).ok_or_else(bad)?;
+    Ok(FRESH_FLAG | room)
+}
+
 /// Text that is not a shard, `INDEX/COUNT` with `INDEX < COUNT`.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[error("not a shard: expected INDEX/COUNT with INDEX < COUNT, got {0:?}")]

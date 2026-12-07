@@ -29,7 +29,10 @@
 use std::time::{Duration, Instant};
 
 use lsr_sim::scenario::coverage;
-use lsr_sim::{Failure, Reach, RunReport, Seed, Shard, Weights, long_base, nightly_base, run};
+use lsr_sim::{
+    FRESH_SEEDS_MAX, Failure, Reach, RunReport, Seed, Shard, Weights, fresh_base, long_base,
+    nightly_base, run,
+};
 
 const STEPS: u32 = 300;
 
@@ -226,6 +229,12 @@ fn rotating_seeds() {
     for failure in &failed {
         println!("FAILED @{} {}", commit(), told(failure));
     }
+    let commands: Vec<String> = failed
+        .iter()
+        .map(|failure| replay(failure.seed, failure.steps))
+        .chain(overran.map(|seed| replay(seed, STEPS)))
+        .collect();
+    write_failed(&commands);
     let lines: Vec<String> = failed
         .iter()
         .map(|failure| replay(failure.seed, failure.steps))
@@ -322,6 +331,12 @@ fn long_seeds() {
         let told = failure.told(&replay_long(failure.seed));
         println!("FAILED @{} {told}", commit());
     }
+    let commands: Vec<String> = failed
+        .iter()
+        .map(|failure| replay_long(failure.seed))
+        .chain(overran.map(replay_long))
+        .collect();
+    write_failed(&commands);
     let lines: Vec<String> = failed
         .iter()
         .map(|failure| replay_long(failure.seed))
@@ -330,6 +345,101 @@ fn long_seeds() {
     span.announce(LONG_MIX, LONG_STEPS, None);
     write_reach("live-large", LONG_MIX, LONG_STEPS, &span, &reach, None);
     assert!(lines.is_empty(), "failing seeds:\n{}", lines.join("\n"));
+}
+
+/// A pull request's fresh set (`docs/decisions/D408.md`): `LSR_SIM_SEEDS` seeds of the nightly's mix
+/// from the head commit's hash (`LSR_SIM_SHA`), so every push runs seeds no other push and no
+/// night has run. A count, not a time: the same push always runs the same seeds, and a runner
+/// too slow to finish them within `LSR_SIM_SECONDS` fails the job by name instead of passing on
+/// fewer. Not gated on reach (a thousand seeds do not promise every row) and no coverage
+/// scenarios: the nightly does both.
+#[test]
+#[ignore = "runs LSR_SIM_SEEDS seeds; use `just sim-pr`"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the budget is wall-clock; each run uses simulated time"
+)]
+fn fresh_seeds() {
+    let sha = std::env::var("LSR_SIM_SHA").expect("LSR_SIM_SHA");
+    let base = fresh_base(&sha).expect("LSR_SIM_SHA is a commit hash");
+    let count: u64 = std::env::var("LSR_SIM_SEEDS")
+        .expect("LSR_SIM_SEEDS")
+        .parse()
+        .expect("LSR_SIM_SEEDS is a number");
+    assert!(
+        (1..=FRESH_SEEDS_MAX).contains(&count),
+        "LSR_SIM_SEEDS is 1 to {FRESH_SEEDS_MAX}"
+    );
+    let seconds: u64 = std::env::var("LSR_SIM_SECONDS")
+        .expect("LSR_SIM_SECONDS")
+        .parse()
+        .expect("LSR_SIM_SECONDS is a number");
+    let until = Instant::now() + Duration::from_secs(seconds);
+    let mut span = Span {
+        first: Seed::new(base),
+        last: None,
+        stride: 1,
+        ran: 0,
+    };
+    println!("{} (head {sha})", span.line(MIX, STEPS));
+    let mut failed = Vec::new();
+    let mut unfinished = None;
+    for n in base..base.saturating_add(count) {
+        let seed = Seed::new(n);
+        println!("{}", replay(seed, STEPS));
+        // The seed in flight may run half the budget again past it, as in the soaks.
+        let Some(outcome) = watched(seed, STEPS, mix(seed), deadline(until, seconds)) else {
+            println!("OVERRAN: seed 0x{seed} is still running past the budget and half again");
+            unfinished = Some(seed);
+            break;
+        };
+        if let Err(failure) = outcome {
+            println!("{}", told(&failure));
+            failed.push(failure);
+        }
+        span.last = Some(seed);
+        span.ran += 1;
+        if Instant::now() >= until {
+            break;
+        }
+    }
+    println!(
+        "ran {} of {count} seeds from {base}, {} failed",
+        span.ran,
+        failed.len()
+    );
+    for failure in &failed {
+        println!("FAILED @{} {}", commit(), told(failure));
+    }
+    span.announce(MIX, STEPS, None);
+    let commands: Vec<String> = failed
+        .iter()
+        .map(|failure| replay(failure.seed, failure.steps))
+        .chain(unfinished.map(|seed| replay(seed, STEPS)))
+        .collect();
+    write_failed(&commands);
+    assert!(
+        commands.is_empty(),
+        "failing seeds:\n{}",
+        commands.join("\n")
+    );
+    assert_eq!(
+        span.ran, count,
+        "only {} of {count} seeds ran in {seconds} s: the runner is too slow for the set, not a pass",
+        span.ran
+    );
+}
+
+/// Writes the commands that replay each failing seed, one a line, where `LSR_SIM_FAILED_OUT` names:
+/// the nightly's classify job runs them again on the previous night's commit
+/// (`docs/decisions/D408.md`). No file when nothing failed, so its presence is the signal.
+fn write_failed(commands: &[String]) {
+    let Ok(path) = std::env::var("LSR_SIM_FAILED_OUT") else {
+        return;
+    };
+    if !commands.is_empty() {
+        std::fs::write(&path, commands.join("\n") + "\n").expect("LSR_SIM_FAILED_OUT is writable");
+    }
 }
 
 /// Writes the summed reach where `LSR_SIM_REACH_OUT` names: the commit

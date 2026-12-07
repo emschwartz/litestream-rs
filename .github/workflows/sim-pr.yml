@@ -1,0 +1,32 @@
+name: sim-pr
+# Fresh simulator seeds on the nightly's mix (swarm + nightly laws, the S3 replica and HTTP faults
+# the per-push fixed set leaves off) for a pull request that touches the engine or the simulator
+# (docs/decisions/D408.md). The seeds follow from the head commit's hash, so every push runs seeds
+# no other push and no night has run. A failing seed is the end of the log as the line that
+# replays it, at the head commit this job checks out.
+on:
+  pull_request:
+    paths:
+      - "crates/core/src/**"
+      - "crates/sim/src/**"
+      - ".github/workflows/sim-pr.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  fresh-seeds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      # The head commit, not the merge with the base: a failure replays at a commit that stays.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,just
+      - run: just sim-pr "$HEAD_SHA" 1000 1500
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}

@@ -2,7 +2,7 @@
 default: check
 
 # The land gate: format, lints, tests. A branch lands only when this is green.
-check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test
+check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test
 
 fmt-check:
     cargo fmt --all -- --check
@@ -109,6 +109,13 @@ sim-go-nightly $LSR_SIM_SECONDS="600" $LSR_SIM_DAY=`date -u +%Y%m%d`:
     ./scripts/build-go-litestream.sh pinned
     env -u LSR_SIM_BASE_SEED cargo nextest run --profile long --cargo-profile sim -p lsr-compat --test compat -E 'test(=go_judge::go_restores_the_pages_the_model_holds)' --run-ignored all --no-capture --locked
 
+# A pull request's fresh seeds (docs/decisions/D408.md): `seeds` seeds of the nightly's mix, from the
+# head commit's hash, so a push never reruns what the last one ran. A failing seed is printed last
+# with its replay line and written to LSR_SIM_FAILED_OUT when that is set. CI runs it on pull
+# requests that touch crates/core/src or crates/sim/src (.github/workflows/sim-pr.yml).
+sim-pr sha=`git rev-parse HEAD` seeds="1000" $LSR_SIM_SECONDS="1500":
+    env LSR_SIM_SHA={{sha}} LSR_SIM_SEEDS={{seeds}} LSR_SIM_COMMIT="$(git rev-parse HEAD)" LSR_SIM_TREE="$(git rev-parse HEAD:crates/sim)" cargo nextest run --profile long --cargo-profile sim -p lsr-sim --test sim -E 'test(=soak::fresh_seeds)' --run-ignored only --no-capture --locked
+
 # The nightly's large-profile set (docs/decisions/D277.md): long histories and larger transactions
 # from the upper half of the night's seeds, one shard of n jobs: `just sim-long <seconds>
 # <YYYYMMDD> <i>/<n>`. Same rules as sim-nightly; a failing seed is printed last with its replay
@@ -200,6 +207,10 @@ planted-bugs-apply:
 # its entry unable to run, and only the nightly would say so). Seconds, no build.
 planted-bugs-names:
     python3 scripts/planted-bugs.py --names
+
+# The nightly's seed classifier (scripts/sim_classify.py): its labels, its parsing, its report.
+sim-classify-test:
+    python3 scripts/test_sim_classify.py
 
 # The unaided judge's own test, over fake rows: within budget passes, over budget fails, a miss
 # that is found fails.
