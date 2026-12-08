@@ -181,6 +181,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the healthy tail's process sent an upload a store without conditional writes refused: needs that store and a tail process that had not uploaded before (docs/decisions/D440.md); the scenario `create_only::the_first_refused_upload_of_the_tail_process_is_no_waste` holds it",
     ),
     (
+        "liveness.clean_attempt_create_only_refused",
+        "an attempt with every request answered met its process's first create-only refusal, which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D446.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
+    ),
+    (
         "second_writer.remote_corrupt_excused",
         "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the ids a bridge burned and a shrink between the two writers' files (docs/decisions/D439.md); the scenario `remote_corrupt::a_chain_of_both_writers_files_is_reported_as_remote_corrupt` holds it",
     ),
