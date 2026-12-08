@@ -18,7 +18,7 @@
 //! | [`Condition::DeletesDenied`] | every commit reaches the replica within the lag bound | the maintenance task is degraded as denied for permission once a delete was refused; sync and upload never degrade; never a stop |
 //! | [`Condition::RequestsFail`] | every commit reaches the replica within the lag bound, the window starting again after each fault that fired | no task stalled unless faults fired at least [`lsr_core::STALLED_AFTER`] times in the phase; never a stop |
 //! | [`Condition::ReadersHeld`] | every commit reaches the replica within the lag bound (the WAL bound is waived) | the checkpoint task may be stalled as readers held or busy; sync and upload never degrade; never a stop |
-//! | [`Condition::StoreDown`], [`Condition::UploadsHang`] | nothing | some task stalled as the store being transient; the replica still restores (both judges, at least what was acknowledged) |
+//! | [`Condition::StoreDown`], [`Condition::UploadsHang`] | nothing | some task stalled as the store being transient, once the condition failed [`lsr_core::STALLED_AFTER`] calls in the phase; the replica still restores (both judges, at least what was acknowledged) |
 //! | [`Condition::CredentialsRevoked`] | nothing | some task degraded as denied for credentials, or the engine stopped for it |
 //! | [`Condition::DiskFull`] | nothing | some task stalled as the local disk being full |
 //!
@@ -109,6 +109,23 @@ impl Reported {
                 matches!(cause, DegradedCause::StoreDenied(Denied::Credentials))
             }
             Self::DiskFull => matches!(cause, DegradedCause::Stalled(Stall::LocalDiskFull)),
+        }
+    }
+
+    /// The failures between two counts of fired faults ([`Runner::faults_fired`]) toward the
+    /// row's stall, `None` where the row's report is owed whatever the count.
+    const fn stall_failures(
+        self,
+        before: (u64, u64, u64, usize),
+        after: (u64, u64, u64, usize),
+    ) -> Option<u64> {
+        match self {
+            // The row's conditions are held in the replica store's fault layer, which counts
+            // each call they fail.
+            Self::StoreTransient => Some(after.1.saturating_sub(before.1)),
+            // A full disk fails the sync task, which has a turn every tick: its row stays owed
+            // for the whole phase.
+            Self::CredentialsDenied | Self::DiskFull => None,
         }
     }
 }
@@ -500,11 +517,15 @@ impl Runner {
     }
 
     /// Commits under a condition that halts replication: nothing is required to reach the
-    /// replica, a task must report the row's cause, and the replica must still restore.
+    /// replica, a task must report the row's cause once the condition failed enough calls to make
+    /// one ([`lsr_core::STALLED_AFTER`] for a stall, as the fault policy counts them), and the
+    /// replica must still restore. A task tries again only on its turn, which the WAL step and
+    /// maintenance share (`docs/decisions/D217.md`), so a phase can end with fewer failures.
     fn halted_commits(&mut self, condition: Condition) -> Result<(), Violation> {
         let Outcome::Halts(reported) = condition.outcome() else {
             return Ok(());
         };
+        let fired0 = self.faults_fired();
         let mut stopped = false;
         'commits: for _ in 0..TAIL_COMMITS {
             self.commit(2, false);
@@ -537,6 +558,15 @@ impl Runner {
             .permanent_seen
             .iter()
             .any(|(_, cause)| reported.matches(*cause));
+        let owed = reported
+            .stall_failures(fired0, self.faults_fired())
+            .is_none_or(|fired| fired >= u64::from(lsr_core::STALLED_AFTER.get()));
+        if !said && !stopped && !owed {
+            self.report
+                .reach
+                .bump(format!("permanent.{}.too_few_failures", condition.name()));
+            return self.restore_all();
+        }
         if !said && !stopped {
             return Err(Violation::PermanentTail {
                 missed: Missed::NotReported(condition),

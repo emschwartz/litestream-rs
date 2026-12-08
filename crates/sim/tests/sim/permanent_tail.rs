@@ -203,3 +203,68 @@ fn a_clean_attempt_whose_put_waits_for_its_parts_is_judged_where_the_put_ends() 
     assert!(sending > 0, "no clean attempt was left sending");
     assert!(published > 0, "no clean attempt was judged to publish");
 }
+
+/// Nightly simulator seed 0x436ad7c3368701eb (the per-push job), shortened: uploads hang for the
+/// whole phase, and the upload task fails only five times in it, since the WAL step and
+/// maintenance (due at every commit on this schedule) take the other turns
+/// (`docs/decisions/D217.md`). Five failures make no stall (`lsr_core::STALLED_AFTER`), so no
+/// report is owed. The judge once demanded the stall whatever the count and failed the run with
+/// `NotReported(UploadsHang)`.
+#[test]
+fn a_hang_that_failed_too_few_uploads_for_a_stall_owes_no_report() {
+    use std::io::ErrorKind;
+    use std::num::{NonZeroU32, NonZeroU64};
+    use std::time::Duration;
+
+    use lsr_core::{StoreError, StoreOp};
+    use lsr_sim::{AfterRestart, FaultShape, Target};
+    let read = |ahead, shape| Op::StoreFault {
+        target: Target::Remote,
+        op: StoreOp::Read,
+        ahead,
+        shape,
+    };
+    let reset = || {
+        FaultShape::Error(StoreError::Transient {
+            op: StoreOp::Read,
+            kind: ErrorKind::ConnectionReset,
+        })
+    };
+    let ops = [
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 1,
+            shape: FaultShape::SizeMismatch,
+        },
+        read(
+            1,
+            FaultShape::Error(StoreError::Throttled {
+                op: StoreOp::Read,
+                retry_after: Some(Duration::from_millis(2000)),
+            }),
+        ),
+        read(2, reset()),
+        read(0, reset()),
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        remote_s3: true,
+        no_create_only: true,
+        latency_tail: true,
+        after_restart: AfterRestart::Redo,
+        truncate_pages: NonZeroU32::new(4),
+        slice_bytes: NonZeroU64::new(256),
+        ladder: Ladder::new(vec![3121, 12484, 62420], 187_260, 188_268, None, 1186),
+        permanent: vec![Condition::UploadsHang],
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x436a_d7c3_3687_01eb), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(
+        report.reach.get("permanent.uploads_hang.too_few_failures"),
+        1
+    );
+}
