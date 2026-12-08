@@ -2,7 +2,7 @@
 default: check
 
 # The land gate: format, lints, tests. A branch lands only when this is green.
-check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test
+check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test sim-fresh
 
 fmt-check:
     cargo fmt --all -- --check
@@ -115,6 +115,20 @@ sim-go-nightly $LSR_SIM_SECONDS="600" $LSR_SIM_DAY=`date -u +%Y%m%d`:
 # requests that touch crates/core/src or crates/sim/src (.github/workflows/sim-pr.yml).
 sim-pr sha=`git rev-parse HEAD` seeds="1000" $LSR_SIM_SECONDS="1500":
     env LSR_SIM_SHA={{sha}} LSR_SIM_SEEDS={{seeds}} LSR_SIM_COMMIT="$(git rev-parse HEAD)" LSR_SIM_TREE="$(git rev-parse HEAD:crates/sim)" cargo nextest run --profile long --cargo-profile sim -p lsr-sim --test sim -E 'test(=soak::fresh_seeds)' --run-ignored only --no-capture --locked
+
+# Fresh seeds as part of the land gate (docs/decisions/D434.md): when this branch changes
+# crates/core/src or crates/sim/src against its fork point from origin/main, `sim-pr` runs on a
+# random commit-shaped hash, so no two runs (and no earlier push, night or branch) share seeds.
+# A failing seed is printed last with its replay line, which names the seed and not the hash.
+sim-fresh:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    fork="$(git merge-base origin/main HEAD)"
+    if git diff --quiet "$fork" -- crates/core/src crates/sim/src; then
+        echo "sim-fresh: no change under crates/core/src or crates/sim/src, skipped"
+        exit 0
+    fi
+    just sim-pr "$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')"
 
 # The nightly's large-profile set (docs/decisions/D277.md): long histories and larger transactions
 # from the upper half of the night's seeds, one shard of n jobs: `just sim-long <seconds>
