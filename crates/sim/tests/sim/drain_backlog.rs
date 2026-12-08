@@ -239,3 +239,23 @@ fn a_settle_whose_backlog_takes_more_slices_than_the_tick_cap_finishes() {
         panic!("{failure}");
     }
 }
+
+/// A first start over an empty replica drains at once, in slices of 64 bytes. The drain writes
+/// the bridge of every page and then its one-page cap (docs/decisions/D431.md), but the slice cap
+/// counted one copy of the database at its raw size, so the cap's slices ran over it on a drain
+/// that was making steady progress (fresh simulator seed 0x4d3c7de374a2d074, cut to this shape).
+/// The cap now counts the bridge at the LTX encoder's largest size and the cap file beside it.
+#[test]
+fn a_first_start_drained_at_once_sends_its_bridge_and_cap_within_the_slice_cap() {
+    let opts = Opts {
+        slice_bytes: NonZeroU64::new(64),
+        record: true,
+        ..Opts::default()
+    };
+    let report =
+        run_ops(Seed::new(1), &[Op::Shutdown], &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let cap = report.remote_events.iter().any(|event| {
+        matches!(event, lsr_sim::store::RecorderEvent::Put { key, .. } if key.to_string() == "0000/0000000000000003-0000000000000003.ltx")
+    });
+    assert!(cap, "the drain sent no cap");
+}

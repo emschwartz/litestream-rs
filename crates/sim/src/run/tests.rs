@@ -186,3 +186,82 @@ fn two_clock_set_backs_add_up_in_the_retry_allowance() {
     // A lead that closed long ago adds nothing.
     assert_eq!(slew_after(Some(once), at(2_000_000), 30_000).1, 15_000);
 }
+
+/// The bytes of an LTX file of `pages` pages of `page` bytes that LZ4 cannot compress.
+fn incompressible_ltx_len(pages: u32, page: u32) -> u64 {
+    use lsr_ltx::{Encoder, Header, HeaderFields, TxidRange};
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut noise = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect()
+    };
+    let size = PageSize::new(page).unwrap();
+    let header = Header::new(HeaderFields {
+        tracked: false,
+        page_size: size,
+        commit: pages,
+        txids: TxidRange::new(Txid::new(1).unwrap(), Txid::new(2).unwrap()).unwrap(),
+        timestamp: Timestamp::from_unix_millis(1_000),
+        pre_apply: None,
+        wal: None,
+        node_id: 0,
+    })
+    .unwrap();
+    let mut encoder = Encoder::new(Vec::new(), header).unwrap();
+    for n in 1..=pages {
+        let data = noise(size.bytes());
+        encoder
+            .write_page(PageNo::new(n, size).unwrap(), &data)
+            .unwrap();
+    }
+    u64::try_from(encoder.finish(None).unwrap().0.len()).unwrap()
+}
+
+/// The drain's slice cap counts a file of the whole database at the size the LTX encoder can
+/// reach: pages LZ4 cannot compress, at the smallest, a middling and the largest page size, are
+/// never larger than `ltx_bytes_at_most` says, and not far below it.
+#[test]
+fn an_ltx_file_of_incompressible_pages_fits_its_bound() {
+    for page in [512_u32, 4096, 65_536] {
+        for pages in [1_u32, 3] {
+            let len = incompressible_ltx_len(pages, page);
+            let bound = ltx_bytes_at_most(u64::from(pages), u64::from(page));
+            assert!(len <= bound, "{pages} pages of {page}: {len} over {bound}");
+            assert!(
+                bound - len < 64 * u64::from(pages) + 64,
+                "{pages} pages of {page}: {len} far below {bound}"
+            );
+        }
+    }
+}
+
+/// A first start over a one-page database drains its bridge and the one-page cap after it, in
+/// slices of 64 bytes. The drain is owed the cap's slices only once it has sent the bridge, and
+/// the cap is one page: the bridge and cap fit, the bridge alone is all a drain that sends no
+/// bridge may send, and a bridge sent twice before its cap overruns.
+#[test]
+fn a_drain_is_owed_one_page_cap_after_a_bridge_and_no_second_bridge() {
+    let (slice, page) = (64, 4096);
+    let file = slices_of(incompressible_ltx_len(1, 4096), slice);
+    let unbridged = slices_to_drain(slice, page, 1, 0, &[]);
+    let bridged = unbridged + bridge_cap_slices(slice, page);
+    assert!(file <= unbridged, "a snapshot alone fits the drain");
+    assert!(
+        2 * file > unbridged,
+        "a bridge and its cap need the cap's allowance"
+    );
+    assert!(
+        2 * file <= bridged,
+        "a bridge and its cap fit once the bridge is sent"
+    );
+    assert!(
+        3 * file > bridged,
+        "a bridge sent twice before its cap overruns"
+    );
+}

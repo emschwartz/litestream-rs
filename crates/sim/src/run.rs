@@ -43,6 +43,54 @@ use crate::world::{CrashPlan, StagedCopy, StagedEditError, TickEnd, World};
 
 /// Ticks a drain may take before it counts as stuck.
 const DRAIN_TICKS: u32 = 10_000;
+
+/// The most bytes LZ4 writes for a block of `bytes` it cannot compress: the input, one length
+/// byte per 255 literals and the block's last sequence (the LZ4 block format's bound).
+fn lz4_bytes_at_most(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes / 255).saturating_add(16)
+}
+
+/// The most bytes an LTX file of `pages` pages of `page` bytes takes: the header; per page its
+/// six-byte header, a block length, LZ4's worst block and a page-index entry of three varints
+/// (at most 5, 10 and 5 bytes); the end-of-pages marker, the index's terminator and its tail.
+fn ltx_bytes_at_most(pages: u64, page: u64) -> u64 {
+    let per_page = lz4_bytes_at_most(page).saturating_add(6 + 4 + 20);
+    let fixed =
+        u64::try_from(lsr_ltx::HEADER_LEN + 6 + 1 + lsr_ltx::INDEX_TAIL_LEN).unwrap_or(u64::MAX);
+    pages.saturating_mul(per_page).saturating_add(fixed)
+}
+
+/// The slices a file of `bytes` takes: every slice but its last sends a full slice of bytes.
+fn slices_of(bytes: u64, slice: u64) -> u64 {
+    bytes.div_ceil(slice.max(1))
+}
+
+/// The most ticks one drain may spend sending new bytes, each a slice of a file: for each staged
+/// file, one per slice of it and one more. On top come the WAL the drain still has to stage
+/// (each frame's page at LZ4's worst, with room for its LTX header, and one more slice per frame,
+/// as each frame may end a file), and a snapshot of the whole database, which a drain may have
+/// to write. A drain that sends a bridge is owed [`bridge_cap_slices`] more.
+fn slices_to_drain(slice: u64, page: u64, db_pages: u64, frames: u64, staged: &[u64]) -> u64 {
+    let db = ltx_bytes_at_most(db_pages, page);
+    let wal = frames.saturating_mul(lz4_bytes_at_most(page).saturating_add(64));
+    staged
+        .iter()
+        .copied()
+        .chain([db, wal])
+        .map(|bytes| slices_of(bytes, slice).saturating_add(1))
+        .fold(frames, u64::saturating_add)
+}
+
+/// The slices of the one-page cap that follows a bridge (docs/decisions/D424.md, D431.md): a
+/// drain is owed them once it has sent a bridge, and only then.
+fn bridge_cap_slices(slice: u64, page: u64) -> u64 {
+    slices_of(ltx_bytes_at_most(1, page), slice).saturating_add(1)
+}
+
+/// Whether `key` is a bridge: a level-0 file of two ids.
+fn is_bridge(key: &FileKey) -> bool {
+    key.level() == lsr_core::Level::ZERO && key.range().min().next() == Some(key.range().max())
+}
 /// Times one drain may be asked again. Each restart boots and settles, so a drain that never
 /// ends would take the tick limit far too long to reach.
 const DRAIN_RESTARTS: u64 = 100;
@@ -1915,27 +1963,25 @@ impl Runner {
         staged
     }
 
-    /// The most ticks one drain may spend sending new bytes, each a slice of a file: for each
-    /// staged file, one per slice of it and one more. On top come the WAL the drain still has to
-    /// stage (each frame's page with room for its LTX header, and one more slice per frame, as
-    /// each frame may end a file), and a snapshot of the whole database, which a drain may have
-    /// to write. Every slice but a file's last sends a full slice of bytes.
+    /// The slices of new bytes one drain may send before it sends a bridge ([`slices_to_drain`]).
     fn drain_slices(&self) -> Result<u64, Violation> {
-        let slice = self.limits().slice_bytes.max(1);
-        let page = u64::try_from(self.w.sqlite.page_size().bytes()).unwrap_or(u64::MAX);
-        let db = u64::from(self.w.sqlite.db_size()).saturating_mul(page);
-        let frames = u64::from(self.w.sqlite.mx_frame());
-        let wal = frames.saturating_mul(page.saturating_add(64));
         let staged = self
             .w
             .staged_files()
             .map_err(|err| bug_fault(format!("the drain could not list staging: {err}")))?;
-        Ok(staged
-            .iter()
-            .map(|file| file.size)
-            .chain([db, wal])
-            .map(|bytes| bytes.div_ceil(slice).saturating_add(1))
-            .fold(frames, u64::saturating_add))
+        let sizes: Vec<u64> = staged.iter().map(|file| file.size).collect();
+        Ok(slices_to_drain(
+            self.limits().slice_bytes,
+            self.page_len(),
+            u64::from(self.w.sqlite.db_size()),
+            u64::from(self.w.sqlite.mx_frame()),
+            &sizes,
+        ))
+    }
+
+    /// The page size in bytes.
+    fn page_len(&self) -> u64 {
+        u64::try_from(self.w.sqlite.page_size().bytes()).unwrap_or(u64::MAX)
     }
 
     /// Stops the engine and runs it until it says it is drained.
@@ -1953,7 +1999,7 @@ impl Runner {
         // slice that sends bytes again (a retry from the start, or a tick that sent nothing)
         // counts as a tick, so an upload that never finishes still fails the run.
         let (mut ticks, mut slices, mut reached) = (0_u32, 0_u64, 0_u64);
-        let mut slice_cap = self.drain_slices()?;
+        let (mut slice_cap, mut capped) = (self.drain_slices()?, false);
         while ticks < DRAIN_TICKS {
             let (step, stats) = self.step(None)?;
             match stats.event {
@@ -1962,7 +2008,15 @@ impl Runner {
                     within(Bound::DrainSlices, slices, slice_cap)?;
                 }
                 // Only a finished file starts the next; a listing is no progress through one.
-                Some(Event::Uploaded(lsr_core::Did::Put(_) | lsr_core::Did::AlreadyPut(_))) => {
+                // A bridge owes its cap's slices, once a drain.
+                Some(Event::Uploaded(
+                    lsr_core::Did::Put(lsr_core::FileInfo { key, .. })
+                    | lsr_core::Did::AlreadyPut(key),
+                )) => {
+                    if !capped && is_bridge(&key) {
+                        let cap = bridge_cap_slices(self.limits().slice_bytes, self.page_len());
+                        (slice_cap, capped) = (slice_cap.saturating_add(cap), true);
+                    }
                     (ticks, reached) = (ticks.saturating_add(1), 0);
                 }
                 _ => ticks = ticks.saturating_add(1),
@@ -2002,7 +2056,7 @@ impl Runner {
                     let pace = self.backlog_pace();
                     self.settle(Self::drainable, pace)?;
                     // The new engine sends the backlog that is staged now from its start.
-                    (slices, slice_cap, reached) = (0, self.drain_slices()?, 0);
+                    (slices, slice_cap, capped, reached) = (0, self.drain_slices()?, false, 0);
                     owed = self.staged_past_damaged_tip();
                     if !owed.is_empty() {
                         self.report.reach.bump("drain.damaged_tip");
