@@ -2784,6 +2784,17 @@ detected_by = "store-s3::`a_stray_name_that_extends_a_file_name_lists_on_r2`, st
 notes = "Found by the provider checks on R2 (issue 342). The shared conformance suite also runs over a fake that lists as R2 does, and `just test-provider r2` passes the case that failed (`unrecognized_names_are_skipped_and_counted`). A provider that lists strays in an order of its own is covered only as far as its next listing starting after a file finds the strays left"
 
 [[row]]
+table = "Circumstances the code does not distinguish"
+id = "WORLD-43"
+circumstance = "An operator or script deletes the newest staged files from the staging directory while a level-0 put of one of them may still land (its answer was lost). The engine never deletes a staged file it has not uploaded without a vouch (UP-25), so only a hand outside the process can do it"
+response = "None: not guarded, and nothing in staging shows that the id was ever sent. The next start numbers from what staging still holds, so it can stage other pages under the id the old put is on its way to (D425's bridge needs staging to show doubt). If the old put lands after the new file is gone or on a store without create-only writes, the key holds the old pages. The engine goes on; the next scheduled snapshot starts a chain that does not read the key"
+signal = "none"
+at_risk = "A restore to that transaction, or a chain through its file, can exit 0 with a database the application never had, until the next snapshot (up to 24 h by default). The latest state is not affected once the snapshot passes it"
+recovery = "Automatic at the next snapshot; an operator can request one. Do not edit the staging directory (docs/limitations.md)"
+no_test = "accepted, undetected"
+notes = "An owner-accepted limit (docs/decisions/D435.md), the same principle as MAINT-11: lsr does not guard against someone editing its storage by hand. The simulator excuses it narrowly: after its one op that does this (`MetaOp::DeleteNewest`), only a deleted key whose put was sent before and may still land is excused from the send-time, one-id and one-key laws; a restore reaching its id must build one of the two contents' commits, and a chain is excused only where its file holds the older content. Counted apart (`judge.sent_again.outside_staged_delete`, `check.write_once.excused`). Without the deletion the engine never reuses the id, and the laws are unit-tested to still fire (`run::create_only::tests::an_outside_staged_delete_excuses_only_the_keys_it_deleted_in_doubt`, `oracle::tests::a_key_sent_twice_after_an_outside_staged_delete_may_name_two_commits`). The run that reaches it is `late::a_put_landing_late_after_an_outside_staged_delete_is_excused`"
+
+[[row]]
 table = "The checkers themselves"
 id = "CHK-1"
 circumstance = "A transaction id covers a second commit after a power loss that cut neither commit"
