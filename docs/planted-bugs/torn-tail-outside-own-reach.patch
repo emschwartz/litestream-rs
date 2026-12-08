@@ -1,13 +1,18 @@
-diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index cdd3d12f3..e33b3b1c8 100644
---- a/crates/core/src/upload.rs
-+++ b/crates/core/src/upload.rs
-@@ -898,7 +898,7 @@ impl InFlight {
-         let tail = inventory
-             .newest()
-             .filter(|newest| Some(*newest) > state.confirmed());
--        self.1 = self.1.max(tail);
-+        let _ = tail;
-     }
+diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
+index 3b95abaf4..46af0e8ea 100644
+--- a/crates/core/src/reach.rs
++++ b/crates/core/src/reach.rs
+@@ -377,11 +377,8 @@ pub(crate) fn boot_doubt(
+     local: Option<Txid>,
+     record: Option<TakeoverRecord>,
+ ) -> Option<Txid> {
+-    let tip = tip?;
+-    let remembered = record.is_some_and(|record| record.txid() > tip);
+-    (local != Some(tip) || remembered)
+-        .then(|| tip.next())
+-        .flatten()
++    let _ = (tip, local, record);
++    None
+ }
  
-     /// How many bytes of the file in flight were read and handed to the replica.
+ /// What a boot's drop of staged files from `from` vouches for: the newest staged transaction

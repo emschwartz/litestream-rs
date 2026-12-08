@@ -134,7 +134,13 @@ fn a_drop_across_pages_deletes_newest_first() {
     }
     block_on(async {
         let mut none = InFlight::default();
-        drop_staged_from(&Staging(&staging), txid(2), &none.stop().await).await
+        drop_staged_from(
+            &Staging(&staging),
+            txid(2),
+            &none.stop().await,
+            Remember::Record,
+        )
+        .await
     })
     .unwrap();
     let deleted: Vec<u64> = staging

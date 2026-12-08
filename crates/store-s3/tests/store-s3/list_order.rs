@@ -14,7 +14,7 @@ mod cases {
     use super::common::*;
     use super::rig::*;
     use lsr_core::conformance::block_on;
-    use lsr_core::{FakeClock, FileKey, Level, Listing, ObjectStore, StoreError, StoreOp};
+    use lsr_core::{FakeClock, FileKey, Level, ListAt, Listing, ObjectStore, StoreError, StoreOp};
     use lsr_store_s3::{
         HttpRequest, HttpResponse, S3Store, Transport, TransportError, level_prefix,
     };
@@ -152,6 +152,36 @@ mod cases {
         let (a, b, c) = (file_name(1), file_name(2), file_name(3));
         let store = scripted(vec![page(&[b, c], Some("t1")), page(&[a], None)]);
         assert_eq!(list(&store, 3), Err(refused()));
+    }
+
+    /// A provider that ignores `start-after` sends the level from its first file. Gathering
+    /// stops once a page's worth is in hand, so keeping only the files after the cursor would
+    /// return a short (here empty) listing with no error. The first page is held to the cursor
+    /// as every later page is held to the page before it.
+    #[test]
+    fn a_first_page_at_or_before_the_cursor_is_refused() {
+        let ignores_start_after = || {
+            scripted(vec![
+                page(&[file_name(1), file_name(2), file_name(3)], Some("t1")),
+                page(&[file_name(4), file_name(5), file_name(6)], None),
+            ])
+        };
+        let after = Some(range(4, 4));
+        let got = block_on(ignores_start_after().list(Level::ZERO, after, limit(2)));
+        assert_eq!(got, Err(refused()));
+        let at = ListAt {
+            level: Level::ZERO,
+            after,
+        };
+        let got = block_on(ignores_start_after().list_many(&[at], limit(2)));
+        assert_eq!(got, [Err(refused())]);
+        let at_cursor = scripted(vec![page(&[file_name(4), file_name(5)], None)]);
+        let got = block_on(at_cursor.list(Level::ZERO, after, limit(2)));
+        assert_eq!(got, Err(refused()), "the cursor's own file is not after it");
+        let honoured = scripted(vec![page(&[file_name(5), file_name(6)], None)]);
+        let got = block_on(honoured.list(Level::ZERO, after, limit(2))).unwrap();
+        let keys: Vec<FileKey> = got.files.iter().map(|f| f.key).collect();
+        assert_eq!(keys, [key(0, 5, 5), key(0, 6, 6)]);
     }
 
     #[test]

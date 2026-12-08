@@ -68,7 +68,7 @@ fn newest_l0(rig: &Rig) -> Option<u64> {
 fn stopped_by_other_writer(rig: &mut Rig) {
     let mut actor = go_like_actor();
     rig.settle(&mut actor, T0);
-    let ours = actor.staged().max(actor.engine.upload.confirmed());
+    let ours = actor.staged().max(actor.engine.reach.confirmed());
     put_foreign(rig, ours.unwrap().next().unwrap().get());
     let tick = actor.fault(Task::Upload, Fault::RemoteAheadOfLocal, ts(T0 + 10));
     assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
@@ -366,7 +366,7 @@ fn a_running_engine_stops_when_another_writer_puts_over_its_file() {
     rig.settle(&mut actor, T0);
     rig.commit(2);
     rig.settle(&mut actor, T0 + 10);
-    let ours = actor.engine.upload.confirmed().unwrap();
+    let ours = actor.engine.reach.confirmed().unwrap();
     let key = FileKey::staged(ours);
     let put = listed_len(&rig, key);
     let (_, theirs) = put_over(&rig, ours.get());
@@ -398,7 +398,7 @@ fn a_whole_listing_sees_a_file_put_over_too() {
     rig.settle(&mut actor, T0);
     rig.commit(2);
     rig.settle(&mut actor, T0 + 10);
-    let ours = actor.engine.upload.confirmed().unwrap();
+    let ours = actor.engine.reach.confirmed().unwrap();
     put_over(&rig, ours.get());
     actor.engine.maintain.remembered.owe_full();
     let listing = rig.tick(&mut actor, super::listing_due(T0 + 10));
@@ -445,10 +445,10 @@ fn a_restart_keeps_the_stop_for_a_file_put_over_below_the_newest() {
     rig.settle(&mut actor, T0);
     rig.commit(2);
     rig.settle(&mut actor, T0 + 10);
-    let below = actor.engine.upload.confirmed().unwrap();
+    let below = actor.engine.reach.confirmed().unwrap();
     rig.commit(3);
     rig.settle(&mut actor, T0 + 11);
-    let tip = actor.engine.upload.confirmed().unwrap();
+    let tip = actor.engine.reach.confirmed().unwrap();
     assert!(tip > below);
     assert!(
         Rig::files(&rig.staging, Level::ZERO)
@@ -491,7 +491,7 @@ fn a_restart_past_a_torn_staged_copy_below_the_newest_is_not_another_writer() {
     rig.settle(&mut actor, T0);
     rig.commit(2);
     rig.settle(&mut actor, T0 + 10);
-    let below = FileKey::staged(actor.engine.upload.confirmed().unwrap());
+    let below = FileKey::staged(actor.engine.reach.confirmed().unwrap());
     rig.commit(3);
     rig.settle(&mut actor, T0 + 11);
     let mut torn = read_whole(&rig.staging.inner, &below);

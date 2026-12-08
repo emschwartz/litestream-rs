@@ -1,11 +1,14 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index f25789abb..176a25cbd 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2926,7 +2926,7 @@ impl Actor {
-             .staged()
-             .max(confirmed)
-             .max(self.engine.dropped_through);
--        if listed > ours {
-+        if false && listed > ours {
-             return Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now));
+@@ -3035,8 +3035,7 @@ impl Actor {
+     ///   compaction, and the boot after the stop took that output as holding the commit.
+     fn listing_untrusted(&mut self, listed: Option<Txid>, now: Timestamp) -> Option<Tick> {
+         match self.engine.reach.owner(listed, self.staged()) {
+-            Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
+-            Owner::Unjudged => Some(self.list_again_later(now)),
++            Owner::Foreign | Owner::Unjudged => Some(self.list_again_later(now)),
+             Owner::Confirmed => None,
          }
-         (listed > confirmed).then(|| self.list_again_later(now))
+     }

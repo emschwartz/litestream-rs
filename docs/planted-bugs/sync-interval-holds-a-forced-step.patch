@@ -1,12 +1,16 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 24fc0c13d..977f3c0e4 100644
+index e104742..d1c7622 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1917,7 +1917,7 @@ impl Actor {
+@@ -1956,11 +1956,7 @@ impl Actor {
          // Without one of these a step has only new commits to stage, and those wait out the
          // sync interval: every tick that follows another at once (a file to upload, a
          // compaction) would else stage the commits made since the last as a file of their own.
--        let forced = wants_proof || self.pending().is_some() || self.more_wal() || self.cap_due();
+-        let forced = wants_proof
+-            || self.pending().is_some()
+-            || self.more_wal()
+-            || self.cap_due()
+-            || self.bridge_due();
 +        let forced = wants_proof;
          if !forced {
              if !self.wal_moved(committed) {

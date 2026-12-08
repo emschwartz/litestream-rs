@@ -1,8 +1,9 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index b89da7fe3..380029824 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -902,7 +902,7 @@
-             sending.commit::<L, S>().await
+@@ -980,7 +980,7 @@ async fn put_step<L: Role, S: Role>(
+             committed
          }
          Err(err) => {
 -            abort(sending.open.take()).await;

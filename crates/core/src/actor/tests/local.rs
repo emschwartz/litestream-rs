@@ -986,25 +986,22 @@ fn course_begun_behind() -> (Rig, Actor, i64) {
 /// A course that began with staging behind the replica staged its files at transactions
 /// the replica already holds. The boot that lists the replica deletes them before it judges
 /// anything, and decides as if the course had not run: the WAL still vouches for the
-/// replica's newest file, so it builds on it, and the replica's file is untouched.
+/// replica's newest file, so it continues from there, and the replica's file is untouched.
 #[test]
 fn a_course_begun_behind_the_replica_is_dropped_when_the_replica_is_listed() {
     let (mut rig, mut actor, at) = course_begun_behind();
     up(&rig);
     let seen = run(&mut rig, &mut actor, at + 600_000, at + 600_000);
     no_stop(&seen);
-    let behind = Some(SnapshotCause::BehindRemote {
-        local: Txid::new(2).unwrap(),
-    });
     assert!(
         seen.iter()
-            .any(|tick| event(tick) == Some(&Event::Booted { cause: behind })),
+            .any(|tick| event(tick) == Some(&Event::Booted { cause: None })),
         "{seen:?}"
     );
     assert_eq!(actor.kept.local, LocalTry::Spent);
     // Staging behind the replica cannot show that nothing was sent past it, so commits 4 and
-    // 5 go up in a snapshot over 4 and 5 above the replica's own transaction 3, and a cap
-    // follows at 6 (`docs/decisions/D425.md`).
+    // 5 go up as one file over 4 and 5 above the replica's own transaction 3, and a cap
+    // follows at 6 (`docs/decisions/D426.md`).
     assert_eq!(uploaded(&seen), vec![6], "the bridge's cap");
     assert_eq!(restored(&rig), 5);
 }

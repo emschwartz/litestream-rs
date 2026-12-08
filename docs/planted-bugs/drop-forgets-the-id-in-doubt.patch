@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
+index ba204e526..e78a1c4c7 100644
+--- a/crates/core/src/reach.rs
++++ b/crates/core/src/reach.rs
+@@ -190,7 +190,7 @@ impl ReplicaReach {
+             .doubt
+             .filter(|doubt| self.doubt_open() && from <= *doubt && staged >= *doubt)
+             .and_then(Txid::next);
+-        held.max(burned)
++        held.max(burned.filter(|_| false))
+     }
+ 
+     /// An upload step ended at `state`: a put answered, a listing taken, or a failure that
