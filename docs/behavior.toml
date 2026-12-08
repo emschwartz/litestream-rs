@@ -1390,11 +1390,11 @@ notes = "Go writes over the key. Before: one GET of the key per compaction, then
 table = "Maintenance and retention"
 id = "MAINT-20"
 circumstance = "A file is uploaded after its level-1 window's compaction ran (the usual case for a steady writer), or a level above gains a source after its own"
-response = "continue. The level waits for its next window: one compaction per level per window, as Go's level monitor fires once per window. The engine remembers in memory that its compaction closed the window, since the output's own time (its last input's) is from the window before. A compaction of 128 inputs may have left a backlog and closes nothing, so a backlog drains inside one window. A new process may compact once more in the window it starts in (`docs/decisions/D242.md`)"
+response = "continue. The level waits for its next window: one compaction per level per window, as Go's level monitor fires once per window. The engine remembers in memory that its compaction closed the window, since the output's own time (its last input's) is from the window before, and a short pass reads that record, so no pass lists the replica only to learn it (`docs/decisions/D456.md`). A compaction of 128 inputs may have left a backlog and closes nothing, so a backlog drains inside one window. A new process may compact once more in the window it starts in (`docs/decisions/D242.md`)"
 signal = "None"
 at_risk = "None. The file stays at level 0, which retention does not delete before a level above covers it"
 recovery = "n/a"
-detected_by = "core::`a_level_is_compacted_once_in_each_window`, core::`a_level_this_engine_compacted_waits_for_its_next_window`, core::`a_compaction_in_the_window_before_leaves_this_one_open`, core::`a_full_compaction_leaves_the_window_open_for_the_backlog`; plant::`own-compaction-leaves-its-window-open`, plant::`full-compaction-closes-its-window`, plant::`compaction-closes-every-later-window`"
+detected_by = "core::`a_level_is_compacted_once_in_each_window`, core::`a_level_this_engine_compacted_waits_for_its_next_window`, core::`a_compaction_in_the_window_before_leaves_this_one_open`, core::`a_full_compaction_leaves_the_window_open_for_the_backlog`, core::`the_pass_after_its_own_compaction_lists_nothing_to_learn_the_window_is_closed`; plant::`own-compaction-leaves-its-window-open`, plant::`full-compaction-closes-its-window`, plant::`compaction-closes-every-later-window`"
 notes = "Before: the file uploaded after a window's compaction was compacted at once, two files per level per window for a steady writer, twice Go's PUTs at level 1"
 [[row]]
 table = "Restore"

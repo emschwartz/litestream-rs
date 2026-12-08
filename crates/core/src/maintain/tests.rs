@@ -3096,10 +3096,16 @@ fn an_output_closes_the_window_only_when_created_after_its_start() {
     let before = file(1, 1, 1, T0 - 1);
     let on_the_start = file(1, 1, 1, T0);
     let inside = file(1, 1, 1, T0 + 1);
-    assert_eq!(window_closed_by(&before, now, interval), None);
-    assert_eq!(window_closed_by(&on_the_start, now, interval), None);
     assert_eq!(
-        window_closed_by(&inside, now, interval),
+        window_closed_by(&before, &MaintainState::default(), now, interval),
+        None
+    );
+    assert_eq!(
+        window_closed_by(&on_the_start, &MaintainState::default(), now, interval),
+        None
+    );
+    assert_eq!(
+        window_closed_by(&inside, &MaintainState::default(), now, interval),
         Some(at(T0 + 30_000))
     );
 }
