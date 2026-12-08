@@ -606,7 +606,7 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
         EngineEvent::Degraded {
             task, cause, until, ..
         } => degraded_line(*task, *cause, *until),
-        EngineEvent::Retrying { fault, until } => (
+        EngineEvent::Retrying { fault, until, .. } => (
             LogLevel::Warn,
             "retrying",
             vec![

@@ -176,6 +176,7 @@ fn two_clock_set_backs_add_up_in_the_retry_allowance() {
     assert_eq!((once.1, slack), (15_000, 30_000));
     let cap = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
     let waits = |millis: i64| Event::Retrying {
+        waits: lsr_core::Waits::Task(lsr_core::Task::Upload),
         fault: Fault::StoreTransient,
         until: at(held.unix_millis() + cap + millis),
     };

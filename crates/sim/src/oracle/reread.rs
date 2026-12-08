@@ -149,6 +149,7 @@ mod tests {
 
     fn retrying(fault: Fault) -> Event {
         Event::Retrying {
+            waits: lsr_core::Waits::Task(lsr_core::Task::Upload),
             fault,
             until: Timestamp::from_unix_millis(0),
         }

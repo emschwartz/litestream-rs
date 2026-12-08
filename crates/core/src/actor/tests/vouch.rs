@@ -285,6 +285,7 @@ fn a_takeover_the_driver_cannot_write_keeps_the_staged_files_and_waits() {
             Some(Event::Retrying {
                 fault: Fault::LocalIo,
                 until,
+                ..
             }) => {
                 waited = true;
                 now = now.max(until.unix_millis());
@@ -332,7 +333,7 @@ fn own_upload_unconfirmed_then_dropped_under(config: ActorConfig) -> (Rig, Actor
     let mut mismatched = false;
     for _ in 0..20 {
         let tick = rig.tick(&mut actor, now);
-        if let Some(Event::Retrying { fault, until }) = event(&tick) {
+        if let Some(Event::Retrying { fault, until, .. }) = event(&tick) {
             now = now.max(until.unix_millis());
             if *fault == Fault::UploadChecksumMismatch {
                 mismatched = true;
@@ -425,7 +426,7 @@ fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_s
     let mut short = false;
     for _ in 0..20 {
         let tick = rig.tick(&mut actor, now);
-        if let Some(Event::Retrying { fault, until }) = event(&tick) {
+        if let Some(Event::Retrying { fault, until, .. }) = event(&tick) {
             now = now.max(until.unix_millis());
             if *fault == Fault::UploadAmbiguous {
                 short = true;

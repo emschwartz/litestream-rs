@@ -462,7 +462,7 @@ impl Chain {
                     event: Event::Idle, ..
                 } => return Ok(()),
                 Tick::Ran {
-                    event: Event::Retrying { fault, until },
+                    event: Event::Retrying { fault, until, .. },
                     ..
                 } => {
                     return Err(CompatError::Fixture(format!(

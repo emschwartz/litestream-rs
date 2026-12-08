@@ -234,6 +234,7 @@ fn slices_during_a_retry_wait_are_excused_and_counted() {
     let mut reach = Reach::default();
     let mut turns = SendTurns::default();
     let retrying = Event::Retrying {
+        waits: lsr_core::Waits::Task(lsr_core::Task::Upload),
         fault: lsr_core::Fault::StoreTransient,
         until: at(10),
     };

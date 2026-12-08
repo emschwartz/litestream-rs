@@ -2852,6 +2852,7 @@ fn first_bad_read(rig: &mut Rig, actor: &mut Actor, now: i64) -> i64 {
         Some(Event::Retrying {
             fault: Fault::StagedLost,
             until,
+            ..
         }) => until.unix_millis(),
         _ => panic!("{tick:?}"),
     }

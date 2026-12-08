@@ -3951,6 +3951,7 @@ fn capped(event: &Event, began: Timestamp, slack: u64) -> Result<(), Violation> 
         Event::Retrying {
             until,
             fault: Fault::StoreThrottled { retry_after },
+            ..
         } => (*until, *retry_after),
         Event::Retrying { until, .. }
         | Event::WritesHeld { until }

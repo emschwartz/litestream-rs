@@ -681,6 +681,34 @@ fn booted_follows_the_engines_own_rebuild() {
     assert!(actor.booted());
 }
 
+/// A retried failure names who waits it out, so a reader can tell one that adds to a stall from
+/// one that never does: a task's own wait counts, a maintenance level's never does, however
+/// long the level keeps failing.
+#[test]
+fn a_retry_names_who_waits_and_whether_it_counts_toward_a_stall() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(cfg());
+    rig.settle(&mut actor, T0);
+    let waits = |tick: &Tick| match event(tick) {
+        Some(Event::Retrying { waits, .. }) => Some(*waits),
+        Some(_) | None => None,
+    };
+    let tick = actor.fault(Task::Upload, Fault::StoreTransient, ts(T0));
+    assert_eq!(waits(&tick), Some(crate::actor::Waits::Task(Task::Upload)));
+    let mut now = T0 + 1;
+    for n in 0..STALLED_AFTER.get() * 2 {
+        let kept = crate::actor::Waiter::Kept(ts(now + 5_000));
+        let tick = actor.fault(kept, Fault::StoreTransient, ts(now));
+        assert_eq!(
+            waits(&tick),
+            Some(crate::actor::Waits::Level),
+            "failure {n}: {tick:?}"
+        );
+        now += 1;
+    }
+    assert_eq!(actor.degraded(Task::Maintenance), None);
+}
+
 /// A retried fault that keeps failing one task becomes a stall at the [`STALLED_AFTER`]th
 /// failure in a row: the task is degraded with that cause, health shows it, the strict
 /// responses do not stop on it, and the task's next success clears it.

@@ -933,6 +933,7 @@ mod tests {
     fn a_later_fault_with_a_shorter_wait_leaves_the_window_at_the_longer_wait() {
         let at = |millis: i64| Timestamp::from_unix_millis(1_700_000_000_000 + millis);
         let retrying = |millis| Event::Retrying {
+            waits: lsr_core::Waits::Task(lsr_core::Task::Upload),
             fault: lsr_core::Fault::StoreTransient,
             until: at(millis),
         };
@@ -956,6 +957,7 @@ mod tests {
     fn a_wait_left_by_one_commit_holds_the_window_of_the_next() {
         let at = |millis: i64| Timestamp::from_unix_millis(1_700_000_000_000 + millis);
         let retrying = Event::Retrying {
+            waits: lsr_core::Waits::Task(lsr_core::Task::Upload),
             fault: lsr_core::Fault::StoreTransient,
             until: at(64_000),
         };

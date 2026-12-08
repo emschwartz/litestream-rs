@@ -329,6 +329,8 @@ pub enum Event {
     },
     /// A fault whose policy is to retry; its task waits.
     Retrying {
+        /// Who waits, and whether the failure counts toward a stall.
+        waits: Waits,
         /// What went wrong.
         fault: Fault,
         /// When the retry is due, read from where the wait is kept: the
@@ -477,6 +479,30 @@ enum Stepped {
 pub struct Actor {
     kept: Kept,
     engine: Engine,
+}
+
+/// Who waits out a retried failure ([`Event::Retrying`]), and so whether it counts toward a
+/// stall: health's word on a fault that persists is the count of one task's failures in a row
+/// ([`STALLED_AFTER`]), and only [`Waits::Task`] adds to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waits {
+    /// The task waits, and the failure adds to its count of failures in a row.
+    Task(Task),
+    /// The task runs again at once, and its count of failures stays as it was.
+    AtOnce(Task),
+    /// A maintenance level keeps the wait (one failing level starves no other); the failure
+    /// counts toward no stall, since maintenance blocks no write's way to the replica.
+    Level,
+}
+
+impl From<Waiter> for Waits {
+    fn from(waiter: Waiter) -> Self {
+        match waiter {
+            Waiter::Task(task) => Self::Task(task),
+            Waiter::AtOnce(task) => Self::AtOnce(task),
+            Waiter::Kept(_) => Self::Level,
+        }
+    }
 }
 
 /// Where a retry's wait is kept.
@@ -1097,7 +1123,15 @@ impl Actor {
                     return self.persistent(waiter, DegradedCause::Stalled(stall), backoff, now);
                 }
                 let until = self.wait(waiter, backoff, now);
-                self.ran(Event::Retrying { fault, until }, now)
+                let waits = waiter.into();
+                self.ran(
+                    Event::Retrying {
+                        waits,
+                        fault,
+                        until,
+                    },
+                    now,
+                )
             }
             Policy::Persistent(cause) => self.persistent(waiter, cause, Backoff::Doubling, now),
             Policy::Shutdown => self.stop(StopCause::Shutdown),

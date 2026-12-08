@@ -64,7 +64,7 @@ mod witness;
 
 pub use actor::{
     Actor, ActorConfig, Degraded, Env, Event, FinalRetention, FinalSnapshot, FinalSnapshotFailure,
-    MaintainedEvent, Phase, Task, Tick, Unfinished,
+    MaintainedEvent, Phase, Task, Tick, Unfinished, Waits,
 };
 pub use app::{
     AppCheckpoint, AppCheckpointObserver, AppCheckpoints, SQLITE_AUTOCHECKPOINT, Watch, observe,

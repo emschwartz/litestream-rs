@@ -547,6 +547,7 @@ fn throttle_waits(report: &RunReport) -> Result<(), String> {
                         retry_after: Some(named),
                     },
                 until,
+                ..
             }) => {
                 let at = began.ok_or("a retry with no tick before it")?;
                 let wait = backoff_wait(
