@@ -242,6 +242,30 @@ fn a_stalled_wal_is_not_logged_as_an_application_checkpoint() {
     );
 }
 
+/// A retry names who waits it out, so an operator can tell a failure that counts toward a stall
+/// from one a maintenance level waits out.
+#[test]
+fn a_retry_logs_who_waits() {
+    let out = Captured::default();
+    let log = Arc::new(Logger::to(
+        LogLevel::Debug,
+        LogFormat::Text,
+        Arc::new(At),
+        Box::new(out.clone()),
+    ));
+    let mut events = DbEvents::new(Arc::clone(&log), Path::new("/data/app.db"));
+    events.event(&Event::Engine(EngineEvent::Retrying {
+        waits: lsr_core::Waits::Task(lsr_core::Task::Upload),
+        fault: lsr_core::Fault::StoreTransient,
+        until: lsr_ltx::Timestamp::from_unix_millis(10),
+    }));
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text,
+        "time=1970-01-01T00:00:00.000Z level=WARN msg=retrying db=app.db error=StoreTransient waits=Task(Upload) retry_at=1970-01-01T00:00:00.010Z\n"
+    );
+}
+
 /// The refusal's text is the operator's instruction, approved word for word.
 #[test]
 fn a_refusal_logs_the_approved_text() {
