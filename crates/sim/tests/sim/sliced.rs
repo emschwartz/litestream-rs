@@ -62,13 +62,15 @@ fn sent(report: &RunReport) -> Vec<u64> {
         .collect()
 }
 
-/// A commit, the boot, the sync that stages the first file, and its first three slices.
+/// A commit, the boot, the takeover record the first file asks for, the syncs that stage it and
+/// its cap (the first file is the bridge over 1 and 2, `docs/decisions/D431.md`), and its first
+/// three slices.
 fn in_flight() -> Vec<Op> {
     let mut ops = vec![Op::Commit {
         pages: 3,
         grow: true,
     }];
-    ops.extend(ticks(5));
+    ops.extend(ticks(7));
     ops
 }
 
@@ -106,7 +108,7 @@ fn commits_between_slices_are_staged_and_checkpointed_while_the_file_goes_up() {
     }
     let report = run(&ops);
     let all = events(&report);
-    let during = &all[5..35];
+    let during = &all[7..37];
     let slice = |event: &&Event| matches!(event, Event::Sending { .. });
     // Three slices went before the first commit: five more, the WAL step's tick, eight, its
     // tick again, and the six that are left.
@@ -124,7 +126,7 @@ fn commits_between_slices_are_staged_and_checkpointed_while_the_file_goes_up() {
         report.max_wal_frames
     );
     assert_eq!(sent(&report)[..23], whole_file());
-    assert_eq!(report.reach.get("send.commit_between_slices"), 24);
+    assert_eq!(report.reach.get("send.commit_between_slices"), 23);
     // With one count of slices ahead of the WAL step for every kind of slice
     // (docs/decisions/D264.md), a tick that publishes a file counted as one, and the merges of the
     // run's end opening about an input a tick at this slice (docs/decisions/D386.md), the run
@@ -222,10 +224,11 @@ fn a_staged_file_damaged_after_its_last_read_is_published_whole_and_costs_a_snap
         pages: 3,
         grow: true,
     }];
-    // The first file goes up in five ticks, the snapshot merged from it in five more, and the
-    // checkpoint the idle engine runs stages the second file, beside the first. The sixteenth
-    // tick reads it.
-    ops.extend(ticks(16));
+    // The boot, the takeover record and the two syncs of the first files (the bridge and its cap,
+    // `docs/decisions/D431.md`), five ticks that send them, the snapshot merged from them in six
+    // more, the prune of the first files, and the checkpoint the idle engine runs stages the
+    // next file. The twentieth tick reads it.
+    ops.extend(ticks(20));
     ops.push(Op::Meta(MetaOp::FlipNewestByte));
     // The publish. The process ends before anything prunes the staged file.
     ops.extend([Op::Tick, Op::Restart]);
@@ -233,15 +236,15 @@ fn a_staged_file_damaged_after_its_last_read_is_published_whole_and_costs_a_snap
     ops.push(Op::Restore);
     let report = run_with(&ops, second, false);
     let all = events(&report);
-    assert_eq!(all[15], &Event::Sending { bytes: second }, "{all:?}");
+    assert_eq!(all[19], &Event::Sending { bytes: second }, "{all:?}");
     assert!(
-        matches!(all[16], Event::Uploaded(Did::Put(info)) if info.size == second),
+        matches!(all[20], Event::Uploaded(Did::Put(info)) if info.size == second),
         "{all:?}"
     );
     // The send met no damage; the boot after it did, twice, and snapshots.
     assert!(
         matches!(
-            all[17],
+            all[21],
             Event::Retrying {
                 fault: Fault::StagedLost,
                 ..
@@ -252,7 +255,7 @@ fn a_staged_file_damaged_after_its_last_read_is_published_whole_and_costs_a_snap
     let snapshot = Event::Booted {
         cause: Some(SnapshotCause::NewestStagedFileUnreadable),
     };
-    assert!(all[18..].contains(&&snapshot), "{all:?}");
+    assert!(all[22..].contains(&&snapshot), "{all:?}");
     assert_eq!(
         report
             .reach
@@ -267,7 +270,8 @@ fn a_staged_file_damaged_after_its_last_read_is_published_whole_and_costs_a_snap
 /// up from its own first byte.
 #[test]
 fn a_staged_file_damaged_under_its_send_is_never_published() {
-    for damage in [MetaOp::FlipNewestByte, MetaOp::DeleteAll] {
+    // The file in flight is the oldest: the first file's cap waits behind it.
+    for damage in [MetaOp::FlipOldestByte, MetaOp::DeleteAll] {
         let mut ops = in_flight();
         ops.push(Op::Meta(damage));
         ops.extend(ticks(100));
@@ -310,7 +314,8 @@ fn a_staged_file_changed_between_its_two_reads_is_refused_at_the_second() {
     // Three slices, then eighteen more: 2,688 bytes read, past the middle byte the damage flips.
     let mut ops = in_flight();
     ops.extend(ticks(18));
-    ops.push(Op::Meta(MetaOp::FlipNewestByte));
+    // The file in flight is the oldest: the first file's cap waits behind it.
+    ops.push(Op::Meta(MetaOp::FlipOldestByte));
     ops.extend(ticks(100));
     ops.push(Op::Restore);
 

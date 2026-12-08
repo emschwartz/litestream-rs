@@ -164,7 +164,7 @@ fn a_snapshot_owed_after_a_rewind_keeps_the_lag_once_the_replica_has_the_files()
     let newest = Rig::files(&rig.remote, Level::ZERO)
         .last()
         .map(|file| file.key.range().max().get());
-    assert_eq!(newest, Some(2), "the replica has the staged file: {seen:?}");
+    assert_eq!(newest, Some(4), "the replica has the staged file: {seen:?}");
     assert!(
         matches!(
             actor.pending_snapshot(),
@@ -820,7 +820,7 @@ fn a_doubt_snapshot_at_boot_over_a_replicated_wal_is_not_lag() {
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
     assert_eq!(actor.replicated(), actor.staged(), "caught up");
-    tear(&rig, 3, flipped);
+    tear(&rig, 5, flipped);
     let mut actor = Actor::new(go_like());
     let again = first_bad_read(&mut rig, &mut actor, T0 + 2);
     remote_down(&rig, 10_000);
@@ -848,7 +848,7 @@ fn a_doubt_at_boot_over_a_replicated_wal_is_not_lag_before_its_snapshot() {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
-    tear(&rig, 3, flipped);
+    tear(&rig, 5, flipped);
     let mut actor = Actor::new(go_like());
     let again = first_bad_read(&mut rig, &mut actor, T0 + 2);
     remote_down(&rig, 10_000);
@@ -877,7 +877,7 @@ fn a_commit_after_a_doubt_at_boot_is_lag() {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
-    tear(&rig, 3, flipped);
+    tear(&rig, 5, flipped);
     let mut actor = Actor::new(go_like());
     let again = first_bad_read(&mut rig, &mut actor, T0 + 2);
     remote_down(&rig, 10_000);

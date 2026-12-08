@@ -120,6 +120,7 @@ pub const fn repeatable(op: &Op) -> bool {
             | MetaOp::Restore
             | MetaOp::DeleteNewest
             | MetaOp::FlipNewestByte
+            | MetaOp::FlipOldestByte
             | MetaOp::TruncateNewest
             | MetaOp::StripNewestOrigin => false,
         },

@@ -59,7 +59,8 @@ fn in_flight(rig: &mut Rig, actor: &mut Actor, n: u8, now: i64) {
         event(&rig.tick(actor, now)),
         Some(&Event::Synced { files: 1 })
     );
-    assert!(staged_size(rig, u64::from(n)) > 10 * SLICE);
+    // The first files took 1 to 3 (`docs/decisions/D431.md`), so commit `n` is transaction n + 2.
+    assert!(staged_size(rig, u64::from(n) + 2) > 10 * SLICE);
     for bytes in [SLICE, SLICE.saturating_mul(2)] {
         assert_eq!(
             event(&rig.tick(actor, now)),
@@ -90,9 +91,9 @@ fn a_file_larger_than_the_ticks_bytes_goes_up_a_slice_a_tick() {
     let (mut rig, mut actor) = caught_up_with(slicing(SLICE));
     commit_big(&rig, 2);
     rig.tick(&mut actor, T0 + 1);
-    let size = staged_size(&rig, 2);
+    let size = staged_size(&rig, 4);
     assert!(size > 10 * SLICE);
-    assert_eq!(newest_replica_file(&rig), Some(1));
+    assert_eq!(newest_replica_file(&rig), Some(3));
     let mut slices = 0;
     let put = loop {
         assert!(
@@ -112,10 +113,10 @@ fn a_file_larger_than_the_ticks_bytes_goes_up_a_slice_a_tick() {
                 );
                 assert_eq!(
                     newest_replica_file(&rig),
-                    Some(1),
+                    Some(3),
                     "nothing is published yet"
                 );
-                assert_eq!(actor.replicated(), Txid::new(1));
+                assert_eq!(actor.replicated(), Txid::new(3));
             }
             Some(Event::Uploaded(Did::Put(info))) => break *info,
             // Maintenance, on its turn.
@@ -125,7 +126,7 @@ fn a_file_larger_than_the_ticks_bytes_goes_up_a_slice_a_tick() {
     };
     assert_eq!(slices, size / SLICE);
     assert_eq!(put.size, size);
-    assert_eq!(actor.replicated(), Txid::new(2));
+    assert_eq!(actor.replicated(), Txid::new(4));
     assert_eq!(sent(&actor), None);
     assert_eq!(open_uploads(&rig), 0);
     assert_eq!(restored(&rig), 2);
@@ -152,7 +153,7 @@ fn a_send_whose_upload_waits_for_its_parts_is_no_slice_and_no_work_to_tick_for()
         }
         assert!(actor.awaits_parts());
         assert_eq!(sent(&actor), Some(2 * SLICE));
-        assert_eq!(newest_replica_file(&rig), Some(1));
+        assert_eq!(newest_replica_file(&rig), Some(3));
     }
     let tick = rig.tick(&mut actor, T0 + 1);
     assert_eq!(event(&tick), Some(&Event::Sending { bytes: 3 * SLICE }));
@@ -181,7 +182,7 @@ fn a_commit_is_staged_by_the_tick_whose_send_waits_for_its_parts() {
     assert_eq!(sent(&actor), Some(2 * SLICE));
     // Room again: both files go up, the one in flight first.
     let seen = rig.settle(&mut actor, T0 + 1);
-    assert_eq!(actor.replicated(), Txid::new(3), "{seen:?}");
+    assert_eq!(actor.replicated(), Txid::new(5), "{seen:?}");
     assert_eq!(restored(&rig), 3);
 }
 
@@ -195,7 +196,7 @@ fn a_file_read_whole_is_published_by_the_tick_after_its_last_part_is_answered() 
         event(&rig.tick(&mut actor, T0 + 1)),
         Some(&Event::Synced { files: 1 })
     );
-    let size = staged_size(&rig, 2);
+    let size = staged_size(&rig, 4);
     // Asked once at the file's end by the tick that read it whole, and once by the next.
     rig.remote
         .flights
@@ -214,7 +215,7 @@ fn a_file_read_whole_is_published_by_the_tick_after_its_last_part_is_answered() 
         matches!(event(&tick), Some(Event::Maintained { .. })),
         "{tick:?}"
     );
-    assert_eq!(newest_replica_file(&rig), Some(1));
+    assert_eq!(newest_replica_file(&rig), Some(3));
     let tick = rig.tick(&mut actor, T0 + 1);
     assert!(
         matches!(event(&tick), Some(Event::Uploaded(Did::Put(info))) if info.size == size),
@@ -231,7 +232,7 @@ fn a_file_read_whole_is_published_by_the_tick_after_its_last_part_is_answered() 
 fn a_file_in_flight_leaves_the_wal_step_a_tick_after_each_share_of_slices() {
     let (mut rig, mut actor) = caught_up_with(slicing(SLICE));
     in_flight(&mut rig, &mut actor, 2, T0 + 1);
-    let size = staged_size(&rig, 2);
+    let size = staged_size(&rig, 4);
     // The helper sent two slices with no commit between them.
     let mut seen = vec![Tick::Stopped(StopCause::Shutdown); 0];
     let before = 2_u64;
@@ -260,7 +261,7 @@ fn a_file_in_flight_leaves_the_wal_step_a_tick_after_each_share_of_slices() {
     }
     assert!(syncs >= 2, "{seen:?}");
     assert_eq!(slices, size / SLICE + 1, "{seen:?}");
-    assert_eq!(newest_replica_file(&rig), Some(2));
+    assert_eq!(newest_replica_file(&rig), Some(4));
     assert_eq!(staged(&rig).len(), syncs.saturating_add(2));
 }
 
@@ -317,7 +318,7 @@ fn a_tick_that_publishes_a_file_and_starts_the_next_is_a_slice() {
         let (mut rig, mut actor) = caught_up_with(cfg());
         rig.commit(2);
         rig.tick(&mut actor, T0 + 1);
-        staged_size(&rig, 2)
+        staged_size(&rig, 4)
     };
     let (mut rig, mut actor) = caught_up_with(slicing(size + 10));
     rig.remote.refuse_uploads.store(true, Ordering::SeqCst);
@@ -366,25 +367,25 @@ fn a_ticks_bytes_are_shared_by_the_files_it_sends() {
         let (mut rig, mut actor) = caught_up_with(cfg());
         rig.commit(2);
         rig.tick(&mut actor, T0 + 1);
-        staged_size(&rig, 2)
+        staged_size(&rig, 4)
     };
     let (mut rig, mut actor) = caught_up_with(slicing(size + 10));
     for n in 2..=3 {
         rig.commit(n);
         rig.tick(&mut actor, T0 + 1);
     }
-    assert_eq!(staged(&rig), [1, 2, 3]);
-    assert_eq!(staged_size(&rig, 3), size);
+    assert_eq!(staged(&rig), [3, 4, 5]);
+    assert_eq!(staged_size(&rig, 5), size);
     let first = rig.tick(&mut actor, T0 + 1);
     assert!(
-        matches!(event(&first), Some(Event::Uploaded(Did::Put(info))) if info.key.range().max().get() == 2),
+        matches!(event(&first), Some(Event::Uploaded(Did::Put(info))) if info.key.range().max().get() == 4),
         "{first:?}"
     );
     assert_eq!(sent(&actor), Some(10));
     assert_eq!(actor.degraded(Task::Upload), None);
     let second = rig.tick(&mut actor, T0 + 1);
     assert!(
-        matches!(event(&second), Some(Event::Uploaded(Did::Put(info))) if info.key.range().max().get() == 3),
+        matches!(event(&second), Some(Event::Uploaded(Did::Put(info))) if info.key.range().max().get() == 5),
         "{second:?}"
     );
 }
@@ -398,14 +399,14 @@ fn a_drain_finishes_the_file_in_flight() {
     let seen = rig.follow(&mut actor, T0 + 10, 40);
     assert_eq!(
         seen.last(),
-        Some(&Tick::Drained { txid: Txid::new(2) }),
+        Some(&Tick::Drained { txid: Txid::new(4) }),
         "{seen:?}"
     );
     let slices = seen
         .iter()
         .filter(|t| matches!(event(t), Some(Event::Sending { .. })));
     assert!(slices.count() >= 1, "{seen:?}");
-    assert_eq!(newest_replica_file(&rig), Some(2));
+    assert_eq!(newest_replica_file(&rig), Some(4));
     assert_eq!(open_uploads(&rig), 0);
 }
 
@@ -425,7 +426,7 @@ fn a_drain_past_its_deadline_aborts_the_file_in_flight() {
     );
     assert_eq!(sent(&actor), None);
     assert_eq!(open_uploads(&rig), 0, "aborted, not left open");
-    assert_eq!(newest_replica_file(&rig), Some(1));
+    assert_eq!(newest_replica_file(&rig), Some(3));
 }
 
 /// A stop runs no tick after it, so the file in flight is dropped where it is: what it wrote
@@ -450,7 +451,7 @@ fn a_stop_drops_the_file_in_flight_and_the_next_start_clears_what_it_left() {
         Some(&Event::Sending { bytes: SLICE })
     );
     rig.settle(&mut next, T0 + 3);
-    assert_eq!(newest_replica_file(&rig), Some(2));
+    assert_eq!(newest_replica_file(&rig), Some(4));
     assert_eq!(restored(&rig), 2);
 }
 
@@ -481,7 +482,7 @@ fn a_rebuild_drops_the_file_in_flight() {
         Some(&Event::Sending { bytes: SLICE })
     );
     rig.settle(&mut actor, until);
-    assert_eq!(newest_replica_file(&rig), Some(2));
+    assert_eq!(newest_replica_file(&rig), Some(4));
 }
 
 /// A staged file found bad part-way through its send: the upload is aborted on the slice that
@@ -491,7 +492,7 @@ fn a_rebuild_drops_the_file_in_flight() {
 fn a_staged_file_that_goes_bad_under_its_send_is_aborted_then_replaced() {
     let (mut rig, mut actor) = caught_up_with(slicing(SLICE));
     in_flight(&mut rig, &mut actor, 2, T0 + 1);
-    tear(&rig, 2, flipped);
+    tear(&rig, 4, flipped);
     let mut now = T0 + 1;
     let mut seen = Vec::new();
     let resnapshot = loop {
@@ -510,9 +511,9 @@ fn a_staged_file_that_goes_bad_under_its_send_is_aborted_then_replaced() {
         assert!(seen.len() < 200, "{seen:?}");
     };
     assert_eq!(resnapshot, SnapshotCause::NewestStagedFileUnreadable);
-    assert_eq!(newest_replica_file(&rig), Some(1));
+    assert_eq!(newest_replica_file(&rig), Some(3));
     rig.settle(&mut actor, now);
-    assert_eq!(newest_replica_file(&rig), Some(2));
+    assert_eq!(newest_replica_file(&rig), Some(4));
     assert_eq!(open_uploads(&rig), 0);
     assert_eq!(restored(&rig), 2);
 }
@@ -541,7 +542,7 @@ fn a_store_fault_during_a_send_retries_the_file_from_its_first_byte() {
     assert_eq!(
         rig.remote.reads_of(&FileKey::new(
             Level::ZERO,
-            TxidRange::single(Txid::new(2).unwrap())
+            TxidRange::single(Txid::new(4).unwrap())
         )),
         0
     );
@@ -595,7 +596,7 @@ fn maintenance_takes_its_turn_between_the_slices_of_a_file() {
             .all(|pair| pair[1] - pair[0] <= share + 1),
         "{file_slices:?} in {seen:?}"
     );
-    assert_eq!(newest_replica_file(&rig), Some(6));
+    assert_eq!(newest_replica_file(&rig), Some(8));
 }
 
 /// Another writer's level-0 file at the id of a file in flight is not this engine's, though it
@@ -622,7 +623,7 @@ fn another_writers_file_at_the_id_in_flight_is_not_compacted(whole: bool) {
         event(&rig.tick(&mut actor, now)),
         Some(&Event::Synced { files: 1 })
     );
-    let theirs = super::second_writer::put_foreign(&rig, 7);
+    let theirs = super::second_writer::put_foreign(&rig, 9);
     if whole {
         actor.engine.maintain.remembered.owe_full();
     }
@@ -632,7 +633,7 @@ fn another_writers_file_at_the_id_in_flight_is_not_compacted(whole: bool) {
             .filter(|level| *level != Level::ZERO)
             .flat_map(|level| Rig::files(&rig.remote, level))
             .map(|info| info.key)
-            .filter(|key| key.range().max().get() >= 7)
+            .filter(|key| key.range().max().get() >= 9)
             .collect()
     };
     // A whole listing reads levels 0 to 3 and the snapshots; the boot alone lists the empty
@@ -674,7 +675,7 @@ fn another_writers_file_at_the_id_in_flight_is_not_compacted(whole: bool) {
     let mut next = Actor::new(slicing(8));
     let seen = rig.follow(&mut next, now + 1000, 400);
     no_stop(&seen);
-    assert_eq!(newest_replica_file(&rig), Some(7));
+    assert_eq!(newest_replica_file(&rig), Some(9));
     assert_eq!(restored(&rig), 7);
 }
 

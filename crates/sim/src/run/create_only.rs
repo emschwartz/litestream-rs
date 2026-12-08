@@ -12,9 +12,10 @@
 //!
 //! It also keeps, for every request held to land late, what the runner saw when it was sent:
 //! the process, its report, and the replica's files. A late compaction output is judged against
-//! those files, the replica its process planned from. A dead process's late level-0 upload that
-//! lands after a boot without staged copies excuses the running process's stop for another
-//! writer (`docs/decisions/D399.md`).
+//! those files, the replica its process planned from. A dead process's late level-0 upload
+//! excuses no stop for another writer: no level-0 id a put may still land at is taken again with
+//! a single-id file (the bridge, `docs/decisions/D425.md` and `docs/decisions/D431.md`), so the
+//! excuse `docs/decisions/D399.md` made is gone.
 
 use lsr_core::{DegradedCause, FileInfo, FileKey, Level, StopCause, Task, WriteMode};
 
@@ -27,8 +28,6 @@ use crate::store::RecorderEvent;
 pub(super) struct LateSent {
     /// Whether the process that sent it had reported the upload task degraded.
     reported: bool,
-    /// The process that sent it ([`Runner::processes`]).
-    process: u32,
     /// The replica recorder's length then.
     events: usize,
     /// The files the replica held then: what the process planned from.
@@ -113,25 +112,10 @@ impl Runner {
         }
         let sent = LateSent {
             reported: self.actor.degraded(Task::Upload).is_some(),
-            process: self.processes,
             events: self.w.remote_recorder.events().len(),
             files: self.w.remote_raw.stored(),
         };
         self.late_sent.resize(late, sent);
-    }
-
-    /// Whether a level-0 file a late request from an earlier process put still differs from
-    /// this process's staged copy, where a process after the sender booted without staged
-    /// copies of what earlier processes put (`Runner::staging_lost_at`): this one, or one
-    /// whose staging this one booted from. Its stop for another writer is then right: no
-    /// listing or read tells a dead process's request from another writer's file, and `lsr`
-    /// refuses to guess (Go would overwrite it). Both facts are the engine's own: a boot
-    /// cause, and the bytes it staged.
-    pub(super) fn late_from_earlier_stands(&self) -> bool {
-        self.late_from_earlier.iter().any(|key| {
-            self.w.staged_level_zero().contains(key)
-                && self.w.staging_departs_from_remote(*key).unwrap_or(false)
-        })
     }
 
     /// Delivers the late request at `at` and judges what it replaced by what the process that
@@ -146,15 +130,6 @@ impl Runner {
         let events = self.w.remote_recorder.events();
         self.w.taint.landed_late(from..events.len());
         if let Some(sent) = sent {
-            let lost_since = self.staging_lost_at.is_some_and(|lost| lost > sent.process);
-            if lost_since && self.actor.booted() {
-                let landed = events.get(from..).unwrap_or_default();
-                self.late_from_earlier
-                    .extend(landed.iter().filter_map(|event| match event {
-                        RecorderEvent::Put { key, .. } if key.level() == Level::ZERO => Some(*key),
-                        RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
-                    }));
-            }
             self.late_landed.push((from..events.len(), sent));
         }
         self.unguarded_seen = events.len();

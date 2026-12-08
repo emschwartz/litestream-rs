@@ -398,9 +398,6 @@ impl Start {
                 if !*burn {
                     return Ok(start);
                 }
-                // A bridge needs an id before it to follow: an empty replica has no put
-                // in doubt (its first file is `1-1`, as Go's is).
-                crate::invariant!(after.is_some(), BugSite::Encode);
                 let txid = start
                     .txid
                     .next()

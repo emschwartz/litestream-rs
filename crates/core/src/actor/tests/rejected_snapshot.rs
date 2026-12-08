@@ -295,7 +295,7 @@ fn a_clock_stepped_back_across_a_restart_stamps_nothing_earlier() {
         .into_iter()
         .max_by_key(|info| info.key.range().max())
         .unwrap();
-    assert_eq!(newest_l0.key.range().max().get(), 2);
+    assert_eq!(newest_l0.key.range().max().get(), 4);
     assert!(
         created(&newest_l0) >= created(&first),
         "the new engine stamped transaction 2 before the snapshot of transaction 1"
@@ -322,6 +322,6 @@ fn a_clock_stepped_back_across_a_restart_stamps_nothing_earlier() {
     let [second] = Rig::files(&rig.remote, Level::SNAPSHOT)[..] else {
         panic!("one snapshot after retention");
     };
-    assert_eq!(second.key.range().max().get(), 2);
+    assert_eq!(second.key.range().max().get(), 4);
     assert!(created(&second) > created(&first));
 }

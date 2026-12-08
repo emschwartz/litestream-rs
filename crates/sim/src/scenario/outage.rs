@@ -8,7 +8,7 @@
 
 use lsr_core::{CheckpointMode, Denied, Event, SnapshotCause, StopCause, StoreError, StoreOp};
 
-use super::{EventMatch, Expect, SETTLE, Scenario, build, commit, ticks};
+use super::{EventMatch, Expect, FIRST, SETTLE, Scenario, build, commit, ticks};
 use crate::generate::{Hold, MetaOp, Op, RemoteOp, Target, WalOp};
 use crate::run::{RunReport, Seen};
 use crate::store::FaultShape;
@@ -75,7 +75,7 @@ fn store_down() -> Vec<Op> {
 
 fn restarted_while_down() -> Vec<Op> {
     let mut ops = vec![commit(3, false)];
-    ops.extend(ticks(4));
+    ops.extend(ticks(FIRST));
     ops.extend(store_down());
     ops.extend([commit(2, false), Op::Tick, commit(2, false), Op::Tick]);
     ops.push(Op::Restart);
@@ -252,7 +252,7 @@ fn wal_damaged_as_the_store_returns(
 #[must_use]
 pub fn store_down_and_the_course_truncates() -> Scenario {
     let mut ops = vec![commit(3, false)];
-    ops.extend(ticks(4));
+    ops.extend(ticks(FIRST));
     ops.extend(store_down());
     ops.extend([commit(2, false), Op::Tick, commit(2, false), Op::Tick]);
     ops.push(Op::Restart);
@@ -321,9 +321,9 @@ pub fn store_returns_with_another_writers_file() -> Scenario {
 
 fn restarted_while_down_past_two_files() -> Vec<Op> {
     let mut ops = vec![commit(3, false)];
-    ops.extend(ticks(4));
+    ops.extend(ticks(FIRST));
     ops.extend([commit(2, false), Op::Tick, Op::Tick]);
-    ops.extend(restarted_while_down().into_iter().skip(5));
+    ops.extend(restarted_while_down().into_iter().skip(1 + FIRST));
     ops
 }
 
@@ -387,7 +387,7 @@ pub fn store_returns_refusing() -> Scenario {
 #[must_use]
 pub fn store_returns_unreadable_after_staging_fell_behind() -> Scenario {
     let mut ops = vec![commit(3, false)];
-    ops.extend(ticks(4));
+    ops.extend(ticks(FIRST));
     ops.extend([commit(2, false), Op::Tick, Op::Tick]);
     ops.push(Op::StagingDamage(MetaOp::DeleteNewest));
     ops.extend(store_down());

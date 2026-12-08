@@ -9,8 +9,8 @@ fn go_like_actor() -> Actor {
     Actor::new(go_like())
 }
 
-/// A replica caught up through transaction 3 by an engine whose staging
-/// still holds 3; returns the rig.
+/// A replica caught up through commit 3 (transaction 5, after the first
+/// files' bridge and cap) by an engine whose staging still holds 5; returns the rig.
 fn three() -> Rig {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
@@ -44,11 +44,11 @@ fn a_wiped_staging_in_the_same_wal_generation_continues() {
     no_stop(&rig.settle(&mut actor, T0 + 2));
     assert_eq!(
         ranges(&rig.remote),
-        vec![(1, 1), (2, 2), (3, 3), (4, 5), (6, 6)]
+        vec![(1, 2), (3, 3), (4, 4), (5, 5), (6, 7), (8, 8)]
     );
-    assert_eq!(snapshots(&rig), vec![1], "no copy of the whole database");
+    assert_eq!(snapshots(&rig), vec![2], "no copy of the whole database");
     // The bridge's ids are the engine's own before it is staged (`docs/decisions/D425.md`).
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(5)));
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(7)));
     assert_eq!(super::restored(&rig), 3);
 }
 
@@ -67,7 +67,7 @@ fn a_wiped_staging_with_commits_the_replica_lacks_continues_on_the_wals_word() {
     assert_eq!(booted(&boot), Some(None), "{boot:?}");
     assert_eq!(actor.refused_through(), None);
     no_stop(&rig.settle(&mut actor, T0 + 2));
-    assert_eq!(snapshots(&rig), vec![1], "no copy of the whole database");
+    assert_eq!(snapshots(&rig), vec![2], "no copy of the whole database");
     assert_eq!(super::restored(&rig), 4);
 }
 
@@ -87,9 +87,9 @@ fn a_wal_restart_before_an_incremental_bridge_bridges_with_a_whole_copy() {
     no_stop(&rig.settle(&mut actor, T0 + 2));
     assert_eq!(
         ranges(&rig.remote),
-        vec![(1, 1), (2, 2), (3, 3), (4, 5), (6, 6)]
+        vec![(1, 2), (3, 3), (4, 4), (5, 5), (6, 7), (8, 8)]
     );
-    assert_eq!(snapshots(&rig), vec![1, 5]);
+    assert_eq!(snapshots(&rig), vec![2, 7]);
     assert_eq!(super::restored(&rig), 4);
 }
 
@@ -107,22 +107,9 @@ fn staging_behind_a_replica_the_wal_vouches_for_continues() {
     assert!(!keys.is_empty());
     block_on(rig.staging.inner.delete(&keys)).unwrap();
     if Rig::files(&rig.staging, Level::ZERO).is_empty() {
-        let one = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
-        let bytes = block_on(rig.remote.inner.read(&one, 0, ReadLen::CHUNK));
-        if let Ok(bytes) = bytes {
-            block_on(async {
-                let mut up = rig
-                    .staging
-                    .inner
-                    .begin_upload(&one, ts(T0), WriteMode::Replace)
-                    .await
-                    .unwrap();
-                up.write(&bytes).await.unwrap();
-                up.commit().await.unwrap()
-            });
-        }
+        copy_first_files(&rig.remote.inner, &rig.staging.inner);
     }
-    assert_eq!(staged(&rig), vec![1], "staging is behind, not empty");
+    assert_eq!(staged(&rig), vec![2, 3], "staging is behind, not empty");
     let mut actor = go_like_actor();
     let boot = rig.tick(&mut actor, T0 + 2);
     assert_eq!(booted(&boot), Some(None), "{boot:?}");
@@ -136,7 +123,7 @@ fn staging_behind_a_replica_the_wal_vouches_for_continues() {
 #[test]
 fn a_foreign_file_put_while_the_engine_was_down_stops_the_boot() {
     let mut rig = three();
-    super::second_writer::put_foreign(&rig, 4);
+    super::second_writer::put_foreign(&rig, 6);
     let before = Rig::files(&rig.remote, Level::ZERO).len();
     let mut actor = go_like_actor();
     let seen = rig.follow(&mut actor, T0 + 2, 20);
@@ -145,7 +132,7 @@ fn a_foreign_file_put_while_the_engine_was_down_stops_the_boot() {
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
-    assert_eq!(actor.refused_through(), Some(tx(4)));
+    assert_eq!(actor.refused_through(), Some(tx(6)));
     assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), before);
 }
 
@@ -158,17 +145,7 @@ fn a_foreign_file_put_while_the_engine_was_down_stops_the_boot() {
 fn a_vm_restore_stops_until_a_takeover_covers_the_replica() {
     let mut rig = three();
     let old_staging = Counting::default();
-    let one = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
-    let bytes = block_on(rig.remote.inner.read(&one, 0, ReadLen::CHUNK)).unwrap();
-    block_on(async {
-        let mut up = old_staging
-            .inner
-            .begin_upload(&one, ts(T0), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(&bytes).await.unwrap();
-        up.commit().await.unwrap()
-    });
+    copy_first_files(&rig.remote.inner, &old_staging.inner);
     rig.staging = old_staging;
     rig.wal.force_restart();
     rig.commit(7);
@@ -200,16 +177,16 @@ fn a_takeover_does_not_cover_a_foreign_file_above_it() {
     rig.staging = Counting::default();
     rig.wal.force_restart();
     rig.commit(7);
-    super::second_writer::put_foreign(&rig, 4);
+    super::second_writer::put_foreign(&rig, 6);
     let mut actor = go_like_actor();
-    actor.remember_takeover(TakeoverRecord::through(tx(3)));
+    actor.remember_takeover(TakeoverRecord::through(tx(5)));
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
         seen.last(),
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
-    assert_eq!(actor.refused_through(), Some(tx(4)));
+    assert_eq!(actor.refused_through(), Some(tx(6)));
 }
 
 /// The Go-compatible opt-out checks nothing: the boot snapshots above the
@@ -217,7 +194,7 @@ fn a_takeover_does_not_cover_a_foreign_file_above_it() {
 #[test]
 fn continuing_past_another_writer_skips_the_gate() {
     let mut rig = three();
-    super::second_writer::put_foreign(&rig, 4);
+    super::second_writer::put_foreign(&rig, 6);
     let mut config = go_like();
     config.responses.other_writer = crate::OtherWriter::ContinueAndInterleaveHistories;
     let mut actor = Actor::new(config);
@@ -240,7 +217,7 @@ fn continuing_past_another_writer_skips_the_gate() {
 #[test]
 fn a_crash_between_the_engines_own_drop_and_its_snapshot_is_not_a_refusal() {
     let mut rig = three();
-    super::tear(&rig, 3, super::flipped);
+    super::tear(&rig, 5, super::flipped);
     let mut actor = go_like_actor();
     // Tick until the boot that drops them, and no further: the process dies
     // there, before the snapshot that replaces them is staged.
@@ -267,8 +244,8 @@ fn a_crash_between_the_engines_own_drop_and_its_snapshot_is_not_a_refusal() {
         ),
         "{seen:?}"
     );
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(3)));
-    assert!(staged(&rig).iter().all(|n| *n < 3), "{:?}", staged(&rig));
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(5)));
+    assert!(staged(&rig).iter().all(|n| *n < 5), "{:?}", staged(&rig));
     rig.wal.force_restart();
     rig.commit(7);
     let mut next = go_like_actor();
@@ -286,7 +263,7 @@ fn a_crash_between_the_engines_own_drop_and_its_snapshot_is_not_a_refusal() {
 #[test]
 fn a_takeover_the_driver_cannot_write_keeps_the_staged_files_and_waits() {
     let mut rig = three();
-    super::tear(&rig, 3, super::flipped);
+    super::tear(&rig, 5, super::flipped);
     let before = staged(&rig);
     let mut actor = go_like_actor();
     let mut now = T0 + 2;
@@ -366,10 +343,10 @@ fn own_upload_unconfirmed_then_dropped_under(config: ActorConfig) -> (Rig, Actor
     assert!(mismatched, "the put of 4 reported another checksum");
     let remote = Rig::files(&rig.remote, Level::ZERO);
     assert!(
-        remote.iter().any(|f| f.key.range().max() == tx(4)),
+        remote.iter().any(|f| f.key.range().max() == tx(6)),
         "{remote:?}"
     );
-    super::tear(&rig, 4, super::flipped);
+    super::tear(&rig, 6, super::flipped);
     (rig, actor, now)
 }
 
@@ -395,7 +372,7 @@ fn a_listing_after_a_running_drop_takes_the_vouched_upload_as_its_own() {
     );
     // The put of 4 was in doubt, so the snapshot took 4 and 5 and the record reaches both
     // (`docs/decisions/D425.md`).
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(5)));
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(7)));
     assert_eq!(super::restored(&rig), 4);
 }
 
@@ -431,7 +408,7 @@ fn a_snapshot_on_an_id_a_running_drop_vouched_for_gives_way_to_the_replicas_copy
 fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_snapshot() {
     let day: i64 = 86_400_000;
     let (mut rig, mut actor, mut now) = own_upload_unconfirmed_then_dropped_under(super::go_like());
-    let four = FileKey::staged(tx(4));
+    let four = FileKey::staged(tx(6));
     // The fixture's own failed delete is spent first.
     drop(block_on(rig.remote.inner.delete(&[four])));
     block_on(rig.remote.inner.delete(&[four])).unwrap();
@@ -457,7 +434,7 @@ fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_s
         }
     }
     assert!(short, "the put of 4 and 5 was acknowledged short");
-    let bridge = FileKey::new(Level::ZERO, TxidRange::new(tx(4), tx(5)).unwrap());
+    let bridge = FileKey::new(Level::ZERO, TxidRange::new(tx(6), tx(7)).unwrap());
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let mut bytes = block_on(rig.remote.inner.read(&bridge, 0, all)).unwrap();
     bytes.pop();
@@ -484,8 +461,8 @@ fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_s
     );
     for target in [
         RestoreTarget::Latest,
-        RestoreTarget::Txid(tx(5)),
-        RestoreTarget::Txid(tx(6)),
+        RestoreTarget::Txid(tx(7)),
+        RestoreTarget::Txid(tx(8)),
         RestoreTarget::AsOf(ts(now + 1)),
     ] {
         let refused = get(&rig, target);
@@ -494,11 +471,11 @@ fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_s
             "{target:?}: {refused:?}"
         );
     }
-    assert_eq!(get(&rig, RestoreTarget::Txid(tx(3))).unwrap(), 3);
+    assert_eq!(get(&rig, RestoreTarget::Txid(tx(5))).unwrap(), 3);
     rig.commit(5);
     rig.follow(&mut actor, T0 + day + 1, 40);
     assert_eq!(get(&rig, RestoreTarget::Latest).unwrap(), 5);
-    get(&rig, RestoreTarget::Txid(tx(4))).unwrap_err();
+    get(&rig, RestoreTarget::Txid(tx(6))).unwrap_err();
 }
 
 /// The drop leaves nothing to upload, and the staging write of the
@@ -523,7 +500,7 @@ fn maintenance_after_a_running_drop_waits_for_the_listing_that_confirms_its_uplo
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
         "{seen:?}"
     );
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(5)));
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(7)));
     assert_eq!(super::restored(&rig), 4);
 }
 
@@ -535,7 +512,7 @@ fn maintenance_after_a_running_drop_waits_for_the_listing_that_confirms_its_uplo
 #[test]
 fn maintenance_before_the_snapshot_takes_an_id_a_running_drop_vouched_for_as_its_own() {
     let (mut rig, mut actor, now) = own_upload_unconfirmed_then_dropped_under(super::go_like());
-    let four = FileKey::staged(tx(4));
+    let four = FileKey::staged(tx(6));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let mut bytes = block_on(rig.remote.inner.read(&four, 0, all)).unwrap();
     bytes.pop();
@@ -611,14 +588,14 @@ fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
             }
         }
     }
-    assert_eq!(actor.staged(), Some(tx(6)));
-    assert_eq!(actor.engine.reach.own_reach(), Some(tx(3)));
+    assert_eq!(actor.staged(), Some(tx(8)));
+    assert_eq!(actor.engine.reach.own_reach(), Some(tx(5)));
     let staged: Vec<FileKey> = Rig::files(&rig.staging, Level::ZERO)
         .iter()
         .map(|f| f.key)
         .collect();
     block_on(rig.staging.inner.delete(&staged)).unwrap();
-    super::second_writer::put_foreign(&rig, 5);
+    super::second_writer::put_foreign(&rig, 7);
     let seen = rig.follow(&mut actor, now, 400);
     let stop = seen
         .iter()
@@ -675,10 +652,10 @@ fn a_running_drop_vouches_for_no_id_whose_put_failed_before_its_commit() {
         )
     });
     assert!(refused, "the begin of 4 was refused");
-    assert_eq!(actor.staged(), Some(tx(4)));
-    assert_eq!(actor.replicated(), Some(tx(3)));
-    super::tear(&rig, 4, super::flipped);
-    super::second_writer::put_foreign(&rig, 4);
+    assert_eq!(actor.staged(), Some(tx(6)));
+    assert_eq!(actor.replicated(), Some(tx(5)));
+    super::tear(&rig, 6, super::flipped);
+    super::second_writer::put_foreign(&rig, 6);
     let seen = rig.follow(&mut actor, now, 400);
     assert!(
         seen.iter()
@@ -736,8 +713,8 @@ fn uploads_resume_with_a_snapshot_after_a_rollback_took_confirmed_ids() {
             break;
         }
     }
-    roll_back_to_before(&rig, tx(3));
-    roll_back_to_before(&rig, tx(2));
+    roll_back_to_before(&rig, tx(5));
+    roll_back_to_before(&rig, tx(4));
     let seen = rig.follow(&mut actor, now, 200);
     let regressed = seen.iter().any(|tick| {
         matches!(
@@ -794,7 +771,7 @@ fn a_new_meta_directory_over_the_replicas_own_state_snapshots_above_it() {
     let boot = rig.tick(&mut actor, T0 + 2);
     // The boot said it checks first, in the one tick that ran the check and decided: a tick of
     // its own for the announcement would list the replica twice for one decision.
-    assert_eq!(rig.announced, [tx(3)]);
+    assert_eq!(rig.announced, [tx(5)]);
     assert!(actor.boot_judged());
     assert_eq!(
         booted(&boot),
@@ -823,7 +800,7 @@ fn a_new_meta_directory_over_a_different_database_stops() {
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
-    assert_eq!(actor.refused_through(), Some(tx(3)));
+    assert_eq!(actor.refused_through(), Some(tx(5)));
 }
 
 /// The same pages but one more of them: the database grew past the replica's state, so it is
@@ -860,15 +837,13 @@ fn a_new_meta_directory_reads_the_local_state_through_the_wal() {
     assert_eq!(super::restored(&rig), 3);
 }
 
-/// Staging holds a backup with transaction 1 only, put back while the database stayed: the meta
+/// Staging holds a backup with the first files only (the bridge and its cap), put back while the database stayed: the meta
 /// directory is not new, so the boot does not ask whether the database is the replica's state,
 /// and the gate's own rule stops it even though every page is equal.
 #[test]
 fn an_old_staging_backup_over_the_replicas_own_state_still_stops() {
     let mut rig = redeployed_with_a_new_meta_directory();
-    let one = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
-    let bytes = block_on(rig.remote.inner.read(&one, 0, ReadLen::CHUNK)).unwrap();
-    put_level_zero(&rig.staging.inner, one, &bytes);
+    copy_first_files(&rig.remote.inner, &rig.staging.inner);
     let mut actor = go_like_actor();
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
@@ -884,7 +859,7 @@ fn an_old_staging_backup_over_the_replicas_own_state_still_stops() {
 fn a_held_takeover_short_of_the_replica_still_stops_over_its_own_state() {
     let mut rig = redeployed_with_a_new_meta_directory();
     let mut actor = go_like_actor();
-    actor.remember_takeover(TakeoverRecord::through(tx(2)));
+    actor.remember_takeover(TakeoverRecord::through(tx(4)));
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
         seen.last(),
@@ -927,6 +902,16 @@ fn a_wal_that_moves_under_the_check_retries_the_boot() {
         "{seen:?}"
     );
     assert_eq!(super::restored(&rig), 3);
+}
+
+/// Copies the replica's first files, the bridge over 1 and 2 and its cap at 3
+/// (`docs/decisions/D431.md`), from `from` to `to`.
+pub(super) fn copy_first_files(from: &MemStore, to: &MemStore) {
+    for (min, max) in [(1, 2), (3, 3)] {
+        let key = FileKey::new(Level::ZERO, TxidRange::new(tx(min), tx(max)).unwrap());
+        let bytes = block_on(from.read(&key, 0, ReadLen::CHUNK)).unwrap();
+        put_level_zero(to, key, &bytes);
+    }
 }
 
 fn put_level_zero(store: &MemStore, key: FileKey, bytes: &[u8]) {
@@ -991,7 +976,7 @@ fn a_new_meta_directory_with_no_wal_over_a_different_database_stops() {
 #[test]
 fn a_takeover_record_is_spent_once_a_snapshot_above_it_is_confirmed() {
     let mut rig = redeployed_with_a_new_meta_directory();
-    let record = TakeoverRecord::through(tx(3));
+    let record = TakeoverRecord::through(tx(5));
     let mut actor = go_like_actor();
     actor.remember_takeover(record);
     for _ in 0..2 {
@@ -1015,7 +1000,7 @@ fn a_takeover_record_is_spent_once_a_snapshot_above_it_is_confirmed() {
         Rig::files(&rig.remote, Level::ZERO)
             .last()
             .map(|f| f.key.range().max()),
-        Some(tx(3))
+        Some(tx(5))
     );
     assert_eq!(
         actor.takeover_spent(),
@@ -1026,10 +1011,10 @@ fn a_takeover_record_is_spent_once_a_snapshot_above_it_is_confirmed() {
     assert!(
         Rig::files(&rig.remote, Level::ZERO)
             .last()
-            .is_some_and(|f| f.key.range().max() > tx(3))
+            .is_some_and(|f| f.key.range().max() > tx(5))
     );
     // The snapshot took two ids, so the record it asked for reaches both (`docs/decisions/D425.md`).
-    let bridged = TakeoverRecord::through(tx(5));
+    let bridged = TakeoverRecord::through(tx(7));
     assert_eq!(actor.takeover_spent(), Some(bridged));
     actor.forget_takeover(bridged);
     assert_eq!(actor.takeover_spent(), None);
@@ -1041,7 +1026,11 @@ fn a_takeover_record_is_spent_once_a_snapshot_above_it_is_confirmed() {
 #[test]
 fn a_power_loss_boot_over_puts_the_record_covers_does_not_stop() {
     let (mut rig, mut actor) = caught_up();
-    let record = TakeoverRecord::through(tx(3));
+    // The first start's record, through the bridge, is spent by the cap above it.
+    let first = TakeoverRecord::through(tx(2));
+    assert_eq!(actor.takeover_spent(), Some(first));
+    actor.forget_takeover(first);
+    let record = TakeoverRecord::through(tx(5));
     actor.remember_takeover(record);
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
@@ -1067,9 +1056,9 @@ fn a_power_loss_boot_over_puts_the_record_covers_does_not_stop() {
     assert_eq!(next.refused_through(), None);
 }
 
-/// The replica refuses every begin, so 4, 5 and 6 stay staged and no put past 3 reaches its
-/// commit. The takeover record the drop of 4 asks for reaches 3 and no further, so another
-/// writer's file at 5 stops the next boot.
+/// The replica refuses every begin, so 6, 7 and 8 stay staged and no put past 5 reaches its
+/// commit. The takeover record the drop of 6 asks for reaches 5 and no further, so another
+/// writer's file at 7 stops the next boot.
 #[test]
 fn a_takeover_before_a_running_drop_reaches_no_further_than_the_puts_it_sent() {
     let (mut rig, mut actor) = caught_up();
@@ -1088,8 +1077,8 @@ fn a_takeover_before_a_running_drop_reaches_no_further_than_the_puts_it_sent() {
         rig.commit(n);
         rig.settle(&mut actor, T0 + 2);
     }
-    assert!(staged(&rig).ends_with(&[4, 5, 6]), "{:?}", staged(&rig));
-    super::tear(&rig, 4, super::flipped);
+    assert!(staged(&rig).ends_with(&[6, 7, 8]), "{:?}", staged(&rig));
+    super::tear(&rig, 6, super::flipped);
     let seen = rig.follow(&mut actor, T0 + 2, 40);
     let dropped = seen.iter().any(|tick| {
         matches!(
@@ -1098,8 +1087,8 @@ fn a_takeover_before_a_running_drop_reaches_no_further_than_the_puts_it_sent() {
         )
     });
     assert!(dropped, "{seen:?}");
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(3)));
-    let probe = FileKey::new(Level::ZERO, TxidRange::single(tx(99)));
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(5)));
+    let probe = FileKey::new(Level::ZERO, TxidRange::single(tx(101)));
     let begin = || {
         block_on(
             rig.remote
@@ -1109,7 +1098,7 @@ fn a_takeover_before_a_running_drop_reaches_no_further_than_the_puts_it_sent() {
     };
     let open = std::iter::repeat_with(begin).find_map(Result::ok).unwrap();
     block_on(open.abort()).unwrap();
-    super::second_writer::put_foreign(&rig, 5);
+    super::second_writer::put_foreign(&rig, 7);
     let mut next = go_like_actor();
     next.remember_takeover(rig.takeover.unwrap());
     let seen = rig.follow(&mut next, T0 + 3, 20);
@@ -1118,7 +1107,7 @@ fn a_takeover_before_a_running_drop_reaches_no_further_than_the_puts_it_sent() {
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
-    assert_eq!(next.refused_through(), Some(tx(5)));
+    assert_eq!(next.refused_through(), Some(tx(7)));
 }
 
 /// The identity check restores the replica's state once per boot: a replica that does not plan
@@ -1128,7 +1117,7 @@ fn a_takeover_before_a_running_drop_reaches_no_further_than_the_puts_it_sent() {
 #[test]
 fn a_new_meta_directory_over_a_replica_that_does_not_plan_lists_it_once_for_the_check() {
     let mut rig = redeployed_with_a_new_meta_directory();
-    let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(tx(2)));
+    let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(tx(4)));
     block_on(rig.remote.inner.delete(&[key])).unwrap();
     let mut actor = go_like_actor();
     let lists = rig.remote.lists();
@@ -1296,7 +1285,7 @@ fn the_identity_check_restores_the_replica_a_slice_a_tick() {
     let mut actor = slicing_actor();
     let (slices, boot) = check_slices(&mut rig, &mut actor, 500);
     assert!(slices >= 2, "{slices} slices");
-    assert_eq!(rig.announced, [tx(3)]);
+    assert_eq!(rig.announced, [tx(5)]);
     assert!(!actor.checking_identity() && actor.boot_judged());
     assert_eq!(
         booted(&boot),
@@ -1320,7 +1309,7 @@ fn a_replica_that_moves_under_a_sliced_identity_check_stops_the_boot() {
     for n in 2..=4 {
         commit_and_settle(&mut other, &mut writer, n, T0 + 1);
     }
-    let four = FileKey::new(Level::ZERO, TxidRange::single(tx(4)));
+    let four = FileKey::new(Level::ZERO, TxidRange::single(tx(6)));
     let bytes = block_on(other.remote.inner.read(&four, 0, ReadLen::CHUNK)).unwrap();
     let mut rig = redeployed_with_a_new_meta_directory();
     let mut actor = slicing_actor();
@@ -1348,16 +1337,16 @@ fn a_replica_that_moves_under_a_sliced_identity_check_stops_the_boot() {
 #[test]
 fn a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_lost() {
     let mut rig = three();
-    let key = FileKey::new(Level::ZERO, TxidRange::single(tx(3)));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(tx(5)));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let stored = block_on(rig.remote.inner.read(&key, 0, all)).unwrap();
     let mut short = stored.clone();
     short.truncate(stored.len() / 2);
-    super::witness::put_l0(&rig.remote.inner, 3, &short);
+    super::witness::put_l0(&rig.remote.inner, 5, &short);
     let mut actor = go_like_actor();
     let boot = rig.tick(&mut actor, T0 + 2);
     assert_eq!(booted(&boot), Some(None), "{boot:?}");
-    super::witness::put_l0(&rig.remote.inner, 3, &stored);
+    super::witness::put_l0(&rig.remote.inner, 5, &stored);
     let wiped: Vec<FileKey> = Rig::files(&rig.staging, Level::ZERO)
         .iter()
         .map(|f| f.key)
@@ -1366,10 +1355,10 @@ fn a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_los
     rig.commit(4);
     let seen = rig.follow(&mut actor, T0 + 2, 60);
     no_stop(&seen);
-    // A put of 3 may still be in flight, so the snapshot takes 3 and 4 as a bridge, the record
-    // reaching both, and a cap follows at 5 (`docs/decisions/D425.md`).
-    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(4)));
-    // The replica's 3 is never written over: no put names its key.
+    // A put of 5 may still be in flight, so the snapshot takes 5 and 6 as a bridge, the record
+    // reaching both, and a cap follows at 7 (`docs/decisions/D425.md`).
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(6)));
+    // The replica's 5 is never written over: no put names its key.
     let puts: Vec<FileKey> = seen
         .iter()
         .filter_map(|tick| match event(tick) {
@@ -1378,6 +1367,6 @@ fn a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_los
         })
         .collect();
     assert!(!puts.contains(&key), "{seen:?}");
-    assert!(puts.contains(&FileKey::staged(tx(5))), "{seen:?}");
+    assert!(puts.contains(&FileKey::staged(tx(7))), "{seen:?}");
     assert_eq!(super::restored(&rig), 4);
 }

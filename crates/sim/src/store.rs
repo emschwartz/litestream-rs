@@ -1939,11 +1939,17 @@ impl<S: ObjectStore> TapUpload<S> {
                 s.multi_sent.insert((key, digest), begun_seq);
             }
             // A put answered with a failure other than a refusal may still land, any time: a later
-            // put of the key with other pages races it, and either may be what the key holds.
+            // put of the key with other pages races it, and either may be what the key holds. A
+            // bridge, a level-0 key of two ids, is the accepted exception: the next bridge over the
+            // same tip takes the same key by design, so a lost put of it never outranks a later
+            // process's files (`docs/decisions/D431.md`).
+            let bridge =
+                key.level() == Level::ZERO && key.range().min().next() == Some(key.range().max());
             if let Some(pages) = pages {
-                if s.doubted_pages
-                    .get(&key)
-                    .is_some_and(|first| *first != pages)
+                if !bridge
+                    && s.doubted_pages
+                        .get(&key)
+                        .is_some_and(|first| *first != pages)
                 {
                     s.sent_other_pages.push(key);
                 }

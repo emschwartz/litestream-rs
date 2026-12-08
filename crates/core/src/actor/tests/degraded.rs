@@ -79,7 +79,7 @@ fn revoked_credentials_degrade_the_upload_task_until_an_upload_succeeds() {
         "{seen:?}"
     );
     assert_eq!(actor.degraded(Task::Upload), None, "{seen:?}");
-    assert_eq!(newest_replica_file(&rig), Some(3));
+    assert_eq!(newest_replica_file(&rig), Some(5));
 }
 
 /// A persistent failure retried for an hour: the waits double from the
@@ -112,7 +112,7 @@ fn the_degraded_backoff_doubles_to_the_cap_and_no_further() {
     assert_eq!(waits, want);
     // The seventeenth attempt succeeded and cleared the task.
     assert_eq!(actor.degraded(Task::Upload), None);
-    assert_eq!(newest_replica_file(&rig), Some(2));
+    assert_eq!(newest_replica_file(&rig), Some(4));
 }
 
 /// A retention delete the store refuses degrades maintenance only: commits
@@ -152,7 +152,7 @@ fn a_refused_retention_delete_leaves_sync_and_upload_running() {
             .any(|t| matches!(event(t), Some(Event::Uploaded(Did::Put(_))))),
         "{seen:?}"
     );
-    assert_eq!(newest_replica_file(&rig), Some(5));
+    assert_eq!(newest_replica_file(&rig), Some(7));
     assert_eq!(actor.degraded(Task::Sync), None);
     assert_eq!(actor.degraded(Task::Upload), None);
     assert!(actor.degraded(Task::Maintenance).is_some());
@@ -345,7 +345,7 @@ fn a_bug_rebuilds_the_actor_and_boots_again_after_the_wait() {
     assert_eq!(actor.phase(), Phase::Running);
     rig.commit(2);
     rig.settle(&mut actor, until.unix_millis() + 1);
-    assert_eq!(newest_replica_file(&rig), Some(2));
+    assert_eq!(newest_replica_file(&rig), Some(4));
 }
 
 #[test]
@@ -479,7 +479,7 @@ fn a_corrupt_committed_frame_is_never_staged_nor_snapshotted_past() {
     rig.wal.corrupt_byte(at);
     let healed = rig.follow(&mut actor, now, 20);
     assert_eq!(actor.degraded(Task::Sync), None, "{healed:?}");
-    assert_eq!(newest_replica_file(&rig), Some(2), "{healed:?}");
+    assert_eq!(newest_replica_file(&rig), Some(4), "{healed:?}");
     assert!(snapshots(&rig).contains(&2), "the operator's snapshot ran");
 }
 
@@ -571,7 +571,7 @@ fn a_rebuild_keeps_a_snapshot_request_made_behind_another_cause() {
     let (mut rig, mut actor) = caught_up_go_like();
     rig.commit(2);
     rig.tick(&mut actor, T0 + 1);
-    tear(&rig, 2, truncated);
+    tear(&rig, 4, truncated);
     let again = first_bad_read(&mut rig, &mut actor, T0 + 1);
     let lost = rig.tick(&mut actor, again);
     let was = actor.pending_snapshot();

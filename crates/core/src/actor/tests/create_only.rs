@@ -23,7 +23,7 @@ fn a_store_without_create_only_writes_degrades_and_uploads_by_replacing() {
     let mut rig = Rig::new();
     let mut actor = Actor::new(go_like());
     rig.settle(&mut actor, T0);
-    assert_eq!(newest_on_replica(&rig), Some(1));
+    assert_eq!(newest_on_replica(&rig), Some(3));
     rig.remote.inner.refuse_create_only();
     rig.commit(2);
     let seen = rig.settle(&mut actor, T0 + 1);
@@ -39,9 +39,9 @@ fn a_store_without_create_only_writes_degrades_and_uploads_by_replacing() {
     });
     assert!(raised.is_some(), "{seen:?}");
     rig.settle(&mut actor, T0 + 60_000);
-    assert_eq!(newest_on_replica(&rig), Some(2), "the retry replaced");
+    assert_eq!(newest_on_replica(&rig), Some(4), "the retry replaced");
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 120_000);
-    assert_eq!(newest_on_replica(&rig), Some(3));
+    assert_eq!(newest_on_replica(&rig), Some(5));
     assert_eq!(
         cause(&actor),
         Some(DegradedCause::ConditionalWritesUnsupported),
@@ -65,14 +65,14 @@ fn the_refused_create_only_write_publishes_nothing() {
         if degraded {
             break;
         }
-        assert_eq!(newest_on_replica(&rig), Some(1), "{seen:?}");
+        assert_eq!(newest_on_replica(&rig), Some(3), "{seen:?}");
     }
     assert_eq!(
         cause(&actor),
         Some(DegradedCause::ConditionalWritesUnsupported),
         "{seen:?}"
     );
-    assert_eq!(newest_on_replica(&rig), Some(1));
+    assert_eq!(newest_on_replica(&rig), Some(3));
 }
 
 /// Under `STRICT` the engine stops on the first refusal, and nothing more is uploaded.
@@ -88,7 +88,7 @@ fn a_store_without_create_only_writes_stops_under_strict_responses() {
         seen.contains(&Tick::Stopped(StopCause::ConditionalWritesUnsupported)),
         "{seen:?}"
     );
-    assert_eq!(newest_on_replica(&rig), Some(1));
+    assert_eq!(newest_on_replica(&rig), Some(3));
 }
 
 /// The switch lasts one process: a new one asks the store again, and is told again.
@@ -100,7 +100,7 @@ fn a_restart_asks_for_create_only_writes_again() {
     rig.remote.inner.refuse_create_only();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     rig.settle(&mut actor, T0 + 60_000);
-    assert_eq!(newest_on_replica(&rig), Some(2));
+    assert_eq!(newest_on_replica(&rig), Some(4));
     let mut restarted = Actor::new(go_like());
     rig.settle(&mut restarted, T0 + 120_000);
     assert_eq!(cause(&restarted), None, "nothing to upload yet");
@@ -122,7 +122,7 @@ fn the_cause_comes_back_after_another_fault_on_the_upload_task() {
     rig.remote.inner.refuse_create_only();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     rig.settle(&mut actor, T0 + 60_000);
-    assert_eq!(newest_on_replica(&rig), Some(2));
+    assert_eq!(newest_on_replica(&rig), Some(4));
     rig.remote.inner.inject_failure(
         StoreOp::Upload,
         StoreError::Denied {
@@ -141,7 +141,7 @@ fn the_cause_comes_back_after_another_fault_on_the_upload_task() {
         cause(&actor)
     );
     rig.settle(&mut actor, T0 + 180_000);
-    assert_eq!(newest_on_replica(&rig), Some(3));
+    assert_eq!(newest_on_replica(&rig), Some(5));
     assert_eq!(
         cause(&actor),
         Some(DegradedCause::ConditionalWritesUnsupported)
@@ -157,7 +157,7 @@ fn a_refused_compaction_output_is_written_again_by_replacing() {
     let mut actor = Actor::new(go_like());
     rig.settle(&mut actor, T0);
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
-    assert_eq!(newest_on_replica(&rig), Some(2));
+    assert_eq!(newest_on_replica(&rig), Some(4));
     let before = Rig::files(&rig.remote, one).len();
     rig.remote.inner.refuse_create_only();
     let mut restarted = Actor::new(go_like());
@@ -184,7 +184,7 @@ fn a_refused_compaction_output_is_written_again_by_replacing() {
     let seen = rig.follow(&mut restarted, T0 + 60_000, 50);
     assert_eq!(Rig::files(&rig.remote, one).len(), before + 1, "{seen:?}");
     commit_and_settle(&mut rig, &mut restarted, 3, T0 + 180_000);
-    assert_eq!(newest_on_replica(&rig), Some(3));
+    assert_eq!(newest_on_replica(&rig), Some(5));
     assert_eq!(
         cause(&restarted),
         Some(DegradedCause::ConditionalWritesUnsupported)
@@ -258,7 +258,7 @@ fn refuse_write(rig: &Rig) {
         StoreOp::Upload,
         StoreError::CreateOnlyUnsupported {
             op: StoreOp::Upload,
-            key: FileKey::staged(Txid::new(2).unwrap()),
+            key: FileKey::staged(Txid::new(4).unwrap()),
         },
     );
 }
@@ -278,7 +278,7 @@ fn a_first_refused_upload_is_tried_again_at_once_and_keeps_the_earlier_failures(
         let (tick, at) = refused(&mut rig, &mut actor, T0 + 1);
         assert_eq!(refusal_wait(&tick, at), 0, "after {earlier} failures");
         assert_eq!(next_of(&tick), Some(Next::Now), "after {earlier} failures");
-        assert_eq!(newest_on_replica(&rig), Some(1));
+        assert_eq!(newest_on_replica(&rig), Some(3));
         let before = rig.remote.requests_made();
         fail_uploads(&rig, 1);
         let tick = rig.tick(&mut actor, at);
@@ -294,7 +294,7 @@ fn a_first_refused_upload_is_tried_again_at_once_and_keeps_the_earlier_failures(
         asked.insert((Request::Put, 0), 1);
         assert_eq!(rig.remote.requests_from(before), asked);
         rig.follow(&mut actor, at + next_wait, 5);
-        assert_eq!(newest_on_replica(&rig), Some(2));
+        assert_eq!(newest_on_replica(&rig), Some(4));
     }
 }
 
@@ -330,7 +330,7 @@ fn the_retry_overwrites_no_other_writers_file() {
     rig.remote.inner.refuse_create_only();
     rig.commit(2);
     let (tick, at) = refused(&mut rig, &mut actor, T0 + 1);
-    let theirs = super::second_writer::put_foreign(&rig, 2);
+    let theirs = super::second_writer::put_foreign(&rig, 4);
     let bytes = super::second_writer::read_whole(&rig.remote.inner, &theirs);
     let tick = rig.tick(&mut actor, at + refusal_wait(&tick, at));
     assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
@@ -372,7 +372,7 @@ fn a_success_does_not_earn_another_retry_at_once() {
     let (tick, at) = refused(&mut rig, &mut actor, T0 + 1);
     assert_eq!(refusal_wait(&tick, at), 0);
     rig.settle(&mut actor, at);
-    assert_eq!(newest_on_replica(&rig), Some(2));
+    assert_eq!(newest_on_replica(&rig), Some(4));
     refuse_write(&rig);
     rig.commit(3);
     let (tick, at) = refused(&mut rig, &mut actor, at + 1);

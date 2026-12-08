@@ -93,7 +93,7 @@ fn a_new_wal_header_over_an_empty_pinned_generation_is_followed() {
 /// dropped it (seed 0x7d, under crash points inside the SQLite seam that were later dropped:
 /// docs/decisions.md D120); here staging is wiped, which reaches it without depending on how
 /// many of the engine's reads the lying hold covers. A bucket then rolled back past its only
-/// transaction leaves nothing on either side, and a first sync is the only way on.
+/// commit leaves nothing on either side, and a first sync is the only way on.
 #[test]
 fn a_rollback_that_empties_the_replica_justifies_a_first_sync() {
     let ops = vec![
@@ -102,9 +102,12 @@ fn a_rollback_that_empties_the_replica_justifies_a_first_sync() {
         Op::Tick,
         Op::Tick,
         Op::Tick,
+        Op::Tick,
         Op::Restart,
         Op::EnvFault(lsr_sim::EnvFault::WipeStaging),
         Op::Restart,
+        // Twice: the replica's only commit is the bridge and its cap (`docs/decisions/D431.md`).
+        Op::Remote(lsr_sim::generate::RemoteOp::RollBack),
         Op::Remote(lsr_sim::generate::RemoteOp::RollBack),
         Op::Tick,
         Op::Tick,

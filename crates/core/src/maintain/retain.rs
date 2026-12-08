@@ -710,7 +710,9 @@ pub(super) struct ShortZero {
 /// - A file whose only cover is one the last read-back did not read (`audit`) is skipped with no
 ///   created-at time read, and holds the tail's start back to it.
 /// - The scan stops at the first young level-0 file, covered or not, where the full rule
-///   skips an uncovered one without reading its age. Stopping earlier only deletes less.
+///   skips an uncovered one without reading its age. Stopping earlier only deletes less. A
+///   file that ends below the first listed level-1 file and that no listed file covers is
+///   skipped unread, as the full rule skips it: no level-1 file will ever cover it.
 /// - Nothing is deleted while a kept restore point is pinned, an output is distrusted, a
 ///   name did not parse, a snapshot is malformed or the listing is behind `published`.
 ///
@@ -791,6 +793,14 @@ pub(super) fn short_level_zero(
     let mut settled_min = last_zero.key.range().min();
     let mut held: Option<Txid> = None;
     let mut ages = false;
+    // Level 1 starts above whatever history the snapshot it started from holds, and a level
+    // grows only upwards, so no level-1 file will ever cover a level-0 file that ends below the
+    // first listed one. Such a file (the first files of a replica) is left to the whole
+    // listing's floor, unread: reading its age at every check, about one request a minute,
+    // decides nothing.
+    let level_one_start = Level::new(1)
+        .and_then(|one| listed.level(one).first())
+        .map(|info| info.key.range().min());
     for (at, info) in files.iter().enumerate().take(files.len().saturating_sub(1)) {
         if keys.len() == MAX_DELETE {
             settled_min = info.key.range().min();
@@ -800,6 +810,11 @@ pub(super) fn short_level_zero(
         // for at every check meanwhile, and the next check lists from here.
         if !covered(&cover, info) && covered(&unread, info) {
             held = held.or(Some(info.key.range().min()));
+            continue;
+        }
+        if !covered(&unread, info)
+            && level_one_start.is_some_and(|start| info.key.range().max() < start)
+        {
             continue;
         }
         if resolved.exact(info).is_none() {

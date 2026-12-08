@@ -13,7 +13,12 @@
 //!   another writer put);
 //! - another writer's file is never confirmed as this engine's, but at ids a bridge burned, which
 //!   the engine takes as its own by decision (`docs/decisions/D425.md`);
-//! - no key is sent while a put of it with other content may still land.
+//! - no single-id key is sent while a put of it with other content may still land, and every
+//!   level-0 key of more than one id is exactly `(T+1)-(T+2)` over the tip `T` it follows (the
+//!   bridge, `docs/decisions/D425.md`). A bridge may be sent again with other content while an
+//!   earlier put of it may still land: the fixed key is what keeps a lost put from outranking a
+//!   later process's files, and the two ids it takes are not promised restore points while that
+//!   put may land (`docs/decisions/D431.md`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -84,7 +89,10 @@ enum Event {
 enum Law {
     OwnPutForeign(Key),
     OtherFileMine(Key),
+    /// A single-id key sent while a put of it with other content may still land.
     TwoContents(Key),
+    /// A level-0 key of more than one id that is not the two ids after the tip it follows.
+    BridgeShape(Key),
 }
 
 /// The engine's memory: lost at a crash.
@@ -111,8 +119,6 @@ struct World {
     /// The ids of the puts whose answer was lost.
     doubted: BTreeSet<u64>,
     versions: u8,
-    /// The history reached an accepted reuse of the first id: it is not explored further.
-    excused: bool,
     /// `None`: stopped.
     engine: Option<Engine>,
 }
@@ -135,7 +141,6 @@ impl World {
             burned: 0,
             doubted: BTreeSet::new(),
             versions: 0,
-            excused: false,
             engine: None,
         };
         world.boot().unwrap();
@@ -304,9 +309,7 @@ impl World {
         Remember::Ledger(&mut engine.reach, vouch).ended(true);
         engine.pos = from.saturating_sub(1);
         engine.snapshot = true;
-        let burns = engine.reach.burns(txid(from.saturating_sub(1)))
-            || (from == 1 && engine.reach.doubt_open());
-        if burns {
+        if engine.reach.burns(txid(from.saturating_sub(1))) {
             self.burned = self.burned.max(from.saturating_add(1));
         }
     }
@@ -340,16 +343,13 @@ impl World {
     fn step(&mut self, event: Event) -> Option<Result<(), Law>> {
         self.engine.as_ref()?;
         match event {
-            Event::Stage => self.stage().map(Ok),
+            Event::Stage => self.stage(),
             Event::Send(answer) => self.send(answer),
             Event::List { torn } => self.list_first(torn),
             Event::Drop => {
+                // A bridge whose put is in doubt, lost from staging, is followed by a bridge of
+                // the same two ids: the second law's accepted case, judged by the bridge's shape.
                 let (key, _) = self.planned()?;
-                // A bridge whose put is in doubt, lost from staging: the next bridge takes the
-                // same two ids (the bridge is always `(T+1)-(T+2)`, `docs/decisions/D425.md`), so
-                // new content goes under the key the lost put may still land at. Open: the
-                // bridge would have to reach past the dropped one. Such a history ends here.
-                self.excused |= key.0 != key.1 && self.late.iter().any(|(late, _)| *late == key);
                 self.vouch_before_drop(key.0, None);
                 self.lose_staged(key.0, None);
                 Some(Ok(()))
@@ -381,24 +381,22 @@ impl World {
     }
 
     /// A sync step: the next file, a bridge over an id in doubt.
-    fn stage(&mut self) -> Option<()> {
+    fn stage(&mut self) -> Option<Result<(), Law>> {
         let engine = self.engine.as_ref()?;
         let after = if engine.snapshot {
             engine.pos.max(num(engine.reach.confirmed()))
         } else {
             engine.pos
         };
-        // A drop over a replica with nothing confirmed leaves id 1 in doubt, and the first file
-        // is `1-1` all the same: nothing is bridged over an empty replica (`boot_doubt`). A late
-        // put of the dropped file can then meet new content under `1-1`; the create-only
-        // condition lets one land, as at a start over an empty replica. Such a history ends here.
-        self.excused |= after == 0 && engine.reach.doubt_open();
         let key = match engine.reach.bridge_through(txid(after)) {
             Some(through) => (after.saturating_add(1), through.get()),
             None => (after.saturating_add(1), after.saturating_add(1)),
         };
         (key.1 <= MAX_ID).then_some(())?;
         if key.1 > key.0 {
+            if key != (after.saturating_add(1), after.saturating_add(2)) {
+                return Some(Err(Law::BridgeShape(key)));
+            }
             // `Actor::vouch_bridge`.
             let through = txid(key.1)?;
             self.engine().reach.burn(through);
@@ -413,7 +411,7 @@ impl World {
         let engine = self.engine();
         engine.pos = key.1;
         engine.snapshot = false;
-        Some(())
+        Some(Ok(()))
     }
 
     fn send(&mut self, answer: Answer) -> Option<Result<(), Law>> {
@@ -424,10 +422,11 @@ impl World {
         if answer != Answer::Refused {
             self.engine().reach.asked(FileKey::new(Level::ZERO, range));
         }
-        if self
-            .late
-            .iter()
-            .any(|(late, was)| *late == key && *was != content)
+        if key.0 == key.1
+            && self
+                .late
+                .iter()
+                .any(|(late, was)| *late == key && *was != content)
         {
             return Some(Err(Law::TwoContents(key)));
         }
@@ -554,11 +553,6 @@ impl World {
                 diverged.is_some() || behind || (tip == 0 && staged == 0),
             )
         };
-        // Over an empty replica the first file is `1-1`, as Go's is, and nothing is bridged
-        // (`docs/decisions/D425.md`): a lost put of an earlier process's first file may meet it.
-        // The create-only condition lets one land, and a stop for another writer over the other
-        // is the accepted excuse (`docs/decisions/D407.md`). Such a history ends here.
-        self.excused |= tip == 0 && !self.late.is_empty();
         let doubt = boot_doubt(txid(tip), txid(local), held);
         self.burned = self.burned.max(num(doubt.and_then(Txid::next)));
         self.engine = Some(Engine {
@@ -568,6 +562,20 @@ impl World {
             snapshot,
         });
         Some(if tip > 0 { self.mine(tip) } else { Ok(()) })
+    }
+
+    /// The key `event` sends again with other content while an earlier put of it may still
+    /// land: the accepted case of the second law, a bridge.
+    fn resent_in_doubt(&self, event: Event) -> Option<Key> {
+        let Event::Send(Answer::Ok | Answer::Lost | Answer::LostLanded) = event else {
+            return None;
+        };
+        let (key, content) = self.planned()?;
+        let content = content?;
+        self.late
+            .iter()
+            .any(|(late, was)| *late == key && *was != content)
+            .then_some(key)
     }
 
     fn events(&self) -> Vec<Event> {
@@ -594,11 +602,15 @@ fn every_short_history_keeps_the_three_laws() {
     let mut seen = HashSet::new();
     let mut frontier = vec![(World::new(), Vec::new())];
     let mut histories = 0_u64;
+    // The two edge histories the model judges rather than ends: a bridge sent again over the
+    // empty replica (`1-2`) and over a non-empty one, each while a lost put of it may land.
+    let mut resent = BTreeSet::new();
     for _ in 0..DEPTH {
         let mut next = Vec::new();
         for (world, path) in frontier {
             for event in world.events() {
                 let mut after = world.clone();
+                let again = world.resent_in_doubt(event);
                 let Some(judged) = after.step(event) else {
                     continue;
                 };
@@ -608,7 +620,8 @@ fn every_short_history_keeps_the_three_laws() {
                 if let Err(law) = judged {
                     panic!("{law:?} after {path:?}");
                 }
-                if after.engine.is_some() && !after.excused && seen.insert(after.clone()) {
+                resent.extend(again);
+                if after.engine.is_some() && seen.insert(after.clone()) {
                     next.push((after, path));
                 }
             }
@@ -616,6 +629,8 @@ fn every_short_history_keeps_the_three_laws() {
         frontier = next;
     }
     assert!(histories > 10_000, "only {histories} histories");
+    assert!(resent.contains(&(1, 2)), "{resent:?}");
+    assert!(resent.iter().any(|key| key.0 > 1), "{resent:?}");
 }
 /// Runs `events` from a fresh world, each of which must be possible where it falls.
 fn replay(events: &[Event]) -> Result<(), Law> {

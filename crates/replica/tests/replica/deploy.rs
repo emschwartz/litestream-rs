@@ -230,8 +230,14 @@ fn deploy_child() {
     insert(3);
     // Every deploy stages something before it is told to end: a kill that lands before the
     // first deploy staged anything leaves nothing to continue from, and the next boot's first
-    // sync would be right.
-    common::wait(&replicator, |health| health.synced.is_some());
+    // sync would be right. That sync can find the database busy with the inserts and retry after
+    // a wait (`SqliteBusy`) on the fake clock, which only moving the clock ends.
+    common::moved_until(
+        &replicator,
+        &clock,
+        (Duration::from_secs(1), 240),
+        |health| health.synced.is_some(),
+    );
     println!("lsr-deploy: ready");
     std::io::stdout().flush().unwrap();
     let mut line = String::new();

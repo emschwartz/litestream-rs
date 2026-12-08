@@ -76,20 +76,21 @@ fn level_one_files_that_share_a_window_all_reach_level_two() {
             RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
         })
         .collect();
-    // first snapshot, at 2), those of the boundary after the idle five minutes, and the level-1
+    // The first files of levels 1 and 2 (the first commit after the bridge and its cap, which end
+    // at 3, `docs/decisions/D431.md`), those of the boundary after the idle five minutes, and the level-1
     // file of second 375; then, at second 400, one level-1 file of every file behind it (73,
     // fewer than one compaction takes, `MAX_INPUTS`) and one more, a level-1 file written after
     // the last compaction, and one level-2 file over everything level 1 holds above it.
     let expected = [
-        (1, 2, 2),
-        (2, 2, 2),
-        (1, 3, 5),
-        (2, 3, 5),
-        (1, 6, 8),
-        (2, 6, 8),
-        (1, 9, 81),
-        (1, 82, 82),
-        (2, 9, 82),
+        (1, 4, 4),
+        (2, 4, 4),
+        (1, 5, 7),
+        (2, 5, 7),
+        (1, 8, 10),
+        (2, 8, 10),
+        (1, 11, 83),
+        (1, 84, 84),
+        (2, 11, 84),
     ];
     assert!(puts.starts_with(&expected), "{puts:?}");
     assert!(report.reach.get("levels.Joins") > 0, "{:?}", report.reach);

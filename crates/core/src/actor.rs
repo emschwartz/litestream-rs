@@ -3576,7 +3576,7 @@ impl BootGate {
     /// began (it held a file past it, which may have been sent, is behind it, or is new), or
     /// the takeover record reaches past it (a drop's memory, `Self::vouch`). Staging that ends
     /// exactly at `tip` shows nothing was sent past it: a file is staged and synced before
-    /// its put. `None` over an empty replica, whose first file is `1-1` as Go's is.
+    /// its put. Over an empty replica it is id 1 ([`crate::reach::boot_doubt`]).
     fn doubt(self, tip: Option<Txid>) -> Option<Txid> {
         let record = match self.takeover {
             Takeover::Vouch(record) => record,

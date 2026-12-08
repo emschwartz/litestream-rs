@@ -41,7 +41,7 @@ fn page_size() -> PageSize {
 
 /// The pages of a real SQLite database of several tables (a page each), so a restored file
 /// opens and there are pages enough for the scenarios to change apart.
-fn base_pages(dir: &Path) -> Vec<Vec<u8>> {
+pub(crate) fn base_pages(dir: &Path) -> Vec<Vec<u8>> {
     let path = dir.join("model.db");
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
@@ -61,7 +61,7 @@ fn base_pages(dir: &Path) -> Vec<Vec<u8>> {
 
 /// `pages` with page `n`'s last bytes set to `byte`: a change past SQLite's own data, so the
 /// database stays valid.
-fn touched(pages: &[Vec<u8>], n: u32, byte: u8) -> Vec<Vec<u8>> {
+pub(crate) fn touched(pages: &[Vec<u8>], n: u32, byte: u8) -> Vec<Vec<u8>> {
     let mut out = pages.to_vec();
     let page = &mut out[usize::try_from(n - 1).unwrap()];
     let len = page.len();
@@ -71,7 +71,33 @@ fn touched(pages: &[Vec<u8>], n: u32, byte: u8) -> Vec<Vec<u8>> {
 
 /// Writes one untracked file of the replica in `dir`: the `changed` pages of `after`, over
 /// `min..=max` at `level`, created at `at` seconds into the scenario.
-fn put(dir: &Path, level: u8, (min, max): (u64, u64), after: &[Vec<u8>], changed: &[u32], at: i64) {
+pub(crate) fn put(
+    dir: &Path,
+    level: u8,
+    ids: (u64, u64),
+    after: &[Vec<u8>],
+    changed: &[u32],
+    at: i64,
+) {
+    put_at(
+        dir,
+        level,
+        ids,
+        after,
+        changed,
+        (at, WalOrigin::new(0, 0, 0, 0)),
+    );
+}
+
+/// [`put`] whose header names `wal` as the WAL bytes it came from.
+pub(crate) fn put_at(
+    dir: &Path,
+    level: u8,
+    (min, max): (u64, u64),
+    after: &[Vec<u8>],
+    changed: &[u32],
+    (at, wal): (i64, Option<WalOrigin>),
+) {
     let range = TxidRange::new(Txid::new(min).unwrap(), Txid::new(max).unwrap()).unwrap();
     let header = Header::new(HeaderFields {
         tracked: false,
@@ -80,7 +106,7 @@ fn put(dir: &Path, level: u8, (min, max): (u64, u64), after: &[Vec<u8>], changed
         txids: range,
         timestamp: Timestamp::from_unix_millis(1_700_000_000_000 + at * 1000),
         pre_apply: None,
-        wal: WalOrigin::new(0, 0, 0, 0),
+        wal,
         node_id: 0,
     })
     .unwrap();
@@ -111,14 +137,14 @@ fn through_t(dir: &Path) -> Vec<Vec<u8>> {
 
 /// How Go's compaction of level 0 into level 1 ended.
 #[derive(Debug, PartialEq, Eq)]
-enum GoCompaction {
+pub(crate) enum GoCompaction {
     /// It wrote one file over this range, as Go prints the ids.
     Wrote(String, String),
     /// Go's error.
     Refused(String),
 }
 
-fn go_compact(dir: &Path) -> GoCompaction {
+pub(crate) fn go_compact(dir: &Path) -> GoCompaction {
     let dump = must(Resource::GoBuilds, || {
         go_dump_binary().map_err(|e| e.to_string())
     });
@@ -140,7 +166,7 @@ fn go_compact(dir: &Path) -> GoCompaction {
 }
 
 /// Go's restore of the replica in `dir` to `txid` (or the latest), as pages.
-fn go_restore(dir: &Path, txid: Option<u64>) -> Vec<Vec<u8>> {
+pub(crate) fn go_restore(dir: &Path, txid: Option<u64>) -> Vec<Vec<u8>> {
     let go = must(Resource::GoBuilds, || {
         go_binary(GoVersion::Head).map_err(|e| e.to_string())
     });
@@ -165,7 +191,7 @@ fn go_restore(dir: &Path, txid: Option<u64>) -> Vec<Vec<u8>> {
 }
 
 /// The Rust engine's restore of the replica in `dir`, as pages.
-fn rust_restore(dir: &Path, target: RestoreTarget) -> Vec<Vec<u8>> {
+pub(crate) fn rust_restore(dir: &Path, target: RestoreTarget) -> Vec<Vec<u8>> {
     let out = dir.join("rs-restored.db");
     let _gone = std::fs::remove_file(&out);
     restore_replica(&dir.join("replica"), target, &out)

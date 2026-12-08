@@ -10,8 +10,10 @@ use super::*;
 /// The database's size in pages: a snapshot many times the size of a small commit's file.
 const PAGES: u32 = 200;
 
-/// A meta directory whose newest staged level-0 file is a snapshot of a [`PAGES`]-page database,
-/// uploaded, with the engine that wrote it gone: the state a restart boots over.
+/// A meta directory whose newest staged level-0 file rewrites every page of a [`PAGES`]-page
+/// database, uploaded, with the engine that wrote it gone: the state a restart boots over. The
+/// first start's own snapshot is the bridge `1-2`, followed by the one-page cap `3-3`
+/// (`docs/decisions/D431.md`), so a commit of every page after them makes the big newest file.
 fn after_a_big_snapshot() -> (Rig, FileInfo) {
     let mut rig = Rig::new();
     rig.db.set_page_count(PAGES);
@@ -22,6 +24,11 @@ fn after_a_big_snapshot() -> (Rig, FileInfo) {
     rig.wal
         .append_tx(&[(pg(PAGES), vec![9; PS.bytes()])], nz(PAGES));
     let mut first = Actor::new(cfg());
+    rig.settle(&mut first, T0);
+    let every: Vec<_> = (4..=PAGES)
+        .map(|n| (pg(n), vec![u8::try_from(n % 241).unwrap(); PS.bytes()]))
+        .collect();
+    rig.wal.append_tx(&every, nz(PAGES));
     rig.settle(&mut first, T0);
     let staged = Rig::files(&rig.staging, Level::ZERO);
     assert_eq!(staged.len(), 1, "{staged:?}");
@@ -82,6 +89,6 @@ fn a_boot_reads_the_newest_staged_file_once_and_syncs_after_it_read_none_of_it()
     assert_eq!(
         Rig::files(&rig.staging, Level::ZERO).first().map(|f| f.key),
         Some(snapshot.key),
-        "the snapshot stayed in staging throughout"
+        "the big file stayed in staging throughout"
     );
 }

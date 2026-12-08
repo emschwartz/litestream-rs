@@ -51,8 +51,9 @@ fn a_level_above_the_top_that_holds_a_file_is_listed_by_every_whole_listing() {
     let mut actor = Actor::new(go_like());
     rig.settle(&mut actor, T0);
     let zero = Rig::files(&rig.remote, Level::ZERO);
-    let [first] = zero.as_slice() else {
-        panic!("one level-0 file expected: {zero:?}");
+    // The bridge and its cap (`docs/decisions/D431.md`).
+    let [first, _cap] = zero.as_slice() else {
+        panic!("two level-0 files expected: {zero:?}");
     };
     let bytes = super::second_writer::read_whole(&rig.remote.inner, &first.key);
     let stray = FileKey::new(Level::new(5).unwrap(), first.key.range());

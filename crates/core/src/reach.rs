@@ -139,11 +139,10 @@ impl ReplicaReach {
         self.vouched
     }
 
-    /// Whether a file after `after` takes an id a put may still land at.
+    /// Whether a file after `after` (`None`: the replica's first file) takes an id a put may
+    /// still land at.
     pub(crate) fn burns(&self, after: Option<Txid>) -> bool {
-        after
-            .and_then(Txid::next)
-            .is_some_and(|id| Some(id) <= self.doubt)
+        next_after(after).is_some_and(|id| Some(id) <= self.doubt)
     }
 
     /// The newest id a bridge after `after` takes, when the file after `after` is one: the two
@@ -152,7 +151,7 @@ impl ReplicaReach {
         if !self.burns(after) {
             return None;
         }
-        after.and_then(Txid::next).and_then(Txid::next)
+        next_after(after).and_then(Txid::next)
     }
 
     /// Whether an id in doubt is not yet bridged over on the replica.
@@ -164,8 +163,7 @@ impl ReplicaReach {
     /// plans without the level-0 files that end there (`docs/decisions/D425.md`).
     pub(crate) fn hidden(&self) -> Option<TxidRange> {
         let doubt = self.doubt.filter(|_| self.doubt_open())?;
-        let after = self.confirmed().map_or(Some(Txid::MIN), Txid::next)?;
-        TxidRange::new(after, doubt)
+        TxidRange::new(next_after(self.confirmed())?, doubt)
     }
 
     /// What a running drop of the staged files from `from` on vouches for, given the newest
@@ -365,19 +363,28 @@ impl Takeovers {
     }
 }
 
+/// The id after `after`, the first id when `after` is `None`.
+fn next_after(after: Option<Txid>) -> Option<Txid> {
+    after.map_or(Some(Txid::MIN), Txid::next)
+}
+
 /// The replica's next id when a put of it may still land from a process before this one,
 /// given the replica's newest transaction `tip`, the newest staged one when the boot began
 /// (`local`) and the held record (`None` too when the configuration checks nothing): staging
 /// did not end at `tip` (it held a file past it, which may have been sent, is behind it, or
 /// is new), or the record reaches past it (a drop's memory). Staging that ends exactly at
-/// `tip` shows nothing was sent past it: a file is staged and synced before its put. `None`
-/// over an empty replica, whose first file is `1-1` as Go's is.
+/// `tip` shows nothing was sent past it: a file is staged and synced before its put. Over an
+/// empty replica it is always id 1: nothing tells a first start from one whose process before
+/// it lost its staging with a put of `1-1` in flight, so every replica's first file is the
+/// bridge `1-2` (`docs/decisions/D431.md`).
 pub(crate) fn boot_doubt(
     tip: Option<Txid>,
     local: Option<Txid>,
     record: Option<TakeoverRecord>,
 ) -> Option<Txid> {
-    let tip = tip?;
+    let Some(tip) = tip else {
+        return Some(Txid::MIN);
+    };
     let remembered = record.is_some_and(|record| record.txid() > tip);
     (local != Some(tip) || remembered)
         .then(|| tip.next())

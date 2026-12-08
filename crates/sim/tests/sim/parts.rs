@@ -118,8 +118,10 @@ mod scenarios {
         std::iter::repeat_n(Op::Tick, n)
     }
 
-    /// The parts land by hand; a commit; the boot, the sync that stages the first file, and
-    /// `slices` slices of it, each a whole part. Four parts may be started at once.
+    /// The parts land by hand; a commit; the boot, the takeover record the first file asks for,
+    /// the syncs that stage it and its cap (the first file is the bridge over 1 and 2,
+    /// `docs/decisions/D431.md`), and `slices` slices of it, each a whole part. Four parts may
+    /// be started at once.
     fn sliced(slices: usize) -> Vec<Op> {
         let mut ops = vec![
             Op::Parts(PartsOp::ByHand),
@@ -128,7 +130,7 @@ mod scenarios {
                 grow: true,
             },
         ];
-        ops.extend(ticks(slices.saturating_add(2)));
+        ops.extend(ticks(slices.saturating_add(4)));
         ops
     }
 
@@ -181,12 +183,12 @@ mod scenarios {
         ops.extend(the_rest());
         let report = run(&ops);
         let all = events(&report);
-        assert_eq!(sent(&all[..7]), [512, 1024, 1536, 2048, 2560], "{all:?}");
+        assert_eq!(sent(&all[..9]), [512, 1024, 1536, 2048, 2560], "{all:?}");
         assert!(
-            all[7..11].iter().all(|event| matches!(event, Event::Idle)),
+            all[9..13].iter().all(|event| matches!(event, Event::Idle)),
             "{all:?}"
         );
-        assert!(published(&all) > 11, "{all:?}");
+        assert!(published(&all) > 13, "{all:?}");
         assert!(report.reach.get("parts.full") >= 4);
         assert!(report.reach.get("parts.tick_waited") >= 4);
         assert_eq!(report.reach.get("parts.uploads_open_at_the_end"), 0);
@@ -206,11 +208,11 @@ mod scenarios {
         let report = run(&ops);
         let all = events(&report);
         assert_eq!(
-            sent(&all[..8]),
+            sent(&all[..10]),
             [512, 1024, 1536, 2048, 2560, FILE],
             "{all:?}"
         );
-        assert_eq!(published(&all), 8, "{all:?}");
+        assert_eq!(published(&all), 10, "{all:?}");
         assert!(report.reach.get("parts.landed.out_of_order") >= 4);
         assert_eq!(report.reach.get("parts.landed.faulted"), 0);
     }
@@ -257,7 +259,7 @@ mod scenarios {
         let report = run(&ops);
         let all = events(&report);
         let failed = retried(&all, Fault::StoreTransient);
-        assert_eq!(failed, 6, "{all:?}");
+        assert_eq!(failed, 8, "{all:?}");
         assert!(failed < published(&all), "{all:?}");
         assert_eq!(sent(&all[failed..])[0], PART, "{all:?}");
         assert_eq!(report.reach.get("parts.landed.faulted"), 1);
@@ -352,14 +354,15 @@ mod scenarios {
     #[test]
     fn a_staged_file_changed_under_started_parts_is_refused_when_a_part_reads_it_back() {
         let mut ops = sliced(4);
-        ops.push(Op::Meta(MetaOp::FlipNewestByte));
+        // The file in flight is the oldest: the first file's cap waits behind it.
+        ops.push(Op::Meta(MetaOp::FlipOldestByte));
         ops.extend(lands(&[2]));
         ops.push(Op::Tick);
         ops.extend(the_rest());
         let report = run(&ops);
         let all = events(&report);
         let lost = retried(&all, Fault::StagedLost);
-        assert_eq!(lost, 6, "{all:?}");
+        assert_eq!(lost, 8, "{all:?}");
         assert!(
             !all[..lost]
                 .iter()
@@ -388,10 +391,10 @@ mod scenarios {
         ops.extend(the_rest());
         let report = run(&ops);
         let all = events(&report);
-        assert!(matches!(all[7], Event::Idle), "{all:?}");
+        assert!(matches!(all[9], Event::Idle), "{all:?}");
         // The WAL step ran: here it checkpoints, and the checkpoint's seal stages the commit.
-        assert!(matches!(all[8], Event::Checkpointed { .. }), "{all:?}");
-        assert!(published(&all) > 8, "{all:?}");
+        assert!(matches!(all[10], Event::Checkpointed { .. }), "{all:?}");
+        assert!(published(&all) > 10, "{all:?}");
         assert_eq!(report.reach.get("parts.uploads_open_at_the_end"), 0);
     }
 

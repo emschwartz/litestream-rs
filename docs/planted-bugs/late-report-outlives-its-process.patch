@@ -1,8 +1,7 @@
 diff --git a/crates/sim/src/run/create_only.rs b/crates/sim/src/run/create_only.rs
-index 145399f51..bad5e5e6b 100644
 --- a/crates/sim/src/run/create_only.rs
 +++ b/crates/sim/src/run/create_only.rs
-@@ -94,7 +94,9 @@ impl Runner {
+@@ -111,7 +111,9 @@
              return;
          }
          let sent = LateSent {
@@ -10,6 +9,6 @@ index 145399f51..bad5e5e6b 100644
 +            reported: self.actor.degraded(Task::Upload).is_some()
 +                || self.late_sent.iter().any(|sent| sent.reported)
 +                || self.report.crashes > 0,
-             process: self.processes,
              events: self.w.remote_recorder.events().len(),
              files: self.w.remote_raw.stored(),
+         };

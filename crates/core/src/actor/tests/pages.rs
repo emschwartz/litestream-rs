@@ -127,11 +127,15 @@ fn a_flipped_database_page_stops_a_strict_engine_before_it_is_shipped() {
     );
 }
 
-/// A boot that continues seeds the table from the staged files, so a page the
-/// last run recorded is checked on its first read after the restart.
+/// A boot that continues seeds the table from the staged files from the replica's newest on,
+/// so a page the last run recorded there is checked on its first read after the restart.
 #[test]
 fn a_boot_that_continues_checks_pages_the_last_run_recorded() {
-    let (mut rig, _) = caught_up_with(cfg());
+    let (mut rig, mut first) = caught_up_with(cfg());
+    // The first files' cap holds page 1 alone (`docs/decisions/D431.md`), so the last run
+    // snapshots to leave a newest file that records page 3.
+    first.request_snapshot();
+    rig.settle(&mut first, T0 + 1);
     flip(&mut rig);
     let mut actor = Actor::new(cfg());
     let booted = rig.tick(&mut actor, T0 + 10);

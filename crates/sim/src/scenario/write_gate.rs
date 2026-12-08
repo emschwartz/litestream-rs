@@ -7,7 +7,9 @@
 
 use lsr_core::{CheckpointMode, IfReplicationStops, StopCause};
 
-use super::{EventMatch, Expect, SETTLE, Scenario, build, commit, second_writer_mid_run, ticks};
+use super::{
+    EventMatch, Expect, FIRST, SETTLE, Scenario, build, commit, second_writer_mid_run, ticks,
+};
 use crate::generate::{Op, RemoteOp};
 use crate::run::RunReport;
 use crate::sqlite::OtherProcessMode;
@@ -42,7 +44,7 @@ pub fn writes_held_while_the_boot_is_pending() -> Scenario {
             "writes_held_while_the_boot_is_pending",
             vec![
                 vec![commit(3, false)],
-                ticks(4),
+                ticks(FIRST),
                 vec![commit(2, false)],
                 ticks(SETTLE),
                 vec![Op::Restore],

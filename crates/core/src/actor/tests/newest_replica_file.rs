@@ -5,25 +5,25 @@
 use super::*;
 use crate::store::WriteMode;
 
-/// Caught up through transaction 2, then the staging directory is gone and a
+/// Caught up through commit 2 (transaction 4), then the staging directory is gone and a
 /// new actor starts.
 fn wiped() -> (Rig, Actor) {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
-    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2)]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4)]);
     rig.staging = Counting::default();
     (rig, Actor::new(cfg()))
 }
 
 fn newest_staged_file_key() -> FileKey {
-    FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()))
+    FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()))
 }
 
 #[test]
 fn with_staging_gone_boot_continues_from_the_replicas_newest_file_on_a_bridge() {
     let (mut rig, mut actor) = wiped();
     // Under one read's length, so the newest staged file's one read is the whole object.
-    let size = Rig::files(&rig.remote, Level::ZERO)[1].size;
+    let size = Rig::files(&rig.remote, Level::ZERO).last().unwrap().size;
     assert!(size < 1 << 20, "{size}");
     let before = rig.remote.calls();
     let reads_before = rig.remote.reads_of(&newest_staged_file_key());
@@ -42,19 +42,24 @@ fn with_staging_gone_boot_continues_from_the_replicas_newest_file_on_a_bridge() 
     let seen = rig.settle(&mut actor, T0 + 2);
     no_stop(&seen);
     // The commit made before the first sync rides in the bridge, which holds its changes only.
-    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 4), (5, 5)]);
-    assert_eq!(snapshots(&rig), vec![1]);
+    assert_eq!(
+        ranges(&rig.remote),
+        vec![(1, 2), (3, 3), (4, 4), (5, 6), (7, 7)]
+    );
+    assert_eq!(snapshots(&rig), vec![2]);
     assert_eq!(restored(&rig), 3);
 }
 
 #[test]
 fn with_staging_gone_and_level_zero_retained_away_boot_is_a_first_sync() {
     let (mut rig, _) = caught_up();
-    // The snapshot holds transaction 1 (level 1 starts above it); the replica's level-0 copy
-    // is gone.
+    // The snapshot holds the first files, the bridge and its cap (level 1 starts above them);
+    // the replica's level-0 copies are gone.
     assert_eq!(level_one_max(&rig), None);
-    let newest_staged = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
-    block_on(rig.remote.inner.delete(&[newest_staged])).unwrap();
+    let first = Rig::files(&rig.remote, Level::ZERO);
+    let first: Vec<FileKey> = first.iter().map(|info| info.key).collect();
+    assert_eq!(first.len(), 2);
+    block_on(rig.remote.inner.delete(&first)).unwrap();
     rig.staging = Counting::default();
     // No level-0 file for the WAL to vouch for, and the database is not the
     // replica's state (page 2 changed while nothing replicated): nothing
@@ -65,10 +70,11 @@ fn with_staging_gone_and_level_zero_retained_away_boot_is_a_first_sync() {
         rig.tick(&mut actor, T0 + 2),
         Tick::Stopped(StopCause::OtherWriter)
     );
-    assert_eq!(actor.refused_through(), Some(Txid::MIN));
+    let cap = Txid::new(3).unwrap();
+    assert_eq!(actor.refused_through(), Some(cap));
     // An operator's takeover through the replica's newest lets it snapshot.
     let mut actor = Actor::new(cfg());
-    actor.remember_takeover(crate::TakeoverRecord::through(Txid::MIN));
+    actor.remember_takeover(crate::TakeoverRecord::through(cap));
     let boot = rig.tick(&mut actor, T0 + 3);
     assert_eq!(
         event(&boot),
@@ -90,7 +96,7 @@ fn with_staging_gone_a_wal_that_restarted_snapshots_as_a_staged_newest_staged_fi
         Tick::Stopped(StopCause::OtherWriter)
     );
     let mut actor = Actor::new(cfg());
-    actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(2).unwrap()));
+    actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(4).unwrap()));
     let boot = rig.tick(&mut actor, T0 + 3);
     assert_eq!(
         event(&boot),
@@ -103,10 +109,10 @@ fn with_staging_gone_a_wal_that_restarted_snapshots_as_a_staged_newest_staged_fi
 #[test]
 fn with_staging_gone_a_replica_newest_staged_file_naming_another_transaction_stops_corrupt() {
     let (mut rig, mut actor) = wiped();
-    // The newest staged file whose header names transaction 1 under key 2. The upload task's
+    // The newest staged file whose header names transaction 3 under key 4. The upload task's
     // read-back judges the newest key first, as it did before the newest staged file was read.
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let one = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
+    let one = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
     let bytes = block_on(rig.remote.inner.read(&one, 0, all)).unwrap();
     block_on(async {
         let mut up = rig
@@ -146,9 +152,9 @@ fn with_a_staged_file_a_replica_newest_staged_file_that_reads_badly_at_boot_does
 {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
-    // Staging holds transaction 1 alone: its copy of the replica's first file.
+    // Staging holds transaction 3 alone: its copy of the replica's cap after the first bridge.
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let one = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
+    let one = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
     let bytes = block_on(rig.remote.inner.read(&one, 0, all)).unwrap();
     block_on(rig.staging.inner.delete(&[newest_staged_file_key()])).unwrap();
     block_on(async {
@@ -161,7 +167,7 @@ fn with_a_staged_file_a_replica_newest_staged_file_that_reads_badly_at_boot_does
         up.write(&bytes).await.unwrap();
         up.commit().await.unwrap();
     });
-    assert_eq!(staged(&rig), vec![1]);
+    assert_eq!(staged(&rig), vec![3]);
     rig.remote
         .other_bytes_on_read(newest_staged_file_key(), 2, vec![0x5a; 200]);
     let mut actor = Actor::new(cfg());

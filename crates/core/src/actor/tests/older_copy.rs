@@ -63,7 +63,7 @@ fn stops(rig: &mut Rig) {
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
-    assert_eq!(actor.refused_through(), Some(tx(4)));
+    assert_eq!(actor.refused_through(), Some(tx(6)));
     assert_eq!(actor.snapshots().get(SnapshotCauseKind::AheadOfReplica), 0);
 }
 
@@ -143,7 +143,7 @@ fn a_replica_whose_page_is_not_the_counter_gives_no_evidence() {
 fn a_takeover_record_short_of_the_replica_still_stops() {
     let mut rig = redeployed();
     let mut actor = Actor::new(go_like());
-    actor.remember_takeover(TakeoverRecord::through(tx(2)));
+    actor.remember_takeover(TakeoverRecord::through(tx(4)));
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
         seen.last(),
@@ -209,7 +209,7 @@ fn an_older_copy_with_the_working_folder_kept_stops() {
     let (reads, lists) = (rig.remote.reads.lock().unwrap().len(), rig.remote.lists());
     let tick = boot(&mut rig, &mut actor);
     assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
-    assert_eq!(actor.refused_through(), Some(tx(4)));
+    assert_eq!(actor.refused_through(), Some(tx(6)));
     // Staging still holds the counter's newest copy: the replica read is the boot's own read
     // of its newest level-0 file, and the listing is the boot's own.
     assert_eq!(rig.remote.reads.lock().unwrap().len() - reads, 1);
@@ -231,7 +231,7 @@ fn an_older_copy_kept_stops_when_only_the_replica_holds_the_counter() {
     let pruned: Vec<FileKey> = Rig::files(&rig.staging, Level::ZERO)
         .iter()
         .map(|info| info.key)
-        .filter(|key| key.range().max() < tx(4))
+        .filter(|key| key.range().max() < tx(6))
         .collect();
     assert!(!pruned.is_empty());
     block_on(rig.staging.inner.delete(&pruned)).unwrap();
@@ -302,7 +302,7 @@ fn the_applications_last_close_with_the_working_folder_kept_carries_on() {
 fn trust_local_answers_the_stop_for_an_older_copy_kept() {
     let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
     let mut actor = Actor::new(go_like());
-    actor.remember_takeover(TakeoverRecord::through(tx(4)));
+    actor.remember_takeover(TakeoverRecord::through(tx(6)));
     let tick = boot(&mut rig, &mut actor);
     assert!(
         matches!(
@@ -327,7 +327,7 @@ fn a_kept_start_with_no_local_counter_carries_on_and_says_so() {
     let mut actor = Actor::new(go_like());
     let tick = boot(&mut rig, &mut actor);
     assert!(!matches!(tick, Tick::Stopped(_)), "{tick:?}");
-    assert_eq!(rig.uncompared, [tx(4)]);
+    assert_eq!(rig.uncompared, [tx(6)]);
 }
 
 /// Nothing bumps the counter before the check reads it: the engine's own bump for a missing WAL

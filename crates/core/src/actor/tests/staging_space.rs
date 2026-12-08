@@ -61,7 +61,7 @@ fn a_copy_that_may_not_fit_is_reported_and_still_runs() {
             .iter()
             .map(|f| f.key.range().max().get())
             .max(),
-        Some(1),
+        Some(3),
         "the copy was uploaded"
     );
     assert_eq!(

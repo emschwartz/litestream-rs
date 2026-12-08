@@ -338,20 +338,19 @@ fn a_checkpoint_file_that_changes_no_page_does_not_trip_after_a_day_long_step() 
     }
 }
 
-/// Every read of the replica lies, long after the engine's last upload and a day's clock step:
-/// the engine cannot confirm that upload landed and dates it by its stamp, so an age trip is
-/// right while the lie lasts, and the judge excuses it (and counts it) though the replica is whole.
+/// Every read of the replica lies after a day's clock step, over staged files no upload sent
+/// before it: whatever the engine trips on while the lie lasts, the judges accept it, however long
+/// the uploads were down before the step.
+///
+/// The excuse itself (an age trip while reads lie, on a replica the simulator sees whole, is
+/// excused and counted) is pinned by `lsr_sim::failstop`'s unit test
+/// `a_trip_while_reads_of_the_replica_lie_is_excused_and_counted`. No explicit history here
+/// reaches it any more: a first start's bridge and cap (`docs/decisions/D431.md`) give the
+/// engine a confirmed floor, so it reaches the excuse only where drawn faults and restarts happen
+/// to part its view of the replica from the simulator's, a run that a fixed seed would merely
+/// record.
 #[test]
-fn an_age_trip_while_every_read_of_the_replica_lies_is_excused() {
-    let ops = [
-        Op::CommitInTick { pages: 3 },
-        Op::CommitInTick { pages: 3 },
-        Op::ClockJump(93_600_000),
-        Op::Hold {
-            hold: lsr_sim::Hold::LyingReads,
-            ticks: 37,
-        },
-    ];
+fn no_age_trip_while_every_read_of_the_replica_lies_is_judged_false() {
     let opts = Opts {
         drawn: true,
         overlap: true,
@@ -360,12 +359,27 @@ fn an_age_trip_while_every_read_of_the_replica_lies_is_excused() {
         kill_after_fault: true,
         ..Opts::default()
     };
-    let report = run_ops(Seed::new(5), &ops, &opts)
-        .unwrap_or_else(|failure| panic!("step {}: {}", failure.step, failure.violation));
-    assert!(
-        report.reach.get("failstop.excused.lying_reads") > 0,
-        "no age trip was judged under the lie"
-    );
+    for down in [2, 5, 8, 12, 16] {
+        let ops = [
+            Op::CommitInTick { pages: 3 },
+            Op::CommitInTick { pages: 3 },
+            Op::Hold {
+                hold: lsr_sim::Hold::StoreDown(StoreOp::Upload),
+                ticks: down,
+            },
+            Op::ClockJump(93_600_000),
+            Op::Hold {
+                hold: lsr_sim::Hold::LyingReads,
+                ticks: 37,
+            },
+        ];
+        if let Err(failure) = run_ops(Seed::new(5), &ops, &opts) {
+            panic!(
+                "{down} ticks down: step {}: {}",
+                failure.step, failure.violation
+            );
+        }
+    }
 }
 
 /// A trip the judge accepted holds until the commits it tripped on reach the replica, not until

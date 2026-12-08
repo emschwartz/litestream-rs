@@ -565,7 +565,8 @@ async fn put_bytes<S: ObjectStore>(
 
 /// The canary of `Violation::KeySentWithOtherPages`: a put whose answer failed after the store
 /// took it, then a put of the key with other pages, is noted; the same pages again is not, and
-/// neither is a put after one the store answered.
+/// neither is a put after one the store answered, nor a bridge (a level-0 key of two ids) sent
+/// again over the same tip (`docs/decisions/D431.md`).
 #[test]
 fn a_key_sent_again_with_other_pages_after_a_failed_answer_is_noted() {
     let failing = || {
@@ -591,6 +592,16 @@ fn a_key_sent_again_with_other_pages_after_a_failed_answer_is_noted() {
         log.sent_other_pages().is_empty(),
         "the first put was answered"
     );
+    let bridge = fkey(0, 1, 2);
+    let recorder = Recorder::new(failing());
+    let log = recorder.log();
+    assert!(block_on(put_bytes(&recorder, bridge, &ltx(1, 2, 1, 1, None))).is_err());
+    drop(block_on(put_bytes(
+        &recorder,
+        bridge,
+        &ltx(1, 2, 1, 2, None),
+    )));
+    assert!(log.sent_other_pages().is_empty(), "a bridge sent again");
 }
 
 /// The canary of `Violation::BridgeLandedAfterSweep`: a level-0 upload of two ids sent before

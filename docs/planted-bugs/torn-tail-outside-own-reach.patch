@@ -1,12 +1,10 @@
 diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
-index 3b95abaf4..46af0e8ea 100644
 --- a/crates/core/src/reach.rs
 +++ b/crates/core/src/reach.rs
-@@ -377,11 +377,8 @@ pub(crate) fn boot_doubt(
-     local: Option<Txid>,
-     record: Option<TakeoverRecord>,
- ) -> Option<Txid> {
--    let tip = tip?;
+@@ -385,10 +385,8 @@
+     let Some(tip) = tip else {
+         return Some(Txid::MIN);
+     };
 -    let remembered = record.is_some_and(|record| record.txid() > tip);
 -    (local != Some(tip) || remembered)
 -        .then(|| tip.next())

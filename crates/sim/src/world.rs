@@ -1415,6 +1415,32 @@ impl World {
         })
     }
 
+    /// Flips one byte of the oldest level-0 file as [`Self::flip_newest_staged`] does the newest;
+    /// false when there is none.
+    ///
+    /// # Errors
+    /// As [`Self::edit_newest_staged`].
+    pub fn flip_oldest_staged(&self) -> Result<bool, StagedEditError> {
+        let Some(info) = self.oldest_staged()? else {
+            return Ok(false);
+        };
+        let mut bytes = self.read_staged(&info.key)?;
+        let middle = bytes.len() / 2;
+        flip_byte_from(&mut bytes, middle);
+        self.write_staged(&info, &bytes)?;
+        Ok(true)
+    }
+
+    /// The oldest staged level-0 file.
+    ///
+    /// # Errors
+    /// The store's error when it cannot list.
+    pub fn oldest_staged(&self) -> Result<Option<FileInfo>, StoreError> {
+        use lsr_core::Level;
+        let listing = block_on(crate::store::list_whole(&self.staging_raw, Level::ZERO))?;
+        Ok(listing.files.first().copied())
+    }
+
     /// Whether the staged file `key` holds every page of its database, which
     /// is what a snapshot looks like: the engine writes one as a level-0 file
     /// whose header still names the WAL range it was cut from. False when the

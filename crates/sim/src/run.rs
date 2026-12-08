@@ -461,19 +461,6 @@ struct Runner {
     late_landed: Vec<(std::ops::Range<usize>, create_only::LateSent)>,
     /// How many processes the run has started; names the process that sent a late request.
     processes: u32,
-    /// The newest process that booted without staged copies of what earlier processes put: its
-    /// boot cause says staging was empty, damaged, or held files the WAL could not vouch for.
-    /// Kept across restarts: a later process that boots from the staging that process left holds
-    /// no copies of what the processes before it put either.
-    staging_lost_at: Option<u32>,
-    /// Level-0 keys a late request put after this process booted, sent by a process older than
-    /// the newest boot without staged copies (`Self::staging_lost_at`).
-    /// Nothing this process can read tells such a file from another writer's
-    /// (`run::create_only`).
-    late_from_earlier: Vec<FileKey>,
-    /// The running process stopped for another writer while such a late file stood
-    /// (`run::create_only`): the stop is right, and it stays right while the engine stays stopped.
-    late_stop_excused: bool,
     responses: Responses,
     /// Whether retention deletes, for the running engine and the next boot.
     retention: RetentionMode,
@@ -720,9 +707,6 @@ impl Runner {
             late_sent: Vec::new(),
             late_landed: Vec::new(),
             processes: 0,
-            staging_lost_at: None,
-            late_from_earlier: Vec::new(),
-            late_stop_excused: false,
             responses: Responses::GO_LIKE,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -784,8 +768,6 @@ impl Runner {
     fn reboot(&mut self) {
         self.note_late_sent();
         self.processes = self.processes.saturating_add(1);
-        self.late_from_earlier.clear();
-        self.late_stop_excused = false;
         // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
         self.denial_in_flight.clear();
         self.engine_known.forget();
@@ -1364,9 +1346,20 @@ impl Runner {
         // refusal then has no cause. A staged copy that differs from the
         // replica's object under the same key was damaged or put back, or its file at the
         // refused tip is gone (an operation), and the boot refuses that by design.
-        let key = lsr_core::FileKey::new(lsr_core::Level::ZERO, lsr_ltx::TxidRange::single(tip));
         let read =
             |err: lsr_core::StoreError| bug_fault(format!("reading the stores failed: {err}"));
+        // The key that ends at the tip, which holds two ids when it is a bridge
+        // (docs/decisions/D431.md).
+        let key = self
+            .w
+            .remote_level_zero()
+            .map_err(read)?
+            .iter()
+            .map(|info| info.key)
+            .find(|key| key.range().max() == tip)
+            .unwrap_or_else(|| {
+                lsr_core::FileKey::new(lsr_core::Level::ZERO, lsr_ltx::TxidRange::single(tip))
+            });
         let diverged = self.w.staging_departs_from_remote(key).map_err(read)?;
         if !self.staging_disturbed && !diverged {
             return Err(bug_fault(format!(
@@ -1414,12 +1407,6 @@ impl Runner {
         self.report.reach.bump(format!("stop.{}", variant(&cause)));
         if cause == StopCause::OtherWriter {
             self.w.taint.signal();
-            if !self.late_stop_excused && self.late_from_earlier_stands() {
-                self.late_stop_excused = true;
-                self.report
-                    .reach
-                    .bump("stop.other_writer.late_from_earlier");
-            }
         }
         if stop_reports_loss(cause) {
             self.w.history.signal();
@@ -1580,17 +1567,6 @@ impl Runner {
     }
 
     fn note_event(&mut self, event: &Event) {
-        if let Event::Booted { cause } = event {
-            use lsr_core::SnapshotCause::{
-                FirstSync, NewestStagedFileUnreadable, StagedUnverified,
-            };
-            if matches!(
-                cause,
-                Some(FirstSync | NewestStagedFileUnreadable | StagedUnverified { .. })
-            ) {
-                self.staging_lost_at = Some(self.processes);
-            }
-        }
         let reach = &mut self.report.reach;
         reach.bump(format!("event.{}", variant(event)));
         match event {
@@ -1917,8 +1893,14 @@ impl Runner {
         let Some(tip) = self.w.remote_newest().and_then(Txid::new) else {
             return false;
         };
-        let key = FileKey::staged(tip);
-        self.w.remote_faults.damaged().contains(&key) && !self.w.staged_level_zero().contains(&key)
+        // The tip's key holds two ids when it is a bridge (docs/decisions/D431.md), so it is found
+        // by where it ends, not built from the tip alone.
+        let staged = self.w.staged_level_zero();
+        self.w.remote_faults.damaged().iter().any(|key| {
+            key.level() == lsr_core::Level::ZERO
+                && key.range().max() == tip
+                && !staged.contains(key)
+        })
     }
 
     /// The staged files past the replica's newest transaction, while that one is damaged for good
@@ -2309,7 +2291,6 @@ impl Runner {
         // is real damage in the replica, as a corrupted publish is.
         self.allow_stop
             || (cause == StopCause::RemoteCorrupt && self.remote_damage_stands())
-            || (cause == StopCause::OtherWriter && self.late_stop_excused)
             || self
                 .expected
                 .iter()
@@ -3041,12 +3022,18 @@ impl Runner {
         if op != MetaOp::Save {
             self.staging_disturbed = true;
         }
-        let damages = matches!(op, MetaOp::FlipNewestByte | MetaOp::TruncateNewest);
-        let newest = if damages {
-            self.w.newest_staged().ok().flatten().map(|info| info.key)
-        } else {
-            None
-        };
+        let newest = match op {
+            MetaOp::FlipNewestByte | MetaOp::TruncateNewest => self.w.newest_staged(),
+            MetaOp::FlipOldestByte => self.w.oldest_staged(),
+            MetaOp::Save
+            | MetaOp::Restore
+            | MetaOp::DeleteNewest
+            | MetaOp::StripNewestOrigin
+            | MetaOp::DeleteAll => Ok(None),
+        }
+        .ok()
+        .flatten()
+        .map(|info| info.key);
         let w = &self.w;
         let done = match op {
             MetaOp::Save => w
@@ -3080,6 +3067,7 @@ impl Runner {
             }
             MetaOp::DeleteNewest => w.delete_newest_staged().map_err(StagedEditError::from),
             MetaOp::FlipNewestByte => w.flip_newest_staged(),
+            MetaOp::FlipOldestByte => w.flip_oldest_staged(),
             MetaOp::StripNewestOrigin => w.strip_newest_origin(),
             MetaOp::DeleteAll => {
                 self.takeover = None;

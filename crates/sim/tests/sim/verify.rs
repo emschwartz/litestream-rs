@@ -13,7 +13,10 @@ fn verify_reports_a_live_transaction_a_rollback_took() {
     // A second transaction above the first snapshot (D224: the snapshot goes before any level),
     // so the rollback leaves the snapshot and takes only the newest file.
     let ops = [
-        // Boot, sync, upload and snapshot the first transaction.
+        // Boot, the takeover record, sync the bridge and its cap (`docs/decisions/D431.md`),
+        // upload, and snapshot the first commit.
+        Op::Tick,
+        Op::Tick,
         Op::Tick,
         Op::Tick,
         Op::Tick,

@@ -17,7 +17,7 @@ fn a_staged_snapshot_of_a_rewound_database_is_uploaded_after_a_restart() {
         rig.commit(n);
         rig.settle(&mut actor, T0 + 1);
     }
-    assert_eq!(remote_newest(&rig), Some(3));
+    assert_eq!(remote_newest(&rig), Some(5));
     rig.wal.lose_frames_from(1);
 
     let mut rewound = Actor::new(cfg());
@@ -35,7 +35,7 @@ fn a_staged_snapshot_of_a_rewound_database_is_uploaded_after_a_restart() {
     assert_eq!(event(&synced), Some(&Event::Synced { files: 1 }));
     assert_eq!(
         staged(&rig).last(),
-        Some(&4),
+        Some(&6),
         "the snapshot is staged above 3"
     );
     let dropped_before = rig.staging.deleted().len();
@@ -53,7 +53,7 @@ fn a_staged_snapshot_of_a_rewound_database_is_uploaded_after_a_restart() {
         "nothing staged is given up"
     );
     rig.settle(&mut next, T0 + 3);
-    assert_eq!(remote_newest(&rig), Some(4));
+    assert_eq!(remote_newest(&rig), Some(6));
     assert_eq!(next.snapshots().total(), 0, "no second snapshot");
     assert_eq!(
         restored(&rig),

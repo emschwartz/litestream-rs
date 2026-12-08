@@ -57,9 +57,12 @@ impl Situation {
     fn setup(self) -> Vec<Op> {
         let commit = |pages| Op::Commit { pages, grow: false };
         match self {
-            Self::SnapshotRequested => vec![Op::Tick, commit(2), Op::RequestSnapshot],
+            // The boot, and the takeover record a first start asks for before its first files
+            // (`docs/decisions/D431.md`).
+            Self::SnapshotRequested => vec![Op::Tick, Op::Tick, commit(2), Op::RequestSnapshot],
             Self::PassiveDue => {
-                let mut ops = vec![Op::Tick];
+                // As for a requested snapshot.
+                let mut ops = vec![Op::Tick, Op::Tick];
                 ops.extend((0..6).map(|_| commit(2)));
                 ops
             }
@@ -83,6 +86,9 @@ impl Situation {
             ],
             Self::TornWalBoot => vec![
                 Op::Shutdown,
+                // The cap and the bridge before it (`docs/decisions/D431.md`): with the bridge
+                // left, the boot would refuse the replica's cap as no file of its own.
+                Op::StagingDamage(MetaOp::DeleteNewest),
                 Op::StagingDamage(MetaOp::DeleteNewest),
                 Op::Wal(WalOp::TearHeader),
             ],

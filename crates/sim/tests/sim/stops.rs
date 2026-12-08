@@ -402,6 +402,9 @@ fn a_stop_after_a_drop_of_staged_files_ended_part_way_counts_the_wal_they_held()
         Op::CommitInTick { pages: 0 },
         Op::Tick,
         Op::Tick,
+        // The takeover record and the cap of the first files (`docs/decisions/D431.md`).
+        Op::Tick,
+        Op::Tick,
         list_fails(0, std::io::ErrorKind::Other),
         commit(1),
         list_fails(2, std::io::ErrorKind::ConnectionReset),

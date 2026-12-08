@@ -237,7 +237,7 @@ fn a_commit_inside_the_interval_waits_for_it_and_the_tick_names_the_wake() {
     let due = rig.settle(&mut actor, at + 1_000);
     assert_eq!(synced(&due), 1, "{due:?}");
     // The file is on the replica, and nothing is held any longer.
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 3);
+    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 4);
     assert_ne!(due.last().and_then(next_of), Some(Next::At(ts(at + 1_000))));
 }
 
@@ -296,7 +296,7 @@ fn a_due_checkpoint_syncs_inside_the_interval() {
         "{seen:?}"
     );
     // The third commit's file and the one the checkpoint staged after it.
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 4, "{seen:?}");
+    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 5, "{seen:?}");
 }
 
 /// A drain stages what is left at once: a stop does not wait out the interval.
@@ -361,10 +361,10 @@ fn after_a_restart_retention_reads_the_created_at_times_it_does_not_know() {
     drive(&mut rig, &mut restarted, now, now + 240_000);
     let second = bill(&rig, mark);
     assert!(second.contains_key(&(Request::Delete, 0)), "{second:?}");
-    // One level-0 file the first process left stays (the first file, which level 1 starts
-    // above), and each retention check reads its time again: two checks in four minutes.
+    // Two level-0 files the first process left stay (the first files, which level 1 starts
+    // above). No level-1 file will ever cover them, so no check reads their times.
     let again = second.get(&(Request::Head, 0)).copied().unwrap_or(0);
-    assert!(again <= 2, "{second:?}");
+    assert_eq!(again, 0, "{second:?}");
 }
 /// A compaction asks the replica nothing about its output key before it writes: the write
 /// is create-only, and the bucket's refusal is the answer the read gave. Go asks nothing

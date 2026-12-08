@@ -15,7 +15,7 @@ use lsr_core::{
 use lsr_ltx::PageSize;
 
 use super::{
-    CauseKind, EventMatch, Expect, SEED, SETTLE, Scenario, build, commit, ticks,
+    CauseKind, EventMatch, Expect, FIRST, SEED, SETTLE, Scenario, build, commit, ticks,
     vacuum_page_size_change, vacuum_page_size_change_and_back,
 };
 use crate::generate::{AppAt, AppOp, EnvFault, MetaOp, Op, RemoteOp, Target, WalOp};
@@ -418,9 +418,11 @@ fn transient(op: StoreOp) -> StoreError {
     }
 }
 
+/// A first commit, ticked until its first files are on the replica: the boot, the bridge and its
+/// cap (`docs/decisions/D431.md`), and their uploads.
 fn live() -> Vec<Op> {
     let mut ops = vec![commit(3, false)];
-    ops.extend(ticks(4));
+    ops.extend(ticks(FIRST));
     ops
 }
 
@@ -715,7 +717,7 @@ pub fn remote_file_deleted_externally() -> Scenario {
         "remote_file_deleted_externally",
         vec![
             vec![commit(3, false)],
-            ticks(4),
+            ticks(FIRST),
             vec![
                 remote_fault(
                     StoreOp::Read,
@@ -2072,8 +2074,9 @@ pub fn corrupt_l9_publish_then_power_loss() -> Scenario {
     snapshot_window("corrupt_l9_publish_then_power_loss")
 }
 
-/// The first snapshot rots in the window. Three ticks boot, sync and upload, so the next
-/// upload to the replica is level 9's (the first snapshot goes before any level).
+/// The first snapshot rots in the window. The first files' ticks without the spare one take
+/// the first files to the replica, so the next upload to it is level 9's (the first snapshot
+/// goes before any level).
 /// The snapshot job deletes what the store rejected; that delete fails, and
 /// power is lost before the retry.
 fn snapshot_window(name: &'static str) -> Scenario {
@@ -2081,7 +2084,7 @@ fn snapshot_window(name: &'static str) -> Scenario {
         name,
         vec![
             vec![commit(3, false)],
-            ticks(3),
+            ticks(FIRST - 1),
             vec![
                 remote_fault(StoreOp::Upload, 0, FaultShape::CorruptPublish),
                 remote_fault(

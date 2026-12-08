@@ -110,6 +110,9 @@ fn the_backlog_sent_before_a_drain_is_asked_again_is_judged_in_time() {
             grow: false,
         },
         Op::Tick,
+        // The takeover record and the cap of the first files (`docs/decisions/D431.md`).
+        Op::Tick,
+        Op::Tick,
         Op::Hold {
             hold: Hold::CredentialsRevoked,
             ticks: 160,

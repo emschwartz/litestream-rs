@@ -32,6 +32,8 @@ mod dropin_retention;
 #[cfg(test)]
 mod dropin_roles;
 #[cfg(test)]
+mod first_file_bridge;
+#[cfg(test)]
 mod fixtures;
 #[cfg(test)]
 mod go_compacts_levels;

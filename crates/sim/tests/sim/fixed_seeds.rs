@@ -192,6 +192,8 @@ mod page_size {
         let ops = [
             Op::CommitInTick { pages: 4 },
             Op::Tick,
+            // The takeover record the bridge asks for, then the bridge (`docs/decisions/D431.md`).
+            Op::Tick,
             Op::Vacuum {
                 page_size: PageSize::new(2048),
             },

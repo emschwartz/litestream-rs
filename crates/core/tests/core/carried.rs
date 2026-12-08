@@ -293,7 +293,18 @@ impl Rig {
             clock: &self.clock,
             notice: &mut |_| {},
         };
-        block_on(self.actor.tick(env, at(now)))
+        let tick = block_on(self.actor.tick(env, at(now)));
+        // The rig is the driver: it keeps the takeover record the actor asks for (a first start
+        // asks for one through its bridge, `docs/decisions/D431.md`) and ticks on.
+        if let Tick::Ran {
+            event: Event::TakeoverWanted(wanted),
+            ..
+        } = tick
+        {
+            self.actor.remember_takeover(wanted);
+            return self.tick(now);
+        }
+        tick
     }
 }
 

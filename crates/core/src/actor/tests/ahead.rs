@@ -33,7 +33,7 @@ fn stops(rig: &mut Rig, actor: &mut Actor) {
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
-    assert_eq!(actor.refused_through(), Some(tx(3)));
+    assert_eq!(actor.refused_through(), Some(tx(5)));
     assert_eq!(actor.snapshots().get(SnapshotCauseKind::AheadOfReplica), 0);
 }
 
@@ -55,7 +55,7 @@ fn a_new_meta_directory_over_the_replica_plus_more_snapshots_above_it() {
     assert_eq!(
         event(&boot),
         Some(&Event::Booted {
-            cause: Some(SnapshotCause::AheadOfReplica { tip: tx(3) })
+            cause: Some(SnapshotCause::AheadOfReplica { tip: tx(5) })
         }),
         "{boot:?}"
     );
@@ -67,13 +67,14 @@ fn a_new_meta_directory_over_the_replica_plus_more_snapshots_above_it() {
     );
     assert_eq!(actor.refused_through(), None);
     assert_eq!(actor.snapshots().get(SnapshotCauseKind::AheadOfReplica), 1);
-    for n in 1..=3 {
-        let at = page_one(&rig, RestoreTarget::Txid(tx(n)));
-        assert_eq!(u64::from(at), n, "transaction {n}");
+    // Commit 1 is the first files' bridge, through 2 (`docs/decisions/D431.md`).
+    for (n, at) in [(1, 2), (2, 4), (3, 5)] {
+        let page = page_one(&rig, RestoreTarget::Txid(tx(at)));
+        assert_eq!(u64::from(page), n, "commit {n}");
     }
-    // The lost meta directory may have left a put of 4 in flight, so the snapshot takes 4 and 5
-    // (`docs/decisions/D425.md`): 4 is inside it, and 5 is the database as it is.
-    assert_eq!(page_one(&rig, RestoreTarget::Txid(tx(5))), 4);
+    // The lost meta directory may have left a put of 6 in flight, so the snapshot takes 6 and 7
+    // (`docs/decisions/D425.md`): 6 is inside it, and 7 is the database as it is.
+    assert_eq!(page_one(&rig, RestoreTarget::Txid(tx(7))), 4);
     assert_eq!(page_one(&rig, RestoreTarget::Latest), 4);
 }
 
@@ -117,7 +118,7 @@ fn a_new_meta_directory_over_a_database_not_written_after_the_replica_still_stop
 fn a_takeover_record_short_of_the_replica_still_stops_over_a_database_ahead() {
     let mut rig = ahead(Some(T0 + 2));
     let mut actor = Actor::new(go_like());
-    actor.remember_takeover(TakeoverRecord::through(tx(2)));
+    actor.remember_takeover(TakeoverRecord::through(tx(4)));
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
         seen.last(),

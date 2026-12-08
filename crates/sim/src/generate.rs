@@ -473,6 +473,10 @@ pub enum MetaOp {
     /// Flips one byte of the newest level-0 file: the middle one, or the first after it whose
     /// flip changes what the file reads as (`World::flip_newest_staged`).
     FlipNewestByte,
+    /// Flips one byte of the oldest level-0 file as [`MetaOp::FlipNewestByte`] does the newest:
+    /// the first file, the bridge, while its cap waits behind it (`docs/decisions/D431.md`).
+    /// Scenarios only.
+    FlipOldestByte,
     /// Cuts the newest level-0 file to half its length.
     TruncateNewest,
     /// Rewrites the newest level-0 file with no WAL origin in its header.

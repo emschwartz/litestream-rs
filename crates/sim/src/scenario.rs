@@ -257,6 +257,11 @@ pub fn scenario_of(cause: SnapshotCause) -> &'static [fn() -> Scenario] {
 const SEED: u64 = 6;
 const SETTLE: usize = 8;
 
+/// Ticks that take a first commit over an empty replica onto it, with one to spare: the boot,
+/// the takeover record its bridge asks for, the bridge and its cap (`docs/decisions/D431.md`),
+/// and the tick that uploads both.
+const FIRST: usize = 6;
+
 fn ticks(n: usize) -> Vec<Op> {
     vec![Op::Tick; n]
 }
@@ -847,9 +852,9 @@ fn refused_until_removed(report: &RunReport) -> Result<(), String> {
     }
 }
 
-/// A staging backup holding the first transaction 1 is put back after the bucket
-/// rolled back and the engine took transaction 1 again, from a later commit, so the
-/// replica holds other bytes under that key. The boot reads the replica's file against the
+/// A staging backup holding the first files (the bridge over 1 and 2 and its cap at 3) is put
+/// back after the bucket rolled back to empty and the engine took those ids again, from a later
+/// commit, so the replica holds other bytes under those keys. The boot reads the replica's file against the
 /// staged one, finds them different, deletes the staged copy and snapshots above the
 /// replica's newest file: the replica's object is never written over.
 #[must_use]
@@ -858,13 +863,16 @@ pub fn staging_put_back_with_other_bytes_is_not_written_over_the_replica() -> Sc
         "staging_put_back_with_other_bytes_is_not_written_over_the_replica",
         vec![
             vec![Op::Shutdown, commit(3, false), Op::Meta(MetaOp::Save)],
+            // Twice: the first files are the bridge and its cap (`docs/decisions/D431.md`).
             vec![
+                Op::Remote(RemoteOp::RollBack),
                 Op::Remote(RemoteOp::RollBack),
                 Op::EnvFault(EnvFault::WipeStaging),
             ],
-            // Boot, sync, upload, snapshot and one maintenance listing: the engine stops short
-            // of the 60 s checkpoint that would stage a second file.
-            ticks(5),
+            // Boot, the takeover record, the bridge and its cap (`docs/decisions/D431.md`), their
+            // upload, the snapshot and one maintenance listing: the engine stops short of the 60 s
+            // checkpoint that would stage another file.
+            ticks(7),
             vec![
                 Op::Shutdown,
                 Op::Meta(MetaOp::Restore),
@@ -992,8 +1000,9 @@ pub fn newest_staged_file_truncated() -> Scenario {
 }
 
 /// The newest staged file of [`synced`] is damaged while the engine is down. [`synced`]
-/// stages and uploads transactions 1 and 2, so the torn newest staged file is 2, which the
-/// replica holds: the snapshot must take 3.
+/// stages and uploads its two commits, the first as the bridge over 1 and 2 and its cap at 3
+/// (`docs/decisions/D431.md`), so the torn newest staged file is 4, which the replica holds:
+/// the snapshot must take 5.
 fn torn_newest_staged_file(name: &'static str, damage: Vec<Op>) -> Scenario {
     build(
         name,
@@ -1002,7 +1011,7 @@ fn torn_newest_staged_file(name: &'static str, damage: Vec<Op>) -> Scenario {
             Expect::Event(EventMatch::Booted(Some(
                 CauseKind::NewestStagedFileUnreadable,
             ))),
-            Expect::Event(EventMatch::SnapshotAt(3)),
+            Expect::Event(EventMatch::SnapshotAt(5)),
             Expect::Oracle,
         ],
     )
@@ -1238,7 +1247,7 @@ pub fn pinned_on_zero_single_restart() -> Scenario {
         "pinned_on_zero_single_restart",
         vec![
             vec![commit(3, false)],
-            ticks(4),
+            ticks(FIRST),
             vec![
                 Op::OurReader { begin: false },
                 Op::OtherProcessCheckpoint(OtherProcessMode::Truncate),
@@ -1267,7 +1276,7 @@ pub fn truncate_failed_after_the_index_reset() -> Scenario {
         "truncate_failed_after_the_index_reset",
         vec![
             vec![commit(3, false)],
-            ticks(4),
+            ticks(FIRST),
             vec![
                 Op::OurReader { begin: false },
                 Op::EnvFault(EnvFault::TruncateFails),
@@ -1343,7 +1352,7 @@ pub fn truncate_threshold_crossed() -> Scenario {
         "truncate_threshold_crossed",
         vec![
             vec![commit(3, false)],
-            ticks(4),
+            ticks(FIRST),
             vec![Op::OtherProcessReader { begin: true }],
             (0..12).map(|_| commit(30, true)).collect(),
             ticks(SETTLE),

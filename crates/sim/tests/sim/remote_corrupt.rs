@@ -9,7 +9,7 @@ use lsr_sim::generate::{MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{AfterRestart, ClockLaw, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target};
 
-/// A replace (the store has no conditional writes) of level-0 file 2 stores 659 bytes of its
+/// A replace (the store has no conditional writes) of level-0 file 4 stores 659 bytes of its
 /// 660. The engine must not delete it (the key may hold an acknowledged object), a kill and a
 /// lying disk take the staged copy it would write again, and later files stand above the short
 /// one. Maintenance reads it when it merges and degrades on `RemoteCorrupt`: true, since the
@@ -23,7 +23,9 @@ fn a_short_object_left_on_the_replica_is_reported_as_remote_corrupt_in_the_perma
             ticks: 9,
         },
         Op::Pause { read: 8, millis: 0 },
-        Op::SecondWriter { ticks: 2 },
+        // Two ticks more than the run recorded before every first start took a takeover record
+        // and staged a cap after its bridge (`docs/decisions/D431.md`).
+        Op::SecondWriter { ticks: 4 },
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
@@ -73,7 +75,9 @@ fn a_short_object_left_on_the_replica_is_reported_as_remote_corrupt_in_the_perma
 #[test]
 fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
     let ops = [
-        Op::SecondWriter { ticks: 4 },
+        // Two ticks more than the run recorded before every first start took a takeover record
+        // and staged a cap after its bridge (`docs/decisions/D431.md`).
+        Op::SecondWriter { ticks: 6 },
         Op::EnvFault(EnvFault::Source(
             SourceOp::Open,
             SourceError::Io(ErrorKind::Other),
@@ -92,7 +96,7 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
             op: WalOp::RegrowSameSalts(0),
             ticks: 1,
         },
-        // The fourth upload: the third is the boot's bridge, sent in parts whose checksums
+        // The fourth upload, a single put: a bridge before it goes in parts whose checksums
         // catch the damage, and the store must keep a whole put's corrupted bytes.
         Op::StoreFault {
             target: Target::Remote,
@@ -153,6 +157,9 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
 /// The store keeps 1 byte less than it was sent of the newest level-0 file, and then `lost` says
 /// whether the meta directory, with the local copy in it, is deleted.
 fn short_newest_file(lost: bool) -> Vec<Op> {
+    // The first files are the bridge and its cap (`docs/decisions/D431.md`): the bridge goes
+    // first and is the newest until the cap follows, and the takeover record and the cap take
+    // two ticks more.
     let mut ops = vec![
         Op::StoreFault {
             target: Target::Remote,
@@ -160,6 +167,8 @@ fn short_newest_file(lost: bool) -> Vec<Op> {
             ahead: 0,
             shape: FaultShape::SizeMismatch,
         },
+        Op::Tick,
+        Op::Tick,
         Op::Tick,
         Op::Tick,
         Op::Tick,

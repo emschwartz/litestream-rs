@@ -189,8 +189,8 @@ fn a_rollback_while_running_is_seen_by_the_next_maintenance_listing() {
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
         "{seen:?}"
     );
-    assert_eq!(lost, 2);
-    assert_eq!(newest_l0(&rig), Some(4), "{seen:?}");
+    assert_eq!(lost, 4);
+    assert_eq!(newest_l0(&rig), Some(6), "{seen:?}");
     assert_eq!(restored(&rig), 2);
 }
 
@@ -563,4 +563,62 @@ fn failover_with_the_old_host_alive_never_publishes_one_id_twice() {
         stopped(&host_a) || stopped(&host_b),
         "{seen_a:?}\n{seen_b:?}"
     );
+}
+
+/// Two deployments started on one empty bucket, each with its own database and staging. Both
+/// boot over the empty replica and stage the bridge `1-2` and its cap `3-3`
+/// (`docs/decisions/D431.md`). The first bridge to land is taken as its own by the other, since
+/// the ids a bridge burns are the engine's own by decision (`docs/decisions/D425.md`), so the two
+/// meet at id 3 and one of them stops for another writer, under every interleaving tried. The one
+/// that keeps going is the one whose database the replica restores.
+#[test]
+fn two_deployments_on_one_empty_bucket_still_stop() {
+    for (each_a, each_b) in [(1, 1), (2, 1), (1, 2), (3, 1), (1, 3)] {
+        let mut a = Rig::new();
+        let mut b = Rig::new();
+        b.remote = a.remote.clone();
+        b.commit(9);
+        let (mut actor_a, mut actor_b) = (Actor::new(cfg()), Actor::new(cfg()));
+        let (mut done_a, mut done_b) = (None, None);
+        let mut now = T0;
+        for _ in 0..200 {
+            for (rig, actor, done, each) in [
+                (&mut a, &mut actor_a, &mut done_a, each_a),
+                (&mut b, &mut actor_b, &mut done_b, each_b),
+            ] {
+                for _ in 0..each {
+                    if done.is_some() {
+                        break;
+                    }
+                    *done = match rig.tick(actor, now) {
+                        Tick::Stopped(cause) => Some(Some(cause)),
+                        Tick::Ran {
+                            next: Next::OnWalChange,
+                            ..
+                        } => Some(None),
+                        Tick::Ran { .. } | Tick::Drained { .. } | Tick::DeadlineReached(_) => None,
+                    };
+                }
+            }
+            now += 100;
+            if done_a.is_some() && done_b.is_some() {
+                break;
+            }
+        }
+        let schedule = (each_a, each_b);
+        let stop = Some(Some(StopCause::OtherWriter));
+        assert!(
+            done_a == stop || done_b == stop,
+            "{schedule:?}: neither stopped: {done_a:?} {done_b:?}"
+        );
+        // Page 1 as each database's newest commit wrote it.
+        let survivor = match (done_a == stop, done_b == stop) {
+            (true, false) => Some(9),
+            (false, true) => Some(1),
+            (true, true) | (false, false) => None,
+        };
+        if let Some(page) = survivor {
+            assert_eq!(restored(&a), page, "{schedule:?}");
+        }
+    }
 }

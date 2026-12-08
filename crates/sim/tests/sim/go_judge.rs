@@ -111,7 +111,9 @@ fn tainted(seed: u64, judge: GoJudge) -> Result<lsr_sim::RunReport, lsr_sim::Fai
     let mut ops = vec![
         Op::WalDamage {
             op: WalOp::TruncateAtFrame(0),
-            ticks: 4,
+            // Two ticks more than before a first start took a takeover record and staged a cap
+            // after its bridge (`docs/decisions/D431.md`).
+            ticks: 6,
         },
         Op::SecondWriter { ticks: 1 },
         Op::EnvFault(EnvFault::WipeStaging),

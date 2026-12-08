@@ -125,13 +125,22 @@ impl Runner {
         let newest = self.w.model.newest_commit();
         let origin = self.w.newest_commit_held();
         let unstaged = newest.is_some() && origin.is_none_or(|(commit, _)| Some(commit) != newest);
+        // A file whose header names no WAL range (a snapshot, or the one-page cap after a bridge)
+        // holds the commit the model noted it was cut from: what follows that commit's end is
+        // what it lacks.
+        let held_end = origin.and_then(|(commit, end)| {
+            end.or_else(|| {
+                self.w
+                    .model
+                    .rec(commit)
+                    .map(|rec| (rec.salts, rec.end.get()))
+            })
+        });
         let unstaged_bytes = newest
             .filter(|_| unstaged)
             .and_then(|id| self.w.model.rec(id))
-            .map_or(0, |rec| match origin {
-                Some((_, Some((salts, end)))) if salts == rec.salts => {
-                    rec.end.get().saturating_sub(end)
-                }
+            .map_or(0, |rec| match held_end {
+                Some((salts, end)) if salts == rec.salts => rec.end.get().saturating_sub(end),
                 Some(_) | None => rec
                     .end
                     .get()

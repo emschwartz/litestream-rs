@@ -80,13 +80,14 @@ fn no_restore_is_polled_unless_the_run_draws_one() {
 /// listing holds (docs/decisions/D338.md), so no restore polled across that compaction may
 /// fail the run for it.
 ///
-/// Every part of the geometry is placed, none drawn. Transaction 6 is uploaded at 15 s and
-/// the process crashes before level 1 takes it. After a net step back of 14 s, transactions 7
-/// to 9 are stamped at about 3 s and 4 s, so transaction 6 is stamped after the instant
-/// (transaction 5's stamp plus 1 ms) and 7 to 9 at or before it. The restore starts ten ticks
-/// after transaction 9 is put and is polled once a tick: it lists level 0 before the
-/// compaction folds 6 to 9 into one level-1 file stamped at about 4 s, and level 1 after it,
-/// so it reaches 9 where the restore made at its start stopped at 5.
+/// Every part of the geometry is placed, none drawn. The first commit lands at 3, after the bridge
+/// and its cap (`docs/decisions/D431.md`). Transaction 8 is uploaded at 16 s and the process
+/// crashes before level 1 takes it. After a net step back of 15 s, transactions 9 to 11 are
+/// stamped at about 3 s and 4 s, so transaction 8 is stamped after the instant (transaction 7's
+/// stamp plus 1 ms) and 9 to 11 at or before it. The restore starts ten ticks after transaction
+/// 11 is put and is polled once a tick: it lists level 0 before the compaction folds 8 to 11 into
+/// one level-1 file stamped at about 4 s, and level 1 after it, so it reaches 11 where the restore
+/// made at its start stopped at 7.
 #[test]
 fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
     let burst = |ops: &mut Vec<Op>| {
@@ -101,15 +102,19 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
         ]);
     };
     let mut ops = Vec::new();
-    for _ in 0..5 {
+    for n in 0..5 {
         burst(&mut ops);
+        if n == 0 {
+            // The takeover record and the cap of the first files (`docs/decisions/D431.md`).
+            ops.extend([Op::Tick, Op::Tick]);
+        }
         ops.push(Op::ClockJump(3_000));
     }
     ops.push(Op::WalDamage {
         op: WalOp::FlipLastFrameBit,
         ticks: 7,
     });
-    // Transaction 6, uploaded and not yet compacted when the process dies.
+    // Transaction 8, uploaded and not yet compacted when the process dies.
     ops.extend([
         Op::Commit {
             pages: 1,
@@ -119,10 +124,10 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
         Op::Tick,
     ]);
     ops.push(Op::Crash(CrashKind::Process));
-    // A net step back of about fourteen seconds, after the crash has made the engine forget
+    // A net step back of about fifteen seconds, after the crash has made the engine forget
     // the time it last stamped.
     ops.push(Op::ClockJump(-44_667));
-    ops.push(Op::ClockJump(30_404));
+    ops.push(Op::ClockJump(29_404));
     ops.push(Op::WalDamage {
         op: WalOp::RegrowSameSalts(1),
         ticks: 7,
@@ -133,9 +138,9 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
     let opts = Opts {
         ladder: Some(ladder()),
         restore_script: Some(ScriptedRestore {
-            after_txid: 9,
+            after_txid: 11,
             wait_ticks: 10,
-            as_of_txid: 5,
+            as_of_txid: 7,
             plus_millis: 1,
             polls: 1,
         }),
@@ -159,8 +164,8 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
 /// snapshot was deleted before this restore finished, so it stopped at 9. Both answers fit the
 /// stamps the listing held. The excuse for stamps that run backwards must count the start's
 /// restore too (recorded from nightly simulator seed 0x0000126d6dde0688, shortened; run at seed
-/// 0x0000126d6dde0712 since the boot compares its newest file by its ends, D405, which moved
-/// the first seed's draws past the excuse).
+/// 0x0000126d6dde06b4 since a first start writes a bridge and a cap, `docs/decisions/D431.md`,
+/// which moved the earlier seeds' draws past the excuse).
 #[test]
 fn backwards_stamps_excuse_a_restore_whose_start_went_past_them() {
     use std::io::ErrorKind;
@@ -272,7 +277,7 @@ fn backwards_stamps_excuse_a_restore_whose_start_went_past_them() {
         restore_polls: 3,
         ..Opts::default()
     };
-    let report = run_ops(Seed::new(0x0000126d6dde0712), &ops, &opts)
+    let report = run_ops(Seed::new(0x0000126d6dde06b4), &ops, &opts)
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert!(report.reach.get("restore.during.backwards_stamps") > 0);
 }

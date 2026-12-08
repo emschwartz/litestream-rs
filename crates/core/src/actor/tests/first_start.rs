@@ -83,7 +83,11 @@ fn the_first_start_reads_each_page_once() {
         panic!("one snapshot expected: {level_9:?}");
     };
     assert_eq!(snapshot.key.range().min().get(), 1);
-    assert_eq!(snapshot.key.range().max().get(), 1);
+    assert_eq!(
+        snapshot.key.range().max().get(),
+        3,
+        "the bridge and its cap"
+    );
     assert_eq!(page_count(&rig, snapshot), PAGES);
     assert_eq!(
         rig.db.reads(),
@@ -97,7 +101,7 @@ fn the_first_start_reads_each_page_once() {
         .map(|f| f.size)
         .sum();
     assert_eq!(uploaded, held);
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 1);
+    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 2);
 }
 
 /// A first start reads nothing of the snapshot's key before it writes it, as Go reads nothing:
@@ -305,7 +309,11 @@ fn a_first_start_after_a_restore_does_not_hold_the_levels_or_write_another_snaps
     let mut actor = Actor::new(slow());
     let mut now = T0;
     let first = written(&mut rig, &mut actor, &mut now, i64::MAX, &mut |_| {});
-    assert_eq!(first, vec![0, 9], "the replica the restore starts from");
+    assert_eq!(
+        first,
+        vec![0, 0, 9],
+        "the replica the restore starts from: the bridge, its cap and the snapshot"
+    );
     rig.staging = Counting::default();
     let pages: Vec<_> = (2..=4000).map(|n| (pg(n), noisy(n))).collect();
     rig.wal.append_tx(&pages, nz(4000));
@@ -326,7 +334,7 @@ fn a_first_start_after_a_restore_does_not_hold_the_levels_or_write_another_snaps
             .collect();
         assert_eq!(
             ranges,
-            vec![(2, 4)],
+            vec![(4, 6)],
             "level {level} starts above the snapshot, at the bridge"
         );
     }
@@ -350,12 +358,12 @@ fn a_refused_first_snapshot_lets_the_levels_run_and_is_retried() {
             refused = true;
         }
     });
-    assert_eq!(order, vec![0, 1, 2, 3, 9]);
+    assert_eq!(order, vec![0, 0, 1, 2, 3, 9]);
     let snapshots = Rig::files(&rig.remote, Level::SNAPSHOT);
     let [snapshot] = snapshots.as_slice() else {
         panic!("one snapshot expected: {snapshots:?}");
     };
-    assert_eq!(snapshot.key.range().max().get(), 1);
+    assert_eq!(snapshot.key.range().max().get(), 3);
 }
 
 fn page_count(rig: &Rig, info: &FileInfo) -> u32 {
@@ -396,11 +404,11 @@ fn the_snapshot_of_a_first_start_restores_the_database() {
     rig.follow(&mut actor, T0 + 1000, 20);
     let first = Rig::files(&rig.remote, Level::ZERO)
         .into_iter()
-        .find(|f| f.key.range().max().get() == 1)
+        .find(|f| f.key.range().max().get() == 2)
         .unwrap();
     let second = Rig::files(&rig.remote, Level::ZERO)
         .into_iter()
-        .find(|f| f.key.range().max().get() == 2)
+        .find(|f| f.key.range().max().get() == 4)
         .unwrap();
     let store = &rig.remote.inner;
     assert!(restored_pages(store, RestoreTarget::Latest) == expected(2));
@@ -410,7 +418,7 @@ fn the_snapshot_of_a_first_start_restores_the_database() {
     let others: Vec<FileKey> = Level::ALL
         .iter()
         .flat_map(|level| Rig::files(&rig.remote, *level))
-        .filter(|f| !f.key.level().is_snapshot() || f.key.range().max().get() > 1)
+        .filter(|f| !f.key.level().is_snapshot() || f.key.range().max().get() > 3)
         .map(|f| f.key)
         .collect();
     block_on(store.delete(&others)).unwrap();
