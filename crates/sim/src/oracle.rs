@@ -910,7 +910,7 @@ fn write_once(
             continue;
         };
         let max = key.range().max();
-        let commit = put_commit(model, max, *origin, at);
+        let commit = put_commit(model, max, (*origin, *digest), at);
         match first.get(key) {
             Some((was, _)) if ground.excuses(key) => {
                 if was != digest {
@@ -938,15 +938,19 @@ fn write_once(
     Ok((count(judged), count(excused)))
 }
 
-/// The commit a put names by its WAL origin, as of recorder position `at`; none for a file that
-/// names no frames.
+/// The commit a put names, as of recorder position `at`: by its WAL origin, or for a file that
+/// names no frames (a cap, a snapshot of an empty WAL) by the note made when its bytes
+/// (`digest`) were staged, since a put that lands late may follow a newer file staged under
+/// its id.
 pub(crate) fn put_commit(
     model: &Model,
     max: Txid,
-    origin: Option<lsr_ltx::WalOrigin>,
+    (origin, digest): (Option<lsr_ltx::WalOrigin>, u64),
     at: usize,
 ) -> Option<CommitId> {
-    let o = origin.filter(|o| o.size() > 0)?;
+    let Some(o) = origin.filter(|o| o.size() > 0) else {
+        return model.snapshot_of(max, digest, at);
+    };
     let (salt1, salt2) = o.salts();
     let end = o.offset().saturating_add(o.size());
     let salts = Salts { salt1, salt2 };
@@ -976,7 +980,7 @@ pub(crate) fn sent_twice_of(
                 continue;
             };
             if put == key && !contents.iter().any(|(d, _)| d == digest) {
-                let commit = put_commit(model, key.range().max(), *origin, at);
+                let commit = put_commit(model, key.range().max(), (*origin, *digest), at);
                 contents.push((*digest, commit));
             }
         }

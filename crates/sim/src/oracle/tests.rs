@@ -230,6 +230,41 @@ fn a_restore_of_a_key_sent_twice_must_build_one_of_its_two_commits() {
     assert!(matches!(got, Violation::RestoreMismatch { .. }), "{got:?}");
 }
 
+/// A frameless file (a cap) whose put landed late, after its id was staged and put again from a
+/// later commit, names the commit its own bytes were staged from, not the newer file's.
+#[test]
+fn a_frameless_put_that_lands_late_names_the_commit_its_bytes_were_staged_from() {
+    let mut f = fixture();
+    let third = f.model.find(SALTS, wal_end(3).get(), usize::MAX).unwrap();
+    let at_tip = lsr_ltx::WalOrigin::new(wal_end(3).get(), 0, SALTS.salt1, SALTS.salt2).unwrap();
+    let cap = ltx(4, 4, 1, 12, Some(at_tip));
+    let len = f.recorder.len();
+    f.model.note_snapshot(
+        txid(4),
+        third,
+        false,
+        crate::store::content_digest(&cap),
+        len,
+    );
+    let fourth = f.model.commit(
+        &[(pgno(1), page(13))],
+        1,
+        AppCommit {
+            salts: SALTS,
+            end: wal_end(4),
+        },
+        f.recorder.len(),
+    );
+    put(&f.store, 0, 4, 4, &ltx(4, 4, 1, 13, Some(origin(4, 4))));
+    put(&f.store, 0, 4, 4, &cap);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 4, 4)]);
+    let commits: Vec<Option<CommitId>> = sent
+        .iter()
+        .flat_map(|s| s.contents.iter().map(|(_, commit)| *commit))
+        .collect();
+    assert_eq!(commits, vec![Some(fourth), Some(third)]);
+}
+
 /// The same for the law that one key holds one byte string: other bytes under a key not named
 /// are a rewrite, whatever else the run excused.
 #[test]
