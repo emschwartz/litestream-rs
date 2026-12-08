@@ -1394,7 +1394,7 @@ response = "continue. The level waits for its next window: one compaction per le
 signal = "None"
 at_risk = "None. The file stays at level 0, which retention does not delete before a level above covers it"
 recovery = "n/a"
-detected_by = "core::`a_level_is_compacted_once_in_each_window`, core::`a_level_this_engine_compacted_waits_for_its_next_window`, core::`a_compaction_in_the_window_before_leaves_this_one_open`, core::`a_full_compaction_leaves_the_window_open_for_the_backlog`, core::`the_pass_after_its_own_compaction_lists_nothing_to_learn_the_window_is_closed`; plant::`own-compaction-leaves-its-window-open`, plant::`full-compaction-closes-its-window`, plant::`compaction-closes-every-later-window`"
+detected_by = "core::`a_level_is_compacted_once_in_each_window`, core::`a_level_this_engine_compacted_waits_for_its_next_window`, core::`a_compaction_in_the_window_before_leaves_this_one_open`, core::`a_full_compaction_leaves_the_window_open_for_the_backlog`, core::`the_pass_after_its_own_compaction_lists_nothing_to_learn_the_window_is_closed`; plant::`own-compaction-leaves-its-window-open`, plant::`full-compaction-closes-its-window`, plant::`compaction-closes-every-later-window`, plant::`short-pass-relists-its-closed-window`"
 notes = "Before: the file uploaded after a window's compaction was compacted at once, two files per level per window for a steady writer, twice Go's PUTs at level 1"
 [[row]]
 table = "Restore"
