@@ -170,13 +170,27 @@ impl ReplicaReach {
         TxidRange::new(after, doubt)
     }
 
-    /// What a running drop of staged files vouches for, given the newest staged `staged` and
-    /// the drop's `cap`: what staging held, no further than this engine's own reach. A drop
+    /// What a running drop of the staged files from `from` on vouches for, given the newest
+    /// staged `staged` and the drop's `cap`: what staging held, no further than this engine's
+    /// own reach. A drop that takes the staged file at the id in doubt reaches the two ids the
+    /// bridge takes too, as a boot's drop does ([`boot_drop_through`]): staging no longer shows
+    /// the doubt, and the next boot remembers it only by a record past the replica's tip. A drop
     /// that reaches nothing on the replica needs no record.
-    pub(crate) fn drop_through(&self, staged: Option<Txid>, cap: Option<Txid>) -> Option<Txid> {
+    pub(crate) fn drop_through(
+        &self,
+        staged: Option<Txid>,
+        from: Txid,
+        cap: Option<Txid>,
+    ) -> Option<Txid> {
         let staged = staged?;
-        let reach = self.own_reach()?;
-        Some(cap.map_or(staged, |cap| staged.min(cap)).min(reach))
+        let held = self
+            .own_reach()
+            .map(|reach| cap.map_or(staged, |cap| staged.min(cap)).min(reach));
+        let burned = self
+            .doubt
+            .filter(|doubt| self.doubt_open() && from <= *doubt && staged >= *doubt)
+            .and_then(Txid::next);
+        held.max(burned)
     }
 
     /// An upload step ended at `state`: a put answered, a listing taken, or a failure that
@@ -346,3 +360,6 @@ pub(crate) fn boot_drop_through(tip: Option<Txid>, replica: Txid, local: Txid, f
     let held = replica.min(local);
     burned.map_or(held, |burned| burned.max(held))
 }
+
+#[cfg(test)]
+mod tests;

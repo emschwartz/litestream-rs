@@ -1,0 +1,10 @@
+# A running drop of the staged file at the id in doubt keeps a record no further than the engine's
+# own reach: after a restart the boot no longer finds the id in doubt, and new content goes out
+# under the key a put of the process before may still land at.
+name = "drop-forgets-the-id-in-doubt"
+fix = "claude/ownership-ledger"
+package = "lsr-core"
+tests = [
+    "reach::tests::a_drop_of_the_file_in_doubt_keeps_the_doubt_across_a_restart",
+]
+unaided_miss = "Needs a lost put of the file past the replica's tip, a restart, that staged file lost twice, a second restart and a late landing after the next file, in one history; the named test checks the record directly."

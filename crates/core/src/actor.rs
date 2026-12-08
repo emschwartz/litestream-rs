@@ -1359,11 +1359,17 @@ impl Actor {
     /// judged torn), so the record reaches `ReplicaReach::own_reach`, and no further:
     /// an id past it is not its own on the replica, and a record that vouched
     /// for it would let another writer's file there pass the next boot. With nothing confirmed and nothing sent, no record is needed.
-    fn vouch_before_drop(&mut self, task: Task, cap: Option<Txid>, now: Timestamp) -> Option<Tick> {
+    fn vouch_before_drop(
+        &mut self,
+        task: Task,
+        from: Txid,
+        cap: Option<Txid>,
+        now: Timestamp,
+    ) -> Option<Tick> {
         if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories {
             return None;
         }
-        let through = self.engine.reach.drop_through(self.staged(), cap)?;
+        let through = self.engine.reach.drop_through(self.staged(), from, cap)?;
         if self.kept.takeovers.covers(through) {
             return None;
         }
@@ -2567,7 +2573,7 @@ impl Actor {
         if let (Fault::StagedLost, UploadPlan::Upload(key)) = (failed.fault, plan)
             && self.kept.suspect_staged.replace(key) == Some(key)
         {
-            if let Some(tick) = self.vouch_before_drop(Task::Upload, None, now) {
+            if let Some(tick) = self.vouch_before_drop(Task::Upload, key.range().min(), None, now) {
                 return tick;
             }
             self.kept.suspect_staged = None;
@@ -2621,7 +2627,7 @@ impl Actor {
         match ours {
             Ok(true) => self.fault(Task::Upload, Fault::RemoteAheadOfLocal, now),
             Ok(false) => {
-                if let Some(tick) = self.vouch_before_drop(Task::Upload, Some(from), now) {
+                if let Some(tick) = self.vouch_before_drop(Task::Upload, from, Some(from), now) {
                     return tick;
                 }
                 self.set_upload(state);
@@ -2650,7 +2656,7 @@ impl Actor {
         // those files unconfirmed, and they stay this engine's own. An id past
         // `ReplicaReach::own_reach` cannot hold its own upload, so a file there is another
         // writer's.
-        let vouched = self.engine.reach.drop_through(self.staged(), cap);
+        let vouched = self.engine.reach.drop_through(self.staged(), from, cap);
         self.engine.witnesses.drop_from(from);
         let unsent = self.engine.in_flight.stop().await;
         if let Err(fault) = drop_staged_from(env.staging, from, &unsent).await {

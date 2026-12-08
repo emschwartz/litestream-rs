@@ -1,12 +1,12 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index f25789abb..4ddc1d753 100644
+index 7b4535a10..473f46421 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2650,7 +2650,7 @@ impl Actor {
+@@ -2656,7 +2656,7 @@ impl Actor {
          // those files unconfirmed, and they stay this engine's own. An id past
          // `ReplicaReach::own_reach` cannot hold its own upload, so a file there is another
          // writer's.
--        let vouched = self.engine.reach.drop_through(self.staged(), cap);
+-        let vouched = self.engine.reach.drop_through(self.staged(), from, cap);
 +        let vouched = self.staged().map(|staged| cap.map_or(staged, |cap| staged.min(cap)));
          self.engine.witnesses.drop_from(from);
          let unsent = self.engine.in_flight.stop().await;
