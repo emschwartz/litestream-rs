@@ -695,8 +695,8 @@ fn a_retry_names_who_waits_and_whether_it_counts_toward_a_stall() {
     };
     let tick = actor.fault(Task::Upload, Fault::StoreTransient, ts(T0));
     assert_eq!(waits(&tick), Some(crate::actor::Waits::Task(Task::Upload)));
-    let mut now = T0 + 1;
     for n in 0..STALLED_AFTER.get() * 2 {
+        let now = T0 + 1 + i64::from(n);
         let kept = crate::actor::Waiter::Kept(ts(now + 5_000));
         let tick = actor.fault(kept, Fault::StoreTransient, ts(now));
         assert_eq!(
@@ -704,7 +704,6 @@ fn a_retry_names_who_waits_and_whether_it_counts_toward_a_stall() {
             Some(crate::actor::Waits::Level),
             "failure {n}: {tick:?}"
         );
-        now += 1;
     }
     assert_eq!(actor.degraded(Task::Maintenance), None);
 }
