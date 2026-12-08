@@ -15,7 +15,8 @@
 //! file the provider listed it before, by where it was listed, so the next listing (which
 //! starts after that file, in the provider's own order) finds the ones left. Every fault is
 //! still an error: a page that does not parse, a truncated page without a token, keys outside
-//! the prefix, a key listed twice, a file at or before one already passed, a repeated token,
+//! the prefix, a key listed twice, a file at or before one already passed or at or before the
+//! cursor (a provider that ignored `start-after`), a repeated token,
 //! or an entry with no readable `LastModified`. Never a shorter listing.
 //!
 //! A listed file carries its `LastModified`, which is not a created-at time. The stored
@@ -51,6 +52,9 @@ struct Run<'a, T> {
     /// whole listing. A name seen twice is refused, so each counts once.
     unrecognized: BTreeMap<String, usize>,
     files_seen: usize,
+    /// The key every file of the next page must lie above: the cursor until a page is taken,
+    /// then the last file of the pages so far. Seeding it from the cursor holds the first page
+    /// to `start-after`, so a provider that ignores it is refused instead of listed short.
     last_file: Option<FileKey>,
     paging: Paging,
 }
@@ -79,7 +83,7 @@ impl<'a, T: Transport> Run<'a, T> {
             pending: VecDeque::new(),
             unrecognized: BTreeMap::new(),
             files_seen: 0,
-            last_file: None,
+            last_file: after.map(|cursor| FileKey::new(level, cursor)),
             paging: Paging::Start,
         }
     }
@@ -106,8 +110,9 @@ impl<'a, T: Transport> Run<'a, T> {
         let page = parse_list(response, &self.inner.prefix(), self.level)
             .map_err(|err| err.into_store(OP, None))?;
         // The files of one level have fixed-width names, so they list ascending on every
-        // provider and a page that starts at or before a file already passed has gone back (or
-        // repeated): the pages cannot be trusted whole. Other names may come in any order.
+        // provider and a page that starts at or before a file already passed (or, for the first
+        // page, at or before the cursor sent as `start-after`) has gone back, repeated, or
+        // ignored the seek: the pages cannot be trusted whole. Other names may come in any order.
         let first = page.files.first().map(|file| file.key);
         if first
             .zip(self.last_file)
