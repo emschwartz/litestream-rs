@@ -77,33 +77,70 @@ fn the_quiet_schedule_takes_no_snapshot_across_the_day_jump() {
     );
 }
 
-/// The most polls the first level-1 file and level-9 snapshot take to land.
-const SETTLE_POLLS: usize = 10;
-
-/// Moves the clock a poll at a time until the replica holds a level-9 snapshot and a level-1
-/// file (the snapshot is planned first, the level-1 file a poll or more later): from then on
-/// [`verifying_quietly`] writes neither. Stopping at the snapshot alone left the level-1 file
-/// to land in a later poll, where it could cover a level-0 file a test had just removed.
+/// Moves the clock until the replica holds a level-9 snapshot and a level-1 file: from then on
+/// [`verifying_quietly`] writes neither for the rest of the day. Stopping at the snapshot alone left
+/// the level-1 file to land in a later poll, where it could cover a level-0 file a test had just
+/// removed.
+///
+/// Every look at the replica waits first for the thread to park at the clock as it reads now
+/// (nothing is due), so it sees what the engine did at that time; how many polls the engine
+/// needed never counts. The boot plans the snapshot. Level 1 compacts only the level-0 files
+/// above it, and after the boot's passes only at a pass in a new window, the first of which is
+/// the next day boundary, 6,400 s after [`common::START`] (an upload books no pass before then, as Go's
+/// level monitor ticks once a window). So the level-1 file comes from crossing that boundary with
+/// a level-0 file above the snapshot already on the replica. When the snapshot holds every file
+/// (it was taken after the test's commits were uploaded) a commit gives level 1 its source; the
+/// timed checkpoint that crossing the boundary runs stages a file too, but after that pass.
 fn settle_maintenance(replicator: &Replicator, clock: &lsr_replica::FakeClockHandle, site: &Site) {
     let store = FsStore::new(&site.replica);
-    let mut jumped = false;
-    for polls in 0..SETTLE_POLLS {
-        let snapshots = block_on(store.list(Level::SNAPSHOT, None, PageLimit::MAX)).unwrap();
-        let one = Level::new(1).unwrap();
-        let level_one = block_on(store.list(one, None, PageLimit::MAX)).unwrap();
-        if !snapshots.files.is_empty() && !level_one.files.is_empty() {
+    let newest = |level: Level| {
+        block_on(store.list(level, None, PageLimit::MAX))
+            .unwrap()
+            .files
+            .last()
+            .map(|file| file.key.range().max())
+    };
+    let one = Level::new(1).unwrap();
+    parked_until(replicator, clock, site, || {
+        newest(Level::SNAPSHOT).is_some()
+    });
+    if newest(one).is_some() {
+        return;
+    }
+    let snapshot = newest(Level::SNAPSHOT);
+    if newest(Level::ZERO) <= snapshot {
+        site.commit(1);
+        advance(replicator, clock, POLL);
+        moved_until(replicator, clock, (POLL, 240), |h| {
+            caught_up(h) && replicated(h) > snapshot
+        });
+    }
+    // Day windows count from Go's zero time, which is a whole number of days before the Unix
+    // epoch, so the next window opens at the next Unix day boundary.
+    let day: i64 = 86_400_000;
+    let into_day = clock.now().unix_millis().rem_euclid(day);
+    let to_next = u64::try_from(day.saturating_sub(into_day)).unwrap();
+    advance(replicator, clock, Duration::from_millis(to_next));
+    parked_until(replicator, clock, site, || newest(one).is_some());
+}
+
+/// Moves the clock a poll at a time until `done` holds, looking only once the thread has parked
+/// at the clock as it reads now. Bounded by 240 polls of the fake clock, as [`moved_until`].
+fn parked_until(
+    replicator: &Replicator,
+    clock: &lsr_replica::FakeClockHandle,
+    site: &Site,
+    done: impl Fn() -> bool,
+) {
+    for _ in 0..240 {
+        let parked = waiting::seen_or(replicator, clock, &|_| false).unwrap();
+        assert!(parked.is_none());
+        if done() {
             return;
         }
-        // The engine syncs a commit once per poll interval, so a commit made right after the
-        // boot's file can reach the replica after the boot's first maintenance pass: that pass
-        // found nothing above the snapshot and the level's next window is the next day
-        // boundary, 6,400 s after [`common::START`]. Crossing it is what lands the level-1 file.
-        if polls >= 3 && !snapshots.files.is_empty() && !jumped {
-            jumped = true;
-            advance(replicator, clock, Duration::from_secs(6_400));
-        }
-        advance(replicator, clock, POLL);
+        clock.advance(POLL);
     }
+    let store = FsStore::new(&site.replica);
     let held: Vec<String> = Level::ALL
         .iter()
         .flat_map(|level| {
@@ -114,7 +151,7 @@ fn settle_maintenance(replicator: &Replicator, clock: &lsr_replica::FakeClockHan
                 .map(|file| format!("{:?}", file.key))
         })
         .collect();
-    panic!("no level-9 snapshot and level-1 file after {SETTLE_POLLS} polls: {held:?}");
+    panic!("the replica never got there in 240 polls: {held:?}");
 }
 
 fn replicated(health: &Health) -> Option<Txid> {
@@ -766,4 +803,43 @@ fn a_verify_stuck_in_the_store_does_not_delay_syncs() {
         verified_at
     );
     site.assert_restores(&*site.store());
+}
+
+/// [`settle_maintenance`] from a replica whose snapshot holds every level-0 file, as when the
+/// boot's snapshot was taken after the test's commit was uploaded: crossing the day boundary
+/// then finds nothing above the snapshot for level 1, and the checkpoint the crossing runs
+/// stages its file after that pass, so no level-1 file comes that day unless the helper gives
+/// level 1 a source first. It failed under load as "no level-9 snapshot and level-1 file after
+/// 10 polls: [0000/1-2, 0000/3-3, 0000/4-4, 0000/5-5, 0009/1-4]".
+#[test]
+fn settling_lands_a_level_one_file_when_the_snapshot_holds_every_file() {
+    let site = Site::new();
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        site.store(),
+        StartOptions {
+            config: verifying_quietly(),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    // A commit that beats the boot is in its files, and the snapshot that follows holds them all.
+    site.commit(1);
+    let store = FsStore::new(&site.replica);
+    let newest = |level: Level| {
+        block_on(store.list(level, None, PageLimit::MAX))
+            .unwrap()
+            .files
+            .last()
+            .map(|file| file.key.range().max())
+    };
+    parked_until(&replicator, &clock, &site, || {
+        newest(Level::SNAPSHOT).is_some()
+    });
+    assert_eq!(newest(Level::SNAPSHOT), newest(Level::ZERO));
+    assert_eq!(newest(Level::new(1).unwrap()), None);
+    settle_maintenance(&replicator, &clock, &site);
+    assert!(newest(Level::new(1).unwrap()).is_some());
 }
