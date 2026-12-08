@@ -24,6 +24,8 @@ struct Seen {
     at: i64,
     event: Option<Event>,
     lists: u32,
+    /// The listing calls of the tick: the level and the key each lists after.
+    listed: Vec<ListCall>,
     /// Keys the replica was asked to delete during the tick.
     deleted: usize,
 }
@@ -52,11 +54,13 @@ fn write_when(
         let mut now = second;
         for _ in 0..100 {
             let (lists, deleted) = (rig.remote.lists(), rig.remote.deleted().len());
+            let made = rig.remote.lists_made();
             let tick = rig.tick(actor, now);
             seen.push(Seen {
                 at: now,
                 event: event(&tick).cloned(),
                 lists: rig.remote.lists() - lists,
+                listed: rig.remote.lists_from(made),
                 deleted: rig.remote.deleted().len() - deleted,
             });
             match next_of(&tick) {
@@ -325,6 +329,88 @@ fn an_hour_of_uploads_over_20000_level_one_files_lists_a_bounded_number_of_reque
 #[test]
 fn an_hour_of_uploads_over_2900_level_one_files_lists_a_bounded_number_of_requests() {
     an_hour_stays_within_the_bounds(&STEADY);
+}
+
+/// Where the steady hour's LIST requests come from, a tally by cause: the kind of pass
+/// (whole or short), what that pass then did, what the maintenance pass before it did, and per
+/// level whether the request listed the level whole, after a key, or was a further page.
+/// Printed with `--nocapture`; the rows add up to the hour's count.
+#[test]
+fn the_steady_hours_list_requests_by_cause() {
+    let (mut rig, mut actor, now) = long_history(STEADY.files, (STEADY.maintenance)(STEADY.days));
+    let lists = rig.remote.lists();
+    let seen = write_every_second(&mut rig, &mut actor, now + 1000, 3600);
+    let tally = by_cause(&seen);
+    let total: u32 = tally.values().sum();
+    for (cause, count) in &tally {
+        eprintln!("{count:>5}  {cause}");
+    }
+    eprintln!("{total:>5}  in all");
+    assert_eq!(total, rig.remote.lists() - lists);
+}
+
+/// What a tick's maintenance did, as one word or so.
+fn outcome(event: Option<&Event>) -> String {
+    match event {
+        Some(Event::Maintained { event, .. }) => match event {
+            MaintainedEvent::Compacted(info) => {
+                format!("compacted into L{}", info.key.level().get())
+            }
+            MaintainedEvent::Snapshot(_) => "snapshot".to_owned(),
+            MaintainedEvent::Deleted(_) => "deleted".to_owned(),
+            MaintainedEvent::Replan => "replan".to_owned(),
+            MaintainedEvent::Repaired(_) => "repaired".to_owned(),
+            MaintainedEvent::Waiting { .. } => "waited".to_owned(),
+        },
+        Some(other) => format!("{other:?}")
+            .split([' ', '(', '{'])
+            .next()
+            .unwrap_or("")
+            .to_owned(),
+        None => "none".to_owned(),
+    }
+}
+
+/// The LIST requests of `seen` keyed by cause, as [`the_steady_hours_list_requests_by_cause`]
+/// describes.
+fn by_cause(seen: &[Seen]) -> std::collections::BTreeMap<String, u32> {
+    let mut tally = std::collections::BTreeMap::new();
+    let mut before = "none".to_owned();
+    for s in seen {
+        let now = outcome(s.event.as_ref());
+        if !s.listed.is_empty() {
+            let whole = s.listed.iter().any(|(l, after)| {
+                (1..=8).contains(&l.get())
+                    && after.is_none()
+                    && s.listed
+                        .iter()
+                        .find(|(m, _)| m == l)
+                        .map(|(_, a)| a.is_none())
+                        == Some(true)
+            });
+            let pass = if whole { "whole" } else { "short" };
+            let mut levels: Vec<u8> = Vec::new();
+            for (l, after) in &s.listed {
+                let how = if levels.contains(&l.get()) {
+                    "page"
+                } else if after.is_none() {
+                    "whole"
+                } else {
+                    "tail"
+                };
+                levels.push(l.get());
+                let key = format!(
+                    "{pass} pass, then {now:<16} after {before:<16} L{} {how}",
+                    l.get()
+                );
+                *tally.entry(key).or_default() += 1;
+            }
+        }
+        if matches!(s.event, Some(Event::Maintained { .. })) {
+            before = now;
+        }
+    }
+    tally
 }
 
 /// An idle writer after the history: passes with nothing due ask for nothing.
