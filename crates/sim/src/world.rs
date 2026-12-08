@@ -1087,6 +1087,27 @@ impl World {
             .max()
     }
 
+    /// How many level-0 files the replica holds past the newest level-1 file, read around the
+    /// wrappers: the inputs of the next level-1 compaction.
+    #[must_use]
+    pub fn remote_level_zero_pending(&self) -> u64 {
+        use lsr_core::Level;
+        let list = |level| {
+            block_on(crate::store::list_whole(&self.remote_raw, level))
+                .map(|listing| listing.files)
+                .unwrap_or_default()
+        };
+        let covered = list(Level::new(1).unwrap_or(Level::ZERO))
+            .iter()
+            .map(|file| file.key.range().max())
+            .max();
+        let pending = list(Level::ZERO)
+            .iter()
+            .filter(|file| Some(file.key.range().max()) > covered)
+            .count();
+        u64::try_from(pending).unwrap_or(u64::MAX)
+    }
+
     /// How many files the replica holds at every level, read around the wrappers: what a restore
     /// of its whole state could read.
     #[must_use]

@@ -24,8 +24,12 @@
 //!   simulator writes (a level-1 compaction first reads each input's trailer
 //!   from the replica to compare it with the staged copy, then the whole
 //!   input from one of the two); a boot reads back the newest file of each level and
-//!   the replica's newest level-0 file, a header first then the file. So replica reads
-//!   are at most two per compaction input, plus [`READS_PER_BOOT`] per boot, plus one per
+//!   the replica's newest level-0 file, a header first then the file. A level-1 compaction
+//!   that a restart came before is begun again after the boot, and reads the trailer of each
+//!   input an earlier process put from the replica again: a new process holds no token for
+//!   such a file (`docs/decisions/D236.md`). Its inputs are the level-0 files no level-1 file
+//!   covers ([`Spent::boot_inputs`]). So replica reads are at most two per compaction input,
+//!   plus [`READS_PER_BOOT`] per boot, plus one per level-0 file pending at each boot, plus one per
 //!   fault that failed a call (each such failure is retried), plus the restore a boot with an
 //!   empty staging directory may make to compare the database with the replica
 //!   ([`Spent::restores`]), plus
@@ -78,6 +82,10 @@ pub struct Spent {
     /// at most [`READS_PER_RESTORED_FILE`] times, and a boot that fails or stops makes the
     /// comparison again at its next start.
     pub restores: u64,
+    /// The level-0 files on the replica that no level-1 file covers, summed over every tick that
+    /// began unbooted: the inputs of the level-1 compaction the new process begins, each of whose
+    /// trailers it may read once from the replica.
+    pub boot_inputs: u64,
 }
 
 /// Judges the run's replica costs.
@@ -112,6 +120,7 @@ pub fn check(
     let reads = inputs
         .saturating_mul(2)
         .saturating_add(spent.boots.saturating_add(1).saturating_mul(READS_PER_BOOT))
+        .saturating_add(spent.boot_inputs)
         .saturating_add(spent.fault_hits)
         .saturating_add(
             spent
@@ -295,6 +304,57 @@ mod tests {
         };
         assert_eq!(check(&[], at(allowed), spent, &lost, &[]), Ok(()));
         assert!(check(&[], at(allowed + 1), spent, &lost, &[]).is_err());
+    }
+
+    /// Restarts come faster than a level-1 compaction lands, so each new process begins it again
+    /// and reads the trailer of every pending level-0 input from the replica, holding no token for
+    /// files an earlier process put (fresh simulator seed 0x4d3c7de374a2d3d8, two holds and
+    /// thirty-odd restarts). The budget charged those reads only to a compaction that landed.
+    /// Reads within a trailer per file pending at each boot pass; one more fails.
+    #[test]
+    fn a_compaction_begun_again_after_each_boot_is_charged_its_trailer_reads() {
+        let events: Vec<RecorderEvent> = (1..=40).map(|n| put(key(0, n, n), 162)).collect();
+        let boots = 30;
+        let spent = Spent {
+            boots,
+            boot_inputs: (boots + 1) * 40,
+            ..Spent::default()
+        };
+        let allowed = (boots + 1) * (READS_PER_BOOT + 40);
+        let lost = BTreeSet::new();
+        let at = |reads| RecorderCounts {
+            reads,
+            ..RecorderCounts::default()
+        };
+        assert_eq!(check(&events, at(allowed), spent, &lost, &[]), Ok(()));
+        assert!(check(&events, at(allowed + 1), spent, &lost, &[]).is_err());
+    }
+
+    /// A hundred level-0 files, a level-1 file over every ten, and ten boots that each find at
+    /// most ten files pending. An engine that read the pending trailers again at each of the ten
+    /// ticks of every boot, instead of once a boot, makes a thousand reads the design never
+    /// needs: the budget allows each boot only what was pending at it, so they overrun. (A
+    /// trailer per level-0 file the run ever put, per boot, would have allowed them.)
+    #[test]
+    fn trailers_read_again_every_tick_overrun_the_budget() {
+        let mut events: Vec<RecorderEvent> = (1..=100).map(|n| put(key(0, n, n), 162)).collect();
+        events.extend((0..10).map(|k| put(key(1, k * 10 + 1, k * 10 + 10), 1_000)));
+        let boots = 10;
+        let spent = Spent {
+            boots,
+            boot_inputs: boots * 10,
+            ..Spent::default()
+        };
+        let needed = 100 * 2 + (boots + 1) * READS_PER_BOOT + boots * 10;
+        let lost = BTreeSet::new();
+        let at = |reads| RecorderCounts {
+            reads,
+            ..RecorderCounts::default()
+        };
+        assert_eq!(check(&events, at(needed), spent, &lost, &[]), Ok(()));
+        let every_tick = boots * 10 * 10;
+        assert!(check(&events, at(needed + every_tick), spent, &lost, &[]).is_err());
+        assert!(needed + every_tick <= needed - boots * 10 + (boots + 1) * 100);
     }
 
     /// A second read the store was refused, or that gave other bytes, fails the commit that asked

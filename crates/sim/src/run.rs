@@ -605,6 +605,9 @@ struct Runner {
     /// The replica files a restore could read, summed over the ticks that began unbooted with
     /// nothing staged ([`budget::Spent::restores`]).
     restore_files: u64,
+    /// The level-0 files pending a level-1 compaction, summed over every tick that began unbooted
+    /// (`crate::budget::Spent::boot_inputs`).
+    boot_inputs: u64,
     /// Bucket rollbacks and removals of the newest file: each may cost the
     /// engine a relist once it learns of the loss.
     regressions: u32,
@@ -797,6 +800,7 @@ impl Runner {
             rate_active: false,
             failed_boots: 0,
             restore_files: 0,
+            boot_inputs: 0,
             regressions: 0,
             settling: false,
             pacing: false,
@@ -1187,6 +1191,11 @@ impl Runner {
         } else {
             // A boot's spare is for its own tick: nothing after it may spend what is left.
             self.spare = crate::cost::Spare::default();
+        }
+        if booting {
+            self.boot_inputs = self
+                .boot_inputs
+                .saturating_add(self.w.remote_level_zero_pending());
         }
         if booting && self.w.staged_level_zero().is_empty() {
             self.restore_files = self
@@ -3698,6 +3707,7 @@ impl Runner {
             fault_hits: hits(&self.w.remote_faults),
             degraded_retries: self.report.reach.get("event.Degraded"),
             restores: self.restore_files,
+            boot_inputs: self.boot_inputs,
         };
         crate::budget::check(
             &self.w.remote_recorder.events(),

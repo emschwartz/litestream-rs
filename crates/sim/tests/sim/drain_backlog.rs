@@ -259,3 +259,52 @@ fn a_first_start_drained_at_once_sends_its_bridge_and_cap_within_the_slice_cap()
     });
     assert!(cap, "the drain sent no cap");
 }
+
+/// Readers held, then a full disk, with the replica down for good in the tail: the run restarts
+/// the engine over thirty times while a level-1 compaction never lands, and each new process
+/// begins it again and reads every level-0 input's trailer from the replica, holding no token for
+/// files an earlier process put (docs/decisions/D236.md). The read budget charged those reads only
+/// to a compaction that landed, and failed four of these eight runs (fresh simulator seed
+/// 0x4d3c7de374a2d3d8, cut to this shape). It now charges a trailer per level-0 file pending at each boot.
+#[test]
+fn compactions_begun_again_after_each_restart_stay_within_the_read_budget() {
+    let ops = [
+        Op::Hold {
+            hold: Hold::ReadersHeld,
+            ticks: 68,
+        },
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 139,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        overlap: true,
+        error_domain: true,
+        remote_s3: true,
+        latency_tail: true,
+        after_restart: lsr_sim::AfterRestart::Busy,
+        truncate_pages: NonZeroU32::new(2),
+        slice_bytes: NonZeroU64::new(256),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(
+                vec![3798, 18_990, 75_960],
+                303_840,
+                352_939,
+                Some(12_658),
+                4743,
+            )
+            .expect("a ladder"),
+        ),
+        permanent: vec![Condition::StoreDown],
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    for seed in 1..=8 {
+        if let Err(failure) = run_ops(Seed::new(seed), &ops, &opts) {
+            panic!("seed {seed}: {failure}");
+        }
+    }
+}
