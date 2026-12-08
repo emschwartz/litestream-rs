@@ -696,7 +696,7 @@ fn follow_mode_is_refused_as_not_built() {
     for line in ["restore -f -o o s3://b/p", "restore --f=true /data/db"] {
         assert_eq!(usage(line), UsageError::FollowNotBuilt, "{line}");
     }
-    assert!(UsageError::FollowNotBuilt.to_string().contains("#177"));
+    assert!(UsageError::FollowNotBuilt.to_string().contains("#435"));
 }
 
 #[test]

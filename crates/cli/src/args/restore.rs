@@ -176,7 +176,7 @@ pub(super) const HELP: &[FlagRow] = &[
     FlagRow {
         name: "--allow-earlier",
         value: None,
-        help: "With --timestamp, restore the newest state provably before the instant when the instant falls inside a compacted file, instead of refusing.",
+        help: "with --timestamp, when the instant falls inside a compacted file: restore the newest state provably before it instead of refusing",
     },
     FlagRow {
         name: "--clear-journal-files",
@@ -231,12 +231,12 @@ pub(super) const HELP: &[FlagRow] = &[
     FlagRow {
         name: "-f",
         value: None,
-        help: "Go's follow mode, which is not built yet (#177): refused",
+        help: "Go's follow mode, which is not built yet (#435): refused",
     },
     FlagRow {
         name: "-follow-interval",
         value: Some("<duration>"),
-        help: "accepted for Go's -f, which is not built yet (#177); -f itself is refused",
+        help: "accepted for Go's -f, which is not built yet (#435); -f itself is refused",
     },
     FlagRow {
         name: "--json",

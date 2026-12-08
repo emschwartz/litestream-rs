@@ -8,7 +8,7 @@
 //! beside it. Tokens name these paths, another database (`OTHER`), the replica's URL
 //! (`URL`), an empty replica's (`EMPTYURL`), a txid the replica holds (`TXID`), and are
 //! drawn with `restore`'s flags in Go's spellings, bad values, `--`, help and an undefined
-//! flag. `-f` is left out: Go's follow mode runs until killed, and `lsr` refuses it (#177).
+//! flag. `-f` is left out: Go's follow mode runs until killed, and `lsr` refuses it (#435).
 //!
 //! Three things must agree: the exit code (both exit 1 on every failure, D47); the class of
 //! a failure, read from standard error; and the directory afterwards, file by file, a
