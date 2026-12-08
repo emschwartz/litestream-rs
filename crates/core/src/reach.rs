@@ -185,12 +185,7 @@ impl ReplicaReach {
     /// bridge takes too, as a boot's drop does ([`boot_drop_through`]): staging no longer shows
     /// the doubt, and the next boot remembers it only by a record past the replica's tip. A drop
     /// that reaches nothing on the replica needs no record.
-    pub(crate) fn drop_through(
-        &self,
-        staged: Option<Txid>,
-        from: Txid,
-        cap: Option<Txid>,
-    ) -> Option<Txid> {
+    fn drop_through(&self, staged: Option<Txid>, from: Txid, cap: Option<Txid>) -> Option<Txid> {
         let staged = staged?;
         let held = self
             .own_reach()
@@ -228,9 +223,18 @@ impl ReplicaReach {
         self.upload = UploadState::ListFirst { confirmed: None };
     }
 
+    /// What a running drop of the staged files from `from` on vouches for, to be kept in a
+    /// takeover record before the delete and handed back to the ledger by it ([`Remember`]).
+    pub(crate) fn vouch_drop(&self, staged: Option<Txid>, from: Txid, cap: Option<Txid>) -> Vouch {
+        Vouch {
+            from,
+            through: self.drop_through(staged, from, cap),
+        }
+    }
+
     /// A drop from `from` failed and the staged files are still there: list first, from below
     /// `from`, so the listing judges them again before anything is uploaded.
-    pub(crate) fn drop_failed(&mut self, from: Txid) {
+    fn drop_failed(&mut self, from: Txid) {
         let confirmed = self.confirmed().min(from.prev());
         self.upload = UploadState::ListFirst { confirmed };
     }
@@ -241,17 +245,62 @@ impl ReplicaReach {
         self.vouched = self.vouched.max(Some(through));
     }
 
-    /// A running drop deleted the staged files from `from` on, having vouched through
-    /// `vouched` ([`Self::drop_through`]). Those ids stay this engine's own; the file at `from`
-    /// may be on its way to the replica, so no new content takes that id unless a listing shows
-    /// the put landed; and a listing comes first, so the snapshot goes above what it finds.
-    pub(crate) fn dropped(&mut self, from: Txid, vouched: Option<Txid>) {
+    /// A running drop deleted the staged files from the vouch's id on. The ids it vouched for
+    /// stay this engine's own; the file at its first id may be on its way to the replica, so no
+    /// new content takes that id unless a listing shows the put landed; and a listing comes
+    /// first, so the snapshot goes above what it finds.
+    fn dropped(&mut self, vouch: Vouch) {
+        let Vouch {
+            from,
+            through: vouched,
+        } = vouch;
         self.vouched = self.vouched.max(vouched);
         let confirmed = self.confirmed();
         let sent = Some(from).filter(|from| Some(*from) <= vouched && Some(*from) > confirmed);
         self.doubt = self.doubt.max(sent);
         if self.vouched > confirmed {
             self.upload = UploadState::ListFirst { confirmed };
+        }
+    }
+}
+
+/// What a running drop vouches for ([`ReplicaReach::vouch_drop`]): how far its takeover record
+/// must reach before the delete, and what the ledger learns from the delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Vouch {
+    from: Txid,
+    through: Option<Txid>,
+}
+
+impl Vouch {
+    /// The newest id the drop vouches for; `None` when it reaches nothing on the replica.
+    pub(crate) const fn through(self) -> Option<Txid> {
+        self.through
+    }
+}
+
+/// Where a delete of staged files leaves what it vouched for. [`crate::upload::drop_staged_from`]
+/// takes one and hands it its outcome, and the ledger's drop writers are private to this module,
+/// so a running drop cannot delete staged files without the ledger learning it.
+#[derive(Debug)]
+pub(crate) enum Remember<'a> {
+    /// A running drop: the ledger learns what it vouched for once the files are gone, and that
+    /// they are still there when the delete fails.
+    Ledger(&'a mut ReplicaReach, Vouch),
+    /// A boot's drop: the takeover record its gate asked for first keeps it, and the engine the
+    /// boot builds starts from that record.
+    Record,
+    /// A local course's drop: nothing staged on it was ever uploaded.
+    NothingSent,
+}
+
+impl Remember<'_> {
+    /// The delete ended: `done` when every file is gone.
+    pub(crate) fn ended(self, done: bool) {
+        match self {
+            Self::Ledger(reach, vouch) if done => reach.dropped(vouch),
+            Self::Ledger(reach, vouch) => reach.drop_failed(vouch.from),
+            Self::Record | Self::NothingSent => {}
         }
     }
 }

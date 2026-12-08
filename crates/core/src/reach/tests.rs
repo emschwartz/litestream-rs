@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use lsr_ltx::{Txid, TxidRange};
 
-use super::{ReplicaReach, Takeovers, boot_doubt, boot_drop_through};
+use super::{Remember, ReplicaReach, Takeovers, boot_doubt, boot_drop_through};
 use crate::layout::{FileKey, Level};
 use crate::takeover::TakeoverRecord;
 use crate::upload::UploadState;
@@ -279,11 +279,14 @@ impl World {
     /// `Actor::vouch_before_drop`: the driver writes the record at once.
     fn vouch_before_drop(&mut self, from: u64, cap: Option<u64>) {
         let engine = self.engine();
-        let through =
+        let vouch =
             engine
                 .reach
-                .drop_through(txid(engine.pos), txid(from).unwrap(), cap.and_then(txid));
-        if let Some(through) = through.filter(|through| !engine.takeovers.covers(*through)) {
+                .vouch_drop(txid(engine.pos), txid(from).unwrap(), cap.and_then(txid));
+        if let Some(through) = vouch
+            .through()
+            .filter(|through| !engine.takeovers.covers(*through))
+        {
             self.write_record(through.get());
         }
     }
@@ -296,13 +299,13 @@ impl World {
     /// `Actor::lose_staged`.
     fn lose_staged(&mut self, from: u64, cap: Option<u64>) {
         let engine = self.engine();
-        let vouched =
+        let vouch =
             engine
                 .reach
-                .drop_through(txid(engine.pos), txid(from).unwrap(), cap.and_then(txid));
+                .vouch_drop(txid(engine.pos), txid(from).unwrap(), cap.and_then(txid));
         self.staged.retain(|(key, _)| key.1 < from);
         let engine = self.engine();
-        engine.reach.dropped(txid(from).unwrap(), vouched);
+        Remember::Ledger(&mut engine.reach, vouch).ended(true);
         engine.pos = from.saturating_sub(1);
         engine.snapshot = true;
         let burns = engine.reach.burns(txid(from.saturating_sub(1)))

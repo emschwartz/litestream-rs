@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 7b4535a10..843339839 100644
+index 7ab3bbf98..e4ef08866 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
 @@ -1366,7 +1366,7 @@ impl Actor {
@@ -10,8 +10,8 @@ index 7b4535a10..843339839 100644
 +        if self.kept.cfg.responses.other_writer != OtherWriter::Stop || task == task {
              return None;
          }
-         let through = self.engine.reach.drop_through(self.staged(), from, cap)?;
-@@ -3543,6 +3543,9 @@ impl BootGate {
+         let through = self
+@@ -3546,6 +3546,9 @@ impl BootGate {
          let Takeover::Vouch(record) = self.takeover else {
              return Ok(());
          };

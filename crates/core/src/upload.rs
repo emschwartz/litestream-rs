@@ -109,7 +109,7 @@ use crate::inventory::{EmptyLevels, Inventory, InventoryError};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::ltx_read::verified;
 use crate::publish::{self, Open, Unpublished, Writer};
-use crate::reach::ReplicaReach;
+use crate::reach::{Remember, ReplicaReach};
 use crate::store::{
     Again, BoxFuture, Flight, ListAt, ObjectStore, Opened, PageLimit, ReadLen, Reread, Rest,
     Seeing, Seen, StoreError, StoreOp, WriteMode,
@@ -821,6 +821,17 @@ pub(crate) async fn staged_from<L: Role>(
 /// # Errors
 /// The staging store's fault when it cannot list or delete.
 pub(crate) async fn drop_staged_from<L: Role>(
+    staging: &L,
+    from: Txid,
+    unsent: &Unsent<'_>,
+    remember: Remember<'_>,
+) -> Result<(), Fault> {
+    let deleted = delete_staged_from(staging, from, unsent).await;
+    remember.ended(deleted.is_ok());
+    deleted
+}
+
+async fn delete_staged_from<L: Role>(
     staging: &L,
     from: Txid,
     unsent: &Unsent<'_>,

@@ -146,7 +146,7 @@ use crate::maintain::{
 use crate::pages::{PageChecksumTable, Seeding, snapshot_clears};
 use crate::position::{Position, SyncedThrough, WalFileLen};
 use crate::publish::{Handoff, Why};
-use crate::reach::{Owner, ReplicaReach, boot_doubt, boot_drop_through};
+use crate::reach::{Owner, Remember, ReplicaReach, boot_doubt, boot_drop_through};
 use crate::recover::{
     BootWal, FrameCheck, Miss, NewestStagedFile, PositionSource, Probes, RecoverEvent, Recovered,
     Scanned, Verdict, WalView, newest_level_zero, newest_replica_level_zero, read_header,
@@ -1369,7 +1369,11 @@ impl Actor {
         if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories {
             return None;
         }
-        let through = self.engine.reach.drop_through(self.staged(), from, cap)?;
+        let through = self
+            .engine
+            .reach
+            .vouch_drop(self.staged(), from, cap)
+            .through()?;
         if self.kept.takeovers.covers(through) {
             return None;
         }
@@ -2656,25 +2660,24 @@ impl Actor {
         // those files unconfirmed, and they stay this engine's own. An id past
         // `ReplicaReach::own_reach` cannot hold its own upload, so a file there is another
         // writer's.
-        let vouched = self.engine.reach.drop_through(self.staged(), from, cap);
+        let vouch = self.engine.reach.vouch_drop(self.staged(), from, cap);
         self.engine.witnesses.drop_from(from);
         let unsent = self.engine.in_flight.stop().await;
-        if let Err(fault) = drop_staged_from(env.staging, from, &unsent).await {
+        // The ids the drop vouched for stay this engine's own, the file at `from` may be on its
+        // way to the replica, and a listing confirms what landed before maintenance or a
+        // snapshot judges it (`ReplicaReach::vouch_drop`).
+        let remember = Remember::Ledger(&mut self.engine.reach, vouch);
+        if let Err(fault) = drop_staged_from(env.staging, from, &unsent, remember).await {
             // The staged files from `from` on are still there, and the next
             // upload would take the one after the confirmed transaction as
-            // following it. List first, from below `from`, so the listing
-            // judges the divergence again and this runs again before anything
-            // is uploaded.
-            self.engine.reach.drop_failed(from);
+            // following it. The ledger lists first, from below `from`, so the
+            // listing judges the divergence again and this runs again before
+            // anything is uploaded.
             self.engine
                 .witnesses
                 .confirmed(self.engine.reach.confirmed());
             return self.fault(Task::Upload, fault, now);
         }
-        // The ids the drop vouched for stay this engine's own, the file at `from` may be on its
-        // way to the replica, and a listing confirms what landed before maintenance or a
-        // snapshot judges it (`ReplicaReach::dropped`).
-        self.engine.reach.dropped(from, vouched);
         // The position is past `from`; a snapshot after it would leave a hole.
         let cause = SnapshotCause::NewestStagedFileUnreadable;
         self.engine.course = Course::Snapshot {
@@ -3771,7 +3774,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
             return Err(BootStep::Refused(tip));
         }
         gate.vouch(remote, tip, from).await?;
-        drop_staged_from(staging, from, unsent).await?;
+        drop_staged_from(staging, from, unsent, Remember::Record).await?;
     }
     let Scan {
         tokens,
@@ -3793,7 +3796,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         Some((key, Bad::Unreadable)) => {
             let from = key.range().min();
             gate.vouch(remote, tip, from).await?;
-            drop_staged_from(staging, from, unsent).await?;
+            drop_staged_from(staging, from, unsent, Remember::Record).await?;
             (Some(from), None)
         }
         Some(refused @ (key, Bad::Unchained)) => {
@@ -3802,7 +3805,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
             }
             let from = key.range().min();
             gate.vouch(remote, tip, from).await?;
-            drop_staged_from(staging, from, unsent).await?;
+            drop_staged_from(staging, from, unsent, Remember::Record).await?;
             // A read, not a listing: a listing may lag the replica's writes, and one that
             // leaves the key out would let new content take a transaction the replica holds.
             let held = crate::store::exists(remote, &key)
