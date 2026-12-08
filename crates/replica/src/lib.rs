@@ -92,7 +92,9 @@
 //! - **Restore:** one 4 MiB chunk of the file being read plus 3 MiB: 7 MiB, whatever the
 //!   database's size or the chain's length, since each file is one GET whose body is read as the
 //!   decoder takes it (`a_restore_through_the_real_client_holds_one_chunk`; the same law at one
-//!   to four GiB in `crates/core/tests/core/mem_big.rs`).
+//!   to four GiB in `crates/core/tests/core/mem_big.rs`). A restore into a file ([`local::FileSink`])
+//!   adds its 1 MiB run of pages (`RUN_BYTES`; `docs/decisions/D451.md`), held once, and
+//!   `consecutive_pages_are_written_in_runs` pins that a run is one write.
 //! - **Idle:** a replicator on a quiet database holds about 1 MiB of live heap (the page
 //!   checksum table and the HTTP client's idle connections: up to 16, 160 KiB of buffers each, which only a
 //!   16-wide batch leaves open).
