@@ -335,8 +335,9 @@ fn an_hour_of_uploads_over_2900_level_one_files_lists_a_bounded_number_of_reques
 
 /// Where the steady hour's LIST requests come from, a tally by cause: the kind of pass
 /// (whole or short), what that pass then did, what the maintenance pass before it did, and per
-/// level whether the request listed the level whole, after a key, or was a further page.
-/// Printed with `--nocapture`; the rows add up to the hour's count.
+/// level whether the request listed the level whole, after a key, or was a further page. Every
+/// cause must be one of [`CAUSES`] and stay within its bound, so a new cause, or one that
+/// grows, fails here with the table printed (`--nocapture`); the rows add up to the hour's count.
 #[test]
 fn the_steady_hours_list_requests_by_cause() {
     let (mut rig, mut actor, now) = long_history(STEADY.files, (STEADY.maintenance)(STEADY.days));
@@ -349,7 +350,141 @@ fn the_steady_hours_list_requests_by_cause() {
     }
     eprintln!("{total:>5}  in all");
     assert_eq!(total, rig.remote.lists() - lists);
+    for (cause, count) in &tally {
+        let measured = CAUSES
+            .iter()
+            .find(|(known, _)| known == cause)
+            .map(|(_, n)| *n);
+        let Some(measured) = measured else {
+            panic!("{count} LIST requests from a cause the table does not hold: {cause}");
+        };
+        // The same headroom as the hour's bound over its measured count: a fifth, and two
+        // for a cause seen once or twice.
+        let bound = measured + measured / 5 + 2;
+        assert!(
+            *count <= bound,
+            "{count} LIST requests from {cause}, measured {measured}, bound {bound}"
+        );
+    }
 }
+
+/// The causes of the steady hour's LIST requests and how many each made when measured: 266 in
+/// all. The pass after this engine's own level-1 compaction lists nothing
+/// (`docs/decisions/D456.md`); before, it made 119 more.
+const CAUSES: &[(&str, u32)] = &[
+    (
+        "short pass, then compacted into L1, after deleted: L0 whole",
+        1,
+    ),
+    (
+        "short pass, then compacted into L1, after deleted: L1 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L1, after deleted: L9 whole",
+        1,
+    ),
+    (
+        "short pass, then compacted into L1, after waited: L0 whole",
+        116,
+    ),
+    (
+        "short pass, then compacted into L1, after waited: L1 tail",
+        8,
+    ),
+    (
+        "short pass, then compacted into L2, after compacted into L1: L0 whole",
+        1,
+    ),
+    (
+        "short pass, then compacted into L2, after compacted into L1: L2 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L0 whole",
+        12,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L1 tail",
+        4,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L2 tail",
+        4,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L3 tail",
+        4,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L9 whole",
+        4,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L0 whole",
+        1,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L1 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L2 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L3 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L9 whole",
+        1,
+    ),
+    (
+        "short pass, then deleted, after compacted into L3: L0 whole",
+        1,
+    ),
+    (
+        "short pass, then deleted, after compacted into L3: L1 tail",
+        1,
+    ),
+    (
+        "short pass, then deleted, after compacted into L3: L9 whole",
+        1,
+    ),
+    ("short pass, then deleted, after deleted: L0 whole", 30),
+    ("short pass, then deleted, after deleted: L1 tail", 30),
+    ("short pass, then deleted, after deleted: L2 tail", 3),
+    ("short pass, then deleted, after deleted: L3 tail", 3),
+    ("short pass, then deleted, after deleted: L9 whole", 3),
+    ("short pass, then waited, after deleted: L0 whole", 1),
+    ("short pass, then waited, after deleted: L1 tail", 1),
+    ("short pass, then waited, after deleted: L3 tail", 1),
+    (
+        "whole pass, then compacted into L1, after waited: L0 whole",
+        4,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L1 page",
+        9,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L1 whole",
+        4,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L2 whole",
+        4,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L3 whole",
+        4,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L9 whole",
+        4,
+    ),
+];
 
 /// What a tick's maintenance did, as one word or so.
 fn outcome(event: Option<&Event>) -> String {
@@ -402,7 +537,7 @@ fn by_cause(seen: &[Seen]) -> std::collections::BTreeMap<String, u32> {
                 };
                 levels.push(l.get());
                 let key = format!(
-                    "{pass} pass, then {now:<16} after {before:<16} L{} {how}",
+                    "{pass} pass, then {now}, after {before}: L{} {how}",
                     l.get()
                 );
                 *tally.entry(key).or_default() += 1;
