@@ -61,11 +61,16 @@ impl LateSent {
 
 /// Settles keys sent again with other pages: each is a violation unless it is one of the keys an
 /// outside hand deleted the staged file of, after its put was sent and answered with a failure
-/// that may still land (`World::staged_deleted`). Returns how many it excused.
-fn excuse_sent_again(sent: &[FileKey], deleted: &[FileKey]) -> Result<u64, Violation> {
+/// that may still land (`World::staged_deleted`), and has not been sent a third content
+/// (`crowded`: the excuse is for two). Returns how many it excused.
+fn excuse_sent_again(
+    sent: &[FileKey],
+    deleted: &[FileKey],
+    crowded: &[FileKey],
+) -> Result<u64, Violation> {
     let mut excused = 0_u64;
     for key in sent {
-        if !deleted.contains(key) {
+        if !deleted.contains(key) || crowded.contains(key) {
             return Err(Violation::KeySentWithOtherPages {
                 key: key.to_string(),
             });
@@ -122,7 +127,14 @@ impl Runner {
         let sent = self.w.remote_recorder.sent_other_pages();
         let fresh = sent.get(self.sent_again_settled..).unwrap_or_default();
         self.sent_again_settled = sent.len();
-        let excused = excuse_sent_again(fresh, &self.w.staged_deleted)?;
+        let crowded: Vec<FileKey> = self
+            .w
+            .sent_twice_outside()
+            .into_iter()
+            .filter(|s| s.contents.len() > 2)
+            .map(|s| s.key)
+            .collect();
+        let excused = excuse_sent_again(fresh, &self.w.staged_deleted, &crowded)?;
         self.report
             .reach
             .add("judge.sent_again.outside_staged_delete", excused);
@@ -268,22 +280,24 @@ mod tests {
     #[test]
     fn an_outside_staged_delete_excuses_only_the_keys_it_deleted_in_doubt() {
         let key = fkey(0, 4, 4);
-        let violates = |sent: &[FileKey], deleted: &[FileKey]| {
+        let violates = |sent: &[FileKey], deleted: &[FileKey], crowded: &[FileKey]| {
             matches!(
-                excuse_sent_again(sent, deleted),
+                excuse_sent_again(sent, deleted, crowded),
                 Err(Violation::KeySentWithOtherPages { .. })
             )
         };
-        assert!(violates(&[key], &[]));
+        assert!(violates(&[key], &[], &[]));
         // Id 5 was deleted early with nothing in flight; id 40 is reused much later.
-        assert!(violates(&[fkey(0, 40, 40)], &[fkey(0, 5, 5)]));
-        assert!(violates(&[fkey(1, 4, 4)], &[key]));
-        assert!(violates(&[key, fkey(0, 3, 3)], &[key]));
-        assert_eq!(excuse_sent_again(&[key], &[key]), Ok(1));
+        assert!(violates(&[fkey(0, 40, 40)], &[fkey(0, 5, 5)], &[]));
+        assert!(violates(&[fkey(1, 4, 4)], &[key], &[]));
+        assert!(violates(&[key, fkey(0, 3, 3)], &[key], &[]));
+        // The excuse is for two contents: a key sent a third is the engine's.
+        assert!(violates(&[key], &[key], &[key]));
+        assert_eq!(excuse_sent_again(&[key], &[key], &[]), Ok(1));
         assert_eq!(
-            excuse_sent_again(&[key, fkey(0, 6, 6)], &[fkey(0, 6, 6), key]),
+            excuse_sent_again(&[key, fkey(0, 6, 6)], &[fkey(0, 6, 6), key], &[]),
             Ok(2)
         );
-        assert_eq!(excuse_sent_again(&[], &[]), Ok(0));
+        assert_eq!(excuse_sent_again(&[], &[], &[]), Ok(0));
     }
 }

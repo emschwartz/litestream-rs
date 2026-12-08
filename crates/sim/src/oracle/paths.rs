@@ -93,10 +93,12 @@ impl Judge<'_> {
             .ok_or_else(|| {
                 bug_fault(format!("no commit known for transaction {}", latest.get()))
             })?;
+        let mut excused = 0_u32;
         for chain in &found.chains {
             // A file the replica was sent two contents for, after an outside deletion of
             // staging, may hold the older: the chain it is in builds another database.
             if self.holds_other_content(chain)? {
+                excused = excused.saturating_add(1);
                 continue;
             }
             let differs = |answer| Violation::PathDependent {
@@ -129,9 +131,12 @@ impl Judge<'_> {
                 return Err(differs(PathAnswer::DiffersAt { page }));
             }
         }
-        out.chains = out
-            .chains
-            .saturating_add(u32::try_from(found.chains.len()).unwrap_or(u32::MAX));
+        out.chains_excused = out.chains_excused.saturating_add(excused);
+        out.chains = out.chains.saturating_add(
+            u32::try_from(found.chains.len())
+                .unwrap_or(u32::MAX)
+                .saturating_sub(excused),
+        );
         out.chain_files = out
             .chain_files
             .saturating_add(u32::try_from(found.covered).unwrap_or(u32::MAX));
@@ -145,7 +150,11 @@ impl Judge<'_> {
     /// replica has it now, the older of its two contents.
     fn holds_other_content(&self, chain: &[FileKey]) -> Result<bool, Violation> {
         for key in chain {
-            let Some(sent) = self.sent_twice.iter().find(|s| s.key == *key) else {
+            let Some(sent) = self
+                .sent_twice
+                .iter()
+                .find(|s| s.key == *key && s.contents.len() <= 2)
+            else {
                 continue;
             };
             let Some(file) = self.files.iter().find(|f| f.key == *key) else {

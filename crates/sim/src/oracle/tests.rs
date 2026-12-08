@@ -536,6 +536,90 @@ fn a_chain_the_restore_cannot_read_fails() {
     );
 }
 
+/// Judges the chains of a replica whose file 0/3-3 holds `bytes` behind the recorder's back, with
+/// `contents` the two contents an outside deletion of staging let be sent under that key.
+fn chains_with_contents(
+    bytes: &[u8],
+    contents: impl Fn(&Fixture, u64) -> Vec<(u64, Option<crate::model::CommitId>)>,
+) -> Result<Checked, Violation> {
+    let f = two_chains(Some(bytes.to_vec()));
+    let (cover, _) = covers_with_reuse(&f.model, &f.recorder, Ground::default())?;
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let files = replica_files(&remote);
+    let restores = crate::restores::Restores::default();
+    let lost = BTreeSet::new();
+    let stale = BTreeSet::new();
+    let sent_twice = [SentTwice {
+        key: fkey(0, 3, 3),
+        contents: contents(&f, crate::store::content_digest(bytes)),
+    }];
+    let judge = as_of::Judge {
+        remote: &remote,
+        files: &files,
+        model: &f.model,
+        cover: &cover,
+        stale: &stale,
+        staging: None,
+        lost: &lost,
+        damaged: &[],
+        sent_twice: &sent_twice,
+        taint: None,
+        nodes: std::cell::OnceCell::new(),
+        restores: &restores,
+    };
+    let mut out = Checked::default();
+    judge.paths(txid(3), &mut out).map(|()| out)
+}
+
+/// A chain through a file of an excused key is left unjudged and counted so, only where the file
+/// holds the older of the two contents; the newer, a third content, or a file not among the
+/// contents is judged and fails.
+#[test]
+fn a_chain_is_excused_only_where_its_file_holds_the_older_content() {
+    let bad = ltx(3, 3, 1, 99, Some(origin(3, 3)));
+    let commit = |f: &Fixture, n: usize| f.model.commits().get(n).map(|rec| rec.id);
+    let pair = |held_older: bool| {
+        move |f: &Fixture, digest: u64| {
+            let (old, new) = (commit(f, 1), commit(f, 2));
+            if held_older {
+                vec![(digest, old), (digest ^ 1, new)]
+            } else {
+                vec![(digest, new), (digest ^ 1, old)]
+            }
+        }
+    };
+    let done = chains_with_contents(&bad, pair(true)).unwrap();
+    assert_eq!((done.chains, done.chains_excused), (1, 1));
+    let got = chains_with_contents(&bad, pair(false)).unwrap_err();
+    assert!(matches!(got, Violation::PathDependent { .. }), "{got:?}");
+    // A file whose bytes are none of the contents is judged.
+    let got = chains_with_contents(&bad, |f, digest| {
+        vec![(digest ^ 2, commit(f, 1)), (digest ^ 1, commit(f, 2))]
+    })
+    .unwrap_err();
+    assert!(matches!(got, Violation::PathDependent { .. }), "{got:?}");
+    // The excuse is for two contents: a third makes the key the engine's.
+    let got = chains_with_contents(&bad, |f, digest| {
+        vec![
+            (digest, commit(f, 1)),
+            (digest ^ 1, commit(f, 2)),
+            (digest ^ 2, commit(f, 2)),
+        ]
+    })
+    .unwrap_err();
+    assert!(matches!(got, Violation::PathDependent { .. }), "{got:?}");
+}
+
+/// A key put with three contents is not excused: the write-once law fires.
+#[test]
+fn a_key_sent_three_contents_is_not_excused() {
+    let f = fixture();
+    put(&f.store, 0, 3, 3, &ltx(3, 3, 1, 12, None));
+    put(&f.store, 0, 3, 3, &ltx(3, 3, 1, 13, None));
+    let got = run_with_deleted(&f, &[fkey(0, 3, 3)]).unwrap_err();
+    assert!(matches!(got, Violation::KeyRewritten { .. }), "{got:?}");
+}
+
 /// A file put before its id was put again for another commit is stale, and only that file.
 #[test]
 fn only_a_file_put_before_the_reuse_is_stale() {

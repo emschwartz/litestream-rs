@@ -3153,9 +3153,15 @@ impl Runner {
         if op == MetaOp::DeleteNewest
             && matches!(done, Ok(true))
             && let Some(key) = newest
-            && self.w.remote_recorder.doubted().contains(&key)
         {
-            self.w.staged_deleted.push(key);
+            // Only a key whose put was sent and may still land is excused later: a deletion with
+            // nothing in flight leaves no doubt to excuse (docs/decisions/D435.md).
+            if self.w.remote_recorder.doubted().contains(&key) {
+                self.w.staged_deleted.push(key);
+                self.report.reach.bump("outside_delete.in_doubt");
+            } else {
+                self.report.reach.bump("outside_delete.nothing_in_flight");
+            }
         }
         if matches!(done, Ok(true))
             && let Some(key) = newest

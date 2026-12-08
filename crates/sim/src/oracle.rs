@@ -718,10 +718,10 @@ pub struct Checked {
     pub stamps: u32,
     /// Deleted keys judged against what retention must keep.
     pub deletes: retention::DeletesJudged,
-    /// Repeat puts of a key the write-once law compared, apart from the keys an outside deletion
-    /// of staging excused ([`Ground::sent_twice`]).
+    /// Keys put more than once whose bytes the write-once law compared, apart from the keys an
+    /// outside deletion of staging excused ([`Ground::sent_twice`]).
     pub write_once_judged: u32,
-    /// Repeat puts with other bytes that only that excuse let pass.
+    /// Keys excused that way and put with other bytes.
     pub write_once_excused: u32,
     /// Restores refused over a gap that a bucket rollback left.
     pub lost: u32,
@@ -729,6 +729,9 @@ pub struct Checked {
     pub damaged: u32,
     /// Chains restored alone to `Latest`'s transaction ([`crate::contract::chains`]).
     pub chains: u32,
+    /// Chains left unjudged because a file on them holds the older of two contents an outside
+    /// deletion of staging let be sent ([`Ground::sent_twice`]).
+    pub chains_excused: u32,
     /// Files those chains held, counted once each.
     pub chain_files: u32,
     /// Replicas that offered more than one chain: the planner had a choice to force.
@@ -760,6 +763,7 @@ impl Checked {
         reach.add("check.lost", u64::from(self.lost));
         reach.add("check.damaged", u64::from(self.damaged));
         reach.add("check.paths.chains", u64::from(self.chains));
+        reach.add("check.paths.excused", u64::from(self.chains_excused));
         reach.add("check.paths.files", u64::from(self.chain_files));
         reach.add("check.paths.choice", u64::from(self.chain_choice));
     }
@@ -882,15 +886,16 @@ pub(crate) fn covers_with_reuse(
 /// the level of the object: a key the store reported failed or wrong, a key
 /// whose last transaction the replica lost from outside, and a level-0 key
 /// whose first put held a commit a power loss cut before the second put. It returns how many
-/// repeat puts it compared, and how many carried other bytes under a key an outside deletion of
-/// staging excused ([`Ground::sent_twice`]), which are not compared.
+/// keys it compared, and how many keys an outside deletion of staging excused
+/// ([`Ground::sent_twice`]) it saw put with other bytes, which are not compared.
 fn write_once(
     model: &Model,
     recorder: &RecorderLog,
     ground: Ground<'_>,
 ) -> Result<(u32, u32), Violation> {
     let mut first: BTreeMap<FileKey, (u64, Option<CommitId>)> = BTreeMap::new();
-    let (mut judged, mut excused) = (0_u32, 0_u32);
+    let mut judged: BTreeSet<FileKey> = BTreeSet::new();
+    let mut excused: BTreeSet<FileKey> = BTreeSet::new();
     for (at, event) in recorder.events().iter().enumerate() {
         let RecorderEvent::Put {
             key,
@@ -905,10 +910,12 @@ fn write_once(
         let commit = put_commit(model, max, *origin, at);
         match first.get(key) {
             Some((was, _)) if ground.excuses(key) => {
-                excused = excused.saturating_add(u32::from(was != digest));
+                if was != digest {
+                    excused.insert(*key);
+                }
             }
             Some((was, held)) => {
-                judged = judged.saturating_add(1);
+                judged.insert(*key);
                 if was != digest
                     && !ground.exempt.contains(key)
                     && !ground.lost.contains(&max)
@@ -924,7 +931,8 @@ fn write_once(
             }
         }
     }
-    Ok((judged, excused))
+    let count = |set: BTreeSet<FileKey>| u32::try_from(set.len()).unwrap_or(u32::MAX);
+    Ok((count(judged), count(excused)))
 }
 
 /// The commit a put names by its WAL origin, as of recorder position `at`; none for a file that
@@ -1075,9 +1083,12 @@ pub struct Ground<'a> {
 static NONE_LOST: BTreeSet<Txid> = BTreeSet::new();
 
 impl Ground<'_> {
-    /// Whether an outside deletion of staging excuses a second content under `key`.
+    /// Whether an outside deletion of staging excuses a second content under `key`: it excuses
+    /// two contents, and a third is the engine's.
     fn excuses(&self, key: &FileKey) -> bool {
-        self.sent_twice.iter().any(|s| s.key == *key)
+        self.sent_twice
+            .iter()
+            .any(|s| s.key == *key && s.contents.len() <= 2)
     }
 }
 

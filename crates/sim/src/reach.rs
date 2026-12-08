@@ -42,6 +42,7 @@ pub const REQUIRED: &[&str] = &[
     // Every chain the contract allows, restored alone (docs/decisions/D332.md): chains that
     // ran, files they held, and replicas that offered a choice (PathDependent).
     "check.paths.chains",
+    // Chains left unjudged by an outside deletion of staging are counted apart, never here.
     "check.paths.files",
     "check.paths.choice",
     // Crashes: power loss is the only source of rewinds, torn staged files and kept unsynced
@@ -190,6 +191,18 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "check.asof.fallback",
         "an as-of with no file at or before it; needs a dropped created-at, weight 0 in the mixes",
+    ),
+    (
+        "check.paths.excused",
+        "chains left unjudged because a file on them holds the older content of a key an outside deletion of staging excused (docs/decisions/D435.md); rare, and `oracle::tests::a_chain_is_excused_only_where_its_file_holds_the_older_content` holds it",
+    ),
+    (
+        "outside_delete.in_doubt",
+        "an outside deletion of the newest staged file while a put of it was in doubt (docs/decisions/D435.md); `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
+    ),
+    (
+        "outside_delete.nothing_in_flight",
+        "an outside deletion of the newest staged file with no put of it in doubt, which excuses nothing",
     ),
     (
         "check.write_once.excused",

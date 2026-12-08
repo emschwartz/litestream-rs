@@ -413,6 +413,7 @@ impl Judge<'_> {
         // database of a commit one of the two names.
         if self.sent_twice.iter().any(|s| {
             s.key.range().max() == reached
+                && s.contents.len() <= 2
                 && s.contents
                     .iter()
                     .filter_map(|(_, commit)| self.model.rec((*commit)?))

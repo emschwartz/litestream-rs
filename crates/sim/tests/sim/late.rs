@@ -340,6 +340,7 @@ fn a_put_landing_late_after_an_outside_staged_delete_is_excused() {
     assert!(report.reach.get("http_fault.landed_late") >= 1);
     assert!(report.reach.get("judge.sent_again.outside_staged_delete") >= 1);
     assert!(report.reach.get("check.write_once.excused") >= 1);
+    assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
 }
 
 /// The same ops with no outside deletion: the engine never takes the id again, so nothing is
@@ -373,4 +374,7 @@ fn an_early_outside_delete_with_nothing_in_flight_excuses_nothing_later() {
         0
     );
     assert_eq!(report.reach.get("check.write_once.excused"), 0);
+    // The deletion-site guard: the early deletion had no put in doubt, so it recorded no key.
+    assert_eq!(report.reach.get("outside_delete.nothing_in_flight"), 1);
+    assert_eq!(report.reach.get("outside_delete.in_doubt"), 0);
 }
