@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 24fc0c13d..b3504e972 100644
+index 00285ef2f..81dce35d1 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1779,7 +1779,7 @@ impl Actor {
-         // A bridge's cap is owed before the end: a reader that checks the replica's newest
-         // position by a one-id file finds one (`Step::Cap`).
-         synced
--            && self.pending().is_none()
-+            && self.engine.checkpoint.blocked().is_none()
-             && !self.cap_due()
-             && !self.more_wal()
-             && self.uploads_idle()
+@@ -1749,7 +1749,7 @@ impl Actor {
+             wal_synced: wal
+                 .committed()
+                 .is_ok_and(|committed| !self.wal_moved(committed)),
+-            snapshot_pending: self.pending().is_some(),
++            snapshot_pending: self.engine.checkpoint.blocked().is_some(),
+             cap_due: self.cap_due(),
+             more_wal: self.more_wal(),
+             uploads_idle: self.uploads_idle(),
