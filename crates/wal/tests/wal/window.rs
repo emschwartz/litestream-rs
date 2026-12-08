@@ -53,7 +53,11 @@ fn costs(frames: u32) -> ((u32, u32), (u32, u32)) {
     let end = CommittedEnd::new(frames, salts, size(PS));
     let cursor = reader.cursor_at_start();
     let (r0, s0) = (reads.get(), seeks.get());
-    let TxOutcome::Tx(tx) = reader.next_tx(&cursor, ScanLimit::Committed(end)).unwrap() else {
+    let TxOutcome::Tx(tx) = reader
+        .tx_run()
+        .next_tx(&cursor, ScanLimit::Committed(end))
+        .unwrap()
+    else {
         panic!("the transaction is committed");
     };
     let scan = (reads.get() - r0, seeks.get() - s0);
@@ -101,13 +105,59 @@ fn small_transactions_share_the_window_read_ahead_by_the_call_before() {
     let end = CommittedEnd::new(100, salts, size(PS));
     let (r0, s0) = (reads.get(), seeks.get());
     let mut cursor = reader.cursor_at_start();
+    let mut run = reader.tx_run();
+    for _ in 0..100 {
+        let TxOutcome::Tx(tx) = run.next_tx(&cursor, ScanLimit::Committed(end)).unwrap() else {
+            panic!("the transaction is committed");
+        };
+        cursor = *tx.end();
+    }
+    assert_eq!((reads.get() - r0, seeks.get() - s0), (10, 10));
+
+    // A plain reader keeps nothing between calls: one read and one seek per frame.
+    let (r1, s1) = (reads.get(), seeks.get());
+    let mut cursor = reader.cursor_at_start();
     for _ in 0..100 {
         let TxOutcome::Tx(tx) = reader.next_tx(&cursor, ScanLimit::Committed(end)).unwrap() else {
             panic!("the transaction is committed");
         };
         cursor = *tx.end();
     }
-    assert_eq!((reads.get() - r0, seeks.get() - s0), (10, 10));
+    assert_eq!((reads.get() - r1, seeks.get() - s1), (100, 100));
+}
+
+/// What a run promises: it answers from the frames it read ahead, so a file cut after
+/// the read that fetched them still yields them, and a call from another position reads
+/// the file afresh.
+#[test]
+fn a_run_serves_the_frames_it_read_and_reads_afresh_from_another_position() {
+    let wal = three_one_frame_txs();
+    let file = Rc::new(RefCell::new(wal.bytes.clone()));
+    let mut reader = WalReader::open(Changing {
+        bytes: Rc::clone(&file),
+        at: 0,
+    })
+    .unwrap();
+    let start = reader.cursor_at_start();
+    let limit = ScanLimit::FirstInvalidFrame;
+    let mut run = reader.tx_run();
+    let TxOutcome::Tx(first) = run.next_tx(&start, limit).unwrap() else {
+        panic!("committed");
+    };
+    // The second call reads frames 1 and 2 ahead; the file is then cut to one frame.
+    let TxOutcome::Tx(second) = run.next_tx(first.end(), limit).unwrap() else {
+        panic!("committed");
+    };
+    file.borrow_mut()
+        .truncate(wal.bytes.len() - 2 * wal.frame_len());
+    let TxOutcome::Tx(third) = run.next_tx(second.end(), limit).unwrap() else {
+        panic!("the run holds the third frame");
+    };
+    assert_eq!(third.commit().get(), 3);
+    // From the start again, the run reads the file as it is now.
+    let TxOutcome::End { .. } = run.next_tx(first.end(), limit).unwrap() else {
+        panic!("only the first frame is left");
+    };
 }
 
 /// A transaction of one frame costs one read and seek per pass, as it always did, so a
@@ -128,10 +178,15 @@ struct Changing {
 impl Read for Changing {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let bytes = self.bytes.borrow();
-        let from = usize::try_from(self.at).unwrap().min(bytes.len());
-        let n = buf.len().min(bytes.len() - from);
-        buf[..n].copy_from_slice(&bytes[from..from + n]);
-        self.at += u64::try_from(n).unwrap();
+        let from = usize::try_from(self.at)
+            .map_err(io::Error::other)?
+            .min(bytes.len());
+        let held = bytes.get(from..).unwrap_or_default();
+        let n = buf.len().min(held.len());
+        buf.get_mut(..n)
+            .ok_or_else(|| io::Error::other("short buffer"))?
+            .copy_from_slice(held.get(..n).unwrap_or_default());
+        self.at += u64::try_from(n).map_err(io::Error::other)?;
         Ok(n)
     }
 }
@@ -139,7 +194,7 @@ impl Read for Changing {
 impl Seek for Changing {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let SeekFrom::Start(at) = pos else {
-            panic!("the scan only seeks from the start");
+            return Err(io::Error::other("the scan only seeks from the start"));
         };
         self.at = at;
         Ok(at)

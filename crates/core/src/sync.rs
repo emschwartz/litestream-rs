@@ -530,10 +530,16 @@ fn scan<R: Read + Seek>(
     let mut last_frame = None;
     let mut limited = false;
     let mut txs = 0_u32;
+    // A run reads the frames ahead, so a frame changed after this loop read it is not seen
+    // by its later calls. Nothing here depends on that: the loop does nothing between calls
+    // but apply to the map, the committed end bounds it, and the page fill reads every frame
+    // it reports again from the file and refuses a page that differs from the digest taken
+    // here (a read on mark 0 holds no lock, so that second read is what stands guard).
+    let mut run = wal.tx_run();
     loop {
-        match wal
+        match run
             .next_tx(&cursor, ScanLimit::Committed(committed.end()))
-            .map_err(|err| scan_fault(wal, err))?
+            .map_err(|err| scan_fault(run.wal(), err))?
         {
             TxOutcome::End { .. } => break,
             TxOutcome::Tx(tx) => {

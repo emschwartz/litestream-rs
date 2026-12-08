@@ -134,7 +134,6 @@ pub enum TxOutcome {
 pub struct WalReader<R> {
     reader: R,
     header: WalHeader,
-    scan: Ahead,
 }
 
 /// The most bytes one read fetches ahead when scanning or reading pages: 64 KiB,
@@ -151,15 +150,10 @@ fn window_frames(page_size: PageSize) -> usize {
     usize_from(u32::try_from(frames).unwrap_or(u32::MAX)).max(1)
 }
 
-/// Whole frames a scan has read in one read and not yet used.
-///
-/// It is handed from one `next_tx` call that ends in a transaction to the next call
-/// that starts where that one ended, so a run of small transactions reads each byte
-/// once, as a long one does. A call that ends any other way (an end, a fault, an error)
-/// drops it, and the call after reads afresh; so does a call from another position. A
-/// next call never takes the file's end from it, only whole frames already read, so
-/// frames that arrive between calls are seen, and the step's read transaction keeps the
-/// frames below the committed end where they were.
+/// Whole frames a scan has read in one read and not yet used. A plain `next_tx` call
+/// makes one of its own and drops it, so the reader carries nothing between calls; a
+/// [`TxRun`] keeps one for its calls. A call from a position other than where the last
+/// one stopped drops what it holds.
 #[derive(Debug)]
 struct Ahead {
     buf: Vec<u8>,
@@ -205,7 +199,15 @@ impl Ahead {
     /// Reads up to `frames` frames from `at`; a short read means the file ended.
     fn fill<R: Read + Seek>(&mut self, reader: &mut R, at: u64, frames: usize) -> io::Result<()> {
         self.buf.resize(self.frame.saturating_mul(frames), 0);
-        let found = read_at(reader, at, &mut self.buf)?;
+        // A frame past the one asked for may be unreadable: ask for the one alone, so
+        // only an error on a frame the scan needs is an error of the scan.
+        let found = match read_at(reader, at, &mut self.buf) {
+            Err(_) if frames > 1 => {
+                self.buf.truncate(self.frame);
+                read_at(reader, at, &mut self.buf)?
+            }
+            other => other?,
+        };
         self.start = at;
         self.used = 0;
         self.whole = found.checked_div(self.frame).unwrap_or(0);
@@ -294,13 +296,9 @@ impl<R: Read + Seek> WalReader<R> {
         if found < HEADER_LEN {
             return Err(OpenError::Truncated { found });
         }
-        let header = WalHeader::decode(&bytes)?;
         Ok(Self {
             reader,
-            scan: Ahead::new(usize_from(
-                u32::try_from(frame_len(header.page_size())).unwrap_or(0),
-            )),
-            header,
+            header: WalHeader::decode(&bytes)?,
         })
     }
 
@@ -539,16 +537,44 @@ impl<R: Read + Seek> WalReader<R> {
         cursor: &FrameCursor,
         limit: ScanLimit,
     ) -> Result<TxOutcome, WalError> {
+        let mut ahead = Ahead::new(self.stride());
+        self.next_tx_via(&mut ahead, 1, cursor, limit)
+    }
+
+    /// A run of `next_tx` calls that read the frames after each one in a single read.
+    ///
+    /// Open one for a loop that calls `next_tx` back to back and does nothing in between
+    /// that depends on the file being read again. A run answers from the file as it was
+    /// when it read each window of up to [`WINDOW_BYTES`] ahead, and carries the file's
+    /// end: a change to bytes it already read, or frames that arrive after its last
+    /// read, are not seen by its later calls, which a plain `next_tx` would see. Only a
+    /// caller that has something holding those frames in place (the read lock on a
+    /// wal-index mark above zero, for the frames below the committed end it counts)
+    /// may open one; a caller without such a hold uses `next_tx`.
+    #[must_use]
+    pub fn tx_run(&mut self) -> TxRun<'_, R> {
+        TxRun {
+            ahead: Ahead::new(self.stride()),
+            wal: self,
+        }
+    }
+
+    fn stride(&self) -> usize {
+        usize_from(u32::try_from(frame_len(self.header.page_size())).unwrap_or(0))
+    }
+
+    fn next_tx_via(
+        &mut self,
+        ahead: &mut Ahead,
+        most: usize,
+        cursor: &FrameCursor,
+        limit: ScanLimit,
+    ) -> Result<TxOutcome, WalError> {
         self.check_cursor(cursor, limit)?;
         let page_size = self.header.page_size();
-        let stride = usize_from(u32::try_from(frame_len(page_size)).unwrap_or(0));
-        // Taken out, so every way out but a transaction drops what it read ahead.
-        let mut ahead = std::mem::replace(&mut self.scan, Ahead::new(stride));
         if ahead.position() != cursor.next.get() {
-            ahead = Ahead::new(stride);
+            *ahead = Ahead::new(self.stride());
         }
-        ahead.ended = false;
-        let most = window_frames(page_size);
         let mut at = *cursor;
         let mut frames = Vec::new();
         loop {
@@ -619,7 +645,6 @@ impl<R: Read + Seek> WalReader<R> {
                 salts: at.salts,
             };
             if let Some(commit) = NonZeroU32::new(frame.commit) {
-                self.scan = ahead;
                 return Ok(TxOutcome::Tx(CommittedTx {
                     frames,
                     commit,
@@ -742,7 +767,14 @@ impl<R: Read + Seek> WalReader<R> {
         win.buf.resize(span, 0);
         win.start = at;
         win.filled = 0;
-        win.filled = read_at(&mut self.reader, at, &mut win.buf)?;
+        // Frames past the page asked for may be unreadable: ask for the page alone.
+        win.filled = match read_at(&mut self.reader, at, &mut win.buf) {
+            Err(_) if win.run > 1 => {
+                win.buf.truncate(out.len());
+                read_at(&mut self.reader, at, &mut win.buf)?
+            }
+            other => other?,
+        };
         Ok(win.copy_to(at, out))
     }
 
@@ -777,6 +809,35 @@ impl<R: Read + Seek> WalReader<R> {
             return Err(ReadPageError::ChangedSinceScan { pgno, offset });
         }
         Ok(())
+    }
+}
+
+/// `next_tx` calls over one [`WalReader`] that share a window of frames read ahead; see
+/// [`WalReader::tx_run`].
+#[derive(Debug)]
+pub struct TxRun<'a, R> {
+    wal: &'a mut WalReader<R>,
+    ahead: Ahead,
+}
+
+impl<R: Read + Seek> TxRun<'_, R> {
+    /// [`WalReader::next_tx`], answered from the window the run holds where it holds the
+    /// frames; a call from another position than the last one stopped at starts afresh.
+    ///
+    /// # Errors
+    /// As [`WalReader::next_tx`].
+    pub fn next_tx(
+        &mut self,
+        cursor: &FrameCursor,
+        limit: ScanLimit,
+    ) -> Result<TxOutcome, WalError> {
+        let most = window_frames(self.wal.header.page_size());
+        self.wal.next_tx_via(&mut self.ahead, most, cursor, limit)
+    }
+
+    /// The reader this run reads through, for what is not a `next_tx` call.
+    pub fn wal(&mut self) -> &mut WalReader<R> {
+        self.wal
     }
 }
 
