@@ -420,7 +420,7 @@ fn remote_stack(
 ) -> (RemoteStore, RecorderLog) {
     let mut recorder = Recorder::new(backend).with_clock(Arc::clone(clock), high.clone());
     if raw.wire().is_some() {
-        recorder = recorder.landed_through(raw.landed());
+        recorder = recorder.landed_through(raw.landed(), raw.late());
     }
     let log = recorder.log();
     let store = Faults::new(YieldEachCall::new(recorder), Vec::new(), seed)

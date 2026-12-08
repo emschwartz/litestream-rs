@@ -726,6 +726,14 @@ impl Bucket {
         }
     }
 
+    /// How many requests the bucket's fault layer holds to land late, for the recorder
+    /// (`crate::store::Late`); none with `MemStore`, which holds none.
+    #[must_use]
+    pub fn late(&self) -> crate::store::Late {
+        let this = self.clone();
+        Arc::new(move || this.wire().map_or(0, |wire| wire.late()))
+    }
+
     /// What the bucket holds at a key, for the recorder (`crate::store::Landed`): the content
     /// digest of the object there, read from the bucket's own store.
     #[must_use]

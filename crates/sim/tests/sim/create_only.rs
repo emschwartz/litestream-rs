@@ -111,3 +111,68 @@ fn a_refused_upload_goes_out_again_with_no_wait_for_the_failures_before_it() {
         "{ticks:#?}"
     );
 }
+
+/// Nightly simulator seed 0x436ad7c3368702e4 (the per-push job), shortened: on a store without
+/// conditional writes the put of level-0 file 3 is refused before anything is published, the
+/// newest staged file is deleted, and the next start stages other pages under id 3. A refused
+/// put can never land, so the second put races nothing. The send-time oracle once counted the
+/// refusal as a put that may still land and failed the run with `KeySentWithOtherPages`.
+#[test]
+fn a_put_after_a_refused_create_only_put_of_its_key_races_nothing() {
+    use std::io::ErrorKind;
+
+    use lsr_sim::generate::{MetaOp, WalOp};
+    use lsr_sim::ladder::Ladder;
+    use lsr_sim::{AppAt, AppOp, ClockLaw, Hold};
+    let ops = [
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 10,
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Rate {
+                per_mille: 48,
+                err: StoreError::Transient {
+                    op: StoreOp::Upload,
+                    kind: ErrorKind::ConnectionReset,
+                },
+            },
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 1,
+            shape: FaultShape::CorruptPublish,
+        },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 0,
+        },
+        Op::Shutdown,
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::OtherConnectionCommit { pages: 1 },
+    ];
+    let opts = Opts {
+        drawn: true,
+        staging_fs: true,
+        no_create_only: true,
+        clock_law: ClockLaw::EachRead,
+        ladder: Ladder::new(vec![3644, 10932], 43728, 84708, None, 4617),
+        restore_polls: 3,
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(0x436a_d7c3_3687_02e4), &ops, &opts) {
+        panic!("{failure}");
+    }
+}

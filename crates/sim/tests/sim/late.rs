@@ -244,3 +244,54 @@ fn a_late_put_after_retention_never_brings_back_an_older_file_at_a_reused_id() {
         panic!("{failure}");
     }
 }
+
+/// Nightly simulator seed 0x436ad7c336870236 (the per-push job), shortened: the put of level-0
+/// file 12 is answered 500 without reaching the bucket, the newest staged file is deleted, and
+/// the next put of id 12 holds other pages. The bucket never held the first put and holds no
+/// request of it to land late, so the second races nothing. The send-time oracle once counted
+/// every failed answer as a put that may still land and failed the run with
+/// `KeySentWithOtherPages`; it now asks the bucket.
+#[test]
+fn a_put_after_one_that_never_reached_the_bucket_races_nothing() {
+    use std::num::NonZeroU64;
+
+    use lsr_sim::ClockLaw;
+    use lsr_sim::generate::{Hold, MetaOp};
+    use lsr_sim::ladder::Ladder;
+    use lsr_sim::remote::Parts;
+    let ops = [
+        Op::Hold {
+            hold: Hold::SlowStaging(817),
+            ticks: 3,
+        },
+        Op::Hold {
+            hold: Hold::SlowStaging(560),
+            ticks: 11,
+        },
+        Op::Shutdown,
+        Op::HttpFault(HttpFault::Internal(HttpShape::Put)),
+        Op::Hold {
+            hold: Hold::SlowStaging(176),
+            ticks: 3,
+        },
+        commit(),
+        Op::StagingDamage(MetaOp::DeleteNewest),
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        overlap: true,
+        error_domain: true,
+        staging_fs: true,
+        remote_s3: true,
+        clock_law: ClockLaw::EachRead,
+        slice_bytes: NonZeroU64::new(256),
+        remote_parts: Parts::new(256, 3),
+        ladder: Ladder::new(vec![2265, 6795], 13590, 21176, Some(18873), 4972),
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(0x436a_d7c3_3687_0236), &ops, &opts) {
+        panic!("{failure}");
+    }
+}

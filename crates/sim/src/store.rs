@@ -1229,6 +1229,38 @@ impl HighWater {
 /// `None` when there is none. Read beneath the store, never through it.
 pub type Landed = Arc<dyn Fn(&FileKey) -> Option<u64> + Send + Sync>;
 
+/// How many requests the bucket under a store holds to land late now. Read beneath the store.
+pub type Late = Arc<dyn Fn() -> usize + Send + Sync>;
+
+/// What the bucket under a store says of a put it answered with a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beneath {
+    /// It holds the put's bytes at the key.
+    Holds,
+    /// It holds the request, to land late.
+    HeldLate,
+    /// Neither: the request never reached it, or reached it and was refused.
+    Neither,
+}
+
+/// Whether a put answered with `err` may have published its bytes, or may still: never after a
+/// refusal the store makes before publishing (a create-only condition met, or not supported:
+/// `lsr_core::StoreError`'s contract); with a bucket to ask, only while it holds the bytes or
+/// the request; without one, always. A put that cannot land is no content of its key, so a
+/// later put of other pages there races nothing (`docs/decisions/D425.md`).
+fn may_land(err: &StoreError, beneath: Option<Beneath>) -> bool {
+    if matches!(
+        err,
+        StoreError::AlreadyExists { .. } | StoreError::CreateOnlyUnsupported { .. }
+    ) {
+        return false;
+    }
+    match beneath {
+        Some(Beneath::Holds | Beneath::HeldLate) | None => true,
+        Some(Beneath::Neither) => false,
+    }
+}
+
 /// What the code under test was shown by listings, whichever levels it asked for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
@@ -1249,6 +1281,7 @@ struct TapState {
     next_open: u64,
     clock: Option<(Arc<FakeClock>, HighWater)>,
     landed: Option<Landed>,
+    late: Option<Late>,
     // Objects a commit reported failed that the bucket took all the same.
     rejected: Vec<FileKey>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
@@ -1513,10 +1546,14 @@ impl<S> Recorder<S> {
     /// Asks `landed` about a commit or a delete that failed: a store whose failure can come
     /// after the bucket took the request (an S3 store losing the reply) may have published the
     /// object or removed the keys all the same, and what landed is recorded as if it had
-    /// succeeded, as a fault above the recorder that fails a commit after publishing is.
+    /// succeeded, as a fault above the recorder that fails a commit after publishing is. Asks
+    /// `late` whether a failed commit's request is held to land later.
     #[must_use]
-    pub fn landed_through(self, landed: Landed) -> Self {
-        self.log.with(|s| s.landed = Some(landed));
+    pub fn landed_through(self, landed: Landed, late: Late) -> Self {
+        self.log.with(|s| {
+            s.landed = Some(landed);
+            s.late = Some(late);
+        });
         self
     }
 
@@ -1932,14 +1969,16 @@ impl<S: ObjectStore> TapUpload<S> {
         let header = parse_header(&head);
         let pages = pages_digest(&body);
         drop((first, open));
+        let late_before = lock(&log.state).late.as_ref().map(|late| late());
         let outcome = inner.commit().await;
         log.with(|s| {
             bump(&mut s.counts.commits);
             if key.level() == Level::ZERO && key.range().min() < key.range().max() {
                 s.multi_sent.insert((key, digest), begun_seq);
             }
-            // A put answered with a failure other than a refusal may still land, any time: a later
-            // put of the key with other pages races it, and either may be what the key holds. A
+            // A put answered with a failure may still land, any time, unless the store's own word
+            // rules it out (`may_land`): a later put of the key with other pages races it, and
+            // either may be what the key holds. The engine's belief never excuses one. A
             // bridge, a level-0 key of two ids, is the accepted exception: the next bridge over the
             // same tip takes the same key by design, so a lost put of it never outranks a later
             // process's files (`docs/decisions/D431.md`).
@@ -1953,9 +1992,20 @@ impl<S: ObjectStore> TapUpload<S> {
                 {
                     s.sent_other_pages.push(key);
                 }
-                if matches!(&outcome, Err(err) if !matches!(err, StoreError::AlreadyExists { .. }))
-                {
-                    s.doubted_pages.entry(key).or_insert(pages);
+                if let Err(err) = &outcome {
+                    let beneath = s.landed.as_ref().map(|probe| {
+                        let late = s.late.as_ref().map(|late| late());
+                        if probe(&key) == Some(digest) {
+                            Beneath::Holds
+                        } else if late > late_before {
+                            Beneath::HeldLate
+                        } else {
+                            Beneath::Neither
+                        }
+                    });
+                    if may_land(err, beneath) {
+                        s.doubted_pages.entry(key).or_insert(pages);
+                    }
                 }
             }
             // An object the store accepted is recorded. The recorder sits below `Faults`, so a

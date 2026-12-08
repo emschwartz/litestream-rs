@@ -633,3 +633,65 @@ fn a_two_id_level_zero_file_landing_after_a_later_sweep_is_noted() {
     land(fkey(0, 2, 3), &bridge);
     assert_eq!(log.landed_after_sweep(), vec![fkey(0, 2, 3)]);
 }
+
+/// A put that cannot land is no content of its key (`may_land`): a refusal the store makes before
+/// publishing never may, whatever the bucket says; any other failure may while the bucket holds
+/// the bytes or the request, and always when there is no bucket to ask.
+#[test]
+fn only_a_put_that_can_still_land_holds_its_key() {
+    let refusals = [
+        StoreError::AlreadyExists { key: fkey(0, 1, 1) },
+        StoreError::CreateOnlyUnsupported {
+            op: StoreOp::Upload,
+            key: fkey(0, 1, 1),
+        },
+    ];
+    let words = [
+        None,
+        Some(Beneath::Holds),
+        Some(Beneath::HeldLate),
+        Some(Beneath::Neither),
+    ];
+    for refusal in &refusals {
+        for word in words {
+            assert!(!may_land(refusal, word), "{refusal:?} {word:?}");
+        }
+    }
+    assert!(may_land(&boom(), None));
+    assert!(may_land(&boom(), Some(Beneath::Holds)));
+    assert!(may_land(&boom(), Some(Beneath::HeldLate)));
+    assert!(!may_land(&boom(), Some(Beneath::Neither)));
+}
+
+/// The bucket's word through the recorder: a failed put the bucket neither holds nor keeps to
+/// land late leaves its key free, so other pages after it are not noted; one whose request the
+/// bucket's fault layer kept during the commit holds the key, and other pages after it are.
+#[test]
+fn a_failed_put_holds_its_key_only_while_the_bucket_may_still_take_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let key = fkey(0, 1, 1);
+    for kept in [false, true] {
+        let failing = Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 2, FaultShape::Error(boom()))],
+            1,
+        );
+        // The third upload call is the commit: it fails and publishes nothing.
+        // Asked once before the commit and once after: a count that grows in between is a
+        // request kept during it.
+        let asked = AtomicUsize::new(0);
+        let late: Late = Arc::new(move || {
+            if kept {
+                asked.fetch_add(1, Ordering::SeqCst)
+            } else {
+                0
+            }
+        });
+        let recorder = Recorder::new(failing).landed_through(Arc::new(|_: &FileKey| None), late);
+        let log = recorder.log();
+        assert!(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).is_err());
+        drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+        let noted = !log.sent_other_pages().is_empty();
+        assert_eq!(noted, kept, "kept to land late: {kept}");
+    }
+}
