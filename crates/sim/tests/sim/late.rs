@@ -452,3 +452,62 @@ fn a_late_cap_is_judged_by_the_commit_its_own_bytes_were_staged_from() {
     let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(report.reach.get("http_fault.landed_late"), 1);
 }
+
+/// On a store without conditional writes, the other writer puts its own files over two of the
+/// engine's level-0 keys, and a merge of them into a level-9 snapshot is sent with its answer
+/// lost. The dead process's late put of one of those keys then lands over the other writer's file,
+/// and the next process merges the snapshot again from the inputs as they now stand: other pages
+/// under the same key. No condition could have kept the inputs as they were (`docs/decisions.md` D79
+/// accepts the replace and reports it), so the judge excuses that key, and only because the one
+/// input that changed between the two sends was changed by another hand (docs/decisions/D445.md).
+#[test]
+fn a_merge_sent_again_over_inputs_another_hand_replaced_is_excused() {
+    use lsr_sim::generate::WalOp;
+    let wal = |op, ticks| Op::WalDamage { op, ticks };
+    let late = || Op::HttpFault(HttpFault::LandsLate(HttpShape::Put));
+    let crash = || Op::Crash(lsr_sim::CrashKind::Process);
+    let ops = [
+        late(),
+        Op::Tick,
+        Op::Shrink { pages: 1 },
+        Op::OtherConnectionCommit { pages: 1 },
+        Op::SecondWriter { ticks: 4 },
+        Op::Shrink { pages: 1 },
+        Op::SecondWriter { ticks: 3 },
+        late(),
+        late(),
+        wal(WalOp::RegrowWithoutCommitMarks(0), 6),
+        crash(),
+        Op::SecondWriter { ticks: 1 },
+        wal(WalOp::FlipLastFrameBit, 3),
+        crash(),
+        Op::LandLate(1),
+        wal(WalOp::TearHeader, 4),
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        error_domain: true,
+        staging_fs: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        no_create_only: true,
+        truncate_pages: std::num::NonZeroU32::new(3),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![4223, 16892], 67568, 129_672, Some(12699), 4823)
+                .expect("a drawn ladder"),
+        ),
+        permanent: vec![
+            lsr_sim::run::Condition::RequestsFail(98),
+            lsr_sim::run::Condition::ReadersHeld,
+        ],
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4803_ff88_eca8_f042), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("judge.sent_again.foreign_input"), 1);
+    assert!(
+        report.reach.get("judge.sent_again.merged")
+            >= report.reach.get("judge.sent_again.foreign_input")
+    );
+}

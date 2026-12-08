@@ -604,6 +604,59 @@ fn a_key_sent_again_with_other_pages_after_a_failed_answer_is_noted() {
     assert!(log.sent_other_pages().is_empty(), "a bridge sent again");
 }
 
+/// A key above level 0 sent again with other pages after a failed answer is noted with the
+/// inputs the bucket held at each send, so the judge can tell a merge of other inputs from the
+/// engine's own other pages; unchanged inputs are noted as unchanged, a send is noted with the
+/// merge of its inputs to compare its pages with (the canaries of the excuse,
+/// docs/decisions/D445.md), and nothing is noted without an inputs probe.
+#[test]
+fn a_merge_sent_again_is_noted_with_the_inputs_at_each_send() {
+    let failing = || {
+        Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        )
+    };
+    let key = fkey(1, 1, 1);
+    let held = Arc::new(Mutex::new(BTreeMap::from([(
+        fkey(0, 1, 1),
+        ltx(1, 1, 1, 1, None),
+    )])));
+    let probe = Arc::clone(&held);
+    let recorder = Recorder::new(failing())
+        .with_inputs(Arc::new(move |_: &FileKey| probe.lock().unwrap().clone()));
+    let log = recorder.log();
+    assert!(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).is_err());
+    drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+    let noted = log.sent_again();
+    assert_eq!(noted.len(), 1);
+    let unchanged = noted.first().unwrap();
+    assert_eq!(unchanged.key, key);
+    assert_eq!(unchanged.first.inputs, unchanged.again.inputs);
+    // Other pages than the merge of the inputs as they stand.
+    assert!(unchanged.again.merged.is_some());
+    assert_ne!(unchanged.again.merged, Some(unchanged.pages));
+    held.lock()
+        .unwrap()
+        .insert(fkey(0, 1, 1), ltx(1, 1, 1, 3, None));
+    drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 3, None))));
+    let changed = log.sent_again();
+    let last = changed.last().unwrap();
+    assert_ne!(last.first.inputs, last.again.inputs);
+    // The merge of the changed input is the pages sent.
+    assert_eq!(last.again.merged, Some(last.pages));
+    let bare = Recorder::new(failing());
+    let log = bare.log();
+    assert!(block_on(put_bytes(&bare, key, &ltx(1, 1, 1, 1, None))).is_err());
+    drop(block_on(put_bytes(&bare, key, &ltx(1, 1, 1, 2, None))));
+    assert_eq!(log.sent_other_pages(), vec![key]);
+    assert_eq!(
+        log.sent_again().first().map(|s| s.first.inputs.len()),
+        Some(0)
+    );
+}
+
 /// The canary of `Violation::BridgeLandedAfterSweep`: a level-0 upload of two ids sent before
 /// a boot sweep that lands after it is noted; one that lands before the sweep, or a single-id
 /// file, is not.

@@ -1243,6 +1243,51 @@ impl HighWater {
 /// `None` when there is none. Read beneath the store, never through it.
 pub type Landed = Arc<dyn Fn(&FileKey) -> Option<u64> + Send + Sync>;
 
+/// The objects a merge into a key reads, as the bucket under a store holds them now: each file of
+/// the level it merges from (level 0 for a snapshot, else the level below) inside the key's
+/// range, with its bytes. Read beneath the store, never through it.
+pub type Inputs = Arc<dyn Fn(&FileKey) -> BTreeMap<FileKey, Vec<u8>> + Send + Sync>;
+
+/// One send of a key at level 1 or above: where it came in the recorder's events, and the
+/// inputs the bucket held for it then ([`Inputs`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputsAt {
+    /// The recorder's length when the send committed, before its own event.
+    pub at: usize,
+    /// The inputs then, by [`content_digest`].
+    pub inputs: BTreeMap<FileKey, u64>,
+    /// The pages a merge of those inputs holds, digested as a send's pages are
+    /// ([`merge_digest`]); `None` when an input does not decode whole or there is none.
+    pub merged: Option<u64>,
+}
+
+impl InputsAt {
+    fn of(at: usize, inputs: &BTreeMap<FileKey, Vec<u8>>) -> Self {
+        Self {
+            at,
+            inputs: inputs
+                .iter()
+                .map(|(key, bytes)| (*key, content_digest(bytes)))
+                .collect(),
+            merged: merge_digest(inputs),
+        }
+    }
+}
+
+/// A key at level 1 or above sent again with other pages after a put of it was answered with a
+/// failure that may still land, with the inputs the bucket held at each of the two sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentAgain {
+    /// The key.
+    pub key: FileKey,
+    /// The send in doubt.
+    pub first: InputsAt,
+    /// The send with other pages.
+    pub again: InputsAt,
+    /// The pages the send with other pages held, digested as [`InputsAt::merged`] is.
+    pub pages: u64,
+}
+
 /// How many requests the bucket under a store holds to land late now. Read beneath the store.
 pub type Late = Arc<dyn Fn() -> usize + Send + Sync>;
 
@@ -1312,6 +1357,12 @@ struct TapState {
     // (`pages_digest`), and the keys sent again with others after one, in order.
     doubted_pages: BTreeMap<FileKey, u64>,
     sent_other_pages: Vec<FileKey>,
+    // What the bucket holds of each merge's inputs, asked at a send of a key above level 0 that
+    // is put in doubt or sent again; the inputs at each doubted key's first doubted send; and
+    // each such key sent again with other pages, with both sends' inputs, in order.
+    inputs: Option<Inputs>,
+    doubted_inputs: BTreeMap<FileKey, InputsAt>,
+    sent_again: Vec<SentAgain>,
     // Counts begun uploads and boot sweeps, so each knows which came first.
     seq: u64,
     // Where the newest boot sweep of open uploads that succeeded came.
@@ -1369,6 +1420,14 @@ impl RecorderLog {
     #[must_use]
     pub fn sent_other_pages(&self) -> Vec<FileKey> {
         lock(&self.state).sent_other_pages.clone()
+    }
+
+    /// The keys above level 0 among [`Self::sent_other_pages`], each with the inputs the bucket
+    /// held at its doubted send and at the send with other pages, in order. Empty without
+    /// [`Recorder::with_inputs`].
+    #[must_use]
+    pub fn sent_again(&self) -> Vec<SentAgain> {
+        lock(&self.state).sent_again.clone()
     }
 
     /// The keys a put of which was answered with a failure that may still land: a later put of
@@ -1575,6 +1634,14 @@ impl<S> Recorder<S> {
             s.landed = Some(landed);
             s.late = Some(late);
         });
+        self
+    }
+
+    /// Asks `inputs` what the bucket holds of a merge's inputs at each send of a key above level
+    /// 0 that is put in doubt or sent again ([`RecorderLog::sent_again`]).
+    #[must_use]
+    pub fn with_inputs(self, inputs: Inputs) -> Self {
+        self.log.with(|s| s.inputs = Some(inputs));
         self
     }
 
@@ -1885,6 +1952,37 @@ fn pages_digest(bytes: &[u8]) -> Option<u64> {
     Some(hash)
 }
 
+/// The [`pages_digest`] a merge of `inputs` would have: each page as the newest input that
+/// holds it (inputs in key order, oldest first), the newest input's commit as the size, and no
+/// page past it. `None` with no input or one that does not decode whole.
+fn merge_digest(inputs: &BTreeMap<FileKey, Vec<u8>>) -> Option<u64> {
+    let mut pages: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut commit = None;
+    for bytes in inputs.values() {
+        let mut decoder = lsr_ltx::Decoder::new();
+        let mut rest = bytes.as_slice();
+        while !rest.is_empty() {
+            let (used, event) = decoder.feed(rest).ok()?;
+            match event {
+                Some(lsr_ltx::Event::Header(header)) => commit = Some(header.fields().commit),
+                Some(lsr_ltx::Event::Page(page)) => {
+                    pages.insert(page.pgno().get(), page.data().to_vec());
+                }
+                None => {}
+            }
+            rest = rest.get(used..)?;
+        }
+        decoder.finish().ok()?;
+    }
+    let commit = commit?;
+    let mut hash = digest_more(DIGEST_SEED, &commit.to_le_bytes());
+    for (pgno, data) in pages.range(..=commit) {
+        hash = digest_more(hash, &pgno.to_le_bytes());
+        hash = digest_more(hash, data);
+    }
+    Some(hash)
+}
+
 /// FNV-1a over an object's bytes, as [`RecorderEvent::Put`] records it.
 #[must_use]
 pub fn content_digest(bytes: &[u8]) -> u64 {
@@ -2005,6 +2103,13 @@ impl<S: ObjectStore> TapUpload<S> {
             // process's files (`docs/decisions/D431.md`).
             let bridge =
                 key.level() == Level::ZERO && key.range().min().next() == Some(key.range().max());
+            // A merge's output is the same pages only while its inputs are: the bucket's inputs
+            // at each send say whether another hand changed them between.
+            let inputs_now = |s: &TapState| {
+                let inputs = s.inputs.as_ref().map(|inputs| inputs(&key));
+                InputsAt::of(s.events.len(), &inputs.unwrap_or_default())
+            };
+            let merged = key.level() != Level::ZERO;
             if let Some(pages) = pages {
                 if !bridge
                     && s.doubted_pages
@@ -2012,6 +2117,15 @@ impl<S: ObjectStore> TapUpload<S> {
                         .is_some_and(|first| *first != pages)
                 {
                     s.sent_other_pages.push(key);
+                    if merged && let Some(first) = s.doubted_inputs.get(&key).cloned() {
+                        let again = inputs_now(s);
+                        s.sent_again.push(SentAgain {
+                            key,
+                            first,
+                            again,
+                            pages,
+                        });
+                    }
                 }
                 if let Err(err) = &outcome {
                     let beneath = s.landed.as_ref().map(|probe| {
@@ -2025,6 +2139,10 @@ impl<S: ObjectStore> TapUpload<S> {
                         }
                     });
                     if may_land(err, beneath) {
+                        if merged && !s.doubted_pages.contains_key(&key) {
+                            let first = inputs_now(s);
+                            s.doubted_inputs.insert(key, first);
+                        }
                         s.doubted_pages.entry(key).or_insert(pages);
                     }
                 }

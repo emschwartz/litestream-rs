@@ -740,11 +740,41 @@ impl Bucket {
     pub fn landed(&self) -> crate::store::Landed {
         let this = self.clone();
         Arc::new(move |key: &FileKey| {
-            match &this {
-                Self::Mem(store) => block_on(read_whole(store, key)),
-                Self::S3(wire) => wire.inner().body_of(&object_key(key)),
-            }
-            .map(|bytes| crate::store::content_digest(&bytes))
+            this.body(key)
+                .map(|bytes| crate::store::content_digest(&bytes))
+        })
+    }
+
+    /// The bytes of the object at `key`, read from the bucket's own store.
+    fn body(&self, key: &FileKey) -> Option<Vec<u8>> {
+        match self {
+            Self::Mem(store) => block_on(read_whole(store, key)),
+            Self::S3(wire) => wire.inner().body_of(&object_key(key)),
+        }
+    }
+
+    /// What the bucket holds of a merge's inputs, for the recorder (`crate::store::Inputs`).
+    #[must_use]
+    pub fn inputs(&self) -> crate::store::Inputs {
+        let this = self.clone();
+        Arc::new(move |key: &FileKey| {
+            let from = if key.level().is_snapshot() {
+                Some(lsr_core::Level::ZERO)
+            } else {
+                key.level()
+                    .get()
+                    .checked_sub(1)
+                    .and_then(lsr_core::Level::new)
+            };
+            this.stored()
+                .into_iter()
+                .filter(|info| {
+                    Some(info.key.level()) == from
+                        && info.key.range().min() >= key.range().min()
+                        && info.key.range().max() <= key.range().max()
+                })
+                .filter_map(|info| this.body(&info.key).map(|bytes| (info.key, bytes)))
+                .collect()
         })
     }
 

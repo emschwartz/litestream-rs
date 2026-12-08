@@ -54,6 +54,15 @@ impl GoWriter {
             .is_some_and(|bytes| u64::try_from(bytes.len()).ok() == Some(size))
     }
 
+    /// Whether this writer's last put of `key` is the object of [`crate::store::content_digest`]
+    /// `digest`: told by its bytes, where [`Self::stands`] goes by length.
+    #[must_use]
+    pub fn holds(&self, key: &FileKey, digest: u64) -> bool {
+        self.own
+            .get(key)
+            .is_some_and(|bytes| crate::store::content_digest(bytes) == digest)
+    }
+
     /// The keys this writer put and their lengths.
     pub fn puts(&self) -> impl Iterator<Item = (FileKey, u64)> + '_ {
         self.own
@@ -284,6 +293,7 @@ impl World {
             self.go.overwrote_own_id = self.go.overwrote_own_id.saturating_add(1);
         }
         self.taint.put(key.range().min());
+        self.foreign.push((self.remote_recorder.len(), key));
         self.go.own.insert(key, bytes);
         Ok(())
     }

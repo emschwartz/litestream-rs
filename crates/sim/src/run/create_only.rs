@@ -21,7 +21,7 @@ use lsr_core::{DegradedCause, FileInfo, FileKey, Level, StopCause, Task, WriteMo
 
 use super::Runner;
 use crate::oracle::Violation;
-use crate::store::RecorderEvent;
+use crate::store::{RecorderEvent, SentAgain};
 
 /// One request kept to land late, as the runner saw it when it was sent.
 #[derive(Clone, Debug)]
@@ -59,25 +59,81 @@ impl LateSent {
     }
 }
 
+/// What the excuses of keys sent again with other pages came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Excused {
+    /// Keys an outside deletion of staging excused (`docs/decisions/D435.md`).
+    outside_delete: u64,
+    /// Keys above level 0 whose inputs another hand changed between the sends
+    /// (`docs/decisions/D445.md`).
+    foreign_input: u64,
+}
+
 /// Settles keys sent again with other pages: each is a violation unless it is one of the keys an
 /// outside hand deleted the staged file of, after its put was sent and answered with a failure
 /// that may still land (`World::staged_deleted`), and has not been sent a third content
-/// (`crowded`: the excuse is for two). Returns how many it excused.
+/// (`crowded`: the excuse is for two); or, on a store without conditional writes (`merged`
+/// given), a key above level 0 whose two sends read inputs that differ, and only by keys another
+/// hand changed between them ([`inputs_replaced`]). Returns how many each excused.
 fn excuse_sent_again(
     sent: &[FileKey],
     deleted: &[FileKey],
     crowded: &[FileKey],
-) -> Result<u64, Violation> {
-    let mut excused = 0_u64;
+    merged: Option<Merged<'_>>,
+) -> Result<Excused, Violation> {
+    let mut excused = Excused::default();
+    let mut used = vec![false; merged.map_or(0, |(again, _)| again.len())];
     for key in sent {
-        if !deleted.contains(key) || crowded.contains(key) {
+        if deleted.contains(key) && !crowded.contains(key) {
+            excused.outside_delete = excused.outside_delete.saturating_add(1);
+            continue;
+        }
+        let foreign = merged.is_some_and(|(again, foreign)| {
+            let next = again
+                .iter()
+                .zip(used.iter_mut())
+                .find(|(sent, used)| sent.key == *key && !**used);
+            next.is_some_and(|(sent, used)| {
+                *used = true;
+                inputs_replaced(sent, foreign)
+            })
+        });
+        if key.level() == Level::ZERO || !foreign {
             return Err(Violation::KeySentWithOtherPages {
                 key: key.to_string(),
             });
         }
-        excused = excused.saturating_add(1);
+        excused.foreign_input = excused.foreign_input.saturating_add(1);
     }
     Ok(excused)
+}
+
+/// On a store without conditional writes, the keys above level 0 sent again with their inputs at
+/// both sends, and the keys another hand changed at the store ([`World::foreign`]).
+type Merged<'a> = (&'a [SentAgain], &'a [(usize, FileKey)]);
+
+/// Whether the two sends of `again` read inputs that differ, and only by keys another hand
+/// changed at the store between them (`foreign`, [`World::foreign`]), and the second send's
+/// pages are the merge of its inputs as the store held them: a merge of other inputs is other
+/// pages, and no condition could have kept those inputs as they were. Equal inputs, one changed
+/// key no other hand touched in that window, or a second send that is not the merge of what the
+/// store held (a stale or short input list, a snapshot read from a database that is not the
+/// chain), excuse nothing.
+fn inputs_replaced(again: &SentAgain, foreign: &[(usize, FileKey)]) -> bool {
+    let (first, second) = (&again.first, &again.again);
+    let mut changed = first
+        .inputs
+        .keys()
+        .chain(second.inputs.keys())
+        .filter(|key| first.inputs.get(key) != second.inputs.get(key))
+        .peekable();
+    second.merged == Some(again.pages)
+        && changed.peek().is_some()
+        && changed.all(|key| {
+            foreign
+                .iter()
+                .any(|(at, touched)| touched == key && *at > first.at && *at <= second.at)
+        })
 }
 
 impl Runner {
@@ -108,10 +164,12 @@ impl Runner {
     /// after a later process's boot sweep: the two ways an id whose put is in doubt could be
     /// taken again (`docs/decisions/D425.md`). Both are read at the store, below the engine.
     ///
-    /// The one excuse is an outside hand's deletion of a newest staged file whose put was sent
+    /// Two excuses. An outside hand's deletion of a newest staged file whose put was sent
     /// before and may still land ([`World::staged_deleted`], `docs/decisions/D435.md`): the
-    /// engine then has no evidence that the id was ever sent. It covers those keys and nothing
-    /// else. Judged keys are counted, the held keys the law watches apart from the excused
+    /// engine then has no evidence that the id was ever sent. And, on a store without conditional
+    /// writes, a key above level 0 whose two sends merged inputs that differ only by keys another
+    /// hand changed between them ([`World::foreign`], `docs/decisions/D445.md`). They cover
+    /// those keys and nothing else. Judged keys are counted, the held keys the law watches apart from the excused
     /// ones; excused keys are counted apart.
     pub(super) fn judge_burned_ids(&mut self) -> Result<(), Violation> {
         let held = self.w.remote_recorder.doubted();
@@ -134,10 +192,29 @@ impl Runner {
             .filter(|s| s.contents.len() > 2)
             .map(|s| s.key)
             .collect();
-        let excused = excuse_sent_again(fresh, &self.w.staged_deleted, &crowded)?;
+        let again = self.w.remote_recorder.sent_again();
+        let fresh_again = again.get(self.sent_again_merged..).unwrap_or_default();
+        self.sent_again_merged = again.len();
+        let merged = self
+            .w
+            .no_create_only
+            .then_some((fresh_again, self.w.foreign.as_slice()));
+        let upper = fresh
+            .iter()
+            .filter(|key| key.level() != Level::ZERO)
+            .count();
+        self.report.reach.add(
+            "judge.sent_again.merged",
+            u64::try_from(upper).unwrap_or(u64::MAX),
+        );
+        let excused = excuse_sent_again(fresh, &self.w.staged_deleted, &crowded, merged)?;
+        self.report.reach.add(
+            "judge.sent_again.outside_staged_delete",
+            excused.outside_delete,
+        );
         self.report
             .reach
-            .add("judge.sent_again.outside_staged_delete", excused);
+            .add("judge.sent_again.foreign_input", excused.foreign_input);
         let log = &self.w.remote_recorder;
         match log.landed_after_sweep().first() {
             Some(key) => Err(Violation::BridgeLandedAfterSweep {
@@ -168,9 +245,14 @@ impl Runner {
     /// sent it had reported; whether there was one.
     pub(super) fn land_late(&mut self, at: usize) -> Result<bool, Violation> {
         let from = self.w.remote_recorder.events().len();
+        let landed = self.w.remote_raw.landed();
+        let before: Vec<(FileKey, u64)> = (self.w.remote_raw.stored().iter())
+            .filter_map(|info| landed(&info.key).map(|digest| (info.key, digest)))
+            .collect();
         if !self.w.land_late(at) {
             return Ok(false);
         }
+        self.note_landed_over_foreign(from, &before);
         let sent = (at < self.late_sent.len()).then(|| self.late_sent.remove(at));
         let reported = sent.as_ref().is_some_and(|sent| sent.reported);
         let events = self.w.remote_recorder.events();
@@ -188,6 +270,24 @@ impl Runner {
             );
         }
         Ok(true)
+    }
+
+    /// Notes each key the late request that landed at events `from..` put over a file of the
+    /// other writer's (`before`: the bucket's files just before it landed, by content digest) in
+    /// [`World::foreign`]. The other writer's file is told by its bytes, never its length alone.
+    fn note_landed_over_foreign(&mut self, from: usize, before: &[(FileKey, u64)]) {
+        let events = self.w.remote_recorder.events();
+        for event in events.get(from..).unwrap_or_default() {
+            let RecorderEvent::Put { key, .. } = event else {
+                continue;
+            };
+            if before
+                .iter()
+                .any(|(held, digest)| held == key && self.w.go.holds(key, *digest))
+            {
+                self.w.foreign.push((events.len(), *key));
+            }
+        }
     }
 
     fn judge_replaces(
@@ -242,9 +342,12 @@ mod tests {
 
     use lsr_core::FileKey;
 
-    use super::{excuse_sent_again, guarded, replaced};
+    use std::collections::BTreeMap;
+
+    use super::{Excused, excuse_sent_again, guarded, inputs_replaced, replaced};
     use crate::oracle::Violation;
     use crate::store::RecorderEvent;
+    use crate::store::{InputsAt, SentAgain};
     use crate::testkit::fkey;
 
     fn put(mode: WriteMode) -> RecorderEvent {
@@ -282,7 +385,7 @@ mod tests {
         let key = fkey(0, 4, 4);
         let violates = |sent: &[FileKey], deleted: &[FileKey], crowded: &[FileKey]| {
             matches!(
-                excuse_sent_again(sent, deleted, crowded),
+                excuse_sent_again(sent, deleted, crowded, None),
                 Err(Violation::KeySentWithOtherPages { .. })
             )
         };
@@ -293,11 +396,109 @@ mod tests {
         assert!(violates(&[key, fkey(0, 3, 3)], &[key], &[]));
         // The excuse is for two contents: a key sent a third is the engine's.
         assert!(violates(&[key], &[key], &[key]));
-        assert_eq!(excuse_sent_again(&[key], &[key], &[]), Ok(1));
+        let deleted = |n| {
+            Ok(Excused {
+                outside_delete: n,
+                foreign_input: 0,
+            })
+        };
+        assert_eq!(excuse_sent_again(&[key], &[key], &[], None), deleted(1));
         assert_eq!(
-            excuse_sent_again(&[key, fkey(0, 6, 6)], &[fkey(0, 6, 6), key], &[]),
-            Ok(2)
+            excuse_sent_again(&[key, fkey(0, 6, 6)], &[fkey(0, 6, 6), key], &[], None),
+            deleted(2)
         );
-        assert_eq!(excuse_sent_again(&[], &[], &[]), Ok(0));
+        assert_eq!(excuse_sent_again(&[], &[], &[], None), deleted(0));
+    }
+
+    /// The pages digest every test merge comes to.
+    const MERGED: u64 = 77;
+
+    fn sent(at: usize, inputs: &[(FileKey, u64)]) -> InputsAt {
+        InputsAt {
+            at,
+            inputs: inputs.iter().copied().collect::<BTreeMap<_, _>>(),
+            merged: Some(MERGED),
+        }
+    }
+
+    /// A merge sent again with other pages is excused only when its inputs differ, and only by
+    /// keys another hand changed between the two sends, and the second send is the merge of its
+    /// inputs as the store held them. The canaries: the same inputs both times are the engine's
+    /// own other pages, and a second send that is not that merge is laundered; both fail.
+    #[test]
+    fn a_merge_sent_again_is_excused_only_by_inputs_another_hand_changed() {
+        let (a, b) = (fkey(0, 1, 2), fkey(0, 3, 3));
+        let again = |first: InputsAt, second: InputsAt| SentAgain {
+            key: fkey(9, 1, 3),
+            first,
+            again: second,
+            pages: MERGED,
+        };
+        let changed = again(sent(4, &[(a, 1), (b, 2)]), sent(9, &[(a, 1), (b, 3)]));
+        assert!(inputs_replaced(&changed, &[(6, b)]));
+        // The canary: unchanged inputs excuse nothing, whatever another hand touched.
+        let same = again(sent(4, &[(a, 1), (b, 2)]), sent(9, &[(a, 1), (b, 2)]));
+        assert!(!inputs_replaced(&same, &[(6, b)]));
+        // A changed key no other hand touched, or touched outside the window.
+        assert!(!inputs_replaced(&changed, &[]));
+        assert!(!inputs_replaced(&changed, &[(6, a)]));
+        assert!(!inputs_replaced(&changed, &[(4, b)]));
+        assert!(!inputs_replaced(&changed, &[(10, b)]));
+        // Two changed keys and only one touched by another hand.
+        let both = again(sent(4, &[(a, 1), (b, 2)]), sent(9, &[(a, 5), (b, 3)]));
+        assert!(!inputs_replaced(&both, &[(6, b)]));
+        // A key added or gone between the sends is a change too.
+        let added = again(sent(4, &[(a, 1)]), sent(9, &[(a, 1), (b, 3)]));
+        assert!(inputs_replaced(&added, &[(5, b)]));
+        // Laundering: the inputs changed by another hand, but the second send is not their
+        // merge (a stale or short input list, a snapshot read from elsewhere).
+        let laundered = SentAgain {
+            pages: MERGED + 1,
+            ..changed.clone()
+        };
+        assert!(!inputs_replaced(&laundered, &[(6, b)]));
+        let undecoded = SentAgain {
+            again: InputsAt {
+                merged: None,
+                ..changed.again.clone()
+            },
+            ..changed.clone()
+        };
+        assert!(!inputs_replaced(&undecoded, &[(6, b)]));
+
+        // Through the judge: only on a store without conditional writes, and never at level 0.
+        let key = fkey(9, 1, 3);
+        let foreign = [(6, b)];
+        let merged = Some((std::slice::from_ref(&changed), foreign.as_slice()));
+        assert_eq!(
+            excuse_sent_again(&[key], &[], &[], merged),
+            Ok(Excused {
+                outside_delete: 0,
+                foreign_input: 1
+            })
+        );
+        assert!(matches!(
+            excuse_sent_again(&[key], &[], &[], None),
+            Err(Violation::KeySentWithOtherPages { .. })
+        ));
+        let canary = Some((std::slice::from_ref(&same), foreign.as_slice()));
+        assert!(matches!(
+            excuse_sent_again(&[key], &[], &[], canary),
+            Err(Violation::KeySentWithOtherPages { .. })
+        ));
+        let zero = SentAgain {
+            key: fkey(0, 3, 3),
+            ..changed.clone()
+        };
+        let at_zero = Some((std::slice::from_ref(&zero), foreign.as_slice()));
+        assert!(matches!(
+            excuse_sent_again(&[fkey(0, 3, 3)], &[], &[], at_zero),
+            Err(Violation::KeySentWithOtherPages { .. })
+        ));
+        // One record serves one send: a third send of the key has none left.
+        assert!(matches!(
+            excuse_sent_again(&[key, key], &[], &[], merged),
+            Err(Violation::KeySentWithOtherPages { .. })
+        ));
     }
 }

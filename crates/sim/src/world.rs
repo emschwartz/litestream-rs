@@ -341,6 +341,11 @@ pub struct World {
     /// such a put may yet land at. These keys, and no other, are excused from the laws on one
     /// id and one key ([`World::sent_twice_outside`]).
     pub staged_deleted: Vec<FileKey>,
+    /// The keys another hand changed at the store, each with the replica recorder's length then:
+    /// every put of the other writer's, and every late put that landed over a file of the other
+    /// writer's. A merge that read one of them may be sent again with other pages
+    /// (`docs/decisions/D445.md`).
+    pub foreign: Vec<(usize, FileKey)>,
     /// Power losses whose recovery brought back a commit an earlier loss took.
     pub resurrected: u32,
     /// The other writer ([`crate::go_writer`]): its files bypass the replica's recorder.
@@ -425,7 +430,9 @@ fn remote_stack(
     high: &HighWater,
     seed: u64,
 ) -> (RemoteStore, RecorderLog) {
-    let mut recorder = Recorder::new(backend).with_clock(Arc::clone(clock), high.clone());
+    let mut recorder = Recorder::new(backend)
+        .with_clock(Arc::clone(clock), high.clone())
+        .with_inputs(raw.inputs());
     if raw.wire().is_some() {
         recorder = recorder.landed_through(raw.landed(), raw.late());
     }
@@ -529,6 +536,7 @@ impl World {
             restores: crate::restores::Restores::default(),
             lost: BTreeSet::new(),
             staged_deleted: Vec::new(),
+            foreign: Vec::new(),
             resurrected: 0,
             go: crate::go_writer::GoWriter::default(),
             taint: crate::taint::Taint::default(),

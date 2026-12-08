@@ -221,6 +221,14 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "a key sent again with other pages after an outside hand deleted the newest staged file whose put was in doubt, the accepted limit of docs/decisions/D435.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
     ),
     (
+        "judge.sent_again.merged",
+        "a key above level 0 sent again with other pages after a put of it was in doubt: it needs a merge whose answer was lost and a later merge of the same range; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` holds it",
+    ),
+    (
+        "judge.sent_again.foreign_input",
+        "a merge sent again whose inputs another hand changed between the sends, on a store without conditional writes (docs/decisions/D445.md): it needs the other writer, a lost answer and a late put; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` holds it, and a random run draws it rarely",
+    ),
+    (
         "check.lost",
         "acknowledged transactions the replica legitimately lost: only a lying disk or a bucket rollback loses one, and the boot no longer deletes staged files the WAL cannot vouch for",
     ),

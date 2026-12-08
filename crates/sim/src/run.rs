@@ -555,6 +555,9 @@ struct Runner {
     /// How many keys held by the send-time law (a put of them was answered with a failure that
     /// may still land) the judge has counted, apart from the excused ones.
     sent_again_judged: usize,
+    /// How many of the recorder's keys above level 0 sent again, with their inputs, the judge has
+    /// settled.
+    sent_again_merged: usize,
     /// The commit each file in `saved` held when it was copied, noted again
     /// when the copy is put back.
     saved_notes: Vec<(Txid, Option<crate::model::WalEnd>, crate::CommitId)>,
@@ -785,6 +788,7 @@ impl Runner {
             staged_high: None,
             sent_again_settled: 0,
             sent_again_judged: 0,
+            sent_again_merged: 0,
             app_autocheckpoint: Some(lsr_core::SQLITE_AUTOCHECKPOINT),
             app_before: AppCheckpoints::NONE,
             expected: Vec::new(),
