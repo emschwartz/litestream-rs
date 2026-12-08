@@ -9,6 +9,7 @@
 
 use crate::common;
 
+use std::cell::RefCell;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -22,8 +23,9 @@ use lsr_core::{CheckpointMode, Event as EngineEvent, Fault};
 use lsr_replica::StartOptions;
 use lsr_replica::{
     AppCheckpoint, AppCheckpoints, AppNotice, ChannelSink, CheckpointConfig, Config, DegradedCause,
-    Depth, DynStore, Event, EventSink, Gone, IfMissing, Phase, Readiness, Replicator, Responses,
-    SetupError, StartError, StopCause, StopOutcome, Task, Unfinished, restore_if_missing, verify,
+    Depth, DynStore, Event, EventReceiver, EventSink, Gone, IfMissing, Phase, Readiness,
+    Replicator, Responses, SetupError, StartError, StopCause, StopOutcome, Task, Unfinished,
+    restore_if_missing, verify,
 };
 use rusqlite::Connection;
 
@@ -807,6 +809,23 @@ fn request_snapshot_stages_a_snapshot_and_events_report_it() {
     site.assert_restores(&*site.store());
 }
 
+/// Moves the clock a poll at a time, gathering events, until `found` holds of all gathered so
+/// far, and returns them. A fixed count of polls could end before a loaded thread's turn did.
+fn events_until(
+    replicator: &Replicator,
+    clock: &lsr_replica::FakeClockHandle,
+    events: &EventReceiver,
+    found: impl Fn(&[Event]) -> bool,
+) -> Vec<Event> {
+    let seen = RefCell::new(Vec::new());
+    moved_until(replicator, clock, (POLL, 240), |_| {
+        let mut seen = seen.borrow_mut();
+        seen.extend(events.drain());
+        found(&seen)
+    });
+    seen.into_inner()
+}
+
 fn checkpoints(events: &[Event], mode: CheckpointMode) -> usize {
     events
         .iter()
@@ -852,36 +871,25 @@ fn a_reader_guard_holds_off_truncate() {
         .unwrap();
     let guard = replicator.long_reader();
     site.commit(10);
-    let mut seen = Vec::new();
-    for _ in 0..5 {
-        clock.advance(POLL);
-        let now = clock.now();
-        wait(&replicator, |h| h.reported_at >= now);
-        seen.extend(events.drain());
-    }
-    let busy = seen.iter().any(|event| {
-        matches!(
-            event,
-            Event::Engine(EngineEvent::Retrying {
-                fault: Fault::ReadersHeld,
-                ..
-            })
-        )
+    let seen = events_until(&replicator, &clock, &events, |seen| {
+        seen.iter().any(|event| {
+            matches!(
+                event,
+                Event::Engine(EngineEvent::Retrying {
+                    fault: Fault::ReadersHeld,
+                    ..
+                })
+            )
+        })
     });
-    assert!(busy, "{seen:?}");
     assert_eq!(checkpoints(&seen, CheckpointMode::Truncate), 0, "{seen:?}");
     drop(guard);
     reader.execute_batch("COMMIT").unwrap();
     // With the guard gone the held-off TRUNCATE runs, and the write lock its boundary
     // snapshot took is released: the application commits again at once.
-    let mut truncates = 0;
-    for _ in 0..5 {
-        clock.advance(POLL);
-        let now = clock.now();
-        wait(&replicator, |h| h.reported_at >= now);
-        truncates += checkpoints(&events.drain(), CheckpointMode::Truncate);
-    }
-    assert!(truncates > 0, "no TRUNCATE once the guard was dropped");
+    events_until(&replicator, &clock, &events, |seen| {
+        checkpoints(seen, CheckpointMode::Truncate) > 0
+    });
     site.commit(1);
     // The drain may have a retry's backoff to wait out (the TRUNCATE the guard held off), and
     // this clock moves only when the test moves it.
@@ -928,14 +936,18 @@ fn the_default_configuration_truncates_the_wal_past_the_threshold() {
         .unwrap();
     site.commit(10);
     let wal = site.db.with_file_name("app.db-wal");
-    let mut seen = Vec::new();
-    for _ in 0..5 {
-        clock.advance(POLL);
-        let now = clock.now();
-        wait(&replicator, |h| h.reported_at >= now);
-        seen.extend(events.drain());
-    }
     // Blocked by the reader, a TRUNCATE reports busy and the WAL keeps what it holds.
+    let seen = events_until(&replicator, &clock, &events, |seen| {
+        seen.iter().any(|event| {
+            matches!(
+                event,
+                Event::Engine(EngineEvent::Checkpointed {
+                    mode: CheckpointMode::Truncate,
+                    busy: true
+                })
+            )
+        })
+    });
     let truncate = |busy: bool| {
         seen.iter().any(|event| {
             matches!(event, Event::Engine(EngineEvent::Checkpointed { mode: CheckpointMode::Truncate, busy: b }) if *b == busy)
@@ -945,14 +957,9 @@ fn the_default_configuration_truncates_the_wal_past_the_threshold() {
     let grown = std::fs::metadata(&wal).unwrap().len();
     reader.execute_batch("COMMIT").unwrap();
     site.commit(2);
-    let mut truncates = 0;
-    for _ in 0..5 {
-        clock.advance(POLL);
-        let now = clock.now();
-        wait(&replicator, |h| h.reported_at >= now);
-        truncates += checkpoints(&events.drain(), CheckpointMode::Truncate);
-    }
-    assert!(truncates > 0, "no TRUNCATE under the default configuration");
+    events_until(&replicator, &clock, &events, |seen| {
+        checkpoints(seen, CheckpointMode::Truncate) > 0
+    });
     assert!(
         std::fs::metadata(&wal).unwrap().len() < grown,
         "the WAL did not shrink"
