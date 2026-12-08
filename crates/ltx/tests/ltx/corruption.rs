@@ -20,7 +20,7 @@ use lsr_ltx::testing::compressed_block_spans;
 use lsr_ltx::{Encoder, Header, HeaderFields, PageNo, PageSize, Timestamp, Txid, TxidRange};
 use proptest::prelude::*;
 
-use crate::common::{Decoded, decode, fixtures_dir};
+use crate::common::{Decoded, decode, decode_chunked, fixtures_dir};
 
 /// Asserts the property for `flipped`, `original` with byte `at` changed.
 fn assert_fails_or_aliases(original: &Decoded, spans: &[Range<usize>], flipped: &[u8], at: usize) {
@@ -125,6 +125,23 @@ fn rust_file() -> impl Strategy<Value = Vec<u8>> {
 }
 
 proptest! {
+    /// Any split of a damaged file reaches the verdict the whole file does.
+    #[test]
+    fn any_split_of_a_damaged_file_matches_the_whole(
+        bytes in rust_file(),
+        at in any::<prop::sample::Index>(),
+        mask in 1..=255_u8,
+        chunks in prop::collection::vec(1..40_usize, 1..4),
+    ) {
+        let mut damaged = bytes;
+        let at = at.index(damaged.len());
+        damaged[at] ^= mask;
+        prop_assert_eq!(
+            format!("{:?}", decode_chunked(&damaged, &chunks)),
+            format!("{:?}", decode(&damaged))
+        );
+    }
+
     /// Any one byte of a Rust-written file, changed to any other value.
     #[test]
     fn any_byte_change_to_a_rust_file_fails_or_aliases(
