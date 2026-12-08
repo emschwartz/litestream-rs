@@ -280,7 +280,11 @@ fn whole_scan(reader: &mut WalReader<Probe>, shared: &Shared, frames: u32) -> Sc
         frames.saturating_add(1),
     );
     let len = u64::try_from(shared.len()).unwrap_or(u64::MAX);
-    if shared.stats().delivered > len {
+    // A scan that handed frames from one call to the next looks again at a trailing
+    // partial frame when it asks whether more arrived: that frame, at most, is read twice.
+    let again = u64::try_from(FRAME_HEADER_LEN.saturating_add(reader.header().page_size().bytes()))
+        .unwrap_or(u64::MAX);
+    if shared.stats().delivered > len.saturating_add(again) {
         violation("open and one scan read more bytes than the file holds");
     }
     let Some((at, tail)) = whole.stopped() else {
