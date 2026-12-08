@@ -226,6 +226,70 @@ fn without_a_snapshot_nothing_is_deleted() {
     assert!(matches!(run(files), Retention::Wait { until: None }));
 }
 
+/// Eight levels, each holding three files over transactions 1 to 12, level 0 one file per
+/// transaction, and one snapshot over them all, written last, half an hour after T0 and
+/// more than level 0's five minutes after every other file.
+fn idle_after_one_snapshot() -> Vec<FileInfo> {
+    const MINUTE: i64 = 60_000;
+    let mut files: Vec<FileInfo> = (1..=12)
+        .map(|n| file(0, n, n, T0 + i64::try_from(n).unwrap() * MINUTE))
+        .collect();
+    for l in 1..=8 {
+        for (a, b) in [(1, 4), (5, 8), (9, 12)] {
+            let created = T0 + i64::try_from(b).unwrap() * MINUTE + i64::from(l) * 1000;
+            files.push(file(l, a, b, created));
+        }
+    }
+    files.push(file(9, 1, 12, T0 + 30 * MINUTE));
+    files
+}
+
+/// A database that stops writing after its only snapshot keeps every file of levels 1 to 8
+/// for good, however long it stays idle: the floor is the end of the snapshot before the
+/// first retained one, and there is none. Level 0 is still pruned to its last file by the
+/// cover rule. Go does the same (`minSnapshotTXID` stays 0, upstream
+/// benbjohnson/litestream#1333); the cost is storage, never history. Changing it waits for
+/// upstream (issue #47).
+#[test]
+fn an_idle_database_keeps_levels_one_to_eight_below_its_only_snapshot() {
+    let cfg = Maintenance::new(
+        [30, 300, 3600, 7200, 10_800, 14_400, 18_000, 21_600]
+            .into_iter()
+            .map(secs)
+            .collect(),
+        secs(24 * 3600),
+        secs(24 * 3600),
+        L0Retention::After(secs(300)),
+    )
+    .unwrap();
+    let mut model = Model {
+        files: idle_after_one_snapshot(),
+    };
+    let now = at(T0 + 30 * DAY);
+    let mut deleted = BTreeSet::new();
+    loop {
+        match due(&model.inv(), now, &cfg, None) {
+            Due::Run(Job::Delete(delete)) => {
+                deleted.extend(delete.keys().iter().copied());
+                model.apply(&Job::Delete(delete), 0);
+            }
+            Due::Run(job) => panic!("an idle database ran {job:?}"),
+            Due::Wait { until, held } => {
+                assert_eq!((until, held), (None, None));
+                break;
+            }
+        }
+    }
+    let want: BTreeSet<FileKey> = (1..=11).map(|n| key(0, n, n)).collect();
+    assert_eq!(deleted, want, "only level 0 is pruned");
+    let after = model.inv();
+    assert_eq!(after.level(Level::ZERO).len(), 1);
+    for l in 1..=8 {
+        assert_eq!(after.level(level(l)).len(), 3, "level {l} keeps every file");
+    }
+    assert_eq!(after.level(level(9)).len(), 1);
+}
+
 #[test]
 fn the_last_file_of_every_level_stays_even_when_all_are_old() {
     // Everything below the floor, every level a single old file.
