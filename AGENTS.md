@@ -34,10 +34,11 @@
 - A long-lived test states its behaviour explicitly; random seeds find bugs and never pin them. A regression test is a short explicit scenario, never a seed number or a recorded run (`docs/decisions/D165.md`).
 - A new plant (docs/planted-bugs.md) is a new file under `docs/planted-bugs/entries/` beside its patch, never an edit to a shared file.
 - A new decision is a new file under docs/decisions/, never an edit to a shared file.
-- Go compatibility is differential: generate with Go, read with Rust, and the reverse, comparing restored pages.
+- Go compatibility is differential: generate with Go, read with Rust, and the reverse, comparing restored pages. A change that has lsr write a shape Go never writes lands its Go differential first, alone and green at the pin, and its decision file names it under "Go gate".
 - Tests wait on conditions, never on the clock. No sleeps.
 - A test that needs something outside the process (MinIO, Go builds, Tigris, a C compiler, disk) gets it through `lsr_core::needs` and fails without it; the only skip is the runner's `LSR_SKIP=<name>`, never under CI. A walk over files or fixtures asserts it found some. A hang is killed by nextest (`.config/nextest.toml`), not waited out.
-- Property tests (`proptest`) for every codec and every pure planner. Keep each test under a second where possible.
+- Property tests (`proptest`) for every codec and every pure planner. Keep each test under a second where possible. A change to what `reach.rs`, `recover.rs`, `plan.rs` or `actor/drain.rs` decides starts with a commit that adds its event or law to that file's exhaustive model or property test and fails before the code changes; a simulator failure the model cannot express gets its event added to the model before the fix.
+- A judge, bound, excuse, scenario or plant never changes inside the engine commit it accommodates: it is its own commit, read by a fresh agent with a fault checklist (lost answer, late landing, crash between two writes, restart with and without the meta directory, empty replica, another writer, what Go reads). The CI job summary lists these deltas on every push (`scripts/checker-deltas.py`, D434).
 - A crate's integration tests are one binary, `crates/<name>/tests/<name>/main.rs`, with a module per file: add a module there, not a new `tests/*.rs` file, which would link a binary of its own (lsr-compat's `layout` test refuses a second one). A test that starts the binary again as a child names its test by full path (`sidecar::exec_child`), or uses the crate root's `child_process_entry` (lsr-sqlite).
 
 ## Build and commands
