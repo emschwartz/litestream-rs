@@ -15,10 +15,9 @@ pub(super) fn step<L: ObjectStore, S: ObjectStore>(
 ) -> (Result<Option<Uploaded>, UploadFailed>, u64) {
     let mut left = budget;
     let stepped = block_on(upload_step(
-        state,
+        &mut ReplicaReach::at(state),
         (&Staging(staging), &Replica(remote)),
         Some(txid(2)),
-        None,
         (witnesses, WriteMode::New),
         (in_flight, &mut left),
     ));
@@ -358,7 +357,7 @@ fn no_staged_file_at_or_past_the_one_in_flight_may_be_deleted_until_the_send_is_
     assert!(in_flight.unsent_through(txid(3)).is_none());
     block_on(async {
         let unsent = in_flight.stop().await;
-        drop_staged_from(&Staging(&staging), txid(2), &unsent).await
+        drop_staged_from(&Staging(&staging), txid(2), &unsent, Remember::Record).await
     })
     .unwrap();
     assert_eq!(remote.log().aborts, 1);

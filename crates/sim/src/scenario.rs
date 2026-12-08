@@ -334,9 +334,9 @@ pub fn empty_meta_boot() -> Scenario {
 }
 
 /// The staging directory is wiped while the replica keeps its files: boot reads the replica's
-/// newest level-0 file, the WAL still matches it, and the engine builds on it with no stop. The
-/// lost staging may have held a put of the next id still in flight, so the first file is a
-/// snapshot over two ids (`docs/decisions/D425.md`).
+/// newest level-0 file, the WAL still matches it, and the engine continues from it with no
+/// snapshot. The lost staging may have held a put of the next id still in flight, so the first
+/// file takes two ids and holds the changes since (the bridge, `docs/decisions/D426.md`).
 #[must_use]
 pub fn meta_wiped_remote_kept() -> Scenario {
     let mut s = build(
@@ -351,19 +351,39 @@ pub fn meta_wiped_remote_kept() -> Scenario {
             ticks(SETTLE),
             vec![Op::Restore],
         ],
-        vec![
-            Expect::Event(EventMatch::Booted(Some(CauseKind::FirstSync))),
-            Expect::Oracle,
-        ],
+        vec![Expect::Event(EventMatch::Booted(None)), Expect::Oracle],
     );
     s.check = Some(last_boot_bridges);
     s
 }
 
-/// The boot after the wipe (the last before the oracle judged) snapshotted, and asked the
-/// replica for one listing per level (the upload task's), the upload task's read-back of the
-/// newest file, and one read of that file for the WAL's word: nothing more than a boot that
-/// continued would.
+/// As [`meta_wiped_remote_kept`], with commits the replica lacks in the WAL before the boot:
+/// the bridge holds those changes, not a copy of the whole database, and every state restores.
+#[must_use]
+pub fn meta_wiped_remote_kept_with_commits() -> Scenario {
+    let mut s = build(
+        "meta_wiped_remote_kept_with_commits",
+        vec![
+            synced(),
+            vec![
+                Op::EnvFault(EnvFault::WipeStaging),
+                commit(2, false),
+                commit(1, false),
+                Op::Tick,
+            ],
+            ticks(SETTLE),
+            vec![Op::Restore],
+        ],
+        vec![Expect::Event(EventMatch::Booted(None)), Expect::Oracle],
+    );
+    s.check = Some(last_boot_bridges);
+    s
+}
+
+/// The boot after the wipe (the last before the oracle judged) continued, staged no copy of the
+/// whole database before the oracle, and asked the replica for one
+/// listing per level (the upload task's), the upload task's read-back of the newest file, and
+/// one read of that file for the WAL's word.
 fn last_boot_bridges(report: &RunReport) -> Result<(), String> {
     let judged = report
         .seen
@@ -378,11 +398,12 @@ fn last_boot_bridges(report: &RunReport) -> Result<(), String> {
     let (before, after) = seen.split_at(boot);
     if !matches!(
         after.first(),
-        Some(Seen::Event(lsr_core::Event::Booted {
-            cause: Some(lsr_core::SnapshotCause::FirstSync)
-        }))
+        Some(Seen::Event(lsr_core::Event::Booted { cause: None }))
     ) {
         return Err(format!("the boot after the wipe was {:?}", after.first()));
+    }
+    if after.iter().any(|seen| matches!(seen, Seen::Snapshot(_))) {
+        return Err("a copy of the whole database was staged after the wipe".to_owned());
     }
     let levels = u64::try_from(Level::ALL.len()).map_err(|err| err.to_string())?;
     match before.last() {

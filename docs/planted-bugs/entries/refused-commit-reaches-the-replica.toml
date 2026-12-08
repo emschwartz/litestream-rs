@@ -1,0 +1,10 @@
+# A commit refused before it published anything still grows the engine's own reach: a later drop
+# of the staged file vouches for its id, and another writer's file there is confirmed as the
+# engine's own.
+name = "refused-commit-reaches-the-replica"
+fix = "claude/ownership-ledger"
+package = "lsr-core"
+tests = [
+    "upload::tests::reread::a_commit_that_failed_before_publishing_reaches_nothing",
+]
+unaided_miss = "Needs a commit refused for a failed second read of staging, that staged file lost twice, and another writer's file at its id, in one history; the named test checks the reach directly."

@@ -489,7 +489,8 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
 }
 
 /// The replica's file at its newest transaction `tip`, read whole: the single-id key, or a
-/// bridge's (`crate::sync::Step::Snapshot`) when the replica holds no single-id file there.
+/// bridge's (`crate::sync::Step::Snapshot`, `crate::sync::Step::Bridge`) when the replica holds
+/// no single-id file there.
 async fn replica_tip<S: Role>(remote: &S, tip: Txid) -> Result<Option<Decoded>, Fault> {
     if let Some(file) = walk(remote, FileKey::staged(tip), S::fault, |_| Ok(())).await? {
         return Ok(Some(file));

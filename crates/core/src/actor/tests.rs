@@ -129,6 +129,8 @@ struct Counting {
     /// The file entries those listings returned, summed.
     listed: Arc<AtomicU64>,
     reads: Arc<std::sync::Mutex<Vec<FileKey>>>,
+    /// Every read in order, from any offset: the key, the offset and how many bytes it returned.
+    read_log: Arc<std::sync::Mutex<Vec<(FileKey, u64, u64)>>>,
     /// The bytes every read returned, summed.
     read_bytes: Arc<AtomicU64>,
     deletes: Arc<std::sync::Mutex<Vec<FileKey>>>,
@@ -236,6 +238,21 @@ impl Counting {
     fn reads_of(&self, key: &FileKey) -> usize {
         let reads = self.reads.lock().unwrap();
         reads.iter().filter(|read| *read == key).count()
+    }
+
+    /// Every read of `key`'s bytes from the `from`th read on, as its offset and length.
+    fn reads_from(&self, key: &FileKey, from: usize) -> Vec<(u64, u64)> {
+        let log = self.read_log.lock().unwrap();
+        log.iter()
+            .skip(from)
+            .filter(|(read, ..)| read == key)
+            .map(|(_, offset, len)| (*offset, *len))
+            .collect()
+    }
+
+    /// How many reads were made so far, of any key.
+    fn reads_made(&self) -> usize {
+        self.read_log.lock().unwrap().len()
     }
 
     fn read_bytes(&self) -> u64 {
@@ -347,12 +364,12 @@ impl ObjectStore for Counting {
         };
         let read = self.inner.read(key, offset, len);
         let tally = self.read_bytes.clone();
+        let (log, logged) = (Arc::clone(&self.read_log), *key);
         async move {
             let mut bytes = read.await?;
-            tally.fetch_add(
-                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                Ordering::SeqCst,
-            );
+            let got = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            tally.fetch_add(got, Ordering::SeqCst);
+            log.lock().unwrap().push((logged, offset, got));
             if let Some(wal) = moves.and_then(|armed| armed.lock().unwrap().take()) {
                 wal.set_epoch(wal.epoch().next());
             }
@@ -384,12 +401,12 @@ impl ObjectStore for Counting {
         self.reads.lock().unwrap().push(file.key);
         let read = self.inner.read_with_created_at(file, len);
         let tally = self.read_bytes.clone();
+        let (log, logged) = (Arc::clone(&self.read_log), file.key);
         async move {
             let (bytes, created_at) = read.await?;
-            tally.fetch_add(
-                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                Ordering::SeqCst,
-            );
+            let got = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            tally.fetch_add(got, Ordering::SeqCst);
+            log.lock().unwrap().push((logged, 0, got));
             Ok((bytes, created_at))
         }
     }
@@ -2783,6 +2800,7 @@ fn a_crash_between_the_drop_and_the_snapshot_boots_clean() {
 }
 
 mod blocked_truncate;
+mod boot_reads_newest_once;
 mod boot_truncated;
 mod checkpoint_failed;
 mod create_only;

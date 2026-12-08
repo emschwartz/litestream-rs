@@ -1403,7 +1403,13 @@ fn a_staging_listing_whose_cursor_never_advances_is_a_fault_not_a_loop() {
     let staging = crate::stuck::StuckListing::new(MemStore::new());
     let got = block_on(async {
         let mut none = InFlight::default();
-        drop_staged_from(&Staging(&staging), txid(1), &none.stop().await).await
+        drop_staged_from(
+            &Staging(&staging),
+            txid(1),
+            &none.stop().await,
+            Remember::Record,
+        )
+        .await
     });
     assert_eq!(got, Err(Fault::LocalIo));
 }

@@ -755,6 +755,57 @@ fn a_cap_never_cuts_a_snapshot_short() {
     );
 }
 
+/// A bridge over an id in doubt takes every commit past its position, whatever the cap, under
+/// the next two ids: an older put of the first id holds a prefix of those frames, and the bridge
+/// must hold every page it does (`docs/decisions/D426.md`).
+#[test]
+fn a_cap_never_cuts_a_bridge_short() {
+    let mut rig = Rig::new();
+    commit(&rig.wal, &[1], 1);
+    let position = position_of(rig.snapshot(1000));
+    commit(&rig.wal, &[2], 2);
+    commit(&rig.wal, &[3, 4, 5], 5);
+    let synced = rig.step(Step::Bridge(position), &capped(1), 2000).unwrap();
+    let Synced::Wrote {
+        end: StepEnd::Through(through),
+        ..
+    } = synced
+    else {
+        panic!("{synced:?}");
+    };
+    assert_eq!(pinned(through).txid().get(), 3);
+    let files = rig.files();
+    let (_, header, pages) = &files[1];
+    assert_eq!(
+        header.txids(),
+        TxidRange::new(Txid::new(2).unwrap(), Txid::new(3).unwrap()).unwrap()
+    );
+    assert!(!header.is_snapshot());
+    assert_eq!(header.fields().wal.unwrap().size(), 4 * FRAME);
+    let listed: Vec<u32> = fills(pages).iter().map(|(page, _)| *page).collect();
+    assert_eq!(listed, [2, 3, 4, 5]);
+}
+
+/// A bridge over a WAL with nothing past its position still takes its two ids: one page, as
+/// the database holds it, and no WAL bytes, as the cap does.
+#[test]
+fn a_bridge_with_nothing_new_is_one_page_under_two_ids() {
+    let mut rig = Rig::new();
+    commit(&rig.wal, &[1, 2], 2);
+    let position = position_of(rig.snapshot(1000));
+    let synced = rig.step(Step::Bridge(position), &capped(1), 2000).unwrap();
+    assert!(matches!(synced, Synced::Wrote { txs: 0, .. }), "{synced:?}");
+    let files = rig.files();
+    let (_, header, pages) = &files[1];
+    assert_eq!(
+        header.txids(),
+        TxidRange::new(Txid::new(2).unwrap(), Txid::new(3).unwrap()).unwrap()
+    );
+    assert_eq!(header.commit(), 2);
+    assert_eq!(header.fields().wal.unwrap().size(), 0);
+    assert_eq!(fills(pages).len(), 1);
+}
+
 #[test]
 fn a_cap_stops_on_the_first_commit_that_reaches_it() {
     let txs: [(&[u32], u32); 4] = [(&[2], 2), (&[3, 4, 5], 5), (&[1], 5), (&[2, 3], 5)];

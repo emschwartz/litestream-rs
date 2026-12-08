@@ -1,9 +1,10 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index 5d685064e..0ff4d0519 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -858,7 +858,12 @@
+@@ -983,7 +983,12 @@ async fn put_step<L: Role, S: Role>(
              let stores = (staging, remote);
-             taken(state, stores, &token, newest_staged, in_flight).await
+             taken(reach, stores, &token, newest_staged, in_flight).await
          }
 -        outcome => settle_put(state, token.key(), outcome).map(Some),
 +        outcome => {

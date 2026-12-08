@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/actor/local.rs b/crates/core/src/actor/local.rs
-index c729a61..881cbc1 100644
+index 94dd6a0c7..26d538ffb 100644
 --- a/crates/core/src/actor/local.rs
 +++ b/crates/core/src/actor/local.rs
 @@ -344,7 +344,7 @@ impl Actor {
@@ -8,6 +8,6 @@ index c729a61..881cbc1 100644
              .map(|info| info.key.range().max());
 -        if held > base || base > Some(oldest) {
 +        if base > Some(oldest) {
-             drop_staged_from(&Apart::over(staging, None), Txid::MIN, unsent).await?;
-             if matches!(self.engine.course, Course::Local(_)) {
-                 self.leave_local();
+             drop_staged_from(
+                 &Apart::over(staging, None),
+                 Txid::MIN,

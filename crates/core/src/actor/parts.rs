@@ -39,10 +39,10 @@ use crate::maintain::{Job, Merging};
 use crate::pages::PageChecksumTable;
 use crate::position::Position;
 use crate::publish::Handoff;
+use crate::reach::{ReplicaReach, Takeovers};
 use crate::snapshot::Snapshotting;
 use crate::store::Denied;
-use crate::takeover::TakeoverRecord;
-use crate::upload::{InFlight, UploadState};
+use crate::upload::InFlight;
 use crate::witness::{Sent, Witnesses};
 
 /// Whether the actor was asked to stop, which no rebuild forgets.
@@ -185,17 +185,11 @@ pub(super) struct Kept {
     /// The retention pass a drain was asked to end with (`once_retention`): a request of this
     /// process.
     pub(super) final_retention: FinalRetention,
-    /// The takeover the driver handed in (`crate::takeover`): an operator's,
-    /// a restore's, or one this engine asked for before dropping its own
-    /// staged files.
-    pub(super) takeover: Option<TakeoverRecord>,
-    /// A takeover the engine needs durable before it deletes staged files the
-    /// replica holds: the driver writes it and hands it back.
-    pub(super) wanted_takeover: Option<TakeoverRecord>,
-    /// A takeover this engine spent by confirming a put above it: the driver deletes the
-    /// durable record and hands it back ([`super::Actor::forget_takeover`]). Kept across a
-    /// rebuild, so the record cannot come back at the next start.
-    pub(super) spent_takeover: Option<TakeoverRecord>,
+    /// The takeover records of this process (`crate::takeover`): the one held (an operator's, a
+    /// restore's, or one this engine asked for before dropping its own staged files), the one
+    /// the engine needs durable before it deletes staged files the replica holds, and one it
+    /// spent, which the driver deletes ([`super::Actor::forget_takeover`]).
+    pub(super) takeovers: Takeovers,
     /// The replica's newest transaction when a boot refused to build on files
     /// nothing vouched for: what the stop reports.
     pub(super) refused_through: Option<Txid>,
@@ -259,9 +253,7 @@ impl Kept {
             work: WorkCounts::default(),
             final_snapshot: FinalSnapshot::NotAsked,
             final_retention: FinalRetention::NotAsked,
-            takeover: None,
-            wanted_takeover: None,
-            spent_takeover: None,
+            takeovers: Takeovers::default(),
             refused_through: None,
             lag: Lag::default(),
             listed: false,
@@ -299,9 +291,7 @@ impl Kept {
             work,
             final_snapshot,
             final_retention,
-            takeover,
-            wanted_takeover: _,
-            spent_takeover,
+            takeovers,
             refused_through,
             lag,
             listed,
@@ -334,10 +324,7 @@ impl Kept {
             work: *work,
             final_snapshot: *final_snapshot,
             final_retention: final_retention.clone(),
-            takeover: *takeover,
-            // A rebuilt engine boots again and asks again for what it needs.
-            wanted_takeover: None,
-            spent_takeover: *spent_takeover,
+            takeovers: takeovers.rebuilt(),
             refused_through: *refused_through,
             lag: *lag,
             listed: *listed,
@@ -512,28 +499,14 @@ pub(super) struct Engine {
     /// Checkpoints in a row that found the write lock busy at their barrier
     /// ([`crate::CheckpointOutcome::LockBusy`]); the wait before the next grows with it.
     pub(super) lock_busy: Option<NonZeroU32>,
-    pub(super) upload: UploadState,
+    /// Which of the replica's level-0 ids are this engine's own (`crate::reach`).
+    pub(super) reach: ReplicaReach,
     /// The staged file the upload task is part-way through sending, if any (`crate::upload`).
     /// In memory only: a rebuild drops it, and the next engine sends the file from its start.
     pub(super) in_flight: InFlight,
     pub(super) maintain: Maintain,
     /// Staged level-0 files through this transaction were pruned (W3).
     pub(super) pruned: Option<Txid>,
-    /// The newest transaction a running drop of this engine's own staged
-    /// files vouched for, through the takeover record it kept first: the
-    /// replica may hold those files unconfirmed (an upload whose answer was
-    /// lost), so a listing never calls them another writer's; one that finds
-    /// them confirms them, and the snapshot goes above them. This engine's
-    /// own drops set it, and a bridge it is about to stage (the ids it burns are
-    /// its own, `docs/decisions/D425.md`), never an operator's or a boot's record.
-    pub(super) dropped_through: Option<Txid>,
-    /// The replica's next level-0 id when a put of it may still be in flight from this engine
-    /// or a process before it, with content the replica does not hold as confirmed: a drop
-    /// took the staged file a put was sent from, or a boot could not show that nothing was
-    /// sent there. A snapshot that would take this id takes it and the next as one file (the
-    /// bridge, [`crate::sync::Step::Snapshot`]), so no new content is ever sent under a name
-    /// an older put may still land at (`docs/decisions/D425.md`).
-    pub(super) doubt: Option<Txid>,
     /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
     /// holds nothing new (the cap, [`crate::sync::Step::Cap`]).
     pub(super) cap_owed: bool,
@@ -634,12 +607,10 @@ impl Engine {
             checkpoint: CheckpointState::boot(Timestamp::from_unix_millis(0)),
             gate: Next::Now,
             lock_busy: None,
-            upload: UploadState::Unknown,
+            reach: ReplicaReach::unknown(),
             in_flight: InFlight::default(),
             maintain: Maintain::default(),
             pruned: None,
-            dropped_through: None,
-            doubt: None,
             cap_owed: false,
             witnesses: Witnesses::new(),
             held_at_cap: None,

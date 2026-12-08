@@ -155,7 +155,7 @@ impl Actor {
                 }
             }
         }
-        let published = self.engine.upload.confirmed();
+        let published = self.engine.reach.confirmed();
         self.engine
             .maintain
             .state

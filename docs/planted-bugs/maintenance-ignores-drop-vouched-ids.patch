@@ -1,12 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index f25789abb..bbbc7c418 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2920,8 +2920,7 @@ impl Actor {
-         let confirmed = self.engine.upload.confirmed();
-         let ours = self
-             .staged()
--            .max(confirmed)
--            .max(self.engine.dropped_through);
-+            .max(confirmed);
-         if listed > ours {
-             return Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now));
-         }
+@@ -3034,7 +3034,7 @@ impl Actor {
+     ///   nothing meanwhile. Taken as this engine's own, another writer's file went into a
+     ///   compaction, and the boot after the stop took that output as holding the commit.
+     fn listing_untrusted(&mut self, listed: Option<Txid>, now: Timestamp) -> Option<Tick> {
+-        match self.engine.reach.owner(listed, self.staged()) {
++        match ReplicaReach::at(self.engine.reach.state()).owner(listed, self.staged()) {
+             Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
+             Owner::Unjudged => Some(self.list_again_later(now)),
+             Owner::Confirmed => None,
