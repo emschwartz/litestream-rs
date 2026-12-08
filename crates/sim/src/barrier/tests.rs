@@ -92,6 +92,68 @@ fn a_refused_barrier_is_noted_until_another_call() {
     assert!(!watch.take().refused);
 }
 
+/// Copies `next` frames at each checkpoint, by moving the model's backfill count.
+struct Copies {
+    backfilled: Rc<std::cell::Cell<u32>>,
+    next: Rc<std::cell::Cell<u32>>,
+}
+
+impl Checkpointer for Copies {
+    fn begin_barrier(&mut self) -> Result<Barrier, SourceError> {
+        Ok(Barrier::new(1))
+    }
+
+    fn end_barrier(&mut self, _barrier: Barrier) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, _mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
+        let at = self.backfilled.get();
+        self.backfilled.set(at.saturating_add(self.next.get()));
+        Err(SourceError::Busy)
+    }
+
+    fn renew_read(&mut self) -> Result<ReadLockHold, SourceError> {
+        Ok(ReadLockHold::first())
+    }
+
+    fn bump_seq(&mut self) -> Result<(), SourceError> {
+        Ok(())
+    }
+}
+
+/// The checker can fail: of two barriers in one tick, the move's that copied nothing and a
+/// PASSIVE's that copied 82 frames, the count is the 82 one barrier copied, not their sum
+/// spread over both, and a copy with no barrier held counts nothing.
+#[test]
+fn the_most_one_barrier_copied_is_counted_not_the_sum() {
+    let watch = BarrierWatch::default();
+    let backfilled = Rc::new(std::cell::Cell::new(0));
+    let next = Rc::new(std::cell::Cell::new(0));
+    let reads = Rc::clone(&backfilled);
+    let mut copies = Watching::new(
+        Copies {
+            backfilled,
+            next: Rc::clone(&next),
+        },
+        watch.clone(),
+        (RecorderLog::default(), RecorderLog::default()),
+        Box::new(move || reads.get()),
+    );
+    let barrier = copies.begin_barrier().unwrap();
+    copies.end_barrier(barrier).unwrap();
+    next.set(500);
+    copies.checkpoint(CheckpointMode::Backlog).unwrap_err();
+    next.set(82);
+    let barrier = copies.begin_barrier().unwrap();
+    copies.checkpoint(CheckpointMode::Passive).unwrap_err();
+    assert_eq!(watch.take().most_copied, 82, "an open barrier counts");
+    copies.end_barrier(barrier).unwrap();
+    let held = watch.take();
+    // The earlier take counted the move's barrier and started the count again.
+    assert_eq!((held.holds, held.most_copied), (1, 82), "{held:?}");
+}
+
 #[test]
 fn a_process_that_dies_takes_its_barrier_with_it() {
     let watch = BarrierWatch::default();

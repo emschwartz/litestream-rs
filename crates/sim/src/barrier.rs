@@ -39,8 +39,10 @@ pub struct Held {
     pub remote_requests: u64,
     /// Microseconds of store calls made while one was held, at [`Profile::DEFAULT`].
     pub wait_micros: u64,
-    /// Frames the engine's checkpoints copied into the database file while one was held.
-    pub copied_frames: u64,
+    /// The most frames the engine's checkpoints copied into the database file while one
+    /// barrier was held: the bound is per barrier, so one barrier that copied nothing must not
+    /// lend its share to another.
+    pub most_copied: u64,
     /// A barrier is held now.
     pub open: bool,
     /// The last call was a barrier refused for a busy write lock: nothing came after it.
@@ -51,6 +53,8 @@ pub struct Held {
 struct State {
     /// Both stores' counts when the barrier held now was taken.
     open: Option<(RecorderCounts, RecorderCounts)>,
+    /// Frames copied since the barrier held now was taken.
+    copied: u64,
     held: Held,
     /// The last call was a barrier refused with [`SourceError::Busy`].
     refused: bool,
@@ -65,9 +69,16 @@ impl BarrierWatch {
     /// stays open.
     pub fn take(&self) -> Held {
         let mut state = self.0.borrow_mut();
+        // A barrier still held has copied what it has so far; it counts again when released.
+        let open_copied = if state.open.is_some() {
+            state.copied
+        } else {
+            0
+        };
         let held = Held {
             open: state.open.is_some(),
             refused: state.refused,
+            most_copied: state.held.most_copied.max(open_copied),
             ..state.held
         };
         state.held = Held::default();
@@ -124,7 +135,9 @@ impl<C: Checkpointer> Checkpointer for Watching<C> {
         let barrier = self.inner.begin_barrier();
         self.watch.0.borrow_mut().refused = barrier == Err(SourceError::Busy);
         let barrier = barrier?;
-        self.watch.0.borrow_mut().open = Some((self.remote.counts(), self.staging.counts()));
+        let mut state = self.watch.0.borrow_mut();
+        state.open = Some((self.remote.counts(), self.staging.counts()));
+        state.copied = 0;
         Ok(barrier)
     }
 
@@ -135,8 +148,10 @@ impl<C: Checkpointer> Checkpointer for Watching<C> {
             let remote = delta(remote0, self.remote.counts());
             let staging = delta(staging0, self.staging.counts());
             let mut state = self.watch.0.borrow_mut();
+            let copied = state.copied;
             let held = &mut state.held;
             held.holds = held.holds.saturating_add(1);
+            held.most_copied = held.most_copied.max(copied);
             held.remote_requests = held
                 .remote_requests
                 .saturating_add(crate::cost::requests(&remote));
@@ -157,8 +172,8 @@ impl<C: Checkpointer> Checkpointer for Watching<C> {
         let run = self.inner.checkpoint(mode);
         // Nothing restarts the WAL under the barrier, so the count only grows.
         let copied = (self.backfilled)().saturating_sub(before);
-        let held = &mut self.watch.0.borrow_mut().held;
-        held.copied_frames = held.copied_frames.saturating_add(u64::from(copied));
+        let mut state = self.watch.0.borrow_mut();
+        state.copied = state.copied.saturating_add(u64::from(copied));
         run
     }
 

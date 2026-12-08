@@ -457,16 +457,13 @@ impl Runner {
             // 64 frames (docs/decisions/D307.md), plus the frames of the application's commit
             // made inside the tick, after the engine counted its backlog and before the
             // barrier (docs/decisions/D353.md); never the backlog of a snapshot that held
-            // checkpoints back.
+            // checkpoints back. The bound is each barrier's, so the barrier that moved the read
+            // and copied nothing lends none of it to the PASSIVE's.
             let per_barrier = u64::from(super::PASSIVE_PAGES)
                 .saturating_mul(2)
                 .max(64)
                 .saturating_add(self.in_tick_frames);
-            within(
-                Bound::BarrierCopiedFrames,
-                held.copied_frames,
-                held.holds.saturating_mul(per_barrier),
-            )?;
+            within(Bound::BarrierCopiedFrames, held.most_copied, per_barrier)?;
         }
         if done {
             within(Bound::BarrierHeldAfterTick, u64::from(held.open), 0)?;
