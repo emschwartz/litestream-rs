@@ -15,10 +15,9 @@ pub(super) fn step<L: ObjectStore, S: ObjectStore>(
 ) -> (Result<Option<Uploaded>, UploadFailed>, u64) {
     let mut left = budget;
     let stepped = block_on(upload_step(
-        state,
+        &mut ReplicaReach::at(state),
         (&Staging(staging), &Replica(remote)),
         Some(txid(2)),
-        None,
         (witnesses, WriteMode::New),
         (in_flight, &mut left),
     ));

@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index b716fd07c..95cbbb8d9 100644
+index f25789abb..46d22ee80 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1382,7 +1382,7 @@ impl Actor {
+@@ -1360,7 +1360,7 @@ impl Actor {
      /// an id past it is not its own on the replica, and a record that vouched
      /// for it would let another writer's file there pass the next boot. With nothing confirmed and nothing sent, no record is needed.
      fn vouch_before_drop(&mut self, task: Task, cap: Option<Txid>, now: Timestamp) -> Option<Tick> {
@@ -10,8 +10,8 @@ index b716fd07c..95cbbb8d9 100644
 +        if self.kept.cfg.responses.other_writer != OtherWriter::Stop || task == task {
              return None;
          }
-         let staged = self.staged()?;
-@@ -3432,6 +3432,9 @@ impl BootGate {
+         let through = self.engine.reach.drop_through(self.staged(), cap)?;
+@@ -3537,6 +3537,9 @@ impl BootGate {
          let Takeover::Vouch(record) = self.takeover else {
              return Ok(());
          };

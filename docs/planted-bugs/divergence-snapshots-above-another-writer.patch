@@ -1,9 +1,10 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index f25789abb..094c7e5e5 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1813,7 +1813,7 @@
+@@ -2615,7 +2615,7 @@ impl Actor {
          // took its id goes, as for a staged file that changed.
-         let vouched = Some(from) <= self.engine.dropped_through;
+         let vouched = self.engine.reach.vouches(from);
          let ours = match token {
 -            Some(token) if !vouched => still_holds(env.staging, &token).await,
 +            Some(_token) if !vouched => Ok(false),

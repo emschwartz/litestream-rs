@@ -1,20 +1,23 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index b716fd07c..a8b200004 100644
+index f25789abb..914930e0a 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2566,7 +2566,6 @@ impl Actor {
-             .staged()
-             .map(|staged| cap.map_or(staged, |cap| staged.min(cap)))
-             .min(self.own_reach());
+@@ -2651,7 +2651,6 @@ impl Actor {
+         // `ReplicaReach::own_reach` cannot hold its own upload, so a file there is another
+         // writer's.
+         let vouched = self.engine.reach.drop_through(self.staged(), cap);
 -        self.engine.witnesses.drop_from(from);
          let unsent = self.engine.in_flight.stop().await;
          if let Err(fault) = drop_staged_from(env.staging, from, &unsent).await {
              // The staged files from `from` on are still there, and the next
-@@ -2575,7 +2574,6 @@ impl Actor {
+@@ -2659,10 +2658,6 @@ impl Actor {
+             // following it. List first, from below `from`, so the listing
              // judges the divergence again and this runs again before anything
              // is uploaded.
-             let confirmed = self.engine.upload.confirmed().min(from.prev());
--            self.set_upload(UploadState::ListFirst { confirmed });
+-            self.engine.reach.drop_failed(from);
+-            self.engine
+-                .witnesses
+-                .confirmed(self.engine.reach.confirmed());
              return self.fault(Task::Upload, fault, now);
          }
-         self.engine.dropped_through = self.engine.dropped_through.max(vouched);
+         // The ids the drop vouched for stay this engine's own, the file at `from` may be on its

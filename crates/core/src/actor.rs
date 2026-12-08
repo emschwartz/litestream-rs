@@ -146,6 +146,7 @@ use crate::maintain::{
 use crate::pages::{PageChecksumTable, Seeding, snapshot_clears};
 use crate::position::{Position, SyncedThrough, WalFileLen};
 use crate::publish::{Handoff, Why};
+use crate::reach::{Owner, ReplicaReach, boot_doubt, boot_drop_through};
 use crate::recover::{
     BootWal, FrameCheck, Miss, NewestStagedFile, PositionSource, Probes, RecoverEvent, Recovered,
     Scanned, Verdict, WalView, newest_level_zero, newest_replica_level_zero, read_header,
@@ -572,18 +573,7 @@ impl Actor {
     /// on replica files the WAL does not vouch for, through its transaction.
     /// The newer of this and the one held stands.
     pub fn remember_takeover(&mut self, record: TakeoverRecord) {
-        let held = self
-            .kept
-            .takeover
-            .filter(|held| held.txid() > record.txid());
-        self.kept.takeover = Some(held.unwrap_or(record));
-        if self
-            .kept
-            .wanted_takeover
-            .is_some_and(|wanted| record.covers(wanted.txid()))
-        {
-            self.kept.wanted_takeover = None;
-        }
+        self.kept.takeovers.remember(record);
     }
 
     /// The takeover record the engine needs durable before its next tick
@@ -596,7 +586,7 @@ impl Actor {
     /// transaction, or the replica's newest if that is lower.
     #[must_use]
     pub const fn takeover_wanted(&self) -> Option<TakeoverRecord> {
-        self.kept.wanted_takeover
+        self.kept.takeovers.wanted()
     }
 
     /// A takeover record this engine spent: a put above the record's
@@ -607,15 +597,13 @@ impl Actor {
     /// until then it asks again every tick.
     #[must_use]
     pub const fn takeover_spent(&self) -> Option<TakeoverRecord> {
-        self.kept.spent_takeover
+        self.kept.takeovers.spent()
     }
 
     /// The driver deleted the durable copy of `record`, a spent takeover
     /// ([`Actor::takeover_spent`]).
     pub fn forget_takeover(&mut self, record: TakeoverRecord) {
-        if self.kept.spent_takeover == Some(record) {
-            self.kept.spent_takeover = None;
-        }
+        self.kept.takeovers.forget(record);
     }
 
     /// The replica's newest transaction when the last boot refused to build
@@ -758,7 +746,7 @@ impl Actor {
     /// The newest transaction the replica was confirmed to hold.
     #[must_use]
     pub const fn replicated(&self) -> Option<Txid> {
-        self.engine.upload.confirmed()
+        self.engine.reach.confirmed()
     }
 
     /// Snapshots staged since the actor began, per cause; kept across a rebuild.
@@ -1192,7 +1180,7 @@ impl Actor {
                 // which bounds the staged files a prune may delete, and the
                 // next maintenance listing is owed now). What staging still
                 // holds above what the listing shows is sent again.
-                self.engine.upload = UploadState::ListFirst { confirmed: None };
+                self.engine.reach.relist();
                 self.engine.maintain.level_one = None;
                 self.engine.maintain.stale = true;
                 // A regression seen again before a listing showed the replica whole waits
@@ -1227,7 +1215,7 @@ impl Actor {
     /// degradation already pinned one.
     fn keep_restore_point(&mut self) {
         if self.kept.task_restore_point == TaskRestorePoint::Free {
-            self.kept.task_restore_point = TaskRestorePoint::Held(self.engine.upload.confirmed());
+            self.kept.task_restore_point = TaskRestorePoint::Held(self.engine.reach.confirmed());
         }
     }
 
@@ -1286,7 +1274,7 @@ impl Actor {
         ) {
             return Takeover::Off;
         }
-        Takeover::Vouch(self.kept.takeover)
+        Takeover::Vouch(self.kept.takeovers.held())
     }
 
     fn ran(&self, event: Event, now: Timestamp) -> Tick {
@@ -1326,27 +1314,12 @@ impl Actor {
     /// meta directory that refuses writes never spins and never loses files
     /// unrecorded.
     fn want_takeover(&mut self, task: Task, record: TakeoverRecord, now: Timestamp) -> Tick {
-        if self.kept.wanted_takeover.take() == Some(record) {
+        if self.kept.takeovers.want(record) {
             return self.fault(task, Fault::LocalIo, now);
         }
-        self.kept.wanted_takeover = Some(record);
         Tick::Ran {
             event: Event::TakeoverWanted(record),
             next: Next::Now,
-        }
-    }
-
-    /// This engine's put of `txid` is confirmed: a held takeover below it is spent. The
-    /// record vouches only for replica files through its transaction, and the replica now
-    /// holds this engine's own file above it (the snapshot a boot over the record takes is
-    /// the first), so the record has nothing left to vouch for, and kept it would vouch for
-    /// a file another writer puts at one of its ids after a rollback. A put of a covered
-    /// transaction (an upload sent again) spends nothing: the record still describes the
-    /// replica there, and an ordinary power-loss boot may still need it.
-    fn spend_takeover(&mut self, txid: Txid) {
-        if let Some(held) = self.kept.takeover.filter(|held| txid > held.txid()) {
-            self.kept.takeover = None;
-            self.kept.spent_takeover = Some(held);
         }
     }
 
@@ -1372,7 +1345,7 @@ impl Actor {
                     listing_after_upload(now, &self.kept.cfg.maintenance)
                 };
                 self.engine.maintain.list_by(at);
-                self.spend_takeover(key.range().max());
+                self.kept.takeovers.spend(key.range().max());
             }
         }
         true
@@ -1383,30 +1356,18 @@ impl Actor {
     /// lower, unless one held already covers it or the configuration checks
     /// nothing at boot. A staged file this engine sent a put for may be on the
     /// replica unconfirmed (an upload whose answer was lost, or a tail a listing
-    /// judged torn), so the record reaches [`Self::own_reach`], and no further:
+    /// judged torn), so the record reaches `ReplicaReach::own_reach`, and no further:
     /// an id past it is not its own on the replica, and a record that vouched
     /// for it would let another writer's file there pass the next boot. With nothing confirmed and nothing sent, no record is needed.
     fn vouch_before_drop(&mut self, task: Task, cap: Option<Txid>, now: Timestamp) -> Option<Tick> {
         if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories {
             return None;
         }
-        let staged = self.staged()?;
-        let reach = self.own_reach()?;
-        let through = cap.map_or(staged, |cap| staged.min(cap)).min(reach);
-        if self.kept.takeover.is_some_and(|held| held.covers(through)) {
+        let through = self.engine.reach.drop_through(self.staged(), cap)?;
+        if self.kept.takeovers.covers(through) {
             return None;
         }
         Some(self.want_takeover(task, TakeoverRecord::through(through), now))
-    }
-
-    /// The newest transaction the replica may hold this engine's own put of: the confirmed one,
-    /// a put sent whose answer was lost, or a tail a listing judged torn and left for the staged
-    /// copy to be put over (`InFlight::own_reach`). A drop's takeover record reaches this far.
-    fn own_reach(&self) -> Option<Txid> {
-        self.engine
-            .upload
-            .confirmed()
-            .max(self.engine.in_flight.own_reach())
     }
 
     /// A boot about to snapshot because one read of the newest staged file disagreed with
@@ -1519,8 +1480,7 @@ impl Actor {
         // After the listing: it may have ended a local course, whose attempts wait elsewhere.
         let task = self.boot_task();
         let empty = std::mem::take(&mut listed.empty);
-        let mut reach = InFlight::default();
-        reach.hold_tail(listed.upload, &listed.inventory);
+        let torn = ReplicaReach::torn_tail(listed.upload, listed.inventory.newest());
         let (gate, bridge) = (listed.gate, listed.bridge);
         let suspect = &mut self.kept.suspect_staged;
         let checks = (
@@ -1585,24 +1545,22 @@ impl Actor {
         let doubt = gate.doubt(upload.confirmed());
         // Every step succeeded: the engine is assigned whole.
         self.engine = Engine {
-            doubt,
+            reach: ReplicaReach::booted(upload, torn, doubt),
             cap_owed,
             course,
             page_size,
             pages,
-            upload,
             checkpoint: CheckpointState::boot(now),
             witnesses: tokens.into_iter().collect(),
             maintain: state::Maintain {
                 empty,
                 ..state::Maintain::default()
             },
-            in_flight: reach,
             ..Engine::fresh()
         };
         // The boot listing found nothing to confirm: maintenance plans its first job from what
         // this engine puts, not from listing again what the boot just listed.
-        if self.engine.upload.confirmed().is_none() {
+        if self.engine.reach.confirmed().is_none() {
             self.engine.maintain.remembered.begin_first_start();
         }
         self.kept.tasks.get_mut(task).succeed();
@@ -1717,7 +1675,7 @@ impl Actor {
 
     const fn drained(&self) -> Tick {
         Tick::Drained {
-            txid: self.engine.upload.confirmed(),
+            txid: self.engine.reach.confirmed(),
         }
     }
 
@@ -1746,7 +1704,7 @@ impl Actor {
         &self,
         env: &mut Env<'_, W, P, C, L, R>,
     ) -> Unfinished {
-        let confirmed = self.engine.upload.confirmed();
+        let confirmed = self.engine.reach.confirmed();
         let synced = self.position();
         let mut saw_synced = false;
         let listed = staged_past(env.staging, confirmed, |info| {
@@ -1833,12 +1791,16 @@ impl Actor {
     }
 
     fn uploads_idle(&self) -> bool {
-        plan_upload(&self.engine.upload, self.staged(), &self.engine.witnesses) == UploadPlan::Idle
+        plan_upload(
+            &self.engine.reach.state(),
+            self.staged(),
+            &self.engine.witnesses,
+        ) == UploadPlan::Idle
     }
 
     /// The newest transaction anything has, or had: a snapshot follows it.
     fn snapshot_after(&self) -> Option<Txid> {
-        self.staged().max(self.engine.upload.confirmed())
+        self.staged().max(self.engine.reach.confirmed())
     }
 
     /// The snapshot step for `cause`: a bridge when the id it would take is in doubt
@@ -1855,9 +1817,7 @@ impl Actor {
 
     /// Whether a snapshot after `after` takes an id a put may still be in flight for.
     fn burns(&self, after: Option<Txid>) -> bool {
-        after
-            .and_then(Txid::next)
-            .is_some_and(|id| Some(id) <= self.engine.doubt)
+        self.engine.reach.burns(after)
     }
 
     /// The step from a position: a bridge over an id in doubt, the cap while one is owed.
@@ -1886,19 +1846,15 @@ impl Actor {
 
     /// Before a bridge is staged: the ids it takes become this engine's own, so a stale
     /// bridge of a process before it that lands first is taken as its own earlier upload and
-    /// not another writer's (`Engine::dropped_through`), and a takeover record through them
+    /// not another writer's (`ReplicaReach::burn`), and a takeover record through them
     /// keeps that across a restart (`docs/decisions/D425.md`). The record is asked for once,
     /// before anything is staged; `None` once it is held, or when the configuration checks
     /// nothing.
     fn vouch_bridge(&mut self, now: Timestamp) -> Option<Tick> {
-        let after = self.snapshot_after();
-        if !self.burns(after) {
-            return None;
-        }
-        let through = after.and_then(Txid::next).and_then(Txid::next)?;
-        self.engine.dropped_through = self.engine.dropped_through.max(Some(through));
+        let through = self.engine.reach.bridge_through(self.snapshot_after())?;
+        self.engine.reach.burn(through);
         if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories
-            || self.kept.takeover.is_some_and(|held| held.covers(through))
+            || self.kept.takeovers.covers(through)
         {
             return None;
         }
@@ -1906,7 +1862,7 @@ impl Actor {
     }
 
     fn set_upload(&mut self, state: UploadState) {
-        self.engine.upload = state;
+        self.engine.reach.answered(state);
         self.engine.witnesses.confirmed(state.confirmed());
     }
 
@@ -2005,7 +1961,7 @@ impl Actor {
     }
 
     fn caught_up(&self) -> bool {
-        self.staged().is_some() && self.staged() == self.engine.upload.confirmed()
+        self.staged().is_some() && self.staged() == self.engine.reach.confirmed()
     }
 
     /// Reads the live pages when `proof` is at the transaction the replica
@@ -2015,7 +1971,7 @@ impl Actor {
         env: &mut Env<'_, W, P, C, L, R>,
         proof: &SyncedThrough,
     ) -> Result<(), Fault> {
-        if Some(proof.position().txid()) != self.engine.upload.confirmed() {
+        if Some(proof.position().txid()) != self.engine.reach.confirmed() {
             return Ok(());
         }
         let live = read_live(proof, env.wal, env.db, &mut self.engine.pages)?;
@@ -2200,7 +2156,7 @@ impl Actor {
         let probes = Probes::read_against(reader, position, &committed)?;
         let view = wal_view(len, Some(&*reader), committed);
         let source = PositionSource::Running(position, probes);
-        let verdict = recover_traced(Some(source), &view, self.engine.upload.confirmed());
+        let verdict = recover_traced(Some(source), &view, self.engine.reach.confirmed());
         Ok(step_of(self.noted(verdict)))
     }
 
@@ -2264,7 +2220,7 @@ impl Actor {
             match step_of(self.noted(recover_traced(
                 Some(source),
                 &view,
-                self.engine.upload.confirmed(),
+                self.engine.reach.confirmed(),
             ))) {
                 Ok(_) => Stepped::Resnapshot(SnapshotCause::WalMissing),
                 Err(verdict) => verdict,
@@ -2449,7 +2405,7 @@ impl Actor {
     /// (files the replica may hold unconfirmed). Other plans ignore drops.
     fn upload_bound(&self, plan: UploadPlan) -> Option<Txid> {
         match plan {
-            UploadPlan::List => self.staged().max(self.engine.dropped_through),
+            UploadPlan::List => self.engine.reach.own_through(self.staged()),
             UploadPlan::Idle | UploadPlan::Upload(_) => self.staged(),
         }
     }
@@ -2484,14 +2440,17 @@ impl Actor {
         let mut last = Did::Nothing;
         let mut budget = self.kept.cfg.upload.bytes_per_tick.get();
         for _ in 0..limit {
-            let plan = plan_upload(&self.engine.upload, self.staged(), &self.engine.witnesses);
+            let plan = plan_upload(
+                &self.engine.reach.state(),
+                self.staged(),
+                &self.engine.witnesses,
+            );
             let bound = self.upload_bound(plan);
             let with = (&self.engine.witnesses, self.guard());
             let uploaded = upload_step(
-                self.engine.upload,
+                &mut self.engine.reach,
                 (env.staging, env.remote),
                 bound,
-                self.engine.dropped_through,
                 with,
                 (&mut self.engine.in_flight, &mut budget),
             )
@@ -2654,7 +2613,7 @@ impl Actor {
         // earlier upload on the replica (one whose answer was lost), not
         // another writer's: that object stands, and the staged file that
         // took its id goes, as for a staged file that changed.
-        let vouched = Some(from) <= self.engine.dropped_through;
+        let vouched = self.engine.reach.vouches(from);
         let ours = match token {
             Some(token) if !vouched => still_holds(env.staging, &token).await,
             Some(_) | None => Ok(false),
@@ -2689,12 +2648,9 @@ impl Actor {
         // What the takeover record kept before this drop vouches for
         // (`Self::vouch_before_drop`, with the same caps): the replica may hold
         // those files unconfirmed, and they stay this engine's own. An id past
-        // `Self::own_reach` cannot hold its own upload, so a file there is another
+        // `ReplicaReach::own_reach` cannot hold its own upload, so a file there is another
         // writer's.
-        let vouched = self
-            .staged()
-            .map(|staged| cap.map_or(staged, |cap| staged.min(cap)))
-            .min(self.own_reach());
+        let vouched = self.engine.reach.drop_through(self.staged(), cap);
         self.engine.witnesses.drop_from(from);
         let unsent = self.engine.in_flight.stop().await;
         if let Err(fault) = drop_staged_from(env.staging, from, &unsent).await {
@@ -2703,24 +2659,16 @@ impl Actor {
             // following it. List first, from below `from`, so the listing
             // judges the divergence again and this runs again before anything
             // is uploaded.
-            let confirmed = self.engine.upload.confirmed().min(from.prev());
-            self.set_upload(UploadState::ListFirst { confirmed });
+            self.engine.reach.drop_failed(from);
+            self.engine
+                .witnesses
+                .confirmed(self.engine.reach.confirmed());
             return self.fault(Task::Upload, fault, now);
         }
-        self.engine.dropped_through = self.engine.dropped_through.max(vouched);
-        // The file at `from` may be on its way to the replica (its put was sent, its answer
-        // not taken): no new content takes that id unless a listing shows the put landed.
-        let confirmed = self.engine.upload.confirmed();
-        let sent = Some(from).filter(|from| Some(*from) <= vouched && Some(*from) > confirmed);
-        self.engine.doubt = self.engine.doubt.max(sent);
-        // Files the drop vouched for may be on the replica unconfirmed (an
-        // upload whose answer was lost): list first, so the listing confirms
-        // those it finds and the snapshot goes above them, before maintenance
-        // or a snapshot judges them.
-        let confirmed = self.engine.upload.confirmed();
-        if self.engine.dropped_through > confirmed {
-            self.engine.upload = UploadState::ListFirst { confirmed };
-        }
+        // The ids the drop vouched for stay this engine's own, the file at `from` may be on its
+        // way to the replica, and a listing confirms what landed before maintenance or a
+        // snapshot judges it (`ReplicaReach::dropped`).
+        self.engine.reach.dropped(from, vouched);
         // The position is past `from`; a snapshot after it would leave a hole.
         let cause = SnapshotCause::NewestStagedFileUnreadable;
         self.engine.course = Course::Snapshot {
@@ -2788,7 +2736,7 @@ impl Actor {
         let below_newest_staged_file = self.staged()?.prev()?;
         let bound = self
             .engine
-            .upload
+            .reach
             .confirmed()?
             .min(self.engine.maintain.level_one?)
             .min(below_newest_staged_file);
@@ -2847,19 +2795,11 @@ impl Actor {
         {
             return Some(tick);
         }
-        let published = self.engine.upload.confirmed();
+        let published = self.engine.reach.confirmed();
         let cut = self
             .engine
-            .doubt
-            .filter(|_| self.doubt_open())
-            .and_then(|doubt| {
-                let after = self
-                    .engine
-                    .upload
-                    .confirmed()
-                    .map_or(Some(Txid::MIN), Txid::next)?;
-                lsr_ltx::TxidRange::new(after, doubt)
-            })
+            .reach
+            .hidden()
             .map(|burned| inventory.hiding(burned));
         let planned = cut.as_ref().unwrap_or(&inventory);
         // The planner reads the kept restore point from its state: handed over here, where
@@ -2910,7 +2850,7 @@ impl Actor {
     /// comparison the uploader's own listing makes, with nothing remembered: a hole below
     /// the newest file is not seen here, and restore reports it.
     fn listing_regressed(&mut self, inventory: &Inventory, now: Timestamp) -> Option<Tick> {
-        (inventory.newest() < self.engine.upload.confirmed())
+        (inventory.newest() < self.engine.reach.confirmed())
             .then(|| self.fault(Task::Upload, Fault::RemoteRegressed, now))
     }
 
@@ -2919,7 +2859,7 @@ impl Actor {
     /// and the regression's degradation ends. Before the relist, or before what it found
     /// missing was sent again, the listing proves nothing.
     fn listing_confirmed(&mut self) {
-        if matches!(self.engine.upload, UploadState::At(_)) && self.uploads_idle() {
+        if matches!(self.engine.reach.state(), UploadState::At(_)) && self.uploads_idle() {
             self.kept.tasks.get_mut(Task::Upload).listing_confirms();
         }
     }
@@ -3094,15 +3034,11 @@ impl Actor {
     ///   nothing meanwhile. Taken as this engine's own, another writer's file went into a
     ///   compaction, and the boot after the stop took that output as holding the commit.
     fn listing_untrusted(&mut self, listed: Option<Txid>, now: Timestamp) -> Option<Tick> {
-        let confirmed = self.engine.upload.confirmed();
-        let ours = self
-            .staged()
-            .max(confirmed)
-            .max(self.engine.dropped_through);
-        if listed > ours {
-            return Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now));
+        match self.engine.reach.owner(listed, self.staged()) {
+            Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
+            Owner::Unjudged => Some(self.list_again_later(now)),
+            Owner::Confirmed => None,
         }
-        (listed > confirmed).then(|| self.list_again_later(now))
     }
 
     /// Maintenance plans nothing from this listing and lists again after the
@@ -3478,7 +3414,7 @@ impl Actor {
     /// that end between the confirmed tip and it, and takes no short pass, whose kept listing
     /// it cannot cut.
     fn doubt_open(&self) -> bool {
-        self.engine.doubt > self.engine.upload.confirmed()
+        self.engine.reach.doubt_open()
     }
 
     /// Every deadline a task holds: retry waits, the checkpoint gate, the
@@ -3620,11 +3556,7 @@ impl BootGate {
         let Some(replica) = tip.max(listed) else {
             return Ok(());
         };
-        let burned = tip
-            .and_then(Txid::next)
-            .filter(|next| from <= *next && local >= *next)
-            .and_then(Txid::next);
-        let through = burned.map_or(replica.min(local), |burned| burned.max(replica.min(local)));
+        let through = boot_drop_through(tip, replica, local, from);
         if covers(through) {
             return Ok(());
         }
@@ -3638,14 +3570,11 @@ impl BootGate {
     /// exactly at `tip` shows nothing was sent past it: a file is staged and synced before
     /// its put. `None` over an empty replica, whose first file is `1-1` as Go's is.
     fn doubt(self, tip: Option<Txid>) -> Option<Txid> {
-        let tip = tip?;
-        let remembered = match self.takeover {
-            Takeover::Vouch(record) => record.is_some_and(|record| record.txid() > tip),
-            Takeover::Off => false,
+        let record = match self.takeover {
+            Takeover::Vouch(record) => record,
+            Takeover::Off => None,
         };
-        (self.local != Some(tip) || remembered)
-            .then(|| tip.next())
-            .flatten()
+        boot_doubt(tip, self.local, record)
     }
 
     /// Whether the meta directory is brand new: nothing staged when the boot began and no

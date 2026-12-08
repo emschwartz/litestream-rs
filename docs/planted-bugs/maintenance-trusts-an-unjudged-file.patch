@@ -1,11 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index f25789abb..4849bdcf6 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2925,7 +2925,7 @@ impl Actor {
-         if listed > ours {
-             return Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now));
+@@ -3036,7 +3036,7 @@ impl Actor {
+     fn listing_untrusted(&mut self, listed: Option<Txid>, now: Timestamp) -> Option<Tick> {
+         match self.engine.reach.owner(listed, self.staged()) {
+             Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
+-            Owner::Unjudged => Some(self.list_again_later(now)),
++            Owner::Unjudged => None,
+             Owner::Confirmed => None,
          }
--        (listed > confirmed).then(|| self.list_again_later(now))
-+        (false && listed > confirmed).then(|| self.list_again_later(now))
      }
- 
-     /// Maintenance plans nothing from this listing and lists again after the
