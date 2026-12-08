@@ -7,7 +7,9 @@ use std::io::ErrorKind;
 use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreOp, Task};
 use lsr_sim::generate::{MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
-use lsr_sim::{AfterRestart, ClockLaw, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target};
+use lsr_sim::{
+    AfterRestart, ClockLaw, CrashKind, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target,
+};
 
 /// A replace (the store has no conditional writes) of level-0 file 4 stores 659 bytes of its
 /// 660. The engine must not delete it (the key may hold an acknowledged object), a kill and a
@@ -152,6 +154,86 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
         }
     }
     assert!(reported > 0, "maintenance reported the object in no run");
+}
+
+/// Another writer's files at ids the engine burned as its own, and a shrink between them and
+/// the engine's next file: the replica holds the Go-shaped writer's `6-6` and `7-7` (the
+/// database vacuumed to 6 pages before the second) where the engine had staged its bridge
+/// `6-7`, and the engine, taking those ids as its own (`docs/decisions/D425.md`), puts its
+/// cap `8-8` of 7 pages and page 1 above them. The first snapshot merges both writers' files,
+/// finds page 7 surviving the shrink in `6-6`, and maintenance degrades `RemoteCorrupt`:
+/// a true report of a chain no database ever was. The judge failed it as a bug before
+/// (`docs/decisions/D439.md`); the next snapshot reads the database and the run passes.
+#[test]
+fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
+    let ops = [
+        Op::Vacuum { page_size: None },
+        Op::SecondWriter { ticks: 4 },
+        Op::Spill,
+        Op::Rollback,
+        Op::OtherConnectionCommit { pages: 2 },
+        Op::SecondWriter { ticks: 2 },
+        Op::Tick,
+        Op::Spill,
+        Op::Crash(CrashKind::Process),
+        Op::SecondWriter { ticks: 3 },
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::Spill,
+        Op::SecondWriter { ticks: 1 },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Vacuum { page_size: None },
+        Op::SecondWriter { ticks: 1 },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::TearHeader),
+            ticks: 4,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        overlap: true,
+        error_domain: true,
+        staging_fs: true,
+        remote_s3: true,
+        latency_tail: true,
+        after_restart: AfterRestart::Redo,
+        clock_law: ClockLaw::EachRead,
+        truncate_pages: std::num::NonZeroU32::new(2),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![2184], 8736, 16501, Some(7688), 3023)
+                .expect("a ladder"),
+        ),
+        record: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x44d0_aa1f_00bb_92b2), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        report.seen.iter().any(|seen| matches!(
+            seen,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            })
+        )),
+        "maintenance did not report the mixed chain"
+    );
+    // What the excuse rests on: the engine named the other writer's `6-6` as the input it could
+    // not merge, that file still stands, and the store damaged nothing.
+    assert!(
+        report.remote_damaged.is_empty(),
+        "the store damaged an object"
+    );
+    assert!(
+        report.reach.get("second_writer.remote_corrupt_excused") > 0,
+        "the excuse was not counted"
+    );
 }
 
 /// The store keeps 1 byte less than it was sent of the newest level-0 file, and then `lost` says

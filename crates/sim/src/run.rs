@@ -447,6 +447,9 @@ struct Runner {
     // The replica recorder's count of level-0 uploads begun when the running process started:
     // the puts it sent are those after (`Runner::go_owed`).
     level_zero_begun_at_boot: usize,
+    /// The input the last tick's merge could not take, as the engine named it
+    /// (`Event::CorruptInput`).
+    corrupt_input: Option<FileKey>,
     // The running engine was up when the other writer started, and has not booted since: each
     // of its whole listings owes the stop (`Runner::judge_go_owed`).
     go_watch: bool,
@@ -723,6 +726,7 @@ impl Runner {
             go_rng: SeededEntropy::new(seed.stream(27)),
             engine_known: crate::go_writer::EngineKnown::default(),
             level_zero_begun_at_boot: 0,
+            corrupt_input: None,
             go_watch: false,
             denials_seen: (0, 0, 0),
             rereads_judged: SecondReads::default(),
@@ -913,6 +917,7 @@ impl Runner {
         self.marks.ticked();
         let actor = &mut self.actor;
         let checking = std::cell::Cell::new(false);
+        let corrupt = std::cell::Cell::new(None);
         let fut = async {
             let env = Env {
                 wal: &mut wal,
@@ -925,11 +930,15 @@ impl Runner {
                     if let Event::CheckingIdentity { .. } = event {
                         checking.set(true);
                     }
+                    if let Event::CorruptInput { key } = event {
+                        corrupt.set(Some(*key));
+                    }
                 },
             };
             actor.tick(env, now).await
         };
         let ended = self.w.run_tick(fut, plan);
+        self.corrupt_input = corrupt.get();
         self.gate_saw_identity_check(checking.get());
         self.w.sim_clock.settle();
         self.app_in_tick_seen();
@@ -1839,7 +1848,8 @@ impl Runner {
     /// retried fault that kept failing: as expected as the retries were before
     /// they were reported as a stall.
     fn degraded_expected(&self, cause: DegradedCause) -> Result<(), Violation> {
-        let expected = cause.stop().is_none_or(|stop| self.stop_expected(stop));
+        let expected = cause.stop().is_none_or(|stop| self.stop_expected(stop))
+            || self.foreign_input_refused(cause);
         if cause != DegradedCause::Bug && expected {
             Ok(())
         } else {
@@ -2384,6 +2394,70 @@ impl Runner {
             .stored()
             .iter()
             .any(|info| damaged.contains(&info.key))
+    }
+
+    /// Whether `cause` is maintenance's `RemoteCorrupt` over an input of the other writer's: the
+    /// tick's merge named the input it could not take (`Event::CorruptInput`), and that key
+    /// still holds the file the other writer put there, at its length. The engine takes another
+    /// writer's file at an id it burned as its own (`docs/decisions/D425.md`) and puts its next
+    /// file above it; merging the two, maintenance can find a page that survives a shrink, or a
+    /// regrow that skips one, and refuse the set: a true report of a chain no database was
+    /// (`docs/decisions/D439.md`). An input of the engine's own, or any other task, excuses
+    /// nothing. The key a merge names need not be the culprit (a page that survives a shrink
+    /// names the older file, the shrink sits in a later one), so every level-0 file of the
+    /// engine's above the named key must also hold the commit the model says it was staged from.
+    /// Each excuse is counted.
+    fn foreign_input_refused(&self, cause: DegradedCause) -> bool {
+        let maintenance = self
+            .actor
+            .degraded(Task::Maintenance)
+            .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt);
+        let foreign = self.corrupt_input.is_some_and(|key| {
+            self.w
+                .remote_raw
+                .stored()
+                .iter()
+                .any(|info| info.key == key && self.w.go.stands(&key, info.size))
+                && self.engine_files_hold_above(key)
+        });
+        let excused = cause == DegradedCause::RemoteCorrupt && maintenance && foreign;
+        if excused {
+            self.w.taint.corrupt_excused();
+        }
+        excused
+    }
+
+    /// Whether every level-0 file on the replica above `named` that the other writer did not put
+    /// decodes whole and holds, in its commit size and each of its pages, the commit the model
+    /// says it was staged from: the engine's files that a merge refusal may in truth be about.
+    fn engine_files_hold_above(&self, named: FileKey) -> bool {
+        self.w.remote_raw.stored().iter().all(|info| {
+            let key = info.key;
+            if key.level() != lsr_core::Level::ZERO
+                || key.range().min() <= named.range().max()
+                || self.w.go.stands(&key, info.size)
+            {
+                return true;
+            }
+            let Ok(bytes) = crate::world::read_all(&self.w.remote_raw, &key) else {
+                return false;
+            };
+            let origin = crate::store::wal_end(&bytes);
+            let image = self
+                .w
+                .model
+                .staged_commit(key.range().max(), origin)
+                .and_then(|commit| self.w.model.rec(commit))
+                .map(|rec| std::rc::Rc::clone(&rec.image));
+            let (Some(file), Some(image)) = (crate::world::decoded(&bytes), image) else {
+                return false;
+            };
+            file.fields.commit == image.db_size()
+                && file
+                    .pages
+                    .iter()
+                    .all(|(pgno, page)| image.page(pgno.get()).is_some_and(|held| **held == *page))
+        })
     }
 
     fn expect(&mut self, cause: StopCause) {
