@@ -10,13 +10,21 @@
 //! - Rust, `crates/core/src/recover.rs`: rule 6, salts changed, with a newest staged file read at boot (no
 //!   read lock to prove the restart) is `GenerationChanged`; rule 4, no WAL header
 //!   at all (a TRUNCATE left the file empty), is `WalMissing`.
-//! - Go, `verifyWithExecutor` (`db.go:1782-1925`): a WAL shorter than the newest staged file's end is "wal
+//! - Go before upstream db5db08 (through v0.5.19, and the pinned commit), `verifyWithExecutor`
+//!   (`db.go:1782-1925`): a WAL shorter than the newest staged file's end is "wal
 //!   truncated by another process" (the in-memory `syncedToWALEnd` that excuses it is gone
 //!   after a restart); otherwise salts that changed are "wal header salt reset, snapshotting",
 //!   "last page does not exist in last ltx file, wal overwritten by another process", or "full
 //!   or restart checkpoint detected, snapshotting", whichever branch the offsets reach. Go
 //!   can also continue a changed generation when its last-page heuristic matches and it finds
 //!   no full checkpoint; the test reports that and lets the restores judge it.
+//! - Go from db5db08 on (v0.5.20 and later, `GoBuild::requires_reset_proof`),
+//!   `verifyWithExecutor` (`db.go:1865-1940` at v0.5.20): a WAL shorter than the newest staged
+//!   file's end is "wal truncated", and salts that changed are otherwise "wal salt reset". It
+//!   goes on without a snapshot only with a proof the running process made at its own
+//!   checkpoint, which no boot has, so after a restart or a truncation its first sync is
+//!   always a snapshot with one of those two reasons. With the salts unchanged it does what
+//!   the earlier builds do.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,20 +109,23 @@ impl Expect {
         }
     }
 
-    /// The Go reasons this boot may log.
-    pub const fn go_reasons(self) -> &'static [&'static str] {
-        match self {
-            Self::First | Self::Continue => &[],
-            Self::Restarted => &[
+    /// The Go reasons this boot may log, in the words of the build: `reset_proof` is
+    /// `GoBuild::requires_reset_proof`, the builds from upstream db5db08 on, which give one of
+    /// two reasons for any reset; the builds before it give the four older ones.
+    pub const fn go_reasons(self, reset_proof: bool) -> &'static [&'static str] {
+        match (self, reset_proof) {
+            (Self::First | Self::Continue, true | false) => &[],
+            (Self::Restarted, false) => &[
                 "wal header salt reset, snapshotting",
                 "last page does not exist in last ltx file, wal overwritten by another process",
                 "full or restart checkpoint detected, snapshotting",
                 "wal truncated by another process",
             ],
-            Self::Truncated => &[
+            (Self::Truncated, false) => &[
                 "wal truncated by another process",
                 "wal header salt reset, snapshotting",
             ],
+            (Self::Restarted | Self::Truncated, true) => &["wal salt reset", "wal truncated"],
         }
     }
 }

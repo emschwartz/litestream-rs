@@ -15,7 +15,7 @@
 //!
 //! The second test shows what Go does at a hole, and the repair: with one of those level-2
 //! files taken away Go through v0.5.19 refuses, at once and by name, and Go from upstream
-//! 27b5e33da (#1673) on compacts up to the hole, warns and goes on after it
+//! 27b5e33da (#1673) on, v0.5.20 and later, compacts up to the hole, warns and goes on after it
 //! (`GoBuild::compacts_past_a_hole`). The Rust engine started on the replica with the hole
 //! writes the file again from level 1 at its first listing; and Go then compacts.
 
