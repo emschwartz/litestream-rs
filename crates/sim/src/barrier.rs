@@ -13,7 +13,12 @@
 //! database file, and a WAL that a level-9 snapshot held back for its whole upload makes that
 //! copy as long as the snapshot (a drill's writer waited 5.9 s on one). So the wrapper also
 //! counts the frames the engine's own checkpoints copy while it holds the barrier, read from
-//! the model's `nBackfill` around each call, and the runner bounds them per barrier.
+//! the model's `nBackfill` around each call, and the runner bounds them per barrier. The
+//! allowance past the bound is what was committed after the engine last read the committed end
+//! and before the barrier, from the backend's `mxFrame` at each such read
+//! ([`BarrierWatch::committed_read`]): a backlog the engine counted at that read could not hold
+//! it. A tick takes at most two barriers (the move past a backlog and the PASSIVE), and a
+//! tick that crashed inside one is judged on what it copied so far.
 //!
 //! A barrier SQLite refused because another connection held the write lock is the application
 //! writing, not a failure (docs/decisions/D225.md). The wrapper notes when such a refusal was
@@ -30,19 +35,47 @@ use crate::cost::Profile;
 use crate::resources::delta;
 use crate::store::{RecorderCounts, RecorderLog};
 
+/// What one barrier copied, against what it could not have counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Copied {
+    /// Frames the engine's checkpoints copied into the database file while it was held.
+    pub frames: u64,
+    /// Frames committed between the engine's last read of the committed end and the barrier:
+    /// a backlog it counted before them could not include them (docs/decisions/D353.md).
+    pub unseen: u64,
+}
+
+impl Copied {
+    /// What it copied past what it could not have counted.
+    const fn past_unseen(self) -> u64 {
+        self.frames.saturating_sub(self.unseen)
+    }
+
+    /// The worse of two, by what each copied past what it could not have counted.
+    const fn worse(self, other: Self) -> Self {
+        if other.past_unseen() > self.past_unseen() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// What the barrier saw since the runner last took it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     /// Barriers released.
     pub holds: u64,
+    /// Barriers released that copied at least one frame: the copy check bites only on these.
+    pub copying: u64,
     /// Replica requests made while one was held.
     pub remote_requests: u64,
     /// Microseconds of store calls made while one was held, at [`Profile::DEFAULT`].
     pub wait_micros: u64,
-    /// The most frames the engine's checkpoints copied into the database file while one
-    /// barrier was held: the bound is per barrier, so one barrier that copied nothing must not
-    /// lend its share to another.
-    pub most_copied: u64,
+    /// The barrier that copied the most past what it could not have counted, the one held now
+    /// included: the bound is per barrier, so one barrier that copied nothing must not lend its
+    /// share to another.
+    pub worst: Copied,
     /// A barrier is held now.
     pub open: bool,
     /// The last call was a barrier refused for a busy write lock: nothing came after it.
@@ -53,11 +86,13 @@ pub struct Held {
 struct State {
     /// Both stores' counts when the barrier held now was taken.
     open: Option<(RecorderCounts, RecorderCounts)>,
-    /// Frames copied since the barrier held now was taken.
-    copied: u64,
+    /// What the barrier held now has copied so far.
+    copied: Copied,
     held: Held,
     /// The last call was a barrier refused with [`SourceError::Busy`].
     refused: bool,
+    /// The committed end at the engine's last read of it.
+    seen: Option<WalEnd>,
 }
 
 /// The record a run keeps across its ticks' checkpointers.
@@ -69,16 +104,18 @@ impl BarrierWatch {
     /// stays open.
     pub fn take(&self) -> Held {
         let mut state = self.0.borrow_mut();
-        // A barrier still held has copied what it has so far; it counts again when released.
-        let open_copied = if state.open.is_some() {
-            state.copied
+        // A barrier still held has copied what it has so far: a tick that crashed inside it is
+        // judged on that before the process's death clears the record.
+        let open = state.open.is_some();
+        let worst = if open {
+            state.held.worst.worse(state.copied)
         } else {
-            0
+            state.held.worst
         };
         let held = Held {
-            open: state.open.is_some(),
+            open,
             refused: state.refused,
-            most_copied: state.held.most_copied.max(open_copied),
+            worst,
             ..state.held
         };
         state.held = Held::default();
@@ -86,14 +123,33 @@ impl BarrierWatch {
         held
     }
 
-    /// The process died: whatever it held went with it.
+    /// The engine read the committed end, which was `end` then.
+    pub fn committed_read(&self, end: WalEnd) {
+        self.0.borrow_mut().seen = Some(end);
+    }
+
+    /// The process died: whatever it held went with it. The runner judged the tick it died in
+    /// first, the barrier it held included (`Runner::judge_barrier`).
     pub fn process_died(&self) {
         *self.0.borrow_mut() = State::default();
     }
 }
 
-/// The model's `nBackfill` now.
-pub type Backfilled = Box<dyn Fn() -> u32>;
+/// Where the WAL's committed end is, as the backend tells it: the header's salts and
+/// `mxFrame`.
+pub type WalEnd = (Option<(u32, u32)>, u32);
+
+/// What the watch reads from the backend: SQLite's own record, never the engine's.
+#[expect(
+    missing_debug_implementations,
+    reason = "two closures over the backend; nothing to show"
+)]
+pub struct Model {
+    /// `nBackfill` now.
+    pub backfilled: Box<dyn Fn() -> u32>,
+    /// The committed end now.
+    pub wal_end: Box<dyn Fn() -> WalEnd>,
+}
 
 /// A checkpointer that records what each barrier it takes is held across.
 pub struct Watching<C> {
@@ -101,7 +157,7 @@ pub struct Watching<C> {
     watch: BarrierWatch,
     remote: RecorderLog,
     staging: RecorderLog,
-    backfilled: Backfilled,
+    model: Model,
 }
 
 impl<C> std::fmt::Debug for Watching<C> {
@@ -111,21 +167,20 @@ impl<C> std::fmt::Debug for Watching<C> {
 }
 
 impl<C> Watching<C> {
-    /// Wraps `inner`, recording into `watch` from the two stores' recorders and the model's
-    /// `backfilled`.
+    /// Wraps `inner`, recording into `watch` from the two stores' recorders and the model.
     #[must_use]
     pub fn new(
         inner: C,
         watch: BarrierWatch,
         (remote, staging): (RecorderLog, RecorderLog),
-        backfilled: Backfilled,
+        model: Model,
     ) -> Self {
         Self {
             inner,
             watch,
             remote,
             staging,
-            backfilled,
+            model,
         }
     }
 }
@@ -135,9 +190,17 @@ impl<C: Checkpointer> Checkpointer for Watching<C> {
         let barrier = self.inner.begin_barrier();
         self.watch.0.borrow_mut().refused = barrier == Err(SourceError::Busy);
         let barrier = barrier?;
+        // Read once the barrier is held: a commit that landed on the way in is in it. A new
+        // generation since the engine looked is unseen whole.
+        let (salts, mx) = (self.model.wal_end)();
         let mut state = self.watch.0.borrow_mut();
+        let unseen = match state.seen {
+            Some((seen, at)) if seen == salts => mx.saturating_sub(at),
+            Some(_) | None => mx,
+        };
+        let unseen = u64::from(unseen);
         state.open = Some((self.remote.counts(), self.staging.counts()));
-        state.copied = 0;
+        state.copied = Copied { frames: 0, unseen };
         Ok(barrier)
     }
 
@@ -151,7 +214,10 @@ impl<C: Checkpointer> Checkpointer for Watching<C> {
             let copied = state.copied;
             let held = &mut state.held;
             held.holds = held.holds.saturating_add(1);
-            held.most_copied = held.most_copied.max(copied);
+            if copied.frames > 0 {
+                held.copying = held.copying.saturating_add(1);
+            }
+            held.worst = held.worst.worse(copied);
             held.remote_requests = held
                 .remote_requests
                 .saturating_add(crate::cost::requests(&remote));
@@ -168,12 +234,12 @@ impl<C: Checkpointer> Checkpointer for Watching<C> {
         if self.watch.0.borrow().open.is_none() {
             return self.inner.checkpoint(mode);
         }
-        let before = (self.backfilled)();
+        let before = (self.model.backfilled)();
         let run = self.inner.checkpoint(mode);
         // Nothing restarts the WAL under the barrier, so the count only grows.
-        let copied = (self.backfilled)().saturating_sub(before);
+        let copied = (self.model.backfilled)().saturating_sub(before);
         let mut state = self.watch.0.borrow_mut();
-        state.copied = state.copied.saturating_add(u64::from(copied));
+        state.copied.frames = state.copied.frames.saturating_add(u64::from(copied));
         run
     }
 

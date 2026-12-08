@@ -109,6 +109,8 @@ pub enum Bound {
     /// The most WAL frames the engine's own checkpoints copied into the database file while it
     /// held one write barrier, which every application writer waits out (`crate::barrier`).
     BarrierCopiedFrames,
+    /// Write barriers one tick took.
+    BarriersPerTick,
 }
 
 impl fmt::Display for Bound {
@@ -146,6 +148,7 @@ impl fmt::Display for Bound {
             }
             Self::BarrierHeldAfterTick => "write barriers held when a tick ended",
             Self::BarrierCopiedFrames => "frames copied under one write barrier",
+            Self::BarriersPerTick => "write barriers taken in one tick",
         };
         f.write_str(name)
     }

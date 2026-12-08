@@ -24,12 +24,20 @@ impl Checkpointer for Grants {
     }
 }
 
+/// A model whose committed end never moves, with `backfilled` as its `nBackfill`.
+fn model(backfilled: impl Fn() -> u32 + 'static) -> Model {
+    Model {
+        backfilled: Box::new(backfilled),
+        wal_end: Box::new(|| (Some((1, 2)), 0)),
+    }
+}
+
 fn watching(watch: &BarrierWatch) -> Watching<Grants> {
     Watching::new(
         Grants,
         watch.clone(),
         (RecorderLog::default(), RecorderLog::default()),
-        Box::new(|| 0),
+        model(|| 0),
     )
 }
 
@@ -78,7 +86,7 @@ fn a_refused_barrier_is_noted_until_another_call() {
         Refuses,
         watch.clone(),
         (RecorderLog::default(), RecorderLog::default()),
-        Box::new(|| 0),
+        model(|| 0),
     );
     assert_eq!(refuses.begin_barrier(), Err(SourceError::Busy));
     let held = watch.take();
@@ -138,7 +146,7 @@ fn the_most_one_barrier_copied_is_counted_not_the_sum() {
         },
         watch.clone(),
         (RecorderLog::default(), RecorderLog::default()),
-        Box::new(move || reads.get()),
+        model(move || reads.get()),
     );
     let barrier = copies.begin_barrier().unwrap();
     copies.end_barrier(barrier).unwrap();
@@ -147,11 +155,58 @@ fn the_most_one_barrier_copied_is_counted_not_the_sum() {
     next.set(82);
     let barrier = copies.begin_barrier().unwrap();
     copies.checkpoint(CheckpointMode::Passive).unwrap_err();
-    assert_eq!(watch.take().most_copied, 82, "an open barrier counts");
+    let open = watch.take();
+    assert_eq!(open.worst.frames, 82, "an open barrier counts");
+    assert_eq!(
+        open.copying, 0,
+        "a barrier still held is not counted released"
+    );
     copies.end_barrier(barrier).unwrap();
     let held = watch.take();
     // The earlier take counted the move's barrier and started the count again.
-    assert_eq!((held.holds, held.most_copied), (1, 82), "{held:?}");
+    assert_eq!(
+        (held.holds, held.copying, held.worst.frames),
+        (1, 1, 82),
+        "{held:?}"
+    );
+}
+
+/// Frames committed after the engine last read the committed end are what a barrier may copy
+/// past the bound: none for a commit before that read, all of a new generation since it.
+#[test]
+fn what_the_engine_could_not_have_counted_is_the_wal_past_its_last_read() {
+    let end = Rc::new(std::cell::Cell::new((Some((1, 2)), 10)));
+    let now = Rc::clone(&end);
+    let backfilled = Rc::new(std::cell::Cell::new(0));
+    let reads = Rc::clone(&backfilled);
+    let watch = BarrierWatch::default();
+    let mut watching = Watching::new(
+        Copies {
+            backfilled,
+            next: Rc::new(std::cell::Cell::new(100)),
+        },
+        watch.clone(),
+        (RecorderLog::default(), RecorderLog::default()),
+        Model {
+            backfilled: Box::new(move || reads.get()),
+            wal_end: Box::new(move || now.get()),
+        },
+    );
+    // Each barrier copies 100 frames, so it is the worst of the tick and shows its allowance.
+    let unseen = |watching: &mut Watching<Copies>| {
+        let barrier = watching.begin_barrier().unwrap();
+        watching.checkpoint(CheckpointMode::Passive).unwrap_err();
+        watching.end_barrier(barrier).unwrap();
+        watch.take().worst.unseen
+    };
+    watch.committed_read(end.get());
+    assert_eq!(unseen(&mut watching), 0, "nothing since the read");
+    end.set((Some((1, 2)), 17));
+    assert_eq!(unseen(&mut watching), 7, "a commit after the read");
+    watch.committed_read(end.get());
+    assert_eq!(unseen(&mut watching), 0, "a commit before the read");
+    end.set((Some((2, 3)), 4));
+    assert_eq!(unseen(&mut watching), 4, "a new generation, whole");
 }
 
 #[test]

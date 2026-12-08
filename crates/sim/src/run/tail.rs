@@ -442,7 +442,8 @@ impl Runner {
                 });
             }
         }
-        if held.holds > 0 {
+        // A tick that crashed inside a barrier is judged on what that barrier did so far.
+        if held.holds > 0 || held.open {
             self.report.reach.bump("barrier.judged");
             within(Bound::BarrierRemoteRequests, held.remote_requests, 0)?;
             // Each barrier may stage one file, the WAL's tail since the sync, of at most what one
@@ -454,16 +455,28 @@ impl Runner {
             );
             within(Bound::BarrierWaitMicros, held.wait_micros, limit)?;
             // Each barrier's PASSIVE may copy twice the run's passive threshold, and never under
-            // 64 frames (docs/decisions/D307.md), plus the frames of the application's commit
-            // made inside the tick, after the engine counted its backlog and before the
-            // barrier (docs/decisions/D353.md); never the backlog of a snapshot that held
-            // checkpoints back. The bound is each barrier's, so the barrier that moved the read
-            // and copied nothing lends none of it to the PASSIVE's.
+            // 64 frames (docs/decisions/D307.md), plus the frames committed after the engine
+            // last read the committed end and before the barrier, which no backlog it counted
+            // could hold (docs/decisions/D353.md), as the model of SQLite recorded them; never
+            // the backlog of a snapshot that held checkpoints back. The bound is each
+            // barrier's, so the barrier that moved the read and copied nothing lends none of it
+            // to the PASSIVE's (docs/decisions/D447.md).
             let per_barrier = u64::from(super::PASSIVE_PAGES)
                 .saturating_mul(2)
                 .max(64)
-                .saturating_add(self.in_tick_frames);
-            within(Bound::BarrierCopiedFrames, held.most_copied, per_barrier)?;
+                .saturating_add(held.worst.unseen);
+            within(Bound::BarrierCopiedFrames, held.worst.frames, per_barrier)?;
+            // A tick runs at most one checkpoint, and a checkpoint takes at most two barriers:
+            // one that moves the read past a backlog, and its PASSIVE's. More would be a backlog
+            // copied in bounded pieces, each under its own barrier.
+            within(
+                Bound::BarriersPerTick,
+                held.holds.saturating_add(u64::from(held.open)),
+                2,
+            )?;
+            for _ in 0..held.copying {
+                self.report.reach.bump("barrier.copying");
+            }
         }
         if done {
             within(Bound::BarrierHeldAfterTick, u64::from(held.open), 0)?;
