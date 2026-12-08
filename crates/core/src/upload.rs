@@ -319,9 +319,8 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             did: Did::Nothing,
         })),
         (UploadPlan::List, _) => {
-            let (listed, _, inventory) =
+            let (listed, _, _) =
                 list_step(state, staging, remote, newest_staged, reach.vouched()).await?;
-            reach.listed(listed.state, inventory.newest());
             Ok(Some(listed))
         }
         (UploadPlan::Upload(_), Some(sending)) => {
@@ -1081,9 +1080,7 @@ async fn taken<L: Role, S: Role>(
         return Ok(Some(already));
     }
     // The relist judges the refused key from a fresh listing and a byte compare.
-    let (listed, _, inventory) =
-        list_step(list_first(state), staging, remote, newest_staged, None).await?;
-    reach.listed(listed.state, inventory.newest());
+    let (listed, _, _) = list_step(list_first(state), staging, remote, newest_staged, None).await?;
     // The bucket just refused the key as taken, yet the listing ends below it: a listing that
     // hides the newest file. Taken as it stands, it would plan the same key again, and the
     // refusal, the read-back and the relist would repeat with no wait inside one tick (issue

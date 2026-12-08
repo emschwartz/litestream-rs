@@ -1355,8 +1355,8 @@ impl Actor {
     /// replica may hold: through the staged position, or `cap` if that is
     /// lower, unless one held already covers it or the configuration checks
     /// nothing at boot. A staged file this engine sent a put for may be on the
-    /// replica unconfirmed (an upload whose answer was lost, or a tail a listing
-    /// judged torn), so the record reaches `ReplicaReach::own_reach`, and no further:
+    /// replica unconfirmed (an upload whose answer was lost; a tail a listing
+    /// judged torn is the id in doubt, which a drop keeps), so the record reaches `ReplicaReach::own_reach`, and no further:
     /// an id past it is not its own on the replica, and a record that vouched
     /// for it would let another writer's file there pass the next boot. With nothing confirmed and nothing sent, no record is needed.
     fn vouch_before_drop(
@@ -1490,7 +1490,6 @@ impl Actor {
         // After the listing: it may have ended a local course, whose attempts wait elsewhere.
         let task = self.boot_task();
         let empty = std::mem::take(&mut listed.empty);
-        let torn = ReplicaReach::torn_tail(listed.upload, listed.inventory.newest());
         let (gate, bridge) = (listed.gate, listed.bridge);
         let suspect = &mut self.kept.suspect_staged;
         let checks = (
@@ -1555,7 +1554,7 @@ impl Actor {
         let doubt = gate.doubt(upload.confirmed());
         // Every step succeeded: the engine is assigned whole.
         self.engine = Engine {
-            reach: ReplicaReach::booted(upload, torn, doubt),
+            reach: ReplicaReach::booted(upload, doubt),
             cap_owed,
             course,
             page_size,

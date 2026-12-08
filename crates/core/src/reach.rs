@@ -2,7 +2,7 @@
 //!
 //! Every judgement of whose file the replica holds rests on one belief: what a listing or an
 //! answered put confirmed, how far past that a put of this engine's may stand unconfirmed (an
-//! answer lost, or a tail a listing judged torn), which ids this engine's own drops and bridges
+//! answer lost), which ids this engine's own drops and bridges
 //! took as its own, and the id a put may still land at after its process lost it. That belief
 //! lived in five fields and six hand-written maxima and minima of them, and each defect it had
 //! was one combiner that forgot one field. [`ReplicaReach`] is now its only holder: the fields are
@@ -48,8 +48,9 @@ pub(crate) struct ReplicaReach {
     /// What a listing or an answered put confirmed, and whether a listing is owed first.
     upload: UploadState,
     /// The newest id the replica may hold this engine's own put of with nothing confirming it:
-    /// one whose commit this engine asked for, whatever the answer, or a tail a listing judged
-    /// torn and left for the staged copy to be put over. It only grows. Past it and what was
+    /// one whose commit this engine asked for, whatever the answer. A tail a listing judged
+    /// torn needs no mark of its own: the boot that judged it finds its id in doubt, and a drop
+    /// of its staged copy keeps the doubt (`Self::drop_through`). It only grows. Past it and what was
     /// confirmed, only puts whose answer was lost can be this engine's, since a boot's listing
     /// showed everything earlier processes put.
     sent: Option<Txid>,
@@ -81,27 +82,15 @@ impl ReplicaReach {
         }
     }
 
-    /// What a boot leaves: it ended at `upload`, its listing showed a tail it judged torn at
-    /// `torn` ([`Self::torn_tail`]), and `doubt` is the id a put of an earlier process may
-    /// still land at ([`boot_doubt`]).
-    pub(crate) const fn booted(
-        upload: UploadState,
-        torn: Option<Txid>,
-        doubt: Option<Txid>,
-    ) -> Self {
+    /// What a boot leaves: it ended at `upload`, and `doubt` is the id a put of an earlier
+    /// process may still land at ([`boot_doubt`]), a tail its listing judged torn included.
+    pub(crate) const fn booted(upload: UploadState, doubt: Option<Txid>) -> Self {
         Self {
             upload,
-            sent: torn,
+            sent: None,
             vouched: None,
             doubt,
         }
-    }
-
-    /// The newest transaction a listing that ended at `state` showed, `newest`, when it is above
-    /// what the listing confirmed: a tail it judged torn, which the engine takes for its own put,
-    /// since it would write its staged copy over it.
-    pub(crate) fn torn_tail(state: UploadState, newest: Option<Txid>) -> Option<Txid> {
-        newest.filter(|newest| Some(*newest) > state.confirmed())
     }
 
     /// What the uploader plans from.
@@ -207,15 +196,6 @@ impl ReplicaReach {
     /// hold it.
     pub(crate) fn asked(&mut self, key: FileKey) {
         self.sent = self.sent.max(Some(key.range().max()));
-    }
-
-    /// A listing that ended at `state` showed `newest` as its newest transaction. A newest level-0 file above what it
-    /// confirmed is a tail it judged torn: the replica holds an object there that the engine
-    /// takes for its own put, since it would write its staged copy over it. Should that copy
-    /// be lost first, the object is still the engine's own, and a drop's record must vouch for
-    /// it, or the snapshot that replaces the copy takes its id and reads as another writer's.
-    pub(crate) fn listed(&mut self, state: UploadState, newest: Option<Txid>) {
-        self.sent = self.sent.max(Self::torn_tail(state, newest));
     }
 
     /// What the replica was known to hold is gone from it: a listing first, from nothing.

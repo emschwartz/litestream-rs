@@ -252,13 +252,9 @@ impl World {
         vouched: u64,
         torn: bool,
     ) -> Result<(), Law> {
-        let newest = txid(self.replica_newest());
         match self.list(state, bound, vouched, torn) {
             Listing::Foreign(key) => self.foreign(key),
-            Listing::At(listed) => {
-                self.engine().reach.listed(listed, newest);
-                self.confirm(listed)
-            }
+            Listing::At(listed) => self.confirm(listed),
             Listing::Diverged(tail) => self.diverged(tail),
         }
     }
@@ -514,13 +510,11 @@ impl World {
         let covers = |id: u64| txid(id).is_some_and(|id| takeovers.covers(id));
         let local = self.newest_staged();
         let start = UploadState::ListFirst { confirmed: None };
-        let newest = self.replica_newest();
         let (upload, diverged) = match self.list(start, MAX_ID, 0, false) {
             Listing::At(state) => (state, None),
             Listing::Diverged(tail) => (UploadState::At(txid(tail)), Some(tail)),
             Listing::Foreign(key) => return Some(self.foreign(key)),
         };
-        let torn = ReplicaReach::torn_tail(upload, txid(newest));
         let tip = num(upload.confirmed());
         if let Some(from) = diverged {
             if !covers(tip) {
@@ -568,7 +562,7 @@ impl World {
         let doubt = boot_doubt(txid(tip), txid(local), held);
         self.burned = self.burned.max(num(doubt.and_then(Txid::next)));
         self.engine = Some(Engine {
-            reach: ReplicaReach::booted(upload, torn, doubt),
+            reach: ReplicaReach::booted(upload, doubt),
             takeovers,
             pos,
             snapshot,
@@ -661,7 +655,7 @@ fn a_put_in_doubt_survives_a_drop_and_two_restarts() {
 fn a_drop_of_the_file_in_doubt_keeps_the_doubt_across_a_restart() {
     let doubt = boot_doubt(txid(1), txid(2), None);
     assert_eq!(doubt, txid(2));
-    let reach = ReplicaReach::booted(UploadState::At(txid(1)), None, doubt);
+    let reach = ReplicaReach::booted(UploadState::At(txid(1)), doubt);
     let through = reach.drop_through(txid(2), txid(2).unwrap(), None);
     assert_eq!(through, txid(3));
     let record = through.map(TakeoverRecord::through);
@@ -672,6 +666,6 @@ fn a_drop_of_the_file_in_doubt_keeps_the_doubt_across_a_restart() {
 /// boot: the record reaches no further than the engine's own reach.
 #[test]
 fn a_drop_above_the_file_in_doubt_burns_nothing() {
-    let reach = ReplicaReach::booted(UploadState::At(txid(1)), None, txid(2));
+    let reach = ReplicaReach::booted(UploadState::At(txid(1)), txid(2));
     assert_eq!(reach.drop_through(txid(3), txid(3).unwrap(), None), txid(1));
 }
