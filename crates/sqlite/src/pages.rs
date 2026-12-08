@@ -18,7 +18,7 @@ use std::ptr::NonNull;
 use crate::capi::Handle;
 use crate::error::{Refusal, rc_error};
 use crate::{Sqlite, ffi};
-use lsr_core::{PageSource, SourceError};
+use lsr_core::{PageSource, ReadLockHold, SourceError};
 use lsr_ltx::{DbPages, PageNo};
 
 type XRead = unsafe extern "C" fn(*mut ffi::sqlite3_file, *mut c_void, c_int, i64) -> c_int;
@@ -208,14 +208,112 @@ impl PageSource for Sqlite {
         if u32::try_from(buf.len()) != Ok(size) {
             return Err(SourceError::Io(io::ErrorKind::InvalidInput));
         }
-        let offset = page_offset(pgno, size).ok_or(SourceError::Io(io::ErrorKind::InvalidInput))?;
-        inner.file().read_at(buf, offset).map_err(|rc| {
+        let hold = inner.epoch;
+        // Taken out so the run and the file handle, both parts of `inner`, are borrowed apart.
+        let mut ahead = std::mem::take(&mut inner.ahead);
+        let read = ahead.serve(inner.file(), hold, pgno, size, buf);
+        inner.ahead = ahead;
+        read
+    }
+}
+
+/// The most bytes one run of read-ahead holds. A sequential copy then costs one `pread` per
+/// 256 KiB instead of one per page; the size is the encoder's flush quantum (`sync.rs`
+/// `FLUSH_AT`), so a run is consumed by about one hand-over to the store, and the buffer stays
+/// a fixed 256 KiB per source however large the database.
+const READ_AHEAD_BYTES: usize = 256 * 1024;
+
+/// A bounded read-ahead over the database file, for one read transaction (the module docs of
+/// `docs/decisions/D454.md` give the argument that its bytes are as valid as on-demand ones).
+///
+/// It fills only when the page asked for follows the one served last, so a plan that skips
+/// pages (the WAL holds them) or reads out of order never reads a byte it did not need to
+/// start, and only ever serves a page that was asked for. It belongs to one [`ReadLockHold`]:
+/// the first read under another hold, which includes any renewed read lock, drops it.
+#[derive(Debug, Default)]
+pub(crate) struct ReadAhead {
+    hold: Option<ReadLockHold>,
+    /// The page served last under `hold`; 0 before the first.
+    last: u32,
+    /// The page number at the start of `buf`, and how many pages of it are valid.
+    first: u32,
+    pages: usize,
+    buf: Vec<u8>,
+    /// The file ended inside a run, so it is not the length it was stat'ed at: every later page
+    /// under this hold is read alone, where a short page is reported at its own number.
+    off: bool,
+}
+
+impl ReadAhead {
+    /// Fills `out` with page `pgno`, from the run when it holds it, from a new run when `pgno`
+    /// follows the page served last, else from the file alone.
+    fn serve(
+        &mut self,
+        file: &FileHandle,
+        hold: ReadLockHold,
+        pgno: PageNo,
+        page_size: u32,
+        out: &mut [u8],
+    ) -> Result<(), SourceError> {
+        if self.hold != Some(hold) {
+            self.hold = Some(hold);
+            self.last = 0;
+            self.pages = 0;
+            self.off = false;
+        }
+        let invalid = SourceError::Io(io::ErrorKind::InvalidInput);
+        let offset = page_offset(pgno, page_size).ok_or(invalid)?;
+        let page = usize::try_from(page_size).map_err(|_big| invalid)?;
+        let n = pgno.get();
+        if let Some(from) = n
+            .checked_sub(self.first)
+            .and_then(|at| usize::try_from(at).ok())
+            .filter(|at| *at < self.pages)
+            .and_then(|at| at.checked_mul(page))
+        {
+            let src = from
+                .checked_add(page)
+                .and_then(|end| self.buf.get(from..end))
+                .ok_or(invalid)?;
+            out.copy_from_slice(src);
+            self.last = n;
+            return Ok(());
+        }
+        self.pages = 0;
+        if n.checked_sub(1) == Some(self.last) && self.last != 0 && !self.off {
+            let in_file = file
+                .size()
+                .map_err(rc_error)?
+                .checked_div(u64::from(page_size))
+                .and_then(|total| total.checked_sub(u64::from(n.saturating_sub(1))))
+                .and_then(|left| usize::try_from(left).ok())
+                .unwrap_or(0);
+            let run = (READ_AHEAD_BYTES.checked_div(page).unwrap_or(0)).min(in_file);
+            let bytes = run.checked_mul(page).ok_or(invalid)?;
+            if run >= 2 {
+                self.buf.resize(bytes, 0);
+                match file.read_at(&mut self.buf, offset) {
+                    Ok(()) => {
+                        self.first = n;
+                        self.pages = run;
+                        out.copy_from_slice(self.buf.get(..page).ok_or(invalid)?);
+                        self.last = n;
+                        return Ok(());
+                    }
+                    Err(ffi::SQLITE_IOERR_SHORT_READ) => self.off = true,
+                    Err(rc) => return Err(rc_error(rc)),
+                }
+            }
+        }
+        file.read_at(out, offset).map_err(|rc| {
             if rc == ffi::SQLITE_IOERR_SHORT_READ {
                 SourceError::Short { pgno }
             } else {
                 rc_error(rc)
             }
-        })
+        })?;
+        self.last = n;
+        Ok(())
     }
 }
 

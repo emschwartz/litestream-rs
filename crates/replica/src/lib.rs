@@ -100,7 +100,10 @@
 //!   at 16 GiB: an 8-byte slot a page in the page checksum table, which a replicator holds for
 //!   good, and about 9 bytes of the file's page index, which it holds while the snapshot is
 //!   written (`snapshot_peak_heap_is_linear_in_pages_with_a_pinned_coefficient`; issue #64 and
-//!   `docs/decisions/D213.md`).
+//!   `docs/decisions/D213.md`). A copy of the database file also holds one read-ahead run of at
+//!   most 256 KiB, whatever its size, dropped with the read transaction it was read under
+//!   (`crates/sqlite/tests/sqlite/read_ahead.rs`, `a_sequential_copy_is_one_read_per_run_and_the_pages_are_the_same`;
+//!   `docs/decisions/D454.md`).
 //!
 //! Not in these bounds: SQLite's own page cache, the `reqwest` transport (the gates run the `ureq` one that
 //! `S3Store::new` builds), and what the process's allocator keeps after a free: a resident
