@@ -606,7 +606,7 @@ impl FileSink {
     /// Writes the held run at its place. A failure keeps the run, so the same error comes back
     /// from every later step that needs the file (the sync, the publish) and none can pass
     /// over pages that never landed; only [DatabaseSink::reset] drops it.
-    fn flush(&mut self) -> io::Result<()> {
+    fn write_run(&mut self) -> io::Result<()> {
         if self.run.bytes.is_empty() {
             return Ok(());
         }
@@ -622,7 +622,7 @@ impl FileSink {
 
 impl ReplaceFs for FileSink {
     fn sync_scratch(&mut self) -> io::Result<()> {
-        self.flush()?;
+        self.write_run()?;
         self.file.sync_all()
     }
 
@@ -655,7 +655,7 @@ impl ReplaceFs for FileSink {
 
 impl PublishFs for FileSink {
     fn sync_scratch(&mut self) -> io::Result<()> {
-        self.flush()?;
+        self.write_run()?;
         self.file.sync_all()
     }
 
@@ -687,7 +687,7 @@ fn sync_dir(target: &Path) -> io::Result<()> {
 impl DatabaseSink for FileSink {
     fn write_page(&mut self, page: PageRef<'_>) -> io::Result<()> {
         if !self.run.continued_by(page.offset(), page.data().len()) {
-            self.flush()?;
+            self.write_run()?;
             self.run.start = page.offset();
             if self.run.bytes.capacity() == 0 {
                 self.run.bytes.reserve_exact(RUN_BYTES);
@@ -697,8 +697,12 @@ impl DatabaseSink for FileSink {
         Ok(())
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        self.write_run()
+    }
+
     fn truncate(&mut self, pages: DbPages, page_size: PageSize) -> io::Result<()> {
-        self.flush()?;
+        self.write_run()?;
         self.file.set_len(pages.bytes(page_size))
     }
 
@@ -710,7 +714,7 @@ impl DatabaseSink for FileSink {
     }
 
     fn checksum(&mut self, pages: DbPages, page_size: PageSize) -> io::Result<DbChecksum> {
-        self.flush()?;
+        self.write_run()?;
         self.file.seek(SeekFrom::Start(0))?;
         let mut page = vec![0_u8; page_size.bytes()];
         let mut total = DbChecksum::EMPTY;
@@ -733,7 +737,7 @@ impl DatabaseSink for FileSink {
     fn publish(mut self) -> Result<(), PublishError> {
         let target = self.target.clone();
         // The check opens the scratch by name: it must see every page.
-        self.flush()
+        self.write_run()
             .map_err(|source| PublishError::at(&target, PublishStep::Check, source))?;
         integrity::check(&self.scratch, self.integrity).map_err(|err| match err {
             integrity::CheckError::Refused(failure) => PublishError::Integrity(failure),

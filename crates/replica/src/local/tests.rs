@@ -731,3 +731,26 @@ fn a_run_that_failed_to_write_fails_every_step_until_a_reset() {
     PublishFs::sync_scratch(&mut sink).unwrap();
     assert_eq!(fs::metadata(sink.scratch_path()).unwrap().len(), 0);
 }
+
+/// The last run of a file is written before its truncate, so a failure to write it is a failed
+/// page write, never a failed truncate that did not run.
+#[test]
+fn a_failed_write_of_a_files_last_run_is_reported_as_a_page_write() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("db");
+    let store = replica(&snapshot_bytes(3, 7));
+    let mut sink = FileSink::create(&target).unwrap();
+    // A descriptor that cannot be written to: every page goes to the run, and the flush fails.
+    sink.file = File::open(dir.path()).unwrap();
+    let err = block_on(restore(&store, RestoreTarget::Latest, sink)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RestoreError::Sink {
+                op: lsr_core::SinkOp::WritePage,
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
