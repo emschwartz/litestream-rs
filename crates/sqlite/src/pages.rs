@@ -223,13 +223,14 @@ impl PageSource for Sqlite {
 /// a fixed 256 KiB per source however large the database.
 const READ_AHEAD_BYTES: usize = 256 * 1024;
 
-/// A bounded read-ahead over the database file, for one read transaction (the module docs of
-/// `docs/decisions/D454.md` give the argument that its bytes are as valid as on-demand ones).
+/// A bounded read-ahead over the database file, served under the one read transaction it was
+/// read in (`docs/decisions/D454.md` argues that its bytes are as valid as on-demand ones).
 ///
 /// It fills only when the page asked for follows the one served last, so a plan that skips
 /// pages (the WAL holds them) or reads out of order never reads a byte it did not need to
 /// start, and only ever serves a page that was asked for. It belongs to one [`ReadLockHold`]:
-/// the first read under another hold, which includes any renewed read lock, drops it.
+/// the first read under another hold, which includes any renewed read lock, stops serving it. The
+/// buffer itself is kept for the source's life (a fixed `READ_AHEAD_BYTES`) and refilled in place.
 #[derive(Debug, Default)]
 pub(crate) struct ReadAhead {
     hold: Option<ReadLockHold>,
