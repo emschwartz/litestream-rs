@@ -94,6 +94,7 @@ fn until_idle(mut ops: Vec<Op>, opts: &Opts) -> Vec<Op> {
             Event::Booted { .. }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::Uploaded(_)
             | Event::Maintained { .. }
             | Event::Idle
@@ -178,6 +179,7 @@ fn middles(ops: &[Op], opts: &Opts) -> Vec<(Work, usize)> {
             Event::Booted { .. }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::Uploaded(_)
             | Event::Maintained { .. }
             | Event::Idle

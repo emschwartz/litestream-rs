@@ -149,7 +149,8 @@ pub enum CheckpointState {
     },
 }
 
-/// A run of TRUNCATEs that SQLite ran and reported blocked, with none that emptied the WAL.
+/// A run of TRUNCATEs that SQLite ran and reported blocked, or that a reader held back before
+/// they could run ([`CheckpointOutcome::HeldBack`]), with none that emptied the WAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Blocked {
     /// When the first was.
@@ -328,10 +329,17 @@ pub(crate) fn after_sync(
 pub enum CheckpointOutcome {
     /// Another connection held the write lock when the PASSIVE asked for its barrier: SQLite
     /// was not asked to checkpoint and nothing changed. The application is writing; the
-    /// decision is asked again after [`lock_busy_wait`]. The same when a backlog copy ran
-    /// with no barrier held and another connection's checkpoint lock or read held it back:
-    /// the PASSIVE under the barrier would copy that backlog (docs/decisions/D447.md).
+    /// decision is asked again after [`lock_busy_wait`]. The same when the backlog copy that
+    /// runs with no barrier held was refused for another connection's checkpoint lock, or
+    /// when the seal before it fell short and moved no read: the PASSIVE under the barrier
+    /// would copy that backlog (docs/decisions/D307.md, D447).
     LockBusy,
+    /// More frames waited than one barrier may copy, and another connection's read held the
+    /// copy that runs with no barrier held below its mark: the PASSIVE under the barrier,
+    /// which would copy what that reader held back as soon as it let go, did not run. Counted
+    /// as a blocked TRUNCATE where a TRUNCATE was due, so a reader that stays is reported as
+    /// [`crate::Stall::ReadersHeld`] (docs/decisions/D447.md).
+    HeldBack,
     /// SQLite could not finish and the WAL is the same generation.
     Busy,
     /// SQLite ran the TRUNCATE and reported it blocked, and the WAL is the same generation.
@@ -377,6 +385,8 @@ pub fn lock_busy_wait(skips: NonZeroU32, cap: Duration) -> Duration {
 ///   armed: Go ignores busy there (`db.go:1556-1561`, `1583-1586`) and so retries on its own
 ///   bump frame every tick. Here the minimum waits for the next write, and the
 ///   interval for one more interval.
+/// - A backlog copy a reader held back ([`CheckpointOutcome::HeldBack`]) wrote no frame: as a
+///   busy PASSIVE, but expecting no bump; where a TRUNCATE was due it counts as one blocked.
 /// - A write lock that was busy at the barrier changes nothing and is asked again
 ///   ([`CheckpointOutcome::LockBusy`]). A checkpoint overtaken at its bump counts as a
 ///   PASSIVE that did not restart the WAL at the truncate threshold, and otherwise as finished.
@@ -407,6 +417,7 @@ pub(crate) fn after_checkpoint(
             Decision::Passive(CheckpointTrigger::TruncateThreshold),
             CheckpointOutcome::Busy
             | CheckpointOutcome::Blocked { .. }
+            | CheckpointOutcome::HeldBack
             | CheckpointOutcome::NotRestarted
             | CheckpointOutcome::Overtaken,
         ) => {
@@ -422,6 +433,7 @@ pub(crate) fn after_checkpoint(
             Decision::Truncate,
             CheckpointOutcome::Busy
             | CheckpointOutcome::Blocked { .. }
+            | CheckpointOutcome::HeldBack
             | CheckpointOutcome::NotRestarted
             | CheckpointOutcome::Overtaken,
         ) => {
@@ -434,6 +446,13 @@ pub(crate) fn after_checkpoint(
                     since: was.map_or(now, |was| was.since),
                     count: was.map_or(NonZeroU32::MIN, |was| was.count.saturating_add(1)),
                     bumped: *bumped,
+                }),
+                // The reader that held the copy back would block the TRUNCATE too. No frame
+                // was written, so the one the run last wrote is still the one to mark.
+                CheckpointOutcome::HeldBack => Some(Blocked {
+                    since: was.map_or(now, |was| was.since),
+                    count: was.map_or(NonZeroU32::MIN, |was| was.count.saturating_add(1)),
+                    bumped: was.and_then(|was| was.bumped),
                 }),
                 CheckpointOutcome::LockBusy
                 | CheckpointOutcome::Busy
@@ -451,8 +470,14 @@ pub(crate) fn after_checkpoint(
         ) => idle(true),
         (
             Decision::Passive(CheckpointTrigger::Interval),
-            CheckpointOutcome::Busy | CheckpointOutcome::Blocked { .. },
+            CheckpointOutcome::Busy
+            | CheckpointOutcome::Blocked { .. }
+            | CheckpointOutcome::HeldBack,
         ) => CheckpointState::Pending { last: now },
+        // Held back before any frame of ours was written: the minimum waits for the next write.
+        (Decision::Passive(CheckpointTrigger::MinPages), CheckpointOutcome::HeldBack) => {
+            idle(false)
+        }
         // No frame of ours is in the WAL to expect: a restart or a truncate synced it, and
         // an overtaken PASSIVE wrote none (the writer that overtook it arms the triggers).
         (
@@ -729,8 +754,8 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
     async fn checkpoint(&mut self, truncate: bool) -> Result<CheckpointOutcome, Fault> {
         let before = self.header()?;
         if self.backlog()? > self.barrier_frames {
-            if !self.copy_backlog().await? {
-                return Ok(CheckpointOutcome::LockBusy);
+            if let Some(outcome) = self.copy_backlog().await? {
+                return Ok(outcome);
             }
             // A writer restarted the WAL after the read moved: the move's seal staged every
             // frame and the position is pinned to the new hold, so the next sync follows it, as
@@ -857,16 +882,22 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
 
     /// Moves the read to the committed end under a barrier of its own, then copies the frames
     /// below it with the barrier released while the application writes on. The PASSIVE under
-    /// the next barrier then copies only what was committed meanwhile. `false` when the
-    /// barrier or the copy was refused, or when another reader held the copy back and more
-    /// than the bound still waits.
-    async fn copy_backlog(&mut self) -> Result<bool, Fault> {
+    /// the next barrier then copies only what was committed meanwhile. The outcome to end the
+    /// checkpoint with when the PASSIVE must not follow: the barrier or the copy was refused,
+    /// or more than the bound still waits after it.
+    async fn copy_backlog(&mut self) -> Result<Option<CheckpointOutcome>, Fault> {
         let barrier = self.ck.begin_barrier();
         if barrier == Err(SourceError::Busy) {
-            return Ok(false);
+            return Ok(Some(CheckpointOutcome::LockBusy));
         }
         let barrier = barrier.map_err(Fault::from_source)?;
-        let moved = self.seal_and_renew().await;
+        // A seal that fell short (the read lapsed under it) is taken once more under the same
+        // barrier, as the PASSIVE's seal would take it, so the read is pinned again without a
+        // PASSIVE over the backlog.
+        let moved = match self.seal_and_renew().await {
+            Ok(false) => self.seal_and_renew().await,
+            moved => moved,
+        };
         let released = self.ck.end_barrier(barrier);
         let moved = moved?;
         released.map_err(Fault::from_source)?;
@@ -875,17 +906,22 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
                 Ok(_) => {}
                 // Another connection holds the checkpoint lock. The PASSIVE under the barrier
                 // would copy the whole backlog once it let go: ask again later instead.
-                Err(SourceError::Busy) => return Ok(false),
+                Err(SourceError::Busy) => return Ok(Some(CheckpointOutcome::LockBusy)),
                 Err(err) => return Err(Fault::from_source(err)),
             }
-            // Another reader's mark held the copy back. The PASSIVE would copy what that reader
-            // held back as soon as it let go, which may be before the PASSIVE asks: count again,
-            // and ask again later as for a refused copy (docs/decisions/D447.md).
-            if self.backlog()? > self.barrier_frames {
-                return Ok(false);
-            }
         }
-        Ok(true)
+        // Count again: the PASSIVE would copy whatever still waits, and a reader that held the
+        // copy back may let go before it asks (docs/decisions/D447.md). Seals that fell short
+        // twice moved no read and copied nothing; the next sync's proof lets the checkpoint try
+        // again.
+        if self.backlog()? > self.barrier_frames {
+            return Ok(Some(if moved {
+                CheckpointOutcome::HeldBack
+            } else {
+                CheckpointOutcome::LockBusy
+            }));
+        }
+        Ok(None)
     }
 
     /// The seal and the move of the read, both under the barrier: the new hold begins at

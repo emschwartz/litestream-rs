@@ -893,11 +893,11 @@ detected_by = "core::`a_truncate_overtaken_at_its_bump_stays_pinned`, core::`a_t
 table = "Checkpoint"
 id = "CKPT-13"
 circumstance = "More frames wait than a barrier may copy (twice the PASSIVE threshold, at least 64), and another connection's read holds back the copy that runs with no barrier held (D307)"
-response = "The checkpoint counts the backlog again after that copy. Still past the bound, it is skipped (`LockBusy`) and asked for again as in CKPT-10, so the PASSIVE under the barrier never copies the backlog the reader held back, even when the reader leaves just before it. Within the bound, the PASSIVE follows as always (D447)"
-signal = "debug \"checkpoint skipped: the database's write lock is busy\""
+response = "The checkpoint counts the backlog again after that copy. Still past the bound, it ends held back (`HeldBack`) and the PASSIVE under the barrier does not run, so it never copies the backlog the reader held back, even when the reader leaves just before it. Where a TRUNCATE was due the attempt counts as a blocked TRUNCATE, so a reader that stays is reported as CKPT-3's stall; otherwise it waits as a busy PASSIVE does. Within the bound, the PASSIVE follows as always. A seal that falls short at the move is taken once more under the same barrier; two short seals end as `LockBusy` (D447)"
+signal = "debug \"checkpoint skipped: another reader holds the WAL backlog\"; `readers_held` on the checkpoint task after eight where a TRUNCATE was due"
 at_risk = "None. The WAL grows while the reader stays, as it does under any reader"
 recovery = "The reader ends"
-detected_by = "core::`a_backlog_copy_a_reader_held_back_is_lock_busy`, sim::`a_backlog_whose_reader_leaves_after_the_copy_is_not_copied_under_the_barrier`, oracle::`BarrierCopiedFrames`"
+detected_by = "core::`a_backlog_copy_a_reader_held_back_ends_the_checkpoint`, core::`a_reader_holding_the_backlog_copy_back_is_a_stall`, core::`seals_short_of_the_end_twice_move_no_read_and_copy_nothing`, sim::`a_reader_holding_the_backlog_copy_back_is_reported_as_readers_held`, sim::`a_backlog_whose_reader_leaves_after_the_copy_is_not_copied_under_the_barrier`, oracle::`BarrierCopiedFrames`"
 notes = "Before, the PASSIVE followed a held-back copy: a reader that left between the two made one barrier copy the whole backlog (simulator seed 0x4a5e2a254e075276, 129 frames)"
 
 [[row]]

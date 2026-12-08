@@ -1575,6 +1575,7 @@ impl Runner {
             Event::Booted { .. }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::CheckpointDeferred { .. }
             | Event::Uploaded(_)
             | Event::Sending { .. }
@@ -1627,6 +1628,7 @@ impl Runner {
             Event::Booted { cause: None }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::CheckpointDeferred { .. }
             | Event::Uploaded(_)
             | Event::Sending { .. }
@@ -1684,6 +1686,7 @@ impl Runner {
             Event::Booted { cause: None }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::CheckpointDeferred { .. }
             | Event::Uploaded(_)
             | Event::Sending { .. }
@@ -1943,10 +1946,14 @@ impl Runner {
                 cause: DegradedCause::StoreDenied(_) | DegradedCause::RemoteCorrupt,
                 ..
             }
-            // A reader keeps the TRUNCATE blocked, and the engine asks again in an interval.
+            // A reader keeps the TRUNCATE blocked, or holds its backlog copy back, and the
+            // engine asks again in an interval.
             | Event::Checkpointed {
                 mode: lsr_core::CheckpointMode::Truncate,
                 busy: true,
+            }
+            | Event::CheckpointHeldBack {
+                mode: lsr_core::CheckpointMode::Truncate,
             } => self.nothing_staged_waits(),
             // The newest file on the replica is damaged and no local copy is left to repair it.
             Event::Degraded {
@@ -1963,6 +1970,7 @@ impl Runner {
             Event::Booted { .. }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::Uploaded(_)
             | Event::Sending { .. }
             | Event::Maintained { .. }
@@ -3970,6 +3978,7 @@ fn capped(event: &Event, began: Timestamp, slack: u64) -> Result<(), Violation> 
         Event::Booted { .. }
         | Event::Synced { .. }
         | Event::Checkpointed { .. }
+        | Event::CheckpointHeldBack { .. }
         | Event::Uploaded(_)
         | Event::Sending { .. }
         | Event::Maintained { .. }

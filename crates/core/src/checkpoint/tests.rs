@@ -1387,10 +1387,10 @@ fn a_backlog_copy_refused_is_lock_busy_and_a_failed_one_is_a_fault() {
 
 /// Another reader held the backlog copy back: the PASSIVE under the barrier would copy what it
 /// held back as soon as that reader let go, with every writer waiting, so a copy that leaves
-/// more than the bound is asked again later, as a refused one is. One that leaves the bound or
-/// less goes on to the barrier as always.
+/// more than the bound ends the checkpoint as held back. One that leaves the bound or less goes
+/// on to the barrier as always.
 #[test]
-fn a_backlog_copy_a_reader_held_back_is_lock_busy() {
+fn a_backlog_copy_a_reader_held_back_ends_the_checkpoint() {
     // 90 commits after the proof's own frame make 91; the bound is 80.
     for (backfilled, deferred) in [(10, true), (11, false)] {
         let (mut rig, proof) = behind_a_snapshot(90);
@@ -1408,7 +1408,7 @@ fn a_backlog_copy_a_reader_held_back_is_lock_busy() {
         )
         .unwrap();
         assert_eq!(
-            done.outcome == CheckpointOutcome::LockBusy,
+            done.outcome == CheckpointOutcome::HeldBack,
             deferred,
             "{backfilled}: {:?}",
             done.outcome
@@ -1452,13 +1452,48 @@ fn a_restart_after_the_move_is_an_overtaken_checkpoint() {
     );
 }
 
-/// A seal that proves no end (the read lapsed under it) moves nothing: the read stays where it
-/// was, no backlog copy runs below it, and the PASSIVE under the barrier goes on as before.
+/// A seal that proves no end (the read lapsed under it) is taken again under the same barrier:
+/// the second one moves the read, the backlog is copied below it with no barrier held, and the
+/// position ends pinned, as the PASSIVE's seal would have left it.
 #[test]
-fn a_seal_short_of_the_end_moves_no_read_and_copies_nothing_first() {
+fn a_seal_short_of_the_end_is_taken_again_before_the_move() {
     let (mut rig, proof) = behind_a_snapshot(90);
     let mut ck = UnderBarrier::new(&rig);
     rig.wal.lapse_at_next_sync();
+    let done = run_on(
+        &mut rig,
+        &mut ck,
+        proof,
+        CheckpointMode::Passive,
+        &barrier_policy(40),
+    )
+    .unwrap();
+    let calls = ck.inner.calls();
+    assert_eq!(
+        calls.get(..4),
+        Some(
+            &[
+                CheckpointCall::BeginBarrier,
+                CheckpointCall::RenewRead,
+                CheckpointCall::EndBarrier,
+                CheckpointCall::Checkpoint(CheckpointMode::Backlog),
+            ][..]
+        ),
+        "{calls:?}"
+    );
+    assert_eq!(ck.copied, 0);
+    assert_eq!(done.outcome, CheckpointOutcome::Restarted);
+}
+
+/// Two seals that prove no end move nothing: the read stays where it was, no backlog copy runs
+/// below it, and the PASSIVE under the barrier, which would copy the whole backlog with every
+/// writer waiting, does not run either. The checkpoint is asked again after the next sync's
+/// proof (docs/decisions/D447.md).
+#[test]
+fn seals_short_of_the_end_twice_move_no_read_and_copy_nothing() {
+    let (mut rig, proof) = behind_a_snapshot(90);
+    let mut ck = UnderBarrier::new(&rig);
+    rig.wal.lapse_at_next_syncs(2);
     let outcome = run_on(
         &mut rig,
         &mut ck,
@@ -1476,8 +1511,11 @@ fn a_seal_short_of_the_end_moves_no_read_and_copies_nothing_first() {
         "{calls:?}"
     );
     assert_eq!(
-        calls.get(..2),
-        Some(&[CheckpointCall::BeginBarrier, CheckpointCall::EndBarrier][..]),
-        "{calls:?}"
+        calls,
+        &[CheckpointCall::BeginBarrier, CheckpointCall::EndBarrier][..],
+        "{outcome:?}"
     );
+    assert_eq!(ck.copied, 0);
+    let done = outcome.unwrap();
+    assert_eq!(done.outcome, CheckpointOutcome::LockBusy);
 }
