@@ -290,8 +290,8 @@ fn oracle_pairs_a_reissued_snapshot_with_its_newest_note() {
     };
     let lost = commit(10, 1);
     let kept = commit(20, 2);
-    model.note_snapshot(txid(1), lost, false, recorder.len());
-    model.note_snapshot(txid(1), kept, false, recorder.len());
+    model.note_snapshot(txid(1), lost, false, 1, recorder.len());
+    model.note_snapshot(txid(1), kept, false, 2, recorder.len());
     put(&store, 0, 1, 1, &ltx(1, 1, 1, 20, None));
     let done = check(
         &model,

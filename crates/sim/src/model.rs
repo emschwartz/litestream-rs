@@ -190,6 +190,9 @@ pub struct SnapshotNote {
     pub commit: CommitId,
     /// A `LocalRewound` snapshot, which may re-issue a transaction id.
     pub rewound: bool,
+    /// The staged bytes' content digest (`crate::store::content_digest`), which the put of
+    /// those bytes carries too; `None` for a note put back from a saved copy of staging.
+    pub digest: Option<u64>,
     /// Recorder events at the time.
     pub at: usize,
     /// Its place among every snapshot and stage note.
@@ -513,21 +516,44 @@ impl Model {
                 txid,
                 commit,
                 rewound: false,
+                digest: None,
                 at,
             }),
         }
     }
 
-    /// Notes that a snapshot ending at `txid` was built from `commit`.
-    pub fn note_snapshot(&mut self, txid: Txid, commit: CommitId, rewound: bool, at: usize) {
+    /// Notes that a snapshot ending at `txid`, staged as the bytes `digest` names, was built
+    /// from `commit`.
+    pub fn note_snapshot(
+        &mut self,
+        txid: Txid,
+        commit: CommitId,
+        rewound: bool,
+        digest: u64,
+        at: usize,
+    ) {
         self.seq = self.seq.saturating_add(1);
         self.notes.push(SnapshotNote {
             seq: self.seq,
             txid,
             commit,
             rewound,
+            digest: Some(digest),
             at,
         });
+    }
+
+    /// The commit the snapshot for `txid` staged as the bytes `digest` names, by `at`, was
+    /// built from. A put that lands late carries bytes staged before the id was staged again
+    /// from another commit, so the newest note for the id ([`Model::staged_as`]) is not
+    /// what it holds; its own bytes say.
+    #[must_use]
+    pub fn snapshot_of(&self, txid: Txid, digest: u64, at: usize) -> Option<CommitId> {
+        self.notes
+            .iter()
+            .rev()
+            .find(|n| n.txid == txid && n.digest == Some(digest) && n.at <= at)
+            .map(|n| n.commit)
     }
 
     /// The snapshot notes, oldest first.

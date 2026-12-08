@@ -972,6 +972,7 @@ impl Runner {
                 key,
                 header: Some(_),
                 origin,
+                digest,
                 ..
             } = event
                 && origin.is_none_or(|origin| origin.size() == 0)
@@ -981,7 +982,7 @@ impl Runner {
                 let rewound = self.w.model.rewound();
                 self.w
                     .model
-                    .note_snapshot(key.range().max(), commit, rewound, at);
+                    .note_snapshot(key.range().max(), commit, rewound, *digest, at);
                 if self.record {
                     self.report.seen.push(Seen::Snapshot(key.range().max()));
                 }

@@ -817,6 +817,7 @@ impl<B: Backend> Rig<B> {
                 key,
                 header: Some(_),
                 origin,
+                digest,
                 ..
             } = event
             else {
@@ -839,7 +840,7 @@ impl<B: Backend> Rig<B> {
                 None => {
                     if let Some(commit) = newest_commit {
                         let rewound = model.rewound();
-                        model.note_snapshot(max, commit, rewound, at);
+                        model.note_snapshot(max, commit, rewound, *digest, at);
                     }
                 }
             }

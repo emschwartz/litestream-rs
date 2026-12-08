@@ -409,3 +409,46 @@ fn a_staged_file_past_a_tail_read_torn_stays_in_doubt() {
         0
     );
 }
+
+/// A cap (a level-0 file that names no WAL frames) is sent and its answer lost, an outside hand
+/// deletes it from staging, and the next start stages another commit under its id but stops on
+/// that file's stripped origin before sending it. The lost put then lands: the replica holds the
+/// cap, and only the cap, under that id. A restore through the id builds the commit the cap was
+/// staged from, which is right; the judge once took the commit of the newest file staged under
+/// the id instead and called it a wrong restore (sim-pr seed 0x4d27ae0b4f35220c, shrunk).
+#[test]
+fn a_late_cap_is_judged_by_the_commit_its_own_bytes_were_staged_from() {
+    use lsr_sim::generate::{AppAt, AppOp, MetaOp};
+    use lsr_sim::sqlite::OtherProcessMode;
+    let in_tick = |op| Op::AppInTick {
+        at: AppAt::Call(0),
+        op,
+    };
+    let ops = [
+        Op::Shrink { pages: 2 },
+        Op::Vacuum { page_size: None },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        in_tick(AppOp::Spill { pages: 0 }),
+        Op::Tick,
+        in_tick(AppOp::Spill { pages: 1 }),
+        Op::Tick,
+        // The checkpoint leaves nothing past the replica's tip: the engine stages and starts
+        // sending the cap, a slice a tick, and the answer to its put is lost.
+        in_tick(AppOp::Checkpoint(OtherProcessMode::Passive)),
+        in_tick(AppOp::Commit {
+            pages: 0,
+            grow: false,
+        }),
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        in_tick(AppOp::Spill { pages: 0 }),
+        Op::Tick,
+        Op::StagingDamage(MetaOp::StripNewestOrigin),
+        Op::LandLate(0),
+    ];
+    let opts = Opts {
+        slice_bytes: std::num::NonZeroU64::new(256),
+        ..s3()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("http_fault.landed_late"), 1);
+}

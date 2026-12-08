@@ -804,6 +804,7 @@ pub(crate) fn covers_with_reuse(
             key,
             header: Some(header),
             origin,
+            digest,
             ..
         } = event
         else {
@@ -832,14 +833,16 @@ pub(crate) fn covers_with_reuse(
             // A staged snapshot lost before upload (power loss, wiped staging) leaves its
             // note behind, and the engine takes the same id again from a later commit.
             // Staging holds one file per id, so a level-0 put is the newest noted by then,
-            // as is one put again after a bucket rollback. A compacted file names no
-            // origin and carries the commit of the level-0 file that ended it.
+            // as is one put again after a bucket rollback, unless its bytes name an older
+            // note: a put that lands late after the id was staged again from another commit.
+            // A compacted file names no origin and carries the commit of the level-0 file
+            // that ended it.
             None => {
                 let _ = header;
                 let noted = model.staged_as(max, at);
                 let known = cover.get(&max).copied();
                 if key.level().get() == 0 {
-                    noted.or(known)
+                    model.snapshot_of(max, *digest, at).or(noted).or(known)
                 } else {
                     known.or(noted)
                 }
