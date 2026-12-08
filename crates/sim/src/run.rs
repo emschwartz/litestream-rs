@@ -450,6 +450,9 @@ struct Runner {
     /// The input the last tick's merge could not take, as the engine named it
     /// (`Event::CorruptInput`).
     corrupt_input: Option<FileKey>,
+    /// The replica recorder's count of create-only refusals when the current process started:
+    /// each process may meet one (`docs/decisions/D440.md`).
+    create_only_refused_at_boot: u64,
     // The running engine was up when the other writer started, and has not booted since: each
     // of its whole listings owes the stop (`Runner::judge_go_owed`).
     go_watch: bool,
@@ -727,6 +730,7 @@ impl Runner {
             engine_known: crate::go_writer::EngineKnown::default(),
             level_zero_begun_at_boot: 0,
             corrupt_input: None,
+            create_only_refused_at_boot: 0,
             go_watch: false,
             denials_seen: (0, 0, 0),
             rereads_judged: SecondReads::default(),
@@ -835,6 +839,7 @@ impl Runner {
         self.denial_in_flight.clear();
         self.engine_known.forget();
         self.level_zero_begun_at_boot = self.w.remote_recorder.level_zero_begun();
+        self.create_only_refused_at_boot = self.w.remote_recorder.counts().create_only_refused;
         self.go_watch = false;
         self.barrier.process_died();
         self.fail_stop.started();

@@ -20,7 +20,10 @@
 //! for at most the ticks the window is owed ([`Runner::stepped_ticks`], docs/decisions/D362.md):
 //! time that passed only because the code read its clock, which one reading per tick never shows.
 //! And the tail may hand no more bytes to uploads the store never takes than one file in
-//! flight: a job that restarts from scratch with nothing failing wastes a slice each time.
+//! flight: a job that restarts from scratch with nothing failing wastes a slice each time. The
+//! one upload a store without conditional writes refuses for the tail's process, its first
+//! create-only write, is how the process finds out (D79) and is not counted
+//! (docs/decisions/D440.md).
 //!
 //! The WAL stays small through the tail ([`wal_bound`]): with no reader holding a snapshot, Go
 //! checkpoints PASSIVE after a sync that leaves the minimum of synced frames, so the next commit
@@ -567,7 +570,20 @@ impl Runner {
         if !self.tail_commits(TAIL_COMMITS, Rule::Healthy)? {
             return Ok(());
         }
-        let spent = crate::resources::delta(remote0, self.w.remote_recorder.counts());
+        let now = self.w.remote_recorder.counts();
+        let spent = crate::resources::delta(remote0, now);
+        // A store without conditional writes refuses each process's first create-only upload
+        // after it is sent whole, which is how the process finds out (D79): the tail excuses
+        // that one, when it is the only refusal this process met (docs/decisions/D440.md).
+        let this_process = now
+            .create_only_refused
+            .saturating_sub(self.create_only_refused_at_boot);
+        let first_refusal = if spent.create_only_refused == 1 && this_process == 1 {
+            self.report.reach.bump("tail.create_only_refusal_excused");
+            spent.create_only_refused_bytes
+        } else {
+            0
+        };
         // An upload still open (the snapshot the tail asked for, part-way) wasted nothing yet,
         // and one the store refused for a key it holds from an earlier commit of the same
         // upload (one that landed and answered with an error) is how the engine finds out.
@@ -575,6 +591,7 @@ impl Runner {
             .written_bytes
             .saturating_sub(spent.committed_bytes)
             .saturating_sub(spent.refused_held_bytes)
+            .saturating_sub(first_refusal)
             .saturating_sub(self.w.remote_recorder.open_bytes());
         let open = self
             .limits()

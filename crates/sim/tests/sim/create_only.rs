@@ -2,10 +2,10 @@
 //! that keep trying: uploads go on as replacing writes, and the runner's judge
 //! (`crates/sim/src/run/create_only.rs`) requires the standing cause on every one of them.
 
-use lsr_core::{Responses, StoreError, StoreOp};
+use lsr_core::{Denied, Responses, StoreError, StoreOp};
 use lsr_sim::generate::{Op, RemoteOp};
 use lsr_sim::run::run_ops;
-use lsr_sim::{FaultShape, Opts, Seed, Target};
+use lsr_sim::{AfterRestart, ClockLaw, FaultShape, Opts, OtherProcessMode, Seed, Target};
 
 fn ops() -> Vec<Op> {
     let mut ops = vec![
@@ -175,4 +175,50 @@ fn a_put_after_a_refused_create_only_put_of_its_key_races_nothing() {
     if let Err(failure) = run_ops(Seed::new(0x436a_d7c3_3687_02e4), &ops, &opts) {
         panic!("{failure}");
     }
+}
+
+/// A store without conditional writes and a process that starts again before the healthy tail
+/// (the idle check starts one): the new process's first upload is a whole
+/// snapshot of the database, sent create-only and refused only once all of it was sent. That
+/// is how each process finds out (D79), not bytes wasted, and the tail's judge failed it as
+/// waste over its bound before (`docs/decisions/D440.md`). A second refusal in one process
+/// still counts.
+#[test]
+fn the_first_refused_upload_of_the_tail_process_is_no_waste() {
+    let ops = [
+        Op::OtherProcessCheckpoint(OtherProcessMode::Passive),
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Read,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Denied {
+                op: StoreOp::Read,
+                why: Denied::Credentials,
+            }),
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        lying_wal_sync: true,
+        error_domain: true,
+        staging_fs: true,
+        no_create_only: true,
+        latency_tail: true,
+        after_restart: AfterRestart::Busy,
+        clock_law: ClockLaw::EachRead,
+        slice_bytes: std::num::NonZeroU64::new(256),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![3908], 11724, 12377, Some(16305), 3301)
+                .expect("a ladder"),
+        ),
+        restore_polls: 2,
+        record: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x4ce5_2638_0841_e312), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    // What the excuse rests on: the tail's process met the store's refusal once.
+    assert_eq!(report.reach.get("tail.create_only_refusal_excused"), 1);
 }

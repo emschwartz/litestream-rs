@@ -174,6 +174,12 @@ pub fn delta(before: RecorderCounts, after: RecorderCounts) -> RecorderCounts {
         refused_held_bytes: after
             .refused_held_bytes
             .saturating_sub(before.refused_held_bytes),
+        create_only_refused: after
+            .create_only_refused
+            .saturating_sub(before.create_only_refused),
+        create_only_refused_bytes: after
+            .create_only_refused_bytes
+            .saturating_sub(before.create_only_refused_bytes),
         rereads_given: after.rereads_given.saturating_sub(before.rereads_given),
         rereads_differing: after
             .rereads_differing
