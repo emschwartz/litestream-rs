@@ -11,8 +11,13 @@
 //! and a boot lists, drops what diverged and recovers. Three laws are judged at every step:
 //! - an own put is never judged another writer's (a stop for another writer names a file only
 //!   another writer put);
-//! - another writer's file is never confirmed as this engine's, but at ids a bridge burned, which
-//!   the engine takes as its own by decision (`docs/decisions/D425.md`);
+//! - another writer's file is never taken as this engine's past what the simulator's judge takes
+//!   as this process's own (`Runner::go_owed`): what it staged, sent a put for, or holds a takeover
+//!   record through (a bridge's ids, `docs/decisions/D425.md`). It is never confirmed as this
+//!   engine's, and a listing at any tick must stop for it (maintenance's, judged after every step
+//!   as the simulator judges every tick). An id in doubt that none of these reaches is another
+//!   writer's: an earlier process's lost put there cannot be told from another writer's file, so a
+//!   maintenance stop over one is not judged (the simulator excuses that degraded state too);
 //! - no single-id key is sent while a put of it with other content may still land, and every
 //!   level-0 key of more than one id is exactly `(T+1)-(T+2)` over the tip `T` it follows (the
 //!   bridge, `docs/decisions/D425.md`). A bridge may be sent again with other content while an
@@ -92,6 +97,10 @@ enum Event {
         torn: bool,
         lose: bool,
     },
+    /// The operator answers a stop for another writer as the simulator does
+    /// (`Runner::resolve_other_writer`): `lsr trust-local` writes a takeover record through the
+    /// replica's newest id, and the engine starts again.
+    Resolve,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +111,10 @@ enum Law {
     TwoContents(Key),
     /// A level-0 key of more than one id that is not the two ids after the tip it follows.
     BridgeShape(Key),
+    /// A running listing showed another writer's file past what the engine staged, confirmed,
+    /// sent or holds a takeover record through, and the engine went on (the simulator's
+    /// `Violation::OtherWriterMissed`, `Runner::go_owed`).
+    OtherWriterMissed(Key),
 }
 
 /// The engine's memory: lost at a crash.
@@ -113,6 +126,10 @@ struct Engine {
     pos: u64,
     /// The next sync step is a snapshot.
     snapshot: bool,
+    /// The newest id this process asked the store to commit, whatever the answer.
+    sent: u64,
+    /// The newest id a takeover record this process held or wrote reached.
+    taken: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -122,14 +139,11 @@ struct World {
     staged: Vec<(Key, Content)>,
     wal: BTreeMap<Key, Content>,
     record: Option<u64>,
-    /// The newest id taken as this engine's own for a put in doubt (`docs/decisions/D425.md`):
-    /// the id in doubt and the next, which the bridge takes.
-    burned: u64,
-    /// The ids of the puts whose answer was lost.
-    doubted: BTreeSet<u64>,
     versions: u8,
     /// `None`: stopped.
     engine: Option<Engine>,
+    /// Stopped for another writer, which an operator may resolve (`Event::Resolve`).
+    refused: bool,
 }
 
 /// What a listing found.
@@ -147,10 +161,9 @@ impl World {
             staged: Vec::new(),
             wal: BTreeMap::new(),
             record: None,
-            burned: 0,
-            doubted: BTreeSet::new(),
             versions: 0,
             engine: None,
+            refused: false,
         };
         world.boot(false, false).unwrap();
         world
@@ -188,23 +201,18 @@ impl World {
     /// A stop for another writer over `key`: only another writer's file may cause it.
     fn foreign(&mut self, key: Key) -> Result<(), Law> {
         self.engine = None;
+        self.refused = true;
         match self.replica.get(&key) {
             Some(content) if content.writer == Writer::Own => Err(Law::OwnPutForeign(key)),
             Some(_) | None => Ok(()),
         }
     }
 
-    /// The engine now takes `id` as its own on the replica. Two kinds of id are its own by
-    /// decision whoever's file is there: one a bridge burned (`docs/decisions/D425.md`), and one
-    /// its own put of whose answer was lost, whose staged bytes a drop took since
-    /// (`docs/decisions/D351.md`). Nothing local tells such a put from another writer's file.
+    /// The engine now takes `id` as its own on the replica: never another writer's file past
+    /// what the simulator's judge takes as this process's own ([`Self::judged_ours`]).
     fn mine(&self, id: u64) -> Result<(), Law> {
         match self.listed_tail(id) {
-            Some((key, content))
-                if content.writer == Writer::Other
-                    && id > self.burned
-                    && !self.doubted.contains(&id) =>
-            {
+            Some((key, content)) if content.writer == Writer::Other && id > self.judged_ours() => {
                 Err(Law::OtherFileMine(key))
             }
             Some(_) | None => Ok(()),
@@ -303,6 +311,8 @@ impl World {
 
     fn write_record(&mut self, through: u64) {
         self.record = Some(through);
+        let engine = self.engine();
+        engine.taken = engine.taken.max(through);
         self.engine().takeovers.remember(record(through));
     }
 
@@ -318,9 +328,6 @@ impl World {
         Remember::Ledger(&mut engine.reach, vouch).ended(true);
         engine.pos = from.saturating_sub(1);
         engine.snapshot = true;
-        if engine.reach.burns(txid(from.saturating_sub(1))) {
-            self.burned = self.burned.max(from.saturating_add(1));
-        }
     }
 
     /// A put of this engine's of `key` is confirmed: a record below it is spent and deleted.
@@ -350,8 +357,15 @@ impl World {
     }
 
     fn step(&mut self, event: Event) -> Option<Result<(), Law>> {
+        if event == Event::Resolve {
+            self.refused.then_some(())?;
+            self.refused = false;
+            self.record = self.record.max(Some(self.replica_newest()));
+            return Some(self.boot(false, false));
+        }
         self.engine.as_ref()?;
         match event {
+            Event::Resolve => None,
             Event::Stage => self.stage(),
             Event::Send(answer) => self.send(answer),
             Event::List { torn } => self.list_first(torn),
@@ -396,6 +410,40 @@ impl World {
         }
     }
 
+    /// A maintenance listing may come at any tick (`Actor::listing_untrusted`): it stops for a
+    /// newest file past the engine's own reach. One the simulator's judge calls another writer's
+    /// (`Runner::go_owed`) it must stop for, judged after every step as the simulator judges
+    /// every tick. Its stop for an own file is not branched on here: a stop for another writer
+    /// is reached through the uploader's listings and the boot.
+    fn maintenance_misses(&self) -> Result<(), Law> {
+        let Some(engine) = self.engine.as_ref() else {
+            return Ok(());
+        };
+        let newest = self.replica_newest();
+        let Some((key, content)) = self.listed_tail(newest) else {
+            return Ok(());
+        };
+        let stops = txid(newest) > engine.reach.own_through(txid(engine.pos));
+        let ours = self.judged_ours().max(num(engine.reach.confirmed()));
+        if content.writer == Writer::Other && newest > ours && !stops {
+            return Err(Law::OtherWriterMissed(key));
+        }
+        Ok(())
+    }
+
+    /// What the simulator's judge takes as this process's own (`Runner::go_owed`): what it
+    /// staged (no writer identity tells another writer's file from its own there), what a
+    /// takeover record this process held or wrote reaches (a bridge's ids,
+    /// `docs/decisions/D425.md`; a drop's, `docs/decisions/D351.md`), and what this process sent
+    /// a put for. An id in doubt that none of these reaches is another writer's: an earlier
+    /// process's lost put is not enough.
+    fn judged_ours(&self) -> u64 {
+        self.engine
+            .as_ref()
+            .map_or(0, |engine| engine.taken.max(engine.sent).max(engine.pos))
+            .max(self.newest_staged())
+    }
+
     /// A sync step: the next file, a bridge over an id in doubt.
     fn stage(&mut self) -> Option<Result<(), Law>> {
         let engine = self.engine.as_ref()?;
@@ -419,7 +467,6 @@ impl World {
             if !self.engine().takeovers.covers(through) {
                 self.write_record(key.1);
             }
-            self.burned = self.burned.max(key.1);
         }
         let content = self.fresh(Writer::Own);
         self.staged.push((key, content));
@@ -437,6 +484,8 @@ impl World {
         let range = TxidRange::new(txid(key.0)?, txid(key.1)?)?;
         if answer != Answer::Refused {
             self.engine().reach.asked(FileKey::new(Level::ZERO, range));
+            let engine = self.engine();
+            engine.sent = engine.sent.max(key.1);
         }
         if key.0 == key.1
             && self
@@ -449,9 +498,6 @@ impl World {
         let list_first = UploadState::ListFirst {
             confirmed: state.confirmed(),
         };
-        if matches!(answer, Answer::Lost | Answer::LostLanded) {
-            self.doubted.extend(key.0..=key.1);
-        }
         Some(match answer {
             Answer::Refused => Ok(()),
             Answer::Lost => {
@@ -610,7 +656,6 @@ impl World {
             )
         };
         let doubt = boot_doubt(txid(tip), txid(replica), txid(local), held);
-        self.burned = self.burned.max(num(doubt.and_then(Txid::next)));
         self.engine = Some(Engine {
             reach: ReplicaReach::booted(
                 upload,
@@ -620,6 +665,8 @@ impl World {
             takeovers,
             pos,
             snapshot,
+            sent: 0,
+            taken: self.record.unwrap_or(0),
         });
         Some(if tip > 0 { self.mine(tip) } else { Ok(()) })
     }
@@ -675,6 +722,7 @@ impl World {
                 lose: true,
             },
         ];
+        events.push(Event::Resolve);
         events.extend((0..self.late.len()).map(Event::Land));
         events
     }
@@ -697,6 +745,7 @@ fn every_short_history_keeps_the_three_laws() {
                 let Some(judged) = after.step(event) else {
                     continue;
                 };
+                let judged = judged.and_then(|()| after.maintenance_misses());
                 let mut path: Vec<Event> = path.clone();
                 path.push(event);
                 histories += 1;
@@ -704,7 +753,7 @@ fn every_short_history_keeps_the_three_laws() {
                     panic!("{law:?} after {path:?}");
                 }
                 resent.extend(again);
-                if after.engine.is_some() && seen.insert(after.clone()) {
+                if (after.engine.is_some() || after.refused) && seen.insert(after.clone()) {
                     next.push((after, path));
                 }
             }
@@ -722,6 +771,7 @@ fn replay(events: &[Event]) -> Result<(), Law> {
         world
             .step(*event)
             .expect("an event the history cannot take")?;
+        world.maintenance_misses()?;
     }
     Ok(())
 }
@@ -807,6 +857,31 @@ fn a_staged_file_past_a_tail_read_torn_stays_in_doubt() {
         Event::List { torn: false },
     ];
     assert_eq!(replay(&[start.as_slice(), &landed].concat()), Ok(()));
+}
+
+/// Another writer's file at an id in doubt that nothing of this process reaches (no staged file,
+/// no takeover record, no put of its own) must stop the engine at its next listing, as the
+/// simulator judges (`Runner::go_owed`): over an empty replica before the first bridge, and
+/// after the operator ran `lsr trust-local` over another writer's file and the boot came up
+/// behind the replica (nightly-mix seeds 0x4ce526380841e3be and 0x4ce526380841e397 failed the
+/// first version of docs/decisions/D438.md, which took every id in doubt as the engine's own).
+#[test]
+fn another_writers_file_at_an_id_in_doubt_nothing_holds_is_seen() {
+    assert_eq!(replay(&[Event::OtherPut]), Ok(()));
+    let restart = Event::Crash {
+        wipe: false,
+        torn: false,
+        lose: false,
+    };
+    let trusted = [
+        Event::Stage,
+        Event::Send(Answer::Ok),
+        Event::OtherPut,
+        restart,
+        Event::Resolve,
+        Event::OtherPut,
+    ];
+    assert_eq!(replay(&trusted), Ok(()));
 }
 
 /// A drop above the id in doubt leaves its staged file, which still shows the doubt at the next
