@@ -473,6 +473,8 @@ impl Runner {
                 2,
             )?;
             // Judged against the bound alone, and excused only by what was committed unseen.
+            // `held.worst` is the barrier with the most frames past its allowance, not the most
+            // frames, so `barrier.copy_near_bound` can undercount: the safe direction for a floor.
             for (key, count) in [
                 ("barrier.copying", held.copying),
                 ("barrier.copy_judged", held.past_unseen),

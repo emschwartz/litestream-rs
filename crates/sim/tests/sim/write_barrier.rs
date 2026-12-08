@@ -49,13 +49,15 @@ fn a_commit_after_the_checkpoint_counted_its_backlog_is_all_the_barrier_may_add(
     assert!(excused >= 1, "no barrier was excused by the commit");
 }
 
-/// A backlog of 60 frames when the tick's sync stages it, and a commit of 12 pages that lands
-/// before the WAL is opened or synced in the checkpoint's tick: after the sync's staging write and
-/// before the checkpoint counts its backlog. The engine counts 67 frames and moves them out from
-/// under the barrier. An engine that decided from the sync's count, whether or not it read again,
-/// would copy all 67 under the barrier with no allowance, as its read since staging saw the
-/// commit. A commit before the PASSIVE itself lands after the move, and that barrier copies it,
-/// near the bound and within it.
+/// A backlog of 61 frames, under the bound, and a commit of 12 pages that lands after the tick's
+/// sync read the committed end and before the checkpoint counts its backlog. Before `Sync` it
+/// lands ahead of the staging write, since the engine syncs the WAL before it stages; before
+/// `Open` (the checkpoint's header read) it lands after it. Either way the engine counts 67
+/// frames and moves them out from under the barrier. An engine that decided from the sync's
+/// count, whether or not it read again, would copy all 67 under the barrier with no allowance,
+/// as its read since staging saw the commit. Before `Checkpoint` the barrier is already held:
+/// the 61-frame backlog is under the bound, so nothing moves, the commit is refused under the
+/// barrier, and the PASSIVE copies the backlog alone. That copy is the near-bound hit.
 #[test]
 fn a_commit_between_the_sync_and_the_checkpoints_count_is_moved_with_the_backlog() {
     let mut near = 0_u64;
