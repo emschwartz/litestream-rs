@@ -9,7 +9,7 @@ Claude models wrote the code and these documents under the repository owner's di
 ## Why use it
 
 - **In-process.** The library replicates from a thread it starts inside the application, so there is no second process to deploy and supervise. The binary runs the same engine as a sidecar.
-- **Tested against Go.** A nightly job compares restores page for page with Go Litestream's, for each of the 20 releases from v0.5.0 to v0.5.19. Three more checks: a deterministic fault simulator, real SQLite under a power-loss model, and a rig that kills and partitions the real binary (one counted run: 1,000 cycles, 0 failing anomalies, 151 excused under [#346](https://github.com/emschwartz/litestream-rs/issues/346)).
+- **Tested against Go.** A nightly job compares restores page for page with Go Litestream's, for each of the 21 releases from v0.5.0 to v0.5.20. Three more checks: a deterministic fault simulator, real SQLite under a power-loss model, and a rig that kills and partitions the real binary (one counted run: 1,000 cycles, 0 failing anomalies, 151 excused under [#346](https://github.com/emschwartz/litestream-rs/issues/346)).
 - **Visible failures.** `Replicator::health()` takes one lock and does no I/O. Every failure that lasts is a named state in the handle, in `/healthz` and in `/metrics`, never only a log line.
 - **Faster, with less memory and fewer requests.** On one 4-core Linux VM against MinIO on loopback, a first start of a 4 GiB database of random pages, at the default part settings ([docs/performance.md](docs/performance.md)):
   - **Faster:** 34.6 s against Go's 59.6 s (three paired runs).
