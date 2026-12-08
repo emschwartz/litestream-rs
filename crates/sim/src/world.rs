@@ -1230,17 +1230,29 @@ impl World {
         lowest
     }
 
-    /// The late request whose events the replica's recorder holds at `landed` removed keys.
-    /// Each one the engine distrusted (a commit the store reported failed or wrong, or a file it
-    /// repaired) and put again after the request was sent, when the recorder held `sent` events,
-    /// is the loss `docs/decisions/D388.md` accepts: the old delete took the good copy. What no
-    /// file the replica holds now covers is lost, as after a rollback, so a restore that needs it
-    /// may refuse (`docs/decisions/D446.md`). Returns how many keys it took.
-    pub fn late_delete_took(&mut self, sent: usize, landed: std::ops::Range<usize>) -> usize {
-        let events = self.remote_recorder.events();
+    /// The replica keys the engine may distrust so far: a commit the store reported failed or
+    /// wrong, or a file the engine repaired (its own `Repaired` event).
+    #[must_use]
+    pub fn distrusted(&self) -> Vec<FileKey> {
         let mut distrusted = self.remote_faults.rejected();
         distrusted.extend(self.remote_recorder.rejected());
         distrusted.extend(&self.repaired);
+        distrusted
+    }
+
+    /// The late request whose events the replica's recorder holds at `landed` removed keys.
+    /// Each one of `distrusted`, the keys distrusted when the request was sent, that was put
+    /// again after it, when the recorder held `sent` events, is the loss
+    /// `docs/decisions/D388.md` accepts: the old delete took the good copy. What no file the
+    /// replica holds now covers is lost, as after a rollback, so a restore that needs it may
+    /// refuse (`docs/decisions/D446.md`). Returns how many keys it took.
+    pub fn late_delete_took(
+        &mut self,
+        sent: usize,
+        distrusted: &[FileKey],
+        landed: std::ops::Range<usize>,
+    ) -> usize {
+        let events = self.remote_recorder.events();
         let put_since_sent = |key: &FileKey| {
             events
                 .get(sent..landed.start)

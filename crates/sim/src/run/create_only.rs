@@ -35,6 +35,9 @@ pub(super) struct LateSent {
     events: usize,
     /// The files the replica held then: what the process planned from.
     files: Vec<FileInfo>,
+    /// The keys the engine distrusted then: only those can a late delete take as the loss
+    /// `docs/decisions/D388.md` accepts.
+    distrusted: Vec<FileKey>,
 }
 
 impl LateSent {
@@ -240,6 +243,7 @@ impl Runner {
             reported: self.actor.degraded(Task::Upload).is_some(),
             events: self.w.remote_recorder.events().len(),
             files: self.w.remote_raw.stored(),
+            distrusted: self.w.distrusted(),
         };
         self.late_sent.resize(late, sent);
     }
@@ -260,7 +264,9 @@ impl Runner {
         let reported = sent.as_ref().is_some_and(|sent| sent.reported);
         let events = self.w.remote_recorder.events();
         if let Some(sent) = &sent {
-            let took = self.w.late_delete_took(sent.events, from..events.len());
+            let took = self
+                .w
+                .late_delete_took(sent.events, &sent.distrusted, from..events.len());
             self.report.reach.add(
                 "late_delete.took_a_rewritten_key",
                 u64::try_from(took).unwrap_or(u64::MAX),
