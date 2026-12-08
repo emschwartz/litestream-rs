@@ -44,6 +44,12 @@ pub fn copy_bound() -> u64 {
         .max(64)
 }
 
+/// Staging's write calls: uploads begun, chunks, commits and deletes. Its reads and listings
+/// change nothing a later count could miss.
+fn writes(counts: RecorderCounts) -> [u64; 4] {
+    [counts.begins, counts.writes, counts.commits, counts.deletes]
+}
+
 /// What one barrier copied, against what it could not have counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Copied {
@@ -219,8 +225,10 @@ impl<C: Checkpointer> Checkpointer for Watching<C> {
         let staged = self.staging.counts();
         let mut state = self.watch.0.borrow_mut();
         let unseen = match state.seen {
-            Some(((seen, at), then)) if then == staged && seen == salts => mx.saturating_sub(at),
-            Some((_, then)) if then == staged => mx,
+            Some(((seen, at), then)) if writes(then) == writes(staged) && seen == salts => {
+                mx.saturating_sub(at)
+            }
+            Some((_, then)) if writes(then) == writes(staged) => mx,
             Some(_) | None => 0,
         };
         let unseen = u64::from(unseen);

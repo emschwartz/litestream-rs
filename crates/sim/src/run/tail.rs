@@ -477,6 +477,10 @@ impl Runner {
                 ("barrier.copying", held.copying),
                 ("barrier.copy_judged", held.past_unseen),
                 ("barrier.copy_excused", held.excused),
+                (
+                    "barrier.copy_near_bound",
+                    u64::from(held.worst.frames > crate::barrier::copy_bound() / 2),
+                ),
             ] {
                 for _ in 0..count {
                     self.report.reach.bump(key);
