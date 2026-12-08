@@ -197,7 +197,7 @@ fn a_listing_put_off_leaves_maintenance_degraded_and_the_restore_point_kept() {
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     rig.settle(&mut actor, T0 + 60_000);
     // Another task's trouble keeps this restore point first; it ends once maintenance fails.
-    let held = actor.engine.upload.confirmed().unwrap();
+    let held = actor.engine.reach.confirmed().unwrap();
     actor.fault(Task::Checkpoint, Fault::WalUnlinked, ts(T0 + 60_000));
     assert_eq!(actor.kept_restore_point(), Some(held));
     for day in 1..=3_u8 {
@@ -410,7 +410,7 @@ fn a_regressed_replica_is_listed_again_and_uploads_go_on() {
         Some((Task::Upload, DegradedCause::RemoteRegressed))
     );
     assert_eq!(
-        actor.engine.upload,
+        actor.engine.reach.state(),
         UploadState::ListFirst { confirmed: None }
     );
     rig.commit(3);

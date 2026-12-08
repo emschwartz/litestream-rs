@@ -109,6 +109,7 @@ use crate::inventory::{EmptyLevels, Inventory, InventoryError};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::ltx_read::verified;
 use crate::publish::{self, Open, Unpublished, Writer};
+use crate::reach::{Remember, ReplicaReach};
 use crate::store::{
     Again, BoxFuture, Flight, ListAt, ObjectStore, Opened, PageLimit, ReadLen, Reread, Rest,
     Seeing, Seen, StoreError, StoreOp, WriteMode,
@@ -124,7 +125,7 @@ const CHUNK: ReadLen = ReadLen::or_chunk(256 * 1024);
 const SLICE: NonZeroU64 = NonZeroU64::MIN.saturating_add(8 * 1024 * 1024 - 1);
 
 /// What this engine knows about the replica's newest transaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UploadState {
     /// Nothing yet (boot): list before writing.
     Unknown,
@@ -275,13 +276,13 @@ pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
     let (staging, remote) = (&Staging(staging), &Replica(remote));
     let with = (witnesses, WriteMode::New);
     let mut in_flight = InFlight::default();
+    let mut reach = ReplicaReach::at(state);
     loop {
         let mut budget = SLICE.get();
         let step = upload_step(
-            state,
+            &mut reach,
             (staging, remote),
             newest_staged,
-            None,
             with,
             (&mut in_flight, &mut budget),
         );
@@ -299,13 +300,13 @@ pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
 /// # Errors
 /// As [`upload_next`]. A failed step leaves nothing in flight.
 pub(crate) async fn upload_step<L: Role, S: Role>(
-    state: UploadState,
+    reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
     newest_staged: Option<Txid>,
-    vouched: Option<Txid>,
     (witnesses, mode): (&Witnesses, WriteMode),
     (in_flight, budget): (&mut InFlight, &mut u64),
 ) -> Result<Option<Uploaded>, UploadFailed> {
+    let state = reach.state();
     let plan = plan_upload(&state, newest_staged, witnesses);
     let token = match plan {
         UploadPlan::Upload(key) => witnesses.get(&key),
@@ -318,14 +319,13 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             did: Did::Nothing,
         })),
         (UploadPlan::List, _) => {
-            let (listed, _, inventory) =
-                list_step(state, staging, remote, newest_staged, vouched).await?;
-            in_flight.hold_tail(listed.state, &inventory);
+            let (listed, _, _) =
+                list_step(state, staging, remote, newest_staged, reach.vouched()).await?;
             Ok(Some(listed))
         }
         (UploadPlan::Upload(_), Some(sending)) => {
             let stores = (staging, remote);
-            put_step(state, stores, sending, newest_staged, (in_flight, budget)).await
+            put_step(reach, stores, sending, newest_staged, (in_flight, budget)).await
         }
         // No witness: the file is refused unread, as a lost one is.
         (UploadPlan::Upload(_), None) => Err(fail(state, Fault::StagedLost)),
@@ -823,6 +823,17 @@ pub(crate) async fn drop_staged_from<L: Role>(
     staging: &L,
     from: Txid,
     unsent: &Unsent<'_>,
+    remember: Remember<'_>,
+) -> Result<(), Fault> {
+    let deleted = delete_staged_from(staging, from, unsent).await;
+    remember.ended(deleted.is_ok());
+    deleted
+}
+
+async fn delete_staged_from<L: Role>(
+    staging: &L,
+    from: Txid,
+    unsent: &Unsent<'_>,
 ) -> Result<(), Fault> {
     loop {
         let mut last = Vec::new();
@@ -886,11 +897,9 @@ pub(crate) struct Sending {
     waits: bool,
 }
 
-/// The upload task's file part-way sent, if any: at most one, kept between steps; and the
-/// newest transaction the replica may hold this engine's own put of ([`InFlight::own_reach`]),
-/// which only grows.
+/// The upload task's file part-way sent, if any: at most one, kept between steps.
 #[derive(Debug, Default)]
-pub(crate) struct InFlight(Option<Box<Sending>>, Option<Txid>);
+pub(crate) struct InFlight(Option<Box<Sending>>);
 
 /// The upload task's word that no send in flight is reading the staged files a caller is
 /// about to delete. Only an [`InFlight`] gives it, and no send starts while it is held.
@@ -898,31 +907,6 @@ pub(crate) struct InFlight(Option<Box<Sending>>, Option<Txid>);
 pub(crate) struct Unsent<'a>(PhantomData<&'a mut InFlight>);
 
 impl InFlight {
-    /// The newest level-0 transaction the replica may hold this engine's own put of with no
-    /// listing or commit confirming it: one whose upload this engine asked the store to commit,
-    /// whatever it answered, or a tail a listing judged torn and left unconfirmed for the staged
-    /// copy to be put over ([`InFlight::hold_tail`]). A put that fails before its commit
-    /// published nothing (`PutError::Before`: a staged file read wrong, a refused begin). Past
-    /// this id and what a listing or a commit confirmed, only puts whose answer was lost can be
-    /// this engine's on the replica, since a boot's listing showed everything earlier processes
-    /// put; so a takeover record before a running drop vouches for no id past it.
-    pub(crate) const fn own_reach(&self) -> Option<Txid> {
-        self.1
-    }
-
-    /// A listing that ended at `state` showed `inventory`. A newest level-0 file above what it
-    /// confirmed is a tail it judged torn ([`TailVerdict::Replace`]): the replica holds an object
-    /// there that the engine takes for its own put, since it would write its staged copy over
-    /// it. Should that copy be lost first, the object is still the engine's own, and a drop's
-    /// takeover record must vouch for it, or the snapshot that replaces the copy takes its id
-    /// and reads as another writer's file.
-    pub(crate) fn hold_tail(&mut self, state: UploadState, inventory: &Inventory) {
-        let tail = inventory
-            .newest()
-            .filter(|newest| Some(*newest) > state.confirmed());
-        self.1 = self.1.max(tail);
-    }
-
     /// How many bytes of the file in flight were read and handed to the replica.
     pub(crate) fn sent(&self) -> Option<u64> {
         self.0.as_ref().map(|sending| sending.offset)
@@ -981,12 +965,13 @@ async fn abort(open: Option<Open>) {
 
 /// Sends `sending` until its file is whole or the budget runs out, and settles the outcome.
 async fn put_step<L: Role, S: Role>(
-    state: UploadState,
+    reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
     mut sending: Box<Sending>,
     newest_staged: Option<Txid>,
     (in_flight, budget): (&mut InFlight, &mut u64),
 ) -> Result<Option<Uploaded>, UploadFailed> {
+    let state = reach.state();
     let token = sending.token;
     let outcome = match sending.advance(staging, remote, budget).await {
         Ok(stopped @ (Reached::Budget | Reached::Full)) => {
@@ -995,8 +980,14 @@ async fn put_step<L: Role, S: Role>(
             return Ok(None);
         }
         Ok(Reached::End) => {
-            in_flight.1 = in_flight.1.max(Some(token.key().range().max()));
-            sending.commit::<L, S>().await
+            let committed = sending.commit::<L, S>().await;
+            // A commit refused before it published nothing does not reach the replica, and a
+            // drop's record must not vouch for its id. Any other answer may stand beside a
+            // published object (a rejection can come after the object went up).
+            if !matches!(committed, Err(PutError::Before(_))) {
+                reach.asked(token.key());
+            }
+            committed
         }
         Err(err) => {
             abort(sending.open.take()).await;
@@ -1006,7 +997,7 @@ async fn put_step<L: Role, S: Role>(
     match outcome {
         Err(PutError::Taken) => {
             let stores = (staging, remote);
-            taken(state, stores, &token, newest_staged, in_flight).await
+            taken(reach, stores, &token, newest_staged, in_flight).await
         }
         outcome => settle_put(state, token.key(), outcome).map(Some),
     }
@@ -1046,12 +1037,13 @@ fn list_first(state: UploadState) -> UploadState {
 /// The bucket refused the upload of `key`: an object is already there. See
 /// the module docs for what each read-back finds.
 async fn taken<L: Role, S: Role>(
-    state: UploadState,
+    reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
     token: &Witnessed,
     newest_staged: Option<Txid>,
     in_flight: &mut InFlight,
 ) -> Result<Option<Uploaded>, UploadFailed> {
+    let state = reach.state();
     let key = token.key();
     let relist = |fault| fail(list_first(state), fault);
     let already = Uploaded {
@@ -1088,9 +1080,7 @@ async fn taken<L: Role, S: Role>(
         return Ok(Some(already));
     }
     // The relist judges the refused key from a fresh listing and a byte compare.
-    let (listed, _, inventory) =
-        list_step(list_first(state), staging, remote, newest_staged, None).await?;
-    in_flight.hold_tail(listed.state, &inventory);
+    let (listed, _, _) = list_step(list_first(state), staging, remote, newest_staged, None).await?;
     // The bucket just refused the key as taken, yet the listing ends below it: a listing that
     // hides the newest file. Taken as it stands, it would plan the same key again, and the
     // refusal, the read-back and the relist would repeat with no wait inside one tick (issue

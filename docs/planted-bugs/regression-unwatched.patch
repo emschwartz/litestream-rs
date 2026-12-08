@@ -1,10 +1,12 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index f25789abb..347c1f9fb 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2253,7 +2253,7 @@
+@@ -2850,7 +2850,7 @@ impl Actor {
      /// comparison the uploader's own listing makes, with nothing remembered: a hole below
      /// the newest file is not seen here, and restore reports it.
      fn listing_regressed(&mut self, inventory: &Inventory, now: Timestamp) -> Option<Tick> {
--        (inventory.newest() < self.engine.upload.confirmed())
+-        (inventory.newest() < self.engine.reach.confirmed())
 +        (inventory.newest() < None::<Txid>)
              .then(|| self.fault(Task::Upload, Fault::RemoteRegressed, now))
      }

@@ -41,7 +41,7 @@ impl Actor {
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
     ) -> Result<ShortPass, Box<Tick>> {
-        let confirmed = self.engine.upload.confirmed();
+        let confirmed = self.engine.reach.confirmed();
         let (plan, wake) = {
             let (remembered, cfg) = (&self.engine.maintain.remembered, &self.kept.cfg.maintenance);
             (

@@ -612,7 +612,7 @@ fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
         }
     }
     assert_eq!(actor.staged(), Some(tx(6)));
-    assert_eq!(actor.engine.in_flight.own_reach(), Some(tx(3)));
+    assert_eq!(actor.engine.reach.own_reach(), Some(tx(3)));
     let staged: Vec<FileKey> = Rig::files(&rig.staging, Level::ZERO)
         .iter()
         .map(|f| f.key)

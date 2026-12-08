@@ -1,0 +1,21 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index b89da7fe3..5d685064e 100644
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -970,14 +970,8 @@ async fn put_step<L: Role, S: Role>(
+             return Ok(None);
+         }
+         Ok(Reached::End) => {
+-            let committed = sending.commit::<L, S>().await;
+-            // A commit refused before it published nothing does not reach the replica, and a
+-            // drop's record must not vouch for its id. Any other answer may stand beside a
+-            // published object (a rejection can come after the object went up).
+-            if !matches!(committed, Err(PutError::Before(_))) {
+-                reach.asked(token.key());
+-            }
+-            committed
++            reach.asked(token.key());
++            sending.commit::<L, S>().await
+         }
+         Err(err) => {
+             abort(sending.open.take()).await;

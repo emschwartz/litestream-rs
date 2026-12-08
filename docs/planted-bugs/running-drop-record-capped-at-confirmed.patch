@@ -1,14 +1,14 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 94e00ac1..becd3259 100644
+index 7b4535a10..1d762f9d5 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1777,7 +1777,8 @@ impl Actor {
+@@ -2573,7 +2573,8 @@ impl Actor {
          if let (Fault::StagedLost, UploadPlan::Upload(key)) = (failed.fault, plan)
              && self.kept.suspect_staged.replace(key) == Some(key)
          {
--            if let Some(tick) = self.vouch_before_drop(Task::Upload, None, now) {
-+            let confirmed = self.engine.upload.confirmed();
-+            if let Some(tick) = self.vouch_before_drop(Task::Upload, confirmed, now) {
+-            if let Some(tick) = self.vouch_before_drop(Task::Upload, key.range().min(), None, now) {
++            let confirmed = self.engine.reach.confirmed();
++            if let Some(tick) = self.vouch_before_drop(Task::Upload, key.range().min(), confirmed, now) {
                  return tick;
              }
              self.kept.suspect_staged = None;

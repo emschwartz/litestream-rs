@@ -1,20 +1,35 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index b716fd07c..a8b200004 100644
+index 7ab3bbf98..c59a612e7 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2566,7 +2566,6 @@ impl Actor {
-             .staged()
-             .map(|staged| cap.map_or(staged, |cap| staged.min(cap)))
-             .min(self.own_reach());
+@@ -2661,7 +2661,6 @@ impl Actor {
+         // `ReplicaReach::own_reach` cannot hold its own upload, so a file there is another
+         // writer's.
+         let vouch = self.engine.reach.vouch_drop(self.staged(), from, cap);
 -        self.engine.witnesses.drop_from(from);
          let unsent = self.engine.in_flight.stop().await;
-         if let Err(fault) = drop_staged_from(env.staging, from, &unsent).await {
-             // The staged files from `from` on are still there, and the next
-@@ -2575,7 +2574,6 @@ impl Actor {
-             // judges the divergence again and this runs again before anything
-             // is uploaded.
-             let confirmed = self.engine.upload.confirmed().min(from.prev());
--            self.set_upload(UploadState::ListFirst { confirmed });
+         // The ids the drop vouched for stay this engine's own, the file at `from` may be on its
+         // way to the replica, and a listing confirms what landed before maintenance or a
+@@ -2673,9 +2672,6 @@ impl Actor {
+             // following it. The ledger lists first, from below `from`, so the
+             // listing judges the divergence again and this runs again before
+             // anything is uploaded.
+-            self.engine
+-                .witnesses
+-                .confirmed(self.engine.reach.confirmed());
              return self.fault(Task::Upload, fault, now);
          }
-         self.engine.dropped_through = self.engine.dropped_through.max(vouched);
+         // The position is past `from`; a snapshot after it would leave a hole.
+diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
+index a6cafb4e3..5f176d329 100644
+--- a/crates/core/src/reach.rs
++++ b/crates/core/src/reach.rs
+@@ -299,7 +299,7 @@ impl Remember<'_> {
+     pub(crate) fn ended(self, done: bool) {
+         match self {
+             Self::Ledger(reach, vouch) if done => reach.dropped(vouch),
+-            Self::Ledger(reach, vouch) => reach.drop_failed(vouch.from),
++            Self::Ledger(_, _) => {}
+             Self::Record | Self::NothingSent => {}
+         }
+     }

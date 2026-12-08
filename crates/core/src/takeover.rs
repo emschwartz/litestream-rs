@@ -59,7 +59,7 @@ const MAX_LEN: usize = 32;
 
 /// An operator's word that this database may replicate over the replica's
 /// files through `through`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TakeoverRecord {
     through: Txid,
 }

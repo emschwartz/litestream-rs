@@ -388,7 +388,7 @@ fn a_local_failure_before_the_listing_does_not_release_a_start_another_writer_st
     let mut rig = Rig::new();
     let mut first_run = Actor::new(go_like());
     rig.settle(&mut first_run, T0);
-    let ours = first_run.staged().max(first_run.engine.upload.confirmed());
+    let ours = first_run.staged().max(first_run.engine.reach.confirmed());
     super::second_writer::put_foreign(&rig, ours.unwrap().next().unwrap().get());
     let mut actor = Actor::new(go_like());
     rig.staging

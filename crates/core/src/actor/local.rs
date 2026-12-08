@@ -60,6 +60,7 @@ use crate::fault::role::Role;
 use crate::fault::{Fault, Next};
 use crate::layout::{FileKey, Level};
 use crate::position::Position;
+use crate::reach::Remember;
 use crate::recover::{
     NewestStagedFile, PositionSource, Recovered, newest_level_zero, recover_traced,
 };
@@ -344,7 +345,13 @@ impl Actor {
             .await?
             .map(|info| info.key.range().max());
         if held > base || base > Some(oldest) {
-            drop_staged_from(&Apart::over(staging, None), Txid::MIN, unsent).await?;
+            drop_staged_from(
+                &Apart::over(staging, None),
+                Txid::MIN,
+                unsent,
+                Remember::NothingSent,
+            )
+            .await?;
             if matches!(self.engine.course, Course::Local(_)) {
                 self.leave_local();
             }
