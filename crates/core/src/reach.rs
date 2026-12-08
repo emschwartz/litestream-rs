@@ -59,10 +59,18 @@ pub(crate) struct ReplicaReach {
     /// ids unconfirmed, so a listing never calls them another writer's, and one that finds them
     /// confirms them. Never an operator's or a boot's record.
     vouched: Option<Txid>,
-    /// The replica's next id when a put of it may still land from this engine or a process
-    /// before it, with content the replica does not hold as confirmed. The step that would take
-    /// it takes it and the next as one file, the bridge (`docs/decisions/D425.md`).
+    /// The newest id a put may still land at from this engine or a process before it, with
+    /// content the replica does not hold as confirmed: the confirmed tip's next id, or one past
+    /// a newer key the boot's listing read torn (`boot_doubt`). A step that would take an id
+    /// through it takes that id and the next as one file, the bridge (`docs/decisions/D425.md`).
     doubt: Option<Txid>,
+    /// The id in doubt when the staging the boot began with, or the takeover record it held,
+    /// reached it: an earlier process of this engine may have put it, so a listing that shows it
+    /// before the bridge does shows the engine's own file, not another writer's, even after a
+    /// drop took the staged copy (a boot whose listing read the tail torn sends that tail again
+    /// before it bridges). An id in doubt neither reached stays another writer's until the bridge
+    /// takes it.
+    staged_doubt: Option<Txid>,
 }
 
 impl ReplicaReach {
@@ -79,17 +87,20 @@ impl ReplicaReach {
             sent: None,
             vouched: None,
             doubt: None,
+            staged_doubt: None,
         }
     }
 
     /// What a boot leaves: it ended at `upload`, and `doubt` is the id a put of an earlier
-    /// process may still land at ([`boot_doubt`]), a tail its listing judged torn included.
-    pub(crate) const fn booted(upload: UploadState, doubt: Option<Txid>) -> Self {
+    /// process may still land at ([`boot_doubt`]), a tail its listing judged torn included;
+    /// `held` is the newest id staging or the takeover record held when the boot began.
+    pub(crate) fn booted(upload: UploadState, doubt: Option<Txid>, held: Option<Txid>) -> Self {
         Self {
             upload,
             sent: None,
             vouched: None,
             doubt,
+            staged_doubt: doubt.filter(|doubt| Some(*doubt) <= held),
         }
     }
 
@@ -112,9 +123,13 @@ impl ReplicaReach {
     }
 
     /// The newest id a listing may show as this engine's own, given the newest it staged: what
-    /// it staged, confirmed, or took as its own by a drop or a bridge.
+    /// it staged, confirmed, or took as its own by a drop or a bridge, or the id in doubt that
+    /// staging held when the boot began (`Self::staged_doubt`).
     pub(crate) fn own_through(&self, staged: Option<Txid>) -> Option<Txid> {
-        staged.max(self.confirmed()).max(self.vouched)
+        staged
+            .max(self.confirmed())
+            .max(self.vouched)
+            .max(self.staged_doubt)
     }
 
     /// Whose a listing's newest id `listed` is, given the newest id this engine staged.
@@ -368,40 +383,54 @@ fn next_after(after: Option<Txid>) -> Option<Txid> {
     after.map_or(Some(Txid::MIN), Txid::next)
 }
 
-/// The replica's next id when a put of it may still land from a process before this one,
-/// given the replica's newest transaction `tip`, the newest staged one when the boot began
-/// (`local`) and the held record (`None` too when the configuration checks nothing): staging
-/// did not end at `tip` (it held a file past it, which may have been sent, is behind it, or
-/// is new), or the record reaches past it (a drop's memory). Staging that ends exactly at
-/// `tip` shows nothing was sent past it: a file is staged and synced before its put. Over an
-/// empty replica it is always id 1: nothing tells a first start from one whose process before
-/// it lost its staging with a put of `1-1` in flight, so every replica's first file is the
-/// bridge `1-2` (`docs/decisions/D431.md`).
+/// The newest id a put of an earlier process may still land at, given the replica's confirmed
+/// tip `tip`, the newest level-0 id the boot's listing showed (`listed`, past `tip` when the
+/// listing judged that file torn), the newest staged one when the boot began (`local`) and the
+/// held record (`None` too when the configuration checks nothing). An id is in doubt past
+/// either end, the confirmed one and the listed one, when staging did not end there (it held a
+/// file past it, which may have been sent, is behind it, or is new) or the record reaches past
+/// it (a drop's memory). Staging that ends exactly at the end shows nothing was sent past it: a
+/// file is staged and synced before its put. A torn tail is in doubt itself: the first id past
+/// the confirmed tip. Judging only the confirmed tip forgot a staged file past a torn tail,
+/// whose put may be in flight. Over an empty replica it is always id 1: nothing tells a first
+/// start from one whose process before it lost its staging with a put of `1-1` in flight, so
+/// every replica's first file is the bridge `1-2` (`docs/decisions/D431.md`).
 pub(crate) fn boot_doubt(
     tip: Option<Txid>,
+    listed: Option<Txid>,
     local: Option<Txid>,
     record: Option<TakeoverRecord>,
 ) -> Option<Txid> {
-    let Some(tip) = tip else {
+    let past = |end: Txid| {
+        let remembered = record.is_some_and(|record| record.txid() > end);
+        (local != Some(end) || remembered)
+            .then(|| end.next())
+            .flatten()
+    };
+    let Some(listed) = listed.max(tip) else {
         return Some(Txid::MIN);
     };
-    let remembered = record.is_some_and(|record| record.txid() > tip);
-    (local != Some(tip) || remembered)
-        .then(|| tip.next())
-        .flatten()
+    let confirmed = match tip {
+        Some(tip) => past(tip),
+        None => Some(Txid::MIN),
+    };
+    confirmed.max(past(listed))
 }
 
 /// What a boot's drop of staged files from `from` vouches for: the newest staged transaction
 /// when the boot began (`local`), capped at the replica's newest key `replica` (pending files
 /// above every replica key vouch for nothing there). A drop that takes the staged file at the
-/// replica's next id after its confirmed `tip` may leave a put of it in flight: the record
-/// then reaches the id after it too, the two ids the bridge takes (`docs/decisions/D425.md`),
-/// so the next boot remembers the doubt and takes a stale bridge that lands first as its own.
+/// next id after the confirmed `tip`, or after `replica` (a newer key the listing judged
+/// torn), may leave a put of it in flight: the record then reaches the id after it too, the two
+/// ids the bridge takes (`docs/decisions/D425.md`), so the next boot remembers the doubt and
+/// takes a stale bridge that lands first as its own.
 pub(crate) fn boot_drop_through(tip: Option<Txid>, replica: Txid, local: Txid, from: Txid) -> Txid {
-    let burned = tip
-        .and_then(Txid::next)
-        .filter(|next| from <= *next && local >= *next)
-        .and_then(Txid::next);
+    let burn = |end: Txid| {
+        end.next()
+            .filter(|next| from <= *next && local >= *next)
+            .and_then(Txid::next)
+    };
+    let burned = tip.and_then(burn).max(burn(replica));
     let held = replica.min(local);
     burned.map_or(held, |burned| burned.max(held))
 }

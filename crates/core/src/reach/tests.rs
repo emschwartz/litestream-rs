@@ -78,11 +78,20 @@ enum Answer {
 enum Event {
     Stage,
     Send(Answer),
-    List { torn: bool },
+    List {
+        torn: bool,
+    },
     Drop,
     OtherPut,
     Land(usize),
-    Crash { wipe: bool },
+    /// A restart. `wipe`: the staging directory and the record are gone. `torn`: the boot's
+    /// listing reads the replica's newest file torn. `lose`: the boot drops the newest staged
+    /// file, which failed verification twice, with nothing after it.
+    Crash {
+        wipe: bool,
+        torn: bool,
+        lose: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +152,7 @@ impl World {
             versions: 0,
             engine: None,
         };
-        world.boot().unwrap();
+        world.boot(false, false).unwrap();
         world
     }
 
@@ -349,7 +358,13 @@ impl World {
             Event::Drop => {
                 // A bridge whose put is in doubt, lost from staging, is followed by a bridge of
                 // the same two ids: the second law's accepted case, judged by the bridge's shape.
-                let (key, _) = self.planned()?;
+                let (key, content) = self.planned()?;
+                // A staged copy lost while the replica's object under its key read torn (the
+                // planned key is on the replica, unconfirmed, with the staged bytes) is two
+                // faults on one key, outside this model as in `Self::boot_possible`.
+                if content.is_some() && self.replica.get(&key) == content.as_ref() {
+                    return None;
+                }
                 self.vouch_before_drop(key.0, None);
                 self.lose_staged(key.0, None);
                 Some(Ok(()))
@@ -367,7 +382,7 @@ impl World {
                 self.replica.entry(key).or_insert(content);
                 Some(Ok(()))
             }
-            Event::Crash { wipe } => {
+            Event::Crash { wipe, torn, lose } => {
                 // The next boot's sweep aborts a bridge still in flight: it goes in parts
                 // whatever its size. Nothing revokes a single put already sent.
                 self.late.retain(|(key, _)| key.0 == key.1);
@@ -375,7 +390,8 @@ impl World {
                     self.staged.clear();
                     self.record = None;
                 }
-                Some(self.boot())
+                self.boot_possible(torn, lose).then_some(())?;
+                Some(self.boot(torn, lose))
             }
         }
     }
@@ -492,15 +508,41 @@ impl World {
 
     /// A boot: list, drop what diverged, recover (`Actor::boot_attempt`). A drop it needs a
     /// record for asks, and the boot runs again over it.
-    fn boot(&mut self) -> Result<(), Law> {
+    fn boot(&mut self, torn: bool, lose: bool) -> Result<(), Law> {
         loop {
-            if let Some(booted) = self.boot_once() {
+            if let Some(booted) = self.boot_once(torn, lose) {
                 return booted;
             }
         }
     }
 
-    fn boot_once(&mut self) -> Option<Result<(), Law>> {
+    /// Whether a boot can read the replica's tail torn (`torn`) and drop the newest staged file
+    /// (`lose`). Only a tail of this engine's own reads torn, beside the staged copy it was put
+    /// from. Only a staged file above every key the replica lists is dropped here. A key whose
+    /// replica object reads torn and whose staged copy is lost or other is two faults on one key,
+    /// outside this model as in [`Self::list_first`].
+    fn boot_possible(&self, torn: bool, lose: bool) -> bool {
+        if torn {
+            let Some((key, content)) = self.listed_tail(self.replica_newest()) else {
+                return false;
+            };
+            if content.writer != Writer::Own || !self.staged.contains(&(key, content)) {
+                return false;
+            }
+        }
+        if lose {
+            let start = UploadState::ListFirst { confirmed: None };
+            let tip = match self.list(start, MAX_ID, 0, torn) {
+                Listing::At(state) => num(state.confirmed()),
+                Listing::Diverged(_) | Listing::Foreign(_) => return false,
+            };
+            let from = self.staged.last().map_or(0, |((from, _), _)| *from);
+            return from > tip.max(self.replica_newest());
+        }
+        true
+    }
+
+    fn boot_once(&mut self, torn: bool, lose: bool) -> Option<Result<(), Law>> {
         let held = self.record.map(record);
         let mut takeovers = Takeovers::default();
         if let Some(held) = held {
@@ -509,7 +551,7 @@ impl World {
         let covers = |id: u64| txid(id).is_some_and(|id| takeovers.covers(id));
         let local = self.newest_staged();
         let start = UploadState::ListFirst { confirmed: None };
-        let (upload, diverged) = match self.list(start, MAX_ID, 0, false) {
+        let (upload, diverged) = match self.list(start, MAX_ID, 0, torn) {
             Listing::At(state) => (state, None),
             Listing::Diverged(tail) => (UploadState::At(txid(tail)), Some(tail)),
             Listing::Foreign(key) => return Some(self.foreign(key)),
@@ -523,6 +565,20 @@ impl World {
             if local > 0 && !covers(local) {
                 let at = |id| txid(id).unwrap();
                 let through = boot_drop_through(txid(tip), at(tip), at(local), at(from));
+                if !covers(through.get()) {
+                    self.record = Some(through.get());
+                    return None;
+                }
+            }
+            self.staged.retain(|(key, _)| key.1 < from);
+        }
+        // `boot_staged`'s drop of a staged file that failed verification twice, vouched for by
+        // `BootGate::vouch` over the replica's newest key as listed.
+        let replica = tip.max(self.replica_newest());
+        if lose && let Some(&((from, _), _)) = self.staged.last() {
+            if local > 0 && !covers(local) && replica > 0 {
+                let at = |id| txid(id).unwrap();
+                let through = boot_drop_through(txid(tip), at(replica), at(local), at(from));
                 if !covers(through.get()) {
                     self.record = Some(through.get());
                     return None;
@@ -553,10 +609,14 @@ impl World {
                 diverged.is_some() || behind || (tip == 0 && staged == 0),
             )
         };
-        let doubt = boot_doubt(txid(tip), txid(local), held);
+        let doubt = boot_doubt(txid(tip), txid(replica), txid(local), held);
         self.burned = self.burned.max(num(doubt.and_then(Txid::next)));
         self.engine = Some(Engine {
-            reach: ReplicaReach::booted(upload, doubt),
+            reach: ReplicaReach::booted(
+                upload,
+                doubt,
+                txid(local).max(held.map(TakeoverRecord::txid)),
+            ),
             takeovers,
             pos,
             snapshot,
@@ -589,8 +649,31 @@ impl World {
             Event::List { torn: true },
             Event::Drop,
             Event::OtherPut,
-            Event::Crash { wipe: false },
-            Event::Crash { wipe: true },
+            Event::Crash {
+                wipe: false,
+                torn: false,
+                lose: false,
+            },
+            Event::Crash {
+                wipe: true,
+                torn: false,
+                lose: false,
+            },
+            Event::Crash {
+                wipe: false,
+                torn: true,
+                lose: false,
+            },
+            Event::Crash {
+                wipe: false,
+                torn: false,
+                lose: true,
+            },
+            Event::Crash {
+                wipe: false,
+                torn: true,
+                lose: true,
+            },
         ];
         events.extend((0..self.late.len()).map(Event::Land));
         events
@@ -653,9 +736,17 @@ fn a_put_in_doubt_survives_a_drop_and_two_restarts() {
         Event::Stage,
         Event::Send(Answer::Ok),
         Event::Send(Answer::Lost),
-        Event::Crash { wipe: false },
+        Event::Crash {
+            wipe: false,
+            torn: false,
+            lose: false,
+        },
         Event::Drop,
-        Event::Crash { wipe: false },
+        Event::Crash {
+            wipe: false,
+            torn: false,
+            lose: false,
+        },
         Event::Stage,
         Event::Send(Answer::Ok),
     ];
@@ -668,19 +759,60 @@ fn a_put_in_doubt_survives_a_drop_and_two_restarts() {
 /// in doubt and bridges over it, and the put of 2 never meets new content under its key.
 #[test]
 fn a_drop_of_the_file_in_doubt_keeps_the_doubt_across_a_restart() {
-    let doubt = boot_doubt(txid(1), txid(2), None);
+    let doubt = boot_doubt(txid(1), txid(1), txid(2), None);
     assert_eq!(doubt, txid(2));
-    let reach = ReplicaReach::booted(UploadState::At(txid(1)), doubt);
+    let reach = ReplicaReach::booted(UploadState::At(txid(1)), doubt, txid(2));
     let through = reach.drop_through(txid(2), txid(2).unwrap(), None);
     assert_eq!(through, txid(3));
     let record = through.map(TakeoverRecord::through);
-    assert_eq!(boot_doubt(txid(1), txid(1), record), txid(2));
+    assert_eq!(boot_doubt(txid(1), txid(1), txid(1), record), txid(2));
+}
+
+/// The history that found the doubt forgotten past a torn tail: the bridge `1-2` and the next
+/// file staged, the bridge put answered, the next put's answer lost, and a restart whose
+/// listing reads the bridge torn (nothing confirmed) and drops the staged file at 3. Staging
+/// held 3 past the listed tail, so 3 stays in doubt and the next file bridges over it.
+#[test]
+fn a_staged_file_past_a_tail_read_torn_stays_in_doubt() {
+    let torn_drop = Event::Crash {
+        wipe: false,
+        torn: true,
+        lose: true,
+    };
+    let start = [
+        Event::Stage,
+        Event::Stage,
+        Event::Send(Answer::Ok),
+        Event::Send(Answer::Lost),
+        torn_drop,
+    ];
+    let sent = [
+        Event::Stage,
+        Event::Send(Answer::Ok),
+        Event::Send(Answer::Ok),
+    ];
+    assert_eq!(replay(&[start.as_slice(), &sent].concat()), Ok(()));
+    // The drop's record keeps the doubt through a restart whose listing reads honestly.
+    let restart = Event::Crash {
+        wipe: false,
+        torn: false,
+        lose: false,
+    };
+    let after = [restart, Event::Stage, Event::Send(Answer::Ok)];
+    assert_eq!(replay(&[start.as_slice(), &after].concat()), Ok(()));
+    // The lost put lands while the torn tail is sent again: the id in doubt is the engine's own.
+    let landed = [
+        Event::Send(Answer::Lost),
+        Event::Land(1),
+        Event::List { torn: false },
+    ];
+    assert_eq!(replay(&[start.as_slice(), &landed].concat()), Ok(()));
 }
 
 /// A drop above the id in doubt leaves its staged file, which still shows the doubt at the next
 /// boot: the record reaches no further than the engine's own reach.
 #[test]
 fn a_drop_above_the_file_in_doubt_burns_nothing() {
-    let reach = ReplicaReach::booted(UploadState::At(txid(1)), txid(2));
+    let reach = ReplicaReach::booted(UploadState::At(txid(1)), txid(2), txid(3));
     assert_eq!(reach.drop_through(txid(3), txid(3).unwrap(), None), txid(1));
 }

@@ -1,16 +1,13 @@
 diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
 --- a/crates/core/src/reach.rs
 +++ b/crates/core/src/reach.rs
-@@ -385,10 +385,8 @@
-     let Some(tip) = tip else {
-         return Some(Txid::MIN);
+@@ -405,7 +405,8 @@ pub(crate) fn boot_doubt(
+         Some(tip) => past(tip),
+         None => Some(Txid::MIN),
      };
--    let remembered = record.is_some_and(|record| record.txid() > tip);
--    (local != Some(tip) || remembered)
--        .then(|| tip.next())
--        .flatten()
-+    let _ = (tip, local, record);
-+    None
+-    confirmed.max(past(listed))
++    let _ = (confirmed, past(listed));
++    tip.map_or(Some(Txid::MIN), |_| None)
  }
  
  /// What a boot's drop of staged files from `from` vouches for: the newest staged transaction

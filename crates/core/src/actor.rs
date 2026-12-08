@@ -1553,7 +1553,7 @@ impl Actor {
         let doubt = gate.doubt(upload.confirmed());
         // Every step succeeded: the engine is assigned whole.
         self.engine = Engine {
-            reach: ReplicaReach::booted(upload, doubt),
+            reach: ReplicaReach::booted(upload, doubt, gate.held()),
             cap_owed,
             course,
             page_size,
@@ -3515,9 +3515,20 @@ enum Takeover {
 struct BootGate {
     takeover: Takeover,
     local: Option<Txid>,
+    /// The replica's newest level-0 id the boot's listing showed, confirmed or judged torn.
+    listed: Option<Txid>,
 }
 
 impl BootGate {
+    /// The newest id staging or the takeover record held when the boot began: this engine's own.
+    fn held(self) -> Option<Txid> {
+        let record = match self.takeover {
+            Takeover::Vouch(record) => record.map(TakeoverRecord::txid),
+            Takeover::Off => None,
+        };
+        self.local.max(record)
+    }
+
     /// Whether the replica's newest transaction `tip` is above the local
     /// position.
     fn above(self, tip: Txid) -> bool {
@@ -3570,18 +3581,19 @@ impl BootGate {
         Err(BootStep::Vouch(TakeoverRecord::through(through)))
     }
 
-    /// The replica's next id when a put of it may still be in flight from a process before
-    /// this one: staging did not end at the replica's newest transaction `tip` when the boot
-    /// began (it held a file past it, which may have been sent, is behind it, or is new), or
-    /// the takeover record reaches past it (a drop's memory, `Self::vouch`). Staging that ends
-    /// exactly at `tip` shows nothing was sent past it: a file is staged and synced before
-    /// its put. Over an empty replica it is id 1 ([`crate::reach::boot_doubt`]).
+    /// The newest id a put of a process before this one may still be in flight for, past the
+    /// confirmed `tip` or past the newest key the listing showed (read torn, so not confirmed):
+    /// staging did not end there when the boot began (it held a file past it, which may have
+    /// been sent, is behind it, or is new), or the takeover record reaches past it (a drop's
+    /// memory, `Self::vouch`). Staging that ends exactly there shows nothing was sent past it: a
+    /// file is staged and synced before its put. Over an empty replica it is id 1
+    /// ([`crate::reach::boot_doubt`]).
     fn doubt(self, tip: Option<Txid>) -> Option<Txid> {
         let record = match self.takeover {
             Takeover::Vouch(record) => record,
             Takeover::Off => None,
         };
-        boot_doubt(tip, self.local, record)
+        boot_doubt(tip, self.listed, self.local, record)
     }
 
     /// Whether the meta directory is brand new: nothing staged when the boot began and no
@@ -3689,7 +3701,15 @@ async fn boot_listing<L: Role, R: Role>(
     Ok(Listed {
         upload,
         diverged,
-        gate: BootGate { takeover, local },
+        gate: BootGate {
+            takeover,
+            local,
+            listed: inventory
+                .level(Level::ZERO)
+                .iter()
+                .map(|info| info.key.range().max())
+                .max(),
+        },
         bridge,
         empty,
         inventory,

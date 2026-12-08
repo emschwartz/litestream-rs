@@ -2,7 +2,7 @@
 //! (`HttpFault::LandsLate`, `Op::LandLate`).
 
 use lsr_core::StoreOp;
-use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, Op};
+use lsr_sim::generate::{Hold, HttpFault, HttpShape, MetaOp, Op};
 use lsr_sim::run::run_ops;
 use lsr_sim::{FaultShape, Opts, Seed, Target};
 
@@ -377,4 +377,35 @@ fn an_early_outside_delete_with_nothing_in_flight_excuses_nothing_later() {
     // The deletion-site guard: the early deletion had no put in doubt, so it recorded no key.
     assert_eq!(report.reach.get("outside_delete.nothing_in_flight"), 1);
     assert_eq!(report.reach.get("outside_delete.in_doubt"), 0);
+}
+
+/// The first process stages the bridge `1-2` and its cap `3-3`, uploads the bridge, and the
+/// put of the cap times out and lands later. The next boot's listing reads the replica's
+/// newest file torn (every read of the replica lies), so it confirms nothing, and it drops the
+/// staged cap (its header no longer names a WAL origin). Staging held id 3 past the listed
+/// tail, so 3 is in doubt: the engine bridges over it (`3-4`) instead of staging other pages
+/// under `3-3` while the old put may still land. Judging the doubt from the confirmed tip
+/// alone, as over an empty replica, sent `3-3` again with other pages (nightly seed
+/// 0x4c7cf73b846a32c5, shrunk).
+#[test]
+fn a_staged_file_past_a_tail_read_torn_stays_in_doubt() {
+    let ops = [
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::StripNewestOrigin),
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 1,
+        },
+    ];
+    let opts = Opts {
+        no_create_only: true,
+        ..s3()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(report.reach.get("judge.sent_again.judged") >= 1);
+    assert_eq!(
+        report.reach.get("judge.sent_again.outside_staged_delete"),
+        0
+    );
 }

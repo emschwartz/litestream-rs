@@ -1222,16 +1222,18 @@ fn the_gate_vouches_for_the_lower_of_staging_and_the_replica() {
         let gate = BootGate {
             takeover,
             local: local.map(tx),
+            listed: tip.map(tx),
         };
         let got = block_on(gate.vouch(&Replica(&empty), tip.map(tx), Txid::MAX));
         assert_eq!(got, want, "{gate:?} over tip {tip:?}");
     }
 }
 
-/// A drop that starts above the replica's next id burns nothing, and the record it asks for
-/// still reaches the replica's newest listed key past the confirmed one (read wrong, so maybe
-/// this engine's own upload), not just the confirmed one: a record capped there made a later
-/// boot refuse the engine's own file.
+/// A drop that starts above the replica's next id still asks for a record past the confirmed
+/// one: through the replica's newest listed key (read wrong, so maybe this engine's own upload),
+/// since a record capped at the confirmed key made a later boot refuse the engine's own file,
+/// and on through the id after it, since the drop takes the staged file there, whose put may be
+/// in flight, and a bridge over it takes the next id too.
 #[test]
 fn a_drop_above_the_next_id_vouches_through_the_newest_listed_key() {
     let listed = MemStore::default();
@@ -1239,9 +1241,10 @@ fn a_drop_above_the_next_id_vouches_through_the_newest_listed_key() {
     let gate = BootGate {
         takeover: Takeover::Vouch(None),
         local: Some(tx(6)),
+        listed: Some(tx(5)),
     };
     let got = block_on(gate.vouch(&Replica(&listed), Some(tx(2)), tx(4)));
-    assert_eq!(got, Err(BootStep::Vouch(TakeoverRecord::through(tx(5)))));
+    assert_eq!(got, Err(BootStep::Vouch(TakeoverRecord::through(tx(7)))));
 }
 
 /// A tick's bytes so small that the identity check's restore of the replica's state takes many
