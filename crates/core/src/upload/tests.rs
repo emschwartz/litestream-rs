@@ -182,14 +182,20 @@ struct Log {
     answer_as: Option<FileKey>,
     /// The modes uploads were begun with.
     modes: Vec<WriteMode>,
-    /// A key whose whole reads from the start are let through this many
-    /// times, and then one comes back with a byte flipped.
+    /// A key whose reads of the whole object (from its start, to its end) are let through this
+    /// many times, and then one comes back with a byte flipped. Keyed to what a read covers,
+    /// so a read of the object's ends added before the one a test aims at cannot move it.
     flip_read: Option<(FileKey, u32)>,
-    /// The whole reads from the start of any key, counted from one, that come back with a
-    /// byte flipped.
-    flip_whole_reads: Vec<u32>,
-    /// Whole reads from the start of a key seen so far.
+    /// The reads of a whole object of any key, counted from one, that come back with a byte
+    /// flipped.
+    flip_object_reads: Vec<u32>,
+    /// How many of the next reads of an object's start that stop short of its end (the
+    /// header of a compare of the ends) come back with a byte flipped.
+    flip_heads: u32,
+    /// Reads from the start of a key seen so far.
     whole_reads: u32,
+    /// Reads that covered a whole object, seen so far.
+    object_reads: u32,
     /// The read, counted from one over every read of the store, that fails, and with what.
     fail_read: Option<(u32, StoreError)>,
     /// Whether the store holds a file open when asked to ([`ObjectStore::open`]).
@@ -292,38 +298,50 @@ impl ObjectStore for Probe {
         offset: u64,
         len: ReadLen,
     ) -> impl Future<Output = Result<Vec<u8>, StoreError>> + Send {
-        let flip = {
+        let failed = {
             let mut log = self.log();
             log.reads = log.reads.saturating_add(1);
             if offset == 0 {
                 log.whole_reads = log.whole_reads.saturating_add(1);
             }
-            let nth = log.whole_reads;
-            let counted = offset == 0 && log.flip_whole_reads.contains(&nth);
-            match log.flip_read {
-                _ if counted => true,
-                Some((at, 0)) if at == *key && offset == 0 => {
-                    log.flip_read = None;
-                    true
-                }
-                Some((at, skip)) if at == *key && offset == 0 => {
-                    log.flip_read = Some((at, skip.saturating_sub(1)));
-                    false
-                }
-                Some(_) | None => false,
-            }
-        };
-        let failed = {
-            let mut log = self.log();
             let nth = log.reads;
             log.fail_read.take_if(|(at, _)| *at == nth)
         };
         let read = self.inner.read(key, offset, len);
+        let (log, key) = (Arc::clone(&self.log), *key);
         async move {
             if let Some((_, err)) = failed {
                 return Err(err);
             }
             let mut bytes = read.await?;
+            // A read from the start that comes back shorter than asked reached the object's end.
+            let object = offset == 0 && u64::try_from(bytes.len()).unwrap() < len.get();
+            let flip = {
+                let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+                if !object {
+                    offset == 0
+                        && log.flip_heads.checked_sub(1).is_some_and(|rest| {
+                            log.flip_heads = rest;
+                            true
+                        })
+                } else {
+                    log.object_reads = log.object_reads.saturating_add(1);
+                    let nth = log.object_reads;
+                    let counted = log.flip_object_reads.contains(&nth);
+                    match log.flip_read {
+                        _ if counted => true,
+                        Some((at, 0)) if at == key => {
+                            log.flip_read = None;
+                            true
+                        }
+                        Some((at, skip)) if at == key => {
+                            log.flip_read = Some((at, skip.saturating_sub(1)));
+                            false
+                        }
+                        Some(_) | None => false,
+                    }
+                }
+            };
             let middle = bytes.len() / 2;
             if flip && let Some(byte) = bytes.get_mut(middle) {
                 *byte ^= 0x40;
@@ -1572,9 +1590,8 @@ fn one_torn_read_of_the_staged_copy_confirms_no_differing_replica_object() {
     put_bytes(&staging.inner, key(1), &encode(1));
     put_bytes(&remote, key(1), &encode_pages(1, 200));
     let witnesses = Witnesses::trust_all(&staging);
-    // The size check passes and the first compare reads the staged copy
-    // whole; the read after it (its own verification) is the torn one.
-    staging.log().flip_read = Some((key(1), 1));
+    // The first read of the whole staged copy is its own verification.
+    staging.log().flip_read = Some((key(1), 0));
     let listed = next_with(UploadState::Unknown, &staging, &remote, 1, &witnesses).unwrap();
     assert_eq!(listed.did, Did::Diverged { confirmed: txid(1) });
 }
@@ -1589,9 +1606,8 @@ fn one_torn_read_of_the_replica_copy_does_not_write_over_it() {
     stage(&staging, 1);
     let theirs = encode_pages(1, 200);
     put_bytes(&remote.inner, key(1), &theirs);
-    // The first compare reads the replica's copy whole; the read after it
-    // (its own verification) is the torn one.
-    remote.log().flip_read = Some((key(1), 1));
+    // The first read of the whole replica copy is its own verification.
+    remote.log().flip_read = Some((key(1), 0));
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.did, Did::Diverged { confirmed: txid(1) });
     assert_eq!(read_all(&remote.inner, &key(1)), theirs);
@@ -1607,10 +1623,10 @@ fn compares_that_read_the_replica_copy_wrong_do_not_make_it_another_writers() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     let bytes = stage(&staging, 1);
     put_bytes(&remote.inner, key(1), &bytes);
-    // Reads of the replica's copy from its start: the header of each compare of the ends, one
-    // verification, the whole compare, and the read that verifies and names the file's
-    // checksum.
-    remote.log().flip_whole_reads = vec![1, 2, 4];
+    // The header of each compare of the ends, then the whole compare (the second read of the
+    // whole object, after its verification); the read that names the checksum stays clean.
+    remote.log().flip_heads = 2;
+    remote.log().flip_object_reads = vec![2];
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
     assert_eq!(
@@ -1629,7 +1645,8 @@ fn a_replica_copy_that_never_verifies_on_the_deciding_read_is_a_store_fault() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     let bytes = stage(&staging, 1);
     put_bytes(&remote.inner, key(1), &bytes);
-    remote.log().flip_whole_reads = vec![1, 2, 4, 5];
+    remote.log().flip_heads = 2;
+    remote.log().flip_object_reads = vec![2, 3];
     let failed = next(UploadState::Unknown, &staging, &remote, 1).unwrap_err();
     assert_eq!(failed.fault, Fault::StoreTransient);
 }
@@ -1800,7 +1817,8 @@ fn one_torn_read_after_a_refusal_confirms_no_other_object() {
     let theirs = encode_pages(1, 200);
     put_bytes(&remote, key(1), &theirs);
     let witnesses = Witnesses::trust_all(&staging);
-    staging.log().flip_read = Some((key(1), 3));
+    // The first read of the whole staged copy is the one torn.
+    staging.log().flip_read = Some((key(1), 0));
     let failed = next_with(UploadState::At(None), &staging, &remote, 1, &witnesses)
         .expect_err("a torn staged read confirmed the replica's object");
     assert_eq!(failed.fault, Fault::StagedLost);
