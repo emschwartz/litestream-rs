@@ -1,13 +1,14 @@
 # How litestream-rs differs from Go Litestream
 
 Compared with Go Litestream 0.5.x at upstream 1da5cb2 (v0.5.19, d642746, plus eight later commits). This page describes v1 as decided in [decisions/D173.md](decisions/D173.md).
+
 "S3" here means any S3-compatible object storage: AWS S3, Cloudflare R2, Tigris, MinIO and the like.
 
-The replica is the same: the bucket layout and the LTX files. Either implementation restores what the other wrote (Go from v0.5.16 for files written here), and either takes over the other's bucket and local files with a restart, once the other has fully stopped.
+The replica is the same: the bucket layout and the LTX files. Either implementation restores what the other wrote (Go from v0.5.16 for files written here). Either takes over the other's bucket and local files with a restart, once the other has fully stopped.
 
 ## The differences that matter most
 
-- **Never run both at once on one bucket path.** Taking turns with a restart is safe from Go to litestream-rs. Going back to Go is safe only with the application stopped across the swap ([running.md](running.md#going-back-to-go)). Go and litestream-rs writing together can leave restores that are wrong with no error ([#346](https://github.com/emschwartz/litestream-rs/issues/346)).
+- **Never run both at once on one bucket path.** Go and litestream-rs writing together can leave restores that are wrong with no error ([#346](https://github.com/emschwartz/litestream-rs/issues/346)). Taking turns with a restart is safe from Go to litestream-rs. Going back to Go is safe only with the application stopped across the swap ([running.md](running.md#going-back-to-go)).
 - **litestream-rs stops at start when the bucket holds files this database cannot account for** (`other_writer`). Go adopts the bucket and carries on. An operator chooses with `lsr trust-local` or `lsr restore`.
 - **It can hold the application's writes.** Under the default `if-replication-stops: hold-start`, writes fail with "database is locked" until the start is judged, and stay held if that first attempt stops or is refused. `report` is Go's behaviour.
 - **Restores are verified, and exact or refused.** A corrupt file or a missing one fails the restore with a named error, where Go can exit 0.
@@ -70,7 +71,7 @@ The replicator saves each batch of changes in its working folder (the folder whe
 | Listing a level after a file already known: a maintenance pass's short listing between whole ones, or the next page of a long listing | Up to v0.5.19 and at the pinned 1da5cb2, lists the level from its first key and drops the older files itself, so a level of N files costs about N / 1,000 LIST requests however few are new. v0.5.20 and later (5c25a82, [upstream#1679](https://github.com/benbjohnson/litestream/pull/1679)) seeks with `StartAfter` instead | Seeks with S3's `start-after` at the known file's key, as Go does from 5c25a82: one LIST request per 1,000 files after it, whatever the level holds below it ([decisions/D430.md](decisions/D430.md)) |
 | A level has more than 128 files waiting to be merged | Merges them all in one pass with every file open at once, however many there are | Merges 128 in a pass, so a longer backlog becomes several files in the level above. A window of up to 128 files is still one file, as in Go ([decisions/D295.md](decisions/D295.md)) |
 | The WAL file grew large in a burst that stayed under the TRUNCATE threshold | The file keeps its largest size on disk | The file is cut back to 64 MiB once a checkpoint has copied all of it into the database and the replicator's own write restarts it: its connection sets `journal_size_limit` |
-| Files are deleted from the bucket, or it is rolled back | Does not notice. Restores fail until the next snapshot | The same, and reports `remote_regressed` |
+| Files are deleted from the bucket, or it is rolled back | Does not notice. Restores fail until the next snapshot | The same, and reports it: `remote_regressed` when the newest file went backwards, `replica_hole` when a file below it is gone ([decisions/D423.md](decisions/D423.md)) |
 | The WAL is damaged below the last commit | Reads it as the end of the WAL | Reports `wal_corrupt` and replicates nothing past the damage |
 | A writer stopped mid-commit left frames in the WAL | Before v0.5.19, can replicate them. v0.5.19 and later does not (bcd69ae) | Never reads past the last commit |
 | A failure that persists | A log line | A named degraded state in `health()`, `/healthz` and `/metrics` |
@@ -97,7 +98,7 @@ The replicator saves each batch of changes in its working folder (the folder whe
 
 - Storage other than S3 and a local directory.
 - The VFS read replica (Go's VFS reads a replica written here).
-- The control socket and the commands that use it (`status`, `sync`, `list`, `info`), `reset`, `restore -f` (follow mode), and the Windows service commands ([#177](https://github.com/emschwartz/litestream-rs/issues/177)). `databases`, `ltx` and `wal` are built.
+- The control socket and the commands that use it (`status`, `sync`, `list`, `info`; [#434](https://github.com/emschwartz/litestream-rs/issues/434)), `restore -f` (follow mode, [#435](https://github.com/emschwartz/litestream-rs/issues/435)), `reset`, and the Windows service commands. `databases`, `ltx` and `wal` are built.
 - Settings for features that are not built, each refused at load: server-side encryption, storage classes, age encryption, heartbeats, `watch` on a directory, `auto-recover`, the MCP server, and a CA file of the replica's own, `ca-file` (Go v0.5.19 and later) ([config-keys.md](config-keys.md)). To trust a private CA, add it to the system's certificate store, or on Linux point `SSL_CERT_FILE` or `SSL_CERT_DIR` at certificates that include it: either variable replaces the system's roots, so it must hold the public CAs too ([#595](https://github.com/emschwartz/litestream-rs/issues/595)).
 - S3 credentials from an assumed role, IAM Identity Center or a login session ([#176](https://github.com/emschwartz/litestream-rs/issues/176)).
 - `/debug/pprof`, and the `/metrics` series the engine cannot count.
@@ -105,8 +106,7 @@ The replicator saves each batch of changes in its working folder (the folder whe
 
 ## litestream-rs has it, Go does not
 
-- `snapshot-read-limit` (`litestream-rs` section, off by default): a byte rate a second on every whole-database read, so a copy of a large database beside an in-process application does not slow it down for the copy's whole length ([decisions/D311.md](decisions/D311.md), [running.md](running.md)). Go has no such setting; as a separate process it can be put in a cgroup, which an in-process replicator cannot. The price is a longer copy and a WAL that grows for its length.
-
+- `snapshot-read-limit` (`litestream-rs` section, off by default): a byte rate a second on every whole-database read, so a copy of a large database beside an in-process application does not slow it down for the copy's whole length ([decisions/D311.md](decisions/D311.md), [running.md](running.md#pacing-whole-database-reads)). Go has no such setting; as a separate process it can be put in a cgroup, which an in-process replicator cannot. The price is a longer copy and a WAL that grows for its length.
 - Holding the application back when replication cannot continue ([decisions/D177.md](decisions/D177.md)). Under Go the application always runs. Here the `if-replication-stops` setting decides, with three values:
   - `report`: the application is never held back. Health and metrics report the problem. This is what Go does.
   - `hold-start`, the default: the application is not started if the replicator stops at startup or S3 refuses it there, for example over wrong credentials. Once the application is running, a problem is only reported.

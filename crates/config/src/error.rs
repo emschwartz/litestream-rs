@@ -173,7 +173,7 @@ pub enum ProblemKind {
         kind: io::ErrorKind,
     },
     /// The file is larger than any config needs to be.
-    #[error("config file is {bytes} bytes, more than the {limit} read")]
+    #[error("config file is {bytes} bytes, over the limit of {limit}")]
     TooLarge {
         /// Its size.
         bytes: u64,
