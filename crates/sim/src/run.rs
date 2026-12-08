@@ -1651,11 +1651,16 @@ impl Runner {
         let reach = &mut self.report.reach;
         reach.bump(format!("event.{}", variant(event)));
         match event {
-            Event::Retrying { fault, .. } => {
+            Event::Retrying { fault, waits, .. } => {
                 reach.bump(format!("retrying.{}", variant(&FaultKind::from(fault))));
+                // Counted by the task that waits, for the health judge (`run/hold.rs`).
+                if let lsr_core::Waits::Task(task) = waits {
+                    reach.bump(format!("failed.task.{task:?}"));
+                }
             }
-            Event::Degraded { cause, .. } => {
+            Event::Degraded { cause, task, .. } => {
                 reach.bump(format!("degraded.{}", variant(cause)));
+                reach.bump(format!("failed.task.{task:?}"));
                 if persistent_reports_loss(*cause) {
                     self.w.history.signal();
                 }

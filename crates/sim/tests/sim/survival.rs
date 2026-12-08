@@ -291,6 +291,128 @@ fn retries_of_another_fault_do_not_count_against_a_hold() {
     assert_eq!(report.reach.get("hold.hang.Upload.judged"), 2);
 }
 
+/// A halt is owed a report by one task's failures, never by retries spread over tasks: here an
+/// upload hang fails the upload task 7 times in its 42 ticks (one short of its stall) and a
+/// maintenance job's upload once, and a wait a maintenance level keeps never stalls. No task
+/// failed 8 times in a row, so health owes nothing; counting the hold's retries over every task
+/// (8) took that for a silent halt (`HealthBlind`, shrunk from swarm seed 0x40039832a695d013).
+#[test]
+fn a_hold_s_retries_on_two_tasks_do_not_add_up_to_a_stall() {
+    use lsr_core::StoreOp;
+    use lsr_sim::generate::{AppAt, AppOp};
+    use lsr_sim::sqlite::CrashKind;
+
+    let ops = [
+        Op::Spill,
+        Op::OtherConnectionCommit { pages: 4 },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 0,
+        },
+        Op::OtherConnectionCommit { pages: 2 },
+        Op::Crash(CrashKind::Process),
+        Op::Vacuum { page_size: None },
+        Op::Shutdown,
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 0,
+        },
+        Op::OtherConnectionCommit { pages: 3 },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 5,
+        },
+        Op::Tick,
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 4,
+        },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 6,
+        },
+        Op::CommitInTick { pages: 0 },
+        Op::OtherConnectionCommit { pages: 2 },
+        Op::OtherProcessReader { begin: true },
+        Op::Vacuum { page_size: None },
+        Op::CommitInTick { pages: 0 },
+        Op::Shutdown,
+        Op::Shutdown,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 2,
+                grow: false,
+            },
+        },
+        Op::Hold {
+            hold: Hold::LyingDisk,
+            ticks: 4,
+        },
+        Op::Shutdown,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Spill { pages: 1 },
+        },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 1,
+        },
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 4,
+        },
+        Op::Vacuum { page_size: None },
+        Op::Crash(CrashKind::Process),
+        Op::Hold {
+            hold: Hold::StoreDown(StoreOp::Delete),
+            ticks: 10,
+        },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 5,
+        },
+        Op::Tick,
+        Op::Hold {
+            hold: Hold::Hang(StoreOp::Upload),
+            ticks: 42,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        lying_wal_sync: true,
+        staging_fs: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        latency_tail: true,
+        after_restart: lsr_sim::AfterRestart::Busy,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        truncate_pages: std::num::NonZeroU32::new(8),
+        slice_bytes: std::num::NonZeroU64::new(256),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![4003, 20015, 60045], 120090, 141544, None, 2350)
+                .expect("a drawn ladder"),
+        ),
+        restore_polls: 3,
+        ..Opts::default()
+    };
+
+    let report = match run_ops(Seed::new(0x4003_9832_a695_d013), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert_eq!(report.reach.get("hold.hang.Upload.halted"), 0);
+    assert_eq!(report.reach.get("hold.hang.Upload.judged"), 2);
+}
+
 #[test]
 fn readers_holding_the_wal_leave_the_replica_restorable_while_they_hold() {
     let report = held(Hold::ReadersHeld);
