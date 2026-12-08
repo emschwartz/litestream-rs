@@ -117,7 +117,9 @@ pub(super) struct Progress {
 
 /// Whether a drain has finished: everything committed is staged and everything staged is on
 /// the replica. A bridge's cap is owed before the end: a reader that checks the replica's newest
-/// position by a one-id file finds one (`Step::Cap`).
+/// position by a one-id file finds one (`Step::Cap`). A failed staging write that may have left
+/// a file is unfinished work too: the report counts it (`report`), and a bridge that holds nothing
+/// new leaves the WAL where it was, so only the stage says it is owed.
 pub(super) const fn finished(progress: Progress) -> bool {
     let Progress {
         wal_synced,
@@ -125,9 +127,13 @@ pub(super) const fn finished(progress: Progress) -> bool {
         cap_due,
         more_wal,
         uploads_idle,
-        stage: _,
+        stage,
     } = progress;
-    wal_synced && !snapshot_pending && !cap_due && !more_wal && uploads_idle
+    let staged = match stage {
+        Stage::Settled => true,
+        Stage::MayHaveLanded => false,
+    };
+    wal_synced && !snapshot_pending && !cap_due && !more_wal && uploads_idle && staged
 }
 
 /// What is not on the replica.

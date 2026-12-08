@@ -22,6 +22,7 @@ mod drain_backlog;
 mod drain_foreign;
 #[cfg(test)]
 mod drain_report;
+mod drain_staged;
 #[cfg(test)]
 mod dropped_created_at;
 #[cfg(test)]

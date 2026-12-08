@@ -1967,11 +1967,14 @@ impl Actor {
         // Without one of these a step has only new commits to stage, and those wait out the
         // sync interval: every tick that follows another at once (a file to upload, a
         // compaction) would else stage the commits made since the last as a file of their own.
+        // A drain steps again over a failed step: it does not finish while one stands
+        // (`drain::finished`), and a step with nothing new is what clears it.
         let forced = wants_proof
             || self.pending().is_some()
             || self.more_wal()
             || self.cap_due()
-            || self.bridge_due();
+            || self.bridge_due()
+            || (!self.running() && self.stage() == drain::Stage::MayHaveLanded);
         if !forced {
             if !self.wal_moved(committed) {
                 return None;
