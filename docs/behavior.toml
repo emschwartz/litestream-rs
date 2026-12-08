@@ -1064,8 +1064,8 @@ response = "**Refused by the bucket.** Level-0 uploads are create-only (`If-None
 signal = "`other_writer`"
 at_risk = "None of this engine's files is replaced. The stopped engine's commits after the stop are unreplicated. A writer whose puts are unconditional (Go, GO-9) can still replace a file; the engine stops when a listing shows it at another length (UP-24)"
 recovery = "Operator"
-detected_by = "core::`failover_with_the_old_host_alive_never_publishes_one_id_twice`"
-notes = "The test drives two hosts on one replica, each committing, and asserts that no id is published by both and that one host stops for another writer"
+detected_by = "core::`failover_with_the_old_host_alive_never_publishes_one_id_twice`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`"
+notes = "The first test drives two hosts on one replica, each committing, and asserts that no id is published by both and that one host stops for another writer. The second has the old host put first after level-0 retention emptied the keys below the new host's newest file: the bucket refuses its put at that file's key, and it stops"
 
 [[row]]
 table = "Upload"
@@ -1098,7 +1098,7 @@ response = "**stop**, `OtherWriter` (default). A restart stops again while the o
 signal = "`other_writer`; `/healthz` 503"
 at_risk = "Everything committed after the stop is unreplicated until an operator acts"
 recovery = "Operator"
-detected_by = "core::`a_running_engine_stops_when_another_writer_took_its_next_id`, core::`a_divergence_from_a_replaced_staged_file_is_not_another_writer`; plant::`divergence-snapshots-above-another-writer`"
+detected_by = "core::`a_running_engine_stops_when_another_writer_took_its_next_id`, core::`a_divergence_from_a_replaced_staged_file_is_not_another_writer`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_lists_first_stops`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`; plant::`divergence-snapshots-above-another-writer`"
 notes = "Before, the divergence snapshotted above the other writer's file, which interleaves the two histories. A boot's divergence stays recovery's (BOOT-13): it cannot tell an earlier run's upload from another writer's"
 
 [[row]]
@@ -1253,8 +1253,9 @@ response = "One delete job of at most 1000 keys, self-checked (G5)"
 signal = "Event `Deleted(n)`"
 at_risk = "The deleted history, by intent"
 recovery = "n/a"
-detected_by = "core::`the_planner_keeps_its_promises_over_any_write_history`, core::`a_rule_that_breaks_the_newest_restore_is_caught_by_the_self_check`, core::`a_level_below_the_floor_keeps_what_the_next_level_has_not_merged`, sim::`switching_retention_on_in_a_running_engine_resumes_deletes`; oracle::`RetentionTooEager`; plant::`retention-outruns-the-next-level`"
+detected_by = "core::`the_planner_keeps_its_promises_over_any_write_history`, core::`a_rule_that_breaks_the_newest_restore_is_caught_by_the_self_check`, core::`a_level_below_the_floor_keeps_what_the_next_level_has_not_merged`, sim::`switching_retention_on_in_a_running_engine_resumes_deletes`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_lists_first_stops`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`; oracle::`RetentionTooEager`; plant::`retention-outruns-the-next-level`, plant::`retention-deletes-the-newest-level-zero-file`"
 recovered_by = "sim::`switching_retention_on_in_a_running_engine_resumes_deletes`"
+notes = "The level's newest level-0 file is what keeps a cut-off old host fenced in a failover (WORLD-5): create-only puts are refused only at a key that still holds a file. Two rules keep it, and in the `fence_after_retention` scenario either alone suffices: the scan stops short of the last file, and the age anchor never passes the replica's newest created-at time, which a quiet writer does not move. The plant removes both; removing only the first leaves the tests green"
 
 [[row]]
 table = "Maintenance and retention"
@@ -2373,8 +2374,8 @@ response = "When both hosts are litestream-rs on a store with conditional writes
 signal = "`other_writer` on one side"
 at_risk = "None of this engine's files is replaced, and the stopped host's commits after the stop are unreplicated. With Go on either side, or a store without conditional writes, nothing is refused: one transaction can end with two contents, and a restore can return the wrong one without an error (GO-9, UP-18)"
 recovery = "Operator: fence the old host before starting the new one"
-detected_by = "core::`failover_with_the_old_host_alive_never_publishes_one_id_twice`"
-notes = "The test drives the old host and the new host on one replica and asserts that no id is published twice and that one host stops."
+detected_by = "core::`failover_with_the_old_host_alive_never_publishes_one_id_twice`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_lists_first_stops`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`; plant::`retention-deletes-the-newest-level-zero-file`"
+notes = "The first test drives the old host and the new host on one replica and asserts that no id is published twice and that one host stops. The `fence_after_retention` tests cut the old host off with a staged backlog longer than the new host then writes, let the new host's level-0 retention run past its window, and bring the old host back, once listing before it puts and once putting first. The fence is the new host's newest level-0 file, which retention keeps (MAINT-7): the old host stops with `OtherWriter` either way, the new host's next upload is accepted, and the replica restores the new host's database page for page, every past point that plans restoring one of its states. Putting first, the old host's puts into the keys retention emptied are accepted (the new host's snapshot took the bridge key 5-6, another key); those files hold its own backlog under ids the new host's level 1 holds, no restore takes them, and the new host's next retention pass deletes them. No R: these are core tests (section 7.1)."
 
 [[row]]
 table = "Circumstances the code does not distinguish"
