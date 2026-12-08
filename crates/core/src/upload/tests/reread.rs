@@ -118,6 +118,37 @@ fn a_second_read_that_fails_is_the_staging_directorys_fault() {
     }
 }
 
+/// A commit whose second read the staging directory failed published nothing: the replica
+/// cannot hold that put, so the engine's own reach does not grow, and a drop of the staged file
+/// later vouches for no id of it. Counted, its record would vouch for another writer's file at
+/// that id, which the next listing then confirms as the engine's own.
+#[test]
+fn a_commit_that_failed_before_publishing_reaches_nothing() {
+    let (staging, witnesses, bytes) = probed();
+    staging.log().fail_held_read = Some((chunks(&bytes) + 1, refused_read()));
+    let remote = Rereads::reading_at(When::Commit);
+    let stores = (&Staging(&staging), &Replica(&remote));
+    let mut reach = ReplicaReach::at(UploadState::At(None));
+    let mut in_flight = InFlight::default();
+    let mut ended = None;
+    for _ in 0..1000 {
+        let mut budget = SLICE.get();
+        let with = (&witnesses, WriteMode::New);
+        let flight = (&mut in_flight, &mut budget);
+        match block_on(upload_step(&mut reach, stores, Some(txid(1)), with, flight)) {
+            Ok(None) => {}
+            done => {
+                ended = Some(done);
+                break;
+            }
+        }
+    }
+    let failed = failure(ended.unwrap().map(Option::unwrap));
+    assert_eq!(failed.state, UploadState::At(None));
+    assert!(files(&remote.inner).is_empty());
+    assert_eq!(reach.own_reach(), None);
+}
+
 /// The store reports the first failure in part order. When that is its own (an earlier
 /// part's request), a second read that also gave nothing does not make it staging's: the
 /// commit's outcome is unknown, as any failed commit's is, and a listing settles it.

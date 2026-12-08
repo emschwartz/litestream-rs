@@ -970,8 +970,14 @@ async fn put_step<L: Role, S: Role>(
             return Ok(None);
         }
         Ok(Reached::End) => {
-            reach.asked(token.key());
-            sending.commit::<L, S>().await
+            let committed = sending.commit::<L, S>().await;
+            // A commit refused before it published nothing does not reach the replica, and a
+            // drop's record must not vouch for its id. Any other answer may stand beside a
+            // published object (a rejection can come after the object went up).
+            if !matches!(committed, Err(PutError::Before(_))) {
+                reach.asked(token.key());
+            }
+            committed
         }
         Err(err) => {
             abort(sending.open.take()).await;
