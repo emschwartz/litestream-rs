@@ -246,8 +246,9 @@ fn check_tx(cursor: &FrameCursor, tx: &CommittedTx) {
 fn scan(reader: &mut WalReader<Probe>, from: FrameCursor, limit: ScanLimit, steps: u32) -> Scan {
     let mut txs = Vec::new();
     let mut cursor = from;
+    let mut run = reader.tx_run();
     for _ in 0..steps {
-        match reader.next_tx(&cursor, limit) {
+        match run.next_tx(&cursor, limit) {
             Ok(TxOutcome::Tx(tx)) => {
                 check_tx(&cursor, &tx);
                 cursor = *tx.end();
