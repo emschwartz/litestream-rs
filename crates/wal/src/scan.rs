@@ -159,9 +159,6 @@ struct Ahead {
     buf: Vec<u8>,
     /// Where `buf` starts in the file.
     start: u64,
-    /// Frames the next read fetches: one, doubling to the window, so a one-frame
-    /// transaction reads what it always did.
-    want: usize,
     frame: usize,
     used: usize,
     whole: usize,
@@ -175,7 +172,6 @@ impl Ahead {
         Self {
             buf: Vec::new(),
             start: 0,
-            want: 1,
             frame,
             used: 0,
             whole: 0,
@@ -252,8 +248,13 @@ impl PageWindow {
     }
 }
 
+/// Bytes in one frame, as a length.
+fn frame_bytes(page_size: PageSize) -> usize {
+    usize_from(u32::try_from(frame_len(page_size)).unwrap_or(0))
+}
+
 fn frame_buf(page_size: PageSize) -> Vec<u8> {
-    vec![0; usize_from(u32::try_from(frame_len(page_size)).unwrap_or(0))]
+    vec![0; frame_bytes(page_size)]
 }
 
 /// Fills `buf` from `at`; `false` when the file ends first, so the caller reports a
@@ -529,7 +530,7 @@ impl<R: Read + Seek> WalReader<R> {
         cursor: &FrameCursor,
         limit: ScanLimit,
     ) -> Result<TxOutcome, WalError> {
-        let mut ahead = Ahead::new(self.stride());
+        let mut ahead = Ahead::new(frame_bytes(self.header.page_size()));
         self.next_tx_via(&mut ahead, 1, cursor, limit)
     }
 
@@ -546,13 +547,9 @@ impl<R: Read + Seek> WalReader<R> {
     #[must_use]
     pub fn tx_run(&mut self) -> TxRun<'_, R> {
         TxRun {
-            ahead: Ahead::new(self.stride()),
+            ahead: Ahead::new(frame_bytes(self.header.page_size())),
             wal: self,
         }
-    }
-
-    fn stride(&self) -> usize {
-        usize_from(u32::try_from(frame_len(self.header.page_size())).unwrap_or(0))
     }
 
     fn next_tx_via(
@@ -565,7 +562,7 @@ impl<R: Read + Seek> WalReader<R> {
         self.check_cursor(cursor, limit)?;
         let page_size = self.header.page_size();
         if ahead.position() != cursor.next.get() {
-            *ahead = Ahead::new(self.stride());
+            *ahead = Ahead::new(frame_bytes(page_size));
         }
         let mut at = *cursor;
         let mut frames = Vec::new();
@@ -587,9 +584,8 @@ impl<R: Read + Seek> WalReader<R> {
                     }
                     ScanLimit::FirstInvalidFrame => u32::MAX,
                 };
-                let frames = ahead.want.min(usize_from(left)).max(1);
+                let frames = most.min(usize_from(left)).max(1);
                 ahead.fill(&mut self.reader, at.next.get(), frames)?;
-                ahead.want = ahead.want.saturating_mul(2).min(most);
             }
             let buf = match ahead.take() {
                 Ok(buf) => buf,
@@ -752,8 +748,7 @@ impl<R: Read + Seek> WalReader<R> {
         } else {
             1
         };
-        let stride = usize_from(u32::try_from(frame_len(self.header.page_size())).unwrap_or(0));
-        let span = stride
+        let span = frame_bytes(self.header.page_size())
             .saturating_mul(win.run.saturating_sub(1))
             .saturating_add(out.len());
         win.buf.resize(span, 0);

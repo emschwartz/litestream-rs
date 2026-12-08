@@ -71,19 +71,19 @@ fn costs(frames: u32) -> ((u32, u32), (u32, u32)) {
     (scan, (reads.get() - r1, seeks.get() - s1))
 }
 
-/// A hundred contiguous frames cost ten windows in each pass (1, 2, 4 and 8 frames while
-/// the run proves itself, then 15 a time, which is 64 KiB of 4120-byte frames), where
-/// each pass read and sought once per frame before (100 and 100, twice).
+/// A hundred contiguous frames cost seven windows in the scan (15 frames a time, which is 64 KiB
+/// of 4120-byte frames) and ten in the page reads (1, 2, 4 and 8 frames while the run proves
+/// itself, then 15), where each pass read and sought once per frame before (100 and 100).
 #[test]
 fn contiguous_frames_cost_one_read_and_seek_per_window_in_each_pass() {
     let (scan, pages) = costs(100);
-    assert_eq!(scan, (10, 10), "the scan");
+    assert_eq!(scan, (7, 7), "the scan");
     // The last page window asks for more frames than the file holds, so its read is
     // followed by one that finds the end.
     assert_eq!(pages, (11, 10), "the page reads");
 }
 
-/// A hundred one-frame transactions scanned one call each cost the same ten windows as
+/// A hundred one-frame transactions scanned one call each cost the same seven windows as
 /// one long one: what a call reads ahead serves the calls after it.
 #[test]
 fn small_transactions_share_the_window_read_ahead_by_the_call_before() {
@@ -112,7 +112,7 @@ fn small_transactions_share_the_window_read_ahead_by_the_call_before() {
         };
         cursor = *tx.end();
     }
-    assert_eq!((reads.get() - r0, seeks.get() - s0), (10, 10));
+    assert_eq!((reads.get() - r0, seeks.get() - s0), (7, 7));
 
     // A plain reader keeps nothing between calls: one read and one seek per frame.
     let (r1, s1) = (reads.get(), seeks.get());
