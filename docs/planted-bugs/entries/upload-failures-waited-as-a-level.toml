@@ -1,0 +1,13 @@
+# The engine files every upload failure under a maintenance level's wait: the upload task never
+# counts a failure toward its stall, the retry event names a level as its waiter, and a store
+# that refuses or hangs every upload halts replication with nothing reported. The health judge's
+# backstop, which owes a report for the hold's own retries whatever their labels, must catch it.
+name = "upload-failures-waited-as-a-level"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "a_halt_long_enough_to_stall_is_reported_degraded",
+    "gray::a_store_that_hangs_every_upload_is_reported_degraded",
+]
+unaided = 50

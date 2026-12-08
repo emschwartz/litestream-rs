@@ -202,6 +202,9 @@ fn explained(hold: Hold, err: &RestoreError) -> bool {
 #[derive(Default)]
 struct Owned {
     tasks: [u64; 5],
+    /// Ticks in which the hold's own fault failed a call and the engine announced a retry or
+    /// a degraded task, whoever the event says waits.
+    held: u64,
     unattributed: u64,
 }
 
@@ -267,6 +270,9 @@ impl Runner {
         self.tick()?;
         match (hits, self.held_hits(placed)) {
             (Some(before), Some(after)) if after > before => {
+                if self.retries_announced() > retries {
+                    owned.held = owned.held.saturating_add(1);
+                }
                 for (count, (was, now)) in owned
                     .tasks
                     .iter_mut()
@@ -288,8 +294,9 @@ impl Runner {
     /// app committed, through enough retries it owns ([`Self::held_tick`]), some task must
     /// report a degraded state. A task stalls at its [`lsr_core::STALLED_AFTER`]th failure in a
     /// row, so with retries attributed to tasks the report is owed once one task owns that many
-    /// (`docs/decisions/D441.md`); a hold no fault layer holds counts every retry, and twice
-    /// the threshold covers retries spread over two tasks.
+    /// (`docs/decisions/D441.md`), or, whatever the labels say, once twice that many ticks
+    /// retried a failure of the hold's own fault. A hold no fault layer holds counts every
+    /// retry, and twice the threshold covers retries spread over two tasks.
     fn health_tells(
         &mut self,
         hold: Hold,
@@ -299,8 +306,13 @@ impl Runner {
         let now = Progress::of(self);
         let stall = u64::from(lsr_core::STALLED_AFTER.get());
         let most = owned.tasks.iter().copied().max().unwrap_or(0);
-        let (retries, owed) = if most > 0 {
-            (most, most >= stall)
+        let (retries, owed) = if most >= stall {
+            (most, true)
+        } else if owned.held > 0 {
+            // The backstop: the labels come from the engine's own record of who waits, so a
+            // failure it files under the wrong waiter would hide from the count above. Twice
+            // the threshold of the hold's retries, whatever their labels, owe a report too.
+            (owned.held, owned.held >= stall.saturating_mul(2))
         } else {
             (
                 owned.unattributed,

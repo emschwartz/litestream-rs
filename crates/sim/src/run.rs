@@ -1654,8 +1654,10 @@ impl Runner {
             Event::Retrying { fault, waits, .. } => {
                 reach.bump(format!("retrying.{}", variant(&FaultKind::from(fault))));
                 // Counted by the task that waits, for the health judge (`run/hold.rs`).
-                if let lsr_core::Waits::Task(task) = waits {
-                    reach.bump(format!("failed.task.{task:?}"));
+                match waits {
+                    lsr_core::Waits::Task(task) => reach.bump(format!("failed.task.{task:?}")),
+                    lsr_core::Waits::Level => reach.bump("retrying.level"),
+                    lsr_core::Waits::AtOnce(_) => {}
                 }
             }
             Event::Degraded { cause, task, .. } => {

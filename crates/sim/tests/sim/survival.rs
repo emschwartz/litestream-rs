@@ -409,6 +409,14 @@ fn a_hold_s_retries_on_two_tasks_do_not_add_up_to_a_stall() {
         Ok(report) => report,
         Err(failure) => panic!("{failure}"),
     };
+    // The shape this pins: the upload task one failure short of its stall, and one failure a
+    // maintenance level waits out.
+    assert_eq!(
+        report.reach.get("failed.task.Upload"),
+        7,
+        "the upload task's failures"
+    );
+    assert_eq!(report.reach.get("retrying.level"), 1, "the level's retries");
     assert_eq!(report.reach.get("hold.hang.Upload.halted"), 0);
     assert_eq!(report.reach.get("hold.hang.Upload.judged"), 2);
 }
