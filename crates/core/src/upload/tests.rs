@@ -1806,9 +1806,9 @@ fn a_rejected_write_over_an_object_that_was_there_deletes_nothing() {
 }
 
 /// The same after a refused upload: the bucket refuses the create-only commit, the key holds
-/// another verifying object, and the staged copy's own verification read (its fourth read from
-/// its start: the upload and the header of each compare of the ends come first) comes back torn. One read never condemns a file, and it
-/// never confirms the replica's object either: the step fails on the staged copy
+/// another verifying object, and the staged copy's own verification read (its second read of
+/// the whole object: the upload's read comes first) comes back torn. One read never condemns a
+/// file, and it never confirms the replica's object either: the step fails on the staged copy
 /// (`StagedLost`) and the other object is not taken for this engine's.
 #[test]
 fn one_torn_read_after_a_refusal_confirms_no_other_object() {
@@ -1817,8 +1817,9 @@ fn one_torn_read_after_a_refusal_confirms_no_other_object() {
     let theirs = encode_pages(1, 200);
     put_bytes(&remote, key(1), &theirs);
     let witnesses = Witnesses::trust_all(&staging);
-    // The first read of the whole staged copy is the one torn.
-    staging.log().flip_read = Some((key(1), 0));
+    // The upload's own read of the staged copy is its first read of the whole object; the
+    // second, its verification after the refusal, is the one torn.
+    staging.log().flip_read = Some((key(1), 1));
     let failed = next_with(UploadState::At(None), &staging, &remote, 1, &witnesses)
         .expect_err("a torn staged read confirmed the replica's object");
     assert_eq!(failed.fault, Fault::StagedLost);
