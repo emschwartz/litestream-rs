@@ -1,7 +1,7 @@
 //! How many reads and seeks a scan and a page read cost: one pair per window of
 //! contiguous frames, not one per frame.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::rc::Rc;
 
@@ -117,4 +117,134 @@ fn a_one_frame_transaction_costs_one_read_and_seek_per_pass() {
     let (scan, pages) = costs(1);
     assert_eq!(scan, (1, 1), "the scan");
     assert_eq!(pages, (1, 1), "the page reads");
+}
+
+/// A file the test can change between two calls of a reader that holds it.
+struct Changing {
+    bytes: Rc<RefCell<Vec<u8>>>,
+    at: u64,
+}
+
+impl Read for Changing {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.bytes.borrow();
+        let from = usize::try_from(self.at).unwrap().min(bytes.len());
+        let n = buf.len().min(bytes.len() - from);
+        buf[..n].copy_from_slice(&bytes[from..from + n]);
+        self.at += u64::try_from(n).unwrap();
+        Ok(n)
+    }
+}
+
+impl Seek for Changing {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let SeekFrom::Start(at) = pos else {
+            panic!("the scan only seeks from the start");
+        };
+        self.at = at;
+        Ok(at)
+    }
+}
+
+fn end_of(frames: u32) -> ScanLimit {
+    let salts = Salts {
+        salt1: SALTS.0,
+        salt2: SALTS.1,
+    };
+    ScanLimit::Committed(CommittedEnd::new(frames, salts, size(PS)))
+}
+
+/// Scans `calls` transactions with a plain reader, replaces the file with `after`, and
+/// returns what the reader's next call answers and what a fresh reader on the new file
+/// answers from the same cursor. They must be the same: the reader keeps no frame
+/// between calls.
+fn after_a_change(before: &[u8], after: &[u8], calls: usize, limit: ScanLimit) -> (String, String) {
+    let file = Rc::new(RefCell::new(before.to_vec()));
+    let mut reader = WalReader::open(Changing {
+        bytes: Rc::clone(&file),
+        at: 0,
+    })
+    .unwrap();
+    let mut cursor = reader.cursor_at_start();
+    for _ in 0..calls {
+        let TxOutcome::Tx(tx) = reader.next_tx(&cursor, limit).unwrap() else {
+            panic!("a transaction is committed");
+        };
+        cursor = *tx.end();
+    }
+    *file.borrow_mut() = after.to_vec();
+    let same = format!("{:?}", reader.next_tx(&cursor, limit));
+    let fresh = format!(
+        "{:?}",
+        WalReader::open(Cursor::new(after.to_vec()))
+            .unwrap()
+            .next_tx(&cursor, limit)
+    );
+    (same, fresh)
+}
+
+fn three_one_frame_txs() -> Wal {
+    let mut wal = Wal::new(PS, false, SALTS);
+    for pgno in 1..=3 {
+        wal.tx(&[pgno], pgno, 0);
+    }
+    wal
+}
+
+#[test]
+fn a_file_cut_to_two_frames_ends_a_scan_without_a_limit() {
+    let wal = three_one_frame_txs();
+    let cut = &wal.bytes[..wal.bytes.len() - wal.frame_len()];
+    let (same, fresh) = after_a_change(&wal.bytes, cut, 2, ScanLimit::FirstInvalidFrame);
+    assert_eq!(same, fresh);
+    assert!(same.contains("End"), "{same}");
+}
+
+#[test]
+fn a_file_cut_below_the_committed_end_is_an_error() {
+    let wal = three_one_frame_txs();
+    let cut = &wal.bytes[..wal.bytes.len() - wal.frame_len()];
+    let (same, fresh) = after_a_change(&wal.bytes, cut, 2, end_of(3));
+    assert_eq!(same, fresh);
+    assert!(same.contains("TruncatedBelowCommitted"), "{same}");
+}
+
+#[test]
+fn uncommitted_frames_replaced_by_a_commit_are_seen() {
+    let mut crashed = Wal::new(PS, false, SALTS);
+    crashed.tx(&[1], 1, 0);
+    crashed.tx(&[2], 2, 0);
+    crashed.frame(3, 0, 5);
+    let mut later = Wal::new(PS, false, SALTS);
+    later.tx(&[1], 1, 0);
+    later.tx(&[2], 2, 0);
+    later.frame(9, 3, 7);
+    let (same, fresh) = after_a_change(
+        &crashed.bytes,
+        &later.bytes,
+        2,
+        ScanLimit::FirstInvalidFrame,
+    );
+    assert_eq!(same, fresh);
+    assert!(same.contains("Tx"), "{same}");
+}
+
+/// Every cut of a six-frame WAL, at a frame or inside one, after every number of calls and
+/// under both limits, answers as a reader opened on the cut file does.
+#[test]
+fn a_plain_reader_answers_as_a_fresh_one_after_any_cut() {
+    let mut wal = Wal::new(PS, false, SALTS);
+    for pgno in 1..=6 {
+        wal.tx(&[pgno], pgno, 0);
+    }
+    let whole = wal.bytes.len();
+    let step = wal.frame_len();
+    for cut in (whole - 6 * step..=whole).step_by(step / 2) {
+        for calls in 0..5 {
+            for limit in [ScanLimit::FirstInvalidFrame, end_of(6)] {
+                let (same, fresh) = after_a_change(&wal.bytes, &wal.bytes[..cut], calls, limit);
+                assert_eq!(same, fresh, "cut {cut}, {calls} calls");
+            }
+        }
+    }
 }
