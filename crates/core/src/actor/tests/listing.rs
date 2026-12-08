@@ -241,13 +241,15 @@ fn long_history(files: u64, maintenance: Maintenance) -> (Rig, Actor, i64) {
 }
 
 /// LIST requests and listed entries an hour of a steady writer may cost over a long history.
-/// Measured: 610 requests and 161,000 entries at 2,900 level-1 files, 679 and 230,000 at
-/// 20,000 (issue 324). A pass lists only what its decision reads; a retention
+/// Measured: 266 requests and 73,000 entries at 2,900 level-1 files, 337 and 141,000 at
+/// 20,000 (issue 324; 386 and 108,000 at 2,900 before the pass after this engine's own compaction
+/// stopped listing to learn that its window was closed, `docs/decisions/D456.md`). A pass lists
+/// only what its decision reads; a retention
 /// check lists level 0, a level-1 tail and level 9 fresh (a delete is never decided from a
 /// carried listing, which costs about 95 requests an hour); whole listings stay to boot, faults
 /// and one every [`FULL_LISTING_INTERVAL`], about 30 requests each at 20,000 files.
-const REQUESTS_PER_HOUR: u32 = 700;
-const ENTRIES_PER_HOUR: u64 = 250_000;
+const REQUESTS_PER_HOUR: u32 = 400;
+const ENTRIES_PER_HOUR: u64 = 170_000;
 
 /// How a writer behaves over the measured hour, and the replica around it.
 struct Hour {
