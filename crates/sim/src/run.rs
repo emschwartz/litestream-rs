@@ -116,7 +116,7 @@ const SYNC_CAP: u64 = 1 << 14;
 /// Frames at which the engine truncates.
 const TRUNCATE_PAGES: u32 = 32;
 /// Frames at which the engine runs a passive checkpoint.
-const PASSIVE_PAGES: u32 = 8;
+pub(crate) const PASSIVE_PAGES: u32 = 8;
 /// The first page size of every run.
 const FIRST_PAGE_SIZE: u32 = 512;
 /// The first database size of every run, in pages.
@@ -902,13 +902,14 @@ impl Runner {
 
     fn run_one(&mut self, plan: Option<CrashPlan>) -> TickEnd<Tick> {
         let (side, watch) = (self.w.sqlite.clone(), self.barrier.clone());
+        let staging = self.w.staging_recorder.clone();
         let mut wal = self
             .w
             .sqlite
             .source()
             .with_modified(self.w.modified())
             .on_committed_read(Box::new(move || {
-                watch.committed_read((side.wal_header_salts(), side.mx_frame()));
+                watch.committed_read((side.wal_header_salts(), side.mx_frame()), staging.counts());
             }));
         let mut db = self.w.sqlite.pages();
         let sqlite = self.w.sqlite.clone();

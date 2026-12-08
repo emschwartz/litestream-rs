@@ -171,10 +171,13 @@ fn the_most_one_barrier_copied_is_counted_not_the_sum() {
     );
 }
 
-/// Frames committed after the engine last read the committed end are what a barrier may copy
-/// past the bound: none for a commit before that read, all of a new generation since it.
+/// Frames committed after the engine's last fresh read of the committed end are what a barrier
+/// may copy past the bound: none for a commit before that read, all of a new generation since
+/// it, and none at all without a fresh read: no read, a read the tick's staging write came after,
+/// a read before the last barrier's release, a read in an earlier tick, or one by a process that
+/// has since died.
 #[test]
-fn what_the_engine_could_not_have_counted_is_the_wal_past_its_last_read() {
+fn what_the_engine_could_not_have_counted_is_the_wal_past_its_last_fresh_read() {
     let end = Rc::new(std::cell::Cell::new((Some((1, 2)), 10)));
     let now = Rc::clone(&end);
     let backfilled = Rc::new(std::cell::Cell::new(0));
@@ -193,20 +196,42 @@ fn what_the_engine_could_not_have_counted_is_the_wal_past_its_last_read() {
         },
     );
     // Each barrier copies 100 frames, so it is the worst of the tick and shows its allowance.
-    let unseen = |watching: &mut Watching<Copies>| {
+    let unseen = |watching: &mut Watching<Copies>, take: bool| {
         let barrier = watching.begin_barrier().unwrap();
         watching.checkpoint(CheckpointMode::Passive).unwrap_err();
         watching.end_barrier(barrier).unwrap();
-        watch.take().worst.unseen
+        if take { watch.take().worst.unseen } else { 0 }
     };
-    watch.committed_read(end.get());
-    assert_eq!(unseen(&mut watching), 0, "nothing since the read");
+    let fresh = RecorderCounts::default();
+    let read = |at| watch.committed_read(at, fresh);
+    read(end.get());
+    assert_eq!(unseen(&mut watching, true), 0, "nothing since the read");
+    read(end.get());
     end.set((Some((1, 2)), 17));
-    assert_eq!(unseen(&mut watching), 7, "a commit after the read");
-    watch.committed_read(end.get());
-    assert_eq!(unseen(&mut watching), 0, "a commit before the read");
+    assert_eq!(unseen(&mut watching, true), 7, "a commit after the read");
+    read(end.get());
+    assert_eq!(unseen(&mut watching, true), 0, "a commit before the read");
+    read(end.get());
     end.set((Some((2, 3)), 4));
-    assert_eq!(unseen(&mut watching), 4, "a new generation, whole");
+    assert_eq!(unseen(&mut watching, true), 4, "a new generation, whole");
+
+    end.set((Some((2, 3)), 30));
+    assert_eq!(unseen(&mut watching, true), 0, "no read at all");
+    watch.committed_read((Some((2, 3)), 4), RecorderCounts { writes: 1, ..fresh });
+    assert_eq!(unseen(&mut watching, true), 0, "staged after the read");
+    read((Some((2, 3)), 4));
+    unseen(&mut watching, false);
+    assert_eq!(unseen(&mut watching, true), 0, "read before a release");
+    read((Some((2, 3)), 4));
+    watch.take();
+    assert_eq!(unseen(&mut watching, true), 0, "read in an earlier tick");
+    read((Some((2, 3)), 4));
+    watch.process_died();
+    assert_eq!(
+        unseen(&mut watching, true),
+        0,
+        "read by a process that died"
+    );
 }
 
 #[test]

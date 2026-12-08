@@ -455,16 +455,14 @@ impl Runner {
             );
             within(Bound::BarrierWaitMicros, held.wait_micros, limit)?;
             // Each barrier's PASSIVE may copy twice the run's passive threshold, and never under
-            // 64 frames (docs/decisions/D307.md), plus the frames committed after the engine
-            // last read the committed end and before the barrier, which no backlog it counted
-            // could hold (docs/decisions/D353.md), as the model of SQLite recorded them; never
-            // the backlog of a snapshot that held checkpoints back. The bound is each
-            // barrier's, so the barrier that moved the read and copied nothing lends none of it
-            // to the PASSIVE's (docs/decisions/D447.md).
-            let per_barrier = u64::from(super::PASSIVE_PAGES)
-                .saturating_mul(2)
-                .max(64)
-                .saturating_add(held.worst.unseen);
+            // 64 frames (docs/decisions/D307.md), plus the frames committed after the engine's
+            // last read of the committed end and before the barrier, which no backlog it counted
+            // could hold (docs/decisions/D353.md), as the backend recorded them. Only a read
+            // since the tick's last staging write and the last barrier's release counts
+            // (`crate::barrier`); never the backlog of a snapshot that held checkpoints back.
+            // The bound is each barrier's, so the barrier that moved the read and copied nothing
+            // lends none of it to the PASSIVE's (docs/decisions/D447.md).
+            let per_barrier = crate::barrier::copy_bound().saturating_add(held.worst.unseen);
             within(Bound::BarrierCopiedFrames, held.worst.frames, per_barrier)?;
             // A tick runs at most one checkpoint, and a checkpoint takes at most two barriers:
             // one that moves the read past a backlog, and its PASSIVE's. More would be a backlog
@@ -474,8 +472,15 @@ impl Runner {
                 held.holds.saturating_add(u64::from(held.open)),
                 2,
             )?;
-            for _ in 0..held.copying {
-                self.report.reach.bump("barrier.copying");
+            // Judged against the bound alone, and excused only by what was committed unseen.
+            for (key, count) in [
+                ("barrier.copying", held.copying),
+                ("barrier.copy_judged", held.past_unseen),
+                ("barrier.copy_excused", held.excused),
+            ] {
+                for _ in 0..count {
+                    self.report.reach.bump(key);
+                }
             }
         }
         if done {

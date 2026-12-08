@@ -30,12 +30,14 @@ fn every_checkpoint_lets_the_application_write_again_within_its_tick() {
         "{:?}",
         report.reach
     );
-    // The copy check bites only on barriers that copied something.
+    // The copy check bites on barriers that copied more than was committed unseen; none here
+    // copies past the bound, so none is excused.
     assert!(
-        report.reach.get("barrier.copying") >= 4,
+        report.reach.get("barrier.copy_judged") >= 4,
         "{:?}",
         report.reach
     );
+    assert_eq!(report.reach.get("barrier.copy_excused"), 0);
 }
 /// Another reader holds checkpoints back while 80 frames are committed and synced, as a level-9
 /// snapshot holds its read for its whole upload, then lets go: the checkpoint after copies that
