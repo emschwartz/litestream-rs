@@ -199,15 +199,7 @@ impl Ahead {
     /// Reads up to `frames` frames from `at`; a short read means the file ended.
     fn fill<R: Read + Seek>(&mut self, reader: &mut R, at: u64, frames: usize) -> io::Result<()> {
         self.buf.resize(self.frame.saturating_mul(frames), 0);
-        // A frame past the one asked for may be unreadable: ask for the one alone, so
-        // only an error on a frame the scan needs is an error of the scan.
-        let found = match read_at(reader, at, &mut self.buf) {
-            Err(_) if frames > 1 => {
-                self.buf.truncate(self.frame);
-                read_at(reader, at, &mut self.buf)?
-            }
-            other => other?,
-        };
+        let found = read_at(reader, at, &mut self.buf)?;
         self.start = at;
         self.used = 0;
         self.whole = found.checked_div(self.frame).unwrap_or(0);
@@ -767,14 +759,7 @@ impl<R: Read + Seek> WalReader<R> {
         win.buf.resize(span, 0);
         win.start = at;
         win.filled = 0;
-        // Frames past the page asked for may be unreadable: ask for the page alone.
-        win.filled = match read_at(&mut self.reader, at, &mut win.buf) {
-            Err(_) if win.run > 1 => {
-                win.buf.truncate(out.len());
-                read_at(&mut self.reader, at, &mut win.buf)?
-            }
-            other => other?,
-        };
+        win.filled = read_at(&mut self.reader, at, &mut win.buf)?;
         Ok(win.copy_to(at, out))
     }
 
