@@ -2,10 +2,10 @@
 //! engine's to report when it next polls the upload, or is overtaken by a stop it reports
 //! instead (`docs/decisions/D340.md`).
 
-use lsr_sim::generate::{DenialCode, HttpFault, HttpShape, Op};
+use lsr_sim::generate::{AppAt, AppOp, DenialCode, HttpFault, HttpShape, Op};
 use lsr_sim::remote::Parts;
 use lsr_sim::run::run_ops;
-use lsr_sim::{Opts, Seed};
+use lsr_sim::{ClockLaw, Opts, Seed};
 
 /// The same refusal with no other writer: the engine polls the upload on a later tick and reports
 /// the refusal, and publishes no file over the refused part (`docs/decisions/D340.md`).
@@ -113,4 +113,58 @@ fn a_part_refused_for_an_upload_the_engine_ended_is_not_owed() {
         })
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A part of a level-0 upload is refused in a tick whose step was another task's: on a store
+/// without conditional writes, maintenance's snapshot met the refusal of its create-only commit
+/// and degraded, and the upload in flight was not polled. The refusal is owed at the upload's
+/// next poll, where the engine reports it, not in that tick (`docs/decisions/D457.md`).
+#[test]
+fn a_part_refused_in_another_tasks_step_is_reported_at_the_next_poll() {
+    let ops = [
+        Op::Shutdown,
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::CommitInTick { pages: 1 },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::HttpFault(HttpFault::Denied(
+            HttpShape::UploadPart,
+            DenialCode::AllAccessDisabled,
+        )),
+        Op::Tick,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only: true,
+        remote_parts: Parts::new(64, 3),
+        clock_law: ClockLaw::EachRead,
+        ..Opts::default()
+    };
+    let (mut failed, mut carried, mut reported) = (Vec::new(), 0, 0);
+    for n in 1..=64 {
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => {
+                carried += report.reach.get("http_fault.denial_in_flight.other_step");
+                reported += report.reach.get("http_fault.denial_reported_later");
+            }
+            Err(failure) => failed.push(format!("seed {n}: {failure}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // Which tick the part meets the fault in is the seed's draw: some must carry the refusal
+    // out of another task's step, and the engine must report what was carried.
+    assert!(carried > 0, "no seed refused a part in another task's step");
+    assert!(reported > 0, "no carried refusal was reported later");
 }

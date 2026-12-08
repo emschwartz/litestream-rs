@@ -271,19 +271,20 @@ impl Runner {
             return Ok(());
         }
         // A part's request is sent while the upload goes on: its refusal reaches the engine when
-        // the upload is next polled, which this tick, ending with the upload still sending, has
-        // not done. The refusal stays owed.
+        // the upload is next polled, which this tick has not done when it ended with the upload
+        // still sending or in another task's step. The refusal stays owed.
         if owed.parts_only
             && !failed
-            && matches!(
-                ended,
-                TickEnd::Done(Tick::Ran {
-                    event: Event::Sending { .. },
-                    ..
-                })
-            )
+            && let TickEnd::Done(Tick::Ran { event, .. }) = ended
+            && polls_no_send(event, owed.part_paths.iter().all(|path| level_zero(path)))
         {
-            self.report.reach.bump("http_fault.denial_in_flight");
+            self.report
+                .reach
+                .bump(if matches!(event, Event::Sending { .. }) {
+                    "http_fault.denial_in_flight"
+                } else {
+                    "http_fault.denial_in_flight.other_step"
+                });
             self.denial_in_flight.extend(owed.kinds.iter().copied());
             return Ok(());
         }
@@ -516,6 +517,46 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
         | DegradedCause::Bug
         | DegradedCause::Stalled(_) => false,
     }
+}
+
+/// Whether a tick that ended on `event` left unpolled the upload a refused part belongs to, so
+/// that the refusal has not yet reached the engine (docs/decisions/D340.md,
+/// docs/decisions/D457.md): the send is still going, or the tick's step was a sync, a checkpoint
+/// or a prune, which poll no upload, or maintenance while every part request of the tick was a
+/// level-0 file's (`level_zero_parts`), which only the upload step polls. A maintenance step
+/// polls its own job's parts, and the upload step its own: those ticks are judged in the tick.
+const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
+    match event {
+        Event::Sending { .. }
+        | Event::Synced { .. }
+        | Event::Checkpointed { .. }
+        | Event::CheckpointDeferred { .. }
+        | Event::WritesHeld { .. } => true,
+        Event::Maintained { .. } => level_zero_parts,
+        Event::Degraded { task, .. } => match task {
+            Task::Sync | Task::Checkpoint | Task::Prune => true,
+            Task::Maintenance => level_zero_parts,
+            Task::Upload => false,
+        },
+        Event::Booted { .. }
+        | Event::CounterUncompared { .. }
+        | Event::Uploaded(_)
+        | Event::Idle
+        | Event::Retrying { .. }
+        | Event::Resnapshot(_)
+        | Event::Clamped(_)
+        | Event::TakeoverWanted(_)
+        | Event::CheckingIdentity { .. }
+        | Event::StagingShort { .. }
+        | Event::Replaced { .. }
+        | Event::CorruptInput { .. } => false,
+    }
+}
+
+/// Whether a request path names a level-0 file (`<db>/0000/<range>.ltx`): the upload task's,
+/// never a maintenance job's output.
+fn level_zero(path: &str) -> bool {
+    path.rsplit('/').nth(1) == Some("0000")
 }
 
 /// Whether a tick ended in a stop that tells an operator what to fix: the stop is itself the
