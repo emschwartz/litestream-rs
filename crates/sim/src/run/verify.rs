@@ -112,6 +112,7 @@ impl Runner {
     fn truth(&self, live: &LivePages) -> Result<Option<Truth>, Violation> {
         let ground = crate::oracle::Ground {
             lost: &self.w.lost,
+            sent_twice: &self.w.sent_twice_outside(),
             taint: Some(&self.w.taint),
             ..crate::oracle::Ground::default()
         };

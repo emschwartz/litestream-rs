@@ -94,6 +94,11 @@ impl Judge<'_> {
                 bug_fault(format!("no commit known for transaction {}", latest.get()))
             })?;
         for chain in &found.chains {
+            // A file the replica was sent two contents for, after an outside deletion of
+            // staging, may hold the older: the chain it is in builds another database.
+            if self.holds_other_content(chain)? {
+                continue;
+            }
             let differs = |answer| Violation::PathDependent {
                 chain: describe(chain),
                 end: latest.get(),
@@ -134,6 +139,40 @@ impl Judge<'_> {
             out.chain_choice = out.chain_choice.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// Whether a file of `chain` that an outside deletion of staging excuses holds, as the
+    /// replica has it now, the older of its two contents.
+    fn holds_other_content(&self, chain: &[FileKey]) -> Result<bool, Violation> {
+        for key in chain {
+            let Some(sent) = self.sent_twice.iter().find(|s| s.key == *key) else {
+                continue;
+            };
+            let Some(file) = self.files.iter().find(|f| f.key == *key) else {
+                continue;
+            };
+            let len = u32::try_from(file.size).ok().and_then(ReadLen::new);
+            let Some(len) = len else { continue };
+            let bytes = block_on(self.remote.read(key, 0, len))
+                .map_err(|e| bug_fault(format!("reading {key:?}: {e}")))?;
+            let digest = crate::store::content_digest(&bytes);
+            let held = sent
+                .contents
+                .iter()
+                .find(|(d, _)| *d == digest)
+                .and_then(|(_, commit)| *commit);
+            // The files after the deletion were built on the newer content; the older one is the
+            // put that was in doubt.
+            if let Some(held) = held
+                && sent
+                    .contents
+                    .iter()
+                    .any(|(_, c)| c.is_some_and(|c| c > held))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A fresh store holding `chain`'s files, each with the bytes and the created-at time the

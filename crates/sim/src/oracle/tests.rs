@@ -191,6 +191,60 @@ fn an_id_whose_commit_a_power_loss_cut_may_cover_its_replacement() {
     assert_eq!(done.latest, Some(txid(3)));
 }
 
+fn run_with_deleted(f: &Fixture, deleted: &[FileKey]) -> Result<Checked, Violation> {
+    let sent_twice = sent_twice_of(&f.model, &f.recorder, deleted);
+    check_with(
+        &f.model,
+        &f.recorder,
+        &crate::remote::Bucket::Mem(f.raw.clone()),
+        &Acked::new(),
+        Ground {
+            sent_twice: &sent_twice,
+            ..Ground::default()
+        },
+    )
+}
+
+/// After an outside hand deleted a staged file whose put was in doubt, its key may name two
+/// commits: the same history without that word, or for another key, is the engine's reuse.
+#[test]
+fn a_key_sent_twice_after_an_outside_staged_delete_may_name_two_commits() {
+    let f = fixture();
+    put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 12, Some(origin(3, 3))));
+    for deleted in [vec![], vec![fkey(0, 3, 3)]] {
+        let got = run_with_deleted(&f, &deleted).unwrap_err();
+        assert!(
+            matches!(got, Violation::TxidReused { txid: 2, .. }),
+            "{got:?}"
+        );
+    }
+    run_with_deleted(&f, &[fkey(0, 2, 2)]).unwrap();
+}
+
+/// The excuse is for the two contents only: a restore that builds a third database fails.
+#[test]
+fn a_restore_of_a_key_sent_twice_must_build_one_of_its_two_commits() {
+    let f = fixture();
+    put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 99, Some(origin(3, 3))));
+    let got = run_with_deleted(&f, &[fkey(0, 2, 2)]).unwrap_err();
+    assert!(matches!(got, Violation::RestoreMismatch { .. }), "{got:?}");
+}
+
+/// The same for the law that one key holds one byte string: other bytes under a key not named
+/// are a rewrite, whatever else the run excused.
+#[test]
+fn a_key_sent_twice_after_an_outside_staged_delete_may_hold_other_bytes() {
+    let f = fixture();
+    // The same pages with no WAL origin: other bytes, and the replica still restores alike.
+    put(&f.store, 0, 3, 3, &ltx(3, 3, 1, 12, None));
+    for deleted in [vec![], vec![fkey(0, 2, 2)], vec![fkey(1, 3, 3)]] {
+        let got = run_with_deleted(&f, &deleted).unwrap_err();
+        assert!(matches!(got, Violation::KeyRewritten { .. }), "{got:?}");
+    }
+    let done = run_with_deleted(&f, &[fkey(0, 3, 3)]).unwrap();
+    assert_eq!(done.write_once_excused, 1);
+}
+
 /// A compacted key put again with other pages: no transaction id changes commit, so only the
 /// write-once rule on keys sees it.
 #[test]
@@ -524,6 +578,7 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
             staging: None,
             lost: &lost,
             damaged: &[],
+            sent_twice: &[],
             taint: None,
             nodes: std::cell::OnceCell::new(),
             restores: &restores,

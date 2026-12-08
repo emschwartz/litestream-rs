@@ -1357,6 +1357,13 @@ impl RecorderLog {
         lock(&self.state).sent_other_pages.clone()
     }
 
+    /// The keys a put of which was answered with a failure that may still land: a later put of
+    /// the key with other pages is noted in [`Self::sent_other_pages`].
+    #[must_use]
+    pub fn doubted(&self) -> Vec<FileKey> {
+        lock(&self.state).doubted_pages.keys().copied().collect()
+    }
+
     /// The level-0 files of more than one id that landed after a boot sweep of a later
     /// process: a bridge is sent in parts so that the sweep aborts it (`docs/decisions/D425.md`).
     #[must_use]

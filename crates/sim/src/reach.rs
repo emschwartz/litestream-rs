@@ -32,6 +32,13 @@ pub const REQUIRED: &[&str] = &[
     "check.deletes", // RetentionTooEager, DeletedOnOneRead (ledger: delete-on-one-failed-read-*)
     // RetentionCutsRestores (ledger: compacted-file-deleted-early)
     "check.deletes.compacted",
+    // KeySentWithOtherPages: the keys the law holds (a put of them was answered with a failure
+    // that may still land), apart from those an outside deletion of staging excused
+    // (judge.sent_again.outside_staged_delete, below).
+    "judge.sent_again.judged",
+    // KeyRewritten: repeat puts of a key compared, apart from the excused keys
+    // (check.write_once.excused, below).
+    "check.write_once.judged",
     // Every chain the contract allows, restored alone (docs/decisions/D332.md): chains that
     // ran, files they held, and replicas that offered a choice (PathDependent).
     "check.paths.chains",
@@ -183,6 +190,14 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "check.asof.fallback",
         "an as-of with no file at or before it; needs a dropped created-at, weight 0 in the mixes",
+    ),
+    (
+        "check.write_once.excused",
+        "repeat puts with other bytes under a key an outside deletion of staging excused (docs/decisions/D435.md): it needs a put in doubt, then that deletion, then a reuse; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
+    ),
+    (
+        "judge.sent_again.outside_staged_delete",
+        "a key sent again with other pages after an outside hand deleted the newest staged file whose put was in doubt, the accepted limit of docs/decisions/D435.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
     ),
     (
         "check.lost",

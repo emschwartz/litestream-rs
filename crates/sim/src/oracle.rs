@@ -718,6 +718,11 @@ pub struct Checked {
     pub stamps: u32,
     /// Deleted keys judged against what retention must keep.
     pub deletes: retention::DeletesJudged,
+    /// Repeat puts of a key the write-once law compared, apart from the keys an outside deletion
+    /// of staging excused ([`Ground::sent_twice`]).
+    pub write_once_judged: u32,
+    /// Repeat puts with other bytes that only that excuse let pass.
+    pub write_once_excused: u32,
     /// Restores refused over a gap that a bucket rollback left.
     pub lost: u32,
     /// Restores that stopped on a file the store damaged.
@@ -747,6 +752,11 @@ impl Checked {
         reach.add("check.stamps", u64::from(self.stamps));
         reach.add("check.deletes", u64::from(self.deletes.aged));
         reach.add("check.deletes.compacted", u64::from(self.deletes.compacted));
+        reach.add("check.write_once.judged", u64::from(self.write_once_judged));
+        reach.add(
+            "check.write_once.excused",
+            u64::from(self.write_once_excused),
+        );
         reach.add("check.lost", u64::from(self.lost));
         reach.add("check.damaged", u64::from(self.damaged));
         reach.add("check.paths.chains", u64::from(self.chains));
@@ -838,6 +848,7 @@ pub(crate) fn covers_with_reuse(
             Some(first)
                 if *first != commit
                     && !reusable(model, ground, max, *first, at)
+                    && !ground.excuses(key)
                     && !ground.exempt.contains(key) =>
             {
                 return Err(Violation::TxidReused {
@@ -870,9 +881,16 @@ pub(crate) fn covers_with_reuse(
 /// the same bytes. The exceptions are the ones [`reusable`] grants an id, at
 /// the level of the object: a key the store reported failed or wrong, a key
 /// whose last transaction the replica lost from outside, and a level-0 key
-/// whose first put held a commit a power loss cut before the second put.
-fn write_once(model: &Model, recorder: &RecorderLog, ground: Ground<'_>) -> Result<(), Violation> {
+/// whose first put held a commit a power loss cut before the second put. It returns how many
+/// repeat puts it compared, and how many carried other bytes under a key an outside deletion of
+/// staging excused ([`Ground::sent_twice`]), which are not compared.
+fn write_once(
+    model: &Model,
+    recorder: &RecorderLog,
+    ground: Ground<'_>,
+) -> Result<(u32, u32), Violation> {
     let mut first: BTreeMap<FileKey, (u64, Option<CommitId>)> = BTreeMap::new();
+    let (mut judged, mut excused) = (0_u32, 0_u32);
     for (at, event) in recorder.events().iter().enumerate() {
         let RecorderEvent::Put {
             key,
@@ -884,32 +902,93 @@ fn write_once(model: &Model, recorder: &RecorderLog, ground: Ground<'_>) -> Resu
             continue;
         };
         let max = key.range().max();
-        let commit = origin.filter(|o| o.size() > 0).and_then(|o| {
-            let (salt1, salt2) = o.salts();
-            let end = o.offset().saturating_add(o.size());
-            let salts = Salts { salt1, salt2 };
-            model
-                .staged_from(max, salts, end, at)
-                .or_else(|| model.find(salts, end, at))
-        });
+        let commit = put_commit(model, max, *origin, at);
         match first.get(key) {
-            Some((was, held))
+            Some((was, _)) if ground.excuses(key) => {
+                excused = excused.saturating_add(u32::from(was != digest));
+            }
+            Some((was, held)) => {
+                judged = judged.saturating_add(1);
                 if was != digest
                     && !ground.exempt.contains(key)
                     && !ground.lost.contains(&max)
-                    && !held.is_some_and(|held| model.cut_by(held, at)) =>
-            {
-                return Err(Violation::KeyRewritten {
-                    key: format!("{} {}", key.level().get(), range_str(key.range())),
-                });
+                    && !held.is_some_and(|held| model.cut_by(held, at))
+                {
+                    return Err(Violation::KeyRewritten {
+                        key: format!("{} {}", key.level().get(), range_str(key.range())),
+                    });
+                }
             }
-            Some(_) => {}
             None => {
                 first.insert(*key, (*digest, commit));
             }
         }
     }
-    Ok(())
+    Ok((judged, excused))
+}
+
+/// The commit a put names by its WAL origin, as of recorder position `at`; none for a file that
+/// names no frames.
+pub(crate) fn put_commit(
+    model: &Model,
+    max: Txid,
+    origin: Option<lsr_ltx::WalOrigin>,
+    at: usize,
+) -> Option<CommitId> {
+    let o = origin.filter(|o| o.size() > 0)?;
+    let (salt1, salt2) = o.salts();
+    let end = o.offset().saturating_add(o.size());
+    let salts = Salts { salt1, salt2 };
+    model
+        .staged_from(max, salts, end, at)
+        .or_else(|| model.find(salts, end, at))
+}
+
+/// The keys among `deleted` that the recorder shows put with two contents, each with them.
+pub(crate) fn sent_twice_of(
+    model: &Model,
+    recorder: &RecorderLog,
+    deleted: &[FileKey],
+) -> Vec<SentTwice> {
+    let events = recorder.events();
+    let mut out = Vec::new();
+    for key in deleted {
+        let mut contents: Vec<(u64, Option<CommitId>)> = Vec::new();
+        for (at, event) in events.iter().enumerate() {
+            let RecorderEvent::Put {
+                key: put,
+                digest,
+                origin,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if put == key && !contents.iter().any(|(d, _)| d == digest) {
+                let commit = put_commit(model, key.range().max(), *origin, at);
+                contents.push((*digest, commit));
+            }
+        }
+        if contents.len() > 1 {
+            out.push(SentTwice {
+                key: *key,
+                contents,
+            });
+        }
+    }
+    out
+}
+
+/// A level-0 key the replica was sent with two contents after an outside hand deleted the staged
+/// file it was sent from (an accepted limit, docs/decisions/D435.md). The key's first put was
+/// sent before the deletion and answered with a failure that may still land.
+#[derive(Clone, Debug)]
+pub struct SentTwice {
+    /// The key.
+    pub key: FileKey,
+    /// Each distinct content put under it ([`crate::store::content_digest`]), with the commit
+    /// its WAL origin names, when it names one.
+    pub contents: Vec<(u64, Option<CommitId>)>,
 }
 
 /// Whether `txid` may cover a commit other than `first` from recorder position `at`: only when
@@ -981,6 +1060,12 @@ pub struct Ground<'a> {
     /// Objects the store damaged as it published them: a restore may stop on
     /// one with a typed error.
     pub damaged: &'a [FileKey],
+    /// The keys sent with two contents after an outside hand deleted the staged file whose put
+    /// was in doubt ([`crate::world::World::sent_twice_outside`], an accepted limit,
+    /// docs/decisions/D435.md). The laws that one id names one commit and that one key holds
+    /// one byte string excuse exactly these keys; a restore reaching one of their ids must
+    /// build the database of a commit one of the two contents names.
+    pub sent_twice: &'a [SentTwice],
     /// The restores the check shares with the history judge ([`crate::restores`]); without
     /// them every restore runs.
     pub restores: Option<&'a crate::restores::Restores>,
@@ -988,6 +1073,13 @@ pub struct Ground<'a> {
 
 /// Nothing lost.
 static NONE_LOST: BTreeSet<Txid> = BTreeSet::new();
+
+impl Ground<'_> {
+    /// Whether an outside deletion of staging excuses a second content under `key`.
+    fn excuses(&self, key: &FileKey) -> bool {
+        self.sent_twice.iter().any(|s| s.key == *key)
+    }
+}
 
 impl Default for Ground<'_> {
     /// Nothing besides the model and the recorder.
@@ -1000,6 +1092,7 @@ impl Default for Ground<'_> {
             lost: &NONE_LOST,
             taint: None,
             damaged: &[],
+            sent_twice: &[],
             restores: None,
         }
     }
@@ -1032,10 +1125,14 @@ pub fn check_with(
     ground: Ground<'_>,
 ) -> Result<Checked, Violation> {
     let (cover, reused) = covers_with_reuse(model, recorder, ground)?;
-    write_once(model, recorder, ground)?;
+    let (write_once_judged, write_once_excused) = write_once(model, recorder, ground)?;
     let held = replica_files(remote);
     let files = held.as_slice();
-    let mut out = Checked::default();
+    let mut out = Checked {
+        write_once_judged,
+        write_once_excused,
+        ..Checked::default()
+    };
     let stale = paths::stale_files(recorder, &reused, files);
     let unshared = crate::restores::Restores::default();
     let judge = as_of::Judge {
@@ -1047,6 +1144,7 @@ pub fn check_with(
         staging: ground.staging,
         lost: ground.lost,
         damaged: ground.damaged,
+        sent_twice: ground.sent_twice,
         taint: ground
             .taint
             .and_then(|taint| taint.span(recorder).map(|span| (taint, span))),

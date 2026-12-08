@@ -118,6 +118,8 @@ pub struct Judge<'a> {
     pub lost: &'a BTreeSet<Txid>,
     /// Objects the store damaged as it published them.
     pub damaged: &'a [FileKey],
+    /// The keys sent with two contents after an outside deletion of staging ([`Ground::sent_twice`]).
+    pub sent_twice: &'a [super::SentTwice],
     /// The transactions another writer's files taint, with its counts.
     pub taint: Option<(&'a crate::taint::Taint, crate::taint::Span)>,
     /// The digest of every state the application committed, taken once when a restore inside
@@ -406,6 +408,20 @@ impl Judge<'_> {
                 });
             }
             taint.clean();
+        }
+        // An id the replica was sent two contents for holds either: the restore must build the
+        // database of a commit one of the two names.
+        if self.sent_twice.iter().any(|s| {
+            s.key.range().max() == reached
+                && s.contents
+                    .iter()
+                    .filter_map(|(_, commit)| self.model.rec((*commit)?))
+                    .any(|rec| self.restores.image(rec) == done.digest)
+        }) {
+            return Ok(Answer::Reached {
+                txid: reached,
+                inside: done.inside,
+            });
         }
         let commit = self
             .cover

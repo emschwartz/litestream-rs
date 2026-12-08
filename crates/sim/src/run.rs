@@ -544,6 +544,11 @@ struct Runner {
     /// The newest staged transaction after the last tick: one lower after a
     /// tick means a newest staged file went (prune never deletes it).
     staged_high: Option<Txid>,
+    /// How many of the recorder's keys sent again with other pages the judge has settled.
+    sent_again_settled: usize,
+    /// How many keys held by the send-time law (a put of them was answered with a failure that
+    /// may still land) the judge has counted, apart from the excused ones.
+    sent_again_judged: usize,
     /// The commit each file in `saved` held when it was copied, noted again
     /// when the copy is put back.
     saved_notes: Vec<(Txid, Option<crate::model::WalEnd>, crate::CommitId)>,
@@ -770,6 +775,8 @@ impl Runner {
             staging_disturbed: false,
             damaged_staged: Vec::new(),
             staged_high: None,
+            sent_again_settled: 0,
+            sent_again_judged: 0,
             app_autocheckpoint: Some(lsr_core::SQLITE_AUTOCHECKPOINT),
             app_before: AppCheckpoints::NONE,
             expected: Vec::new(),
@@ -3086,13 +3093,13 @@ impl Runner {
             self.staging_disturbed = true;
         }
         let newest = match op {
-            MetaOp::FlipNewestByte | MetaOp::TruncateNewest => self.w.newest_staged(),
+            MetaOp::FlipNewestByte | MetaOp::TruncateNewest | MetaOp::DeleteNewest => {
+                self.w.newest_staged()
+            }
             MetaOp::FlipOldestByte => self.w.oldest_staged(),
-            MetaOp::Save
-            | MetaOp::Restore
-            | MetaOp::DeleteNewest
-            | MetaOp::StripNewestOrigin
-            | MetaOp::DeleteAll => Ok(None),
+            MetaOp::Save | MetaOp::Restore | MetaOp::StripNewestOrigin | MetaOp::DeleteAll => {
+                Ok(None)
+            }
         }
         .ok()
         .flatten()
@@ -3143,6 +3150,13 @@ impl Runner {
                 bytes.truncate(half);
             }),
         };
+        if op == MetaOp::DeleteNewest
+            && matches!(done, Ok(true))
+            && let Some(key) = newest
+            && self.w.remote_recorder.doubted().contains(&key)
+        {
+            self.w.staged_deleted.push(key);
+        }
         if matches!(done, Ok(true))
             && let Some(key) = newest
             && let Some(digest) = self.w.staged_digest(&key)

@@ -334,6 +334,13 @@ pub struct World {
     pub restores: crate::restores::Restores,
     /// Transactions a bucket rollback took from the replica for good.
     pub lost: BTreeSet<Txid>,
+    /// The newest staged files an outside hand deleted while the engine ran
+    /// (`MetaOp::DeleteNewest`) whose put had been sent before, and answered with a failure that
+    /// may still land. Deleting the engine's staged files is an accepted limit
+    /// (`docs/decisions/D435.md`): the next start numbers from what is left and can take an id
+    /// such a put may yet land at. These keys, and no other, are excused from the laws on one
+    /// id and one key ([`World::sent_twice_outside`]).
+    pub staged_deleted: Vec<FileKey>,
     /// Power losses whose recovery brought back a commit an earlier loss took.
     pub resurrected: u32,
     /// The other writer ([`crate::go_writer`]): its files bypass the replica's recorder.
@@ -521,6 +528,7 @@ impl World {
             history,
             restores: crate::restores::Restores::default(),
             lost: BTreeSet::new(),
+            staged_deleted: Vec::new(),
             resurrected: 0,
             go: crate::go_writer::GoWriter::default(),
             taint: crate::taint::Taint::default(),
@@ -1691,6 +1699,7 @@ impl World {
         let mut exempt = self.remote_faults.rejected();
         exempt.extend(self.remote_recorder.rejected());
         exempt.extend(&self.repaired);
+        let sent_twice = self.sent_twice_outside();
         let damaged = self.remote_faults.damaged();
         let ground = Ground {
             staging: Some(&self.staging_recorder),
@@ -1698,6 +1707,7 @@ impl World {
             lost: &self.lost,
             taint: Some(&self.taint),
             damaged: &damaged,
+            sent_twice: &sent_twice,
             ..Ground::default()
         };
         let cover = crate::oracle::covers(&self.model, &self.remote_recorder, ground)?;
@@ -1716,6 +1726,7 @@ impl World {
     /// The first [`Violation`].
     pub fn check(&self, retention: Option<Windows>) -> Result<Checked, Violation> {
         let exempt = self.deletable()?;
+        let sent_twice = self.sent_twice_outside();
         let repaired_unheard = self.repaired_unheard();
         let damaged = self.remote_faults.damaged();
         let ground = Ground {
@@ -1726,6 +1737,7 @@ impl World {
             lost: &self.lost,
             taint: Some(&self.taint),
             damaged: &damaged,
+            sent_twice: &sent_twice,
             restores: Some(&self.restores),
         };
         self.restores.begin(&self.remote_raw);
@@ -1760,6 +1772,13 @@ impl World {
         let mut keys = self.remote_recorder.unanswered();
         keys.retain(|key| seen_bad(key, &dealt, &flipped));
         keys
+    }
+
+    /// The keys of [`World::staged_deleted`] that the replica was sent with two contents, each
+    /// with the contents: after the deletion nothing says which one the key holds.
+    #[must_use]
+    pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
+        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.staged_deleted)
     }
 
     /// The keys the engine may delete whatever retention keeps: those whose commit the store

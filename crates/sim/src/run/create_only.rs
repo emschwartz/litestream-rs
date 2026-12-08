@@ -59,6 +59,22 @@ impl LateSent {
     }
 }
 
+/// Settles keys sent again with other pages: each is a violation unless it is one of the keys an
+/// outside hand deleted the staged file of, after its put was sent and answered with a failure
+/// that may still land (`World::staged_deleted`). Returns how many it excused.
+fn excuse_sent_again(sent: &[FileKey], deleted: &[FileKey]) -> Result<u64, Violation> {
+    let mut excused = 0_u64;
+    for key in sent {
+        if !deleted.contains(key) {
+            return Err(Violation::KeySentWithOtherPages {
+                key: key.to_string(),
+            });
+        }
+        excused = excused.saturating_add(1);
+    }
+    Ok(excused)
+}
+
 impl Runner {
     /// From now on the replica's store refuses every create-only commit; the engine's stop on it
     /// is legitimate.
@@ -86,13 +102,31 @@ impl Runner {
     /// No key went out twice with other pages, and no level-0 file of more than one id landed
     /// after a later process's boot sweep: the two ways an id whose put is in doubt could be
     /// taken again (`docs/decisions/D425.md`). Both are read at the store, below the engine.
-    pub(super) fn judge_burned_ids(&self) -> Result<(), Violation> {
+    ///
+    /// The one excuse is an outside hand's deletion of a newest staged file whose put was sent
+    /// before and may still land ([`World::staged_deleted`], `docs/decisions/D435.md`): the
+    /// engine then has no evidence that the id was ever sent. It covers those keys and nothing
+    /// else. Judged keys are counted, the held keys the law watches apart from the excused
+    /// ones; excused keys are counted apart.
+    pub(super) fn judge_burned_ids(&mut self) -> Result<(), Violation> {
+        let held = self.w.remote_recorder.doubted();
+        let watched = held
+            .iter()
+            .filter(|key| !self.w.staged_deleted.contains(key))
+            .count();
+        self.report.reach.add(
+            "judge.sent_again.judged",
+            u64::try_from(watched.saturating_sub(self.sent_again_judged)).unwrap_or(u64::MAX),
+        );
+        self.sent_again_judged = self.sent_again_judged.max(watched);
+        let sent = self.w.remote_recorder.sent_other_pages();
+        let fresh = sent.get(self.sent_again_settled..).unwrap_or_default();
+        self.sent_again_settled = sent.len();
+        let excused = excuse_sent_again(fresh, &self.w.staged_deleted)?;
+        self.report
+            .reach
+            .add("judge.sent_again.outside_staged_delete", excused);
         let log = &self.w.remote_recorder;
-        if let Some(key) = log.sent_other_pages().first() {
-            return Err(Violation::KeySentWithOtherPages {
-                key: key.to_string(),
-            });
-        }
         match log.landed_after_sweep().first() {
             Some(key) => Err(Violation::BridgeLandedAfterSweep {
                 key: key.to_string(),
@@ -194,9 +228,12 @@ mod tests {
     use lsr_core::WriteMode;
     use lsr_ltx::Timestamp;
 
-    use super::{guarded, replaced};
+    use lsr_core::FileKey;
+
+    use super::{excuse_sent_again, guarded, replaced};
     use crate::oracle::Violation;
     use crate::store::RecorderEvent;
+    use crate::testkit::fkey;
 
     fn put(mode: WriteMode) -> RecorderEvent {
         RecorderEvent::Put {
@@ -223,5 +260,30 @@ mod tests {
         ));
         guarded(key, true).unwrap();
         assert!(replaced(&put(WriteMode::New)).is_none());
+    }
+
+    /// A key is excused only when it is one of the deleted keys whose put was in doubt: the same
+    /// key with no deletion, an early deletion of another id (a reuse at a higher id long after,
+    /// with no deletion involved), or another level is a violation.
+    #[test]
+    fn an_outside_staged_delete_excuses_only_the_keys_it_deleted_in_doubt() {
+        let key = fkey(0, 4, 4);
+        let violates = |sent: &[FileKey], deleted: &[FileKey]| {
+            matches!(
+                excuse_sent_again(sent, deleted),
+                Err(Violation::KeySentWithOtherPages { .. })
+            )
+        };
+        assert!(violates(&[key], &[]));
+        // Id 5 was deleted early with nothing in flight; id 40 is reused much later.
+        assert!(violates(&[fkey(0, 40, 40)], &[fkey(0, 5, 5)]));
+        assert!(violates(&[fkey(1, 4, 4)], &[key]));
+        assert!(violates(&[key, fkey(0, 3, 3)], &[key]));
+        assert_eq!(excuse_sent_again(&[key], &[key]), Ok(1));
+        assert_eq!(
+            excuse_sent_again(&[key, fkey(0, 6, 6)], &[fkey(0, 6, 6), key]),
+            Ok(2)
+        );
+        assert_eq!(excuse_sent_again(&[], &[]), Ok(0));
     }
 }

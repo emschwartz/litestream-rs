@@ -2,7 +2,7 @@
 //! (`HttpFault::LandsLate`, `Op::LandLate`).
 
 use lsr_core::StoreOp;
-use lsr_sim::generate::{HttpFault, HttpShape, Op};
+use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, Op};
 use lsr_sim::run::run_ops;
 use lsr_sim::{FaultShape, Opts, Seed, Target};
 
@@ -294,4 +294,83 @@ fn a_put_after_one_that_never_reached_the_bucket_races_nothing() {
     if let Err(failure) = run_ops(Seed::new(0x436a_d7c3_3687_0236), &ops, &opts) {
         panic!("{failure}");
     }
+}
+fn outside_delete_ops(deletes: usize) -> Vec<Op> {
+    let mut ops = vec![
+        commit(),
+        Op::Settle,
+        // A reader holds the WAL so no checkpoint restarts it: the next start continues it.
+        Op::OtherProcessReader { begin: true },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+    ];
+    ops.extend(vec![Op::StagingDamage(MetaOp::DeleteNewest); deletes]);
+    ops.extend([
+        Op::Restart,
+        commit(),
+        Op::Settle,
+        Op::LandLate(0),
+        Op::Settle,
+        Op::Restore,
+    ]);
+    ops
+}
+
+fn outside_delete_opts() -> Opts {
+    Opts {
+        no_create_only: true,
+        allow_stop: true,
+        ..s3()
+    }
+}
+
+/// An outside hand deletes the newest staged files while a put of one can still land: the next
+/// start finds staging at the replica's tip, so it stages other pages under the id the old put
+/// is on its way to, and the old put lands over them. The engine never deletes a staged file it
+/// has not uploaded, so only this deletion makes it possible (docs/decisions/D435.md). The judge
+/// excuses that key, and counts the excuse.
+#[test]
+fn a_put_landing_late_after_an_outside_staged_delete_is_excused() {
+    let ops = outside_delete_ops(2);
+    let report = run_ops(Seed::new(1), &ops, &outside_delete_opts())
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(report.reach.get("http_fault.landed_late") >= 1);
+    assert!(report.reach.get("judge.sent_again.outside_staged_delete") >= 1);
+    assert!(report.reach.get("check.write_once.excused") >= 1);
+}
+
+/// The same ops with no outside deletion: the engine never takes the id again, so nothing is
+/// sent twice and the excuse is never used.
+#[test]
+fn the_same_history_without_the_outside_delete_uses_no_excuse() {
+    let ops = outside_delete_ops(0);
+    let report = run_ops(Seed::new(1), &ops, &outside_delete_opts())
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(
+        report.reach.get("judge.sent_again.outside_staged_delete"),
+        0
+    );
+    assert_eq!(report.reach.get("check.write_once.excused"), 0);
+}
+
+/// A deletion with nothing in flight excuses nothing: only the key whose put was sent before
+/// the deletion is excused, however many ids an earlier deletion covered.
+#[test]
+fn an_early_outside_delete_with_nothing_in_flight_excuses_nothing_later() {
+    let mut ops = vec![
+        commit(),
+        Op::Settle,
+        Op::StagingDamage(MetaOp::DeleteNewest),
+    ];
+    ops.extend(outside_delete_ops(0));
+    let report = run_ops(Seed::new(1), &ops, &outside_delete_opts())
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(
+        report.reach.get("judge.sent_again.outside_staged_delete"),
+        0
+    );
+    assert_eq!(report.reach.get("check.write_once.excused"), 0);
 }
