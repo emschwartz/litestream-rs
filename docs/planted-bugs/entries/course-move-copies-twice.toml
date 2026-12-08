@@ -1,0 +1,10 @@
+# The boot that moves a local course's files up to level 0 writes each one twice. The second write is
+# refused (the key is taken), so nothing on disk differs, but the tick writes every byte of the
+# course again: the simulator's staged-bytes bound allows a move each file's bytes once
+# (docs/decisions/D447.md), and this is what it still catches past that allowance.
+name = "course-move-copies-twice"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["faults::a_long_course_moves_up_in_one_boot"]
+unaided_miss = "Needs an outage across a restart long enough that the course holds more than one tick's staged bytes even once doubled; fresh seeds reach that about once in a thousand under the nightly laws."

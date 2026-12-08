@@ -74,12 +74,17 @@ fn store_down() -> Vec<Op> {
 }
 
 fn restarted_while_down() -> Vec<Op> {
+    restarted_while_down_for(ROUNDS)
+}
+
+/// [`restarted_while_down`] with `rounds` commits after the restart.
+fn restarted_while_down_for(rounds: u32) -> Vec<Op> {
     let mut ops = vec![commit(3, false)];
     ops.extend(ticks(FIRST));
     ops.extend(store_down());
     ops.extend([commit(2, false), Op::Tick, commit(2, false), Op::Tick]);
     ops.push(Op::Restart);
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds {
         ops.extend([commit(2, false), Op::Tick]);
     }
     ops
@@ -107,6 +112,40 @@ pub fn store_down_across_a_restart() -> Scenario {
     );
     s.check = Some(short_wal_and_no_snapshot);
     s
+}
+
+/// Rounds in [`a_long_course_moves_up_in_one_boot`]: the course stages one small file a
+/// commit, so this many hold more bytes than one sync may stage in a tick.
+const LONG_ROUNDS: u32 = 160;
+
+/// [`store_down_across_a_restart`] with an outage long enough that the course's files hold
+/// more bytes than one tick's sync may stage. The boot that lists the replica moves every one
+/// of them up to level 0 in its own tick (BOOT-27), which writes their bytes again; that is
+/// a move, staging nothing new, and the tick's bound on staged bytes must not take it for
+/// staging (`docs/decisions/D447.md`).
+#[must_use]
+pub fn a_long_course_moves_up_in_one_boot() -> Scenario {
+    let mut s = build(
+        "a_long_course_moves_up_in_one_boot",
+        vec![
+            restarted_while_down_for(LONG_ROUNDS),
+            vec![Op::Heal],
+            ticks(SETTLE),
+            vec![Op::Restore],
+        ],
+        vec![Expect::Event(EventMatch::Booted(None)), Expect::Oracle],
+    );
+    s.check = Some(moved_up_past_the_tick_bound);
+    s
+}
+
+/// [`every_course_file_moved_up`], in a tick whose staged bytes the move took past the bound.
+fn moved_up_past_the_tick_bound(report: &RunReport) -> Result<(), String> {
+    every_course_file_moved_up(report)?;
+    if report.reach.get("staged.moved_up_over_tick_bound") == 0 {
+        return Err("no move up wrote more than one tick may stage".to_owned());
+    }
+    Ok(())
 }
 
 fn while_down(report: &RunReport) -> Result<&[Seen], String> {
