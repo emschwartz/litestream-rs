@@ -185,6 +185,29 @@ fn a_copy_that_may_not_fit_is_a_warning_with_both_sizes() {
     );
 }
 
+/// A replica file maintenance could not merge is a warning naming the key, before the tick's
+/// degraded line, so an operator knows which object to look at.
+#[test]
+fn an_input_maintenance_could_not_merge_is_a_warning_naming_the_file() {
+    let out = Captured::default();
+    let log = Arc::new(Logger::to(
+        LogLevel::Info,
+        LogFormat::Text,
+        Arc::new(At),
+        Box::new(out.clone()),
+    ));
+    let mut events = DbEvents::new(Arc::clone(&log), Path::new("/data/app.db"));
+    let key = lsr_core::FileKey::staged(lsr_ltx::Txid::new(6).unwrap());
+    events.event(&Event::Engine(EngineEvent::CorruptInput { key }));
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "time=1970-01-01T00:00:00.000Z level=WARN msg=\"maintenance could not merge a replica file; it is damaged or holds history no database wrote\" db=app.db key={key}\n"
+        )
+    );
+}
+
 /// The line for the application's checkpoints says a checkpoint ran only when one did: a WAL
 /// that grew with nothing copied is reported as that, and a skipped checkpoint of our own is
 /// a debug line, not a retry.

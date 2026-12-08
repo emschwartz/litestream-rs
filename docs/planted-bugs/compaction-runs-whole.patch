@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index af5170dc9..cba551600 100644
+index 3346e2eb9..448e36258 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2989,7 +2989,7 @@ impl Actor {
+@@ -3235,7 +3235,7 @@ impl Actor {
              Sliced::Merge(merging) => {
                  // Boxed: on the heap, the merge's state is not part of every poll frame below
                  // `block_on`, which the half-stack headroom gate measures (`lsr_replica::stack`).
@@ -10,4 +10,4 @@ index af5170dc9..cba551600 100644
 +                match Box::pin(merging.slice((env.staging, env.remote), u64::MAX, true)).await {
                      Ok(merging) => Sliced::Merge(merging),
                      Err(outcome) => {
-                         let tick = self.job_ended(&job, outcome, now, created_at_read);
+                         notice_refused_input(&mut *env.notice, &outcome);

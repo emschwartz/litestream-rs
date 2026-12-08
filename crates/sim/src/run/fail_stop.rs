@@ -49,7 +49,7 @@ impl Runner {
                 | Event::CounterUncompared { .. }
                 | Event::CheckingIdentity { .. }
                 | Event::StagingShort { .. }
-                | Event::Replaced { .. } => false,
+                | Event::Replaced { .. } | Event::CorruptInput { .. } => false,
             },
             TickEnd::Done(_) | TickEnd::Crashed { .. } => false,
         };

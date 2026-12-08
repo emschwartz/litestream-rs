@@ -202,7 +202,8 @@ const fn lists_allowed(event: &Event) -> bool {
         | Event::CounterUncompared { .. }
         | Event::CheckingIdentity { .. }
         | Event::StagingShort { .. }
-        | Event::Replaced { .. } => false,
+        | Event::Replaced { .. }
+        | Event::CorruptInput { .. } => false,
     }
 }
 
@@ -355,6 +356,7 @@ impl SendTurns {
                 | Event::CheckingIdentity { .. }
                 | Event::StagingShort { .. }
                 | Event::Replaced { .. }
+                | Event::CorruptInput { .. }
                 | Event::Synced { .. }
                 | Event::Checkpointed { .. }
                 | Event::Maintained { .. }

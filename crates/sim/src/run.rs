@@ -1570,7 +1570,8 @@ impl Runner {
             | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
-            | Event::Replaced { .. } => Ok(Step::Ran),
+            | Event::Replaced { .. }
+            | Event::CorruptInput { .. } => Ok(Step::Ran),
         }
     }
 
@@ -1619,7 +1620,8 @@ impl Runner {
             | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
-            | Event::Replaced { .. } => return Ok(()),
+            | Event::Replaced { .. }
+            | Event::CorruptInput { .. } => return Ok(()),
         };
         self.forcings
             .judge(CauseKind::from(cause), at_boot, &mut self.report.reach)?;
@@ -1668,7 +1670,8 @@ impl Runner {
             | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
-            | Event::Replaced { .. } => {}
+            | Event::Replaced { .. }
+            | Event::CorruptInput { .. } => {}
         }
     }
 
@@ -1943,7 +1946,7 @@ impl Runner {
             | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
-            | Event::Replaced { .. }
+            | Event::Replaced { .. } | Event::CorruptInput { .. }
             | Event::Retrying { .. }
             | Event::WritesHeld { .. }
             | Event::Degraded { .. } => false,
@@ -3886,7 +3889,8 @@ fn capped(event: &Event, began: Timestamp, slack: u64) -> Result<(), Violation> 
         | Event::CounterUncompared { .. }
         | Event::CheckingIdentity { .. }
         | Event::StagingShort { .. }
-        | Event::Replaced { .. } => return Ok(()),
+        | Event::Replaced { .. }
+        | Event::CorruptInput { .. } => return Ok(()),
     };
     let cap = named.map_or(MAX_BACKOFF, |named| named.max(MAX_BACKOFF));
     let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);

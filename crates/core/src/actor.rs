@@ -391,6 +391,15 @@ pub enum Event {
         /// The length the listing shows.
         listed: u64,
     },
+    /// Maintenance read a replica file it was merging and could not merge it
+    /// ([`CompactError::Input`]): bytes that do not decode or chain, or files that together hold
+    /// a history no database wrote, such as a page that survives a shrink below it. The task
+    /// degrades `RemoteCorrupt`. Never a tick's event: handed to [`Env::notice`] before the tick
+    /// reports the fault, so the log names the file.
+    CorruptInput {
+        /// The input that could not be merged.
+        key: FileKey,
+    },
 }
 
 /// How a tick ended.
@@ -2914,42 +2923,36 @@ impl Actor {
         now: Timestamp,
         created_at_read: u64,
     ) -> Tick {
-        let outcome =
-            if let Some((inputs, level)) = job.merge() {
-                let (sent, guard) = (&self.engine.sent, self.guard());
-                // Boxed, as the merge's slices are below: a merge's futures are the deepest the
-                // replicator thread polls (`lsr_replica::stack`).
-                let begun = Box::pin(Merging::begin(
-                    inputs,
-                    level,
-                    (env.staging, env.remote),
-                    sent,
-                    guard,
-                ));
-                match begun.await {
-                    Ok(merging) => {
-                        let sliced = Box::new(Sliced::Merge(merging));
-                        self.engine.sliced = Some((job.clone(), sliced));
-                        return match self.sliced_unit(env, now, created_at_read).await {
-                            Some(tick) => tick,
-                            None => self.ran(Event::Sending { bytes: 0 }, now),
-                        };
-                    }
-                    Err(outcome) => {
-                        if let Outcome::Failed(MaintainError::Compact(
-                            CompactError::InputReplaced { key, put, listed },
-                        )) = outcome
-                        {
-                            (env.notice)(&Event::Replaced { key, put, listed });
-                        }
-                        outcome
-                    }
+        let outcome = if let Some((inputs, level)) = job.merge() {
+            let (sent, guard) = (&self.engine.sent, self.guard());
+            // Boxed, as the merge's slices are below: a merge's futures are the deepest the
+            // replicator thread polls (`lsr_replica::stack`).
+            let begun = Box::pin(Merging::begin(
+                inputs,
+                level,
+                (env.staging, env.remote),
+                sent,
+                guard,
+            ));
+            match begun.await {
+                Ok(merging) => {
+                    let sliced = Box::new(Sliced::Merge(merging));
+                    self.engine.sliced = Some((job.clone(), sliced));
+                    return match self.sliced_unit(env, now, created_at_read).await {
+                        Some(tick) => tick,
+                        None => self.ran(Event::Sending { bytes: 0 }, now),
+                    };
                 }
-            } else if let Job::Delete(delete) = job {
-                run_delete(delete, env.remote).await
-            } else {
-                return self.snapshot_job(env, job, now, created_at_read).await;
-            };
+                Err(outcome) => {
+                    notice_refused_input(&mut *env.notice, &outcome);
+                    outcome
+                }
+            }
+        } else if let Job::Delete(delete) = job {
+            run_delete(delete, env.remote).await
+        } else {
+            return self.snapshot_job(env, job, now, created_at_read).await;
+        };
         self.job_ended(job, outcome, now, created_at_read)
     }
 
@@ -3235,6 +3238,7 @@ impl Actor {
                 match Box::pin(merging.slice((env.staging, env.remote), budget, false)).await {
                     Ok(merging) => Sliced::Merge(merging),
                     Err(outcome) => {
+                        notice_refused_input(&mut *env.notice, &outcome);
                         let tick = self.job_ended(&job, outcome, now, created_at_read);
                         self.after_job(&job, &tick, None, now);
                         return Some(tick);
@@ -4217,6 +4221,27 @@ const fn step_of(recovered: Recovered) -> Result<Step, Stepped> {
         Recovered::WalRestarted(position) => Ok(Step::NewGeneration(position)),
         Recovered::Snapshot { cause, .. } => Err(Stepped::Resnapshot(cause)),
         Recovered::Stop(cause) => Err(Stepped::Stop(cause)),
+    }
+}
+
+/// Names, through `notice`, the input a failed merge could not take: another writer's file put
+/// over one of this process's ([`Event::Replaced`]) or one that could not be merged
+/// ([`Event::CorruptInput`]), so the log says which before the tick reports the fault.
+fn notice_refused_input(notice: &mut dyn FnMut(&Event), outcome: &Outcome) {
+    if let Outcome::Failed(MaintainError::Compact(CompactError::InputReplaced {
+        key,
+        put,
+        listed,
+    })) = outcome
+    {
+        notice(&Event::Replaced {
+            key: *key,
+            put: *put,
+            listed: *listed,
+        });
+    }
+    if let Outcome::Failed(MaintainError::Compact(CompactError::Input { key, .. })) = outcome {
+        notice(&Event::CorruptInput { key: *key });
     }
 }
 

@@ -658,6 +658,11 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
                 ("listed_bytes", (*listed).into()),
             ],
         ),
+        EngineEvent::CorruptInput { key } => (
+            LogLevel::Warn,
+            "maintenance could not merge a replica file; it is damaged or holds history no database wrote",
+            vec![("key", key.to_string().into())],
+        ),
         EngineEvent::TakeoverWanted(record) => (
             LogLevel::Info,
             "takeover record kept before dropping staged files",

@@ -107,7 +107,8 @@ fn until_idle(mut ops: Vec<Op>, opts: &Opts) -> Vec<Op> {
             | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
-            | Event::Replaced { .. } => sending,
+            | Event::Replaced { .. }
+            | Event::CorruptInput { .. } => sending,
         };
     }
     panic!("the engine never came to rest");
@@ -190,7 +191,8 @@ fn middles(ops: &[Op], opts: &Opts) -> Vec<(Work, usize)> {
             | Event::CounterUncompared { .. }
             | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
-            | Event::Replaced { .. } => continue,
+            | Event::Replaced { .. }
+            | Event::CorruptInput { .. } => continue,
         };
         if !sending.is_empty() {
             found.push((work, sending[sending.len() / 2]));
