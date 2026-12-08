@@ -139,19 +139,23 @@ jobs:
           tool: just
       - run: just commit-check origin/${{ github.base_ref }}
 
-  # The change in production lines per crate (scripts/prod-lines.py), written to the job summary
-  # for the reviewer. A report, never a failing gate: a change may need the lines (AGENTS.md).
+  # The change in production lines per crate (scripts/prod-lines.py) and what the change does to
+  # the checkers (scripts/checker-deltas.py: judges, plants, scenario deletions), written to the job
+  # summary of every pull request and push for the reviewer. A report, never a failing gate: a
+  # change may need the lines (AGENTS.md), and a checker change is read apart from the engine
+  # change it accompanies. A push compares against the commit main held before it.
   prod-lines:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - run: python3 scripts/prod-lines.py --base "origin/${BASE_REF}" --markdown >> "$GITHUB_STEP_SUMMARY"
+      - run: |
+          python3 scripts/prod-lines.py --base "$BASE" --markdown >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/checker-deltas.py --base "$BASE" --markdown >> "$GITHUB_STEP_SUMMARY"
         env:
-          BASE_REF: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
 
   # The S3 store against a real server: MinIO in Docker, with the throwaway local credentials
   # already in scripts/minio.sh, and Toxiproxy in front of it for the network-fault tests (built

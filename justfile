@@ -2,7 +2,7 @@
 default: check
 
 # The land gate: format, lints, tests. A branch lands only when this is green.
-check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test sim-fresh
+check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test checker-deltas-test sim-fresh
 
 fmt-check:
     cargo fmt --all -- --check
@@ -226,6 +226,10 @@ planted-bugs-names:
 # The nightly's seed classifier (scripts/sim_classify.py): its labels, its parsing, its report.
 sim-classify-test:
     python3 scripts/test_sim_classify.py
+
+# The checker-delta list's classification (scripts/checker-deltas.py), over fake paths and diffs.
+checker-deltas-test:
+    python3 scripts/test_checker_deltas.py
 
 # The unaided judge's own test, over fake rows: within budget passes, over budget fails, a miss
 # that is found fails.
