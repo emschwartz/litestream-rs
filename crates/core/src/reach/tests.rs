@@ -1,13 +1,653 @@
-//! The ledger's rules, each over a short explicit history.
+//! An exhaustive model of the ledger: every short history of sends, answers, listings, drops,
+//! wipes, restarts, another writer's puts and late landings, with the engine's side of each
+//! step decided only through [`ReplicaReach`] and [`Takeovers`] and the world kept apart.
+//!
+//! The world is the replica's level-0 keys with whose content each holds, the puts whose answer
+//! was lost and that may still land, the staging directory, the takeover record, and the WAL's
+//! word (the newest content this database staged under each key). The engine's steps follow the
+//! actor's: a sync step stages the next file (a bridge where the ledger says the id is in doubt),
+//! the uploader puts the file after the confirmed one or lists first, a listing's newest file is
+//! judged by its bytes against staging, a staged file lost twice is dropped with what follows it,
+//! and a boot lists, drops what diverged and recovers. Three laws are judged at every step:
+//! - an own put is never judged another writer's (a stop for another writer names a file only
+//!   another writer put);
+//! - another writer's file is never confirmed as this engine's, but at ids a bridge burned, which
+//!   the engine takes as its own by decision (`docs/decisions/D425.md`);
+//! - no key is sent while a put of it with other content may still land.
 
-use lsr_ltx::Txid;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use super::{ReplicaReach, boot_doubt};
+use lsr_ltx::{Txid, TxidRange};
+
+use super::{ReplicaReach, Takeovers, boot_doubt, boot_drop_through};
+use crate::layout::{FileKey, Level};
 use crate::takeover::TakeoverRecord;
 use crate::upload::UploadState;
 
+/// Ids run 1 to this: room for a file, a lost put, a bridge and its cap.
+const MAX_ID: u64 = 5;
+
+/// Events per history.
+const DEPTH: usize = 10;
+
 fn txid(n: u64) -> Option<Txid> {
     Txid::new(n)
+}
+
+fn num(txid: Option<Txid>) -> u64 {
+    txid.map_or(0, Txid::get)
+}
+
+fn record(n: u64) -> TakeoverRecord {
+    TakeoverRecord::through(txid(n).unwrap())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Writer {
+    Own,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Content {
+    writer: Writer,
+    version: u8,
+}
+
+/// A level-0 key: its first and last id.
+type Key = (u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Answer {
+    /// Committed, and the answer read.
+    Ok,
+    /// The answer lost; the put lands later, or never.
+    Lost,
+    /// The answer lost; the put landed.
+    LostLanded,
+    /// Refused before anything was published.
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Event {
+    Stage,
+    Send(Answer),
+    List { torn: bool },
+    Drop,
+    OtherPut,
+    Land(usize),
+    Crash { wipe: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Law {
+    OwnPutForeign(Key),
+    OtherFileMine(Key),
+    TwoContents(Key),
+}
+
+/// The engine's memory: lost at a crash.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Engine {
+    reach: ReplicaReach,
+    takeovers: Takeovers,
+    /// The newest staged id the course names (`Course::staged`).
+    pos: u64,
+    /// The next sync step is a snapshot.
+    snapshot: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct World {
+    replica: BTreeMap<Key, Content>,
+    late: Vec<(Key, Content)>,
+    staged: Vec<(Key, Content)>,
+    wal: BTreeMap<Key, Content>,
+    record: Option<u64>,
+    /// The newest id taken as this engine's own for a put in doubt (`docs/decisions/D425.md`):
+    /// the id in doubt and the next, which the bridge takes.
+    burned: u64,
+    /// The ids of the puts whose answer was lost.
+    doubted: BTreeSet<u64>,
+    versions: u8,
+    /// The history reached an accepted reuse of the first id: it is not explored further.
+    excused: bool,
+    /// `None`: stopped.
+    engine: Option<Engine>,
+}
+
+/// What a listing found.
+enum Listing {
+    At(UploadState),
+    Diverged(u64),
+    Foreign(Key),
+}
+
+impl World {
+    fn new() -> Self {
+        let mut world = Self {
+            replica: BTreeMap::new(),
+            late: Vec::new(),
+            staged: Vec::new(),
+            wal: BTreeMap::new(),
+            record: None,
+            burned: 0,
+            doubted: BTreeSet::new(),
+            versions: 0,
+            excused: false,
+            engine: None,
+        };
+        world.boot().unwrap();
+        world
+    }
+
+    fn fresh(&mut self, writer: Writer) -> Content {
+        self.versions = self.versions.saturating_add(1);
+        Content {
+            writer,
+            version: self.versions,
+        }
+    }
+
+    fn newest_staged(&self) -> u64 {
+        self.staged.last().map_or(0, |(key, _)| key.1)
+    }
+
+    fn replica_newest(&self) -> u64 {
+        self.replica.keys().map(|key| key.1).max().unwrap_or(0)
+    }
+
+    /// The level-0 key a listing shows ending at `id`: the one that starts first.
+    fn listed_tail(&self, id: u64) -> Option<(Key, Content)> {
+        self.replica
+            .iter()
+            .filter(|(key, _)| key.1 == id)
+            .min_by_key(|(key, _)| key.0)
+            .map(|(key, content)| (*key, *content))
+    }
+
+    fn engine(&mut self) -> &mut Engine {
+        self.engine.as_mut().unwrap()
+    }
+
+    /// A stop for another writer over `key`: only another writer's file may cause it.
+    fn foreign(&mut self, key: Key) -> Result<(), Law> {
+        self.engine = None;
+        match self.replica.get(&key) {
+            Some(content) if content.writer == Writer::Own => Err(Law::OwnPutForeign(key)),
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// The engine now takes `id` as its own on the replica. Two kinds of id are its own by
+    /// decision whoever's file is there: one a bridge burned (`docs/decisions/D425.md`), and one
+    /// its own put of whose answer was lost, whose staged bytes a drop took since
+    /// (`docs/decisions/D351.md`). Nothing local tells such a put from another writer's file.
+    fn mine(&self, id: u64) -> Result<(), Law> {
+        match self.listed_tail(id) {
+            Some((key, content))
+                if content.writer == Writer::Other
+                    && id > self.burned
+                    && !self.doubted.contains(&id) =>
+            {
+                Err(Law::OtherFileMine(key))
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// The uploader's listing (`upload::list_step`), with the bound and the ids the drops
+    /// vouched for that the caller passes.
+    fn list(&self, state: UploadState, bound: u64, vouched: u64, torn: bool) -> Listing {
+        let newest = self.replica_newest();
+        let confirmed = num(state.confirmed());
+        if newest > bound {
+            return Listing::Foreign(self.listed_tail(newest).unwrap().0);
+        }
+        if newest < confirmed {
+            return Listing::At(UploadState::ListFirst { confirmed: None });
+        }
+        if newest == confirmed {
+            return Listing::At(UploadState::At(txid(newest)));
+        }
+        let (key, content) = self.listed_tail(newest).unwrap();
+        let first = self.staged.iter().find(|(staged, _)| staged.0 >= key.0);
+        let bridged = first
+            .is_some_and(|(staged, _)| key.0 == newest && staged.0 == newest && staged.1 > newest);
+        let copy = first.filter(|(staged, _)| *staged == key);
+        let replace = match copy {
+            _ if bridged => true,
+            None => false,
+            Some(_) if torn => {
+                if newest <= vouched {
+                    return Listing::Diverged(newest);
+                }
+                true
+            }
+            Some((_, staged)) if *staged == content => false,
+            Some(_) => return Listing::Diverged(newest),
+        };
+        let known = if replace {
+            key.0.saturating_sub(1).max(confirmed)
+        } else {
+            newest
+        };
+        Listing::At(UploadState::At(txid(known)))
+    }
+
+    /// The actor's `set_upload` after a step that confirmed `state`, judged.
+    fn confirm(&mut self, state: UploadState) -> Result<(), Law> {
+        let was = num(self.engine().reach.confirmed());
+        let now = num(state.confirmed());
+        self.engine().reach.answered(state);
+        if now > was { self.mine(now) } else { Ok(()) }
+    }
+
+    /// The actor's handling of a listing taken while running.
+    fn listed(
+        &mut self,
+        state: UploadState,
+        bound: u64,
+        vouched: u64,
+        torn: bool,
+    ) -> Result<(), Law> {
+        let newest = txid(self.replica_newest());
+        match self.list(state, bound, vouched, torn) {
+            Listing::Foreign(key) => self.foreign(key),
+            Listing::At(listed) => {
+                self.engine().reach.listed(listed, newest);
+                self.confirm(listed)
+            }
+            Listing::Diverged(tail) => self.diverged(tail),
+        }
+    }
+
+    /// `Actor::diverged`: the replica's verifying object at `tail` differs from staging.
+    fn diverged(&mut self, tail: u64) -> Result<(), Law> {
+        let token = self.staged.iter().any(|(key, _)| key.1 == tail);
+        if token && !self.engine().reach.vouches(txid(tail).unwrap()) {
+            let key = self.listed_tail(tail).unwrap().0;
+            return self.foreign(key);
+        }
+        self.vouch_before_drop(tail, Some(tail));
+        self.confirm(UploadState::At(txid(tail)))?;
+        self.lose_staged(tail, Some(tail));
+        Ok(())
+    }
+
+    /// `Actor::vouch_before_drop`: the driver writes the record at once.
+    fn vouch_before_drop(&mut self, from: u64, cap: Option<u64>) {
+        let engine = self.engine();
+        let through =
+            engine
+                .reach
+                .drop_through(txid(engine.pos), txid(from).unwrap(), cap.and_then(txid));
+        if let Some(through) = through.filter(|through| !engine.takeovers.covers(*through)) {
+            self.write_record(through.get());
+        }
+    }
+
+    fn write_record(&mut self, through: u64) {
+        self.record = Some(through);
+        self.engine().takeovers.remember(record(through));
+    }
+
+    /// `Actor::lose_staged`.
+    fn lose_staged(&mut self, from: u64, cap: Option<u64>) {
+        let engine = self.engine();
+        let vouched =
+            engine
+                .reach
+                .drop_through(txid(engine.pos), txid(from).unwrap(), cap.and_then(txid));
+        self.staged.retain(|(key, _)| key.1 < from);
+        let engine = self.engine();
+        engine.reach.dropped(txid(from).unwrap(), vouched);
+        engine.pos = from.saturating_sub(1);
+        engine.snapshot = true;
+        let burns = engine.reach.burns(txid(from.saturating_sub(1)))
+            || (from == 1 && engine.reach.doubt_open());
+        if burns {
+            self.burned = self.burned.max(from.saturating_add(1));
+        }
+    }
+
+    /// A put of this engine's of `key` is confirmed: a record below it is spent and deleted.
+    fn spend(&mut self, key: Key) {
+        let engine = self.engine();
+        engine.takeovers.spend(txid(key.1).unwrap());
+        if let Some(spent) = engine.takeovers.spent() {
+            engine.takeovers.forget(spent);
+            self.record = None;
+        }
+    }
+
+    /// The file the uploader plans after the confirmed one, if the course names one.
+    fn planned(&self) -> Option<(Key, Option<Content>)> {
+        let engine = self.engine.as_ref()?;
+        let UploadState::At(confirmed) = engine.reach.state() else {
+            return None;
+        };
+        let next = num(confirmed).saturating_add(1);
+        if next > engine.pos {
+            return None;
+        }
+        let file = self.staged.iter().find(|(key, _)| key.0 == next);
+        Some(file.map_or(((next, next), None), |(key, content)| {
+            (*key, Some(*content))
+        }))
+    }
+
+    fn step(&mut self, event: Event) -> Option<Result<(), Law>> {
+        self.engine.as_ref()?;
+        match event {
+            Event::Stage => self.stage().map(Ok),
+            Event::Send(answer) => self.send(answer),
+            Event::List { torn } => self.list_first(torn),
+            Event::Drop => {
+                let (key, _) = self.planned()?;
+                // A bridge whose put is in doubt, lost from staging: the next bridge takes the
+                // same two ids (the bridge is always `(T+1)-(T+2)`, `docs/decisions/D425.md`), so
+                // new content goes under the key the lost put may still land at. Open: the
+                // bridge would have to reach past the dropped one. Such a history ends here.
+                self.excused |= key.0 != key.1 && self.late.iter().any(|(late, _)| *late == key);
+                self.vouch_before_drop(key.0, None);
+                self.lose_staged(key.0, None);
+                Some(Ok(()))
+            }
+            Event::OtherPut => {
+                let id = self.replica_newest().saturating_add(1);
+                (id <= MAX_ID).then_some(())?;
+                let content = self.fresh(Writer::Other);
+                self.replica.insert((id, id), content);
+                Some(Ok(()))
+            }
+            Event::Land(at) => {
+                (at < self.late.len()).then_some(())?;
+                let (key, content) = self.late.remove(at);
+                self.replica.entry(key).or_insert(content);
+                Some(Ok(()))
+            }
+            Event::Crash { wipe } => {
+                // The next boot's sweep aborts a bridge still in flight: it goes in parts
+                // whatever its size. Nothing revokes a single put already sent.
+                self.late.retain(|(key, _)| key.0 == key.1);
+                if wipe {
+                    self.staged.clear();
+                    self.record = None;
+                }
+                Some(self.boot())
+            }
+        }
+    }
+
+    /// A sync step: the next file, a bridge over an id in doubt.
+    fn stage(&mut self) -> Option<()> {
+        let engine = self.engine.as_ref()?;
+        let after = if engine.snapshot {
+            engine.pos.max(num(engine.reach.confirmed()))
+        } else {
+            engine.pos
+        };
+        // A drop over a replica with nothing confirmed leaves id 1 in doubt, and the first file
+        // is `1-1` all the same: nothing is bridged over an empty replica (`boot_doubt`). A late
+        // put of the dropped file can then meet new content under `1-1`; the create-only
+        // condition lets one land, as at a start over an empty replica. Such a history ends here.
+        self.excused |= after == 0 && engine.reach.doubt_open();
+        let key = match engine.reach.bridge_through(txid(after)) {
+            Some(through) => (after.saturating_add(1), through.get()),
+            None => (after.saturating_add(1), after.saturating_add(1)),
+        };
+        (key.1 <= MAX_ID).then_some(())?;
+        if key.1 > key.0 {
+            // `Actor::vouch_bridge`.
+            let through = txid(key.1)?;
+            self.engine().reach.burn(through);
+            if !self.engine().takeovers.covers(through) {
+                self.write_record(key.1);
+            }
+            self.burned = self.burned.max(key.1);
+        }
+        let content = self.fresh(Writer::Own);
+        self.staged.push((key, content));
+        self.wal.insert(key, content);
+        let engine = self.engine();
+        engine.pos = key.1;
+        engine.snapshot = false;
+        Some(())
+    }
+
+    fn send(&mut self, answer: Answer) -> Option<Result<(), Law>> {
+        let (key, content) = self.planned()?;
+        let content = content?;
+        let state = self.engine().reach.state();
+        let range = TxidRange::new(txid(key.0)?, txid(key.1)?)?;
+        if answer != Answer::Refused {
+            self.engine().reach.asked(FileKey::new(Level::ZERO, range));
+        }
+        if self
+            .late
+            .iter()
+            .any(|(late, was)| *late == key && *was != content)
+        {
+            return Some(Err(Law::TwoContents(key)));
+        }
+        let list_first = UploadState::ListFirst {
+            confirmed: state.confirmed(),
+        };
+        if matches!(answer, Answer::Lost | Answer::LostLanded) {
+            self.doubted.extend(key.0..=key.1);
+        }
+        Some(match answer {
+            Answer::Refused => Ok(()),
+            Answer::Lost => {
+                self.late.push((key, content));
+                self.late.sort();
+                self.late.dedup();
+                self.engine().reach.answered(list_first);
+                Ok(())
+            }
+            Answer::LostLanded => {
+                self.replica.entry(key).or_insert(content);
+                self.engine().reach.answered(list_first);
+                Ok(())
+            }
+            Answer::Ok => match self.replica.get(&key) {
+                None => {
+                    self.replica.insert(key, content);
+                    self.engine().reach.answered(UploadState::At(txid(key.1)));
+                    self.spend(key);
+                    Ok(())
+                }
+                Some(held) if *held == content => {
+                    let confirmed = self.confirm(UploadState::At(txid(key.1)));
+                    self.spend(key);
+                    confirmed
+                }
+                // `upload::taken`: relisted with the staged bound and no vouched ids.
+                Some(_) => {
+                    let pos = self.engine().pos;
+                    self.listed(list_first, pos, 0, false)
+                }
+            },
+        })
+    }
+
+    /// The uploader's listing, when it lists before writing.
+    fn list_first(&mut self, torn: bool) -> Option<Result<(), Law>> {
+        let engine = self.engine.as_ref()?;
+        let state = engine.reach.state();
+        (state != UploadState::At(state.confirmed())).then_some(())?;
+        let newest = self.replica_newest();
+        if torn {
+            // Only a tail with a staged copy under its key reads torn beside it, and only this
+            // engine's own: another writer's object that also reads torn twice is two faults
+            // at once, outside this model.
+            let (key, content) = self.listed_tail(newest)?;
+            (content.writer == Writer::Own).then_some(())?;
+            self.staged.iter().find(|(staged, _)| *staged == key)?;
+        }
+        let bound = num(engine.reach.own_through(txid(engine.pos)));
+        let vouched = num(engine.reach.vouched());
+        Some(self.listed(state, bound, vouched, torn))
+    }
+
+    /// A boot: list, drop what diverged, recover (`Actor::boot_attempt`). A drop it needs a
+    /// record for asks, and the boot runs again over it.
+    fn boot(&mut self) -> Result<(), Law> {
+        loop {
+            if let Some(booted) = self.boot_once() {
+                return booted;
+            }
+        }
+    }
+
+    fn boot_once(&mut self) -> Option<Result<(), Law>> {
+        let held = self.record.map(record);
+        let mut takeovers = Takeovers::default();
+        if let Some(held) = held {
+            takeovers.remember(held);
+        }
+        let covers = |id: u64| txid(id).is_some_and(|id| takeovers.covers(id));
+        let local = self.newest_staged();
+        let start = UploadState::ListFirst { confirmed: None };
+        let newest = self.replica_newest();
+        let (upload, diverged) = match self.list(start, MAX_ID, 0, false) {
+            Listing::At(state) => (state, None),
+            Listing::Diverged(tail) => (UploadState::At(txid(tail)), Some(tail)),
+            Listing::Foreign(key) => return Some(self.foreign(key)),
+        };
+        let torn = ReplicaReach::torn_tail(upload, txid(newest));
+        let tip = num(upload.confirmed());
+        if let Some(from) = diverged {
+            if !covers(tip) {
+                let (key, _) = self.listed_tail(tip)?;
+                return Some(self.foreign(key));
+            }
+            if local > 0 && !covers(local) {
+                let at = |id| txid(id).unwrap();
+                let through = boot_drop_through(txid(tip), at(tip), at(local), at(from));
+                if !covers(through.get()) {
+                    self.record = Some(through.get());
+                    return None;
+                }
+            }
+            self.staged.retain(|(key, _)| key.1 < from);
+        }
+        let staged = self.newest_staged();
+        let wanted = tip > 0 && staged < tip && (staged == 0 || local < tip);
+        let vouched = wanted
+            && self
+                .listed_tail(tip)
+                .is_some_and(|(key, content)| self.wal.get(&key) == Some(&content));
+        let fresh = local == 0 && held.is_none();
+        if !vouched && tip > 0 && local < tip && !covers(tip) {
+            let (key, content) = self.listed_tail(tip)?;
+            // A new meta directory compares the database with the replica instead (`identity`).
+            if !(fresh && content.writer == Writer::Own) {
+                return Some(self.foreign(key));
+            }
+        }
+        let behind = tip > 0 && staged < tip;
+        let (pos, snapshot) = if vouched {
+            (tip, false)
+        } else {
+            (
+                staged,
+                diverged.is_some() || behind || (tip == 0 && staged == 0),
+            )
+        };
+        // Over an empty replica the first file is `1-1`, as Go's is, and nothing is bridged
+        // (`docs/decisions/D425.md`): a lost put of an earlier process's first file may meet it.
+        // The create-only condition lets one land, and a stop for another writer over the other
+        // is the accepted excuse (`docs/decisions/D407.md`). Such a history ends here.
+        self.excused |= tip == 0 && !self.late.is_empty();
+        let doubt = boot_doubt(txid(tip), txid(local), held);
+        self.burned = self.burned.max(num(doubt.and_then(Txid::next)));
+        self.engine = Some(Engine {
+            reach: ReplicaReach::booted(upload, torn, doubt),
+            takeovers,
+            pos,
+            snapshot,
+        });
+        Some(if tip > 0 { self.mine(tip) } else { Ok(()) })
+    }
+
+    fn events(&self) -> Vec<Event> {
+        let mut events = vec![
+            Event::Stage,
+            Event::Send(Answer::Ok),
+            Event::Send(Answer::Lost),
+            Event::Send(Answer::LostLanded),
+            Event::Send(Answer::Refused),
+            Event::List { torn: false },
+            Event::List { torn: true },
+            Event::Drop,
+            Event::OtherPut,
+            Event::Crash { wipe: false },
+            Event::Crash { wipe: true },
+        ];
+        events.extend((0..self.late.len()).map(Event::Land));
+        events
+    }
+}
+
+#[test]
+fn every_short_history_keeps_the_three_laws() {
+    let mut seen = HashSet::new();
+    let mut frontier = vec![(World::new(), Vec::new())];
+    let mut histories = 0_u64;
+    for _ in 0..DEPTH {
+        let mut next = Vec::new();
+        for (world, path) in frontier {
+            for event in world.events() {
+                let mut after = world.clone();
+                let Some(judged) = after.step(event) else {
+                    continue;
+                };
+                let mut path: Vec<Event> = path.clone();
+                path.push(event);
+                histories += 1;
+                if let Err(law) = judged {
+                    panic!("{law:?} after {path:?}");
+                }
+                if after.engine.is_some() && !after.excused && seen.insert(after.clone()) {
+                    next.push((after, path));
+                }
+            }
+        }
+        frontier = next;
+    }
+    assert!(histories > 10_000, "only {histories} histories");
+}
+/// Runs `events` from a fresh world, each of which must be possible where it falls.
+fn replay(events: &[Event]) -> Result<(), Law> {
+    let mut world = World::new();
+    for event in events {
+        world
+            .step(*event)
+            .expect("an event the history cannot take")?;
+    }
+    Ok(())
+}
+
+/// The history that found a running drop forgetting the id in doubt: two files staged, the
+/// first put answered, the second put's answer lost, a restart, the second staged file lost
+/// twice, a restart, the next file staged and put while the lost put of 2 may still land.
+#[test]
+fn a_put_in_doubt_survives_a_drop_and_two_restarts() {
+    let history = [
+        Event::Stage,
+        Event::Stage,
+        Event::Send(Answer::Ok),
+        Event::Send(Answer::Lost),
+        Event::Crash { wipe: false },
+        Event::Drop,
+        Event::Crash { wipe: false },
+        Event::Stage,
+        Event::Send(Answer::Ok),
+    ];
+    assert_eq!(replay(&history), Ok(()));
 }
 
 /// A boot leaves id 2 in doubt: staging held 2 and the replica ends at 1, so a put of 2 may

@@ -6,5 +6,7 @@ fix = "claude/ownership-ledger"
 package = "lsr-core"
 tests = [
     "reach::tests::a_drop_of_the_file_in_doubt_keeps_the_doubt_across_a_restart",
+    "reach::tests::a_put_in_doubt_survives_a_drop_and_two_restarts",
+    "reach::tests::every_short_history_keeps_the_three_laws",
 ]
 unaided_miss = "Needs a lost put of the file past the replica's tip, a restart, that staged file lost twice, a second restart and a late landing after the next file, in one history; the named test checks the record directly."

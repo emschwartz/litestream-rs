@@ -13,6 +13,15 @@
 //! records the driver is asked to write, holds, and deletes live in [`Takeovers`], which a
 //! rebuild keeps. A boot builds a new [`ReplicaReach`] from its listing, what staging held and
 //! the record ([`boot_doubt`], [`boot_drop_through`]).
+//!
+//! Three laws hold over every order of sends, answers, listings, drops, wipes, restarts,
+//! another writer's puts and late landings (the exhaustive model in `tests`): a put of this
+//! engine's is never judged another writer's; another writer's file is never confirmed as this
+//! engine's, but at the ids this engine takes as its own by decision (an id in doubt and the
+//! next, `docs/decisions/D425.md`, and an id of a put whose answer was lost and whose staged
+//! bytes a drop took, `docs/decisions/D351.md`); and no key is sent while a put of it with
+//! other content may still land. The model's exceptions are listed in
+//! `docs/decisions/D427.md`.
 
 use lsr_ltx::{Txid, TxidRange};
 
