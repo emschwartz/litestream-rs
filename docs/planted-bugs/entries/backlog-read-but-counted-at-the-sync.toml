@@ -1,0 +1,12 @@
+# The checkpoint reads the committed end before the barrier but still decides whether to move the
+# backlog out from under it by the frames its tick's sync counted: a commit that lands after the
+# sync's staging write and before that read is copied under the barrier, and the read, having
+# seen it, earns no allowance for it (docs/decisions/D447.md).
+name = "backlog-read-but-counted-at-the-sync"
+fix = "claude/barrier-frames"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "write_barrier::a_commit_between_the_sync_and_the_checkpoints_count_is_moved_with_the_backlog",
+]
+unaided = 50
