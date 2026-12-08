@@ -890,6 +890,17 @@ recovery = "Automatic"
 detected_by = "core::`a_truncate_overtaken_at_its_bump_stays_pinned`, core::`a_truncate_overtaken_at_its_bump_follows_the_next_generation`, sqlite::`a_truncate_overtaken_at_its_bump_fails_nothing`; plant::`busy-bump-fails-the-checkpoint`, plant::`busy-bump-fails-the-checkpoint-sqlite`"
 
 [[row]]
+table = "Checkpoint"
+id = "CKPT-13"
+circumstance = "More frames wait than a barrier may copy (twice the PASSIVE threshold, at least 64), and another connection's read holds back the copy that runs with no barrier held (D307)"
+response = "The checkpoint counts the backlog again after that copy. Still past the bound, it is skipped (`LockBusy`) and asked for again as in CKPT-10, so the PASSIVE under the barrier never copies the backlog the reader held back, even when the reader leaves just before it. Within the bound, the PASSIVE follows as always (D447)"
+signal = "debug \"checkpoint skipped: the database's write lock is busy\""
+at_risk = "None. The WAL grows while the reader stays, as it does under any reader"
+recovery = "The reader ends"
+detected_by = "core::`a_backlog_copy_a_reader_held_back_is_lock_busy`, sim::`a_backlog_whose_reader_leaves_after_the_copy_is_not_copied_under_the_barrier`, oracle::`BarrierCopiedFrames`"
+notes = "Before, the PASSIVE followed a held-back copy: a reader that left between the two made one barrier copy the whole backlog (simulator seed 0x4a5e2a254e075276, 129 frames)"
+
+[[row]]
 table = "Upload"
 id = "UP-1"
 circumstance = "A staged file is next (the confirmed transaction plus one). It is streamed through the LTX decoder while copied to an upload no listing can see; the commit happens only if the file verifies, its header names its key, and its bytes match its token (`upload.rs`). Each PUT and part is signed with the SHA-256 of its body, which the store checks"

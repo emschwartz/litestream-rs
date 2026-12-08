@@ -1385,6 +1385,43 @@ fn a_backlog_copy_refused_is_lock_busy_and_a_failed_one_is_a_fault() {
     );
 }
 
+/// Another reader held the backlog copy back: the PASSIVE under the barrier would copy what it
+/// held back as soon as that reader let go, with every writer waiting, so a copy that leaves
+/// more than the bound is asked again later, as a refused one is. One that leaves the bound or
+/// less goes on to the barrier as always.
+#[test]
+fn a_backlog_copy_a_reader_held_back_is_lock_busy() {
+    // 90 commits after the proof's own frame make 91; the bound is 80.
+    for (backfilled, deferred) in [(10, true), (11, false)] {
+        let (mut rig, proof) = behind_a_snapshot(90);
+        let mut ck = UnderBarrier::new(&rig);
+        ck.inner.script(CheckpointScript {
+            busy: true,
+            effect: CheckpointEffect::Backfill(backfilled),
+        });
+        let done = run_on(
+            &mut rig,
+            &mut ck,
+            proof,
+            CheckpointMode::Passive,
+            &barrier_policy(40),
+        )
+        .unwrap();
+        assert_eq!(
+            done.outcome == CheckpointOutcome::LockBusy,
+            deferred,
+            "{backfilled}: {:?}",
+            done.outcome
+        );
+        assert_eq!(ck.copied, if deferred { 0 } else { 80 }, "{backfilled}");
+        let passive = ck
+            .inner
+            .calls()
+            .contains(&CheckpointCall::Checkpoint(CheckpointMode::Passive));
+        assert_eq!(passive, !deferred, "{backfilled}");
+    }
+}
+
 /// A writer that restarted the WAL after the move (every frame was backfilled and the read
 /// fell on mark 0) overtook the checkpoint: the position stays pinned to the new hold and
 /// nothing more runs.

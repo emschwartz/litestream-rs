@@ -38,7 +38,9 @@
 //!   drill's writer waited 5.9 s on one). Here a barrier of its own seals and moves the read to
 //!   the committed end ([`Checkpointer::renew_read`]), the copy runs from the writer connection
 //!   with no barrier held ([`CheckpointMode::Backlog`]), and the ordinary PASSIVE follows over
-//!   what was committed meanwhile (docs/decisions/D307.md).
+//!   what was committed meanwhile (docs/decisions/D307.md). A copy another reader held back,
+//!   leaving more than the bound, is asked again later, never followed by the PASSIVE
+//!   (docs/decisions/D447.md).
 //!
 //! Protocol notes. A PASSIVE takes a write barrier, seals (syncs through the committed end),
 //! checkpoints, and releases the barrier on every path; a barrier that could not be released never
@@ -326,7 +328,9 @@ pub(crate) fn after_sync(
 pub enum CheckpointOutcome {
     /// Another connection held the write lock when the PASSIVE asked for its barrier: SQLite
     /// was not asked to checkpoint and nothing changed. The application is writing; the
-    /// decision is asked again after [`lock_busy_wait`].
+    /// decision is asked again after [`lock_busy_wait`]. The same when a backlog copy ran
+    /// with no barrier held and another connection's checkpoint lock or read held it back:
+    /// the PASSIVE under the barrier would copy that backlog (docs/decisions/D447.md).
     LockBusy,
     /// SQLite could not finish and the WAL is the same generation.
     Busy,
@@ -854,7 +858,8 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
     /// Moves the read to the committed end under a barrier of its own, then copies the frames
     /// below it with the barrier released while the application writes on. The PASSIVE under
     /// the next barrier then copies only what was committed meanwhile. `false` when the
-    /// barrier or the copy was refused.
+    /// barrier or the copy was refused, or when another reader held the copy back and more
+    /// than the bound still waits.
     async fn copy_backlog(&mut self) -> Result<bool, Fault> {
         let barrier = self.ck.begin_barrier();
         if barrier == Err(SourceError::Busy) {
@@ -872,6 +877,12 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
                 // would copy the whole backlog once it let go: ask again later instead.
                 Err(SourceError::Busy) => return Ok(false),
                 Err(err) => return Err(Fault::from_source(err)),
+            }
+            // Another reader's mark held the copy back. The PASSIVE would copy what that reader
+            // held back as soon as it let go, which may be before the PASSIVE asks: count again,
+            // and ask again later as for a refused copy (docs/decisions/D447.md).
+            if self.backlog()? > self.barrier_frames {
+                return Ok(false);
             }
         }
         Ok(true)
