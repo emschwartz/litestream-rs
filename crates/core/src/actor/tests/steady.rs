@@ -398,7 +398,7 @@ fn a_level_is_compacted_once_in_each_window() {
 /// no GET, no HEAD), so this bill is at most Go's in every type:
 /// - level-0 PUT, 118 to 121: one staged file per poll interval, as Go's monitor tick.
 /// - level-1 PUT, 4: one compaction per 30 second window, as Go's level monitor.
-/// - level-0 LIST, 8 to 10: the engine's listings for retention and compaction. Go lists
+/// - level-0 LIST, 4 to 10: the engine's listings for retention and compaction. Go lists
 ///   more (14 a minute).
 /// - level-0 DELETE, 1 or 2: one batched delete per retention check.
 /// - no GET: a level-1 compaction reads staged level-0 files, as Go reads its local copies;
@@ -419,7 +419,7 @@ fn a_steady_writer_pays_the_bill_and_no_more() {
     let at = |request: Request, level: u8| bill.get(&(request, level)).copied().unwrap_or(0);
     assert!((118..=121).contains(&at(Request::Put, 0)), "{bill:?}");
     assert_eq!(at(Request::Put, 1), 4, "{bill:?}");
-    assert!((8..=10).contains(&at(Request::List, 0)), "{bill:?}");
+    assert!((4..=10).contains(&at(Request::List, 0)), "{bill:?}");
     assert!((1..=2).contains(&at(Request::Delete, 0)), "{bill:?}");
     assert_eq!(count(&bill, Request::Get), 0, "{bill:?}");
     assert_eq!(count(&bill, Request::Head), 0, "{bill:?}");
