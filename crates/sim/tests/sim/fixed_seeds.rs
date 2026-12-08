@@ -269,6 +269,10 @@ mod asked_before_boot {
                 shape: FaultShape::Error(transient),
             },
             Op::RequestSnapshot,
+            // A first start over an empty replica takes four ticks to reach the boot's
+            // snapshot retried after the failed stage: the bridge and its cap come first.
+            Op::Tick,
+            Op::Tick,
             Op::Tick,
             Op::Tick,
             Op::Vacuum { page_size: None },
