@@ -53,6 +53,7 @@ A state nothing reaches prints as a missing line, which nobody reads. Keep a req
 
 - **Canaries on every checker and script**: a no-op plant must be reported as survived, a known-fatal plant as killed, and the commit of the tree under test is asserted before each verdict.
 - Tests that show the judge can say no are filed as "the checker can fail". They are not evidence about the engine.
+- **A new oracle or judge lands alone, before the change it judges, and runs on fresh seeds (`just sim-pr`) at the old commit**; its firing rate goes in the record line. A fresh failure there is "too strict" until shown otherwise: the oracle's predicate is read against the design's accepted cases first. Its law and accepted exceptions are written once, in the decision file, and the oracle and the model cite that file rather than restate it.
 - **A checker changed after it fired gains an assertion for what it saw.** A reset, an allowance or a narrower workload with no new assertion makes the detector quieter exactly where it worked.
 
 ## 6. Confirming: running against a known bug, or for a number
