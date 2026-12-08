@@ -102,6 +102,12 @@ impl FrameCheck {
 }
 
 /// Go's `lastPageMatch` for the newest staged file read at boot (`db.go:1963-2007`).
+///
+/// It runs once per boot, at the cost of one read of that file. Go runs it on every sync, so
+/// after a snapshot the size of the database each sync decodes the snapshot again
+/// (benbjohnson/litestream#1508); here each sync after the boot resumes from the
+/// [`FrameCursor`] the match yields and reads no staged file (pinned by the actor test
+/// `a_boot_reads_the_newest_staged_file_once_and_syncs_after_it_read_none_of_it`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastPageCheck {
     /// The WAL's frame before the end has the page and bytes the newest staged file holds.
