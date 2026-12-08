@@ -7,9 +7,9 @@ index 5d685064e..527e07e7a 100644
          })),
          (UploadPlan::List, _) => {
 +            in_flight.1 = matches!(state, UploadState::ListFirst { .. });
-             let (listed, _, inventory) =
+             let (listed, _, _) =
                  list_step(state, staging, remote, newest_staged, reach.vouched()).await?;
-             reach.listed(listed.state, inventory.newest());
+             Ok(Some(listed))
 @@ -889,7 +890,7 @@ pub(crate) struct Sending {
  
  /// The upload task's file part-way sent, if any: at most one, kept between steps.

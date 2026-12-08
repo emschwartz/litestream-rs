@@ -1,7 +1,8 @@
-# A listing that judges the replica's newest level-0 file torn leaves it unconfirmed, and the
-# engine's own reach stays below it: when the staged copy is lost before it is put again, the drop
-# keeps a takeover record short of the tail, the snapshot takes the tail's id, and the engine stops
-# for another writer over its own earlier upload (docs/decisions/D406.md).
+# A boot whose listing judges the replica's newest level-0 file torn finds no id in doubt, so the
+# engine's own reach stays below that file: when the staged copy is lost before it is put again, the
+# drop keeps a takeover record short of the tail, the snapshot takes the tail's id, and the engine
+# stops for another writer over its own earlier upload (docs/decisions/D406.md). The torn tail's id
+# is held in doubt since docs/decisions/D425.md, which is the only guard now: the patch removes it.
 name = "torn-tail-outside-own-reach"
 fix = "claude/nightly-drain-otherwriter"
 package = "lsr-core"

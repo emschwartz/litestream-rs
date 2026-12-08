@@ -1,14 +1,18 @@
 diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
-index dd45c0cef..8c984607e 100644
+index 3b95abaf4..46af0e8ea 100644
 --- a/crates/core/src/reach.rs
 +++ b/crates/core/src/reach.rs
-@@ -92,7 +92,8 @@ impl ReplicaReach {
-     /// what the listing confirmed: a tail it judged torn, which the engine takes for its own put,
-     /// since it would write its staged copy over it.
-     pub(crate) fn torn_tail(state: UploadState, newest: Option<Txid>) -> Option<Txid> {
--        newest.filter(|newest| Some(*newest) > state.confirmed())
-+        let _ = (state, newest);
-+        None
-     }
+@@ -377,11 +377,8 @@ pub(crate) fn boot_doubt(
+     local: Option<Txid>,
+     record: Option<TakeoverRecord>,
+ ) -> Option<Txid> {
+-    let tip = tip?;
+-    let remembered = record.is_some_and(|record| record.txid() > tip);
+-    (local != Some(tip) || remembered)
+-        .then(|| tip.next())
+-        .flatten()
++    let _ = (tip, local, record);
++    None
+ }
  
-     /// What the uploader plans from.
+ /// What a boot's drop of staged files from `from` vouches for: the newest staged transaction
