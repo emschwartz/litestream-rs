@@ -149,8 +149,9 @@ pub enum Synced {
         txs: u32,
         /// Whether the file may change the database: false only when every page it holds
         /// came from the WAL with the digest the page checksum table already held, at the same
-        /// size. The driver's and the checkpoint's own writes rewrite page 1 unchanged; such a
-        /// file holds no commit of the application's (`crate::failstop`).
+        /// size, or for a cap or bridge with nothing new whose one page is the page its
+        /// position ended on. The driver's and the checkpoint's own writes rewrite page 1
+        /// unchanged; such a file holds no commit of the application's (`crate::failstop`).
         changes: bool,
     },
 }
@@ -1033,8 +1034,12 @@ async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
     let header = Header::new(fields).map_err(|_err| BugSite::Encode.hit())?;
     let key = FileKey::new(Level::ZERO, txids);
     let prev = Some(commit.get());
-    let (file, _, witness, changes) =
+    let (file, last, witness, changes) =
         stage_recorded(staging, &key, header, &plan, wal, db, pages, prev).await?;
+    // Its one page, byte for byte the page `held` ended on, changes nothing whatever the table
+    // holds: a boot leaves the table cold, and a bridge counted as a change dates a commit the
+    // replica never lacked for the fail-stop clock.
+    let changes = changes && last != Some(held.last_page());
     let position = Position::new(
         start.txid,
         cursor,

@@ -104,7 +104,6 @@ mod parts;
 mod short;
 mod state;
 
-use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -3855,7 +3854,7 @@ async fn boot_seed<R: Role>(
     course: &Course,
     confirmed: Option<Txid>,
     seeding: Seeding,
-) -> Result<(PageChecksumTable, BTreeSet<Txid>), Fault> {
+) -> Result<(PageChecksumTable, crate::failstop::QuietFiles), Fault> {
     let mut seeded = seeding.finish();
     seeded.place(remote, confirmed).await?;
     let table = match course {

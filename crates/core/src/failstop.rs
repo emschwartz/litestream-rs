@@ -57,9 +57,10 @@
 //! holds them with a write transaction of its own, which stops every writer whatever its
 //! binding or process (`docs/decisions/D192.md`).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use lsr_ltx::{Timestamp, Txid};
+use lsr_ltx::{Timestamp, Txid, TxidRange};
 use lsr_wal::Salts;
 
 use crate::fault::{MAX_BACKOFF, StopCause};
@@ -311,6 +312,57 @@ pub struct Observed {
     pub oldest: Option<Timestamp>,
     /// The engine owes a snapshot for commits that are only in the database file.
     pub owed: bool,
+}
+
+/// Pending staged files that hold no commit of the application's (a file that changes no page,
+/// or a snapshot for a doubt alone on a quiet WAL), each by its whole range of ids: a bridge
+/// takes two, and a walk down from the newest staged id must step past both, or it lands on
+/// the bridge's first id and counts the bridge as a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuietFiles {
+    /// Each file's first id, by its last.
+    first_by_last: BTreeMap<Txid, Txid>,
+}
+
+impl QuietFiles {
+    /// No quiet file.
+    pub(crate) const fn new() -> Self {
+        Self {
+            first_by_last: BTreeMap::new(),
+        }
+    }
+
+    /// Notes the file of `range` as quiet.
+    pub(crate) fn insert(&mut self, range: TxidRange) {
+        self.first_by_last.insert(range.max(), range.min());
+    }
+
+    /// Whether the file ending at `last` is quiet.
+    pub(crate) fn ends_at(&self, last: Txid) -> bool {
+        self.first_by_last.contains_key(&last)
+    }
+
+    /// Forgets the files the replica holds, through `replicated`.
+    pub(crate) fn forget_through(&mut self, replicated: Txid) {
+        self.first_by_last.retain(|last, _| *last > replicated);
+    }
+
+    /// The newest id at or below `staged`, and at or above `first`, that no quiet file covers:
+    /// the newest pending file that may hold a commit.
+    pub(crate) fn newest_not_quiet(&self, staged: Txid, first: Txid) -> Option<Txid> {
+        let mut at = staged;
+        // Bounded by the quiet files: each step goes below one.
+        while let Some(min) = self.first_by_last.get(&at) {
+            at = min.prev().filter(|prev| *prev >= first)?;
+        }
+        (at >= first).then_some(at)
+    }
+
+    /// The last id of each quiet file, oldest first.
+    #[cfg(test)]
+    pub(crate) fn lasts(&self) -> Vec<u64> {
+        self.first_by_last.keys().map(|last| last.get()).collect()
+    }
 }
 
 /// The clock of the oldest unreplicated commit, and the age trip it drives. Pure: the actor

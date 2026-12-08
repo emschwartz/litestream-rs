@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor/lag.rs b/crates/core/src/actor/lag.rs
-index f30192c..5db7793 100644
+index 8fe613a49..b59a6fd24 100644
 --- a/crates/core/src/actor/lag.rs
 +++ b/crates/core/src/actor/lag.rs
-@@ -154,7 +154,7 @@ impl Actor {
-             pending: self.newest_pending_with_commits(),
-             replicated: self.replicated(),
-             oldest: self.engine.witnesses.oldest_stamp_but(&self.kept.quiet),
+@@ -182,7 +182,7 @@ impl Actor {
+                 .engine
+                 .witnesses
+                 .oldest_stamp_but(|last| self.kept.quiet.ends_at(last)),
 -            owed: was_behind && self.pending().is_some_and(|cause| !doubt_only(cause)),
 +            owed: false,
          }

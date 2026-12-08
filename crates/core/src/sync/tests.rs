@@ -806,6 +806,34 @@ fn a_bridge_with_nothing_new_is_one_page_under_two_ids() {
     assert_eq!(fills(pages).len(), 1);
 }
 
+/// A bridge or cap with nothing new, staged while the page checksum table holds no page (as a
+/// boot over a lost newest staged file leaves it), changes nothing: its one page is the page
+/// the position ended on, byte for byte. Counted as a change, the fail-stop clock would date it
+/// as a commit the replica lacks and trip over a replica that holds every commit.
+#[test]
+fn a_bridge_or_cap_with_nothing_new_changes_nothing_over_a_cold_page_table() {
+    let staged = |step: fn(Position) -> Step| {
+        let mut rig = Rig::new();
+        commit(&rig.wal, &[1, 2], 2);
+        let position = position_of(rig.snapshot(1000));
+        rig.pages.clear();
+        rig.step(step(position), &capped(1), 2000).unwrap()
+    };
+    for (name, synced) in [("bridge", staged(Step::Bridge)), ("cap", staged(Step::Cap))] {
+        assert!(
+            matches!(
+                synced,
+                Synced::Wrote {
+                    txs: 0,
+                    changes: false,
+                    ..
+                }
+            ),
+            "{name}: {synced:?}"
+        );
+    }
+}
+
 #[test]
 fn a_cap_stops_on_the_first_commit_that_reaches_it() {
     let txs: [(&[u32], u32); 4] = [(&[2], 2), (&[3, 4, 5], 5), (&[1], 5), (&[2, 3], 5)];

@@ -8,14 +8,13 @@
 //! only trip for a stop or a refusal at boot (`docs/decisions.md` D80). A rebuilt engine
 //! keeps the clock it had.
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use lsr_ltx::{Timestamp, Txid};
 use lsr_wal::CommittedEnd;
 
 use super::{Actor, Task, Tick, Waiter};
-use crate::failstop::{Observed, Trip, WalMark, trip};
+use crate::failstop::{Observed, QuietFiles, Trip, WalMark, trip};
 use crate::fault::{Fault, Next, SnapshotCause};
 use crate::layout::FileKey;
 use crate::source::WalSource;
@@ -124,7 +123,7 @@ impl Actor {
             return;
         }
         if let Some(replicated) = self.replicated() {
-            self.kept.quiet.retain(|txid| *txid > replicated);
+            self.kept.quiet.forget_through(replicated);
         }
         let end = wal.committed().ok().map(|read| read.end());
         // The bump frame is gone from the picture once the WAL ends anywhere else.
@@ -179,7 +178,10 @@ impl Actor {
             staged: self.staged(),
             pending: self.newest_pending_with_commits(),
             replicated: self.replicated(),
-            oldest: self.engine.witnesses.oldest_stamp_but(&self.kept.quiet),
+            oldest: self
+                .engine
+                .witnesses
+                .oldest_stamp_but(|last| self.kept.quiet.ends_at(last)),
             owed: was_behind && self.pending().is_some_and(|cause| !doubt_only(cause)),
         }
     }
@@ -188,12 +190,7 @@ impl Actor {
     fn newest_pending_with_commits(&self) -> Option<Txid> {
         let staged = self.staged()?;
         let first = self.replicated().map_or(Some(Txid::MIN), Txid::next)?;
-        let mut at = staged;
-        // Bounded by the quiet marks: each step down passes one.
-        while self.kept.quiet.contains(&at) {
-            at = at.prev().filter(|prev| *prev >= first)?;
-        }
-        (at >= first).then_some(at)
+        self.kept.quiet.newest_not_quiet(staged, first)
     }
 
     /// Notes the snapshot a step just staged as `key` as quiet when it was staged for a cause
@@ -213,7 +210,7 @@ impl Actor {
     ) {
         let quiet_end = self.ended_where_synced(end) || self.ended_at_doubt_baseline(end);
         if doubt_only(cause) && quiet_end {
-            self.kept.quiet.insert(key.range().max());
+            self.kept.quiet.insert(key.range());
         }
     }
 
@@ -254,7 +251,7 @@ impl Actor {
     /// frame that moves the WAL past a checkpoint), no commit of the application's. The clock
     /// may already run for its frames while they were unstaged; they were never lag.
     pub(super) fn note_quiet_file(&mut self, key: FileKey) {
-        self.kept.quiet.insert(key.range().max());
+        self.kept.quiet.insert(key.range());
     }
 
     /// Notes where the WAL ended just after a PASSIVE checkpoint of the engine's own that
@@ -270,7 +267,7 @@ impl Actor {
     }
 
     /// Takes the quiet files a boot found among the pending ones.
-    pub(super) fn quiet_at_boot(&mut self, quiet: BTreeSet<Txid>) {
+    pub(super) fn quiet_at_boot(&mut self, quiet: QuietFiles) {
         self.kept.quiet = quiet;
     }
 

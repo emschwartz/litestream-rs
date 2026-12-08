@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor/lag.rs b/crates/core/src/actor/lag.rs
-index f30192c..818b6ae 100644
+index 8fe613a49..2e19a6cf1 100644
 --- a/crates/core/src/actor/lag.rs
 +++ b/crates/core/src/actor/lag.rs
-@@ -205,7 +205,7 @@ impl Actor {
+@@ -208,7 +208,7 @@ impl Actor {
          key: FileKey,
          end: &StepEnd,
      ) {
 -        let quiet_end = self.ended_where_synced(end) || self.ended_at_doubt_baseline(end);
 +        let quiet_end = self.ended_where_synced(end);
          if doubt_only(cause) && quiet_end {
-             self.kept.quiet.insert(key.range().max());
+             self.kept.quiet.insert(key.range());
          }

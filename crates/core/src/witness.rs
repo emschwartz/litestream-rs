@@ -234,12 +234,13 @@ impl Witnesses {
         self.by_txid.retain(|txid, _| *txid < from);
     }
 
-    /// The stamp of the oldest pending staged file not in `but`, if any is held.
+    /// The stamp of the oldest pending staged file whose last id `but` does not pick, if any
+    /// is held.
     #[must_use]
-    pub fn oldest_stamp_but(&self, but: &std::collections::BTreeSet<Txid>) -> Option<Timestamp> {
+    pub fn oldest_stamp_but(&self, but: impl Fn(Txid) -> bool) -> Option<Timestamp> {
         self.by_txid
             .iter()
-            .find(|(txid, _)| !but.contains(*txid))
+            .find(|(txid, _)| !but(**txid))
             .map(|(_, token)| token.stamp())
     }
 

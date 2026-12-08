@@ -50,11 +50,12 @@
 //! never exceed the database's page count: every staged step truncates to its
 //! commit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use lsr_ltx::{Header, PageChecksum, PageNo, PageSize, Txid};
+use lsr_ltx::{Header, PageChecksum, PageNo, PageSize, Txid, TxidRange};
 
+use crate::failstop::QuietFiles;
 use crate::fault::role::Role;
 use crate::fault::{Fault, SnapshotCause};
 use crate::layout::FileKey;
@@ -406,7 +407,7 @@ impl Seeding {
         Self {
             seeded: Seeded {
                 table: PageChecksumTable::new(),
-                quiet: BTreeSet::new(),
+                quiet: QuietFiles::new(),
                 unplaced: None,
             },
             from,
@@ -438,13 +439,13 @@ impl Seeding {
         let nothing_new =
             read.wal_end.is_some() && self.prev.is_some_and(|prev| prev.wal_end == read.wal_end);
         if pending && (!changes || nothing_new) {
-            self.seeded.quiet.insert(key.range().max());
+            self.seeded.quiet.insert(key.range());
         } else if pending
             && self.prev.is_none()
             && self.from.is_some()
             && let Some(end) = read.wal_end
         {
-            self.seeded.unplaced = Some((key.range().max(), end));
+            self.seeded.unplaced = Some((key.range(), end));
         }
         self.prev = Some(read);
     }
@@ -462,12 +463,12 @@ impl Seeding {
 pub(crate) struct Seeded {
     /// The page checksum table.
     pub(crate) table: PageChecksumTable,
-    /// The pending files that change nothing, by transaction.
-    pub(crate) quiet: BTreeSet<Txid>,
+    /// The pending files that change nothing, each by its range of ids.
+    pub(crate) quiet: QuietFiles,
     /// The first pending file when no staged file stands before it (the replica's newest file
-    /// was pruned from staging, or staging was lost): its transaction and where its WAL span
+    /// was pruned from staging, or staging was lost): its range of ids and where its WAL span
     /// ends. Nothing local says what it follows, so [`Seeded::place`] asks the replica.
-    pub(crate) unplaced: Option<(Txid, WalEnd)>,
+    pub(crate) unplaced: Option<(TxidRange, WalEnd)>,
 }
 
 /// Where a file's WAL span ends: the salts and the byte offset.
@@ -496,7 +497,7 @@ impl Seeded {
         remote: &R,
         tip: Option<Txid>,
     ) -> Result<(), Fault> {
-        let (Some((txid, end)), Some(tip)) = (self.unplaced.take(), tip) else {
+        let (Some((range, end)), Some(tip)) = (self.unplaced.take(), tip) else {
             return Ok(());
         };
         let key = FileKey::staged(tip);
@@ -511,7 +512,7 @@ impl Seeded {
             Err(fault) => return Err(fault),
         };
         if header.as_ref().and_then(wal_end) == Some(end) {
-            self.quiet.insert(txid);
+            self.quiet.insert(range);
         }
         Ok(())
     }

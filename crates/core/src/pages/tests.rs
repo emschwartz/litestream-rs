@@ -306,7 +306,7 @@ fn seeding_finds_the_pending_files_that_change_nothing() {
     }
     let seeded =
         crate::conformance::block_on(seeded(&Staging(&staging), Txid::new(1), nz(5))).unwrap();
-    let quiet: Vec<u64> = seeded.quiet.iter().map(|txid| txid.get()).collect();
+    let quiet: Vec<u64> = seeded.quiet.lasts();
     assert_eq!(quiet, vec![2]);
 }
 
@@ -368,7 +368,7 @@ fn a_pending_file_that_ends_where_the_replicas_newest_ended_in_the_wal_is_quiet(
     }
     let seeded =
         crate::conformance::block_on(seeded(&Staging(&staging), Txid::new(2), nz(3))).unwrap();
-    let quiet: Vec<u64> = seeded.quiet.iter().map(|txid| txid.get()).collect();
+    let quiet: Vec<u64> = seeded.quiet.lasts();
     assert_eq!(quiet, vec![3, 4]);
 }
 fn put_all(store: &crate::MemStore, files: Vec<(FileKey, Vec<u8>)>) {
@@ -409,11 +409,7 @@ fn a_first_pending_file_ending_where_the_replicas_newest_ended_is_quiet() {
         let mut seeded =
             crate::conformance::block_on(seeded(&Staging(staging), Txid::new(2), nz(3))).unwrap();
         crate::conformance::block_on(seeded.place(&Replica(&replica), Txid::new(2))).unwrap();
-        seeded
-            .quiet
-            .iter()
-            .map(|txid| txid.get())
-            .collect::<Vec<u64>>()
+        seeded.quiet.lasts()
     };
     assert_eq!(quiet(&at_the_end), vec![3]);
     assert_eq!(quiet(&past_it), Vec::<u64>::new());
@@ -433,7 +429,7 @@ fn a_replica_missing_the_believed_newest_file_leaves_the_first_pending_file_coun
     let mut seeded =
         crate::conformance::block_on(seeded(&Staging(&staging), Txid::new(2), nz(3))).unwrap();
     crate::conformance::block_on(seeded.place(&Replica(&replica), Txid::new(2))).unwrap();
-    assert!(seeded.quiet.is_empty());
+    assert!(seeded.quiet.lasts().is_empty());
 }
 
 /// The table holds its pages in chunks of slots, so the places that matter are the chunk

@@ -871,3 +871,36 @@ fn an_operator_snapshot_under_a_reset_index_is_no_lag_across_a_long_pause() {
         panic!("{failure}");
     }
 }
+
+/// A start after the newest staged file was deleted by hand continues from the replica's newest
+/// file and stages a bridge with nothing new: one page as the database already holds it. Its
+/// upload then fails past the bound (a store without conditional writes refuses the bridge's
+/// create-only put first), with every commit on the replica. The bridge holds no commit, so
+/// nothing trips: counted as a change while the page checksum table was still cold after the
+/// boot, it started the clock and tripped.
+#[test]
+fn a_bridge_with_nothing_new_is_no_lag_while_its_upload_fails() {
+    let ops = [
+        Op::Shutdown,
+        Op::StagingDamage(lsr_sim::generate::MetaOp::DeleteNewest),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::ClockJump(BOUND + SLACK),
+    ];
+    let opts = Opts {
+        no_create_only: true,
+        ..Opts::default()
+    };
+    match run_ops(Seed::new(0x51), &ops, &opts) {
+        Ok(report) => {
+            let trips: Vec<_> = report
+                .trips
+                .iter()
+                .filter(|(_, trip)| trip.is_some())
+                .collect();
+            assert!(trips.is_empty(), "{trips:?}");
+        }
+        Err(failure) => panic!("{failure}"),
+    }
+}

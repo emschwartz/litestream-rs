@@ -15,7 +15,6 @@
 //! variant they are true in, so "no position and no snapshot pending" cannot be written down.
 //! A boot builds a whole `Engine` and assigns it only when every step succeeded.
 
-use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use lsr_ltx::{PageSize, Timestamp, Txid};
@@ -31,7 +30,7 @@ use crate::app::AppCheckpointObserver;
 use crate::checkpoint::CheckpointState;
 use crate::counts::WorkCounts;
 use crate::created_at::Known;
-use crate::failstop::{Lag, WalMark};
+use crate::failstop::{Lag, QuietFiles, WalMark};
 use crate::fault::{Next, SnapshotCause, SnapshotCounts, StopCause};
 use crate::identity::Check;
 use crate::layout::FileKey;
@@ -212,7 +211,7 @@ pub(super) struct Kept {
     /// Pending staged files that hold no commit of the application's: a file that changes no
     /// page, or a snapshot for a doubt alone staged while nothing was off the replica. They are
     /// not lag (`actor::lag`). At most one per pending file, so bounded by the witness tokens.
-    pub(super) quiet: BTreeSet<Txid>,
+    pub(super) quiet: QuietFiles,
     /// Where the WAL ended when a snapshot owed for a doubt alone was first observed, with
     /// every staged file on the replica: frames up to it are not lag (`actor::lag`).
     pub(super) doubt_baseline: Option<WalMark>,
@@ -260,7 +259,7 @@ impl Kept {
             refused_at_boot: None,
             boot_failing_since: None,
             boot_overdue: false,
-            quiet: BTreeSet::new(),
+            quiet: QuietFiles::new(),
             doubt_baseline: None,
             own_frame: None,
             read_lock_violations: 0,
@@ -332,7 +331,7 @@ impl Kept {
             boot_failing_since: *boot_failing_since,
             boot_overdue: *boot_overdue,
             // Beliefs about staged files: the rebuilt engine's boot judges them again.
-            quiet: BTreeSet::new(),
+            quiet: QuietFiles::new(),
             doubt_baseline: None,
             own_frame: None,
             read_lock_violations: *read_lock_violations,

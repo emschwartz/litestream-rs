@@ -460,3 +460,41 @@ proptest! {
         );
     }
 }
+
+/// A quiet bridge (two ids) is passed in one step: landing on its first id would count it as
+/// a commit and start the clock over a replica that holds every commit.
+#[test]
+fn the_walk_past_quiet_files_steps_over_a_whole_bridge() {
+    let mut quiet = QuietFiles::new();
+    quiet.insert(TxidRange::new(txid(4), txid(5)).unwrap());
+    assert_eq!(quiet.newest_not_quiet(txid(5), txid(4)), None);
+    assert_eq!(quiet.newest_not_quiet(txid(5), txid(3)), Some(txid(3)));
+    quiet.insert(TxidRange::single(txid(6)));
+    assert_eq!(quiet.newest_not_quiet(txid(6), txid(4)), None);
+    assert_eq!(quiet.newest_not_quiet(txid(7), txid(4)), Some(txid(7)));
+}
+
+proptest! {
+    /// Over staged files of one or two ids, some quiet: the newest pending id no quiet file
+    /// covers.
+    #[test]
+    fn the_walk_finds_the_newest_id_no_quiet_file_covers(
+        files in prop::collection::vec((any::<bool>(), any::<bool>()), 1..12),
+        first in 1_u64..30,
+    ) {
+        let mut quiet = QuietFiles::new();
+        let mut covered = Vec::new();
+        let mut next = 1_u64;
+        for (two, is_quiet) in files {
+            let last = if two { next.saturating_add(1) } else { next };
+            if is_quiet {
+                quiet.insert(TxidRange::new(txid(next), txid(last)).unwrap());
+                covered.extend(next..=last);
+            }
+            next = last.saturating_add(1);
+        }
+        let staged = next.saturating_sub(1);
+        let want = (first..=staged).rev().find(|id| !covered.contains(id)).map(txid);
+        prop_assert_eq!(quiet.newest_not_quiet(txid(staged), txid(first)), want);
+    }
+}

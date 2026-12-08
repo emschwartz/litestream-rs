@@ -1,9 +1,9 @@
 diff --git a/crates/core/src/actor/lag.rs b/crates/core/src/actor/lag.rs
-index 9f0de50a2..111601891 100644
+index 8fe613a49..070571999 100644
 --- a/crates/core/src/actor/lag.rs
 +++ b/crates/core/src/actor/lag.rs
-@@ -191,23 +191,23 @@ impl Actor {
-         (at >= first).then_some(at)
+@@ -193,23 +193,23 @@ impl Actor {
+         self.kept.quiet.newest_not_quiet(staged, first)
      }
  
 -    /// Notes the snapshot a step just staged as `key` as quiet when it was staged for a cause
@@ -33,6 +33,6 @@ index 9f0de50a2..111601891 100644
          let quiet_end = self.ended_where_synced(end) || self.ended_at_doubt_baseline(end);
 -        if doubt_only(cause) && quiet_end {
 +        if doubt_only(cause) && caught_up && quiet_end {
-             self.kept.quiet.insert(key.range().max());
+             self.kept.quiet.insert(key.range());
          }
      }
