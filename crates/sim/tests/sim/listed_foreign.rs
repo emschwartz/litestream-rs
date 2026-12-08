@@ -178,6 +178,10 @@ fn another_writers_file_shown_by_any_listing_stops_the_engine() {
         });
         ops.extend(std::iter::repeat_n(Op::Tick, 4));
     }
+    // A first start takes its bridge and cap first: four more ticks send the last commit, so
+    // the engine is idle with nothing staged past the replica when the other writer puts, and
+    // only maintenance's listing can see that file.
+    ops.extend(std::iter::repeat_n(Op::Tick, 4));
     ops.push(Op::ClockJump(60_000));
     ops.push(Op::SecondWriter { ticks: 8 });
     let mut stops = 0;
