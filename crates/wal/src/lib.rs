@@ -43,4 +43,4 @@ pub use error::{OpenError, PageMapError, ReadPageError, ResumeError, WalError};
 pub use frame::{CommittedEnd, FRAME_HEADER_LEN, FrameFault, FrameRef, WalOffset};
 pub use header::{HEADER_LEN, HeaderError, Salts, WalHeader};
 pub use pagemap::PageMap;
-pub use scan::{CommittedTx, FrameCursor, ScanLimit, Tail, TxOutcome, WalReader};
+pub use scan::{CommittedTx, FrameCursor, PageRun, ScanLimit, Tail, TxOutcome, WalReader};

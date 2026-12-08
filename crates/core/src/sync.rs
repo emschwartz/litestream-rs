@@ -745,11 +745,13 @@ impl Filling {
             let mut buf = vec![0_u8; plan.page_size.bytes()];
             let plan = plan.starting_at(self.next);
             let mut listed = plan.iter().peekable();
+            // One run per call, so a window never serves a byte older than the call.
+            let mut run = wal.page_run();
             while let Some(page) = listed.next() {
                 match page {
-                    PageFrom::Wal(frame) => wal
+                    PageFrom::Wal(frame) => run
                         .read_page(&frame, &mut buf)
-                        .map_err(|err| page_fault(wal, err))?,
+                        .map_err(|err| page_fault(run.wal(), err))?,
                     PageFrom::Db(pgno) => {
                         db.read_page(pgno, &mut buf).map_err(Fault::from_source)?;
                         let checked = if pinned {

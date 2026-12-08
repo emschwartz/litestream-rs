@@ -21,3 +21,5 @@ mod review;
 mod sqlite;
 #[cfg(test)]
 mod synthetic;
+#[cfg(test)]
+mod window;
