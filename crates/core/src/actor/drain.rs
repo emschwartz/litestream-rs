@@ -98,6 +98,38 @@ pub(super) struct Facts {
     pub synced: Option<SyncedAt>,
 }
 
+/// What a drain's tick knows of the work left, for whether the drain has finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Progress {
+    /// The WAL's committed end is the synced position.
+    pub wal_synced: bool,
+    /// A snapshot is owed.
+    pub snapshot_pending: bool,
+    /// A bridge's cap is owed and can be staged now.
+    pub cap_due: bool,
+    /// The last step stopped at the cap with more committed.
+    pub more_wal: bool,
+    /// Nothing staged waits to be sent.
+    pub uploads_idle: bool,
+    /// The staging write standing.
+    pub stage: Stage,
+}
+
+/// Whether a drain has finished: everything committed is staged and everything staged is on
+/// the replica. A bridge's cap is owed before the end: a reader that checks the replica's newest
+/// position by a one-id file finds one (`Step::Cap`).
+pub(super) const fn finished(progress: Progress) -> bool {
+    let Progress {
+        wal_synced,
+        snapshot_pending,
+        cap_due,
+        more_wal,
+        uploads_idle,
+        stage: _,
+    } = progress;
+    wal_synced && !snapshot_pending && !cap_due && !more_wal && uploads_idle
+}
+
 /// What is not on the replica.
 pub(super) fn report(facts: Facts) -> Unfinished {
     let Facts {
@@ -307,6 +339,27 @@ mod tests {
             }
             if let Some(bytes) = report.unsynced_wal_bytes {
                 prop_assert!(bytes >= world.true_unsynced(), "{report:?} for {world:?}");
+            }
+        }
+
+        /// A drain that finishes leaves no staged file past the confirmed transaction, in any
+        /// world its facts allow: nothing it recorded waits to be sent, and no failed write may
+        /// have left one it has no record of.
+        #[test]
+        fn a_finished_drain_leaves_no_staged_file(
+            world in worlds(),
+            (wal_synced, snapshot_pending, cap_due, more_wal) in any::<(bool, bool, bool, bool)>(),
+        ) {
+            let done = finished(Progress {
+                wal_synced,
+                snapshot_pending,
+                cap_due,
+                more_wal,
+                uploads_idle: world.on_disk.is_empty(),
+                stage: if world.stage { Stage::MayHaveLanded } else { Stage::Settled },
+            });
+            if done {
+                prop_assert_eq!(world.files_on_disk(), 0, "{:?}", world);
             }
         }
 

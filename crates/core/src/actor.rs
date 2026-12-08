@@ -1767,13 +1767,7 @@ impl Actor {
             Course::Local(_) | Course::Snapshot { .. } | Course::At { .. } => {
                 drain::Record::Booted {
                     staged: self.staged(),
-                    // A sync step that failed may have left a file the engine has no record of (a
-                    // commit whose fsync failed after the file landed).
-                    stage: if self.kept.tasks.get(Task::Sync).failures() > 0 {
-                        drain::Stage::MayHaveLanded
-                    } else {
-                        drain::Stage::Settled
-                    },
+                    stage: self.stage(),
                 }
             }
         };
@@ -1792,18 +1786,28 @@ impl Actor {
         })
     }
 
-    /// Everything committed is staged and everything staged is on the replica.
+    /// Everything committed is staged and everything staged is on the replica ([`drain::finished`]).
     fn settled<W: WalSource>(&self, wal: &mut W) -> bool {
-        let synced = wal
-            .committed()
-            .is_ok_and(|committed| !self.wal_moved(committed));
-        // A bridge's cap is owed before the end: a reader that checks the replica's newest
-        // position by a one-id file finds one (`Step::Cap`).
-        synced
-            && self.pending().is_none()
-            && !self.cap_due()
-            && !self.more_wal()
-            && self.uploads_idle()
+        drain::finished(drain::Progress {
+            wal_synced: wal
+                .committed()
+                .is_ok_and(|committed| !self.wal_moved(committed)),
+            snapshot_pending: self.pending().is_some(),
+            cap_due: self.cap_due(),
+            more_wal: self.more_wal(),
+            uploads_idle: self.uploads_idle(),
+            stage: self.stage(),
+        })
+    }
+
+    /// Whether a sync step that failed may have left a file the engine has no record of: a
+    /// commit whose fsync failed after the file landed.
+    fn stage(&self) -> drain::Stage {
+        if self.kept.tasks.get(Task::Sync).failures() > 0 {
+            drain::Stage::MayHaveLanded
+        } else {
+            drain::Stage::Settled
+        }
     }
 
     fn wal_moved(&self, committed: CommittedRead) -> bool {
