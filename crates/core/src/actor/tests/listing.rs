@@ -413,6 +413,52 @@ fn by_cause(seen: &[Seen]) -> std::collections::BTreeMap<String, u32> {
     tally
 }
 
+/// The pass after this engine's own level-1 compaction lists nothing only to learn that the
+/// compaction closed the level's window: the engine knows it did. Retention is off, so no
+/// level-0 check falls due inside the window either.
+#[test]
+fn the_pass_after_its_own_compaction_lists_nothing_to_learn_the_window_is_closed() {
+    let mut rig = Rig::new();
+    let maintenance = retained(1).with_retention(RetentionMode::Off);
+    let interval = maintenance.interval(level(1)).unwrap();
+    let mut actor = Actor::new(ActorConfig {
+        maintenance,
+        ..cfg()
+    });
+    rig.settle(&mut actor, T0);
+    let seen = write_every_second(&mut rig, &mut actor, T0 + 1000, SECONDS);
+    let opens = |at: i64| {
+        crate::maintain::go_truncate(Timestamp::from_unix_millis(at), interval).unix_millis()
+    };
+    let compacted = compactions(&seen, level(1));
+    assert!(
+        compacted.len() >= 10,
+        "{} level-1 compactions",
+        compacted.len()
+    );
+    // Every tick after a level-1 compaction, in the order they ran, up to the next window.
+    let mut closed_by = None;
+    let mut after = 0;
+    for s in &seen {
+        match &s.event {
+            Some(Event::Maintained {
+                event: MaintainedEvent::Compacted(info),
+                ..
+            }) => {
+                if info.key.level() == level(1) {
+                    closed_by = Some(opens(s.at));
+                }
+            }
+            _ if closed_by == Some(opens(s.at)) => after += s.lists,
+            _ => closed_by = None,
+        }
+    }
+    assert_eq!(
+        after, 0,
+        "LIST requests inside windows this engine's compaction closed"
+    );
+}
+
 /// An idle writer after the history: passes with nothing due ask for nothing.
 #[test]
 fn an_idle_hour_lists_a_bounded_number_of_requests() {
