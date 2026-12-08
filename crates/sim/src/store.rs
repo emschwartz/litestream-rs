@@ -350,6 +350,15 @@ impl FaultHandle {
             .collect()
     }
 
+    /// Calls the fault [`Self::hold`] or [`Self::held`] placed as `held` failed or changed so far.
+    #[must_use]
+    pub fn hits_of(&self, held: HeldFault) -> u32 {
+        lock(&self.state)
+            .schedule
+            .get(held.0)
+            .map_or(0, |entry| entry.hits)
+    }
+
     /// Every scheduled fault that failed or changed at least one call, with
     /// how many it did.
     #[must_use]

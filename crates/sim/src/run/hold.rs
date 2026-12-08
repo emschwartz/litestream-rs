@@ -201,7 +201,6 @@ fn explained(hold: Hold, err: &RestoreError) -> bool {
 struct Progress {
     replicated: Option<Txid>,
     commits: usize,
-    retries: u64,
     boots: u64,
 }
 
@@ -210,28 +209,71 @@ impl Progress {
         Self {
             replicated: runner.actor.replicated(),
             commits: runner.w.model.commits().len(),
-            // A task that stalled reports each later failure as `Degraded`, not `Retrying`.
-            retries: runner
-                .report
-                .reach
-                .get("event.Retrying")
-                .saturating_add(runner.report.reach.get("event.Degraded")),
             boots: runner.report.reach.get("event.Booted"),
         }
     }
 }
 
 impl Runner {
+    /// Retries the engine announced so far. A task that stalled reports each later failure as
+    /// `Degraded`, not `Retrying`.
+    fn retries_announced(&self) -> u64 {
+        self.report
+            .reach
+            .get("event.Retrying")
+            .saturating_add(self.report.reach.get("event.Degraded"))
+    }
+
+    /// Calls the hold's own fault failed or changed so far, as the fault layer that holds it
+    /// counts them; `None` for a hold no fault layer holds.
+    fn held_hits(&self, placed: Option<&Placed>) -> Option<u64> {
+        match placed {
+            Some(Placed::Remote(held)) => Some(held.iter().fold(0, |sum, one| {
+                sum.saturating_add(u64::from(self.w.remote_faults.hits_of(*one)))
+            })),
+            Some(Placed::Staging(held)) => Some(u64::from(self.w.staging_faults.hits_of(*held))),
+            None | Some(Placed::Readers(_) | Placed::LyingDisk | Placed::SlowStaging) => None,
+        }
+    }
+
+    /// One tick under the hold placed as `placed`; whether it announced a retry the hold owns.
+    /// A tick runs one task's turn and announces at most one retry, which counts against the
+    /// hold only when the hold's own fault failed a call in that tick (any retry, for a hold
+    /// no fault layer holds): a retry of another fault, on a task that succeeds between its
+    /// failures, never builds a stall, and the engine is right not to report one.
+    fn held_tick(&mut self, placed: Option<&Placed>) -> Result<bool, Violation> {
+        let (retries, hits) = (self.retries_announced(), self.held_hits(placed));
+        self.tick()?;
+        let own = match (hits, self.held_hits(placed)) {
+            (Some(before), Some(after)) => after > before,
+            _ => true,
+        };
+        Ok(own && self.retries_announced() > retries)
+    }
+
     /// Health tells the truth about a halt: when the hold kept the replica from moving while the
-    /// app committed, through at least twice the engine's stall threshold of retries, some task
-    /// must report a degraded state ([`lsr_core::STALLED_AFTER`] failures in a row of one task
-    /// degrade it; twice that many covers retries spread over two tasks).
-    fn health_tells(&mut self, hold: Hold, before: &Progress) -> Result<(), Violation> {
+    /// app committed, through enough retries it owns ([`Self::held_tick`]), some task must
+    /// report a degraded state ([`lsr_core::STALLED_AFTER`] failures in a row of one task
+    /// degrade it). With the retries `attributed` to the hold's own fault, that is the stall
+    /// threshold of them over every task, as the permanent tail counts a halting condition's
+    /// failures (`docs/decisions/D433.md`, `docs/decisions/D436.md`); a hold no fault layer
+    /// holds counts every retry, and twice the threshold covers retries spread over two tasks.
+    fn health_tells(
+        &mut self,
+        hold: Hold,
+        before: &Progress,
+        owned: u64,
+        attributed: bool,
+    ) -> Result<(), Violation> {
         let now = Progress::of(self);
-        let retries = now.retries.saturating_sub(before.retries);
-        let threshold = u64::from(lsr_core::STALLED_AFTER.get()).saturating_mul(2);
+        let stall = u64::from(lsr_core::STALLED_AFTER.get());
+        let threshold = if attributed {
+            stall
+        } else {
+            stall.saturating_mul(2)
+        };
         let halted = now.replicated == before.replicated && now.commits > before.commits;
-        if !halted || retries < threshold || !self.actor.booted() {
+        if !halted || owned < threshold || !self.actor.booted() {
             return Ok(());
         }
         // A halt that outlasts a restart is forgotten with the retry counts: an accepted limit
@@ -253,7 +295,7 @@ impl Runner {
         }
         Err(Violation::HealthBlind {
             hold: name(hold),
-            retries,
+            retries: owned,
         })
     }
 
@@ -273,6 +315,7 @@ impl Runner {
         let placed = self.place(hold);
         self.reads_lying = hold == Hold::LyingReads;
         let middle = ticks / 2;
+        let mut owned = 0_u64;
         for at in 0..ticks {
             if self.overlap.is_some() {
                 self.overlapping_step(hold)?;
@@ -286,13 +329,16 @@ impl Runner {
                 self.restart(CrashKind::Power);
                 self.report.reach.bump("hold.lying_disk.power_lost");
             }
-            self.tick()?;
+            if self.held_tick(placed.as_ref())? {
+                owned = owned.saturating_add(1);
+            }
             if at == middle {
                 self.judge_held(hold, view.as_ref())?;
             }
         }
         self.judge_held(hold, view.as_ref())?;
-        self.health_tells(hold, &before)?;
+        let attributed = self.held_hits(placed.as_ref()).is_some();
+        self.health_tells(hold, &before, owned, attributed)?;
         self.lift(placed);
         self.reads_lying = false;
         let lied = self.w.remote_faults.flipped().len().saturating_sub(flipped);

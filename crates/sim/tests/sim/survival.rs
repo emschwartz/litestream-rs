@@ -214,6 +214,83 @@ fn a_halt_long_enough_to_stall_is_reported_degraded() {
     }
 }
 
+/// A halt is judged by the calls the hold's own fault failed, never by the retries of another
+/// fault: here an upload hang fails seven uploads in its 32 ticks (fewer than the engine's stall
+/// threshold of eight in a row), while a staging fault at a rate fails the sync task nine more
+/// times between its successes. No task failed eight in a row, so no task is stalled and health
+/// owes nothing; counting every announced retry (16) took that for a silent halt
+/// (`HealthBlind`, shrunk from swarm seed 0x43631d7baa7a20e1).
+#[test]
+fn retries_of_another_fault_do_not_count_against_a_hold() {
+    use std::io::ErrorKind;
+
+    use lsr_core::{StoreError, StoreOp};
+    use lsr_sim::run::Condition;
+    use lsr_sim::{FaultShape, Target};
+
+    let ops = [
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::List,
+            ahead: 0,
+            shape: FaultShape::Hang,
+        },
+        Op::Shutdown,
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Rate {
+                per_mille: 95,
+                err: StoreError::Transient {
+                    op: StoreOp::Upload,
+                    kind: ErrorKind::ConnectionReset,
+                },
+            },
+        },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 2,
+        },
+        Op::OtherProcessReader { begin: true },
+        Op::Hold {
+            hold: Hold::Hang(StoreOp::Upload),
+            ticks: 32,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        staging_fs: true,
+        no_create_only: true,
+        latency_tail: true,
+        after_restart: lsr_sim::AfterRestart::Retry,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        truncate_pages: std::num::NonZeroU32::new(4),
+        slice_bytes: std::num::NonZeroU64::new(256),
+        remote_parts: lsr_sim::remote::Parts::new(256, 1),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![4314, 21570], 86280, 107753, None, 4194)
+                .expect("a drawn ladder"),
+        ),
+        permanent: vec![Condition::DiskFull],
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x4363_1d7b_aa7a_20e1), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    let stall = u64::from(lsr_core::STALLED_AFTER.get());
+    assert!(
+        report.reach.get("event.Retrying") > 2 * stall,
+        "the engine announced fewer retries than the old count needed: the scenario no longer \
+         holds the shape it pins"
+    );
+    assert_eq!(report.reach.get("hold.hang.Upload.halted"), 0);
+    assert_eq!(report.reach.get("hold.hang.Upload.judged"), 2);
+}
+
 #[test]
 fn readers_holding_the_wal_leave_the_replica_restorable_while_they_hold() {
     let report = held(Hold::ReadersHeld);
