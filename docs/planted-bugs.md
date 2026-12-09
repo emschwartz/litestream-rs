@@ -42,6 +42,15 @@ that caught it must fail.
 - `just planted-bugs-apply` runs `git apply --check` on every patch in seconds. It is in `just check`
   (so CI's `check` job) and runs nightly too (`.github/workflows/nightly.yml`): a change that moves
   a line a patch needs re-expresses the patch in the same pull request.
+- `just planted-bugs-compile` plants every patch and runs `cargo check --workspace --all-targets
+  --all-features`, no test, so a patch that applies but no longer builds fails the pull request
+  that broke it (CI job `planted-bugs-compile`, when the diff touches crates, the patches or the
+  lockfile). Patches that apply together are planted together, so a run is a few workspace checks,
+  not one per patch; a round that fails is checked patch by patch to name the stale one. It shares
+  the scratch tree and lock with `planted-bugs`. Not in `just check`, which stays quick.
+- On a platform without `/proc` (macOS) the runner clears what a plant left running by killing
+  whatever still holds the run lock once a command ends (a `sidecar::exec_child` that the planted
+  bug never stopped); on Linux it kills the command's session.
 
 Mutation testing covers the lines a pull request changes: `just mutants-diff` (CI job `mutants-diff`)
 runs `cargo mutants --in-diff` over `lsr-core` and `lsr-ltx`. A missed mutant fails the job unless
