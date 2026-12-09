@@ -623,15 +623,38 @@ async fn bridge_second_id<L: Role, S: Role>(
     let theirs = verified(remote, key, CHUNK, S::fault)
         .await?
         .ok_or(Fault::RemoteCorrupt)?;
-    // A staged header that does not read is local damage: the step is retried, and a read that
-    // fails again drops the bridge (`Fault::StagedLost`).
-    let ours = crate::recover::read_header(staging, bridge, L::fault)
-        .await?
-        .ok_or(Fault::StagedLost)?;
-    let claimed = |header: &lsr_ltx::Header| crate::chain_tip::claimed(header.fields().node_id);
-    match (claimed(&ours), claimed(theirs.header())) {
-        (Some(ours), Some(theirs)) if ours == theirs => Ok(TailVerdict::Sound),
-        _ => Err(Fault::BridgeIdTaken),
+    let theirs = crate::chain_tip::claimed(theirs.header().fields().node_id);
+    // One read never condemns: a claim that differs is read again before it stops the engine.
+    let first = claims(staging, bridge, theirs).await?;
+    if first == Some(true) {
+        return Ok(TailVerdict::Sound);
+    }
+    match (first, claims(staging, bridge, theirs).await?) {
+        (Some(false), Some(false)) => Err(Fault::BridgeIdTaken),
+        // A header that does not read leaves nothing to compare, as with the staging directory
+        // gone: the file is judged as before, and the boot's own read of the damaged newest
+        // staged file decides. Failing here would fail every boot before that read.
+        _ => Ok(TailVerdict::Sound),
+    }
+}
+
+/// Whether one read of the staged bridge's header claims `theirs`, the chain checksum the
+/// replica's file at the bridge's second id records; `None` when the header does not read. A
+/// file that claims no checksum (Go's) never matches.
+///
+/// # Errors
+/// The staging store's fault when the read fails other than for a missing or unusable file.
+async fn claims<L: Role>(
+    staging: &L,
+    bridge: &FileKey,
+    theirs: Option<lsr_wal::WalChecksum>,
+) -> Result<Option<bool>, Fault> {
+    match crate::recover::read_header(staging, bridge, L::fault).await {
+        Ok(ours) => Ok(ours.map(|ours| {
+            theirs.is_some() && crate::chain_tip::claimed(ours.fields().node_id) == theirs
+        })),
+        Err(Fault::StagedLost) => Ok(None),
+        Err(fault) => Err(fault),
     }
 }
 
