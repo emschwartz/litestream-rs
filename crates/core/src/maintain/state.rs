@@ -304,7 +304,7 @@ impl MaintainState {
     }
 
     /// Ends each hold over a damaged input that `inventory` shows is no longer an input of its
-    /// level: a file at the level that covers it, or, on a `whole` listing, the input gone, or
+    /// level: a file at the level that reaches into it, or, on a `whole` listing, the input gone, or
     /// an empty level starting above a snapshot that covers it (D224). A short listing shows
     /// only some levels' newest files, so what it does not show proves nothing.
     pub(crate) fn settle_damage(&mut self, inventory: &Inventory, whole: bool) {
@@ -317,7 +317,9 @@ impl MaintainState {
                 .last()
                 .map(|info| info.key.range().max())
                 .or_else(|| whole.then(|| super::snapshot_end(inventory)).flatten());
-            let covered = start.is_some_and(|start| start >= input.range().max());
+            // The planner's rule: a level's next merge reads only files that start past its
+            // newest (`super::plan_level`), so one it reaches into is read by none.
+            let covered = start.is_some_and(|start| start >= input.range().min());
             let gone = whole
                 && !inventory
                     .level(input.level())
