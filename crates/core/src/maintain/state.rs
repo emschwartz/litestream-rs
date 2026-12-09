@@ -256,6 +256,15 @@ impl MaintainState {
         self.retries.insert(level, Retry { failures, until });
     }
 
+    /// Keeps a failed level from being planned again before `until`, its failure count as it
+    /// was: a merge over a damaged input waits its level's interval, as Go's compaction runs
+    /// again only at the next interval (`docs/decisions/D458.md`).
+    pub(crate) fn hold_at_least(&mut self, level: Level, until: Timestamp) {
+        if let Some(retry) = self.retries.get_mut(&level) {
+            retry.until = retry.until.max(until);
+        }
+    }
+
     /// Whether any level's failed job is waiting out its backoff at `now`.
     pub(crate) fn backing_off(&self, now: Timestamp) -> bool {
         self.retries

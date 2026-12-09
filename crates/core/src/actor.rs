@@ -3039,6 +3039,22 @@ impl Actor {
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
                 self.owe_read_back(fault);
+                // Running a merge over a damaged input again reads every input again; Go does
+                // so once a level interval (its compaction monitor waits for the next one after
+                // a failure), and the doubling wait alone came sooner (docs/decisions/D458.md).
+                if fault == Fault::RemoteCorrupt
+                    && let Job::Compact(compact) = job
+                    && let Some(interval) = self.kept.cfg.maintenance.interval(compact.level())
+                {
+                    // Never past the cap every retry wait keeps (D7): above five minutes a level
+                    // retries sooner than Go does.
+                    let wait = interval.as_duration().min(crate::fault::MAX_BACKOFF);
+                    let until = now.saturating_add(wait);
+                    self.engine
+                        .maintain
+                        .state
+                        .hold_at_least(compact.level(), until);
+                }
                 let waiter = self.job_waiter(job, now);
                 return self.fault(waiter, fault, now);
             }

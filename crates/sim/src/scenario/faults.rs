@@ -2011,6 +2011,16 @@ fn found_on_read(mut scenario: Scenario) -> Scenario {
     scenario
 }
 
+/// A merge that failed on the damaged file runs again only once its level's interval has passed
+/// (`docs/decisions/D458.md`), so no other level's success in between reads as a recovery: the
+/// damage stands until the next snapshot covers it. The clock moves a day, past the snapshot
+/// interval, and the ticks after let the snapshot cover the file and maintenance recover.
+fn covered_by_the_next_snapshot() -> Vec<Op> {
+    let mut ops = vec![Op::ClockJump(86_400_000)];
+    ops.extend(ticks(4 * SETTLE));
+    ops
+}
+
 /// Ticks after the clock jump before level 1's compaction publishes: the checkpoint, the upload
 /// of what it staged and the listing that plans the job.
 const L1_PRE_TICKS: usize = 3;
@@ -2044,6 +2054,7 @@ pub fn corrupt_l1_publish_then_power_loss() -> Scenario {
             vec![Op::Tick, Op::PowerLoss],
             ticks(SETTLE),
             vec![Op::Restore],
+            covered_by_the_next_snapshot(),
         ],
         Vec::new(),
     );
@@ -2063,6 +2074,7 @@ pub fn corrupt_l2_publish_then_power_loss() -> Scenario {
             vec![Op::Tick, Op::PowerLoss],
             ticks(SETTLE),
             vec![Op::Restore],
+            covered_by_the_next_snapshot(),
         ],
         Vec::new(),
     );

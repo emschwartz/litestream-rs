@@ -351,20 +351,45 @@ fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
     );
 }
 
-/// The same history under Go's own intervals (30 s for level 1): the engine's first retries come
-/// 10 s and 20 s apart, sooner than Go would run the compaction again, so they are charged
-/// nothing, and the run still keeps within the budget. Floors the uncharged count.
+/// A merge that fails on a damaged input is run again no sooner than its level's interval, as
+/// Go's compaction monitor runs it again only at the next interval
+/// (`.upstream/litestream/store.go`, `monitorCompactionLevel`). Under Go's intervals (30 s for
+/// level 1) the engine retried 10 s and then 20 s after a failure, reading every input again.
 #[test]
-fn a_retry_sooner_than_the_level_interval_is_charged_nothing() {
-    let (report, retries) = merge_over_a_damaged_input(None);
-    let charged = report.reach.get("budget.corrupt_retry.charged");
-    let uncharged = report.reach.get("budget.corrupt_retry.uncharged");
-    assert_eq!(charged + uncharged, retries);
-    assert!(
-        uncharged >= 1,
-        "no retry came sooner than the interval: {retries}"
-    );
-    assert!(charged >= 10, "charged {charged} of {retries}");
+fn a_merge_over_a_damaged_input_waits_its_level_interval_before_running_again() {
+    let (report, _) = merge_over_a_damaged_input(None);
+    let untils: Vec<(lsr_ltx::Timestamp, lsr_ltx::Timestamp)> = report
+        .seen
+        .iter()
+        .filter_map(|seen| match seen {
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                since,
+                until,
+            }) => Some((*since, *until)),
+            Seen::Event(_)
+            | Seen::Stop(_)
+            | Seen::Recovered(_)
+            | Seen::Snapshot(_)
+            | Seen::Oracle
+            | Seen::Tick { .. } => None,
+        })
+        .collect();
+    assert!(untils.len() >= 10, "{} reports", untils.len());
+    // One process's spell keeps its start; each retry is the one before plus a wait.
+    for pair in untils.windows(2) {
+        let [(since_a, until_a), (since_b, until_b)] = pair else {
+            continue;
+        };
+        if since_a == since_b {
+            let gap = until_b.saturating_duration_since(*until_a);
+            assert!(
+                gap >= std::time::Duration::from_secs(30),
+                "retried {gap:?} after the last retry: {untils:?}"
+            );
+        }
+    }
 }
 
 /// Nine operations shrunk from the seed: a corrupt publish of a level-0 file a kill leaves on the
