@@ -1,13 +1,13 @@
 diff --git a/crates/sim/src/failstop.rs b/crates/sim/src/failstop.rs
-index 21c5f99b4..12ce0903a 100644
+index 60a721174..c16d1ad0b 100644
 --- a/crates/sim/src/failstop.rs
 +++ b/crates/sim/src/failstop.rs
-@@ -312,7 +312,7 @@ impl FailStopJudge {
-         let (Some(bumped), Some(booted)) = (self.earlier_bump, self.booted_at) else {
+@@ -347,7 +347,7 @@ impl FailStopJudge {
+         let (Some(bump), Some(booted)) = (self.earlier_bump, self.booted_at) else {
              return false;
          };
--        bumped <= since && since <= booted && self.age(tick).is_none_or(|age| age < bound)
-+        bumped <= since && since <= booted
+-        bump.at <= since && since <= booted && self.age(tick).is_none_or(|age| age < bound)
++        bump.at <= since && since <= booted
      }
  
      /// Takes in what a tick showed.
