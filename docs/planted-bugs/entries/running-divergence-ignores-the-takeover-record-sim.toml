@@ -1,0 +1,16 @@
+# A running divergence after a restart asks only the new process's ledger whether the replica's
+# object at the diverged id is its own, not the takeover record it holds. A bridge staged again
+# over the engine's own landed bridge (a boot read the landed one torn, the staged copy was then
+# lost) is refused, and the relist that finds the replica's bridge whole stops for another writer
+# over the engine's own file (docs/decisions/D481.md). The ledger model in
+# crates/core/src/reach/tests.rs mirrors this decision in its own code, so only the simulator
+# scenario runs the engine's.
+name = "running-divergence-ignores-the-takeover-record-sim"
+fix = "claude/double-fault-key"
+package = "lsr-sim"
+patch = "running-divergence-ignores-the-takeover-record"
+test_bin = "sim"
+tests = [
+    "resent_bridge::a_bridge_staged_again_over_its_own_landed_bridge_is_its_own_after_a_restart",
+]
+unaided_miss = "The history needs two faults on one key across two restarts: four lying reads of the replica's newest file at each boot, timed to the boot, around a staged copy lost twice and a cap whose put never reached the bucket and whose staged copy is gone; the swarm does not line these up."
