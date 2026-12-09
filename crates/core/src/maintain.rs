@@ -1183,7 +1183,8 @@ impl Merging {
             // The store said it cannot make create-only writes after this output began as one,
             // so it would refuse the output once every byte of it was sent. Once its parts are
             // answered it begins again under the replace mode (`docs/decisions/D479.md`); until
-            // then it sends nothing more and waits for them. A part that failed ends the merge as
+            // then it encodes nothing more and waits for them (asking may start the one part
+            // already waiting, on S3). A part that failed ends the merge as
             // a slice would have. The cost is one abort and the inputs opened again (one
             // read each), which the refused output would have cost too, as a later run of the
             // same merge; the saving is the rest of the output, its parts and the commit the

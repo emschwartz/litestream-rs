@@ -980,7 +980,8 @@ impl InFlight {
     /// begun create-only while `mode` now replaces is one the store said, meanwhile, it
     /// cannot make (a merge's output refused): it would refuse this one too once whole. Once
     /// its parts are answered it starts again from its first byte as a replace
-    /// (`docs/decisions/D479.md`); until then it sends nothing more and waits for them. The
+    /// (`docs/decisions/D479.md`); until then it reads nothing more and waits for them (asking
+    /// may start the one part already waiting, on S3). The
     /// restart costs one abort and the staged bytes read again, local reads; it saves the rest
     /// of the file, its parts, and the commit the store would refuse.
     ///
