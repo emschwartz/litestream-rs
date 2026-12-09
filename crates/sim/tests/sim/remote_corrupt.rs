@@ -444,7 +444,10 @@ fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
 /// `judge-excuses-a-merge-that-took-an-older-copy` lets the oldest copy win, finds `1-2`'s page 8
 /// below the other writer's shrink, and refuses `1-2`; every other condition of the excuse holds,
 /// but a newer copy of the page stands above the shrink, so the run must fail
-/// (`docs/decisions/D459.md`).
+/// (`docs/decisions/D459.md`). Since the default responses stop at the other writer's file inside
+/// the engine's bridge, it runs under the responses that continue past another writer, where no
+/// seed of these operations reaches the older-copy merge: the plant is retired and this stays a
+/// regression run (`docs/decisions/D478.md`).
 #[test]
 fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
     let mut ops = mixed_chain(true);
