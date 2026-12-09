@@ -2004,6 +2004,37 @@ fn a_foreign_file_at_a_staged_bridge_second_id_is_another_writer() {
     );
 }
 
+/// The staged bridge's header does not read (truncated by a crash or damage) while another
+/// writer's file stands at its second id. There is no checksum to compare, as when the staging
+/// directory is gone, so the file is judged as before the comparison existed and the boot's own
+/// read of the damaged newest staged file decides (`docs/decisions/D478.md`). Failing the listing
+/// instead would fail every boot before it reached that read, and the engine would retry forever.
+#[test]
+fn a_staged_bridge_whose_header_does_not_read_is_not_compared() {
+    let (staging, remote) = (MemStore::new(), MemStore::new());
+    stage(&staging, 1);
+    let bridge = encode_bridge_claiming(2, 0x0102_0304_0506_0708);
+    put_bytes(
+        &staging,
+        bridge_key(2),
+        bridge.get(..10).unwrap_or_default(),
+    );
+    put_bytes(&remote, key(1), &encode(1));
+    put_bytes(&remote, key(2), &encode_pages(2, 200));
+    put_bytes(&remote, key(3), &encode_pages(3, 201));
+    let listed = block_on(list_step(
+        UploadState::ListFirst { confirmed: None },
+        &Staging(&staging),
+        &Replica(&remote),
+        Some(txid(3)),
+        Some(txid(3)),
+        OtherWriter::Stop,
+    ))
+    .map(|(listed, _, _)| listed.state)
+    .map_err(|failed| failed.fault);
+    assert_eq!(listed, Ok(UploadState::At(Some(txid(3)))));
+}
+
 /// The replica's newest file is a single-id file at the id the staged bridge starts at: the put
 /// that was in doubt when the bridge was made, landed late with its own pages. It is neither
 /// confirmed nor judged another writer's: the replica stands confirmed below it, and the bridge
