@@ -350,54 +350,20 @@ impl Runner {
                     .any(|why| degraded.cause == DegradedCause::StoreDenied(*why))
             })
         });
-        match ended {
-            _ if reported => self.report.reach.bump("http_fault.denial_reported_later"),
-            TickEnd::Crashed { .. } => self.report.reach.bump("http_fault.denial_overtaken"),
-            // The upload step failed on something else while the refusal was owed (UP-4: a
-            // refusal is reported as the access it names). It may: when another fault fired in
-            // the tick, or the bucket refused a create-only commit in it, the step reports
-            // whichever failure it met first, and the refusal stays owed.
-            TickEnd::Done(Tick::Ran {
-                event:
-                    Event::Degraded {
-                        task: Task::Upload,
-                        cause,
-                        ..
-                    },
-                ..
-            }) if !self.met_another_failure() => {
+        let met_another = self.met_another_failure();
+        if upload_failure(ended).is_some() && (reported || !met_another) {
+            self.report.reach.bump("http_fault.denial_carried.judged");
+        }
+        match carried_end(ended, reported, met_another) {
+            CarriedEnd::Owed => return Ok(()),
+            CarriedEnd::Settled(counter) => self.report.reach.bump(counter),
+            CarriedEnd::Excused => self.report.reach.bump("http_fault.denial_carried.excused"),
+            CarriedEnd::Wrong(got) => {
                 return Err(Violation::DenialMisreported {
                     expected: carried,
-                    got: format!("{cause:?} at the upload's next poll"),
+                    got,
                 });
             }
-            TickEnd::Done(Tick::Ran {
-                event:
-                    Event::Retrying {
-                        waits: Waits::Task(Task::Upload) | Waits::AtOnce(Task::Upload),
-                        fault,
-                        ..
-                    },
-                ..
-            }) if !self.met_another_failure() => {
-                return Err(Violation::DenialMisreported {
-                    expected: carried,
-                    got: format!("a retry of {fault:?} at the upload's next poll"),
-                });
-            }
-            _ if stops_for_an_operator(ended) => {
-                self.report.reach.bump("http_fault.denial_overtaken");
-            }
-            TickEnd::Done(Tick::Ran {
-                event: Event::Uploaded(lsr_core::Did::Put(_)),
-                ..
-            }) => {
-                return Err(Violation::DenialMisreported {
-                    expected: carried,
-                    got: "a file published over the refused part".to_owned(),
-                });
-            }
-            TickEnd::Done(_) => return Ok(()),
         }
         self.denial_in_flight.clear();
         Ok(())
@@ -607,6 +573,76 @@ fn level_zero(path: &str) -> bool {
     path.rsplit('/').nth(1) == Some("0000")
 }
 
+/// What a tick did to the part refusals carried into it ([`Runner::judge_carried_denial`],
+/// docs/decisions/D340.md, docs/decisions/D457.md).
+#[derive(Debug, PartialEq, Eq)]
+enum CarriedEnd {
+    /// Nothing answered them: they stay owed.
+    Owed,
+    /// The engine reported one of them, or a crash or a stop overtook them; the counter says
+    /// which.
+    Settled(&'static str),
+    /// The upload step failed on another cause in a tick that met another failure. The step
+    /// reports the first failure it meets and ends the send, which drops the refused part's
+    /// answer with it: nothing is owed any more, and a later send of the file meets a lasting
+    /// refusal afresh.
+    Excused,
+    /// The engine answered them wrongly: what it did instead.
+    Wrong(String),
+}
+
+/// The upload step's failure a tick ended on, as the refusal judge names it: the upload task
+/// degraded, or retrying.
+fn upload_failure(ended: &TickEnd<Tick>) -> Option<String> {
+    match ended {
+        TickEnd::Done(Tick::Ran {
+            event:
+                Event::Degraded {
+                    task: Task::Upload,
+                    cause,
+                    ..
+                },
+            ..
+        }) => Some(format!("{cause:?}")),
+        TickEnd::Done(Tick::Ran {
+            event:
+                Event::Retrying {
+                    waits: Waits::Task(Task::Upload) | Waits::AtOnce(Task::Upload),
+                    fault,
+                    ..
+                },
+            ..
+        }) => Some(format!("a retry of {fault:?}")),
+        TickEnd::Done(_) | TickEnd::Crashed { .. } => None,
+    }
+}
+
+/// The verdict on refusals carried into a tick that ended `ended`: `reported` when a task
+/// stands degraded with one of them, `met_another` when the tick met another failure
+/// ([`Runner::met_another_failure`]). An upload step that failed on another cause with nothing
+/// else met answered the refusal wrongly (UP-4: a refusal is reported as the access it names).
+fn carried_end(ended: &TickEnd<Tick>, reported: bool, met_another: bool) -> CarriedEnd {
+    if reported {
+        return CarriedEnd::Settled("http_fault.denial_reported_later");
+    }
+    if let Some(got) = upload_failure(ended) {
+        return if met_another {
+            CarriedEnd::Excused
+        } else {
+            CarriedEnd::Wrong(format!("{got} at the upload's next poll"))
+        };
+    }
+    match ended {
+        TickEnd::Crashed { .. } => CarriedEnd::Settled("http_fault.denial_overtaken"),
+        _ if stops_for_an_operator(ended) => CarriedEnd::Settled("http_fault.denial_overtaken"),
+        TickEnd::Done(Tick::Ran {
+            event: Event::Uploaded(lsr_core::Did::Put(_)),
+            ..
+        }) => CarriedEnd::Wrong("a file published over the refused part".to_owned()),
+        TickEnd::Done(_) => CarriedEnd::Owed,
+    }
+}
+
 /// Whether a tick ended in a stop that tells an operator what to fix: the stop is itself the
 /// report that overtakes a refusal still in flight. The shutdown deadline and a bug tell an
 /// operator nothing of a refused part, and a finished drain is no stop at all.
@@ -635,6 +671,42 @@ struct Owed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn upload_degraded(cause: DegradedCause) -> TickEnd<Tick> {
+        let at = lsr_ltx::Timestamp::from_unix_millis(1_700_000_057_000);
+        TickEnd::Done(Tick::Ran {
+            event: Event::Degraded {
+                task: Task::Upload,
+                cause,
+                since: at,
+                until: at,
+            },
+            next: lsr_core::Next::Now,
+        })
+    }
+
+    /// The checker can fail: a refusal carried into a tick whose upload step reports another
+    /// cause, with no other failure met, is a misreport; with another failure met it is excused
+    /// and no longer owed; the engine's own report settles it.
+    #[test]
+    fn a_carried_refusal_answered_with_another_cause_at_the_poll_fails() {
+        let refused = upload_degraded(DegradedCause::StoreRefused);
+        assert_eq!(
+            carried_end(&refused, false, false),
+            CarriedEnd::Wrong("StoreRefused at the upload's next poll".to_owned())
+        );
+        assert_eq!(carried_end(&refused, false, true), CarriedEnd::Excused);
+        let right = upload_degraded(DegradedCause::StoreDenied(Denied::Permission));
+        assert_eq!(
+            carried_end(&right, true, false),
+            CarriedEnd::Settled("http_fault.denial_reported_later")
+        );
+        let idle = TickEnd::Done(Tick::Ran {
+            event: Event::Idle,
+            next: lsr_core::Next::Now,
+        });
+        assert_eq!(carried_end(&idle, false, false), CarriedEnd::Owed);
+    }
 
     /// A store without conditional writes stands degraded for the whole process; a refused
     /// read-ahead HEAD in a later tick must not be judged against that standing cause.
