@@ -2680,8 +2680,10 @@ impl Runner {
     /// or the other writer's below a shrink of the engine's. So every level-0 file of the engine's
     /// from the named key up, the named one included, must hold the commit the model says it was
     /// staged from, and the other writer's file is the only input left to blame. That file must
-    /// also have shrunk the database below a page the named file holds, as the store's bytes
-    /// show: an input of the other writer's that shrank nothing cannot have caused the refusal.
+    /// also have shrunk the database below a page the named file holds, any of its pages and not
+    /// only its highest, as the store's bytes show: an input of the other writer's that shrank
+    /// nothing cannot have caused the refusal. The merge's newest input, the engine's, must owe
+    /// no copy of that page (`Self::newest_owes_no_copy`, `docs/decisions/D500.md`).
     /// A chain with no
     /// file of the other writer's, or another task's `RemoteCorrupt`, excuses nothing. Each
     /// excuse is counted.
@@ -2700,8 +2702,12 @@ impl Runner {
         };
         let foreign = self.corrupt_input.is_some_and(|key| {
             let stored = self.w.remote_raw.stored();
-            let top =
-                decode(&key).and_then(|file| file.pages.iter().map(|(pgno, _)| pgno.get()).max());
+            // Every page the named file holds may be the one that survives, not only its
+            // highest: a later input can rewrite the top page and leave a lower one stranded
+            // (`docs/decisions/D500.md`).
+            let held: Vec<u32> = decode(&key).map_or_else(Vec::new, |file| {
+                file.pages.iter().map(|(pgno, _)| pgno.get()).collect()
+            });
             let newest = (self.corrupt_reads.iter())
                 .filter(|read| read.level() == lsr_core::Level::ZERO)
                 .max_by_key(|read| read.range().max())
@@ -2715,25 +2721,32 @@ impl Runner {
                         && info.key.range().min() >= key.range().min()
                         && self.corrupt_reads.contains(&info.key)
                         && self.w.go.stands(&info.key, info.size)
-                        && top.is_some_and(|top| {
-                            decode(&info.key).is_some_and(|file| file.fields.commit < top)
+                        && held.iter().any(|&page| {
+                            decode(&info.key).is_some_and(|file| file.fields.commit < page)
                                 // And the database grew back past the page by the merge's
                                 // newest input, whose commit is the output's: a merge refuses a
                                 // surviving page only while the output's commit still holds it.
                                 && newest.is_some_and(|newest| {
                                     newest.range().min() > info.key.range().max()
                                         && decode(&newest)
-                                            .is_some_and(|file| file.fields.commit >= top)
+                                            .is_some_and(|file| file.fields.commit >= page)
                                 })
-                                // And no level-0 input above the shrink holds the page: a merge
-                                // takes the newest copy, so one rewritten there never survives.
+                                // And no level-0 input above the named file holds the page: a
+                                // merge takes the newest copy, so one rewritten above the shrink
+                                // never survives, and one held between the named file and the
+                                // shrink is the copy the merge would have named.
                                 && !self.corrupt_reads.iter().any(|above| {
                                     above.level() == lsr_core::Level::ZERO
-                                        && above.range().min() > info.key.range().max()
+                                        && above.range().min() > key.range().max()
                                         && decode(above).is_some_and(|file| {
-                                            file.pages.iter().any(|(pgno, _)| pgno.get() == top)
+                                            file.pages.iter().any(|(pgno, _)| pgno.get() == page)
                                         })
                                 })
+                                // And the engine's own commits left the page as it was across
+                                // the other writer's files: one the engine changed there belongs
+                                // in an engine file above the shrink, and its absence is the
+                                // engine's defect, not the other writer's.
+                                && self.newest_owes_no_copy(page, newest)
                         })
                 })
                 && self.engine_files_hold_from(key)
@@ -2746,6 +2759,35 @@ impl Runner {
             self.w.taint.corrupt_excused();
         }
         excused
+    }
+
+    /// Whether the merge's `newest` input, a file of the engine's, owed no copy of `page`: the
+    /// model's database holds it alike at the commit staged as that file and at the one staged
+    /// under the id just below it, the engine's own even where the other writer's file took the
+    /// id. A page the file's own commits changed belongs in it, and its absence is the engine's
+    /// defect, not the other writer's.
+    fn newest_owes_no_copy(&self, page: u32, newest: Option<FileKey>) -> bool {
+        let Some(newest) = newest else {
+            return false;
+        };
+        let Some(info) = (self.w.remote_raw.stored().into_iter()).find(|info| info.key == newest)
+        else {
+            return false;
+        };
+        if self.w.go.stands(&newest, info.size) {
+            return false;
+        }
+        let Ok(bytes) = crate::world::read_all(&self.w.remote_raw, &newest) else {
+            return false;
+        };
+        let before = (newest.range().min().get().checked_sub(1))
+            .and_then(|id| self.w.model.staged_as(Txid::new(id)?, usize::MAX))
+            .and_then(|commit| self.w.model.rec(commit))
+            .map(|rec| std::rc::Rc::clone(&rec.image));
+        match (before, self.staged_image(newest, &bytes)) {
+            (Some(before), Some(after)) => before.page(page) == after.page(page),
+            (None, _) | (_, None) => false,
+        }
     }
 
     /// Whether every level-0 file on the replica from `named` up that the other writer did not
@@ -2764,16 +2806,7 @@ impl Runner {
             let Ok(bytes) = crate::world::read_all(&self.w.remote_raw, &key) else {
                 return false;
             };
-            // The model's own note of what was staged under the id, never the WAL lookup the
-            // header alone would allow: the header is the engine's word.
-            let txid = key.range().max();
-            let staged = match crate::store::wal_end(&bytes) {
-                Some((salts, end)) => self.w.model.staged_from(txid, salts, end, usize::MAX),
-                None => self.w.model.staged_as(txid, usize::MAX),
-            };
-            let image = staged
-                .and_then(|commit| self.w.model.rec(commit))
-                .map(|rec| std::rc::Rc::clone(&rec.image));
+            let image = self.staged_image(key, &bytes);
             let (Some(file), Some(image)) = (crate::world::decoded(&bytes), image) else {
                 return false;
             };
@@ -2783,6 +2816,24 @@ impl Runner {
                     .iter()
                     .all(|(pgno, page)| image.page(pgno.get()).is_some_and(|held| **held == *page))
         })
+    }
+
+    /// The database the model says the engine's level-0 file `key` was staged from: the model's
+    /// own note of what was staged under the id, never the WAL lookup the header alone would
+    /// allow, since the header is the engine's word.
+    fn staged_image(
+        &self,
+        key: FileKey,
+        bytes: &[u8],
+    ) -> Option<std::rc::Rc<crate::model::PageImage>> {
+        let txid = key.range().max();
+        let staged = match crate::store::wal_end(bytes) {
+            Some((salts, end)) => self.w.model.staged_from(txid, salts, end, usize::MAX),
+            None => self.w.model.staged_as(txid, usize::MAX),
+        };
+        staged
+            .and_then(|commit| self.w.model.rec(commit))
+            .map(|rec| std::rc::Rc::clone(&rec.image))
     }
 
     fn expect(&mut self, cause: StopCause) {
