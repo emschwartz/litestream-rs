@@ -446,8 +446,9 @@ fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
 /// but a newer copy of the page stands above the shrink, so the run must fail
 /// (`docs/decisions/D459.md`). Since the default responses stop at the other writer's file inside
 /// the engine's bridge, it runs under the responses that continue past another writer, where no
-/// seed of these operations reaches the older-copy merge: the plant is retired and this stays a
-/// regression run (`docs/decisions/D497.md`).
+/// seed of these operations reaches the older-copy merge, so this stays a regression run
+/// (`docs/decisions/D497.md`). The plant's ledger entry names `faults::app_autocheckpoints`,
+/// where the stale page it keeps gives a restore no commit made.
 #[test]
 fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
     let mut ops = mixed_chain(true);

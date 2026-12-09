@@ -1,0 +1,11 @@
+# Every engine file that ends at id 8, a bridge or not, names a commit one page too long, so a
+# restore through it gives a state no commit made. Written for the judge excuse of docs/decisions/D439.md, whose
+# mixed chain the default responses no longer build (docs/decisions/D497.md); the plain history
+# judge kills it instead.
+name = "judge-excuses-a-wrong-engine-file-above-a-foreign-input"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["faults::app_autocheckpoints"]
+# The swarm first fails on it at seed 1 from base 1,000,001 (D299's rule: min(300, max(4 x 1, 50))).
+unaided = 50
