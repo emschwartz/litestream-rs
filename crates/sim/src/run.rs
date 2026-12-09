@@ -3986,8 +3986,10 @@ impl Runner {
         // written after the boot goes a slice a tick, so its slices do not count against the
         // settle budget; the drain's tick cap bounds them. A tick that found its upload waiting
         // for a part is part of the same sending (the store wakes a real driver when the part
-        // lands), so it counts as a slice too (docs/decisions/D284.md).
-        let (mut ticks, mut slices) = (0_u32, 0_u32);
+        // lands), so it counts as a slice too (docs/decisions/D284.md). So does a tick of the
+        // boot's identity check, which reads the replica a tick's bytes at a time: the
+        // replica's size bounds it as a file's bounds its slices (docs/decisions/D510.md).
+        let (mut ticks, mut slices, mut checked) = (0_u32, 0_u32, 0_u64);
         let settle_ticks = self.settle_ticks();
         while ticks < settle_ticks && slices < DRAIN_TICKS {
             let spins = self.report.spins;
@@ -3996,7 +3998,19 @@ impl Runner {
                 return Ok(());
             }
             let part_wait = matches!(stats.event, Some(Event::Idle)) && self.actor.awaits_parts();
-            if part_wait || matches!(stats.event, Some(Event::Sending { .. })) {
+            let checking = matches!(stats.event, Some(Event::CheckingIdentity { .. }));
+            if checking {
+                self.report.reach.bump("idle.identity_slices");
+                checked = checked.saturating_add(1);
+                within(
+                    Bound::IdentityCheckTicks,
+                    checked,
+                    self.identity_check_ticks(),
+                )?;
+            } else {
+                checked = 0;
+            }
+            if part_wait || checking || matches!(stats.event, Some(Event::Sending { .. })) {
                 slices = slices.saturating_add(1);
             } else {
                 ticks = ticks.saturating_add(1);
@@ -4030,6 +4044,21 @@ impl Runner {
     /// has it check retention often, the checks it makes while level 0 ages and before the
     /// whole listing that settles what the short ones could not
     /// ([`WHOLE_LISTING_MILLIS`]). Go's defaults add 10.
+    /// The most ticks one identity check may take: each of its ticks reads a tick's bytes of
+    /// the replica or finishes a file, so the whole replica bounds it whatever chain it reads,
+    /// with a tick for the boot that begins it (`docs/decisions/D510.md`).
+    fn identity_check_ticks(&self) -> u64 {
+        let stored = self.w.remote_raw.stored();
+        let bytes = stored
+            .iter()
+            .fold(0_u64, |sum, info| sum.saturating_add(info.size));
+        let files = u64::try_from(stored.len()).unwrap_or(u64::MAX);
+        bytes
+            .div_ceil(self.limits().slice_bytes.max(1))
+            .saturating_add(files)
+            .saturating_add(1)
+    }
+
     fn settle_ticks(&self) -> u32 {
         let every = self.maintenance.retention_check_every().millis().max(1);
         let aging = match self.maintenance.l0_retention() {
