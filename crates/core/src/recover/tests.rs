@@ -1666,3 +1666,44 @@ proptest! {
         }
     }
 }
+
+/// A boot reads a staged file's header on its own, then reads the whole file on the read that
+/// verifies it. A probe that came back with other bytes (a bit flipped in transit, the file
+/// replaced between the two reads) is no part of that read: a verdict that rests on it, such as
+/// a chain tip that no longer matches the WAL or a transaction id the file does not hold, would
+/// snapshot a database nothing rewound. So a probe that decodes but is not the file's own
+/// header gets no verdict at all, over every single-bit flip of the header.
+#[test]
+fn a_header_probe_the_verified_read_disagrees_with_gets_no_verdict() {
+    let wal = fresh();
+    let bytes = second_tx_file(&wal);
+    let own = <[u8; HEADER_LEN]>::try_from(&bytes[..HEADER_LEN]).unwrap();
+    let header = lsr_ltx::Header::decode(&own).unwrap();
+    let store = crate::MemStore::new();
+    let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(txid(2)));
+    crate::conformance::block_on(put(&store, 2, &bytes));
+    let mut judged = 0;
+    for byte in 0..HEADER_LEN {
+        for bit in 0..8 {
+            let mut probe = own;
+            probe[byte] ^= 1 << bit;
+            let Some(flipped) = lsr_ltx::Header::decode(&probe)
+                .ok()
+                .filter(|h| *h != header)
+            else {
+                continue;
+            };
+            let Some(at) = Origin::of(&flipped) else {
+                continue;
+            };
+            let got = crate::conformance::block_on(async {
+                let mut r = reader(wal.file_bytes());
+                let wal = Some(BootWal::recovered(&mut r));
+                view_known_or_checked(&Staging(&store), None, key, &flipped, at, wal).await
+            });
+            assert!(got.is_err(), "byte {byte} bit {bit}: {got:?}");
+            judged += 1;
+        }
+    }
+    assert!(judged > 0, "no flip decoded to another header");
+}
