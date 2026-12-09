@@ -80,6 +80,18 @@ enum Answer {
     LostLanded,
     /// Refused before anything was published.
     Refused,
+    /// Refused as taken, the key holding other content (`upload::taken`), with the read named
+    /// torn.
+    Taken(TakenRead),
+}
+
+/// Which read of a refused put's step reads the replica torn on two reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TakenRead {
+    /// The read-back of the refused key: the staged copy is put over it.
+    ReadBack,
+    /// The relist after it, at the listing's newest tail.
+    Relist,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -504,6 +516,24 @@ impl World {
         };
         Some(match answer {
             Answer::Refused => Ok(()),
+            Answer::Taken(read) => {
+                let held = self.replica.get(&key).copied();
+                (held.is_some_and(|held| held != content)).then_some(())?;
+                match read {
+                    TakenRead::ReadBack => {
+                        self.replica.insert(key, content);
+                        self.engine().reach.answered(UploadState::At(txid(key.1)));
+                        self.spend(key);
+                        Ok(())
+                    }
+                    TakenRead::Relist => {
+                        let engine = self.engine();
+                        let bound = num(engine.reach.own_through(txid(engine.pos)));
+                        let vouched = num(engine.reach.vouched());
+                        self.listed(list_first, bound, vouched, true)
+                    }
+                }
+            }
             Answer::Lost => {
                 self.late.push((key, content));
                 self.late.sort();
@@ -600,8 +630,12 @@ impl World {
             Listing::At(state) => (state, None),
             Listing::Diverged(tail) => (UploadState::At(txid(tail)), Some(tail)),
             Listing::Foreign(key) => return Some(self.foreign(key)),
-            // A failed listing is taken again; `Self::boot_possible` leaves this boot out.
-            Listing::Corrupt => return Some(Ok(())),
+            // A failed listing is taken again: `Self::boot_possible` leaves this boot out, and
+            // reached, it ends the history with no engine.
+            Listing::Corrupt => {
+                self.engine = None;
+                return Some(Ok(()));
+            }
         };
         let tip = num(upload.confirmed());
         if let Some(from) = diverged {
@@ -675,7 +709,8 @@ impl World {
     /// The key `event` sends again with other content while an earlier put of it may still
     /// land: the accepted case of the second law, a bridge.
     fn resent_in_doubt(&self, event: Event) -> Option<Key> {
-        let Event::Send(Answer::Ok | Answer::Lost | Answer::LostLanded) = event else {
+        let Event::Send(Answer::Ok | Answer::Lost | Answer::LostLanded | Answer::Taken(_)) = event
+        else {
             return None;
         };
         let (key, content) = self.planned()?;
@@ -693,6 +728,8 @@ impl World {
             Event::Send(Answer::Lost),
             Event::Send(Answer::LostLanded),
             Event::Send(Answer::Refused),
+            Event::Send(Answer::Taken(TakenRead::ReadBack)),
+            Event::Send(Answer::Taken(TakenRead::Relist)),
             Event::List { torn: false },
             Event::List { torn: true },
             Event::Drop,
