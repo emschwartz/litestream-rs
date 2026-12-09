@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 4161c161d..69d5c9e50 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -3128,7 +3128,7 @@ impl Actor {
+         let state = &self.engine.maintain.state;
+         // A level held over a damaged input still fails when it runs again: lower levels run
+         // first, and their success is not a recovery (docs/decisions/D458.md).
+-        if state.backing_off(now) || state.held_over_damage() {
++        if state.backing_off(now) {
+             task.clear_wait();
+         } else {
+             task.succeed();

@@ -311,6 +311,34 @@ fn a_divergence_from_a_replaced_staged_file_is_not_another_writer() {
     );
 }
 
+/// A running divergence at an id the held takeover record covers is the engine's own earlier
+/// upload (a bridge staged again after a drop meets its own bridge there), though no drop of
+/// this engine vouched for it: no stop for another writer (docs/decisions/D495.md).
+#[test]
+fn a_running_divergence_at_an_id_the_takeover_record_covers_is_not_another_writer() {
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    rig.commit(2);
+    rig.tick(&mut actor, T0 + 10);
+    let next = actor.staged().unwrap();
+    assert!(!actor.engine.reach.vouches(next), "no drop vouched for it");
+    actor.remember_takeover(crate::TakeoverRecord::through(next));
+    rig.remote
+        .inner
+        .inject_failure_after_publish(StoreError::Transient {
+            op: StoreOp::Upload,
+            kind: ErrorKind::TimedOut,
+        });
+    rig.tick(&mut actor, T0 + 10);
+    put_foreign(&rig, next.get());
+    let seen = rig.follow(&mut actor, T0 + 10, 50);
+    assert!(
+        !seen.contains(&Tick::Stopped(StopCause::OtherWriter)),
+        "{seen:?}"
+    );
+}
+
 /// Puts a valid level-0 file for transaction `n` over whatever the replica holds there, as a
 /// writer that puts without a condition (Go) does. Returns the key and the length put.
 fn put_over(rig: &Rig, n: u64) -> (FileKey, u64) {

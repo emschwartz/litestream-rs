@@ -1,0 +1,10 @@
+# Both of maintenance's retry waits are lost: the level's own wait after a failed job and the
+# task's doubling wait after a persistent fault. A compaction failing on a damaged input then
+# retries far more often than Go's once a level interval, and the read budget must charge the
+# retries past that nothing (docs/decisions/D458.md).
+name = "retried-merge-backoff-lost"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["remote_corrupt::each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs"]
+unaided = 100

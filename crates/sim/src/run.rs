@@ -658,6 +658,18 @@ struct Runner {
     /// The level-0 files pending a level-1 compaction, summed over every tick that began unbooted
     /// (`crate::budget::Spent::boot_inputs`).
     boot_inputs: u64,
+    /// The read charge for retries of a compaction over a file the store damaged
+    /// (`crate::budget::Spent::corrupt_reads`).
+    corrupt: crate::budget::CorruptRetries,
+    /// The replica keys read since maintenance's last job ended, as the store saw them
+    /// (`RecorderLog::take_whole_reads`): one attempt's, over every tick it was sliced across.
+    attempt_reads: crate::store::Reads,
+    /// The levels whose merge, as the store's record of the reads showed, failed over a damaged
+    /// input in this process ([`Runner::judge_recovery_over_damage`]).
+    damage_found: std::collections::BTreeMap<lsr_core::Level, FoundDamage>,
+    /// The failing level's interval for this tick's `RemoteCorrupt` report, as
+    /// [`Runner::charge_corrupt_retry`] found it: the longest wait [`capped`] allows it.
+    corrupt_wait: Option<Duration>,
     /// Bucket rollbacks and removals of the newest file: each may cost the
     /// engine a relist once it learns of the loss.
     regressions: u32,
@@ -871,6 +883,10 @@ impl Runner {
             failed_boots: 0,
             restore_files: 0,
             boot_inputs: 0,
+            corrupt: crate::budget::CorruptRetries::default(),
+            attempt_reads: crate::store::Reads::default(),
+            damage_found: std::collections::BTreeMap::new(),
+            corrupt_wait: None,
             regressions: 0,
             settling: false,
             pacing: false,
@@ -906,6 +922,10 @@ impl Runner {
         self.go_watch = false;
         self.barrier.process_died();
         self.fail_stop.started();
+        // Go compacts at once when it starts, so a new process's first merge is Go's too.
+        self.corrupt.process_started();
+        self.attempt_reads = crate::store::Reads::default();
+        self.damage_found.clear();
         self.staged_at_start = self.w.staged_level_zero();
         self.booted = false;
         self.refusal_judged = None;
@@ -1294,14 +1314,12 @@ impl Runner {
             // What this boot attempt finds staged now, files a store outage left in a local
             // course among them (`crate::cost::Spare`).
             self.spare = self.boot_spare();
-        } else {
-            // A boot's spare is for its own tick: nothing after it may spend what is left.
-            self.spare = crate::cost::Spare::default();
-        }
-        if booting {
             self.boot_inputs = self
                 .boot_inputs
                 .saturating_add(self.w.remote_level_zero_pending());
+        } else {
+            // A boot's spare is for its own tick: nothing after it may spend what is left.
+            self.spare = crate::cost::Spare::default();
         }
         if booting && self.w.staged_level_zero().is_empty() {
             self.restore_files = self
@@ -1316,7 +1334,10 @@ impl Runner {
         let task_faults0 = self.task_faults();
         self.denials_baseline();
         drop(self.w.remote_recorder.take_listed());
+        drop(self.w.remote_recorder.take_whole_reads());
         let ended = self.run_one(plan);
+        self.attempt_reads
+            .extend(self.w.remote_recorder.take_whole_reads());
         let mut shown = self.w.remote_recorder.take_listed();
         // The fault layer fails a listing above the recorder, which then never sees it.
         shown.failed |= op_faults(&self.w.remote_faults, lsr_core::StoreOp::List) > list_faults0;
@@ -1661,6 +1682,25 @@ impl Runner {
             self.report.seen.push(Seen::Event(event.clone()));
         }
         self.note_event(event);
+        if let Event::Degraded {
+            task: Task::Maintenance,
+            cause: DegradedCause::RemoteCorrupt,
+            ..
+        } = event
+        {
+            self.charge_corrupt_retry(began);
+        }
+        // A maintenance job ended: the next attempt's reads start from nothing.
+        if matches!(
+            event,
+            Event::Maintained { .. }
+                | Event::Degraded {
+                    task: Task::Maintenance,
+                    ..
+                }
+        ) {
+            self.attempt_reads = crate::store::Reads::default();
+        }
         self.note_wait(event);
         // A boot makes the replica the engine's doing again: an excuse for a late put's older
         // content lapses (docs/decisions/D460.md), as it does at any write the recorder logs.
@@ -1681,8 +1721,8 @@ impl Runner {
             self.slew = None;
         }
         let slack = self.slew.map_or(0, |(_, slack)| slack);
-        capped(event, self.w.high.at_least(began), slack)?;
-        self.note_recovered();
+        capped(event, self.w.high.at_least(began), slack, self.corrupt_wait)?;
+        self.note_recovered()?;
         if let Event::Uploaded(did) = event {
             self.w.acked.on_did(did);
         }
@@ -2023,14 +2063,49 @@ impl Runner {
         }
     }
 
-    fn note_recovered(&mut self) {
+    fn note_recovered(&mut self) -> Result<(), Violation> {
+        let mut recovered = Vec::new();
         for (was, task) in self.degraded.iter_mut().zip(Task::ALL) {
             let now = self.actor.degraded(task).is_some();
-            if *was && !now && self.record {
-                self.report.seen.push(Seen::Recovered(task));
+            if *was && !now {
+                recovered.push(task);
             }
             *was = now;
         }
+        for task in recovered {
+            if self.record {
+                self.report.seen.push(Seen::Recovered(task));
+            }
+            if task == Task::Maintenance {
+                self.judge_recovery_over_damage()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Maintenance recovered: no level whose merge the store's record showed failing over a
+    /// damaged input this process may still take the input the engine found (the only damaged
+    /// one its failing attempt read whole) as an input of its next merge. A second damaged input
+    /// is the engine's to find on a later merge, not before (`docs/decisions/D458.md`).
+    fn judge_recovery_over_damage(&mut self) -> Result<(), Violation> {
+        let found: Vec<(lsr_core::Level, FileKey)> = std::mem::take(&mut self.damage_found)
+            .into_iter()
+            .filter_map(|(level, found)| found.key.map(|key| (level, key)))
+            .collect();
+        self.report.reach.bump(if found.is_empty() {
+            "recovery_over_damage.skipped"
+        } else {
+            "recovery_over_damage.judged"
+        });
+        for (level, key) in found {
+            if self.w.remote_merge_inputs(level).contains(&key) {
+                return Err(Violation::RecoveredOverDamage {
+                    level: level.get(),
+                    key: key.to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn hold_marked(&mut self, hold: crate::generate::Hold, ticks: u8) -> Result<(), Violation> {
@@ -4078,6 +4153,7 @@ impl Runner {
             degraded_retries: self.report.reach.get("event.Degraded"),
             restores: self.restore_files,
             boot_inputs: self.boot_inputs,
+            corrupt_reads: self.corrupt.reads(),
         };
         crate::budget::check(
             &self.w.remote_recorder.events(),
@@ -4096,6 +4172,82 @@ impl Runner {
                 .add("check.deletes.at_end", u64::from(judged.compacted));
         }
         self.replica_page_size().map(drop)
+    }
+}
+
+/// A level whose merge the store's record showed failing over a damaged input in this process
+/// ([`Runner::judge_recovery_over_damage`]).
+#[derive(Clone, Copy, Debug)]
+struct FoundDamage {
+    /// The damaged input the engine found: the only one the failing attempt read whole.
+    key: Option<FileKey>,
+}
+
+impl Runner {
+    /// Charges a `RemoteCorrupt` retry of maintenance to the read budget (`docs/decisions/D458.md`)
+    /// when the store's record of the attempt's reads, over every tick since maintenance's last
+    /// job ended, shows a merge: a pending input the store damaged, read whole, and either not
+    /// its level's newest file or read beside another pending input of its level. That level's
+    /// compaction merged its inputs again. Never from the engine's state. An attempt that shows
+    /// no such merge, or that comes sooner than Go's once an interval, is charged nothing.
+    fn charge_corrupt_retry(&mut self, began: Timestamp) {
+        let damaged = self.w.remote_faults.damaged();
+        let source = lsr_core::Level::ALL
+            .into_iter()
+            .filter(|level| level.get() < 8)
+            .map(|level| (level, self.w.remote_merge_inputs(level)))
+            .filter(|(_, pending)| crate::budget::merged(pending, &damaged, &self.attempt_reads))
+            .map(|(level, pending)| {
+                // The inputs the attempt read whole, no more than one merge takes.
+                let read = pending
+                    .iter()
+                    .filter(|key| self.attempt_reads.whole.contains(key))
+                    .count()
+                    .min(lsr_core::MAX_INPUTS);
+                (level, u64::try_from(read).unwrap_or(u64::MAX))
+            })
+            .last();
+        // The one job the store's record cannot tell from a level-1 merge: the seed snapshot,
+        // planned while the bucket holds no snapshot (`maintain::plan_snapshot`), whose retries
+        // read level 0 whole too. It keeps the doubling wait and holds no level.
+        let seed = source
+            .map(|(source, _)| source)
+            .or_else(|| self.corrupt_input.map(|key| key.level()))
+            .is_some_and(|source| source.get() == 0)
+            && self.w.remote_level_empty(lsr_core::Level::SNAPSHOT);
+        if let Some((source, _)) = source.filter(|_| !seed) {
+            let pending = self.w.remote_merge_inputs(source);
+            let key = crate::budget::found(&pending, &damaged, &self.attempt_reads);
+            self.damage_found.insert(source, FoundDamage { key });
+        }
+        // The wait the failing level may keep: its own interval, the level above the merge the
+        // store's record shows, or else above the input the engine named this tick.
+        let failing = source
+            .map(|(source, _)| source)
+            .or_else(|| self.corrupt_input.map(|key| key.level()))
+            .and_then(|source| lsr_core::Level::new(source.get().saturating_add(1)));
+        self.corrupt_wait = failing
+            .and_then(|level| self.maintenance.interval(level))
+            .map(lsr_core::Interval::as_duration)
+            .map(|wait| if seed { wait.max(MAX_BACKOFF) } else { wait });
+        let job = source.and_then(|(source, inputs)| {
+            let destination = lsr_core::Level::new(source.get().saturating_add(1))?;
+            // Go's interval for the level, from the configuration the driver gave the engine.
+            let interval = self.maintenance.interval(destination)?.millis();
+            Some((inputs, destination, interval))
+        });
+        let charged = job.is_some_and(|(inputs, destination, interval)| {
+            let charged = self.corrupt.charge(destination, inputs, interval, began);
+            if charged {
+                self.report.reach.add("budget.corrupt_retry_inputs", inputs);
+            }
+            charged
+        });
+        self.report.reach.bump(if charged {
+            "budget.corrupt_retry.charged"
+        } else {
+            "budget.corrupt_retry.uncharged"
+        });
     }
 }
 
@@ -4211,9 +4363,37 @@ fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
 }
 
 /// Every retry wait is capped: a persistent fault's at [`MAX_BACKOFF`], a
-/// retried one's at the later of that and the wait the store named.
-fn capped(event: &Event, began: Timestamp, slack: u64) -> Result<(), Violation> {
+/// retried one's at the later of that and the wait the store named. A merge over a damaged
+/// input waits its level's interval, as Go's runs again only at the next one
+/// (`docs/decisions/D458.md`), so maintenance degraded `RemoteCorrupt` waits at most
+/// `level_wait`, the failing level's interval as the driver configured it. Only the seed
+/// snapshot, which the store's record cannot tell from a level-1 merge and which keeps the
+/// doubling wait, comes with `level_wait` raised to the cap ([`Runner::charge_corrupt_retry`]).
+/// When a held merge really runs again is judged in the scenarios.
+fn capped(
+    event: &Event,
+    began: Timestamp,
+    slack: u64,
+    level_wait: Option<Duration>,
+) -> Result<(), Violation> {
     let (until, named) = match event {
+        Event::Degraded {
+            task: Task::Maintenance,
+            cause: DegradedCause::RemoteCorrupt,
+            until,
+            ..
+        } => {
+            // Exactly the failing level's interval, as Go's (docs/decisions/D458.md); the seed
+            // snapshot's doubling wait comes here already raised to the cap.
+            let cap = level_wait.unwrap_or(MAX_BACKOFF);
+            return within(
+                Bound::RetryWait,
+                u64::try_from(until.unix_millis().saturating_sub(began.unix_millis())).unwrap_or(0),
+                u64::try_from(cap.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(slack),
+            );
+        }
         Event::Degraded { until, .. } => (*until, None),
         Event::Retrying {
             until,
