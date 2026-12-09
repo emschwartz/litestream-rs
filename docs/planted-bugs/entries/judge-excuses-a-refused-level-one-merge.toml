@@ -7,4 +7,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["remote_corrupt::a_refused_merge_of_the_engines_level_one_files_is_judged_in_full"]
-unaided_miss = "Only level-1 file 5-5 is written short, and a random history rarely merges it into level 2 before a snapshot covers it; the named scenario holds it."
+unaided = 228

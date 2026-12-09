@@ -707,6 +707,38 @@ mod live {
             }
         }
 
+        /// Every pinned Go build writes its level-0 files with node id 0: they claim no WAL
+        /// chain checksum. lsr's check of a single-id file at the second id of a bridge it staged
+        /// and has not sent rests on it: a Go file there never claims the checksum the bridge
+        /// records, so lsr stops for another writer instead of building on it
+        /// (`docs/decisions/D497.md`).
+        #[test]
+        #[ignore = "runs the pinned Go binary; just compat"]
+        fn go_writes_level_zero_files_that_claim_no_chain_checksum() {
+            for build in builds_under_test() {
+                let name = build.name();
+                let config = std::env::temp_dir()
+                    .join(format!("lsr-go-node-id-{name}-{}.yml", std::process::id()));
+                let (fixture, _, _) = go_writes_and_stops(&build, &config);
+                drop(fs::remove_file(&config));
+                // Go's retention leaves few level-0 files on the replica; its meta directory holds
+                // the run it staged, the bytes it uploads.
+                let node_ids: Vec<(Txid, u64)> = l0_after(&fixture.meta, 0)
+                    .iter()
+                    .map(|header| (header.fields().txids.max(), header.fields().node_id))
+                    .collect();
+                assert!(
+                    node_ids.len() > 3,
+                    "{name}: only {} level-0 files",
+                    node_ids.len()
+                );
+                assert!(
+                    node_ids.iter().all(|(_, node_id)| *node_id == 0),
+                    "{name}: a level-0 file Go wrote claims a node id: {node_ids:?}"
+                );
+            }
+        }
+
         /// How many commits land between two waits for Go to stage, so a staged file can hold
         /// several commits, as between two of Go's polls under a real workload.
         const COMMITS_PER_STAGE: usize = 5;

@@ -1,0 +1,19 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index b24ef8666..4943c558f 100644
+--- a/crates/core/src/maintain.rs
++++ b/crates/core/src/maintain.rs
+@@ -747,8 +747,12 @@ fn plan_level(
+     ) else {
+         return Ok(Step::Idle);
+     };
+-    if let Some(retry) = state.backing_off_until(dst, now) {
+-        return Ok(Step::Wait(retry));
++    let late = std::time::Duration::from_secs(if state.held_over_damage() { 270 } else { 0 });
++    if let Some(retry) = now
++        .checked_sub(late)
++        .and_then(|then| state.backing_off_until(dst, then))
++    {
++        return Ok(Step::Wait(retry.saturating_add(late)));
+     }
+     // A rejected output is never an input: its own level deletes it first.
+     if state.distrusted_at(src_level).is_some() {

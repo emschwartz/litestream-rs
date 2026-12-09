@@ -402,6 +402,27 @@ fn a_trip_stands_when_the_clock_steps_back_under_the_bound() {
     assert!(age_trips(&report) > 0, "{:?}", report.trips);
 }
 
+/// A trip that comes while the engine's own time holds after a clock step back is on time.
+/// Steps forward bring the commit to just under the bound; the clock then steps back, and the
+/// engine keeps its time and runs on at half the wall's rate (`lsr_core`'s engine clock), so it
+/// reaches the bound and probes while the wall clock is still under it. That trip is the
+/// engine's rule, not an early one: the judge measures the age on the time the engine can have
+/// reached, never on the wall clock after the step back.
+#[test]
+fn a_trip_reached_on_held_engine_time_after_a_step_back_is_on_time() {
+    let mut ops = vec![
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        commit(),
+        Op::Tick,
+        Op::ClockJump(BOUND - 10_000),
+        Op::Tick,
+        Op::ClockJump(-30_000),
+    ];
+    ops.extend(ticks(12));
+    let report = run(&ops);
+    assert!(age_trips(&report) > 0, "{:?}", report.trips);
+}
+
 /// The store refuses conditional writes, so nothing uploads, and the application writes
 /// nothing after its first transaction. A boot with its staging directory lost finds the
 /// database equal to the replica and stages a snapshot that holds no commit. A day-long clock
