@@ -16,7 +16,7 @@ impl Runner {
     /// `settled`; `fired0` is what the stores' faults had fired before it.
     pub(super) fn judge_fail_stop(
         &mut self,
-        (began, settled): (Timestamp, Timestamp),
+        (began, settled, staged0): (Timestamp, Timestamp, Option<u64>),
         fired0: (Fired, Fired),
         ended: &TickEnd<Tick>,
     ) -> Result<(), Violation> {
@@ -85,8 +85,12 @@ impl Runner {
                 ..
             })
         );
-        self.fail_stop
-            .bumps_and_boot(self.w.sqlite.bumps(), began, booted_now.then_some(settled));
+        self.fail_stop.bumps_and_boot(
+            self.w.sqlite.bumps(),
+            began,
+            staged0,
+            booted_now.then(|| (settled, self.w.remote_newest())),
+        );
         let believed = matches!(
             ended,
             TickEnd::Done(Tick::Ran {
@@ -136,6 +140,16 @@ impl Runner {
             .judge(trip, tick, bound, booted, unstaged_only);
         self.count_excused(excused);
         judged
+    }
+
+    /// The newest staged transaction, read before a tick for the fail-stop judge: a bump frame
+    /// the tick writes lands past it. Staging that cannot be read says none.
+    pub(super) fn staged_txid(&self) -> Option<u64> {
+        self.w
+            .newest_staged()
+            .ok()
+            .flatten()
+            .map(|file| file.key.range().max().get())
     }
 
     /// Counts each exemption the judge used since it had excused `was`, under its own key.

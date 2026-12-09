@@ -70,7 +70,8 @@
 //! frame from its first look, or from the stamp of the staged file that holds it, and trips when
 //! the frame stays off the replica past the bound. The owner accepted that cost
 //! (`docs/decisions/D462.md`). Only an age trip dated no earlier than the tick that wrote the
-//! latest such frame and no later than this life's boot, and only while every commit the judge
+//! latest such frame and no later than this life's boot, only while the replica lacked that frame
+//! at the boot and the engine has not confirmed it since, and only while every commit the judge
 //! knows off the replica is younger than the bound: one at or over it is judged as ever.
 
 use std::time::Duration;
@@ -133,10 +134,11 @@ pub struct FailStopJudge {
     rewind: Rewind,
     /// The bumps the engine's own PASSIVE has written, as last counted.
     bumps_seen: u64,
-    /// When the tick that wrote this life's latest bump frame began.
-    bumped: Option<Timestamp>,
-    /// The latest bump an earlier life wrote: the frame a boot may meet and cannot place.
-    earlier_bump: Option<Timestamp>,
+    /// This life's latest bump frame.
+    bumped: Option<Bump>,
+    /// The latest bump frame an earlier life wrote, while it may still be off the replica: the
+    /// frame a boot may meet and cannot place.
+    earlier_bump: Option<Bump>,
     /// When this life's boot tick ended its reads.
     booted_at: Option<Timestamp>,
 }
@@ -152,6 +154,15 @@ enum Rewind {
     Owed,
     /// Staged as `txid`, stamped `stamp`; the engine has not confirmed `txid`.
     Staged { txid: u64, stamp: Timestamp },
+}
+
+/// A bump frame the engine's own PASSIVE wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bump {
+    /// When the tick that wrote it began.
+    at: Timestamp,
+    /// The least transaction that can hold it: one past the newest staged before that tick.
+    floor: u64,
 }
 
 /// Ticks an accepted age trip may take to clear once the replica is whole again: the engine
@@ -292,14 +303,38 @@ impl FailStopJudge {
         self.booted_at = None;
     }
 
-    /// After a tick that began at `began`: the bumps written so far (`bumps`), and whether the
-    /// tick booted this life, its reads ending at `at`.
-    pub fn bumps_and_boot(&mut self, bumps: u64, began: Timestamp, booted: Option<Timestamp>) {
+    /// After a tick that began at `began`: the bumps written so far (`bumps`), the newest
+    /// staged transaction before the tick (`staged_before`), and, when the tick booted this life,
+    /// when its reads ended and the replica's newest transaction then. A boot that finds the
+    /// replica holding the earlier life's bump frame has nothing to excuse.
+    pub fn bumps_and_boot(
+        &mut self,
+        bumps: u64,
+        began: Timestamp,
+        staged_before: Option<u64>,
+        booted: Option<(Timestamp, Option<u64>)>,
+    ) {
         if bumps != self.bumps_seen {
             self.bumps_seen = bumps;
-            self.bumped = Some(began);
+            let floor = staged_before.map_or(1, |staged| staged.saturating_add(1));
+            self.bumped = Some(Bump { at: began, floor });
         }
-        self.booted_at = self.booted_at.or(booted);
+        if let Some((at, replica)) = booted
+            && self.booted_at.is_none()
+        {
+            self.booted_at = Some(at);
+            self.forget_replicated_bump(replica);
+        }
+    }
+
+    /// Forgets the earlier life's bump frame once `newest` holds it.
+    fn forget_replicated_bump(&mut self, newest: Option<u64>) {
+        if self
+            .earlier_bump
+            .is_some_and(|bump| newest.is_some_and(|newest| newest >= bump.floor))
+        {
+            self.earlier_bump = None;
+        }
     }
 
     /// Whether `trip` is an age trip dated by an earlier life's bump frame that this life met at
@@ -309,10 +344,10 @@ impl FailStopJudge {
         let Some(Trip::UnreplicatedTooLong { since }) = trip else {
             return false;
         };
-        let (Some(bumped), Some(booted)) = (self.earlier_bump, self.booted_at) else {
+        let (Some(bump), Some(booted)) = (self.earlier_bump, self.booted_at) else {
             return false;
         };
-        bumped <= since && since <= booted && self.age(tick).is_none_or(|age| age < bound)
+        bump.at <= since && since <= booted && self.age(tick).is_none_or(|age| age < bound)
     }
 
     /// Takes in what a tick showed.
@@ -501,6 +536,8 @@ impl FailStopJudge {
             self.lie_hid
         };
         self.lie_hid = hid.filter(|(newest, _)| confirmed < Some(*newest));
+        // The engine confirmed the earlier life's bump frame: it no longer dates it.
+        self.forget_replicated_bump(confirmed);
     }
 
     fn judge_now(
@@ -1031,10 +1068,37 @@ mod tests {
     /// current life booted at 2 s.
     fn after_an_earlier_bump() -> FailStopJudge {
         let mut judge = caught_up();
-        judge.bumps_and_boot(1, ts(1_000), None);
+        judge.bumps_and_boot(1, ts(1_000), Some(4), None);
         judge.started();
-        judge.bumps_and_boot(1, ts(2_000), Some(ts(2_000)));
+        judge.bumps_and_boot(1, ts(2_000), Some(4), Some((ts(2_000), Some(4))));
         judge
+    }
+
+    /// One life bumps; a later one uploads past the frame; the next misdates a trip from that
+    /// life's staged stamp with nothing off the replica. The frame was on the replica at the
+    /// boot, so nothing is excused; nor once the engine confirms it within a life.
+    #[test]
+    fn a_bump_frame_on_the_replica_by_the_boot_excuses_nothing() {
+        let mut judge = caught_up();
+        judge.bumps_and_boot(1, ts(1_000), Some(4), None);
+        judge.started();
+        judge.bumps_and_boot(1, ts(2_000), Some(4), Some((ts(2_000), Some(4))));
+        judge.confirmed(None, Some(6), ts(3_000));
+        judge.started();
+        judge.bumps_and_boot(1, ts(4_000), Some(6), Some((ts(4_000), Some(6))));
+        let trip = judge.judge(age_trip(3_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        let mut judge = caught_up();
+        judge.bumps_and_boot(1, ts(1_000), Some(4), None);
+        judge.started();
+        judge.bumps_and_boot(1, ts(4_000), Some(4), Some((ts(4_000), Some(5))));
+        let trip = judge.judge(age_trip(3_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        let mut judge = after_an_earlier_bump();
+        judge.confirmed(None, Some(5), ts(3_000));
+        let trip = judge.judge(age_trip(2_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        assert_eq!(judge.excused(), Excused::default());
     }
 
     /// A trip dated by an earlier life's bump frame, met at this life's boot, with every commit
@@ -1065,7 +1129,7 @@ mod tests {
             assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
         }
         let mut judge = caught_up();
-        judge.bumps_and_boot(1, ts(1_000), Some(ts(2_000)));
+        judge.bumps_and_boot(1, ts(1_000), Some(4), Some((ts(2_000), Some(4))));
         let trip = judge.judge(age_trip(2_000), tick(700_000, false), BOUND, true, false);
         assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
         assert_eq!(judge.excused(), Excused::default());

@@ -1286,6 +1286,7 @@ impl Runner {
         self.forcings_before_tick();
         self.staging_moved()?;
         let fired0 = (self.remote_fired(), fired(&self.w.staging_faults));
+        let staged0 = self.staged_txid();
         let taken0 = self.w.sqlite.taken_injections().len();
         let task_faults0 = self.task_faults();
         self.denials_baseline();
@@ -1318,7 +1319,7 @@ impl Runner {
             self.keep_writes();
         }
         self.note_snapshots(newest_commit, in_tick, at);
-        self.judge_fail_stop((began, settled), fired0, &ended)?;
+        self.judge_fail_stop((began, settled, staged0), fired0, &ended)?;
         self.judge_denials(&ended)?;
         self.note_tick(began, remote0);
         if self.trace {
