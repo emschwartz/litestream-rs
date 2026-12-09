@@ -588,6 +588,7 @@ fn chains_with_contents(
         key: fkey(0, 3, 3),
         contents: contents(&f, crate::store::content_digest(bytes)),
         newer: None,
+        snapshot: None,
     }];
     let judge = as_of::Judge {
         remote: &remote,
@@ -666,6 +667,7 @@ fn a_wrong_file_past_a_key_holding_its_older_content_still_fails() {
             (crate::store::content_digest(&older), commit(1)),
         ],
         newer: Some(std::sync::Arc::new(newer)),
+        snapshot: None,
     }];
     let ground = Ground {
         sent_twice: &sent_twice,
@@ -683,6 +685,30 @@ fn a_wrong_file_past_a_key_holding_its_older_content_still_fails() {
         ),
         "{got:?}"
     );
+}
+
+/// The window past a key holding its older content ends at the first snapshot the bucket took at
+/// or past the key, and stays shut after retention deletes that snapshot (docs/decisions/D463.md).
+#[test]
+fn a_deleted_snapshot_keeps_the_older_content_window_shut() {
+    let f = fixture();
+    put(&f.store, 9, 1, 2, &ltx(1, 2, 1, 11, None));
+    block_on(f.store.delete(&[fkey(9, 1, 2)])).unwrap();
+    put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 10, Some(origin(1, 1))));
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+    let [one] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(one.snapshot, Some(txid(2)));
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let files = replica_files(&remote);
+    assert!(files.iter().all(|f| !f.key.level().is_snapshot()));
+    let older = paths::older_held(&remote, &files, &sent).unwrap();
+    let [held] = older.as_slice() else {
+        panic!("{older:?}");
+    };
+    assert_eq!(held.until, Some(txid(2)));
+    assert!(!held.passes(txid(3)));
 }
 
 /// A key put with three contents is not excused: the write-once law fires.

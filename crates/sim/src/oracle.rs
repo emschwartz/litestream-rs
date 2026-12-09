@@ -1002,10 +1002,24 @@ pub(crate) fn sent_twice_of(
                 .filter_map(|(digest, commit)| commit.map(|commit| (commit, *digest)))
                 .max_by_key(|(commit, _)| *commit)
                 .and_then(|(_, digest)| recorder.body(key, digest));
+            // Every level-9 snapshot the bucket ever took, whatever retention deleted since: once
+            // one ends at or past the key, a restore that far has had a chain that skips the key.
+            let id = key.range().max();
+            let snapshot = events
+                .iter()
+                .filter_map(|event| match event {
+                    RecorderEvent::Put { key, .. } if key.level().is_snapshot() => {
+                        Some(key.range().max())
+                    }
+                    RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
+                })
+                .filter(|end| *end >= id)
+                .min();
             out.push(SentTwice {
                 key: *key,
                 contents,
                 newer,
+                snapshot,
             });
         }
     }
@@ -1025,6 +1039,10 @@ pub struct SentTwice {
     /// The bytes of the content that names the newest commit, the one later files were built
     /// on, when the recorder kept them.
     pub newer: Option<std::sync::Arc<Vec<u8>>>,
+    /// The end of the first level-9 snapshot the bucket took that ends at or past the key, as
+    /// the recorder saw it put: kept after retention deletes it, so the window it closed never
+    /// opens again.
+    pub snapshot: Option<Txid>,
 }
 
 /// Whether `txid` may cover a commit other than `first` from recorder position `at`: only when

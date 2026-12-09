@@ -143,12 +143,15 @@ pub(crate) fn older_held(
         }
         let newer = sent.newer.clone();
         let id = key.range().max();
-        let until = files
+        // A snapshot the recorder saw put closes the window for good, even once retention
+        // deletes it; one listed now and not put through the recorder closes it too.
+        let listed = files
             .iter()
             .filter(|f| f.key.level().is_snapshot())
             .map(|f| f.key.range().max())
             .filter(|end| *end >= id)
             .min();
+        let until = [sent.snapshot, listed].into_iter().flatten().min();
         out.push(OlderHeld { key, newer, until });
     }
     Ok(out)
