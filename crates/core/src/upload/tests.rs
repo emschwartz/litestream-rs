@@ -198,6 +198,8 @@ struct Log {
     object_reads: u32,
     /// The read, counted from one over every read of the store, that fails, and with what.
     fail_read: Option<(u32, StoreError)>,
+    /// A key every listing leaves out, as a listing that lags behind the newest file does.
+    hidden: Option<FileKey>,
     /// Whether the store holds a file open when asked to ([`ObjectStore::open`]).
     hold_open: bool,
     /// Files it was asked to hold open, and did.
@@ -285,11 +287,17 @@ impl ObjectStore for Probe {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> impl Future<Output = Result<Listing, StoreError>> + Send {
-        {
+        let hidden = {
             let mut log = self.log();
             log.lists = log.lists.saturating_add(1);
+            log.hidden
+        };
+        let listed = self.inner.list(level, after, limit);
+        async move {
+            let mut listing = listed.await?;
+            listing.files.retain(|file| Some(file.key) != hidden);
+            Ok(listing)
         }
-        self.inner.list(level, after, limit)
     }
 
     fn read(
@@ -1806,9 +1814,9 @@ fn a_rejected_write_over_an_object_that_was_there_deletes_nothing() {
 }
 
 /// The same after a refused upload: the bucket refuses the create-only commit, the key holds
-/// another verifying object, and the staged copy's own verification read (its fourth read from
-/// its start: the upload and the header of each compare of the ends come first) comes back torn. One read never condemns a file, and it
-/// never confirms the replica's object either: the step fails on the staged copy
+/// another verifying object, and the staged copy's own verification read (its second read of
+/// the whole object: the upload's read comes first) comes back torn. One read never condemns a
+/// file, and it never confirms the replica's object either: the step fails on the staged copy
 /// (`StagedLost`) and the other object is not taken for this engine's.
 #[test]
 fn one_torn_read_after_a_refusal_confirms_no_other_object() {
@@ -1817,12 +1825,31 @@ fn one_torn_read_after_a_refusal_confirms_no_other_object() {
     let theirs = encode_pages(1, 200);
     put_bytes(&remote, key(1), &theirs);
     let witnesses = Witnesses::trust_all(&staging);
-    // The first read of the whole staged copy is the one torn.
-    staging.log().flip_read = Some((key(1), 0));
+    // The upload's own read of the staged copy is its first read of the whole object; the
+    // second, its verification after the refusal, is the one torn.
+    staging.log().flip_read = Some((key(1), 1));
     let failed = next_with(UploadState::At(None), &staging, &remote, 1, &witnesses)
         .expect_err("a torn staged read confirmed the replica's object");
     assert_eq!(failed.fault, Fault::StagedLost);
     assert_eq!(read_all(&remote, &key(1)), theirs);
+}
+
+/// A create-only put refused because the key holds another verifying object, and the relist
+/// after it still leaves that key out: a listing that hides the newest file. Taken as it
+/// stands, that listing plans the same key again, and the refusal, the read-back and the
+/// relist repeat with no wait inside one tick (issue #540). The step reports a regression,
+/// whose policy waits, instead.
+#[test]
+fn a_relist_that_still_hides_the_refused_key_is_a_regression() {
+    let (staging, remote) = (MemStore::new(), Probe::default());
+    stage(&staging, 1);
+    let theirs = encode_pages(1, 200);
+    put_bytes(&remote.inner, key(1), &theirs);
+    remote.log().hidden = Some(key(1));
+    let failed = failure(next(UploadState::At(None), &staging, &remote, 1));
+    assert_eq!(failed.fault, Fault::RemoteRegressed);
+    assert_eq!(remote.log().modes, [WriteMode::New]);
+    assert_eq!(read_all(&remote.inner, &key(1)), theirs);
 }
 
 /// A drop of this engine's own staged files vouched for id 2, and the file staged at it since

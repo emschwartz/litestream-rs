@@ -133,10 +133,11 @@ fn the_wal_stays_near_the_passive_minimum_through_the_tail() {
 /// killed (`kill_after_fault`), so the first refused write of the new process is in the tail.
 #[test]
 fn the_tail_judges_commits_on_a_store_without_conditional_writes() {
+    // The third staged write: a first start stages its bridge and its cap first.
     let ops = [Op::StoreFault {
         target: Target::Staging,
         op: StoreOp::Upload,
-        ahead: 1,
+        ahead: 2,
         shape: FaultShape::ChecksumMismatch,
     }];
     let opts = Opts {
