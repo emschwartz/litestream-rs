@@ -598,13 +598,31 @@ impl Runner {
         let refused = self.refusals_excused(remote0.create_only_refused, &written0);
         // An upload still open (the snapshot the tail asked for, part-way) wasted nothing yet,
         // and one the store refused for a key it holds from an earlier commit of the same
-        // upload (one that landed and answered with an error) is how the engine finds out.
+        // upload (one that landed and answered with an error) is how the engine finds out. Of an
+        // upload still open, only what the tail sent to it is in `spent`.
+        let open_in_tail = self
+            .w
+            .remote_recorder
+            .open_written()
+            .iter()
+            .map(|(id, now)| now.saturating_sub(written0.get(id).copied().unwrap_or(0)))
+            .fold(0_u64, u64::saturating_add);
+        // An upload open before the tail that ended in it is counted whole as committed (or
+        // refused for a key held), though `spent` holds only what the tail sent to it.
+        let before_tail = written0
+            .iter()
+            .filter(|(id, _)| self.w.remote_recorder.counted_whole(**id))
+            .map(|(_, bytes)| *bytes)
+            .fold(0_u64, u64::saturating_add);
+        let taken = spent
+            .committed_bytes
+            .saturating_add(spent.refused_held_bytes)
+            .saturating_sub(before_tail);
         let wasted = spent
             .written_bytes
-            .saturating_sub(spent.committed_bytes)
-            .saturating_sub(spent.refused_held_bytes)
+            .saturating_sub(taken)
             .saturating_sub(refused)
-            .saturating_sub(self.w.remote_recorder.open_bytes());
+            .saturating_sub(open_in_tail);
         let open = self
             .limits()
             .slice_bytes
@@ -887,7 +905,7 @@ impl Runner {
         self.report.reach.bump("tail.create_only_refusal_excused");
         let mut excused = first.bytes.saturating_sub(before(&first.open));
         for (id, sent) in &first.open_then {
-            // Still open, its bytes are not counted as waste yet (`open_bytes`).
+            // Still open, its bytes are not counted as waste yet (`open_in_tail`).
             if !self.w.remote_recorder.aborted(*id) || self.w.remote_recorder.is_open(*id) {
                 continue;
             }
