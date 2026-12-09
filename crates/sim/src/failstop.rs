@@ -18,7 +18,9 @@
 //! and then runs at half the wall's rate until the wall catches up (`lsr_core`'s engine clock),
 //! so it can stand past the bound while the wall clock is still under it. The judge reads it as
 //! the latest it can be ([`TickSeen::engine_at`]: the wall clock, or after a step back the time
-//! held plus half the step), lenient by at most half the step while the slew lasts.
+//! held plus half the step). While the slew lasts that is lenient by up to the whole step: half
+//! from the lead it allows, half from dating the clock's start on the wall clock, where the
+//! engine's own dates may stand up to the lead later.
 //!
 //! A trip it accepted stands on the later ticks while its clock's start has not moved later and the
 //! replica still lacks commits: the engine clears a trip when the start moves on, never when the
