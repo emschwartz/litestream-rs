@@ -1,0 +1,9 @@
+# The bridge-second-id-unjudged plant against the simulator scenario of a Go-shaped writer that puts
+# a file at each id of an unsent bridge and stops.
+name = "bridge-second-id-unjudged-sim"
+patch = "bridge-second-id-unjudged"
+fix = "claude/reserved-range-check"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["faults::go_writes_inside_an_unsent_bridge"]
+unaided_miss = "No judge fails the adoption itself: the engine builds on the other writer's file and goes on, a restore inside the bridge's ids is counted under the tainted-range allowance (docs/decisions/D321.md), and the merge it can break is the one D439 excuses."
