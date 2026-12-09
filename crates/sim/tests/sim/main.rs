@@ -83,6 +83,8 @@ mod remote_s3;
 mod replay;
 mod requests;
 #[cfg(test)]
+mod resent_bridge;
+#[cfg(test)]
 mod restore_during_ticks;
 #[cfg(test)]
 mod restored_staging;
