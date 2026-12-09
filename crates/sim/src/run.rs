@@ -426,10 +426,10 @@ struct Runner {
     /// Whether the engine had not booted when the refusal judge last took its baseline:
     /// the phase in which the start-up sweep of open uploads runs.
     denials_unbooted: bool,
-    /// A refusal of a part that was still in flight when its tick ended, which the engine learns
-    /// of when it next polls the upload (`docs/decisions/D233.md`, D340): owed a report, or
-    /// overtaken by a stop or a crash.
-    denial_in_flight: Vec<lsr_core::Denied>,
+    /// A refusal of a part that was still in flight when its tick ended, with the file its upload
+    /// was writing, which the engine learns of when the step that owns that file next polls it
+    /// (`docs/decisions/D233.md`, D340, D464): owed a report, or overtaken by a stop or a crash.
+    denial_in_flight: Vec<remote_s3::CarriedPart>,
     /// How many commits the replica's recorder had counted refused as create-only when the
     /// refusal judge's tick began: a store without conditional writes answering one in the tick
     /// is a failure the upload step may report before a carried refusal.
