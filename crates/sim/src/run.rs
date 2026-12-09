@@ -649,10 +649,14 @@ struct Runner {
     /// The permanent-fault tail just ended: the healthy tail's first commit finds the WAL as the
     /// held conditions left it, so only it is spared the WAL bound.
     after_permanent: bool,
-    /// The latest retry wait the sync or the upload task announced since the process booted
-    /// (`Event::Retrying`, `Event::Degraded`): a tail's first commit that begins inside it
-    /// waits it out before its file can go up (`docs/decisions/D461.md`).
-    announced_wait: Timestamp,
+    /// The retry waits the sync and the upload tasks announced (`Event::Retrying`,
+    /// `Event::Degraded`) in a tick a fault fired in, each kept until that task next succeeds
+    /// or the process boots: a tail's first commit that begins inside one waits it out before
+    /// its file can go up (`docs/decisions/D461.md`).
+    announced: Announced,
+    /// The waits announced in the tick under way, kept in [`Self::announced`] only if a fault
+    /// fired in it.
+    announcing: Announced,
     /// A restore polled between ticks ([`Opts::restore_polls`]), when the run draws one.
     restoring: Option<during_ticks::Restoring>,
 }
@@ -818,7 +822,8 @@ impl Runner {
             permanent: Vec::new(),
             permanent_seen: Vec::new(),
             after_permanent: false,
-            announced_wait: Timestamp::from_unix_millis(0),
+            announced: Announced::default(),
+            announcing: Announced::default(),
             restoring: None,
             puts_judged: 0,
             put_back: 0,
@@ -1366,6 +1371,12 @@ impl Runner {
             read_faults0,
             (booting, staging_fired),
         )?;
+        // A wait announced in a tick no fault fired in is the engine's own doing, never a fault's:
+        // it excuses nothing (docs/decisions/D461.md).
+        let announcing = std::mem::take(&mut self.announcing);
+        if replica_fired || staging_fired || self.w.sqlite.taken_injections().len() > taken0 {
+            self.announced.keep(announcing);
+        }
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
@@ -1552,20 +1563,27 @@ impl Runner {
             self.job_reads.clear();
         }
         if matches!(event, Event::Booted { .. }) {
-            self.announced_wait = Timestamp::from_unix_millis(0);
+            self.announced = Announced::default();
+            self.announcing = Announced::default();
+        }
+        // A task that succeeded serves no wait.
+        for (task, ran) in [
+            (Task::Sync, matches!(event, Event::Synced { .. })),
+            (Task::Upload, matches!(event, Event::Uploaded(_))),
+        ] {
+            if ran {
+                self.announced.succeeded(task);
+                self.announcing.succeeded(task);
+            }
         }
         if let Event::Retrying {
-            waits: lsr_core::Waits::Task(Task::Sync | Task::Upload),
+            waits: lsr_core::Waits::Task(task),
             until,
             ..
         }
-        | Event::Degraded {
-            task: Task::Sync | Task::Upload,
-            until,
-            ..
-        } = event
+        | Event::Degraded { task, until, .. } = event
         {
-            self.announced_wait = self.announced_wait.max(*until);
+            self.announcing.note(*task, *until);
         }
     }
 
@@ -4314,6 +4332,45 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
         | StopCause::ConditionalWritesUnsupported
         | StopCause::Shutdown
         | StopCause::Bug => false,
+    }
+}
+
+/// The retry waits of the two tasks a commit's file passes through on its way up.
+#[derive(Clone, Copy, Debug, Default)]
+struct Announced {
+    sync: Option<Timestamp>,
+    upload: Option<Timestamp>,
+}
+
+impl Announced {
+    /// `task` announced a wait until `until`; the other tasks hold no commit's file.
+    fn note(&mut self, task: Task, until: Timestamp) {
+        let slot = match task {
+            Task::Sync => &mut self.sync,
+            Task::Upload => &mut self.upload,
+            Task::Checkpoint | Task::Prune | Task::Maintenance => return,
+        };
+        *slot = (*slot).max(Some(until));
+    }
+
+    /// `task` succeeded: it serves no wait.
+    fn succeeded(&mut self, task: Task) {
+        match task {
+            Task::Sync => self.sync = None,
+            Task::Upload => self.upload = None,
+            Task::Checkpoint | Task::Prune | Task::Maintenance => {}
+        }
+    }
+
+    /// Takes in the waits of `tick`, the later of each.
+    fn keep(&mut self, tick: Self) {
+        self.sync = self.sync.max(tick.sync);
+        self.upload = self.upload.max(tick.upload);
+    }
+
+    /// The latest wait either task serves.
+    fn until(self) -> Option<Timestamp> {
+        self.sync.max(self.upload)
     }
 }
 
