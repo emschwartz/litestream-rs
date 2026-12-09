@@ -1353,8 +1353,9 @@ struct TapState {
     listed: Listed,
     // Deletes of one key with no successful answer.
     unanswered: Vec<FileKey>,
-    // When each upload began whose commit failed and did not land, by key and digest: a request
-    // that lands late is stamped by when its upload began, not by when it lands.
+    // When each upload began whose commit failed and whose request the bucket holds to land late,
+    // by key and digest: a request that lands late is stamped by when its upload began, not by
+    // when it lands. An entry leaves when its request lands, or when the bucket holds none.
     unlanded: BTreeMap<(FileKey, u64), Timestamp>,
     // The newest transaction of each level-0 upload begun, in order, noted before the store
     // answers: a put whose answer is lost may still hold its id on the replica.
@@ -1634,6 +1635,11 @@ impl RecorderLog {
                     }
                 };
                 s.events.push(event);
+            }
+            // A held request that landed and changed nothing names no key: once the bucket holds
+            // none, no put in doubt is left.
+            if s.late.as_ref().is_some_and(|late| late() == 0) {
+                s.unlanded.clear();
             }
         });
     }
@@ -2158,6 +2164,20 @@ impl<S: ObjectStore> TapUpload<S> {
                 InputsAt::of(s.events.len(), &inputs.unwrap_or_default())
             };
             let merged = key.level() != Level::ZERO;
+            // What the bucket says of a failed put, when there is one to ask.
+            let beneath = match (&outcome, &s.landed) {
+                (Err(_), Some(probe)) => {
+                    let late = s.late.as_ref().map(|late| late());
+                    Some(if probe(&key) == Some(digest) {
+                        Beneath::Holds
+                    } else if late > late_before {
+                        Beneath::HeldLate
+                    } else {
+                        Beneath::Neither
+                    })
+                }
+                (Ok(_) | Err(_), _) => None,
+            };
             if let Some(pages) = pages {
                 if !bridge
                     && s.doubted_pages
@@ -2175,24 +2195,14 @@ impl<S: ObjectStore> TapUpload<S> {
                         });
                     }
                 }
-                if let Err(err) = &outcome {
-                    let beneath = s.landed.as_ref().map(|probe| {
-                        let late = s.late.as_ref().map(|late| late());
-                        if probe(&key) == Some(digest) {
-                            Beneath::Holds
-                        } else if late > late_before {
-                            Beneath::HeldLate
-                        } else {
-                            Beneath::Neither
-                        }
-                    });
-                    if may_land(err, beneath) {
-                        if merged && !s.doubted_pages.contains_key(&key) {
-                            let first = inputs_now(s);
-                            s.doubted_inputs.insert(key, first);
-                        }
-                        s.doubted_pages.entry(key).or_insert(pages);
+                if let Err(err) = &outcome
+                    && may_land(err, beneath)
+                {
+                    if merged && !s.doubted_pages.contains_key(&key) {
+                        let first = inputs_now(s);
+                        s.doubted_inputs.insert(key, first);
                     }
+                    s.doubted_pages.entry(key).or_insert(pages);
                 }
             }
             // An object the store accepted is recorded. The recorder sits below `Faults`, so a
@@ -2201,15 +2211,20 @@ impl<S: ObjectStore> TapUpload<S> {
             // With a bucket to ask, a failed commit may have published and been removed again
             // (an S3 store deletes an object whose ETag came back wrong before it reports the
             // error): the engine may delete the key either way, so it is listed as rejected.
-            let landed = match (&outcome, &s.landed) {
+            let landed = match (&outcome, beneath) {
                 (Ok(_), _) => true,
-                (Err(_), Some(probe)) => {
+                (Err(_), Some(beneath)) => {
                     s.rejected.push(key);
-                    probe(&key) == Some(digest)
+                    beneath == Beneath::Holds
                 }
                 (Err(_), None) => false,
             };
-            if !landed {
+            // Only a request the bucket holds to land late can still land: a put the bucket
+            // neither took nor holds, or that no bucket can land late, is resolved, and keeping
+            // it would keep its key's bytes past every delete (`TapState::forget`).
+            if beneath == Some(Beneath::HeldLate)
+                && outcome.as_ref().is_err_and(|err| may_land(err, beneath))
+            {
                 s.unlanded.insert((key, digest), begun);
             }
             let held = |s: &TapState| {

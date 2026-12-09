@@ -749,16 +749,33 @@ fn a_failed_put_holds_its_key_only_while_the_bucket_may_still_take_it() {
     }
 }
 
-/// A key deleted while a put of it is in doubt keeps the bytes it held: the put may land late
-/// over the key with older content, and a restore through it is judged with them. Once the put
-/// lands, a delete drops them (docs/decisions/D463.md).
-#[test]
-fn a_key_with_a_put_in_doubt_keeps_its_bytes_through_a_delete() {
-    let recorder = Recorder::new(Faults::new(
+/// A recorder over a store whose first commit fails, its bucket holding nothing at any key and
+/// `held` requests to land late after that commit (none before it).
+fn failing_once(held: &Arc<std::sync::atomic::AtomicUsize>) -> Recorder<Faults<MemStore>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    let held = Arc::clone(held);
+    let late: Late = Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            0
+        } else {
+            held.load(Ordering::SeqCst)
+        }
+    });
+    Recorder::new(Faults::new(
         MemStore::new(),
         vec![(StoreOp::Upload, 2, FaultShape::Error(boom()))],
         1,
-    ));
+    ))
+    .landed_through(Arc::new(|_: &FileKey| None), late)
+}
+
+/// A key deleted while the bucket holds a put of it to land late keeps the bytes it held: the
+/// put may land over the key with older content, and a restore through it is judged with them.
+/// Once the put lands, a delete drops them (docs/decisions/D463.md).
+#[test]
+fn a_key_with_a_put_in_doubt_keeps_its_bytes_through_a_delete() {
+    let recorder = failing_once(&Arc::new(std::sync::atomic::AtomicUsize::new(1)));
     let log = recorder.log();
     let key = fkey(0, 3, 3);
     let older = ltx(3, 3, 1, 1, Some(origin(1, 1)));
@@ -773,4 +790,34 @@ fn a_key_with_a_put_in_doubt_keeps_its_bytes_through_a_delete() {
     log.forget(&[key]);
     assert!(log.body(&key, newer_digest).is_none());
     assert!(log.body(&key, content_digest(&older)).is_none());
+}
+
+/// A failed put that can no longer land keeps nothing past a delete: one the bucket neither took
+/// nor holds to land late, and one it held whose landing changed nothing, once it holds none.
+#[test]
+fn a_put_that_can_no_longer_land_keeps_no_bytes_past_a_delete() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let key = fkey(0, 3, 3);
+    let newer = ltx(3, 3, 1, 2, Some(origin(2, 2)));
+    for held in [0, 1] {
+        let late = Arc::new(AtomicUsize::new(held));
+        let recorder = failing_once(&late);
+        let log = recorder.log();
+        assert!(
+            block_on(put_bytes(
+                &recorder,
+                key,
+                &ltx(3, 3, 1, 1, Some(origin(1, 1)))
+            ))
+            .is_err()
+        );
+        block_on(put_bytes(&recorder, key, &newer)).unwrap();
+        late.store(0, Ordering::SeqCst);
+        log.landed_late(Vec::new());
+        log.forget(&[key]);
+        assert!(
+            log.body(&key, content_digest(&newer)).is_none(),
+            "held {held}"
+        );
+    }
 }
