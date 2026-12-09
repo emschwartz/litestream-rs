@@ -1408,6 +1408,13 @@ struct TapState {
     open: BTreeMap<u64, (FileKey, u64)>,
     /// The id the next upload's [`Open`] takes.
     next_open: u64,
+    /// The ids of the uploads the code under test aborted.
+    aborted: BTreeSet<u64>,
+    /// The ids of the open uploads begun create-only.
+    create_only_open: BTreeSet<u64>,
+    /// The ids of the uploads whose whole size went into `committed_bytes` or
+    /// `refused_held_bytes` when they ended.
+    counted_whole: BTreeSet<u64>,
     clock: Option<(Arc<FakeClock>, HighWater)>,
     landed: Option<Landed>,
     late: Option<Late>,
@@ -1607,6 +1614,19 @@ impl RecorderLog {
         lock(&self.state).open.contains_key(&id)
     }
 
+    /// Whether the upload `id` ended with its whole size counted as committed or as refused for
+    /// a key the recorder holds: bytes written before a count was taken are in it too.
+    #[must_use]
+    pub fn counted_whole(&self, id: u64) -> bool {
+        lock(&self.state).counted_whole.contains(&id)
+    }
+
+    /// Whether the code under test aborted the upload `id`.
+    #[must_use]
+    pub fn aborted(&self, id: u64) -> bool {
+        lock(&self.state).aborted.contains(&id)
+    }
+
     /// The bytes written so far to each upload still open, by its id.
     #[must_use]
     pub fn open_written(&self) -> BTreeMap<u64, u64> {
@@ -1621,16 +1641,6 @@ impl RecorderLog {
     #[must_use]
     pub fn create_only_refusals(&self) -> Vec<CreateOnlyRefusal> {
         lock(&self.state).create_only_refusals.clone()
-    }
-
-    /// The bytes written to uploads still open: begun, and neither committed, aborted nor
-    /// dropped. Part of `written_bytes` less `committed_bytes` that is not yet wasted.
-    #[must_use]
-    pub fn open_bytes(&self) -> u64 {
-        lock(&self.state)
-            .open
-            .values()
-            .fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
     }
 
     /// Whether an upload of a snapshot (level 9) is open.
@@ -1871,7 +1881,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             wrote: 0,
             digest: DIGEST_SEED,
             first: Arc::default(),
-            open: Open::new(&self.log, *key),
+            open: Open::new(&self.log, *key, mode),
             log: self.log.clone(),
         })
     }
@@ -1922,7 +1932,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
 }
 
 /// A create-only commit the store refused as `CreateOnlyUnsupported` (`docs/decisions.md` D79).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateOnlyRefusal {
     /// The id the upload held among open ones ([`Recorder::open_written`]).
     pub open: u64,
@@ -1933,6 +1943,9 @@ pub struct CreateOnlyRefusal {
     pub answered_seq: u64,
     /// The bytes sent to the upload, all of them before the store answered.
     pub bytes: u64,
+    /// The bytes sent by then to each other upload still open and begun create-only, by its
+    /// id: what an engine sent to them before it could know of this refusal.
+    pub open_then: BTreeMap<u64, u64>,
 }
 
 /// An upload through [`Recorder`].
@@ -1962,7 +1975,7 @@ pub struct TapUpload<S: ObjectStore> {
     open: Open,
 }
 
-/// An upload's place among the recorder's open uploads ([`RecorderLog::open_bytes`]), left
+/// An upload's place among the recorder's open uploads ([`Recorder::open_written`]), left
 /// when it is dropped: by its commit or abort, or with the upload when the engine lets it go.
 #[derive(Debug)]
 struct Open {
@@ -1971,12 +1984,15 @@ struct Open {
 }
 
 impl Open {
-    fn new(log: &RecorderLog, key: FileKey) -> Self {
+    fn new(log: &RecorderLog, key: FileKey, mode: WriteMode) -> Self {
         let mut id = 0;
         log.with(|s| {
             id = s.next_open;
             s.next_open = s.next_open.saturating_add(1);
             s.open.insert(id, (key, 0));
+            if mode == WriteMode::New {
+                s.create_only_open.insert(id);
+            }
         });
         Self {
             id,
@@ -1990,6 +2006,7 @@ impl Drop for Open {
         let id = self.id;
         self.log.with(|s| {
             s.open.remove(&id);
+            s.create_only_open.remove(&id);
         });
     }
 }
@@ -2161,6 +2178,10 @@ impl<S: ObjectStore> Upload for TapUpload<S> {
     }
 
     async fn abort(self) -> Result<(), StoreError> {
+        let id = self.open.id;
+        self.log.with(|s| {
+            s.aborted.insert(id);
+        });
         self.inner.abort().await
     }
 }
@@ -2313,19 +2334,28 @@ impl<S: ObjectStore> TapUpload<S> {
             };
             if matches!(outcome, Err(StoreError::AlreadyExists { .. })) && held(s) {
                 s.counts.refused_held_bytes = s.counts.refused_held_bytes.saturating_add(wrote);
+                s.counted_whole.insert(open_id);
             }
             if matches!(outcome, Err(StoreError::CreateOnlyUnsupported { .. })) {
                 s.counts.create_only_refused = s.counts.create_only_refused.saturating_add(1);
                 let answered_seq = s.seq;
+                let open_then = s
+                    .open
+                    .iter()
+                    .filter(|(id, _)| s.create_only_open.contains(id))
+                    .map(|(id, (_, sent))| (*id, *sent))
+                    .collect();
                 s.create_only_refusals.push(CreateOnlyRefusal {
                     open: open_id,
                     begun_seq,
                     answered_seq,
                     bytes: wrote,
+                    open_then,
                 });
             }
             if landed {
                 s.counts.committed_bytes = s.counts.committed_bytes.saturating_add(wrote);
+                s.counted_whole.insert(open_id);
                 let (at, high) = s.times();
                 s.events.push(RecorderEvent::Put {
                     key,

@@ -181,8 +181,8 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the healthy tail's process sent an upload a store without conditional writes refused: needs that store and a tail process that had not uploaded before (docs/decisions/D440.md); the scenario `create_only::the_first_refused_upload_of_the_tail_process_is_no_waste` holds it",
     ),
     (
-        "tail.create_only_refusal_in_flight_excused",
-        "a second refused upload of the tail's process, begun before the store answered the first: needs that store and two uploads in flight at its first answer (docs/decisions/D472.md); the scenario `create_only::a_refused_upload_begun_before_the_first_refusal_was_answered_is_no_waste` holds it",
+        "tail.create_only_in_flight_abort_excused",
+        "an upload of the tail's process in flight when the store answered its first create-only refusal, aborted to begin again as a replace: needs that store and two uploads in flight at its first answer (docs/decisions/D472.md, docs/decisions/D479.md); no fixed scenario holds it: the shortened history that reached it before the engine aborted such uploads (`create_only::an_upload_in_flight_at_the_first_refusal_sends_nothing_the_store_refuses`) now meets its refusal before the tail, and the swarm draws the overlap about once in several thousand fresh seeds",
     ),
     (
         "staged.moved_up_over_tick_bound",

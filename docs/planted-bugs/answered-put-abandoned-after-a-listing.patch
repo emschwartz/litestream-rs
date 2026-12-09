@@ -1,29 +1,28 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 5d685064e..527e07e7a 100644
+index d16e44b2b..febb7ab59 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
 @@ -319,6 +319,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
              did: Did::Nothing,
          })),
          (UploadPlan::List, _) => {
-+            in_flight.1 = matches!(state, UploadState::ListFirst { .. });
++            in_flight.listed = matches!(state, UploadState::ListFirst { .. });
              let (listed, _, _) =
                  list_step(state, staging, remote, newest_staged, reach.vouched()).await?;
              Ok(Some(listed))
-@@ -889,7 +890,7 @@ pub(crate) struct Sending {
- 
- /// The upload task's file part-way sent, if any: at most one, kept between steps.
- #[derive(Debug, Default)]
--pub(crate) struct InFlight(Option<Box<Sending>>);
-+pub(crate) struct InFlight(Option<Box<Sending>>, bool);
+@@ -909,6 +910,7 @@ pub(crate) struct InFlight {
+     /// How many sends have started: a step that started one again from its first byte read
+     /// it, whatever the offset it reached says.
+     starts: u64,
++    listed: bool,
+ }
  
  /// The upload task's word that no send in flight is reading the staged files a caller is
- /// about to delete. Only an [`InFlight`] gives it, and no send starts while it is held.
-@@ -962,6 +963,10 @@ async fn put_step<L: Role, S: Role>(
+@@ -1034,6 +1036,10 @@ async fn put_step<L: Role, S: Role>(
      (in_flight, budget): (&mut InFlight, &mut u64),
  ) -> Result<Option<Uploaded>, UploadFailed> {
      let state = reach.state();
-+    if in_flight.1 && sending.offset > 0 {
++    if in_flight.listed && sending.offset > 0 {
 +        abort(sending.open.take()).await;
 +        return Err(fail(list_first(state), Fault::StoreTransient));
 +    }
