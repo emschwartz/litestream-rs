@@ -1,0 +1,10 @@
+--- a/crates/sim/src/forcing.rs
++++ b/crates/sim/src/forcing.rs
+@@ -448,7 +448,6 @@
+             && took
+                 .zip(newest_staged)
+                 .is_some_and(|(took, newest)| took >= newest)
+-            && replica_within
+             && !world.staged_differs_from_replica();
+         let staged = self.take_staging(staging, world, reach)?;
+         let grew = self.snapshots.take_counts(counts, &self.window, reach)?;
