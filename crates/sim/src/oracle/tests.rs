@@ -648,6 +648,43 @@ fn a_chain_is_excused_only_where_its_file_holds_the_older_content() {
     assert!(matches!(got, Violation::PathDependent { .. }), "{got:?}");
 }
 
+/// A restore past a key that holds its older content is judged with the newer bytes put back, so
+/// a wrong file later on the same path still fails (docs/decisions/D463.md). Key 2 holds the older
+/// of its two contents, its newer bytes are kept, and file 3 holds pages no commit had.
+#[test]
+fn a_wrong_file_past_a_key_holding_its_older_content_still_fails() {
+    let f = fixture();
+    let older = ltx(2, 2, 1, 10, Some(origin(1, 1)));
+    let newer = ltx(2, 2, 1, 11, Some(origin(2, 2)));
+    put(&f.raw, 0, 2, 2, &older);
+    put(&f.raw, 0, 3, 3, &ltx(3, 3, 1, 99, Some(origin(3, 3))));
+    let commit = |n: usize| f.model.commits().get(n).map(|rec| rec.id);
+    let sent_twice = [SentTwice {
+        key: fkey(0, 2, 2),
+        contents: vec![
+            (crate::store::content_digest(&newer), commit(2)),
+            (crate::store::content_digest(&older), commit(1)),
+        ],
+        newer: Some(std::sync::Arc::new(newer)),
+    }];
+    let ground = Ground {
+        sent_twice: &sent_twice,
+        ..Ground::default()
+    };
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let got = check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground).unwrap_err();
+    assert!(
+        matches!(
+            got,
+            Violation::RestoreMismatch {
+                target: RestoreTarget::Txid(t),
+                ..
+            } if t == txid(3)
+        ),
+        "{got:?}"
+    );
+}
+
 /// A key put with three contents is not excused: the write-once law fires.
 #[test]
 fn a_key_sent_three_contents_is_not_excused() {
