@@ -15,7 +15,10 @@
 //! those files, the replica its process planned from. A dead process's late level-0 upload
 //! excuses no stop for another writer: no level-0 id a put may still land at is taken again with
 //! a single-id file (the bridge, `docs/decisions/D425.md` and `docs/decisions/D431.md`), so the
-//! excuse `docs/decisions/D399.md` made is gone.
+//! excuse `docs/decisions/D399.md` made is gone. A late delete that takes a key the engine
+//! distrusted and wrote again since it was sent is the loss `docs/decisions/D388.md` accepts:
+//! the key's transactions no other file covers are lost, as after a rollback
+//! (`docs/decisions/D446.md`).
 
 use lsr_core::{DegradedCause, FileInfo, FileKey, Level, StopCause, Task, WriteMode};
 
@@ -32,6 +35,9 @@ pub(super) struct LateSent {
     events: usize,
     /// The files the replica held then: what the process planned from.
     files: Vec<FileInfo>,
+    /// The keys the engine distrusted then: only those can a late delete take as the loss
+    /// `docs/decisions/D388.md` accepts.
+    distrusted: Vec<FileKey>,
 }
 
 impl LateSent {
@@ -237,6 +243,7 @@ impl Runner {
             reported: self.actor.degraded(Task::Upload).is_some(),
             events: self.w.remote_recorder.events().len(),
             files: self.w.remote_raw.stored(),
+            distrusted: self.w.distrusted(),
         };
         self.late_sent.resize(late, sent);
     }
@@ -256,6 +263,62 @@ impl Runner {
         let sent = (at < self.late_sent.len()).then(|| self.late_sent.remove(at));
         let reported = sent.as_ref().is_some_and(|sent| sent.reported);
         let events = self.w.remote_recorder.events();
+        if let Some(sent) = &sent {
+            let took = self
+                .w
+                .late_delete_took(sent.events, &sent.distrusted, from..events.len());
+            self.report.reach.add(
+                "late_delete.took_a_rewritten_key",
+                u64::try_from(took).unwrap_or(u64::MAX),
+            );
+        }
+        // A put an outside hand left in doubt when it deleted the newest staged file
+        // (docs/decisions/D435.md) lands over the other content the engine sent since under the
+        // same key: the replica goes back to the older commit, which no report of the engine's
+        // can follow, as the accepted limit says (docs/decisions/D460.md). Only a key sent with
+        // exactly two contents, the newest file on the replica, whose bytes the landing changed,
+        // excuses the next `Latest`, and only onto the database of the commit the landed bytes
+        // were staged from.
+        let twice = self.w.sent_twice_outside();
+        let now_held = self.w.remote_raw.landed();
+        let stored = self.w.remote_raw.stored();
+        let newest = stored.iter().map(|info| info.key.range().max()).max();
+        let back_to = events
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .find_map(|event| {
+                let RecorderEvent::Put { key, .. } = event else {
+                    return None;
+                };
+                let sent = twice
+                    .iter()
+                    .find(|sent| sent.key == *key && sent.contents.len() == 2)?;
+                let now = now_held(key)?;
+                let changed = before
+                    .iter()
+                    .any(|(held, digest)| held == key && *digest != now);
+                let commit = (sent.contents.iter())
+                    .find_map(|(digest, commit)| (*digest == now).then_some(*commit))??;
+                let image = &self.w.model.rec(commit)?.image;
+                (changed && newest == Some(key.range().max()))
+                    .then(|| crate::history::image_digest(image))
+            });
+        let judged = events.get(from..).unwrap_or_default().iter().any(|event| {
+            matches!(event, RecorderEvent::Put { key, .. } if twice.iter().any(|sent| sent.key == *key))
+        });
+        if judged {
+            self.report
+                .reach
+                .bump("history.judged.outside_staged_delete");
+        }
+        if let Some(to) = back_to {
+            self.w.history.excuse_regression_to(to);
+            self.excused_to_from = Some(self.w.remote_recorder.events().len());
+            self.report
+                .reach
+                .bump("history.excused.outside_staged_delete");
+        }
         self.w.taint.landed_late(from..events.len());
         if let Some(sent) = sent {
             self.late_landed.push((from..events.len(), sent));

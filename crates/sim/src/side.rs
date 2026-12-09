@@ -44,6 +44,7 @@ impl<T: Read + Seek> ReadSeek for T {}
 pub struct SideSource(
     Box<dyn WalSource<Wal = Box<dyn ReadSeek>>>,
     Option<Arc<Mutex<Option<Timestamp>>>>,
+    Option<Box<dyn Fn()>>,
 );
 
 impl Debug for SideSource {
@@ -94,14 +95,21 @@ impl SideSource {
     where
         S::Wal: 'static,
     {
-        Self(Box::new(BoxedWal(source)), None)
+        Self(Box::new(BoxedWal(source)), None, None)
     }
 
     /// Answers [`WalSource::modified`] from `times`, the world's stamps on the run's clock,
     /// instead of the backend (a real backend's files carry the wall clock's times).
     #[must_use]
     pub fn with_modified(self, times: Arc<Mutex<Option<Timestamp>>>) -> Self {
-        Self(self.0, Some(times))
+        Self(self.0, Some(times), self.2)
+    }
+
+    /// Calls `read` after each read of the committed end that succeeded: the judges note where
+    /// the engine last looked (`crate::barrier`).
+    #[must_use]
+    pub fn on_committed_read(self, read: Box<dyn Fn()>) -> Self {
+        Self(self.0, self.1, Some(read))
     }
 }
 
@@ -117,7 +125,11 @@ impl WalSource for SideSource {
     }
 
     fn committed(&mut self) -> Result<CommittedRead, SourceError> {
-        self.0.committed()
+        let read = self.0.committed()?;
+        if let Some(noted) = &self.2 {
+            noted();
+        }
+        Ok(read)
     }
 
     fn epoch(&self) -> ReadLockHold {

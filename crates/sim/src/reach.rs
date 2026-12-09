@@ -205,6 +205,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the ids a bridge burned and a shrink between the two writers' files (docs/decisions/D439.md); the scenario `remote_corrupt::a_chain_of_both_writers_files_is_reported_as_remote_corrupt` holds it",
     ),
     (
+        "second_writer.remote_corrupt_judged",
+        "maintenance degraded on a merge that named an input, judged for the mixed-chain excuse whatever the verdict (docs/decisions/D459.md); the floor the excused count is held to, in `remote_corrupt`'s scenarios",
+    ),
+    (
         "liveness.excused_by_taint",
         "a tail commit not timed because another writer's files stand at the tip unresolved, which a fresh process took for its own (docs/decisions/D322.md)",
     ),
@@ -239,6 +243,18 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "judge.sent_again.outside_staged_delete",
         "a key sent again with other pages after an outside hand deleted the newest staged file whose put was in doubt, the accepted limit of docs/decisions/D435.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
+    ),
+    (
+        "tail.first_commit_waits_announced",
+        "a tail whose first commit begins inside a retry wait the sync or upload task announced before the tail (docs/decisions/D461.md): it needs a fault that fires in the final drain or idle with a long backoff; `liveness::a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail` holds it",
+    ),
+    (
+        "history.judged.outside_staged_delete",
+        "a late put landing over a key sent again after an outside deletion of staging, judged for the excuse of docs/decisions/D460.md whatever the verdict; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it",
+    ),
+    (
+        "history.excused.outside_staged_delete",
+        "a put in doubt that an outside deletion of staging left landing over the other content sent since under its key (docs/decisions/D460.md): it needs the deletion, a reuse and then the landing; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it, and a random run draws it rarely",
     ),
     (
         "judge.sent_again.merged",

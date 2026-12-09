@@ -1,0 +1,31 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index a2729ef33..46f8c2784 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -2604,7 +2604,10 @@ impl Actor {
+     /// task goes through here.
+     fn upload_succeeded(&mut self) {
+         let upload = self.kept.tasks.get_mut(Task::Upload);
++        let was = *upload;
+         upload.succeed();
++        // Planted: the upload task's run of failures outlives its success.
++        upload.keep_attempts(&was);
+         if let Some(since) = self.kept.create_only.refused_since() {
+             upload.stand(DegradedCause::ConditionalWritesUnsupported, since);
+         }
+diff --git a/crates/core/src/actor/state.rs b/crates/core/src/actor/state.rs
+index 83c851f0c..a5c7679d0 100644
+--- a/crates/core/src/actor/state.rs
++++ b/crates/core/src/actor/state.rs
+@@ -125,6 +125,11 @@ impl Retry {
+         self.until
+     }
+ 
++    /// Planted: takes back the run of failures of `was`.
++    pub(super) const fn keep_attempts(&mut self, was: &Self) {
++        self.attempts = was.attempts;
++    }
++
+     /// Lets a passed wait go: the task is ready, and its deadline is no
+     /// longer one the actor holds. The failure count stays for the doubling.
+     pub(super) fn expire(&mut self, now: Timestamp) {

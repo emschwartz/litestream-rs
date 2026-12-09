@@ -150,6 +150,52 @@ impl Runner {
         u32::try_from(reads).unwrap_or(u32::MAX)
     }
 
+    /// The failed requests of the sync and the upload task the fault layers logged so far, as
+    /// `(sync, upload)`, each told by the key it was for: a level-0 key is a commit's way to the
+    /// replica, any other (a compaction's or a snapshot's output, a scratch snapshot) is
+    /// maintenance's. The sync task's are its staging writes of level-0 files and the WAL reads
+    /// SQLite failed; the upload task's are its reads of staged level-0 files and its puts of
+    /// level-0 files to the replica, by the object store's faults and the wire's. A wait a task
+    /// announces is kept only past one of its own (`docs/decisions/D461.md`).
+    pub(super) fn task_faults(&self) -> (u64, u64) {
+        use crate::generate::Target;
+        use lsr_core::StoreOp;
+        let failed = (self.w.staging_faults.failed().into_iter())
+            .map(|(op, key)| (Target::Staging, op, key))
+            .chain(
+                (self.w.remote_faults.failed().into_iter())
+                    .map(|(op, key)| (Target::Remote, op, key)),
+            );
+        // A put or multipart request the wire failed is the store's upload of the key it named.
+        let wire = self.w.remote_raw.wire().map_or_else(Vec::new, |wire| {
+            (wire.fired().iter().zip(wire.fired_paths()))
+                .filter(|(fault, _)| {
+                    matches!(
+                        fault.on(),
+                        Shape::Put | Shape::CreateMultipart | Shape::UploadPart | Shape::Complete
+                    )
+                })
+                .map(|(_, path)| {
+                    (
+                        Target::Remote,
+                        StoreOp::Upload,
+                        crate::remote::key_of_path(&path),
+                    )
+                })
+                .collect()
+        });
+        let taken = self.w.sqlite.taken_injections().len();
+        let (mut sync, mut upload) = (u64::try_from(taken).unwrap_or(u64::MAX), 0_u64);
+        for (store, op, key) in failed.chain(wire) {
+            match super::task_of_failure(store, op, key) {
+                Some(Task::Sync) => sync = sync.saturating_add(1),
+                Some(Task::Upload) => upload = upload.saturating_add(1),
+                Some(Task::Checkpoint | Task::Prune | Task::Maintenance) | None => {}
+            }
+        }
+        (sync, upload)
+    }
+
     /// The replica's fault fires for the fail-stop judge (`crate::failstop::fired`): the
     /// object-level layer's, and the provider faults the S3 store's requests met. A provider
     /// fault is doubtful when the bucket took the write before the answer went wrong, and a

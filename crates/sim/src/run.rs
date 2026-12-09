@@ -116,7 +116,7 @@ const SYNC_CAP: u64 = 1 << 14;
 /// Frames at which the engine truncates.
 const TRUNCATE_PAGES: u32 = 32;
 /// Frames at which the engine runs a passive checkpoint.
-const PASSIVE_PAGES: u32 = 8;
+pub(crate) const PASSIVE_PAGES: u32 = 8;
 /// The first page size of every run.
 const FIRST_PAGE_SIZE: u32 = 512;
 /// The first database size of every run, in pages.
@@ -372,7 +372,6 @@ pub fn actor_config() -> ActorConfig {
     ActorConfig {
         sync: SyncConfig {
             cap: NonZeroU64::new(SYNC_CAP),
-            ..SyncConfig::default()
         },
         checkpoint: CheckpointConfig {
             interval: Some(Duration::from_secs(60)),
@@ -450,6 +449,15 @@ struct Runner {
     /// The input the last tick's merge could not take, as the engine named it
     /// (`Event::CorruptInput`).
     corrupt_input: Option<FileKey>,
+    /// The replica keys the engine read since its last maintenance event or boot: the inputs of
+    /// a merge still under way among them.
+    job_reads: std::collections::BTreeSet<FileKey>,
+    /// [`Self::job_reads`] as the tick that named [`Self::corrupt_input`] left them: the refused
+    /// merge's inputs.
+    corrupt_reads: std::collections::BTreeSet<FileKey>,
+    /// Where the replica's recorder stood when a late put armed the history judge's excuse onto
+    /// its content (`docs/decisions/D460.md`): any put or delete logged after it ends the excuse.
+    excused_to_from: Option<usize>,
     /// The replica recorder's count of create-only refusals when the current process started:
     /// each process may meet one (`docs/decisions/D440.md`).
     create_only_refused_at_boot: u64,
@@ -496,9 +504,6 @@ struct Runner {
     last_polls: u32,
     staging_seen: usize,
     max_tx_pages: u64,
-    /// Frames the application's commit armed inside the tick running now adds to the WAL
-    /// (`Self::commit_frames`).
-    in_tick_frames: u64,
     report: RunReport,
     trace: bool,
     /// The last tick waits on a WAL change alone: no timer is pending.
@@ -659,6 +664,14 @@ struct Runner {
     /// The permanent-fault tail just ended: the healthy tail's first commit finds the WAL as the
     /// held conditions left it, so only it is spared the WAL bound.
     after_permanent: bool,
+    /// The retry waits the sync and the upload tasks announced (`Event::Retrying`,
+    /// `Event::Degraded`) in a tick a fault fired in, each kept until that task next succeeds
+    /// or the process boots: a tail's first commit that begins inside one waits it out before
+    /// its file can go up (`docs/decisions/D461.md`).
+    announced: Announced,
+    /// The waits announced in the tick under way, kept in [`Self::announced`] only if a fault
+    /// fired in it.
+    announcing: Announced,
     /// A restore polled between ticks ([`Opts::restore_polls`]), when the run draws one.
     restoring: Option<during_ticks::Restoring>,
 }
@@ -745,6 +758,9 @@ impl Runner {
             engine_known: crate::go_writer::EngineKnown::default(),
             level_zero_begun_at_boot: 0,
             corrupt_input: None,
+            job_reads: std::collections::BTreeSet::new(),
+            corrupt_reads: std::collections::BTreeSet::new(),
+            excused_to_from: None,
             create_only_refused_at_boot: 0,
             go_watch: false,
             denials_seen: (0, 0, 0),
@@ -776,7 +792,6 @@ impl Runner {
             last_polls: 4,
             staging_seen: 0,
             max_tx_pages: 1,
-            in_tick_frames: 0,
             report: RunReport::default(),
             trace: false,
             quiet: false,
@@ -823,6 +838,8 @@ impl Runner {
             permanent: Vec::new(),
             permanent_seen: Vec::new(),
             after_permanent: false,
+            announced: Announced::default(),
+            announcing: Announced::default(),
             restoring: None,
             puts_judged: 0,
             put_back: 0,
@@ -925,9 +942,19 @@ impl Runner {
     }
 
     fn run_one(&mut self, plan: Option<CrashPlan>) -> TickEnd<Tick> {
-        let mut wal = self.w.sqlite.source().with_modified(self.w.modified());
+        let (side, watch) = (self.w.sqlite.clone(), self.barrier.clone());
+        let staging = self.w.staging_recorder.clone();
+        let mut wal = self
+            .w
+            .sqlite
+            .source()
+            .with_modified(self.w.modified())
+            .on_committed_read(Box::new(move || {
+                watch.committed_read((side.wal_header_salts(), side.mx_frame()), staging.counts());
+            }));
         let mut db = self.w.sqlite.pages();
         let sqlite = self.w.sqlite.clone();
+        let backfilled = self.w.sqlite.clone();
         let mut ck = crate::barrier::Watching::new(
             CountingCheckpointer::new(self.w.sqlite.checkpointer(), self.tally.clone()),
             self.barrier.clone(),
@@ -935,7 +962,10 @@ impl Runner {
                 self.w.remote_recorder.clone(),
                 self.w.staging_recorder.clone(),
             ),
-            Box::new(move || sqlite.backfilled()),
+            crate::barrier::Model {
+                backfilled: Box::new(move || backfilled.backfilled()),
+                wal_end: Box::new(move || (sqlite.wal_header_salts(), sqlite.mx_frame())),
+            },
         );
         let staging = self.w.staging.clone();
         let remote = self.w.remote.clone();
@@ -968,6 +998,13 @@ impl Runner {
         };
         let ended = self.w.run_tick(fut, plan);
         self.corrupt_input = corrupt.get();
+        self.job_reads
+            .extend(self.w.remote_recorder.take_read_keys());
+        self.corrupt_reads = if self.corrupt_input.is_some() {
+            std::mem::take(&mut self.job_reads)
+        } else {
+            std::collections::BTreeSet::new()
+        };
         self.gate_saw_identity_check(checking.get());
         self.w.sim_clock.settle();
         self.app_in_tick_seen();
@@ -1253,6 +1290,7 @@ impl Runner {
         self.staging_moved()?;
         let fired0 = (self.remote_fired(), fired(&self.w.staging_faults));
         let taken0 = self.w.sqlite.taken_injections().len();
+        let task_faults0 = self.task_faults();
         self.denials_baseline();
         drop(self.w.remote_recorder.take_listed());
         drop(self.w.remote_recorder.take_whole_reads());
@@ -1361,6 +1399,15 @@ impl Runner {
             read_faults0,
             (booting, staging_fired),
         )?;
+        // A task's wait is kept only when a request of that task failed in the tick, as the fault
+        // layers logged it: a wait with no failure of its own behind it is the engine's doing and
+        // excuses nothing (docs/decisions/D461.md).
+        let announcing = std::mem::take(&mut self.announcing);
+        let ((sync0, upload0), (sync, upload)) = (task_faults0, self.task_faults());
+        self.announced.keep(Announced {
+            sync: announcing.sync.filter(|_| sync > sync0),
+            upload: announcing.upload.filter(|_| upload > upload0),
+        });
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
@@ -1539,6 +1586,38 @@ impl Runner {
 
     /// Takes in a tick that ran: records it, checks its retry wait, and
     /// moves the clock as a driver would.
+    /// Keeps [`Self::announced_wait`]: a boot starts with no wait, and only the tasks on a
+    /// commit's way to the replica count.
+    fn note_wait(&mut self, event: &Event) {
+        // A finished or failed job, or a boot, ends what the next refusal's inputs can be.
+        if matches!(event, Event::Maintained { .. } | Event::Booted { .. }) {
+            self.job_reads.clear();
+        }
+        if matches!(event, Event::Booted { .. }) {
+            self.announced = Announced::default();
+            self.announcing = Announced::default();
+        }
+        // A task that succeeded serves no wait.
+        for (task, ran) in [
+            (Task::Sync, matches!(event, Event::Synced { .. })),
+            (Task::Upload, matches!(event, Event::Uploaded(_))),
+        ] {
+            if ran {
+                self.announced.succeeded(task);
+                self.announcing.succeeded(task);
+            }
+        }
+        if let Event::Retrying {
+            waits: lsr_core::Waits::Task(task),
+            until,
+            ..
+        }
+        | Event::Degraded { task, until, .. } = event
+        {
+            self.announcing.note(*task, *until);
+        }
+    }
+
     fn ran(&mut self, event: &Event, next: Next, began: Timestamp) -> Result<Step, Violation> {
         if self.record {
             self.report.seen.push(Seen::Event(event.clone()));
@@ -1562,6 +1641,13 @@ impl Runner {
                 }
         ) {
             self.attempt_reads = crate::store::Reads::default();
+        }
+        self.note_wait(event);
+        // A boot makes the replica the engine's doing again: an excuse for a late put's older
+        // content lapses (docs/decisions/D460.md), as it does at any write the recorder logs.
+        if matches!(event, Event::Booted { .. }) {
+            self.w.history.withdraw_excuse_to();
+            self.excused_to_from = None;
         }
         self.judge_snapshot(event)?;
         let began = self.latest.map_or(began, |latest| latest.max(began));
@@ -1617,6 +1703,7 @@ impl Runner {
             Event::Booted { .. }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::CheckpointDeferred { .. }
             | Event::Uploaded(_)
             | Event::Sending { .. }
@@ -1669,6 +1756,7 @@ impl Runner {
             Event::Booted { cause: None }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::CheckpointDeferred { .. }
             | Event::Uploaded(_)
             | Event::Sending { .. }
@@ -1726,6 +1814,7 @@ impl Runner {
             Event::Booted { cause: None }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::CheckpointDeferred { .. }
             | Event::Uploaded(_)
             | Event::Sending { .. }
@@ -2020,10 +2109,14 @@ impl Runner {
                 cause: DegradedCause::StoreDenied(_) | DegradedCause::RemoteCorrupt,
                 ..
             }
-            // A reader keeps the TRUNCATE blocked, and the engine asks again in an interval.
+            // A reader keeps the TRUNCATE blocked, or holds its backlog copy back, and the
+            // engine asks again in an interval.
             | Event::Checkpointed {
                 mode: lsr_core::CheckpointMode::Truncate,
                 busy: true,
+            }
+            | Event::CheckpointHeldBack {
+                mode: lsr_core::CheckpointMode::Truncate,
             } => self.nothing_staged_waits(),
             // The newest file on the replica is damaged and no local copy is left to repair it.
             Event::Degraded {
@@ -2040,6 +2133,7 @@ impl Runner {
             Event::Booted { .. }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::Uploaded(_)
             | Event::Sending { .. }
             | Event::Maintained { .. }
@@ -2310,21 +2404,14 @@ impl Runner {
         self.report
             .reach
             .bump(format!("in_tick.{}", variant(&site)));
-        self.in_tick_frames = self.commit_frames(&all);
         self.w.arm_commit_in_tick(all, size, site);
-        let ticked = self.tick();
-        self.in_tick_frames = 0;
-        ticked
+        self.tick()
     }
 
     /// The frames a commit of `all` (the spilled pages first) adds to the WAL past the
     /// committed end: the frames the spill already wrote there, which the commit does not
     /// reuse, and one for every page of the transaction (SQLite writes a page again that it
     /// spilled and then changed).
-    fn commit_frames(&self, all: &[(PageNo, Vec<u8>)]) -> u64 {
-        u64::try_from(all.len().saturating_add(self.spilled.len())).unwrap_or(u64::MAX)
-    }
-
     fn page_bytes(&self, fill: u32, created_at: u64) -> Vec<u8> {
         let size = self.w.sqlite.page_size().bytes();
         let mut data = vec![u8::try_from(fill % 256).unwrap_or(0); size];
@@ -2489,45 +2576,95 @@ impl Runner {
             .any(|info| damaged.contains(&info.key))
     }
 
-    /// Whether `cause` is maintenance's `RemoteCorrupt` over an input of the other writer's: the
-    /// tick's merge named the input it could not take (`Event::CorruptInput`), and that key
-    /// still holds the file the other writer put there, at its length. The engine takes another
-    /// writer's file at an id it burned as its own (`docs/decisions/D425.md`) and puts its next
-    /// file above it; merging the two, maintenance can find a page that survives a shrink, or a
-    /// regrow that skips one, and refuse the set: a true report of a chain no database was
-    /// (`docs/decisions/D439.md`). An input of the engine's own, or any other task, excuses
-    /// nothing. The key a merge names need not be the culprit (a page that survives a shrink
-    /// names the older file, the shrink sits in a later one), so every level-0 file of the
-    /// engine's above the named key must also hold the commit the model says it was staged from.
-    /// Each excuse is counted.
+    /// Whether `cause` is maintenance's `RemoteCorrupt` over a chain that holds the other writer's
+    /// files: the tick's merge named the input it could not take (`Event::CorruptInput`), that
+    /// key is still on the replica, and it or a level-0 key above it holds the file the other
+    /// writer put there, at its length. The engine takes another writer's file at an id it burned
+    /// as its own (`docs/decisions/D425.md`) and puts its next file above it; merging the two,
+    /// maintenance can find a page that survives a shrink, or a regrow that skips one, and refuse
+    /// the set: a true report of a chain no database was (`docs/decisions/D439.md`). The key a
+    /// merge names need not be the culprit: a page that survives a shrink names the older file,
+    /// which may be the engine's own below the other writer's shrink (`docs/decisions/D459.md`),
+    /// or the other writer's below a shrink of the engine's. So every level-0 file of the engine's
+    /// from the named key up, the named one included, must hold the commit the model says it was
+    /// staged from, and the other writer's file is the only input left to blame. That file must
+    /// also have shrunk the database below a page the named file holds, as the store's bytes
+    /// show: an input of the other writer's that shrank nothing cannot have caused the refusal.
+    /// A chain with no
+    /// file of the other writer's, or another task's `RemoteCorrupt`, excuses nothing. Each
+    /// excuse is counted.
     fn foreign_input_refused(&self, cause: DegradedCause) -> bool {
         let maintenance = self
             .actor
             .degraded(Task::Maintenance)
             .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt);
+        let judged = cause == DegradedCause::RemoteCorrupt && maintenance;
+        // Read from the store's own bytes, never the engine's word: the named file's highest
+        // page, and each input's commit size.
+        let decode = |key: &FileKey| {
+            crate::world::read_all(&self.w.remote_raw, key)
+                .ok()
+                .and_then(|bytes| crate::world::decoded(&bytes))
+        };
         let foreign = self.corrupt_input.is_some_and(|key| {
-            self.w
-                .remote_raw
-                .stored()
-                .iter()
-                .any(|info| info.key == key && self.w.go.stands(&key, info.size))
-                && self.engine_files_hold_above(key)
+            let stored = self.w.remote_raw.stored();
+            let top =
+                decode(&key).and_then(|file| file.pages.iter().map(|(pgno, _)| pgno.get()).max());
+            let newest = (self.corrupt_reads.iter())
+                .filter(|read| read.level() == lsr_core::Level::ZERO)
+                .max_by_key(|read| read.range().max())
+                .copied();
+            key.level() == lsr_core::Level::ZERO
+                && stored.iter().any(|info| info.key == key)
+                // One of the other writer's files among the refused merge's inputs shrank the
+                // database below a page the named file holds: the shrink a surviving page breaks.
+                && stored.iter().any(|info| {
+                    info.key.level() == lsr_core::Level::ZERO
+                        && info.key.range().min() >= key.range().min()
+                        && self.corrupt_reads.contains(&info.key)
+                        && self.w.go.stands(&info.key, info.size)
+                        && top.is_some_and(|top| {
+                            decode(&info.key).is_some_and(|file| file.fields.commit < top)
+                                // And the database grew back past the page by the merge's
+                                // newest input, whose commit is the output's: a merge refuses a
+                                // surviving page only while the output's commit still holds it.
+                                && newest.is_some_and(|newest| {
+                                    newest.range().min() > info.key.range().max()
+                                        && decode(&newest)
+                                            .is_some_and(|file| file.fields.commit >= top)
+                                })
+                                // And no level-0 input above the shrink holds the page: a merge
+                                // takes the newest copy, so one rewritten there never survives.
+                                && !self.corrupt_reads.iter().any(|above| {
+                                    above.level() == lsr_core::Level::ZERO
+                                        && above.range().min() > info.key.range().max()
+                                        && decode(above).is_some_and(|file| {
+                                            file.pages.iter().any(|(pgno, _)| pgno.get() == top)
+                                        })
+                                })
+                        })
+                })
+                && self.engine_files_hold_from(key)
         });
-        let excused = cause == DegradedCause::RemoteCorrupt && maintenance && foreign;
+        if judged && self.corrupt_input.is_some() {
+            self.w.taint.corrupt_judged();
+        }
+        let excused = judged && foreign;
         if excused {
             self.w.taint.corrupt_excused();
         }
         excused
     }
 
-    /// Whether every level-0 file on the replica above `named` that the other writer did not put
-    /// decodes whole and holds, in its commit size and each of its pages, the commit the model
-    /// says it was staged from: the engine's files that a merge refusal may in truth be about.
-    fn engine_files_hold_above(&self, named: FileKey) -> bool {
+    /// Whether every level-0 file on the replica from `named` up that the other writer did not
+    /// put, `named` included, decodes whole and holds, in its commit size and each of its pages,
+    /// the commit the model says it was staged from: the engine's files that a merge refusal may
+    /// in truth be about.
+    fn engine_files_hold_from(&self, named: FileKey) -> bool {
         self.w.remote_raw.stored().iter().all(|info| {
             let key = info.key;
             if key.level() != lsr_core::Level::ZERO
-                || key.range().min() <= named.range().max()
+                || key.range().min() < named.range().min()
                 || self.w.go.stands(&key, info.size)
             {
                 return true;
@@ -2535,11 +2672,14 @@ impl Runner {
             let Ok(bytes) = crate::world::read_all(&self.w.remote_raw, &key) else {
                 return false;
             };
-            let origin = crate::store::wal_end(&bytes);
-            let image = self
-                .w
-                .model
-                .staged_commit(key.range().max(), origin)
+            // The model's own note of what was staged under the id, never the WAL lookup the
+            // header alone would allow: the header is the engine's word.
+            let txid = key.range().max();
+            let staged = match crate::store::wal_end(&bytes) {
+                Some((salts, end)) => self.w.model.staged_from(txid, salts, end, usize::MAX),
+                None => self.w.model.staged_as(txid, usize::MAX),
+            };
+            let image = staged
                 .and_then(|commit| self.w.model.rec(commit))
                 .map(|rec| std::rc::Rc::clone(&rec.image));
             let (Some(file), Some(image)) = (crate::world::decoded(&bytes), image) else {
@@ -3119,6 +3259,22 @@ impl Runner {
     fn judge_history(&mut self, ask: crate::history::Ask) -> Result<(), Violation> {
         if !self.judges.history {
             return Ok(());
+        }
+        // Any put or delete the replica took since a late put armed the excuse onto its content,
+        // answered or not, makes the replica another's doing than that put's: the excuse lapses
+        // (docs/decisions/D460.md).
+        if let Some(from) = self.excused_to_from {
+            let events = self.w.remote_recorder.events();
+            let wrote = events.get(from..).unwrap_or_default().iter().any(|event| {
+                matches!(
+                    event,
+                    crate::RecorderEvent::Put { .. } | crate::RecorderEvent::Delete { .. }
+                )
+            });
+            if wrote {
+                self.w.history.withdraw_excuse_to();
+                self.excused_to_from = None;
+            }
         }
         self.marks.judged();
         let damaged = self.w.remote_faults.damaged();
@@ -4152,6 +4308,7 @@ fn capped(
         Event::Booted { .. }
         | Event::Synced { .. }
         | Event::Checkpointed { .. }
+        | Event::CheckpointHeldBack { .. }
         | Event::Uploaded(_)
         | Event::Sending { .. }
         | Event::Maintained { .. }
@@ -4411,6 +4568,67 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
         | StopCause::ConditionalWritesUnsupported
         | StopCause::Shutdown
         | StopCause::Bug => false,
+    }
+}
+
+/// The task whose request a call of `op` on `store` for `key` was, when a fault failed it:
+/// a level-0 key is a commit's way to the replica (staged by sync, read back and put by upload);
+/// any other key (a compaction's or a snapshot's output, a scratch snapshot) and a call with no
+/// key are another task's, which no commit waits on (`docs/decisions/D461.md`).
+fn task_of_failure(
+    store: crate::generate::Target,
+    op: lsr_core::StoreOp,
+    key: Option<FileKey>,
+) -> Option<Task> {
+    use crate::generate::Target;
+    use lsr_core::StoreOp;
+    if !key.is_some_and(|key| key.level() == lsr_core::Level::ZERO) {
+        return None;
+    }
+    match (store, op) {
+        (Target::Staging, StoreOp::Upload) => Some(Task::Sync),
+        (Target::Staging, StoreOp::Read) | (Target::Remote, StoreOp::Upload) => Some(Task::Upload),
+        (Target::Staging | Target::Remote, StoreOp::List | StoreOp::Delete)
+        | (Target::Remote, StoreOp::Read) => None,
+    }
+}
+
+/// The retry waits of the two tasks a commit's file passes through on its way up.
+#[derive(Clone, Copy, Debug, Default)]
+struct Announced {
+    sync: Option<Timestamp>,
+    upload: Option<Timestamp>,
+}
+
+impl Announced {
+    /// `task` announced a wait until `until`; the other tasks hold no commit's file.
+    fn note(&mut self, task: Task, until: Timestamp) {
+        let slot = match task {
+            Task::Sync => &mut self.sync,
+            Task::Upload => &mut self.upload,
+            Task::Checkpoint | Task::Prune | Task::Maintenance => return,
+        };
+        *slot = (*slot).max(Some(until));
+    }
+
+    /// `task` succeeded: it serves no wait.
+    fn succeeded(&mut self, task: Task) {
+        match task {
+            Task::Sync => self.sync = None,
+            Task::Upload => self.upload = None,
+            Task::Checkpoint | Task::Prune | Task::Maintenance => {}
+        }
+    }
+
+    /// Takes in the waits of `tick`, the later of each.
+    fn keep(&mut self, tick: Self) {
+        self.sync = self.sync.max(tick.sync);
+        self.upload = self.upload.max(tick.upload);
+    }
+
+    /// The latest wait either task serves.
+    fn until(self) -> Option<Timestamp> {
+        self.sync.max(self.upload)
     }
 }
 

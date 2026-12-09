@@ -65,7 +65,6 @@ fn go_next_header_rules(prev: &Header, next: &Header) -> Result<(), String> {
         (n.page_size == p.page_size, "same page size"),
         (!n.tracked, "untracked"),
         (n.pre_apply.is_none(), "no pre-apply checksum"),
-        (n.node_id == 0, "node id 0"),
         (n.commit > 0, "commit"),
         (n.timestamp >= p.timestamp, "time does not go back"),
     ];
@@ -373,7 +372,6 @@ fn rust_chain(ps: u32, cap: Option<u64>) -> (Vec<Vec<u8>>, Vec<u8>) {
     }
     let cfg = SyncConfig {
         cap: cap.and_then(std::num::NonZeroU64::new),
-        node_id: 0,
     };
     let mut run = |step: Step, wal: &FakeWal, now: i64| {
         let mut reader = WalReader::open(Cursor::new(wal.file_bytes())).expect("wal");
