@@ -104,9 +104,9 @@ id = "BOOT-9"
 circumstance = "Same salts, but the committed end or the file is shorter than the staged end, or the WAL holds other pages or another commit size in the staged file's range (`recover.rs`)"
 response = "snapshot, `LocalRewound`"
 signal = "`local_rewound`; `RecoverEvent::LocalRewound`"
-at_risk = "The replica holds commits the database lost. They stay restorable by id until retention removes them. The latest state becomes the rewound database (G2). Not detected, as under Go (issue #12): a regrown last transaction byte-identical in the staged range over an earlier transaction that differs, once the staged copies of that earlier range are pruned (about 30 s after upload) or with a brand-new meta directory; the replica then keeps the earlier transaction as it was and the database holds another. A staged snapshot that took a page from a dropped frame, over a regrown WAL that agrees on every page it holds, is caught late: the boot carries on, the next file is uploaded over a mixed state, and `DatabasePageMismatch` follows at the next read of that page (D173 note)"
+at_risk = "The replica holds commits the database lost. They stay restorable by id until retention removes them. The latest state becomes the rewound database (G2). A regrown last transaction byte-identical in the staged range over an earlier transaction that differs, and a staged snapshot that took a page from a dropped frame, are caught by the WAL chain checksum each level-0 file lsr writes records in its node id, from staging or read back from the replica (D449, issue #12). Not detected, as under Go: the same over a newest level-0 file Go or an lsr before D449 wrote (node id 0), once the staged copies of the earlier range are pruned (about 30 s after upload) or with a brand-new meta directory; the replica then keeps the earlier transaction as it was and the database holds another"
 recovery = "Automatic"
-detected_by = "core::`a_committed_end_before_the_newest_staged_file_is_a_rewind`, core::`a_range_regrown_with_another_commit_size_is_a_rewind`, core::`a_shorter_chain_regrown_in_front_of_residue_is_a_rewind_without_the_wal_index`, sim::`power_loss_wal_rewind`, sim::`a_redo_replays_past_the_commits_a_power_loss_took`; plant::`anchor-any-tail`"
+detected_by = "core::`a_committed_end_before_the_newest_staged_file_is_a_rewind`, core::`a_range_regrown_with_another_commit_size_is_a_rewind`, core::`a_shorter_chain_regrown_in_front_of_residue_is_a_rewind_without_the_wal_index`, core::`a_boot_continues_over_a_regrown_first_transaction_only_when_it_is_the_original`, core::`review_a_rewind_of_two_transactions_regrowing_an_identical_newest_staged_file_is_caught`, sim::`power_loss_wal_rewind`, sim::`a_redo_replays_past_the_commits_a_power_loss_took`, sim::`a_wiped_meta_over_a_regrown_identical_tail_drains_to_the_head`; plant::`anchor-any-tail`, plant::`chain-tip-ignored`"
 survived_by = "sim::`a_power_loss_on_a_lying_disk_leaves_the_replica_restorable_while_it_lies`"
 recovered_by = "sim::`power_loss_wal_rewind`, sim::`a_redo_replays_past_the_commits_a_power_loss_took`, sim::`a_power_loss_on_a_lying_disk_leaves_the_replica_restorable_while_it_lies`"
 notes = "S: the disk still drops syncs when the replica is judged after the power loss and again at the end of the hold. The run takes one `LocalRewound` snapshot, which the test does not assert"
@@ -765,7 +765,7 @@ response = "continue. No snapshot"
 signal = "`lsr_checkpoints_total`"
 at_risk = "None"
 recovery = "n/a"
-detected_by = "core::`sync_precedes_checkpoint_same_tick`, core::`a_passive_with_nothing_in_the_way_seals_then_follows_the_writer_restart`, core::`the_seal_takes_every_committed_transaction_whatever_the_cap`"
+detected_by = "core::`sync_precedes_checkpoint_same_tick`, core::`a_passive_with_nothing_in_the_way_seals_then_follows_the_writer_restart`, core::`the_seal_takes_every_committed_transaction_in_one_file`"
 
 [[row]]
 table = "Checkpoint"
@@ -888,6 +888,17 @@ signal = "`generation_changed` when the salts are fresh"
 at_risk = "None"
 recovery = "Automatic"
 detected_by = "core::`a_truncate_overtaken_at_its_bump_stays_pinned`, core::`a_truncate_overtaken_at_its_bump_follows_the_next_generation`, sqlite::`a_truncate_overtaken_at_its_bump_fails_nothing`; plant::`busy-bump-fails-the-checkpoint`, plant::`busy-bump-fails-the-checkpoint-sqlite`"
+
+[[row]]
+table = "Checkpoint"
+id = "CKPT-13"
+circumstance = "More frames wait than a barrier may copy (twice the PASSIVE threshold, at least 64), and another connection's read holds back the copy that runs with no barrier held (D307)"
+response = "The checkpoint counts the backlog again after that copy. Still past the bound, it ends held back (`HeldBack`) and the PASSIVE under the barrier does not run, so it never copies the backlog the reader held back, even when the reader leaves just before it. Where a TRUNCATE was due the attempt counts as a blocked TRUNCATE, so a reader that stays is reported as CKPT-3's stall; otherwise it waits as a busy PASSIVE does. Within the bound, the PASSIVE follows as always. A seal that falls short at the move is taken once more under the same barrier; two short seals end as `LockBusy` (D447)"
+signal = "debug \"checkpoint skipped: another reader holds the WAL backlog\"; `readers_held` on the checkpoint task after eight where a TRUNCATE was due"
+at_risk = "None. The WAL grows while the reader stays, as it does under any reader"
+recovery = "The reader ends"
+detected_by = "core::`a_backlog_copy_a_reader_held_back_ends_the_checkpoint`, core::`a_reader_holding_the_backlog_copy_back_is_a_stall`, core::`seals_short_of_the_end_twice_move_no_read_and_copy_nothing`, sim::`a_reader_holding_the_backlog_copy_back_is_reported_as_readers_held`, sim::`a_backlog_whose_reader_leaves_after_the_copy_is_not_copied_under_the_barrier`, oracle::`BarrierCopiedFrames`"
+notes = "Before, the PASSIVE followed a held-back copy: a reader that left between the two made one barrier copy the whole backlog (simulator seed 0x4a5e2a254e075276, 129 frames)"
 
 [[row]]
 table = "Upload"
@@ -1064,8 +1075,8 @@ response = "**Refused by the bucket.** Level-0 uploads are create-only (`If-None
 signal = "`other_writer`"
 at_risk = "None of this engine's files is replaced. The stopped engine's commits after the stop are unreplicated. A writer whose puts are unconditional (Go, GO-9) can still replace a file; the engine stops when a listing shows it at another length (UP-24)"
 recovery = "Operator"
-detected_by = "core::`failover_with_the_old_host_alive_never_publishes_one_id_twice`"
-notes = "The test drives two hosts on one replica, each committing, and asserts that no id is published by both and that one host stops for another writer"
+detected_by = "core::`failover_with_the_old_host_alive_never_publishes_one_id_twice`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`"
+notes = "The first test drives two hosts on one replica, each committing, and asserts that no id is published by both and that one host stops for another writer. The second has the old host put first after level-0 retention emptied the keys below the new host's newest file: the bucket refuses its put at that file's key, and it stops"
 
 [[row]]
 table = "Upload"
@@ -1098,7 +1109,7 @@ response = "**stop**, `OtherWriter` (default). A restart stops again while the o
 signal = "`other_writer`; `/healthz` 503"
 at_risk = "Everything committed after the stop is unreplicated until an operator acts"
 recovery = "Operator"
-detected_by = "core::`a_running_engine_stops_when_another_writer_took_its_next_id`, core::`a_divergence_from_a_replaced_staged_file_is_not_another_writer`; plant::`divergence-snapshots-above-another-writer`"
+detected_by = "core::`a_running_engine_stops_when_another_writer_took_its_next_id`, core::`a_divergence_from_a_replaced_staged_file_is_not_another_writer`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_lists_first_stops`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`; plant::`divergence-snapshots-above-another-writer`"
 notes = "Before, the divergence snapshotted above the other writer's file, which interleaves the two histories. A boot's divergence stays recovery's (BOOT-13): it cannot tell an earlier run's upload from another writer's"
 
 [[row]]
@@ -1253,8 +1264,9 @@ response = "One delete job of at most 1000 keys, self-checked (G5)"
 signal = "Event `Deleted(n)`"
 at_risk = "The deleted history, by intent"
 recovery = "n/a"
-detected_by = "core::`the_planner_keeps_its_promises_over_any_write_history`, core::`a_rule_that_breaks_the_newest_restore_is_caught_by_the_self_check`, core::`a_level_below_the_floor_keeps_what_the_next_level_has_not_merged`, sim::`switching_retention_on_in_a_running_engine_resumes_deletes`; oracle::`RetentionTooEager`; plant::`retention-outruns-the-next-level`"
+detected_by = "core::`the_planner_keeps_its_promises_over_any_write_history`, core::`a_rule_that_breaks_the_newest_restore_is_caught_by_the_self_check`, core::`a_level_below_the_floor_keeps_what_the_next_level_has_not_merged`, sim::`switching_retention_on_in_a_running_engine_resumes_deletes`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_lists_first_stops`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`; oracle::`RetentionTooEager`; plant::`retention-outruns-the-next-level`, plant::`retention-deletes-the-newest-level-zero-file`"
 recovered_by = "sim::`switching_retention_on_in_a_running_engine_resumes_deletes`"
+notes = "The level's newest level-0 file is what keeps a cut-off old host fenced in a failover (WORLD-5): create-only puts are refused only at a key that still holds a file. Two rules keep it, and in the `fence_after_retention` scenario either alone suffices: the scan stops short of the last file, and the age anchor never passes the replica's newest created-at time, which a quiet writer does not move. The plant removes both; removing only the first leaves the tests green"
 
 [[row]]
 table = "Maintenance and retention"
@@ -1338,7 +1350,7 @@ id = "MAINT-15"
 circumstance = "A level 1 to 8 has a hole above the next level's newest file: a file was removed from outside, or a version before D228 compacted only the newest file below (two level-1 files in one window)"
 response = "A pass that lists only tails plans nothing for the level above and lists the whole replica. A whole listing closes the first such hole before any other job, whatever the windows: it compacts the files the level below holds inside the hole into the hole's level (that level's own hole first, down to level 0), then lists again, until none is left. A fill that fails waits out the backoff of the level it writes, and the level above the hole waits with it, with no whole listing meanwhile (MAINT-11); no hole is closed or passed while a level at or below the hole's holds a rejected output, whose delete goes first. A range no lower level holds in files that line up is passed as before: the next job starts after it, and the level above has the same hole (MAINT-11). A short pass's compaction that would not start at the transaction after its level's newest file is `Bug` (RUN-20), checked before anything is written"
 signal = "Event `Compacted` for each file written again"
-at_risk = "None on the replica: restores and retention read all levels together, so a hole a lower level covers costs neither. Go's compaction into the level above refuses (`non-contiguous transaction ids in input files`) at every tick while the hole is there, so a replica handed back to Go stops compacting at that level. Go before fbd78eb: until snapshot retention prunes the files before the hole. Go from fbd78eb up to 27b5e33da (v0.5.19): until the hole is closed, as no file before it is pruned. Go from 27b5e33da on (in no release yet) compacts the files before a hole above level 0, warns, and goes on after it"
+at_risk = "None on the replica: restores and retention read all levels together, so a hole a lower level covers costs neither. Go's compaction into the level above refuses (`non-contiguous transaction ids in input files`) at every tick while the hole is there, so a replica handed back to Go stops compacting at that level. Go before fbd78eb: until snapshot retention prunes the files before the hole. Go from fbd78eb up to 27b5e33da (v0.5.19): until the hole is closed, as no file before it is pruned. Go from 27b5e33da on (v0.5.20 and later) compacts the files before a hole above level 0, warns, and goes on after it"
 recovery = "Automatic at the next whole listing: at start, and at most 15 minutes of maintenance passes later. For a replica already handed back to Go: run this engine against it once (its first listing closes the holes). On Go before fbd78eb, waiting for its snapshot retention to remove the files before the hole also works; on v0.5.19 it does not; a Go that holds 27b5e33da needs neither for a hole above level 0 (D228)"
 detected_by = "core::`two_level_one_files_in_one_window_leave_no_hole_in_the_levels_above`, core::`a_carried_listing_gains_every_output_confirmed_since_it_was_made`, core::`a_tail_whose_sources_do_not_follow_the_destination_asks_for_a_whole_listing`, core::`a_short_pass_that_meets_a_hole_decides_nothing_and_asks_for_a_whole_listing`, core::`a_short_pass_compaction_that_would_leave_a_hole_is_a_bug_and_writes_nothing`, core::`a_whole_listing_goes_past_a_range_no_level_holds`, core::`holes_in_levels_two_and_three_cost_retention_nothing`, core::`holes_above_level_one_cost_a_restore_nothing`, sim::`level_one_files_that_share_a_window_all_reach_level_two`, compat::`go_compacts_and_restores_levels_rust_wrote_under_a_writer`; oracle::`LevelHole`; plant::`level-jumps-to-the-newest-input`, plant::`carried-listing-forgets-an-output`, plant::`short-pass-plans-past-a-hole`, plant::`compaction-leaves-a-hole-unchecked`"
 recovered_by = "core::`holes_already_on_the_replica_are_closed_at_the_first_listing`, core::`a_level_one_file_deleted_under_the_engine_is_written_again_from_level_zero`, core::`a_hole_is_closed_before_a_lower_level_compacts`, core::`a_fill_waits_for_the_delete_of_a_rejected_output_at_or_below_its_level`, core::`a_fill_that_starts_two_levels_down_waits_for_the_level_it_writes`, core::`a_tail_waits_out_a_failed_fill_instead_of_listing_whole_again`, core::`a_source_that_straddles_the_destinations_newest_file_is_not_filled_under`, compat::`go_meets_a_hole_in_a_level_and_compacts_once_rust_closed_it`; plant::`hole-on-the-replica-never-closed`, plant::`hole-waits-behind-other-compactions`, plant::`fill-reads-a-rejected-output`, plant::`fill-waits-on-the-wrong-level`, plant::`tail-lists-whole-while-a-fill-backs-off`, plant::`fill-under-a-straddling-source`"
@@ -2373,8 +2385,8 @@ response = "When both hosts are litestream-rs on a store with conditional writes
 signal = "`other_writer` on one side"
 at_risk = "None of this engine's files is replaced, and the stopped host's commits after the stop are unreplicated. With Go on either side, or a store without conditional writes, nothing is refused: one transaction can end with two contents, and a restore can return the wrong one without an error (GO-9, UP-18)"
 recovery = "Operator: fence the old host before starting the new one"
-detected_by = "core::`failover_with_the_old_host_alive_never_publishes_one_id_twice`"
-notes = "The test drives the old host and the new host on one replica and asserts that no id is published twice and that one host stops."
+detected_by = "core::`failover_with_the_old_host_alive_never_publishes_one_id_twice`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_lists_first_stops`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`; plant::`retention-deletes-the-newest-level-zero-file`"
+notes = "The first test drives the old host and the new host on one replica and asserts that no id is published twice and that one host stops. The `fence_after_retention` tests cut the old host off with a staged backlog longer than the new host then writes, let the new host's level-0 retention run past its window, and bring the old host back, once listing before it puts and once putting first. The fence is the new host's newest level-0 file, which retention keeps (MAINT-7): the old host stops with `OtherWriter` either way, the new host's next upload is accepted, and the replica restores the new host's database page for page, every past point that plans restoring one of its states. Putting first, the old host's puts into the keys retention emptied are accepted (the new host's snapshot took the bridge key 5-6, another key); those files hold its own backlog under ids the new host's level 1 holds, no restore takes them, and the new host's next retention pass deletes them. No R: these are core tests (section 7.1)."
 
 [[row]]
 table = "Circumstances the code does not distinguish"
@@ -2542,7 +2554,7 @@ response = "The cap stops a file after the first transaction that reaches it, so
 signal = "none"
 at_risk = "None expected"
 recovery = "n/a"
-detected_by = "core::`the_seal_takes_every_committed_transaction_whatever_the_cap`"
+detected_by = "core::`the_seal_takes_every_committed_transaction_in_one_file`"
 
 [[row]]
 table = "Circumstances the code does not distinguish"

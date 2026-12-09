@@ -215,7 +215,6 @@ impl Rig {
             &mut lsr_core::PageChecksumTable::new(),
             &mut ck,
             &self.staging,
-            &self.cfg,
             &lsr_core::CheckpointConfig::default(),
             None,
             &lsr_core::FakeClock::new(Timestamp::from_unix_millis(self.now)),

@@ -1206,9 +1206,15 @@ impl World {
             files.iter().partition(|f| f.key.range().max() == newest);
         let keys: Vec<FileKey> = gone.iter().map(|f| f.key).collect();
         self.remote_delete(&keys)?;
-        // What no kept file covers is gone from the replica for good.
-        let mut lowest = newest;
-        for key in &keys {
+        let lowest = self.lose_uncovered(&keys, &kept);
+        Ok(Some(lowest.map_or(newest, |lowest| lowest.min(newest))))
+    }
+
+    /// Records as lost from the replica, for good, every transaction of `gone` that no file of
+    /// `kept` covers; the lowest of them.
+    fn lose_uncovered(&mut self, gone: &[FileKey], kept: &[FileInfo]) -> Option<Txid> {
+        let mut lowest: Option<Txid> = None;
+        for key in gone {
             let range = key.range();
             for raw in range.min().get()..=range.max().get() {
                 let covered = kept.iter().any(|f| {
@@ -1217,11 +1223,58 @@ impl World {
                 });
                 if let (false, Some(txid)) = (covered, Txid::new(raw)) {
                     self.lost.insert(txid);
-                    lowest = lowest.min(txid);
+                    lowest = Some(lowest.map_or(txid, |lowest| lowest.min(txid)));
                 }
             }
         }
-        Ok(Some(lowest))
+        lowest
+    }
+
+    /// The replica keys the engine may distrust so far: a commit the store reported failed or
+    /// wrong, or a file the engine repaired (its own `Repaired` event).
+    #[must_use]
+    pub fn distrusted(&self) -> Vec<FileKey> {
+        let mut distrusted = self.remote_faults.rejected();
+        distrusted.extend(self.remote_recorder.rejected());
+        distrusted.extend(&self.repaired);
+        distrusted
+    }
+
+    /// The late request whose events the replica's recorder holds at `landed` removed keys.
+    /// Each one of `distrusted`, the keys distrusted when the request was sent, that was put
+    /// again after it, when the recorder held `sent` events, is the loss
+    /// `docs/decisions/D388.md` accepts: the old delete took the good copy. What no file the
+    /// replica holds now covers is lost, as after a rollback, so a restore that needs it may
+    /// refuse (`docs/decisions/D446.md`). Returns how many keys it took.
+    pub fn late_delete_took(
+        &mut self,
+        sent: usize,
+        distrusted: &[FileKey],
+        landed: std::ops::Range<usize>,
+    ) -> usize {
+        let events = self.remote_recorder.events();
+        let put_since_sent = |key: &FileKey| {
+            events
+                .get(sent..landed.start)
+                .unwrap_or_default()
+                .iter()
+                .any(|event| matches!(event, crate::RecorderEvent::Put { key: put, .. } if put == key))
+        };
+        let took: Vec<FileKey> = events
+            .get(landed.clone())
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|event| match event {
+                crate::RecorderEvent::Delete { keys, .. } => keys.clone(),
+                crate::RecorderEvent::Put { .. } => Vec::new(),
+            })
+            .filter(|key| distrusted.contains(key) && put_since_sent(key))
+            .collect();
+        if !took.is_empty() {
+            let held = self.remote_raw.stored();
+            self.lose_uncovered(&took, &held);
+        }
+        took.len()
     }
 
     /// Makes the store forget the stored created-at time of the newest-ending

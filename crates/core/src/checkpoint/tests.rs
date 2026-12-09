@@ -20,8 +20,6 @@ use crate::store::{ObjectStore, PageLimit, ReadLen};
 
 const PS: PageSize = PageSize::MIN;
 
-use std::num::NonZeroU64;
-
 fn pg(n: u32) -> PageNo {
     PageNo::new(n, PS).unwrap()
 }
@@ -412,19 +410,6 @@ impl Rig {
         proof: SyncedThrough,
         mode: CheckpointMode,
     ) -> Result<Checkpointed, CheckpointFailed> {
-        self.run_with(proof, mode, &SyncConfig::default())
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "the protocol's own result, returned as is"
-    )]
-    fn run_with(
-        &mut self,
-        proof: SyncedThrough,
-        mode: CheckpointMode,
-        cfg: &SyncConfig,
-    ) -> Result<Checkpointed, CheckpointFailed> {
         block_on(checkpoint(
             proof,
             mode,
@@ -433,7 +418,6 @@ impl Rig {
             &mut PageChecksumTable::new(),
             &mut self.ck,
             &self.store,
-            cfg,
             &CheckpointConfig::default(),
             None,
             &crate::env::FakeClock::new(ts(5000)),
@@ -544,7 +528,6 @@ fn a_seal_that_changes_no_page_is_reported_quiet() {
         &mut table,
         &mut rig.ck,
         &rig.store,
-        &SyncConfig::default(),
         &CheckpointConfig::default(),
         None,
         &crate::env::FakeClock::new(ts(5000)),
@@ -778,25 +761,24 @@ fn a_position_after_a_checkpoint_is_pinned_at_the_epoch_it_retook() {
     assert_eq!(done.staged.position().continuity(), Continuity::Held(after));
 }
 
-/// The protocol's own steps ignore the sync cap: a seal that stopped at the
-/// cap would checkpoint frames it has not staged.
+/// The protocol's own steps take no cap (the sync cap stays outside the checkpoint): a seal that
+/// stopped at one would checkpoint frames it has not staged.
 #[test]
-fn the_seal_takes_every_committed_transaction_whatever_the_cap() {
-    let run = |cfg: &SyncConfig| {
-        let mut rig = Rig::new();
-        let proof = rig.proof();
-        rig.commit(&[3]);
-        rig.commit(&[2]);
-        rig.commit(&[1, 3]);
-        let done = rig.run_with(proof, CheckpointMode::Passive, cfg).unwrap();
-        let files: Vec<_> = done.staged.files().iter().map(|f| f.key).collect();
-        (files, done.staged.position().txid(), done.outcome)
-    };
-    let capped = SyncConfig {
-        cap: NonZeroU64::new(1),
-        ..SyncConfig::default()
-    };
-    assert_eq!(run(&capped), run(&SyncConfig::default()));
+fn the_seal_takes_every_committed_transaction_in_one_file() {
+    let mut rig = Rig::new();
+    let proof = rig.proof();
+    rig.commit(&[3]);
+    rig.commit(&[2]);
+    rig.commit(&[1, 3]);
+    let done = rig.run(proof, CheckpointMode::Passive).unwrap();
+    let ids: Vec<u64> = done
+        .staged
+        .files()
+        .iter()
+        .map(|f| f.key.range().max().get())
+        .collect();
+    // One file seals all three commits; the second is the checkpoint's own frame.
+    assert_eq!(ids, [2, 3]);
 }
 
 /// The read transaction a PASSIVE retakes under its barrier pins the position from the moment
@@ -1200,7 +1182,6 @@ fn run_on(
         &mut PageChecksumTable::new(),
         ck,
         &rig.store,
-        &SyncConfig::default(),
         policy,
         None,
         &crate::env::FakeClock::new(ts(5000)),
@@ -1385,6 +1366,43 @@ fn a_backlog_copy_refused_is_lock_busy_and_a_failed_one_is_a_fault() {
     );
 }
 
+/// Another reader held the backlog copy back: the PASSIVE under the barrier would copy what it
+/// held back as soon as that reader let go, with every writer waiting, so a copy that leaves
+/// more than the bound ends the checkpoint as held back. One that leaves the bound or less goes
+/// on to the barrier as always.
+#[test]
+fn a_backlog_copy_a_reader_held_back_ends_the_checkpoint() {
+    // 90 commits after the proof's own frame make 91; the bound is 80.
+    for (backfilled, deferred) in [(10, true), (11, false)] {
+        let (mut rig, proof) = behind_a_snapshot(90);
+        let mut ck = UnderBarrier::new(&rig);
+        ck.inner.script(CheckpointScript {
+            busy: true,
+            effect: CheckpointEffect::Backfill(backfilled),
+        });
+        let done = run_on(
+            &mut rig,
+            &mut ck,
+            proof,
+            CheckpointMode::Passive,
+            &barrier_policy(40),
+        )
+        .unwrap();
+        assert_eq!(
+            done.outcome == CheckpointOutcome::HeldBack,
+            deferred,
+            "{backfilled}: {:?}",
+            done.outcome
+        );
+        assert_eq!(ck.copied, if deferred { 0 } else { 80 }, "{backfilled}");
+        let passive = ck
+            .inner
+            .calls()
+            .contains(&CheckpointCall::Checkpoint(CheckpointMode::Passive));
+        assert_eq!(passive, !deferred, "{backfilled}");
+    }
+}
+
 /// A writer that restarted the WAL after the move (every frame was backfilled and the read
 /// fell on mark 0) overtook the checkpoint: the position stays pinned to the new hold and
 /// nothing more runs.
@@ -1415,13 +1433,48 @@ fn a_restart_after_the_move_is_an_overtaken_checkpoint() {
     );
 }
 
-/// A seal that proves no end (the read lapsed under it) moves nothing: the read stays where it
-/// was, no backlog copy runs below it, and the PASSIVE under the barrier goes on as before.
+/// A seal that proves no end (the read lapsed under it) is taken again under the same barrier:
+/// the second one moves the read, the backlog is copied below it with no barrier held, and the
+/// position ends pinned, as the PASSIVE's seal would have left it.
 #[test]
-fn a_seal_short_of_the_end_moves_no_read_and_copies_nothing_first() {
+fn a_seal_short_of_the_end_is_taken_again_before_the_move() {
     let (mut rig, proof) = behind_a_snapshot(90);
     let mut ck = UnderBarrier::new(&rig);
     rig.wal.lapse_at_next_sync();
+    let done = run_on(
+        &mut rig,
+        &mut ck,
+        proof,
+        CheckpointMode::Passive,
+        &barrier_policy(40),
+    )
+    .unwrap();
+    let calls = ck.inner.calls();
+    assert_eq!(
+        calls.get(..4),
+        Some(
+            &[
+                CheckpointCall::BeginBarrier,
+                CheckpointCall::RenewRead,
+                CheckpointCall::EndBarrier,
+                CheckpointCall::Checkpoint(CheckpointMode::Backlog),
+            ][..]
+        ),
+        "{calls:?}"
+    );
+    assert_eq!(ck.copied, 0);
+    assert_eq!(done.outcome, CheckpointOutcome::Restarted);
+}
+
+/// Two seals that prove no end move nothing: the read stays where it was, no backlog copy runs
+/// below it, and the PASSIVE under the barrier, which would copy the whole backlog with every
+/// writer waiting, does not run either. The checkpoint is asked again after the next sync's
+/// proof (docs/decisions/D447.md).
+#[test]
+fn seals_short_of_the_end_twice_move_no_read_and_copy_nothing() {
+    let (mut rig, proof) = behind_a_snapshot(90);
+    let mut ck = UnderBarrier::new(&rig);
+    rig.wal.lapse_at_next_syncs(2);
     let outcome = run_on(
         &mut rig,
         &mut ck,
@@ -1439,8 +1492,11 @@ fn a_seal_short_of_the_end_moves_no_read_and_copies_nothing_first() {
         "{calls:?}"
     );
     assert_eq!(
-        calls.get(..2),
-        Some(&[CheckpointCall::BeginBarrier, CheckpointCall::EndBarrier][..]),
-        "{calls:?}"
+        calls,
+        &[CheckpointCall::BeginBarrier, CheckpointCall::EndBarrier][..],
+        "{outcome:?}"
     );
+    assert_eq!(ck.copied, 0);
+    let done = outcome.unwrap();
+    assert_eq!(done.outcome, CheckpointOutcome::LockBusy);
 }
