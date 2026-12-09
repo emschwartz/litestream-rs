@@ -1226,10 +1226,9 @@ pub struct RecorderCounts {
     /// commit that landed and answered with an error), and sending it again is how it finds out.
     pub refused_held_bytes: u64,
     /// Commits the store refused as `CreateOnlyUnsupported`: a store without conditional writes
-    /// answers each process's first create-only upload so (`docs/decisions.md` D79).
+    /// answers each process's first create-only upload so (`docs/decisions.md` D79). Each one
+    /// is a [`CreateOnlyRefusal`] too, at this count's value before it.
     pub create_only_refused: u64,
-    /// The bytes of those uploads, all sent before the store answered.
-    pub create_only_refused_bytes: u64,
     /// Second reads (a store reading back, through the source the engine gave it, bytes it
     /// was handed and let go of) that gave the bytes the engine first handed over.
     pub rereads_given: u64,
@@ -1402,6 +1401,8 @@ pub struct Listed {
 struct TapState {
     events: Vec<RecorderEvent>,
     counts: RecorderCounts,
+    /// Every create-only commit the store refused as `CreateOnlyUnsupported`, in order.
+    create_only_refusals: Vec<CreateOnlyRefusal>,
     /// The key of each upload that has begun and neither committed, aborted nor been dropped, and
     /// the bytes written to it, by the id its [`Open`] holds.
     open: BTreeMap<u64, (FileKey, u64)>,
@@ -1604,6 +1605,22 @@ impl RecorderLog {
     #[must_use]
     pub fn is_open(&self, id: u64) -> bool {
         lock(&self.state).open.contains_key(&id)
+    }
+
+    /// The bytes written so far to each upload still open, by its id.
+    #[must_use]
+    pub fn open_written(&self) -> BTreeMap<u64, u64> {
+        lock(&self.state)
+            .open
+            .iter()
+            .map(|(id, (_, bytes))| (*id, *bytes))
+            .collect()
+    }
+
+    /// Every create-only commit the store refused as `CreateOnlyUnsupported`, oldest first.
+    #[must_use]
+    pub fn create_only_refusals(&self) -> Vec<CreateOnlyRefusal> {
+        lock(&self.state).create_only_refusals.clone()
     }
 
     /// The bytes written to uploads still open: begun, and neither committed, aborted nor
@@ -1904,6 +1921,20 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 }
 
+/// A create-only commit the store refused as `CreateOnlyUnsupported` (`docs/decisions.md` D79).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateOnlyRefusal {
+    /// The id the upload held among open ones ([`Recorder::open_written`]).
+    pub open: u64,
+    /// Where the upload began among begun uploads and boot sweeps.
+    pub begun_seq: u64,
+    /// The newest such place when the store answered: an upload whose `begun_seq` is at most
+    /// this began before the answer, so no engine could know of it then.
+    pub answered_seq: u64,
+    /// The bytes sent to the upload, all of them before the store answered.
+    pub bytes: u64,
+}
+
 /// An upload through [`Recorder`].
 #[derive(Debug)]
 pub struct TapUpload<S: ObjectStore> {
@@ -2192,6 +2223,7 @@ impl<S: ObjectStore> TapUpload<S> {
         } = self;
         let header = parse_header(&head);
         let pages = pages_digest(&body);
+        let open_id = open.id;
         drop((first, open));
         let late_before = lock(&log.state).late.as_ref().map(|late| late());
         let outcome = inner.commit().await;
@@ -2284,8 +2316,13 @@ impl<S: ObjectStore> TapUpload<S> {
             }
             if matches!(outcome, Err(StoreError::CreateOnlyUnsupported { .. })) {
                 s.counts.create_only_refused = s.counts.create_only_refused.saturating_add(1);
-                s.counts.create_only_refused_bytes =
-                    s.counts.create_only_refused_bytes.saturating_add(wrote);
+                let answered_seq = s.seq;
+                s.create_only_refusals.push(CreateOnlyRefusal {
+                    open: open_id,
+                    begun_seq,
+                    answered_seq,
+                    bytes: wrote,
+                });
             }
             if landed {
                 s.counts.committed_bytes = s.counts.committed_bytes.saturating_add(wrote);

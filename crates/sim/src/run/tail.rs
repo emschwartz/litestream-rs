@@ -35,6 +35,7 @@
 //!
 //! [`Opts::cost`]: crate::Opts::cost
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Task, Tick};
@@ -588,23 +589,12 @@ impl Runner {
             self.actor.request_snapshot();
         }
         let remote0 = self.w.remote_recorder.counts();
+        let written0 = self.w.remote_recorder.open_written();
         if !self.tail_commits(TAIL_COMMITS, Rule::Healthy)? {
             return Ok(());
         }
-        let now = self.w.remote_recorder.counts();
-        let spent = crate::resources::delta(remote0, now);
-        // A store without conditional writes refuses each process's first create-only upload
-        // after it is sent whole, which is how the process finds out (D79): the tail excuses
-        // that one, when it is the only refusal this process met (docs/decisions/D440.md).
-        let this_process = now
-            .create_only_refused
-            .saturating_sub(self.create_only_refused_at_boot);
-        let first_refusal = if spent.create_only_refused == 1 && this_process == 1 {
-            self.report.reach.bump("tail.create_only_refusal_excused");
-            spent.create_only_refused_bytes
-        } else {
-            0
-        };
+        let spent = crate::resources::delta(remote0, self.w.remote_recorder.counts());
+        let refused = self.refusals_excused(remote0.create_only_refused, &written0);
         // An upload still open (the snapshot the tail asked for, part-way) wasted nothing yet,
         // and one the store refused for a key it holds from an earlier commit of the same
         // upload (one that landed and answered with an error) is how the engine finds out.
@@ -612,7 +602,7 @@ impl Runner {
             .written_bytes
             .saturating_sub(spent.committed_bytes)
             .saturating_sub(spent.refused_held_bytes)
-            .saturating_sub(first_refusal)
+            .saturating_sub(refused)
             .saturating_sub(self.w.remote_recorder.open_bytes());
         let open = self
             .limits()
@@ -871,6 +861,39 @@ impl Runner {
         );
         within(Bound::CleanAttemptsUnpublished, u64::from(stuck), 0)?;
         Ok(None)
+    }
+
+    /// The bytes the tail sent to create-only uploads the store refused that no engine could
+    /// have sent otherwise, given the refusals counted before the tail (`tail_from`) and the
+    /// bytes each upload open then held (`written0`). A store without conditional writes
+    /// refuses each process's first create-only upload once it is sent whole, which is how the
+    /// process finds out (D79); an upload begun before that answer (a merge's output beside a
+    /// level-0 file, both in flight) goes out create-only too and is refused whole. One begun
+    /// after the answer is waste (docs/decisions/D440.md, docs/decisions/D472.md).
+    fn refusals_excused(&mut self, tail_from: u64, written0: &BTreeMap<u64, u64>) -> u64 {
+        let refusals = self.w.remote_recorder.create_only_refusals();
+        let process = usize::try_from(self.create_only_refused_at_boot).unwrap_or(usize::MAX);
+        let Some(answered) = refusals.get(process).map(|first| first.answered_seq) else {
+            return 0;
+        };
+        let from = usize::try_from(tail_from)
+            .unwrap_or(usize::MAX)
+            .max(process);
+        let mut excused = 0_u64;
+        for (at, refusal) in refusals.iter().enumerate().skip(from) {
+            if refusal.begun_seq > answered {
+                continue;
+            }
+            self.report.reach.bump("tail.create_only_refusal_excused");
+            if at != process {
+                self.report
+                    .reach
+                    .bump("tail.create_only_refusal_in_flight_excused");
+            }
+            let before = written0.get(&refusal.open).copied().unwrap_or(0);
+            excused = excused.saturating_add(refusal.bytes.saturating_sub(before));
+        }
+        excused
     }
 
     /// Create-only puts the store refused since the current process started.

@@ -1,0 +1,10 @@
+# The same plant as merge-output-keeps-its-planned-mode, against the simulator: the healthy tail's
+# waste bound counts the refused output's bytes, since its upload began after the store's first
+# refusal was answered.
+name = "merge-output-keeps-its-planned-mode-sim"
+fix = "claude/bytes-untaken"
+package = "lsr-sim"
+patch = "merge-output-keeps-its-planned-mode"
+test_bin = "sim"
+tests = ["create_only::a_merge_planned_before_a_refused_upload_begins_its_output_as_a_replace"]
+unaided_miss = "Needs a store without conditional writes and a level-0 upload refused while a merge's inputs open over several slices; the swarm drew it about once in several thousand fresh seeds (issue 682), and the named scenario holds it."

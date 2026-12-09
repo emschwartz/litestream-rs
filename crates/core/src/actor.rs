@@ -3284,9 +3284,13 @@ impl Actor {
                 }
             }
             Sliced::Merge(merging) => {
+                // The guard now, not when the merge was planned: an upload refused while the
+                // merge's inputs opened must not leave its output to be refused too (D79).
+                let guard = self.guard();
                 // Boxed: on the heap, the merge's state is not part of every poll frame below
                 // `block_on`, which the half-stack headroom gate measures (`lsr_replica::stack`).
-                match Box::pin(merging.slice((env.staging, env.remote), budget, false)).await {
+                let sliced = merging.slice((env.staging, env.remote), budget, false, guard);
+                match Box::pin(sliced).await {
                     Ok(merging) => Sliced::Merge(merging),
                     Err(outcome) => {
                         notice_refused_input(&mut *env.notice, &outcome);

@@ -1076,7 +1076,7 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
     // A patient slice with no limit on its bytes ends the merge, unless it found a staged copy
     // gone or unreadable and began again from the replica's copies, which happens once at most.
     for _ in 0..2 {
-        merging = match merging.slice((local, replica), u64::MAX, true).await {
+        merging = match merging.slice((local, replica), u64::MAX, true, mode).await {
             Ok(merging) => merging,
             Err(outcome) => return outcome,
         };
@@ -1124,7 +1124,6 @@ pub(crate) struct Merging {
     staged: bool,
     inputs: CompactionInputs,
     level: Level,
-    mode: WriteMode,
 }
 
 impl Merging {
@@ -1158,7 +1157,6 @@ impl Merging {
                 staged,
                 inputs: inputs.clone(),
                 level,
-                mode,
             }),
             Err(err) => Err(judge(Err(err), output, replica).await),
         }
@@ -1166,7 +1164,9 @@ impl Merging {
 
     /// The next slice ([`Compacting::slice`]): the merge to go on with, or how it ended. Staged
     /// inputs that turn out missing or unreadable start it again from the replica's copies, from
-    /// its first page.
+    /// its first page. An output not begun yet is written under `mode`, the engine's guard
+    /// now: a store can say it cannot make create-only writes after the merge was planned
+    /// ([`Compacting::unbegun_writes_as`]).
     ///
     /// # Errors
     /// How the merge ended.
@@ -1175,7 +1175,9 @@ impl Merging {
         (local, replica): (&L, &R),
         budget: u64,
         patient: bool,
+        mode: WriteMode,
     ) -> Result<Self, Outcome> {
+        self.job.unbegun_writes_as(mode);
         let budget = budget.saturating_sub(std::mem::take(&mut self.checked));
         let sliced = if self.staged {
             self.job.slice(local, replica, budget, patient).await
@@ -1194,8 +1196,7 @@ impl Merging {
                         CompactError::InputVanished { .. } | CompactError::Input { .. }
                     );
                 if again {
-                    let reopened =
-                        open(false, &self.inputs, self.level, (local, replica), self.mode);
+                    let reopened = open(false, &self.inputs, self.level, (local, replica), mode);
                     match reopened.await {
                         Ok((job, staged)) => {
                             return Ok(Self {

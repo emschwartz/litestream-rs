@@ -882,6 +882,16 @@ impl Compacting {
         })
     }
 
+    /// Writes the output under `mode` when it is not begun yet. The mode a merge was planned
+    /// under can go stale while its inputs open over several slices: a store that answers
+    /// meanwhile that it cannot make create-only writes would refuse the output once every
+    /// byte of it was sent (`docs/decisions.md` D79).
+    pub(crate) fn unbegun_writes_as(&mut self, mode: WriteMode) {
+        if let Stage::Opening(opening) = &mut self.stage {
+            opening.mode = mode;
+        }
+    }
+
     /// Reads the inputs on until `budget` bytes of them were read, opening them first and then
     /// beginning the output in `dest` (one window may pass it), and hands `dest` at most the
     /// next `budget` bytes of the output. The output's trailer once every byte is handed

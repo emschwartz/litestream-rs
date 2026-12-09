@@ -181,6 +181,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the healthy tail's process sent an upload a store without conditional writes refused: needs that store and a tail process that had not uploaded before (docs/decisions/D440.md); the scenario `create_only::the_first_refused_upload_of_the_tail_process_is_no_waste` holds it",
     ),
     (
+        "tail.create_only_refusal_in_flight_excused",
+        "a second refused upload of the tail's process, begun before the store answered the first: needs that store and two uploads in flight at its first answer (docs/decisions/D472.md); the scenario `create_only::a_refused_upload_begun_before_the_first_refusal_was_answered_is_no_waste` holds it",
+    ),
+    (
         "staged.moved_up_over_tick_bound",
         "a boot moved a local course's files up to level 0 and their bytes passed what one sync may stage in a tick: needs an outage across a restart with more staged than that (docs/decisions/D451.md); the scenario `faults::a_long_course_moves_up_in_one_boot` holds it",
     ),
