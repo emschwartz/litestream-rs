@@ -1,0 +1,11 @@
+# A file whose frame rewrites the page its position ended on byte for byte is judged against the
+# page checksum table alone, which a boot leaves cold: the engine's own frame staged by the next
+# process reads as a change, is dated as lag, and a refused upload past the bound trips fail-stop
+# over a replica that holds every commit.
+name = "failstop-cold-table-ignores-the-ended-on-page"
+fix = "claude/failstop-unrepl"
+package = "lsr-core"
+tests = [
+    "sync::tests::a_frame_rewriting_the_page_its_position_ended_on_changes_nothing_over_a_cold_page_table",
+]
+unaided_miss = "Needs a restart with the engine's own bump frame unsynced, staging wiped so the next process bridges from the replica, and the bridge's upload refused past the age bound: fresh swarm seed 0x4c6cf30fc49c70b2 shrunk to it once."

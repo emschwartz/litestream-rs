@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor/lag.rs b/crates/core/src/actor/lag.rs
+index 419d859bf..015098008 100644
+--- a/crates/core/src/actor/lag.rs
++++ b/crates/core/src/actor/lag.rs
+@@ -251,7 +251,6 @@ impl Actor {
+         };
+         let at = |position: &Position| (position.cursor().salts(), position.synced().offset());
+         self.position().is_some_and(|was| at(&was) == at(reached))
+-            || self.only_own_frame_to(synced_mark(reached))
+     }
+ 
+     /// Whether a sync step that staged `txs` transactions and ended at `end` staged the
