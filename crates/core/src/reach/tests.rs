@@ -8,7 +8,10 @@
 //! actor's: a sync step stages the next file (a bridge where the ledger says the id is in doubt),
 //! the uploader puts the file after the confirmed one or lists first, a listing's newest file is
 //! judged by its bytes against staging, a staged file lost twice is dropped with what follows it,
-//! and a boot lists, drops what diverged and recovers. Three laws are judged at every step:
+//! and a boot lists, drops what diverged and recovers. Any listed tail may read torn, whoever put
+//! it and whatever staging holds under its key, so two faults may meet on one key: a staged copy
+//! lost or other while the replica's object under it reads torn (`docs/decisions/D481.md`).
+//! Three laws are judged at every step:
 //! - an own put is never judged another writer's (a stop for another writer names a file only
 //!   another writer put);
 //! - another writer's file is never taken as this engine's past what the simulator's judge takes
@@ -151,6 +154,9 @@ enum Listing {
     At(UploadState),
     Diverged(u64),
     Foreign(Key),
+    /// The tail read torn with no staged copy under its key that verifies: the listing fails
+    /// (`Fault::RemoteCorrupt`), confirms nothing, and is taken again.
+    Corrupt,
 }
 
 impl World {
@@ -240,6 +246,7 @@ impl World {
         let copy = first.filter(|(staged, _)| *staged == key);
         let replace = match copy {
             _ if bridged => true,
+            None if torn => return Listing::Corrupt,
             None => false,
             Some(_) if torn => {
                 if newest <= vouched {
@@ -278,6 +285,7 @@ impl World {
             Listing::Foreign(key) => self.foreign(key),
             Listing::At(listed) => self.confirm(listed),
             Listing::Diverged(tail) => self.diverged(tail),
+            Listing::Corrupt => Ok(()),
         }
     }
 
@@ -372,13 +380,7 @@ impl World {
             Event::Drop => {
                 // A bridge whose put is in doubt, lost from staging, is followed by a bridge of
                 // the same two ids: the second law's accepted case, judged by the bridge's shape.
-                let (key, content) = self.planned()?;
-                // A staged copy lost while the replica's object under its key read torn (the
-                // planned key is on the replica, unconfirmed, with the staged bytes) is two
-                // faults on one key, outside this model as in `Self::boot_possible`.
-                if content.is_some() && self.replica.get(&key) == content.as_ref() {
-                    return None;
-                }
+                let (key, _) = self.planned()?;
                 self.vouch_before_drop(key.0, None);
                 self.lose_staged(key.0, None);
                 Some(Ok(()))
@@ -540,12 +542,7 @@ impl World {
         (state != UploadState::At(state.confirmed())).then_some(())?;
         let newest = self.replica_newest();
         if torn {
-            // Only a tail with a staged copy under its key reads torn beside it, and only this
-            // engine's own: another writer's object that also reads torn twice is two faults
-            // at once, outside this model.
-            let (key, content) = self.listed_tail(newest)?;
-            (content.writer == Writer::Own).then_some(())?;
-            self.staged.iter().find(|(staged, _)| *staged == key)?;
+            self.listed_tail(newest)?;
         }
         let bound = num(engine.reach.own_through(txid(engine.pos)));
         let vouched = num(engine.reach.vouched());
@@ -563,24 +560,22 @@ impl World {
     }
 
     /// Whether a boot can read the replica's tail torn (`torn`) and drop the newest staged file
-    /// (`lose`). Only a tail of this engine's own reads torn, beside the staged copy it was put
-    /// from. Only a staged file above every key the replica lists is dropped here. A key whose
-    /// replica object reads torn and whose staged copy is lost or other is two faults on one key,
-    /// outside this model as in [`Self::list_first`].
+    /// (`lose`). Any tail may read torn, whoever put it and whatever staging holds under its
+    /// key (`docs/decisions/D481.md`); one with no staged copy that verifies fails the boot's
+    /// listing, which is taken again. Only a staged file above every key the replica lists is
+    /// dropped here.
     fn boot_possible(&self, torn: bool, lose: bool) -> bool {
-        if torn {
-            let Some((key, content)) = self.listed_tail(self.replica_newest()) else {
-                return false;
-            };
-            if content.writer != Writer::Own || !self.staged.contains(&(key, content)) {
-                return false;
-            }
+        let start = UploadState::ListFirst { confirmed: None };
+        if torn
+            && (self.listed_tail(self.replica_newest()).is_none()
+                || matches!(self.list(start, MAX_ID, 0, true), Listing::Corrupt))
+        {
+            return false;
         }
         if lose {
-            let start = UploadState::ListFirst { confirmed: None };
             let tip = match self.list(start, MAX_ID, 0, torn) {
                 Listing::At(state) => num(state.confirmed()),
-                Listing::Diverged(_) | Listing::Foreign(_) => return false,
+                Listing::Diverged(_) | Listing::Foreign(_) | Listing::Corrupt => return false,
             };
             let from = self.staged.last().map_or(0, |((from, _), _)| *from);
             return from > tip.max(self.replica_newest());
@@ -601,6 +596,8 @@ impl World {
             Listing::At(state) => (state, None),
             Listing::Diverged(tail) => (UploadState::At(txid(tail)), Some(tail)),
             Listing::Foreign(key) => return Some(self.foreign(key)),
+            // A failed listing is taken again; `Self::boot_possible` leaves this boot out.
+            Listing::Corrupt => return Some(Ok(())),
         };
         let tip = num(upload.confirmed());
         if let Some(from) = diverged {
@@ -882,6 +879,57 @@ fn another_writers_file_at_an_id_in_doubt_nothing_holds_is_seen() {
         Event::OtherPut,
     ];
     assert_eq!(replay(&trusted), Ok(()));
+}
+
+/// The bridge `1-2` landed and confirmed, then read torn by a boot (nothing confirmed), its staged
+/// copy lost twice: the snapshot after the drop is the bridge `1-2` again, with other content.
+/// After another boot that reads the replica's `1-2` torn, the put of the new bridge is refused
+/// as taken, and the relist finds the replica's `1-2` whole and other than staging: the engine's
+/// own earlier bridge, at ids the takeover record it holds covers, never another writer's
+/// (docs/decisions/D481.md).
+#[test]
+fn a_bridge_sent_again_over_its_own_landed_bridge_is_its_own() {
+    let torn = Event::Crash {
+        wipe: false,
+        torn: true,
+        lose: false,
+    };
+    let history = [
+        Event::Stage,
+        Event::Send(Answer::Ok),
+        torn,
+        Event::Drop,
+        Event::Stage,
+        torn,
+        Event::Send(Answer::Ok),
+    ];
+    assert_eq!(replay(&history), Ok(()));
+}
+
+/// The bridge `1-2` landed and confirmed, the put of `3-3` lost, and a boot that reads `1-2` torn
+/// drops the staged `3-3` (its record reaches 4) and then loses the staged `1-2`. The bridge
+/// `1-2` is staged again, the lost `3-3` lands, and the new bridge's put is refused as taken.
+/// The relist must judge the replica against the ledger's own reach, as the uploader's listing
+/// does: `3-3` is the engine's own lost put, at an id in doubt its record reaches
+/// (docs/decisions/D481.md).
+#[test]
+fn a_relist_after_a_refused_bridge_takes_its_own_lost_put_as_its_own() {
+    let history = [
+        Event::Stage,
+        Event::Stage,
+        Event::Send(Answer::Ok),
+        Event::Send(Answer::Lost),
+        Event::Crash {
+            wipe: false,
+            torn: true,
+            lose: true,
+        },
+        Event::Drop,
+        Event::Stage,
+        Event::Land(0),
+        Event::Send(Answer::Ok),
+    ];
+    assert_eq!(replay(&history), Ok(()));
 }
 
 /// A drop above the id in doubt leaves its staged file, which still shows the doubt at the next
