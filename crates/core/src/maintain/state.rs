@@ -278,7 +278,7 @@ impl MaintainState {
         );
     }
 
-    /// Keeps a level whose merge failed on a damaged input from being planned again before
+    /// Keeps a level whose merge failed on a damaged input from being planned again until
     /// `until`, its failure count as it was, as Go's compaction runs again only at the next
     /// interval (`docs/decisions/D458.md`). The damage stands past `until`: the level is still
     /// [`Self::held_over_damage`] over `input` until it merges or the input is no longer one.
@@ -289,8 +289,10 @@ impl MaintainState {
         until: Timestamp,
         input: Option<FileKey>,
     ) {
+        // The interval, not the doubling wait: Go runs the merge once an interval however often
+        // it failed, so a longer wait is no closer to Go than a shorter one.
         if let Some(retry) = self.retries.get_mut(&level) {
-            retry.until = retry.until.max(until);
+            retry.until = until;
             retry.damaged = input;
         }
     }

@@ -382,7 +382,8 @@ fn a_merge_over_a_damaged_input_waits_a_level_interval_past_five_minutes() {
 const LONG_LEVELS: [u64; 3] = [600_000, 3_600_000, 7_200_000];
 
 /// Runs the shrunk merge under `ladder` and asserts at least `least` reports of maintenance
-/// degraded `RemoteCorrupt`, each retry of one process's spell at least `interval` after the last.
+/// degraded `RemoteCorrupt`, each retry of one process's spell at least `interval` after the last,
+/// and each wait no longer than `interval` past its tick, plus that tick's step.
 fn retries_wait(
     ladder: Option<lsr_sim::ladder::Ladder>,
     interval: std::time::Duration,
@@ -390,24 +391,40 @@ fn retries_wait(
 ) {
     assert!(ladder.is_some() || interval == std::time::Duration::from_secs(30));
     let (report, _) = merge_over_a_damaged_input(ladder);
-    let untils: Vec<(lsr_ltx::Timestamp, lsr_ltx::Timestamp)> = report
-        .seen
-        .iter()
-        .filter_map(|seen| match seen {
+    // Each report with the tick it came in, and the tick before that one.
+    let mut ticks = (None, None);
+    let mut untils: Vec<(lsr_ltx::Timestamp, lsr_ltx::Timestamp)> = Vec::new();
+    for seen in &report.seen {
+        match seen {
+            Seen::Tick { at, .. } => ticks = (Some(*at), ticks.0),
             Seen::Event(Event::Degraded {
                 task: Task::Maintenance,
                 cause: DegradedCause::RemoteCorrupt,
                 since,
                 until,
-            }) => Some((*since, *until)),
+            }) => {
+                // No longer than the level's interval from the tick, give or take the step
+                // from the tick before it, which the engine's clock may have reached.
+                let (Some(at), before) = ticks else {
+                    continue;
+                };
+                let step = before.map_or(std::time::Duration::ZERO, |before| {
+                    at.saturating_duration_since(before)
+                });
+                let wait = until.saturating_duration_since(at);
+                assert!(
+                    wait <= interval.saturating_add(step),
+                    "waited {wait:?} past its tick, over {interval:?} and a {step:?} step"
+                );
+                untils.push((*since, *until));
+            }
             Seen::Event(_)
             | Seen::Stop(_)
             | Seen::Recovered(_)
             | Seen::Snapshot(_)
-            | Seen::Oracle
-            | Seen::Tick { .. } => None,
-        })
-        .collect();
+            | Seen::Oracle => {}
+        }
+    }
     assert!(untils.len() >= least, "{} reports", untils.len());
     // One process's spell keeps its start; each retry is the one before plus a wait.
     for pair in untils.windows(2) {

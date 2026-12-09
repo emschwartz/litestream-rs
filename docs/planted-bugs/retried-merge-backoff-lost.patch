@@ -14,7 +14,7 @@ index ae3bd6720..0acedb786 100644
              }
          }
 diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
-index 11b96f813..2895ecb86 100644
+index 561f056a7..acea8d201 100644
 --- a/crates/core/src/maintain/state.rs
 +++ b/crates/core/src/maintain/state.rs
 @@ -267,7 +267,8 @@ impl MaintainState {
@@ -27,11 +27,11 @@ index 11b96f813..2895ecb86 100644
          self.retries.insert(
              level,
              Retry {
-@@ -290,7 +291,7 @@ impl MaintainState {
-         input: Option<FileKey>,
-     ) {
+@@ -292,7 +293,7 @@ impl MaintainState {
+         // The interval, not the doubling wait: Go runs the merge once an interval however often
+         // it failed, so a longer wait is no closer to Go than a shorter one.
          if let Some(retry) = self.retries.get_mut(&level) {
--            retry.until = retry.until.max(until);
+-            retry.until = until;
 +            let _ = until;
              retry.damaged = input;
          }
