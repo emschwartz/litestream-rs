@@ -168,7 +168,7 @@ fn a_first_start_against_an_empty_replica_creates_the_database_and_replicates() 
     assert!(matches!(restored, IfMissing::Restored(_)), "{restored:?}");
 }
 
-/// A restore given the replicator's configuration records its trust record in the configured
+/// A restore given the replicator's configuration records its takeover record in the configured
 /// meta directory, where the replicator's start reads it, and not beside the database.
 #[test]
 fn a_restore_records_its_trust_record_in_the_configured_meta_directory() {
@@ -201,7 +201,7 @@ fn a_restore_records_its_trust_record_in_the_configured_meta_directory() {
     drop(replica);
 }
 
-/// A restore whose trust record cannot be written still published the database: the error
+/// A restore whose takeover record cannot be written still published the database: the error
 /// carries the restore that succeeded, so the caller can record exactly that transaction.
 #[test]
 fn a_trust_record_that_cannot_be_written_carries_the_restore() {

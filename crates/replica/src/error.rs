@@ -137,8 +137,8 @@ pub enum RestoreError {
     #[error("{0}")]
     Destination(#[from] CreateError),
     /// The destination names no file (`/`, or a path ending in `..`), so it has no default
-    /// meta directory to hold the trust record. Refused before anything is written.
-    #[error("{} names no file, so it has no meta directory for the trust record", .path.display())]
+    /// meta directory to hold the takeover record. Refused before anything is written.
+    #[error("{} names no file, so it has no meta directory for the takeover record", .path.display())]
     NoMetaDir {
         /// The destination given.
         path: std::path::PathBuf,
@@ -148,11 +148,11 @@ pub enum RestoreError {
     /// publish did (its source is a [`crate::PublishError`]).
     #[error("{0}")]
     Restore(#[from] lsr_core::RestoreError),
-    /// The database was restored and published, and the trust record that lets replication
+    /// The database was restored and published, and the takeover record that lets replication
     /// build on the replica it came from (`lsr-takeover`) could not be written in its meta
     /// directory. Replication will refuse to start over that replica until one is written:
     /// [`crate::record_trust`] with `restored.reached()` retries exactly this one.
-    #[error("the database was restored but its trust record could not be written: {kind:?}")]
+    #[error("the database was restored but its takeover record could not be written: {kind:?}")]
     TrustRecord {
         /// The restore that succeeded.
         restored: lsr_core::Restored,

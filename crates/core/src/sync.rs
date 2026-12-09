@@ -57,15 +57,12 @@ pub struct SyncConfig {
     /// bytes; `None` is no cap. Zero cannot be expressed, which avoids Go's
     /// "zero means default" (#1348). A snapshot ignores it.
     pub cap: Option<NonZeroU64>,
-    /// The writing node; Go never sets it, so it writes 0.
-    pub node_id: u64,
 }
 
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             cap: NonZeroU64::new(DEFAULT_CAP),
-            node_id: 0,
         }
     }
 }
@@ -316,7 +313,8 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// The header Go writes (`db.go:2294-2311`): untracked, with no pre-apply checksum.
+/// The header Go writes (`db.go:2294-2311`): untracked, with no pre-apply checksum. `node_id`
+/// is the WAL chain checksum at the file's end (`crate::chain_tip`), where Go writes 0.
 #[must_use]
 pub(crate) const fn header_fields(
     txids: TxidRange,
@@ -957,16 +955,7 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
     if nothing && let Some(held) = start.held {
         if matches!(step, Step::Cap(_) | Step::Bridge(_)) {
             let stores = (staging, db, pages);
-            return stage_cap(
-                &start,
-                held,
-                scanned.cursor,
-                (wal, committed),
-                stores,
-                cfg,
-                now,
-            )
-            .await;
+            return stage_cap(&start, held, scanned.cursor, (wal, committed), stores, now).await;
         }
         return Ok(Synced::Idle(ReachedEnd::new(
             held.with_cursor(scanned.cursor),
@@ -976,7 +965,7 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
     let page_size = wal.header().page_size();
     let commit = commit_of(&scanned.map, db)?;
     let plan = Plan::new(&scanned.map, start.prev_commit(), commit, page_size);
-    let header = created_at(&start, &scanned, wal, commit, cfg.node_id, now)?;
+    let header = created_at(&start, &scanned, wal, commit, now)?;
     let key = FileKey::new(Level::ZERO, header.txids());
     let (file, last_written, witness, changes) = stage_recorded(
         staging,
@@ -1026,7 +1015,6 @@ async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
     cursor: FrameCursor,
     (wal, committed): (&mut WalReader<R>, CommittedRead),
     (staging, db, pages): (&L, &mut P, &mut PageChecksumTable),
-    cfg: &SyncConfig,
     now: Timestamp,
 ) -> Result<Synced, Fault> {
     let whole = scan_whole(wal, committed)?;
@@ -1038,7 +1026,8 @@ async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
         .ok_or_else(|| BugSite::Encode.hit())?;
     let (timestamp, _clamped) = clamp(start.prev_timestamp, now);
     let txids = TxidRange::new(start.min, start.txid).ok_or_else(|| BugSite::Encode.hit())?;
-    let fields = header_fields(txids, commit, page_size, origin, timestamp, cfg.node_id);
+    let tip = crate::chain_tip::node_id(cursor.checksum());
+    let fields = header_fields(txids, commit, page_size, origin, timestamp, tip);
     let header = Header::new(fields).map_err(|_err| BugSite::Encode.hit())?;
     let key = FileKey::new(Level::ZERO, txids);
     let prev = Some(commit.get());
@@ -1154,7 +1143,6 @@ fn created_at<R: Read + Seek>(
     scanned: &Scanned,
     wal: &WalReader<R>,
     commit: NonZeroU32,
-    node_id: u64,
     now: Timestamp,
 ) -> Result<Header, Fault> {
     let salts = wal.header().salts();
@@ -1169,7 +1157,7 @@ fn created_at<R: Read + Seek>(
         wal.header().page_size(),
         origin,
         timestamp,
-        node_id,
+        crate::chain_tip::node_id(scanned.cursor.checksum()),
     );
     Header::new(fields).map_err(|_err| BugSite::Encode.hit())
 }

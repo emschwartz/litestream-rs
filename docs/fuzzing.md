@@ -1,8 +1,9 @@
 # Fuzzing
 
-Phase 1's exit asks that the decoders survive a 24-hour fuzz run. This is how to run it and what
-counts as passing. The first run (2026-11-23 to 2026-11-24, pull request 321) covered `decode`, `index`, `key`
-and `wal` with no finding; `plan` still owes its 24 hours (issue 322).
+The plan's first phase ends only when the decoders survive a 24-hour fuzz run ([PLAN.md](PLAN.md), section 5).
+This page says how to run it and what counts as passing. The first run (2026-11-23 to 2026-11-24,
+[#321](https://github.com/emschwartz/litestream-rs/pull/321)) covered `decode`, `index`, `key` and `wal` with no
+finding; `plan` still owes its 24 hours ([#322](https://github.com/emschwartz/litestream-rs/issues/322)).
 
 ## Targets
 
@@ -14,6 +15,7 @@ with `lsr_wal::testing::WalBuilder` and a few written by SQLite.
 | Target | What must hold |
 | --- | --- |
 | `decode` | LTX bytes split at fuzz-chosen points into `Decoder::feed`: no panic, the same events for any split, and a `Verified` file re-encodes and decodes to the same pages |
+| `flip` | one byte of a file that verifies is changed: the changed file fails to verify, or the byte lies inside a compressed LZ4 block (not its last token) and the file decodes to the same header and pages, which no check over decompressed pages can see |
 | `index` | `PageIndex::decode` and `decode_frame` on fuzz bytes: no panic, no allocation beyond one page and one frame (both exist only with `lsr-ltx`'s `testing` feature: no checksum covers a page read out of order) |
 | `plan` | an inventory and a target from fuzz bytes: a plan starts at TXID 1, is contiguous and ends exactly at the target; the lazy planner agrees |
 | `plan_contract` | a listing and a `Latest` or `Txid` target built with `arbitrary` (ids near 1 and near `u64::MAX`, refused level-9 files, ties): the planner's whole outcome, chain and payloads included, is one the restore-plan spec (`crates/spec`) allows |
