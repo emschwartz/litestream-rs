@@ -173,6 +173,10 @@ pub const REQUIRED: &[&str] = &[
 /// listed generator gap.
 pub const UNREQUIRED: &[(&str, &str)] = &[
     (
+        "budget.corrupt_retry_inputs",
+        "the read budget's charge for retries of a compaction over a file the store damaged behind a sound header and tail (docs/decisions/D458.md): needs a corrupt publish at level 0 or above that no boot's read-back finds; the scenario `remote_corrupt::each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs` holds it",
+    ),
+    (
         "second_writer.tainted.wrong_unsignalled",
         "a wrong restore inside another writer's range before the engine owed its stop, or one it could never see (a same-length put, a file an earlier process put): counted, not failed (docs/decisions/D321.md)",
     ),

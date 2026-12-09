@@ -1107,21 +1107,39 @@ impl World {
     /// wrappers: the inputs of the next level-1 compaction.
     #[must_use]
     pub fn remote_level_zero_pending(&self) -> u64 {
-        use lsr_core::Level;
+        u64::try_from(self.remote_pending(lsr_core::Level::ZERO).len()).unwrap_or(u64::MAX)
+    }
+
+    /// The most inputs a compaction over one of `damaged` could take now, read around the
+    /// wrappers: of the levels 0 to 7 where a damaged key is among the files past the newest file
+    /// one level up, the most such files. Zero when no compaction's inputs hold a damaged key.
+    #[must_use]
+    pub fn remote_inputs_over(&self, damaged: &[lsr_core::FileKey]) -> u64 {
+        lsr_core::Level::ALL
+            .into_iter()
+            .filter(|level| level.get() < 8)
+            .map(|level| self.remote_pending(level))
+            .filter(|pending| pending.iter().any(|key| damaged.contains(key)))
+            .map(|pending| u64::try_from(pending.len()).unwrap_or(u64::MAX))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The keys at `level` on the replica past the newest file one level up, read around the
+    /// wrappers: the inputs of that level's next compaction.
+    fn remote_pending(&self, level: lsr_core::Level) -> Vec<lsr_core::FileKey> {
         let list = |level| {
             block_on(crate::store::list_whole(&self.remote_raw, level))
                 .map(|listing| listing.files)
                 .unwrap_or_default()
         };
-        let covered = list(Level::new(1).unwrap_or(Level::ZERO))
-            .iter()
-            .map(|file| file.key.range().max())
-            .max();
-        let pending = list(Level::ZERO)
-            .iter()
+        let covered = lsr_core::Level::new(level.get().saturating_add(1))
+            .and_then(|above| list(above).iter().map(|file| file.key.range().max()).max());
+        list(level)
+            .into_iter()
             .filter(|file| Some(file.key.range().max()) > covered)
-            .count();
-        u64::try_from(pending).unwrap_or(u64::MAX)
+            .map(|file| file.key)
+            .collect()
     }
 
     /// How many files the replica holds at every level, read around the wrappers: what a restore

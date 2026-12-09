@@ -622,6 +622,9 @@ struct Runner {
     /// The level-0 files pending a level-1 compaction, summed over every tick that began unbooted
     /// (`crate::budget::Spent::boot_inputs`).
     boot_inputs: u64,
+    /// The inputs of a compaction over a file the store damaged, summed over every tick
+    /// maintenance reported `RemoteCorrupt` (`crate::budget::Spent::corrupt_inputs`).
+    corrupt_inputs: u64,
     /// Bucket rollbacks and removals of the newest file: each may cost the
     /// engine a relist once it learns of the loss.
     regressions: u32,
@@ -820,6 +823,7 @@ impl Runner {
             failed_boots: 0,
             restore_files: 0,
             boot_inputs: 0,
+            corrupt_inputs: 0,
             regressions: 0,
             settling: false,
             pacing: false,
@@ -1521,6 +1525,17 @@ impl Runner {
             self.report.seen.push(Seen::Event(event.clone()));
         }
         self.note_event(event);
+        if let Event::Degraded {
+            task: Task::Maintenance,
+            cause: DegradedCause::RemoteCorrupt,
+            ..
+        } = event
+        {
+            // The retry merged the inputs over the damaged file again (docs/decisions/D272.md).
+            let inputs = self.w.remote_inputs_over(&self.w.remote_faults.damaged());
+            self.corrupt_inputs = self.corrupt_inputs.saturating_add(inputs);
+            self.report.reach.add("budget.corrupt_retry_inputs", inputs);
+        }
         self.judge_snapshot(event)?;
         let began = self.latest.map_or(began, |latest| latest.max(began));
         self.latest = Some(began);
@@ -3822,6 +3837,7 @@ impl Runner {
             degraded_retries: self.report.reach.get("event.Degraded"),
             restores: self.restore_files,
             boot_inputs: self.boot_inputs,
+            corrupt_inputs: self.corrupt_inputs,
         };
         crate::budget::check(
             &self.w.remote_recorder.events(),

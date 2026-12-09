@@ -35,7 +35,10 @@
 //!   ([`Spent::restores`]), plus
 //!   [`READS_PER_DEGRADED_RETRY`] per retry of a degraded task (a retry of a persistent
 //!   cause such as a page size change compares the replica's newest file again; the
-//!   doubling wait bounds how often).
+//!   doubling wait bounds how often), plus two per input of a compaction over a file the store
+//!   damaged, at each retry that maintenance reports `RemoteCorrupt` ([`Spent::corrupt_inputs`]:
+//!   a body damaged behind a sound header and tail is found only by a whole read, and the
+//!   compaction that read it runs again at each retry, `docs/decisions/D272.md` and D458).
 //! - Each file needs one commit; a failed or ambiguous commit is retried. So
 //!   replica commits are at most two per distinct key put plus one per
 //!   fault hit and crash, and one per second read that was refused or gave other bytes (a
@@ -86,6 +89,11 @@ pub struct Spent {
     /// began unbooted: the inputs of the level-1 compaction the new process begins, each of whose
     /// trailers it may read once from the replica.
     pub boot_inputs: u64,
+    /// The inputs of a compaction whose inputs hold a file the store damaged (its own record,
+    /// never the engine's), summed over every tick that maintenance reported `RemoteCorrupt`:
+    /// each such retry merges them again, reading each at most twice, until the merge reaches
+    /// the damaged file and refuses it (`docs/decisions/D458.md`).
+    pub corrupt_inputs: u64,
 }
 
 /// Judges the run's replica costs.
@@ -127,7 +135,8 @@ pub fn check(
                 .degraded_retries
                 .saturating_mul(READS_PER_DEGRADED_RETRY),
         )
-        .saturating_add(spent.restores.saturating_mul(READS_PER_RESTORED_FILE));
+        .saturating_add(spent.restores.saturating_mul(READS_PER_RESTORED_FILE))
+        .saturating_add(spent.corrupt_inputs.saturating_mul(2));
     within(Bound::ReadCalls, counts.reads, reads)?;
     let keys = u64::try_from(last.len()).unwrap_or(u64::MAX);
     let commits = keys
@@ -355,6 +364,32 @@ mod tests {
         let every_tick = boots * 10 * 10;
         assert!(check(&events, at(needed + every_tick), spent, &lost, &[]).is_err());
         assert!(needed + every_tick <= needed - boots * 10 + (boots + 1) * 100);
+    }
+
+    /// Maintenance degraded `RemoteCorrupt` forty times on a compaction of seven inputs, one of
+    /// them damaged by the store: each retry reads the seven again. Reads within two per input a
+    /// retry pass; one more fails, and the same reads with nothing damaged fail too.
+    #[test]
+    fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
+        let retries = 40;
+        let spent = Spent {
+            degraded_retries: retries,
+            corrupt_inputs: retries * 7,
+            ..Spent::default()
+        };
+        let allowed = READS_PER_BOOT + retries * (READS_PER_DEGRADED_RETRY + 7 * 2);
+        let lost = BTreeSet::new();
+        let at = |reads| RecorderCounts {
+            reads,
+            ..RecorderCounts::default()
+        };
+        assert_eq!(check(&[], at(allowed), spent, &lost, &[]), Ok(()));
+        assert!(check(&[], at(allowed + 1), spent, &lost, &[]).is_err());
+        let undamaged = Spent {
+            corrupt_inputs: 0,
+            ..spent
+        };
+        assert!(check(&[], at(allowed), undamaged, &lost, &[]).is_err());
     }
 
     /// A second read the store was refused, or that gave other bytes, fails the commit that asked

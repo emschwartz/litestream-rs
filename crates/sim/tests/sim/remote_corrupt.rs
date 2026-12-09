@@ -320,3 +320,83 @@ fn a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain() {
     }
     assert!(short > 0, "the store left no short object in any run");
 }
+
+/// A level-0 file the store kept damaged behind a sound header and tail, below six later ones:
+/// the boot's read-back passes it (`docs/decisions/D272.md`) and every retry of the level-1
+/// compaction reads all seven inputs again before maintenance reports `RemoteCorrupt` once
+/// more. The read budget allowed each retry two reads, as if it read one header and one
+/// file, and failed the run (fresh simulator seed 0x4fdc8f597c7fa0e6: 104 retries over about
+/// 124 inputs each). A retry is charged the inputs of the compaction over the damaged file.
+#[test]
+fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
+    let ops = [
+        Op::SecondWriter { ticks: 4 },
+        Op::CommitInTick { pages: 0 },
+        Op::SecondWriter { ticks: 2 },
+        Op::CommitInTick { pages: 0 },
+        Op::SecondWriter { ticks: 4 },
+        Op::SecondWriter { ticks: 2 },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::CorruptPublish,
+        },
+        Op::Hold {
+            hold: Hold::ReadersHeld,
+            ticks: 4,
+        },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::TruncateAtFrame(0)),
+            ticks: 185,
+        },
+    ];
+    let opts = Opts {
+        overlap: true,
+        latency_tail: true,
+        after_restart: AfterRestart::Busy,
+        truncate_pages: std::num::NonZeroU32::new(2),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(
+                vec![2943, 14715, 73575],
+                220_725,
+                339_802,
+                Some(25751),
+                1638,
+            )
+            .expect("a ladder"),
+        ),
+        record: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x4fdc_8f59_7c7f_a0e6), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    // What the charge rests on: the store's own record of the damaged object, and the engine
+    // reporting it again and again.
+    assert!(
+        !report.remote_damaged.is_empty(),
+        "the store damaged nothing"
+    );
+    let retries = report
+        .seen
+        .iter()
+        .filter(|seen| {
+            matches!(
+                seen,
+                Seen::Event(Event::Degraded {
+                    task: Task::Maintenance,
+                    cause: DegradedCause::RemoteCorrupt,
+                    ..
+                })
+            )
+        })
+        .count();
+    assert!(retries >= 50, "maintenance retried {retries} times");
+    assert!(
+        report.reach.get("budget.corrupt_retry_inputs") >= 7 * 50,
+        "{:?}",
+        report.reach
+    );
+}
