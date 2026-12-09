@@ -569,7 +569,11 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
         ));
     }
     if !permanent.is_empty() {
-        out.push(format!("permanent: vec!{permanent:?}"));
+        let conditions: Vec<String> = permanent
+            .iter()
+            .map(|condition| format!("lsr_sim::run::Condition::{condition:?}"))
+            .collect();
+        out.push(format!("permanent: vec![{}]", conditions.join(", ")));
     }
     if *restore_polls != 0 {
         out.push(format!("restore_polls: {restore_polls}"));

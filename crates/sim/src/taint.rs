@@ -57,6 +57,7 @@ pub struct Taint {
     unsignalled: Cell<u64>,
     clean: Cell<u64>,
     corrupt: Cell<u64>,
+    corrupt_judged: Cell<u64>,
 }
 
 /// The tainted range as the judges see it at one check.
@@ -144,6 +145,12 @@ impl Taint {
         bump(&self.corrupt);
     }
 
+    /// Counts a degraded `RemoteCorrupt` of maintenance's whose merge named an input, judged
+    /// for that excuse whatever the verdict (`docs/decisions/D459.md`).
+    pub fn corrupt_judged(&self) {
+        bump(&self.corrupt_judged);
+    }
+
     /// Counts `verdict` for a restore inside `span`.
     pub fn judge(&self, span: Span, verdict: Verdict) {
         match verdict {
@@ -165,6 +172,10 @@ impl Taint {
         );
         reach.add("second_writer.clean_judged", self.clean.get());
         reach.add("second_writer.remote_corrupt_excused", self.corrupt.get());
+        reach.add(
+            "second_writer.remote_corrupt_judged",
+            self.corrupt_judged.get(),
+        );
     }
 }
 

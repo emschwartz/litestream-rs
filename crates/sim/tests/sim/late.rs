@@ -355,6 +355,7 @@ fn the_same_history_without_the_outside_delete_uses_no_excuse() {
         0
     );
     assert_eq!(report.reach.get("check.write_once.excused"), 0);
+    assert_eq!(report.reach.get("history.excused.outside_staged_delete"), 0);
 }
 
 /// A deletion with nothing in flight excuses nothing: only the key whose put was sent before
@@ -377,6 +378,80 @@ fn an_early_outside_delete_with_nothing_in_flight_excuses_nothing_later() {
     // The deletion-site guard: the early deletion had no put in doubt, so it recorded no key.
     assert_eq!(report.reach.get("outside_delete.nothing_in_flight"), 1);
     assert_eq!(report.reach.get("outside_delete.in_doubt"), 0);
+}
+
+/// The accepted limit of an outside staged delete (docs/decisions/D435.md), seen by the history
+/// judge: the first process sends `3-3`, its answer is lost and the put is still on its way, the
+/// drain is cut, the app shrinks the database, and an outside hand deletes the newest staged file.
+/// The next process stages other pages under `3-3` and puts them, and then the old put lands
+/// over them: the replica's `Latest` goes back from the shrunk state to the one before. No report
+/// of the engine's can follow it (nothing it can see shows the id was sent), so the run excuses
+/// that `Latest` once, for the key sent with two contents. The judge failed it before (fresh seed
+/// 0x4e5a2fec9914122f, shrunk; docs/decisions/D460.md).
+#[test]
+fn a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back() {
+    let ops = [
+        Op::Vacuum { page_size: None },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Shrink { pages: 0 },
+        Op::OtherProcessReader { begin: true },
+        Op::LandLate(0),
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::OtherProcessReader { begin: true },
+        Op::Shrink { pages: 0 },
+        Op::Spill,
+        Op::LandLate(0),
+        Op::CommitInTick { pages: 0 },
+        Op::Commit {
+            pages: 0,
+            grow: false,
+        },
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::EnvFault(lsr_sim::EnvFault::WipeStaging),
+        Op::Verify,
+        Op::Shutdown,
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Read,
+            ahead: 0,
+            shape: FaultShape::FlipByteOnRead { at: 1442 },
+        },
+        Op::Shrink { pages: 1 },
+        Op::Verify,
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::FlipNewestByte),
+        Op::Restore,
+        Op::Spill,
+        Op::Meta(MetaOp::DeleteAll),
+        Op::LandLate(0),
+    ];
+    let opts = Opts {
+        drawn: true,
+        lying_wal_sync: true,
+        error_domain: true,
+        remote_s3: true,
+        no_create_only: true,
+        latency_tail: true,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(
+                vec![3415, 17075, 51225],
+                153_675,
+                199_538,
+                Some(9885),
+                3951,
+            )
+            .expect("a ladder"),
+        ),
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4e5a_2fec_9914_122f), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
+    assert!(report.reach.get("http_fault.landed_late") >= 1);
+    assert_eq!(report.reach.get("history.excused.outside_staged_delete"), 1);
+    assert_eq!(report.reach.get("history.judged.outside_staged_delete"), 1);
 }
 
 /// The first process stages the bridge `1-2` and its cap `3-3`, uploads the bridge, and the

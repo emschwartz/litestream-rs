@@ -248,7 +248,7 @@ fn shape(shape: &FaultShape) -> Result<String, Unprintable> {
     })
 }
 
-/// The two store errors the generator draws; any other is refused.
+/// The store errors the generator draws; any other is refused.
 fn store_error(err: &StoreError) -> Result<String, Unprintable> {
     match err {
         StoreError::Transient { op, kind } => Ok(format!(
@@ -270,6 +270,12 @@ fn store_error(err: &StoreError) -> Result<String, Unprintable> {
             "StoreError::Refused {{ op: {}, status: {status} }}",
             store_op(*op)
         )),
+        // The one key the generator names (`domain::placeholder_error`); any other is refused.
+        StoreError::ScratchExhausted { key }
+            if *key == lsr_core::FileKey::snapshot(lsr_ltx::Txid::MIN) =>
+        {
+            Ok("StoreError::ScratchExhausted { key: lsr_core::FileKey::snapshot(lsr_ltx::Txid::MIN) }".to_owned())
+        }
         StoreError::NotFound { .. }
         | StoreError::AlreadyExists { .. }
         | StoreError::ScratchExhausted { .. }

@@ -1,0 +1,9 @@
+# A late put lands an older content over a key sent twice after an outside staged delete, and the
+# history judge excuses the next Latest going back. Scoped to the landed content's node; this
+# plant lets it pass any node, so retention losing newer files (Latest back to node 4 when the
+# excuse names node 5) would pass (docs/decisions/D460.md).
+name = "judge-excuses-latest-back-to-any-node"
+fix = "plant"
+package = "lsr-history"
+test_bin = "history"
+tests = ["judge::an_excuse_to_one_content_passes_that_content_alone"]
