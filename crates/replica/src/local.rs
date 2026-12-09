@@ -55,8 +55,8 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use lsr_core::DatabaseSink;
@@ -345,6 +345,34 @@ pub struct FileSink {
     integrity: IntegrityCheck,
     existing: Existing,
     published: bool,
+    /// Consecutive pages not yet written; see [RUN_BYTES].
+    run: Run,
+}
+
+/// The most bytes of consecutive pages [FileSink] holds before one positioned write: 1 MiB, 256
+/// pages of 4 KiB, which cuts a restore's page writes by that factor. The piece size the stores read in is
+/// the same; a larger run saves under 1% more syscalls and holds more memory.
+const RUN_BYTES: usize = 1 << 20;
+
+/// Pages that follow one another in the file, waiting for one write.
+#[derive(Debug, Default)]
+struct Run {
+    /// Where the first byte goes.
+    start: u64,
+    /// The bytes, never more than [RUN_BYTES]; allocated at the first page.
+    bytes: Vec<u8>,
+    /// Positioned writes made, for the tests that count them.
+    #[cfg(test)]
+    writes: usize,
+}
+
+impl Run {
+    /// Whether a page at `offset` of `len` bytes extends the run without passing [RUN_BYTES].
+    fn continued_by(&self, offset: u64, len: usize) -> bool {
+        let held = u64::try_from(self.bytes.len()).unwrap_or(u64::MAX);
+        offset == self.start.saturating_add(held)
+            && self.bytes.len().saturating_add(len) <= RUN_BYTES
+    }
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
@@ -556,6 +584,7 @@ impl FileSink {
             integrity: IntegrityCheck::Off,
             existing,
             published: false,
+            run: Run::default(),
         })
     }
 
@@ -573,8 +602,27 @@ impl FileSink {
     }
 }
 
+impl FileSink {
+    /// Writes the held run at its place. A failure keeps the run, so the same error comes back
+    /// from every later step that needs the file (the sync, the publish) and none can pass
+    /// over pages that never landed; only [DatabaseSink::reset] drops it.
+    fn write_run(&mut self) -> io::Result<()> {
+        if self.run.bytes.is_empty() {
+            return Ok(());
+        }
+        self.file.write_all_at(&self.run.bytes, self.run.start)?;
+        #[cfg(test)]
+        {
+            self.run.writes = self.run.writes.saturating_add(1);
+        }
+        self.run.bytes.clear();
+        Ok(())
+    }
+}
+
 impl ReplaceFs for FileSink {
     fn sync_scratch(&mut self) -> io::Result<()> {
+        self.write_run()?;
         self.file.sync_all()
     }
 
@@ -607,6 +655,7 @@ impl ReplaceFs for FileSink {
 
 impl PublishFs for FileSink {
     fn sync_scratch(&mut self) -> io::Result<()> {
+        self.write_run()?;
         self.file.sync_all()
     }
 
@@ -637,19 +686,35 @@ fn sync_dir(target: &Path) -> io::Result<()> {
 
 impl DatabaseSink for FileSink {
     fn write_page(&mut self, page: PageRef<'_>) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(page.offset()))?;
-        self.file.write_all(page.data())
+        if !self.run.continued_by(page.offset(), page.data().len()) {
+            self.write_run()?;
+            self.run.start = page.offset();
+            if self.run.bytes.capacity() == 0 {
+                self.run.bytes.reserve_exact(RUN_BYTES);
+            }
+        }
+        self.run.bytes.extend_from_slice(page.data());
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.write_run()
     }
 
     fn truncate(&mut self, pages: DbPages, page_size: PageSize) -> io::Result<()> {
+        self.write_run()?;
         self.file.set_len(pages.bytes(page_size))
     }
 
     fn reset(&mut self) -> io::Result<()> {
+        // What is held is dropped unwritten: the file is about to be empty. This also
+        // clears a run whose write failed, which a restart must not carry.
+        self.run.bytes.clear();
         self.file.set_len(0)
     }
 
     fn checksum(&mut self, pages: DbPages, page_size: PageSize) -> io::Result<DbChecksum> {
+        self.write_run()?;
         self.file.seek(SeekFrom::Start(0))?;
         let mut page = vec![0_u8; page_size.bytes()];
         let mut total = DbChecksum::EMPTY;
@@ -671,6 +736,9 @@ impl DatabaseSink for FileSink {
     /// that failed and whether the target is visible.
     fn publish(mut self) -> Result<(), PublishError> {
         let target = self.target.clone();
+        // The check opens the scratch by name: it must see every page.
+        self.write_run()
+            .map_err(|source| PublishError::at(&target, PublishStep::Check, source))?;
         integrity::check(&self.scratch, self.integrity).map_err(|err| match err {
             integrity::CheckError::Refused(failure) => PublishError::Integrity(failure),
             integrity::CheckError::Failed(source) => {

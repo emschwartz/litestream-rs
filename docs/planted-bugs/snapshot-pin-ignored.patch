@@ -1,9 +1,9 @@
 diff --git a/crates/core/src/sync.rs b/crates/core/src/sync.rs
-index 576f7f7f8..e3fe8a782 100644
+index 5a468d5ce..90f960fd1 100644
 --- a/crates/core/src/sync.rs
 +++ b/crates/core/src/sync.rs
-@@ -648,7 +648,7 @@ impl Filling {
-                         .map_err(|err| page_fault(wal, err))?,
+@@ -760,7 +760,7 @@ impl Filling {
+                         .map_err(|err| page_fault(run.wal(), err))?,
                      PageFrom::Db(pgno) => {
                          db.read_page(pgno, &mut buf).map_err(Fault::from_source)?;
 -                        let checked = if pinned {
@@ -11,3 +11,4 @@ index 576f7f7f8..e3fe8a782 100644
                              pages.check_pinned(pgno, &buf)
                          } else {
                              pages.check(pgno, &buf)
+Updated 1 path from the index

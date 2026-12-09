@@ -133,10 +133,11 @@ fn the_wal_stays_near_the_passive_minimum_through_the_tail() {
 /// killed (`kill_after_fault`), so the first refused write of the new process is in the tail.
 #[test]
 fn the_tail_judges_commits_on_a_store_without_conditional_writes() {
+    // The third staged write: a first start stages its bridge and its cap first.
     let ops = [Op::StoreFault {
         target: Target::Staging,
         op: StoreOp::Upload,
-        ahead: 1,
+        ahead: 2,
         shape: FaultShape::ChecksumMismatch,
     }];
     let opts = Opts {
@@ -194,4 +195,100 @@ fn a_boot_over_a_snapshot_at_the_tip_reads_only_its_ends() {
     if let Err(failure) = run_ops(Seed::new(1), &[Op::Settle], &opts) {
         panic!("{failure}");
     }
+}
+
+/// The healthy tail's first commit begins while the upload task still serves a 32 s retry wait
+/// it announced in the final drain (a store refusal dealt by the history, after four other
+/// failures in a row). The commit cannot go up before that wait ends, so its window opens there,
+/// as it does after a fault inside the tail. The judge counted from the commit and failed the
+/// run (fresh seed 0x4e5a2fec99141395, shrunk; docs/decisions/D461.md).
+#[test]
+fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
+    let ops = [
+        Op::Hold {
+            hold: lsr_sim::Hold::SecondWriter,
+            ticks: 20,
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Read,
+            ahead: 3,
+            shape: FaultShape::Error(lsr_core::StoreError::Transient {
+                op: StoreOp::Read,
+                kind: std::io::ErrorKind::QuotaExceeded,
+            }),
+        },
+        Op::StagingDamage(lsr_sim::generate::MetaOp::FlipNewestByte),
+        Op::Meta(lsr_sim::generate::MetaOp::DeleteAll),
+        Op::Hold {
+            hold: lsr_sim::Hold::StoreDown(StoreOp::Read),
+            ticks: 73,
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Read,
+            ahead: 1,
+            shape: FaultShape::Error(lsr_core::StoreError::Transient {
+                op: StoreOp::Read,
+                kind: std::io::ErrorKind::Other,
+            }),
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 1,
+            shape: FaultShape::SizeMismatch,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 1,
+            shape: FaultShape::Error(lsr_core::StoreError::Refused {
+                op: StoreOp::Upload,
+                status: 400,
+            }),
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Read,
+            ahead: 0,
+            shape: FaultShape::Error(lsr_core::StoreError::Transient {
+                op: StoreOp::Read,
+                kind: std::io::ErrorKind::StorageFull,
+            }),
+        },
+        Op::Hold {
+            hold: lsr_sim::Hold::LyingDisk,
+            ticks: 3,
+        },
+        Op::StagingDamage(lsr_sim::generate::MetaOp::StripNewestOrigin),
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Read,
+            ahead: 2,
+            shape: FaultShape::Error(lsr_core::StoreError::Denied {
+                op: StoreOp::Read,
+                why: lsr_core::Denied::Permission,
+            }),
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        overlap: true,
+        error_domain: true,
+        no_create_only: true,
+        truncate_pages: NonZeroU32::new(3),
+        slice_bytes: NonZeroU64::new(1024),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![2713], 5426, 6920, Some(13097), 3330)
+                .expect("a ladder"),
+        ),
+        permanent: vec![lsr_sim::run::Condition::StoreDown],
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4e5a_2fec_9914_1395), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("tail.first_commit_waits_announced"), 1);
+    assert!(report.reach.get("liveness.judged") > 0);
 }

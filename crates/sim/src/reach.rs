@@ -181,8 +181,20 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the healthy tail's process sent an upload a store without conditional writes refused: needs that store and a tail process that had not uploaded before (docs/decisions/D440.md); the scenario `create_only::the_first_refused_upload_of_the_tail_process_is_no_waste` holds it",
     ),
     (
+        "staged.moved_up_over_tick_bound",
+        "a boot moved a local course's files up to level 0 and their bytes passed what one sync may stage in a tick: needs an outage across a restart with more staged than that (docs/decisions/D451.md); the scenario `faults::a_long_course_moves_up_in_one_boot` holds it",
+    ),
+    (
+        "liveness.clean_attempt_create_only_refused",
+        "an attempt with every request answered met its process's first create-only refusal, which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D450.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
+    ),
+    (
         "second_writer.remote_corrupt_excused",
         "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the ids a bridge burned and a shrink between the two writers' files (docs/decisions/D439.md); the scenario `remote_corrupt::a_chain_of_both_writers_files_is_reported_as_remote_corrupt` holds it",
+    ),
+    (
+        "second_writer.remote_corrupt_judged",
+        "maintenance degraded on a merge that named an input, judged for the mixed-chain excuse whatever the verdict (docs/decisions/D459.md); the floor the excused count is held to, in `remote_corrupt`'s scenarios",
     ),
     (
         "liveness.excused_by_taint",
@@ -219,6 +231,18 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "judge.sent_again.outside_staged_delete",
         "a key sent again with other pages after an outside hand deleted the newest staged file whose put was in doubt, the accepted limit of docs/decisions/D435.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
+    ),
+    (
+        "tail.first_commit_waits_announced",
+        "a tail whose first commit begins inside a retry wait the sync or upload task announced before the tail (docs/decisions/D461.md): it needs a fault that fires in the final drain or idle with a long backoff; `liveness::a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail` holds it",
+    ),
+    (
+        "history.judged.outside_staged_delete",
+        "a late put landing over a key sent again after an outside deletion of staging, judged for the excuse of docs/decisions/D460.md whatever the verdict; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it",
+    ),
+    (
+        "history.excused.outside_staged_delete",
+        "a put in doubt that an outside deletion of staging left landing over the other content sent since under its key (docs/decisions/D460.md): it needs the deletion, a reuse and then the landing; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it, and a random run draws it rarely",
     ),
     (
         "judge.sent_again.merged",

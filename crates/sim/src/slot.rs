@@ -47,6 +47,9 @@ pub struct Counts {
     pub staged: u64,
     /// Files moved up to level 0.
     pub moved_up: u64,
+    /// The bytes of the files moved up, each file once: a copy of bytes staged before, which
+    /// stages nothing new.
+    pub moved_up_bytes: u64,
     /// Files deleted from the slot that never moved up.
     pub given_up: u64,
 }
@@ -64,6 +67,7 @@ pub fn as_staged(raw: &[RecorderEvent], from: usize) -> (Vec<RecorderEvent>, Cou
         if index >= from {
             counts.staged = counts.staged.saturating_add(seen.staged);
             counts.moved_up = counts.moved_up.saturating_add(seen.moved_up);
+            counts.moved_up_bytes = counts.moved_up_bytes.saturating_add(seen.moved_up_bytes);
             counts.given_up = counts.given_up.saturating_add(seen.given_up);
         }
     }
@@ -102,11 +106,15 @@ fn fold(
         RecorderEvent::Put {
             key,
             digest,
+            size,
             at,
             high,
             ..
         } if key.level().get() == 0 => match held.get_mut(&span(key)) {
             Some(slot) if slot.digest == *digest => {
+                if !slot.moved {
+                    seen.moved_up_bytes = *size;
+                }
                 slot.moved = true;
                 seen.moved_up = 1;
                 RecorderEvent::Delete {

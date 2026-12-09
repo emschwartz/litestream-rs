@@ -4,8 +4,8 @@
 
 use std::io::ErrorKind;
 
-use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreOp, Task};
-use lsr_sim::generate::{MetaOp, WalOp};
+use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreError, StoreOp, Task};
+use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{
     AfterRestart, ClockLaw, CrashKind, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target,
@@ -234,6 +234,289 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
         report.reach.get("second_writer.remote_corrupt_excused") > 0,
         "the excuse was not counted"
     );
+    // One refusal, judged once and excused once: a second refusal of the same chain, or one the
+    // excuse did not take, shows here.
+    assert_eq!(
+        (
+            report.reach.get("second_writer.remote_corrupt_judged"),
+            report.reach.get("second_writer.remote_corrupt_excused"),
+        ),
+        (1, 1),
+        "{:?}",
+        report.reach
+    );
+}
+
+/// The same mixed chain, named at the engine's own file: the engine stages `1-2` (8 pages) and
+/// `3-3`, the database shrinks to 7 pages, the Go-shaped other writer puts `4-4` and `5-5` of 7
+/// pages at ids the engine took as its own (`docs/decisions/D425.md`), and the engine puts `6-6`
+/// of 8 pages, page 5 alone, over the state it staged. The first snapshot finds page 8 in `1-2`
+/// surviving the shrink in the other writer's `4-4` and names `1-2`, the engine's own. Every
+/// file of the engine's holds the commit it was staged from, so the other writer's files are the
+/// only ones to blame: the judge failed this as a bug before (fresh seed 0x46965a02acf1824c,
+/// shrunk; `docs/decisions/D459.md`).
+/// The mixed chain of `a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt`,
+/// with the database shrunk before the other writer's files (`shrink`) or left at its size.
+fn mixed_chain(shrink: bool) -> Vec<Op> {
+    let mut ops = vec![
+        Op::Shutdown,
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::ScratchExhausted {
+                key: lsr_core::FileKey::snapshot(lsr_ltx::Txid::MIN),
+            }),
+        },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Tick,
+        Op::HttpFault(HttpFault::BodyMismatch(HttpShape::List)),
+        Op::CommitInTick { pages: 2 },
+        Op::CommitInTick { pages: 3 },
+        Op::CommitInTick { pages: 0 },
+        Op::Tick,
+        Op::CommitInTick { pages: 1 },
+        Op::Shrink { pages: 1 },
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::SecondWriter { ticks: 1 },
+        Op::SecondWriter { ticks: 1 },
+        Op::CommitInTick { pages: 0 },
+        Op::CommitInTick { pages: 0 },
+        Op::CommitInTick { pages: 0 },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 1,
+        },
+        Op::WalDamage {
+            op: WalOp::RegrowWithoutCommitMarks(0),
+            ticks: 1,
+        },
+    ];
+    if !shrink {
+        ops.retain(|op| !matches!(op, Op::Shrink { .. }));
+        // Time for the merges into level 1 and the snapshot, while the run judges each tick.
+        ops.push(Op::ClockJump(31_000));
+        ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    }
+    ops
+}
+
+fn mixed_chain_opts() -> Opts {
+    Opts {
+        drawn: true,
+        block_crash_law: true,
+        error_domain: true,
+        staging_fs: true,
+        remote_s3: true,
+        no_create_only: true,
+        clock_law: ClockLaw::EachRead,
+        truncate_pages: std::num::NonZeroU32::new(6),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(
+                vec![3072, 12288, 36864],
+                73728,
+                113_073,
+                Some(22426),
+                2951,
+            )
+            .expect("a ladder"),
+        ),
+        permanent: vec![Condition::DeletesDenied, Condition::ReadersHeld],
+        restore_polls: 3,
+        record: true,
+        ..Opts::default()
+    }
+}
+
+#[test]
+fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
+    let report = match run_ops(
+        Seed::new(0x4696_5a02_acf1_824c),
+        &mixed_chain(true),
+        &mixed_chain_opts(),
+    ) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        report.seen.iter().any(|seen| matches!(
+            seen,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            })
+        )),
+        "maintenance did not report the mixed chain"
+    );
+    // What the excuse rests on: the other writer's files stand above the named key, and the
+    // store damaged nothing.
+    assert!(
+        report.remote_damaged.is_empty(),
+        "the store damaged an object"
+    );
+    assert!(
+        report.reach.get("second_writer.remote_corrupt_excused") > 0,
+        "the excuse was not counted"
+    );
+    // One refusal, judged once and excused once: a second refusal of the same chain, or one the
+    // excuse did not take, shows here.
+    assert_eq!(
+        (
+            report.reach.get("second_writer.remote_corrupt_judged"),
+            report.reach.get("second_writer.remote_corrupt_excused"),
+        ),
+        (1, 1),
+        "{:?}",
+        report.reach
+    );
+}
+
+/// The mixed chain with the database never shrunk: the other writer's `4-4` and `5-5` stand
+/// above the engine's files at the same size, so no merge of them can find a page surviving a
+/// shrink. A clean engine merges them. The plant `judge-excuses-a-refusal-the-other-writer-did-not-cause`
+/// makes the merge's shrink check refuse a page at the commit size, naming the engine's `1-2`
+/// while the other writer's files are among the inputs; none of them shrank, so the refusal is
+/// the engine's and the run must fail (`docs/decisions/D459.md`).
+#[test]
+fn a_mixed_chain_with_no_shrink_excuses_no_refusal() {
+    let report = run_ops(
+        Seed::new(0x4696_5a02_acf1_824c),
+        &mixed_chain(false),
+        &Opts {
+            permanent: Vec::new(),
+            ..mixed_chain_opts()
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    // The other writer's files stood and the snapshot merged them; nothing was refused.
+    assert_eq!(
+        report.reach.get("second_writer.put"),
+        2,
+        "{:?}",
+        report.reach
+    );
+    assert!(report.reach.get("put.level.9") > 0, "{:?}", report.reach);
+    assert_eq!(
+        report.reach.get("second_writer.remote_corrupt_judged"),
+        0,
+        "{:?}",
+        report.reach
+    );
+}
+
+/// The shrunk mixed chain cut after the other writer's files: the engine staged `1-2` at 8
+/// pages, the database shrank to 7, and the other writer's `4-4` and `5-5` hold 7 pages; no
+/// later file grows the database back. A merge skips page 8 of `1-2` as above the output's
+/// commit, so a clean engine refuses nothing. The plant
+/// `judge-excuses-a-surviving-page-the-database-never-regrew-to` checks the shrink before that
+/// bound and refuses `1-2`; the other writer did shrink below its top page, but nothing grew back
+/// past it, so the refusal is the engine's and the run must fail (`docs/decisions/D459.md`).
+#[test]
+fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
+    let mut ops = mixed_chain(true);
+    let last_other = ops
+        .iter()
+        .rposition(|op| matches!(op, Op::SecondWriter { .. }))
+        .expect("the other writer's ops");
+    ops.truncate(last_other + 1);
+    ops.push(Op::ClockJump(31_000));
+    ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    let report = run_ops(
+        Seed::new(0x4696_5a02_acf1_824c),
+        &ops,
+        &Opts {
+            permanent: Vec::new(),
+            ..mixed_chain_opts()
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    // The other writer's files stood, the snapshot merged the chain, and nothing was refused.
+    assert_eq!(
+        report.reach.get("second_writer.put"),
+        2,
+        "{:?}",
+        report.reach
+    );
+    assert!(report.reach.get("put.level.9") > 0, "{:?}", report.reach);
+    assert_eq!(
+        report.reach.get("second_writer.remote_corrupt_judged"),
+        0,
+        "{:?}",
+        report.reach
+    );
+}
+
+/// The shrunk mixed chain with the engine's `6-6` holding page 8 at commit 8: the engine
+/// stages `1-2` at 8 pages and `6-6` over page 8 again before the database shrinks to 7, and
+/// the other writer's `4-4` and `5-5` hold 7 pages between them. A merge takes the newest copy
+/// of page 8, `6-6`'s, which no later shrink is below, so a clean engine refuses nothing. The plant
+/// `judge-excuses-a-merge-that-took-an-older-copy` lets the oldest copy win, finds `1-2`'s page 8
+/// below the other writer's shrink, and refuses `1-2`; every other condition of the excuse holds,
+/// but a newer copy of the page stands above the shrink, so the run must fail
+/// (`docs/decisions/D459.md`).
+#[test]
+fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
+    let mut ops = mixed_chain(true);
+    let shrink = ops
+        .iter()
+        .position(|op| matches!(op, Op::Shrink { .. }))
+        .expect("the shrink");
+    // The commit before the shrink writes 8 random pages: with this seed, page 8 among them.
+    if let Some(op) = shrink.checked_sub(1).and_then(|at| ops.get_mut(at)) {
+        *op = Op::CommitInTick { pages: 8 };
+    }
+    let report = run_ops(Seed::new(0x4696_5a02_acf1_824c), &ops, &mixed_chain_opts())
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(
+        report.reach.get("second_writer.put"),
+        2,
+        "{:?}",
+        report.reach
+    );
+    assert_eq!(
+        report.reach.get("second_writer.remote_corrupt_judged"),
+        0,
+        "{:?}",
+        report.reach
+    );
+}
+
+/// The engine's own level-1 files, merged into level 2: a refusal there names a file the
+/// engine wrote, never the other writer's, and the excuse of `docs/decisions/D439.md` is for
+/// level 0 alone (`docs/decisions/D459.md`). A clean engine merges them and degrades nothing; the
+/// plant `judge-excuses-a-refused-level-one-merge` writes level-1 file `5-5` one page short, the
+/// merge into level 2 refuses it, and the run must fail. Only the degraded judge runs, so the
+/// failure is that judge's and not a restore's.
+#[test]
+fn a_refused_merge_of_the_engines_level_one_files_is_judged_in_full() {
+    let mut ops = vec![
+        Op::Commit {
+            pages: 1,
+            grow: true,
+        },
+        Op::Settle,
+        Op::ClockJump(31_000),
+    ];
+    ops.extend(vec![Op::Tick; 6]);
+    ops.extend([
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Settle,
+    ]);
+    let opts = Opts {
+        record: true,
+        judges: lsr_sim::run::Judges {
+            oracle: false,
+            history: false,
+        },
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(7), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    // The merges into level 2 ran: the plant's short file is among their inputs.
+    assert!(report.reach.get("put.level.2") > 0, "{:?}", report.reach);
 }
 
 /// The store keeps 1 byte less than it was sent of the newest level-0 file, and then `lost` says

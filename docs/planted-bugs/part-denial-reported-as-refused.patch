@@ -1,0 +1,16 @@
+diff --git a/crates/store-s3/src/multipart.rs b/crates/store-s3/src/multipart.rs
+index d1c1584fc..790948d08 100644
+--- a/crates/store-s3/src/multipart.rs
++++ b/crates/store-s3/src/multipart.rs
+@@ -104,7 +104,10 @@ pub(crate) fn judge_part(
+     number: PartNumber,
+     response: &HttpResponse,
+ ) -> Result<String, StoreError> {
+-    classify(StoreOp::Upload, Some(key), Some(number), response)?;
++    classify(StoreOp::Upload, Some(key), Some(number), response).map_err(|err| match err {
++        StoreError::Denied { op, .. } => StoreError::Refused { op, status: 403 },
++        other => other,
++    })?;
+     response
+         .header("etag")
+         .map(str::to_owned)
