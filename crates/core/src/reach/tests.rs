@@ -88,10 +88,21 @@ enum Answer {
 /// Which read of a refused put's step reads the replica torn on two reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TakenRead {
-    /// The read-back of the refused key: the staged copy is put over it.
-    ReadBack,
+    /// The read-back of the refused key: the staged copy is put over it, with this answer.
+    ReadBack(Replaced),
     /// The relist after it, at the listing's newest tail.
     Relist,
+}
+
+/// The answer to a put of the staged copy over a refused key's torn object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Replaced {
+    /// Committed, and the answer read.
+    Ok,
+    /// The answer lost, and the put never lands (a replace that lands late is not modelled).
+    Lost,
+    /// The answer lost; the put landed.
+    LostLanded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -520,18 +531,22 @@ impl World {
                 let held = self.replica.get(&key).copied();
                 (held.is_some_and(|held| held != content)).then_some(())?;
                 match read {
-                    TakenRead::ReadBack => {
+                    TakenRead::ReadBack(Replaced::Ok) => {
                         self.replica.insert(key, content);
                         self.engine().reach.answered(UploadState::At(txid(key.1)));
                         self.spend(key);
                         Ok(())
                     }
-                    TakenRead::Relist => {
-                        let engine = self.engine();
-                        let bound = num(engine.reach.own_through(txid(engine.pos)));
-                        let vouched = num(engine.reach.vouched());
-                        self.listed(list_first, bound, vouched, true)
+                    TakenRead::ReadBack(Replaced::LostLanded) => {
+                        self.replica.insert(key, content);
+                        self.engine().reach.answered(list_first);
+                        Ok(())
                     }
+                    TakenRead::ReadBack(Replaced::Lost) => {
+                        self.engine().reach.answered(list_first);
+                        Ok(())
+                    }
+                    TakenRead::Relist => self.relist(key, list_first, true),
                 }
             }
             Answer::Lost => {
@@ -558,15 +573,32 @@ impl World {
                     self.spend(key);
                     confirmed
                 }
-                // `upload::taken`: relisted as the uploader's own listing is.
-                Some(_) => {
-                    let engine = self.engine();
-                    let bound = num(engine.reach.own_through(txid(engine.pos)));
-                    let vouched = num(engine.reach.vouched());
-                    self.listed(list_first, bound, vouched, false)
-                }
+                Some(_) => self.relist(key, list_first, false),
             },
         })
+    }
+
+    /// `upload::taken`'s relist after a put of `key` was refused as taken, judged as the
+    /// uploader's own listing is. One that confirms less than `key` without a divergence hides
+    /// the file the bucket refused for: a regression, and a listing first again. A failed one
+    /// leaves a listing first too.
+    fn relist(&mut self, key: Key, list_first: UploadState, torn: bool) -> Result<(), Law> {
+        let engine = self.engine();
+        let bound = num(engine.reach.own_through(txid(engine.pos)));
+        let vouched = num(engine.reach.vouched());
+        match self.list(list_first, bound, vouched, torn) {
+            Listing::At(listed) if num(listed.confirmed()) < key.1 => {
+                self.engine().reach.answered(list_first);
+                Ok(())
+            }
+            Listing::At(listed) => self.confirm(listed),
+            Listing::Diverged(tail) => self.diverged(tail),
+            Listing::Foreign(key) => self.foreign(key),
+            Listing::Corrupt => {
+                self.engine().reach.answered(list_first);
+                Ok(())
+            }
+        }
     }
 
     /// The uploader's listing, when it lists before writing.
@@ -728,7 +760,9 @@ impl World {
             Event::Send(Answer::Lost),
             Event::Send(Answer::LostLanded),
             Event::Send(Answer::Refused),
-            Event::Send(Answer::Taken(TakenRead::ReadBack)),
+            Event::Send(Answer::Taken(TakenRead::ReadBack(Replaced::Ok))),
+            Event::Send(Answer::Taken(TakenRead::ReadBack(Replaced::Lost))),
+            Event::Send(Answer::Taken(TakenRead::ReadBack(Replaced::LostLanded))),
             Event::Send(Answer::Taken(TakenRead::Relist)),
             Event::List { torn: false },
             Event::List { torn: true },
