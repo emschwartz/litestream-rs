@@ -12,10 +12,12 @@
 //!
 //! [`lsr_binary`] builds `lsr` with cargo before a test runs it: a test of one crate cannot
 //! name another crate's binary, and building every time keeps a stale binary out of the run
-//! (cargo returns at once when nothing changed).
+//! (cargo returns at once when nothing changed). It returns a hard link to the build
+//! (`pin`), so a rebuild while a test runs never changes or removes the binary under it.
 
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -112,10 +114,39 @@ pub fn lsr_binary() -> Result<PathBuf, CompatError> {
     }
     let path = lsr_path();
     if path.is_file() {
-        Ok(path)
+        pin(&path)
     } else {
         Err(CompatError::MissingBinary { path })
     }
+}
+
+/// A path to the build now at `built` that no later build changes: a hard link to it in
+/// `lsr-pinned/` beside it, named by its inode, so every test of one build shares one.
+///
+/// Cargo replaces `target/debug/lsr` with a new file on every build, removing the old one
+/// first. A test that ran it by that path for minutes while another process built again (an
+/// edit in the same worktree, another test's `lsr_binary`) found it missing at a spawn, or ran
+/// a different build halfway through a differential. The link keeps this build's file whole
+/// whatever cargo does to the original. Each build a compat test ran stays here (24 MB for a
+/// debug build) until `cargo clean`.
+///
+/// # Errors
+/// [`CompatError::Io`] when the directory or the link cannot be made.
+fn pin(built: &Path) -> Result<PathBuf, CompatError> {
+    let dir = built.with_file_name("lsr-pinned");
+    fs::create_dir_all(&dir).map_err(CompatError::io(&dir))?;
+    // Link under a name of this process's first, then read the inode from that link: the
+    // original may be replaced between any two calls, and the link is what holds the file.
+    let fresh = dir.join(format!("new-{}", std::process::id()));
+    drop(fs::remove_file(&fresh));
+    fs::hard_link(built, &fresh).map_err(CompatError::io(&fresh))?;
+    let inode = fs::metadata(&fresh).map_err(CompatError::io(&fresh))?.ino();
+    let pinned = dir.join(format!("lsr-{inode}"));
+    // A link of that name already holds this very file, since it keeps the inode alive: the
+    // rename then leaves both names, and the fresh one goes.
+    fs::rename(&fresh, &pinned).map_err(CompatError::io(&pinned))?;
+    drop(fs::remove_file(&fresh));
+    Ok(pinned)
 }
 
 /// Starts `command` with its output in `log`, never with the machine's own `AWS_*` or
@@ -335,6 +366,29 @@ impl Drop for Replicator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build replaced after it was pinned, as cargo replaces `target/debug/lsr`, leaves the
+    /// pinned path whole and unchanged; the new build pins to another path, and pinning one
+    /// build twice gives one path.
+    #[test]
+    fn a_pinned_build_outlives_the_next_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let built = dir.path().join("lsr");
+        fs::write(&built, b"first build").unwrap();
+        let first = pin(&built).unwrap();
+        assert_eq!(pin(&built).unwrap(), first, "one build, one pinned path");
+        fs::remove_file(&built).unwrap();
+        fs::write(&built, b"second build").unwrap();
+        assert_eq!(fs::read(&first).unwrap(), b"first build");
+        let second = pin(&built).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(fs::read(&second).unwrap(), b"second build");
+        let names: Vec<_> = fs::read_dir(dir.path().join("lsr-pinned"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "no link left behind: {names:?}");
+    }
 
     /// A timeout gains the process's last log lines, enough to tell a stall from a slow
     /// machine; any other error is left as it was.
