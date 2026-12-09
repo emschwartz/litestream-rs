@@ -1924,6 +1924,8 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
 /// A create-only commit the store refused as `CreateOnlyUnsupported` (`docs/decisions.md` D79).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateOnlyRefusal {
+    /// The file the refused commit named.
+    pub key: FileKey,
     /// The id the upload held among open ones ([`Recorder::open_written`]).
     pub open: u64,
     /// Where the upload began among begun uploads and boot sweeps.
@@ -2318,6 +2320,7 @@ impl<S: ObjectStore> TapUpload<S> {
                 s.counts.create_only_refused = s.counts.create_only_refused.saturating_add(1);
                 let answered_seq = s.seq;
                 s.create_only_refusals.push(CreateOnlyRefusal {
+                    key,
                     open: open_id,
                     begun_seq,
                     answered_seq,
