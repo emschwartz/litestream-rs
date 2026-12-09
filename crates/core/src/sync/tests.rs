@@ -833,6 +833,39 @@ fn a_bridge_or_cap_with_nothing_new_changes_nothing_over_a_cold_page_table() {
     }
 }
 
+/// A frame that rewrites the page its position ended on byte for byte (as the engine's own
+/// frame after a checkpoint rewrites page 1) changes nothing, over a page checksum table a boot
+/// or a snapshot left cold, in an incremental step and in a bridge. A frame with other bytes,
+/// or of another page the table does not hold, may change the database.
+#[test]
+fn a_frame_rewriting_the_page_its_position_ended_on_changes_nothing_over_a_cold_page_table() {
+    let staged = |bridge: bool, page: u32, fill: u8| {
+        let mut rig = Rig::new();
+        commit(&rig.wal, &[1, 2], 2);
+        let position = position_of(rig.snapshot(1000));
+        rig.pages.clear();
+        rig.wal
+            .append_tx(&[(pg(page), vec![fill; PS.bytes()])], nz(2));
+        let step = if bridge {
+            Step::Bridge(position)
+        } else {
+            Step::Incremental(position)
+        };
+        match rig.step(step, &capped(1), 2000).unwrap() {
+            Synced::Wrote { txs, changes, .. } => {
+                assert_eq!(txs, 1);
+                changes
+            }
+            other @ (Synced::Idle(_) | Synced::IndexReset) => panic!("{other:?}"),
+        }
+    };
+    for bridge in [false, true] {
+        assert!(!staged(bridge, 2, 2), "bridge {bridge}: the same bytes");
+        assert!(staged(bridge, 2, 9), "bridge {bridge}: other bytes");
+        assert!(staged(bridge, 1, 1), "bridge {bridge}: another page");
+    }
+}
+
 #[test]
 fn a_cap_stops_on_the_first_commit_that_reaches_it() {
     let txs: [(&[u32], u32); 4] = [(&[2], 2), (&[3, 4, 5], 5), (&[1], 5), (&[2, 3], 5)];
