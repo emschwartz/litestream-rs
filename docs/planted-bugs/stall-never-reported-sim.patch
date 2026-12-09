@@ -1,13 +1,13 @@
-diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
-index ad9b013a1..a13ad2dab 100644
---- a/crates/core/src/fault.rs
-+++ b/crates/core/src/fault.rs
-@@ -533,7 +533,7 @@ pub enum DegradedCause {
- /// How many failures in a row of a retried fault, on one task, make the task degraded
- /// ([`DegradedCause::Stalled`]). With the doubling wait from Go's one-second interval the
- /// eighth failure comes about two minutes after the first.
--pub const STALLED_AFTER: NonZeroU32 = match NonZeroU32::new(8) {
-+pub const STALLED_AFTER: NonZeroU32 = match NonZeroU32::new(8000) {
-     Some(n) => n,
-     None => NonZeroU32::MIN,
- };
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index a2729ef33..b6399d549 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1173,7 +1173,7 @@ impl Actor {
+             return None;
+         };
+         let failures = self.kept.tasks.get(task).failures();
+-        (failures >= STALLED_AFTER.get().saturating_sub(1))
++        (failures >= u32::MAX)
+             .then(|| Stall::of(fault))
+             .flatten()
+     }
