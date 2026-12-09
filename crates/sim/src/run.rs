@@ -1270,6 +1270,7 @@ impl Runner {
         self.staging_moved()?;
         let fired0 = (self.remote_fired(), fired(&self.w.staging_faults));
         let taken0 = self.w.sqlite.taken_injections().len();
+        let task_faults0 = self.task_faults();
         self.denials_baseline();
         drop(self.w.remote_recorder.take_listed());
         let ended = self.run_one(plan);
@@ -1375,12 +1376,15 @@ impl Runner {
             read_faults0,
             (booting, staging_fired),
         )?;
-        // A wait announced in a tick no fault fired in is the engine's own doing, never a fault's:
-        // it excuses nothing (docs/decisions/D461.md).
+        // A task's wait is kept only when a request of that task failed in the tick, as the fault
+        // layers logged it: a wait with no failure of its own behind it is the engine's doing and
+        // excuses nothing (docs/decisions/D461.md).
         let announcing = std::mem::take(&mut self.announcing);
-        if replica_fired || staging_fired || self.w.sqlite.taken_injections().len() > taken0 {
-            self.announced.keep(announcing);
-        }
+        let ((sync0, upload0), (sync, upload)) = (task_faults0, self.task_faults());
+        self.announced.keep(Announced {
+            sync: announcing.sync.filter(|_| sync > sync0),
+            upload: announcing.upload.filter(|_| upload > upload0),
+        });
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());

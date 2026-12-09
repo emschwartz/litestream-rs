@@ -154,6 +154,32 @@ impl Runner {
     /// object-level layer's, and the provider faults the S3 store's requests met. A provider
     /// fault is doubtful when the bucket took the write before the answer went wrong, and a
     /// refusal when it denied the request (or a policy refused a key inside a delete).
+    /// The failed requests of the sync and the upload task the fault layers logged so far, as
+    /// `(sync, upload)`: the sync task's staging writes and the WAL reads SQLite failed; the
+    /// upload task's reads of staged files and its puts to the replica, by the object store's
+    /// faults on uploads and the wire's on put and multipart requests. A wait a task announces
+    /// is kept only past one of its own (`docs/decisions/D461.md`).
+    pub(super) fn task_faults(&self) -> (u64, u64) {
+        let ops = |faults, op| u64::from(super::op_faults(faults, op));
+        let wire = (self.w.remote_raw.wire())
+            .map_or_else(Vec::new, |wire| wire.fired())
+            .iter()
+            .filter(|fault| {
+                matches!(
+                    fault.on(),
+                    Shape::Put | Shape::CreateMultipart | Shape::UploadPart | Shape::Complete
+                )
+            })
+            .count();
+        let taken = self.w.sqlite.taken_injections().len();
+        let sync = ops(&self.w.staging_faults, lsr_core::StoreOp::Upload)
+            .saturating_add(u64::try_from(taken).unwrap_or(u64::MAX));
+        let upload = ops(&self.w.remote_faults, lsr_core::StoreOp::Upload)
+            .saturating_add(ops(&self.w.staging_faults, lsr_core::StoreOp::Read))
+            .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
+        (sync, upload)
+    }
+
     pub(super) fn remote_fired(&self) -> Fired {
         let object = fired(&self.w.remote_faults);
         let provider = self
