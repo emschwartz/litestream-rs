@@ -1345,8 +1345,8 @@ struct TapState {
     rejected: Vec<FileKey>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
     listed: Listed,
-    // The keys read since [`RecorderLog::take_read_keys`] last took them.
-    read_keys: BTreeSet<FileKey>,
+    // The keys a read ran to the end of since [`RecorderLog::take_body_reads`] last took them.
+    body_reads: BTreeSet<FileKey>,
     // Deletes of one key with no successful answer.
     unanswered: Vec<FileKey>,
     // When each upload began whose commit failed and did not land, by key and digest: a request
@@ -1472,11 +1472,22 @@ impl RecorderLog {
         std::mem::take(&mut lock(&self.state).listed)
     }
 
-    /// The keys read since this was last called: which objects a tick's reads touched, as the
-    /// store saw them.
+    /// The keys a read ran to the end of since this was last called: an answer shorter than the
+    /// length asked, as a body read in chunks ends. A header or a tail read (a range inside the
+    /// object, as a read-back makes) never is one.
     #[must_use]
-    pub fn take_read_keys(&self) -> BTreeSet<FileKey> {
-        std::mem::take(&mut lock(&self.state).read_keys)
+    pub fn take_body_reads(&self) -> BTreeSet<FileKey> {
+        std::mem::take(&mut lock(&self.state).body_reads)
+    }
+
+    /// Notes `key` when a read of `len` answered with fewer bytes.
+    fn note_body_read(&self, key: FileKey, len: ReadLen, answered: Option<usize>) {
+        let ended = answered.is_some_and(|got| u64::try_from(got).unwrap_or(u64::MAX) < len.get());
+        if ended {
+            self.with(|s| {
+                s.body_reads.insert(key);
+            });
+        }
     }
 
     /// How many events there are: the created-at time the model records per commit.
@@ -1672,14 +1683,12 @@ struct RecorderOpened {
 impl Opened for RecorderOpened {
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         let key = self.key;
-        self.log.with(|s| {
-            bump(&mut s.counts.reads);
-            s.read_keys.insert(key);
-        });
+        self.log.with(|s| bump(&mut s.counts.reads));
         let log = self.log.clone();
         Box::pin(async move {
             let out = self.inner.read(offset, len).await;
             log.read_answered(out.as_ref());
+            log.note_body_read(key, len, out.as_ref().ok().map(Vec::len));
             out
         })
     }
@@ -1707,12 +1716,11 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        self.log.with(|s| {
-            bump(&mut s.counts.reads);
-            s.read_keys.insert(*key);
-        });
+        self.log.with(|s| bump(&mut s.counts.reads));
         let out = self.inner.read(key, offset, len).await;
         self.log.read_answered(out.as_ref());
+        self.log
+            .note_body_read(*key, len, out.as_ref().ok().map(Vec::len));
         out
     }
 
@@ -1737,12 +1745,11 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        self.log.with(|s| {
-            bump(&mut s.counts.reads);
-            s.read_keys.insert(file.key);
-        });
+        self.log.with(|s| bump(&mut s.counts.reads));
         let out = self.inner.read_with_created_at(file, len).await;
         self.log.read_answered(out.as_ref().map(|(bytes, _)| bytes));
+        let answered = out.as_ref().ok().map(|(bytes, _)| bytes.len());
+        self.log.note_body_read(file.key, len, answered);
         out
     }
 

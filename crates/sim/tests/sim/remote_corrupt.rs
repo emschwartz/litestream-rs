@@ -329,6 +329,50 @@ fn a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain() {
 /// 124 inputs each). A retry is charged the inputs of the compaction over the damaged file.
 #[test]
 fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
+    let ladder = lsr_sim::ladder::Ladder::new(
+        vec![2943, 14715, 73575],
+        220_725,
+        339_802,
+        Some(25751),
+        1638,
+    )
+    .expect("a ladder");
+    let (report, retries) = merge_over_a_damaged_input(Some(ladder));
+    assert!(retries >= 50, "maintenance retried {retries} times");
+    // Judged against excused: every report is counted as charged or not, and most are charged.
+    let charged = report.reach.get("budget.corrupt_retry.charged");
+    let uncharged = report.reach.get("budget.corrupt_retry.uncharged");
+    assert_eq!(charged + uncharged, retries);
+    assert!(charged >= 50, "charged {charged} of {retries}");
+    assert!(
+        report.reach.get("budget.corrupt_retry_inputs") >= 7 * charged,
+        "{:?}",
+        report.reach
+    );
+}
+
+/// The same history under Go's own intervals (30 s for level 1): the engine's first retries come
+/// 10 s and 20 s apart, sooner than Go would run the compaction again, so they are charged
+/// nothing, and the run still keeps within the budget. Floors the uncharged count.
+#[test]
+fn a_retry_sooner_than_the_level_interval_is_charged_nothing() {
+    let (report, retries) = merge_over_a_damaged_input(None);
+    let charged = report.reach.get("budget.corrupt_retry.charged");
+    let uncharged = report.reach.get("budget.corrupt_retry.uncharged");
+    assert_eq!(charged + uncharged, retries);
+    assert!(
+        uncharged >= 1,
+        "no retry came sooner than the interval: {retries}"
+    );
+    assert!(charged >= 10, "charged {charged} of {retries}");
+}
+
+/// Nine operations shrunk from the seed: a corrupt publish of a level-0 file a kill leaves on the
+/// replica, then a long hold while maintenance retries the merge over it. Returns the report and
+/// how many times maintenance reported `RemoteCorrupt`.
+fn merge_over_a_damaged_input(
+    ladder: Option<lsr_sim::ladder::Ladder>,
+) -> (lsr_sim::RunReport, u64) {
     let ops = [
         Op::SecondWriter { ticks: 4 },
         Op::CommitInTick { pages: 0 },
@@ -356,16 +400,7 @@ fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
         latency_tail: true,
         after_restart: AfterRestart::Busy,
         truncate_pages: std::num::NonZeroU32::new(2),
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(
-                vec![2943, 14715, 73575],
-                220_725,
-                339_802,
-                Some(25751),
-                1638,
-            )
-            .expect("a ladder"),
-        ),
+        ladder,
         record: true,
         ..Opts::default()
     };
@@ -393,19 +428,5 @@ fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
             )
         })
         .count();
-    println!(
-        "TMP retries {retries} reach {:?}",
-        report.reach.get("budget.corrupt_retry.charged")
-    );
-    assert!(retries >= 50, "maintenance retried {retries} times");
-    // Judged against excused: every report is counted as charged or not, and most are charged.
-    let charged = report.reach.get("budget.corrupt_retry.charged");
-    let uncharged = report.reach.get("budget.corrupt_retry.uncharged");
-    assert_eq!(charged + uncharged, u64::try_from(retries).unwrap());
-    assert!(charged >= 50, "charged {charged} of {retries}");
-    assert!(
-        report.reach.get("budget.corrupt_retry_inputs") >= 7 * charged,
-        "{:?}",
-        report.reach
-    );
+    (report, u64::try_from(retries).expect("a count"))
 }

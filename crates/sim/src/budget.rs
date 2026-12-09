@@ -99,13 +99,13 @@ pub struct Spent {
 /// The read charge for retries of a compaction over a file the store damaged
 /// (`docs/decisions/D458.md`). Each tick that maintenance reports `RemoteCorrupt` and whose
 /// reads touched a damaged key at level `k` is a retry of the compaction into `k + 1`, and is
-/// charged that compaction's inputs; how many retries a destination level is charged is capped
-/// at one plus the time since its first charged retry over the level's interval, since Go
-/// runs that compaction once an interval. A retry past the cap is charged nothing.
+/// charged that compaction's inputs, at most once a level interval since its last charged retry,
+/// as Go runs that compaction once an interval. A retry sooner is charged nothing; a slow spell
+/// banks no credit for a later burst.
 #[derive(Debug, Default)]
 pub struct CorruptRetries {
-    /// By destination level: when its first retry was charged, and how many have been since.
-    charged: BTreeMap<Level, (Timestamp, u64)>,
+    /// By destination level: when its last retry was charged.
+    charged: BTreeMap<Level, Timestamp>,
     /// The inputs charged over the run.
     inputs: u64,
 }
@@ -120,17 +120,14 @@ impl CorruptRetries {
         interval_ms: u64,
         now: Timestamp,
     ) -> bool {
-        let (first, count) = self.charged.entry(destination).or_insert((now, 0));
-        let elapsed =
-            u64::try_from(now.saturating_duration_since(*first).as_millis()).unwrap_or(u64::MAX);
-        let allowed = elapsed
-            .checked_div(interval_ms)
-            .unwrap_or(0)
-            .saturating_add(1);
-        if *count >= allowed {
-            return false;
+        if let Some(last) = self.charged.get(&destination) {
+            let since =
+                u64::try_from(now.saturating_duration_since(*last).as_millis()).unwrap_or(u64::MAX);
+            if since < interval_ms {
+                return false;
+            }
         }
-        *count = count.saturating_add(1);
+        self.charged.insert(destination, now);
         self.inputs = self.inputs.saturating_add(inputs);
         true
     }
@@ -439,8 +436,8 @@ mod tests {
     }
 
     /// Go runs a level's compaction once an interval, so a retry of one over a damaged input is
-    /// charged no more often: within the first interval only the first retry is, a second is
-    /// once the interval has passed, and another level keeps its own count.
+    /// charged no more often than once an interval since the last charged one, and another level
+    /// keeps its own.
     #[test]
     fn retries_over_a_damaged_input_are_charged_at_most_once_an_interval() {
         let level = |n| Level::new(n).unwrap();
@@ -453,6 +450,36 @@ mod tests {
         assert!(!retries.charge(level(1), 7, 30_000, at(30_001)));
         assert!(retries.charge(level(2), 3, 60_000, at(30_001)));
         assert_eq!(retries.inputs(), 7 + 7 + 3);
+    }
+
+    /// Two hours of retries at a correct engine's 300 s cap, then an engine that forgot its wait
+    /// and retries every second for 200 ticks: the slow spell banks nothing, so the burst is
+    /// charged only Go's one retry an interval, and its reads overrun the budget.
+    #[test]
+    fn a_burst_after_a_long_slow_spell_is_not_paid_for_by_it() {
+        let level = Level::new(1).unwrap();
+        let at = Timestamp::from_unix_millis;
+        let mut retries = CorruptRetries::default();
+        let slow = (0..24_i64).filter(|n| retries.charge(level, 7, 30_000, at(n * 300_000)));
+        assert_eq!(slow.count(), 24);
+        let start = 23 * 300_000;
+        let burst = (1..=200_i64)
+            .filter(|n| retries.charge(level, 7, 30_000, at(start + n * 1_000)))
+            .count();
+        // Go's own rate over the burst's 200 s: one charge each 30 s interval.
+        assert!(burst <= 200 / 30 + 1, "{burst} of the burst charged");
+        let degraded_retries = 24 + 200;
+        let spent = Spent {
+            degraded_retries,
+            corrupt_inputs: retries.inputs(),
+            ..Spent::default()
+        };
+        let reads = degraded_retries * 7;
+        let counts = RecorderCounts {
+            reads,
+            ..RecorderCounts::default()
+        };
+        assert!(check(&[], counts, spent, &BTreeSet::new(), &[]).is_err());
     }
 
     /// A second read the store was refused, or that gave other bytes, fails the commit that asked

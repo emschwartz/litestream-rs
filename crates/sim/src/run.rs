@@ -625,7 +625,8 @@ struct Runner {
     /// The read charge for retries of a compaction over a file the store damaged
     /// (`crate::budget::Spent::corrupt_inputs`).
     corrupt: crate::budget::CorruptRetries,
-    /// The replica keys the tick being judged read, as the store saw them.
+    /// The replica keys the tick being judged read to their end, as the store saw them: a merge's
+    /// body reads, never a read-back's header and tail.
     tick_reads: std::collections::BTreeSet<FileKey>,
     /// Bucket rollbacks and removals of the newest file: each may cost the
     /// engine a relist once it learns of the loss.
@@ -1242,9 +1243,9 @@ impl Runner {
         let taken0 = self.w.sqlite.taken_injections().len();
         self.denials_baseline();
         drop(self.w.remote_recorder.take_listed());
-        drop(self.w.remote_recorder.take_read_keys());
+        drop(self.w.remote_recorder.take_body_reads());
         let ended = self.run_one(plan);
-        self.tick_reads = self.w.remote_recorder.take_read_keys();
+        self.tick_reads = self.w.remote_recorder.take_body_reads();
         let mut shown = self.w.remote_recorder.take_listed();
         // The fault layer fails a listing above the recorder, which then never sees it.
         shown.failed |= op_faults(&self.w.remote_faults, lsr_core::StoreOp::List) > list_faults0;
