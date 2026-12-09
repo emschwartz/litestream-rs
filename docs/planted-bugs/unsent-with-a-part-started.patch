@@ -5,7 +5,7 @@ index 521227ec1..a035eccb5 100644
 @@ -805,7 +805,7 @@ impl InFlight {
      /// may be deleted.
      pub(crate) async fn stop(&mut self) -> Unsent<'_> {
-         if let Some(sending) = self.0.take() {
+         if let Some(sending) = self.sending.take() {
 -            abort(sending.open).await;
 +            drop(sending.open);
          }
