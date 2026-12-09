@@ -66,7 +66,7 @@ use crate::fault::role::{Replica, Role, SMALLEST_WINDOW};
 use crate::fault::{BugSite, Fault};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, Next, ReadFault, check_link};
-use crate::publish::{Handoff, Open, Writer};
+use crate::publish::{Handoff, Open, Parts, Writer};
 use crate::store::{ObjectStore, ReadLen, ReadStream, Rest, StoreError, Upload, WriteMode};
 use crate::sync::Outbound;
 
@@ -621,6 +621,7 @@ impl Opening {
             .boxed();
         Ok(Writing {
             merge,
+            mode: self.mode,
             header,
             buf: Outbound::new(encoder),
             trailer: None,
@@ -810,6 +811,7 @@ enum Stage {
 /// A compaction with every input open and its output begun.
 struct Writing {
     merge: Merge,
+    mode: WriteMode,
     header: Header,
     buf: Outbound,
     trailer: Option<Trailer>,
@@ -889,6 +891,25 @@ impl Compacting {
     pub(crate) fn unbegun_writes_as(&mut self, mode: WriteMode) {
         if let Stage::Opening(opening) = &mut self.stage {
             opening.mode = mode;
+        }
+    }
+
+    /// Where its output's parts stand; an output not begun has none.
+    ///
+    /// # Errors
+    /// [`CompactError::Dest`]: a part failed, as a slice would have found; the caller aborts.
+    pub(crate) async fn parts(&mut self) -> Result<Parts, CompactError> {
+        match &mut self.stage {
+            Stage::Opening(_) => Ok(Parts::Settled),
+            Stage::Writing(writing) => writing.upload.parts().await.map_err(CompactError::Dest),
+        }
+    }
+
+    /// The mode its output was begun under; `None` while its inputs are still opening.
+    pub(crate) fn begun_as(&self) -> Option<WriteMode> {
+        match &self.stage {
+            Stage::Opening(_) => None,
+            Stage::Writing(writing) => Some(writing.mode),
         }
     }
 

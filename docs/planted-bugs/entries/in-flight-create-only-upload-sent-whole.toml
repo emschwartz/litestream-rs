@@ -1,0 +1,10 @@
+# A merge output or a level-0 send begun create-only goes on under that mode after the store said
+# it cannot make create-only writes: it is sent whole and refused, a second refusal in one process.
+name = "in-flight-create-only-upload-sent-whole"
+fix = "claude/abort-merge-on-refusal"
+package = "lsr-core"
+tests = [
+  "maintain::tests::a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing",
+  "upload::tests::slices::a_create_only_send_begun_before_the_refusal_is_sent_again_by_replacing",
+]
+unaided_miss = "Needs a store without conditional writes and two uploads in flight when it first refuses one; the swarm drew it about once in several thousand fresh seeds (issue 682), and the named scenario holds it."
