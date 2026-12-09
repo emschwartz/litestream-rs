@@ -1,6 +1,8 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index c81e316d7..a5f2c0491 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -617,12 +617,6 @@
+@@ -630,12 +630,6 @@ fn decide(
          .take(usize::from(config.top().get()));
      // A hole is closed before any other job, at whatever level it is: the next passes see
      // only tails, where a hole that is not right above a level's newest file does not show.
@@ -12,4 +14,4 @@
 -    }
      for level in levels {
          let step = plan_level(inventory, now, config, *level, state, resolved, View::Whole)?;
-         if let Some(job) = absorb(step, &mut until) {
+         if matches!(step, Step::Idle) {
