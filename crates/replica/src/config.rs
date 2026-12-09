@@ -187,7 +187,6 @@ impl Config {
         ActorConfig {
             sync: SyncConfig {
                 cap: self.sync_limits.wal_bytes_per_step,
-                node_id: 0,
             },
             sync_interval: self.poll_interval.get(),
             checkpoint: self.checkpoint,

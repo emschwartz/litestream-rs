@@ -225,7 +225,6 @@ pub fn rig_actor_config() -> ActorConfig {
     ActorConfig {
         sync: SyncConfig {
             cap: NonZeroU64::new(256 * 1024),
-            node_id: 0,
         },
         checkpoint: CheckpointConfig {
             interval: None,
@@ -778,6 +777,7 @@ impl<B: Backend> Rig<B> {
             | Event::Synced { .. }
             | Event::Sending { .. }
             | Event::Checkpointed { .. }
+            | Event::CheckpointHeldBack { .. }
             | Event::CheckpointDeferred { .. }
             | Event::Maintained { .. }
             | Event::Idle

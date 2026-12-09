@@ -1,0 +1,13 @@
+# Level-0 retention may delete the level's newest file once it ages out: the scan no longer stops
+# short of the last file, and the age anchor is the clock rather than the replica's newest
+# created-at time. In a failover with the old host alive, that empties level 0 under the new
+# host's history, the old host's create-only puts are no longer refused, and its relist finds
+# nothing at level 0 to read back, so it builds its backlog on the new host's history.
+name = "retention-deletes-the-newest-level-zero-file"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "actor::tests::fence_after_retention::a_writer_cut_off_past_retention_that_lists_first_stops",
+    "actor::tests::fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops",
+]
+unaided = 100

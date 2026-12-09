@@ -243,7 +243,7 @@ The simulator can inject exactly these: `Op` (commit, spill, vacuum, shrink, oth
 |---|---|---|---|
 | Process paused (SIGSTOP, cgroup freezer, VM live migration, laptop sleep), also while holding the write barrier or the read transaction | **Gap** | WORLD-2 | None. **unknown** |
 | Two processes on one database and one staging directory | In on a local filesystem, where a file lock refuses the second. **Gap** on NFS, SMB and FUSE mounts, and for a Go process, which takes no lock | WORLD-1 | replica `second_writer::a_second_process_on_one_meta_directory_is_refused`. Outside the lock's reach: None. **unknown** |
-| Failover with the old host still alive | In: the second put of an id is refused and that host stops | WORLD-5, UP-14, UP-17 | core `failover_with_the_old_host_alive_never_publishes_one_id_twice` |
+| Failover with the old host still alive | In: the second put of an id is refused and that host stops | WORLD-5, UP-14, UP-17, MAINT-7 | core `failover_with_the_old_host_alive_never_publishes_one_id_twice`; after level-0 retention ran under the new host, core `fence_after_retention` (the newest level-0 file retention keeps is the fence) |
 | VM or volume snapshot put back | In, detected at boot | WORLD-3, BOOT-22 | sim `vm_restore_stops_until_trust_local` |
 | Filesystem remounted read-only; EROFS, EMFILE, EDQUOT | **Gap** | WORLD-16 | None. **untested** |
 | The host application exits before a drain returns, or starves the replicator thread | **Gap** | WORLD-30 | None |

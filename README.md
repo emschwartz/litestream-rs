@@ -9,12 +9,12 @@ Claude models wrote the code and these documents under the repository owner's di
 ## Why use it
 
 - **In-process.** The library replicates from a thread it starts inside the application, so there is no second process to deploy and supervise. The binary runs the same engine as a sidecar.
-- **Tested against Go.** A nightly job compares restores page for page with Go Litestream's, for each of the 20 releases from v0.5.0 to v0.5.19. Three more checks: a deterministic fault simulator, real SQLite under a power-loss model, and a rig that kills and partitions the real binary (one counted run: 1,000 cycles, 0 failing anomalies, 151 excused under [#346](https://github.com/emschwartz/litestream-rs/issues/346)).
+- **Tested against Go.** A nightly job compares restores page for page with Go Litestream's, for each of the 21 releases from v0.5.0 to v0.5.20. Three more layers check the engine itself: a deterministic fault simulator, real SQLite under a power-loss model, and a rig that kills and partitions the real binary (one counted run: 1,000 cycles, 0 failing anomalies, 151 excused under [#346](https://github.com/emschwartz/litestream-rs/issues/346)).
 - **Visible failures.** `Replicator::health()` takes one lock and does no I/O. Every failure that lasts is a named state in the handle, in `/healthz` and in `/metrics`, never only a log line.
-- **Faster, with less memory and fewer requests.** On one 4-core Linux VM against MinIO on loopback, a first start of a 4 GiB database of random pages, at the default part settings ([docs/performance.md](docs/performance.md)):
+- **Faster, with less memory and fewer requests.** Measured on one 4-core Linux VM against MinIO on loopback: the first start of a 4 GiB database of random pages, at the default part settings ([docs/performance.md](docs/performance.md) has the method and the other rows).
   - **Faster:** 34.6 s against Go's 59.6 s (three paired runs).
-  - **Less memory:** a peak of 55 MiB against Go's 171 MiB (at a large part size see [docs/performance.md](docs/performance.md)).
-  - **Fewer requests:** 1,680 against Go's 3,809 in one counted run, though 40 LISTs against Go's 33 or 34.
+  - **Less memory:** a peak of 55 MiB against Go's 171 MiB. Both peaks are higher at a large part size.
+  - **Fewer requests:** 1,680 against Go's 3,809 in one counted run, though 40 of them are LISTs against Go's 33 or 34.
 - **No silent short restores.** A restore verifies every file before it uses it, and fails rather than hand back a shorter history.
 
 ## Run the binary
@@ -31,7 +31,7 @@ sqlite3 app.db "PRAGMA journal_mode=wal; CREATE TABLE t(x); INSERT INTO t VALUES
 sqlite3 restored.db "SELECT count(*) FROM t;"
 ```
 
-`-once` replicates one pass and exits. Without it, `lsr replicate` polls the WAL every second and uploads each new commit until SIGINT or SIGTERM, then uploads what is left and exits.
+`-once` makes one pass and exits. Without it, `lsr replicate` polls the WAL every second and uploads each new commit until SIGINT or SIGTERM, then uploads what is left and exits.
 
 For S3-compatible storage, name the replica in a config file:
 
@@ -110,7 +110,7 @@ No async runtime is needed, and nothing runs on the application's threads. Until
 
 ## How it differs from Go
 
-The replica format is the same. Where Go would carry on, `lsr` stops or refuses: a bucket holding files the database cannot account for, a restore that cannot be exact, an unknown config key. The full list is in [docs/differences-from-go.md](docs/differences-from-go.md).
+The replica format is the same. The behaviour differs where Go would carry on and `lsr` stops or refuses: a bucket holding files the database cannot account for, a restore that cannot be exact, an unknown config key. The full list is in [docs/differences-from-go.md](docs/differences-from-go.md).
 
 ## Where the rest lives
 

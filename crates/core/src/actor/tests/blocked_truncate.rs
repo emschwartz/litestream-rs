@@ -144,6 +144,47 @@ fn a_truncate_blocked_often_is_a_stall_until_one_succeeds() {
     assert_eq!(actor.degraded(Task::Checkpoint), None);
 }
 
+/// A reader that holds back the backlog copy, with more frames waiting than one barrier may
+/// copy, holds the TRUNCATE back as surely as one SQLite reports blocked: as often as a stall
+/// takes, the checkpoint task reports readers, and the barrier's PASSIVE never runs over that
+/// backlog (docs/decisions/D447.md).
+#[test]
+fn a_reader_holding_the_backlog_copy_back_is_a_stall() {
+    let mut config = cfg();
+    config.checkpoint = CheckpointConfig {
+        interval: Some(Duration::from_secs(60)),
+        min_pages: Some(nz(1)),
+        truncate_pages: Some(nz(1)),
+    };
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(config);
+    rig.settle(&mut actor, T0);
+    for _ in 0..70 {
+        rig.commit(2);
+    }
+    let before = rig.ck.calls().len();
+    let mut now = T0 + 1;
+    for n in 1..=STALLED_AFTER.get() {
+        assert_eq!(actor.degraded(Task::Checkpoint), None, "before {n}");
+        for _ in 0..16 {
+            rig.ck.script(script(true));
+        }
+        rig.settle(&mut actor, now);
+        rig.ck.clear_scripts();
+        now += INTERVAL;
+    }
+    let degraded = actor.degraded(Task::Checkpoint).expect("a stall");
+    assert_eq!(degraded.cause, DegradedCause::Stalled(Stall::ReadersHeld));
+    assert_eq!(degraded.retries, STALLED_AFTER.get());
+    let held = rig.ck.calls().get(before..).unwrap_or_default();
+    assert!(
+        !held.contains(&CheckpointCall::Checkpoint(CheckpointMode::Passive)),
+        "{held:?}"
+    );
+    rig.settle(&mut actor, now);
+    assert_eq!(actor.degraded(Task::Checkpoint), None);
+}
+
 /// With the interval off, a blocked TRUNCATE is asked for again at the next commit and not
 /// before, as it always was.
 #[test]

@@ -5,43 +5,6 @@
 //! opens. The replicator owns one OS thread and three SQLite connections, holds a read
 //! transaction that pins the WAL from before the application's first write, and returns a handle.
 //!
-//! An `S3Store`'s TLS provider is the one the application installed as rustls's process default,
-//! else the one provider rustls's features enable in the application's build; `lsr-store-s3`
-//! enables none. When rustls cannot pick, building the store is `ConfigError::NoTlsProvider`.
-//!
-//! - Writes are held until the first boot is judged and while fail-stop holds
-//!   ([`Config::if_replication_stops`]): the replicator keeps the database's write lock, so every
-//!   writer, in this process or another, gets SQLite's "database is locked"
-//!   (`docs/decisions/D192.md`). The boot is judged once it has listed the replica and decided
-//!   how to start; a first snapshot it asks for is taken after, while the application writes
-//!   (`docs/decisions/D201.md`). A start with an empty meta directory first compares the
-//!   database with the replica's newest state, which takes as long as a restore, and holds
-//!   writes through it ([`WhyBlocked::CheckingIdentity`]). [`Replicator::ready`] (a future
-//!   that needs no runtime) and [`Replicator::wait_booted`] say when writes go through; [`Health::writes`] and the
-//!   `WritesBlocked` and `WritesAllowed` events say whether they are held, and why.
-//! - Each connection the application opens may go through `Replicator::app_connection`
-//!   (feature `rusqlite`, any rusqlite from 0.39 to 0.43) or [`ConnectionSetup::apply_raw`] (any
-//!   binding's raw handle: sqlx, diesel, its own FFI): optional, it checks the connection opens
-//!   this database, sets `wal_autocheckpoint = 0` (PLAN section 6), and makes a blocked write
-//!   fail at once instead of after the busy timeout.
-//! - The application and the replicator share one SQLite: `libsqlite3-sys` 0.37 to 0.40 (SQLite
-//!   3.51.3 to 3.54.1), so an application's rusqlite, sqlx or other binding in that range builds
-//!   beside this crate. The default `bundled` feature compiles the SQLite `libsqlite3-sys`
-//!   bundles; with default features off the application links its own, which must be one of the
-//!   builds `lsr-sqlite` lists as verified, or [`Replicator::start`] refuses it
-//!   ([`StartError::SqliteBuild`], `docs/decisions/D200.md`).
-//! - Each long read the application starts may hold a [`ReaderGuard`] from
-//!   [`Replicator::long_reader`]; no TRUNCATE checkpoint runs while one lives.
-//! - [`Replicator::health`] can be read at any time: one lock, no I/O.
-//! - [`Replicator::stop`] runs at shutdown, after the application's connections close, and reports
-//!   whether everything committed reached the replica ([`StopReport`]). The replicator's own
-//!   connections keep the WAL when they close last, and the next start continues from it. An
-//!   application connection that closes after them deletes the WAL, as SQLite does by default,
-//!   and the next start takes a snapshot (`WalMissing`). The report counts the connections
-//!   this replicator set up that are still open, and `Event::ConnectionsStillOpen` warns of
-//!   them; connections never set up, or in another process, are not seen
-//!   (`docs/decisions/D402.md`).
-//!
 //! Nothing runs on the application's threads, no async runtime is required, and time, waiting and
 //! chance come in through [`Runtime`], so tests drive all of them ([`Runtime::fake`], feature
 //! `testing`). Not covered by `Runtime`: an `S3Store` signs with its own clock, and HTTP request
@@ -51,10 +14,90 @@
 //! thread catches its own (see the `thread` module), and a thread that ends without saying
 //! why, or a process forked from the one that started it, reports [`Gone`].
 //!
+//! # Starting, and when writes go through
+//!
+//! Writes are held until the first boot is judged and while fail-stop holds
+//! ([`Config::if_replication_stops`]): the replicator keeps the database's write lock, so every
+//! writer, in this process or another, gets SQLite's "database is locked"
+//! (`docs/decisions/D192.md`).
+//!
+//! - The boot is judged once it has listed the replica and decided how to start. A first
+//!   snapshot it asks for is taken after, while the application writes
+//!   (`docs/decisions/D201.md`).
+//! - A start with an empty meta directory first compares the database with the replica's newest
+//!   state, which takes as long as a restore, and holds writes through it
+//!   ([`WhyBlocked::CheckingIdentity`]).
+//! - [`Replicator::ready`] (a future that needs no runtime) and [`Replicator::wait_booted`] say
+//!   when writes go through. [`Health::writes`] and the `WritesBlocked` and `WritesAllowed`
+//!   events say whether they are held, and why.
+//!
+//! [`Replicator::health`] can be read at any time: one lock, no I/O.
+//!
+//! # The application's connections
+//!
+//! - Each connection the application opens may go through `Replicator::app_connection`
+//!   (feature `rusqlite`, any rusqlite from 0.39 to 0.43) or [`ConnectionSetup::apply_raw`] (any
+//!   binding's raw handle: sqlx, diesel, its own FFI). It is optional. It checks the connection
+//!   opens this database, sets `wal_autocheckpoint = 0` (PLAN section 6), and makes a blocked
+//!   write fail at once instead of after the busy timeout.
+//! - Each long read the application starts may hold a [`ReaderGuard`] from
+//!   [`Replicator::long_reader`]; no TRUNCATE checkpoint runs while one lives.
+//!
+//! # One SQLite, and which builds
+//!
+//! The application and the replicator share one SQLite: `libsqlite3-sys` 0.37 to 0.40 (SQLite
+//! 3.51.3 to 3.54.1), so an application's rusqlite, sqlx or other binding in that range builds
+//! beside this crate. The default `bundled` feature compiles the SQLite `libsqlite3-sys`
+//! bundles. With default features off the application links its own, which must be one of the
+//! builds `lsr-sqlite` lists as verified, or [`Replicator::start`] refuses it
+//! ([`StartError::SqliteBuild`], `docs/decisions/D200.md`).
+//!
+//! # TLS
+//!
+//! An `S3Store`'s TLS provider is the one the application installed as rustls's process default,
+//! else the one provider rustls's features enable in the application's build; `lsr-store-s3`
+//! enables none. When rustls cannot pick, building the store is `ConfigError::NoTlsProvider`.
+//!
+//! # Stopping
+//!
+//! [`Replicator::stop`] runs at shutdown, after the application's connections close, and reports
+//! whether everything committed reached the replica ([`StopReport`]).
+//!
+//! The replicator's own connections keep the WAL when they close last, and the next start
+//! continues from it. An application connection that closes after them deletes the WAL, as
+//! SQLite does by default, and the next start takes a snapshot (`WalMissing`). The report counts
+//! the connections this replicator set up that are still open, and
+//! `Event::ConnectionsStillOpen` warns of them. Connections never set up, or in another process,
+//! are not seen (`docs/decisions/D402.md`).
+//!
+//! # Restore and verify
+//!
+//! [`restore`], [`verify`] and [`restore_if_missing`] are free functions over the same
+//! `Arc<dyn DynStore>`, never methods on the replicator: restoring over a live database must
+//! not look easy.
+//!
 //! A scheduled verify (`Config::verify_interval`, off by default as in Go) restores the
-//! transaction the replica holds and compares it with the live database at that transaction;
-//! its store calls run on a thread of their own, and a mismatch is a degraded state in
+//! transaction the replica holds and compares it with the live database at that transaction.
+//! Its store calls run on a thread of their own, and a mismatch is a degraded state in
 //! [`Health::verification`], never a stop (see the `scheduled` module).
+//!
+//! # One engine per meta directory
+//!
+//! `start` takes an exclusive lock on `<meta>/lsr-lock` and refuses with
+//! [`StartError::MetaLocked`] while another replicator, in this process or another on the same
+//! host, holds it (the `meta` module says on which filesystems the lock excludes).
+//!
+//! Go takes no lock, so a Go process on the same meta directory is not refused; nor is a
+//! second writer on the bucket prefix (`start` makes no store call). Either is caught when the
+//! replica shows files above everything this engine staged, which stops the replicator by
+//! default (`Responses::GO_LIKE`, `other_writer: Stop`). A restart stops again while the
+//! other writer's files are on the replica, since the boot refuses replica files nothing local
+//! vouches for. It replicates once an operator has done one of three things:
+//!
+//! - removed the other writer's files;
+//! - run `lsr trust-local` because this database is the right one ([`trust_local`], which
+//!   writes a [`lsr_core::TakeoverRecord`]);
+//! - restored from the replica because the replica is ([`restore`], `lsr restore`).
 //!
 //! # Memory
 //!
@@ -108,23 +151,6 @@
 //! `S3Store::new` builds), and what the process's allocator keeps after a free: a resident
 //! size can sit well above the live heap (about three times on macOS, where freed large blocks
 //! stay mapped), which no gate here sees.
-//!
-//! [`restore`], [`verify`] and [`restore_if_missing`] are free functions over the same
-//! `Arc<dyn DynStore>`, never methods on the replicator: restoring over a live database must
-//! not look easy.
-//!
-//! One engine per meta directory: `start` takes an exclusive lock on `<meta>/lsr-lock` and
-//! refuses with [`StartError::MetaLocked`] while another replicator, in this process or another
-//! on the same host, holds it (the `meta` module says on which filesystems the lock excludes).
-//! Go takes no lock, so a Go process on the same meta directory is not refused; nor is a
-//! second writer on the bucket prefix (`start` makes no store call). Either is caught when the
-//! replica shows files above everything this engine staged, which stops the replicator by
-//! default (`Responses::GO_LIKE`, `other_writer: Stop`). A restart stops again while the
-//! other writer's files are on the replica, since the boot refuses replica files nothing local
-//! vouches for. It replicates once an operator has removed them, has run `lsr trust-local`
-//! because this database is the right one ([`trust_local`], which writes a
-//! [`lsr_core::TakeoverRecord`]), or has restored from the replica because the replica is
-//! ([`restore`], `lsr restore`).
 
 #![forbid(unsafe_code)]
 

@@ -6,7 +6,7 @@ Build it with `cargo build --release -p lsr-cli --bin lsr`; the binary is `targe
 
 ## Where to run it
 
-Put the database, its WAL and the working folder on a local disk. lsr's safety depends on SQLite's file locks and its shared-memory index, and on network filesystems (NFS, Amazon EFS, SMB) and some container shared folders (Docker Desktop on macOS or Windows) those may not work between processes. lsr cannot tell reliably: such a filesystem can pass any check one process makes, so lsr does not test for it. It refuses to start only when it cannot lock its own working folder ([decisions/D404.md](decisions/D404.md)).
+Put the database, its WAL and the working folder (`.<name>-litestream` beside the database, or the config's `meta-path`) on a local disk. `lsr`'s safety depends on SQLite's file locks and its shared-memory index. On network filesystems (NFS, Amazon EFS, SMB) and some container shared folders (Docker Desktop on macOS or Windows) those may not work between processes. `lsr` does not test for this, because such a filesystem can pass any check one process makes. It refuses to start only when it cannot lock its own working folder ([decisions/D404.md](decisions/D404.md)).
 
 ## Commands
 
@@ -41,12 +41,32 @@ litestream-rs:
 
 - `url` is `s3://<bucket>/<path>` or `file:///<dir>`. For the top of a bucket write `s3://bucket/` with the slash; `s3://bucket` without it is refused.
 - `endpoint` names the service for anything but AWS S3. Without it the endpoint is AWS S3 in `region` (`us-east-1` unless set).
-- `snapshot-read-limit` (in `litestream-rs`, off by default; a byte rate a second such as `30MB`, the sizes `part-size` takes) paces every read of the whole database file: the first copy of a database to an empty replica, a level-9 snapshot, and the scheduled verify's read of the live database. It is for an application that shares its page cache and disk with the replicator and slows down while a copy of a large database runs. At a limit the copy takes about twice the database's size over the limit (it reads every page twice), and it holds its read transaction for that long, so the WAL grows by the application's write rate over that time and the replica gets nothing newer than the copy's start until it ends. On an 8 GiB database with 10 commits a second, a limit of 1/16 of the disk's copy rate cut the application's read p99 by 86% and made the copy 9 times longer (WAL growth 32 MiB instead of 2 MiB); 1/4 cut it by 60% for a copy 2.7 times longer ([decisions/D311.md](decisions/D311.md)). Start at about a quarter of the disk's sequential read speed (`dd if=app.db of=/dev/null bs=1M` on a cold cache), then lower it while the application's latency during a copy is still too high. Reads made while the replicator holds the application's writes (the first start's check of the database against the replica) are never paced. The limit does not help when the application's hot pages nearly fill free memory: pacing lowers how fast the copy evicts them, not how much it reads. Go has no such setting.
-- Settings Go does not have live under `litestream-rs`. Go v0.5.19 and later warns of that section once at each start ("configuration contains unrecognized or duplicate key") and ignores it, so one file starts either program.
-- `part-size` on the replica sets the multipart part size (`64MB`, for example): 5 MiB by default, 16 MiB on Tigris. One object holds at most 10,000 parts, so raise it when the database's compressed copy could pass 10,000 parts. The upload of a staged file holds no part: each part is read from the staging directory again as it is sent, checked against the first read, so that upload holds under a megabyte for each request in flight whatever the part size (D222). A compaction or a level-9 snapshot is written with no file behind it and holds the parts it has in flight plus the one it is filling, `part-size x (concurrency + 1)` as Go's uploader does (30 MiB at the defaults; about 1.1 GB at 100 MB parts with `concurrency: 10`), per database doing so at the same time. The setting is honoured whatever its size: nothing caps the memory but the two numbers, so lower either when that is too much, and `lsr` logs the product once for each S3 replica at start (D309). `concurrency` sets how many parts are on the wire at once for either kind; they are sent on up to `concurrency` threads of the store's own while the replicator goes on reading the next part (D233).
 - The file is read strictly: an unknown key, a key set twice, or a feature that is not built is refused at load with the key and line. Run `lsr config check <file>` (or `lsr config check -config <file>`) before a deploy.
+- Settings Go does not have live under `litestream-rs`. Go v0.5.19 and later warns of that section once at each start ("configuration contains unrecognized or duplicate key") and ignores it, so one file starts either program.
+- `part-size` and `concurrency` on the replica set the multipart part size and how many parts are sent at once. They also bound memory ([below](#part-size-and-memory)).
+- `snapshot-read-limit` in `litestream-rs` paces every read of the whole database file, for an application that slows down while a large database is copied ([below](#pacing-whole-database-reads)).
 
 [config-keys.md](config-keys.md) lists every key and what it sets.
+
+### Part size and memory
+
+`part-size` sets the multipart part size (`64MB`, for example): 5 MiB by default, 16 MiB on Tigris. `concurrency` sets how many parts are on the wire at once. They are sent on up to `concurrency` threads of the store's own while the replicator goes on reading the next part ([decisions/D233.md](decisions/D233.md)).
+
+- **Raise `part-size` for a very large database.** One object holds at most 10,000 parts, so raise it when the database's compressed copy could pass 10,000 parts.
+- **The upload of a staged file holds no part.** Each part is read from the staged file again as it is sent and checked against the first read, so the upload holds under a megabyte for each request in flight, whatever the part size ([decisions/D222.md](decisions/D222.md)).
+- **A compaction or a level-9 snapshot holds whole parts.** It is written with no file behind it, so it holds the parts in flight plus the one it is filling: `part-size x (concurrency + 1)`, as Go's uploader does. That is 30 MiB at the defaults and about 1.1 GB at 100 MB parts with `concurrency: 10`, for each database doing so at the same time.
+- **Nothing caps that memory but the two settings.** `part-size` is honoured whatever its size, so lower either setting when the product is too much. `lsr` logs the product once for each S3 replica at start ([decisions/D309.md](decisions/D309.md)).
+
+### Pacing whole-database reads
+
+`snapshot-read-limit` (in `litestream-rs`, off by default) is a byte rate a second, written with the sizes `part-size` takes, such as `30MB`. It paces every read of the whole database file: the first copy of a database to an empty replica, a level-9 snapshot, and the scheduled verify's read of the live database. Go has no such setting.
+
+It is for an application that shares its page cache and disk with the replicator and slows down while a copy of a large database runs.
+
+- **What it costs.** Under a limit the copy takes about twice the database's size divided by the limit (it reads every page twice). It holds its read transaction for that long, so the WAL grows by the application's write rate over that time, and the replica gets nothing newer than the copy's start until the copy ends.
+- **What was measured.** On an 8 GiB database with 10 commits a second, a limit of 1/16 of the disk's copy rate cut the application's read p99 by 86% and made the copy 9 times longer (WAL growth 32 MiB instead of 2 MiB). A limit of 1/4 cut it by 60% for a copy 2.7 times longer ([decisions/D311.md](decisions/D311.md)).
+- **Where to start.** At about a quarter of the disk's sequential read speed (`dd if=app.db of=/dev/null bs=1M` on a cold cache). Lower it while the application's latency during a copy is still too high.
+- **What it does not do.** Reads made while the replicator holds the application's writes (the first start's check of the database against the replica) are never paced. The limit also does not help when the application's hot pages nearly fill free memory: pacing lowers how fast the copy evicts them, not how much it reads.
 
 ## Credentials
 
@@ -82,11 +102,11 @@ lsr restore --replica s3://my-bucket/app --endpoint https://fly.storage.tigris.d
 
 The first form is Go's and reads a bare URL as AWS S3. The second restores the replica the config names for that database. The third takes the endpoint on the command line; `--endpoint` has no effect on a bare URL, so use `--replica` or a config for anything but AWS S3.
 
-- A restore never overwrites a database. An existing output is an error unless `-force` is given, and then the old file stays until the new one is complete and checked. `-if-db-not-exists` exits 0 instead when the output exists.
+- A restore never overwrites a database by default. An existing output is an error unless `-force` is given, and then the old file stays until the new one is complete and checked. With `-if-db-not-exists`, an existing output is exit 0 with nothing written.
 - `-if-replica-exists` exits 0 without writing when the replica holds no files. A replica that has files and cannot meet the request is still an error.
 - `-txid <16 hex digits>` restores the state right after that transaction. `-timestamp <RFC 3339>` restores the newest state created before that instant. An instant inside a merged file is refused unless `--allow-earlier` is given.
-- `--integrity-check quick` or `full` runs SQLite's check on the result before it is put in place. The default is `none`, as Go's. We recommend `quick` for any restore you mean to run the application on: file checksums cannot tell when pages from two writers were mixed, and `quick` catches the broken b-trees that result ([#346](https://github.com/emschwartz/litestream-rs/issues/346)). `full` adds index-against-table checks. Neither detects a restore that returned an older valid state. Cost on a warm database, about 5.8 s per GB for `quick` and 12.6 s per GB for `full`, against about 10 s per GB to restore from Tigris, so `quick` adds roughly 60%. `-restore-if-db-not-exists` on `replicate` runs no check ([decisions/D323.md](decisions/D323.md)).
-- Each restore records, in the restored database's working folder, that the database came from the replica, so a replicator started on it afterwards does not stop with `other_writer`.
+- `--integrity-check quick` or `full` runs SQLite's check on the result before it is put in place. The default is `none`, as Go's. We recommend `quick` for any restore you mean to run the application on: file checksums cannot tell when pages from two writers were mixed, and `quick` catches the broken b-trees that result ([#346](https://github.com/emschwartz/litestream-rs/issues/346)). `full` adds index-against-table checks. Neither detects a restore that returned an older valid state. Measured on a warm database, `quick` costs about 5.8 s per GB and `full` 12.6 s per GB, against about 10 s per GB to restore from Tigris, so `quick` adds roughly 60%. `-restore-if-db-not-exists` on `replicate` runs no check ([decisions/D323.md](decisions/D323.md)).
+- A restore of a database the config names records, in that database's working folder, that it came from the replica, so a replicator started on it afterwards does not stop with `other_writer`. A restore to any other path leaves only the database, as Go's does ([decisions/D215.md](decisions/D215.md)).
 
 `lsr verify --replica <url or dir>` reads and checks every file and reports what is restorable. `lsr files --replica <url or dir>` lists them.
 
@@ -147,7 +167,7 @@ lsr trust-local /data/app.db --replica s3://my-bucket/app
 lsr restore -force -o /data/app.db s3://my-bucket/app
 ```
 
-The first says this database is the right one; the next start takes a snapshot above the bucket's files. The second says the bucket is right and replaces the database with it. Then start `lsr replicate` again.
+The first says this database is the right one, and the next start takes a snapshot above the bucket's files. The second says the bucket is right, and replaces the database with it. Then start `lsr replicate` again.
 
 ## Moving from Go Litestream, and back
 
@@ -161,7 +181,7 @@ Go back only with the application stopped across the swap: stop the application,
 
 If `lsr` was killed rather than stopped, start it once and stop it cleanly before starting Go. A start after a kill may stage the database as one file of two transaction ids, and it then writes a small single-id file after it. Go can only resume from a single-id file, so a kill between the two leaves a working folder Go cannot continue ([decisions/D424.md](decisions/D424.md)).
 
-With the application running, Go can lose commits and report nothing. When the application restarts the WAL while no replicator runs (a checkpoint that completes, then a write, which SQLite's automatic checkpoint does on its own), Go continues from the start of the new WAL without a snapshot. The changes it had not copied from the old WAL never reach the replica. A restore, by Go or by `lsr`, then returns a database with later rows present and earlier ones missing, exits 0, and passes `integrity_check`.
+The reason is that, with the application running, Go can lose commits and report nothing. When the application restarts the WAL while no replicator runs (a checkpoint that completes, then a write, which SQLite's automatic checkpoint does on its own), Go continues from the start of the new WAL without a snapshot. The changes it had not copied from the old WAL never reach the replica. A restore, by Go or by `lsr`, then returns a database with later rows present and earlier ones missing, exits 0, and passes `integrity_check`.
 
 This is a defect in Go, reported as [upstream#1540](https://github.com/benbjohnson/litestream/issues/1540) and still open on 2026-12-03, with two proposed fixes not merged. We reproduced it on v0.5.18, v0.5.19 and upstream main at 0f67d7c ([#542](https://github.com/emschwartz/litestream-rs/issues/542)). It is not limited to the swap: Go started after `lsr` was killed, or after a stop of its own during which the application wrote, resumes the same way. `lsr` takes a snapshot in that case.
 

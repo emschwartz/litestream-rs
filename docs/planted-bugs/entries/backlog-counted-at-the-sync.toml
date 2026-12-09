@@ -1,0 +1,14 @@
+# The checkpoint decides whether to move a backlog out from under the barrier by the frames its
+# tick's sync counted, without reading the committed end again: a commit that lands after that
+# sync's staging write and before the barrier is copied under it on top of a backlog the engine
+# never counted. The barrier oracle grants no allowance without a read since the staging write,
+# so it finds the copy past the bound (docs/decisions/D447.md).
+name = "backlog-counted-at-the-sync"
+fix = "claude/barrier-frames"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "write_barrier::a_commit_after_the_checkpoint_counted_its_backlog_is_all_the_barrier_may_add",
+    "write_barrier::a_commit_between_the_sync_and_the_checkpoints_count_is_moved_with_the_backlog",
+]
+unaided = 50
