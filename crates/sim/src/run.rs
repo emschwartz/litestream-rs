@@ -2543,6 +2543,10 @@ impl Runner {
             let stored = self.w.remote_raw.stored();
             let top =
                 decode(&key).and_then(|file| file.pages.iter().map(|(pgno, _)| pgno.get()).max());
+            let newest = (self.corrupt_reads.iter())
+                .filter(|read| read.level() == lsr_core::Level::ZERO)
+                .max_by_key(|read| read.range().max())
+                .copied();
             key.level() == lsr_core::Level::ZERO
                 && stored.iter().any(|info| info.key == key)
                 // One of the other writer's files among the refused merge's inputs shrank the
@@ -2554,6 +2558,14 @@ impl Runner {
                         && self.w.go.stands(&info.key, info.size)
                         && top.is_some_and(|top| {
                             decode(&info.key).is_some_and(|file| file.fields.commit < top)
+                                // And the database grew back past the page by the merge's
+                                // newest input, whose commit is the output's: a merge refuses a
+                                // surviving page only while the output's commit still holds it.
+                                && newest.is_some_and(|newest| {
+                                    newest.range().min() > info.key.range().max()
+                                        && decode(&newest)
+                                            .is_some_and(|file| file.fields.commit >= top)
+                                })
                         })
                 })
                 && self.engine_files_hold_from(key)

@@ -405,6 +405,48 @@ fn a_mixed_chain_with_no_shrink_excuses_no_refusal() {
     );
 }
 
+/// The shrunk mixed chain cut after the other writer's files: the engine staged `1-2` at 8
+/// pages, the database shrank to 7, and the other writer's `4-4` and `5-5` hold 7 pages; no
+/// later file grows the database back. A merge skips page 8 of `1-2` as above the output's
+/// commit, so a clean engine refuses nothing. The plant
+/// `judge-excuses-a-surviving-page-the-database-never-regrew-to` checks the shrink before that
+/// bound and refuses `1-2`; the other writer did shrink below its top page, but nothing grew back
+/// past it, so the refusal is the engine's and the run must fail (`docs/decisions/D459.md`).
+#[test]
+fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
+    let mut ops = mixed_chain(true);
+    let last_other = ops
+        .iter()
+        .rposition(|op| matches!(op, Op::SecondWriter { .. }))
+        .expect("the other writer's ops");
+    ops.truncate(last_other + 1);
+    ops.push(Op::ClockJump(31_000));
+    ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    let report = run_ops(
+        Seed::new(0x4696_5a02_acf1_824c),
+        &ops,
+        &Opts {
+            permanent: Vec::new(),
+            ..mixed_chain_opts()
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    // The other writer's files stood, the snapshot merged the chain, and nothing was refused.
+    assert_eq!(
+        report.reach.get("second_writer.put"),
+        2,
+        "{:?}",
+        report.reach
+    );
+    assert!(report.reach.get("put.level.9") > 0, "{:?}", report.reach);
+    assert_eq!(
+        report.reach.get("second_writer.remote_corrupt_judged"),
+        0,
+        "{:?}",
+        report.reach
+    );
+}
+
 /// The engine's own level-1 files, merged into level 2: a refusal there names a file the
 /// engine wrote, never the other writer's, and the excuse of `docs/decisions/D439.md` is for
 /// level 0 alone (`docs/decisions/D459.md`). A clean engine merges them and degrades nothing; the
