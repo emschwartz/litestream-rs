@@ -413,7 +413,7 @@ pub enum WarningKind {
         /// What it was read as.
         value: GoDuration,
     },
-    /// `$NAME` or `${NAME}` with no such variable, expanded to nothing as Go does.
+    /// `$NAME` or `${NAME}` with no such variable and no default, expanded to nothing as Go does.
     #[error("environment variable {name} is not set; it expands to nothing, as in Go")]
     UnsetVariable {
         /// The variable.

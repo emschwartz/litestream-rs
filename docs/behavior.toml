@@ -2291,11 +2291,11 @@ notes = "Go names the compaction of level 9 a snapshot; the level-9 files here a
 table = "Config and startup"
 id = "CFG-51"
 circumstance = "A `$NAME` or `${NAME}` that is not set, in a config file read with environment expansion. Go expands the whole file as text and says nothing; one in a comment or a key or value is the same to it"
-response = "expands to nothing, as Go. This daemon warns once per name when the parsed file shows a key or value read it, and is silent when the reference is only in a comment (`# the price is $9`), where Go is silent too. A file that does not parse keeps every warning"
+response = "expands to nothing, as Go. `${NAME:-default}` takes the default when NAME is unset or empty and is not warned of, as Go v0.5.20 and later read it (D466). This daemon warns once per name when the parsed file shows a key or value read it, and is silent when the reference is only in a comment (`# the price is $9`), where Go is silent too. A file that does not parse keeps every warning"
 signal = "a config warning, or none"
 at_risk = "None"
 recovery = "Set the variable, or write `$` for the character"
-detected_by = "config::`env::an_unset_reference_in_a_comment_is_silent`, config::`env::an_unset_reference_that_changes_a_value_still_warns`, config::`env::only_the_names_a_value_reads_are_warned`, config::`env::an_unset_variable_is_empty_and_warned_once`; plant::`unset-in-a-comment-warns`"
+detected_by = "config::`env::an_unset_reference_in_a_comment_is_silent`, config::`env::an_unset_reference_that_changes_a_value_still_warns`, config::`env::only_the_names_a_value_reads_are_warned`, config::`env::an_unset_variable_is_empty_and_warned_once`, config::`env::a_default_stands_in_for_an_unset_or_empty_variable`; plant::`unset-in-a-comment-warns`"
 notes = "The check parses the file once more with each unset name replaced by a marker, and looks for the marker in the keys and values"
 
 [[row]]
