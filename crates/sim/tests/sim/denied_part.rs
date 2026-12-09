@@ -152,19 +152,96 @@ fn a_part_refused_in_another_tasks_step_is_reported_at_the_next_poll() {
         clock_law: ClockLaw::EachRead,
         ..Opts::default()
     };
-    let (mut failed, mut carried, mut reported) = (Vec::new(), 0, 0);
+    let mut failed = Vec::new();
+    let mut carried_seeds = 0;
     for n in 1..=64 {
         match run_ops(Seed::new(n), &ops, &opts) {
             Ok(report) => {
-                carried += report.reach.get("http_fault.denial_in_flight.other_step");
-                reported += report.reach.get("http_fault.denial_reported_later");
+                let reach = |key| report.reach.get(key);
+                if reach("http_fault.denial_in_flight.other_step") == 0 {
+                    continue;
+                }
+                carried_seeds += 1;
+                // The carried refusal ends in the engine's report of it or in a stop, never in
+                // a restart or a history that ends with it still owed.
+                let ended = reach("http_fault.denial_reported_later")
+                    + reach("http_fault.denial_overtaken");
+                if ended == 0 || reach("http_fault.denial_lost_at_restart") > 0 {
+                    failed.push(format!("seed {n}: a carried refusal ended unreported"));
+                }
             }
             Err(failure) => failed.push(format!("seed {n}: {failure}")),
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
     // Which tick the part meets the fault in is the seed's draw: some must carry the refusal
-    // out of another task's step, and the engine must report what was carried.
-    assert!(carried > 0, "no seed refused a part in another task's step");
-    assert!(reported > 0, "no carried refusal was reported later");
+    // out of another task's step.
+    assert!(
+        carried_seeds > 0,
+        "no seed refused a part in another task's step"
+    );
+}
+
+/// The same refusal carried out of another task's step, then a clean restart: the drain polls the
+/// upload, so the refusal is reported before the process ends, and no file is published over the
+/// refused part on the way (`docs/decisions/D457.md`).
+#[test]
+fn a_part_refused_in_another_tasks_step_is_reported_before_a_clean_restart() {
+    let ops = [
+        Op::Shutdown,
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::CommitInTick { pages: 1 },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::HttpFault(HttpFault::Denied(
+            HttpShape::UploadPart,
+            DenialCode::AllAccessDisabled,
+        )),
+        Op::Tick,
+        Op::Shutdown,
+        Op::Tick,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only: true,
+        remote_parts: Parts::new(64, 3),
+        clock_law: ClockLaw::EachRead,
+        ..Opts::default()
+    };
+    let mut failed = Vec::new();
+    let mut carried_seeds = 0;
+    for n in 1..=64 {
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => {
+                let reach = |key| report.reach.get(key);
+                if reach("http_fault.denial_in_flight.other_step") == 0 {
+                    continue;
+                }
+                carried_seeds += 1;
+                if reach("http_fault.denial_reported_later") == 0
+                    || reach("http_fault.denial_lost_at_restart") > 0
+                {
+                    failed.push(format!("seed {n}: the restart came before the report"));
+                }
+            }
+            Err(failure) => failed.push(format!("seed {n}: {failure}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert!(
+        carried_seeds > 0,
+        "no seed refused a part in another task's step"
+    );
 }

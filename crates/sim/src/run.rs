@@ -844,7 +844,15 @@ impl Runner {
     fn reboot(&mut self) {
         self.note_late_sent();
         self.processes = self.processes.saturating_add(1);
-        // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
+        // The old process's in-flight upload dies with it, polled or not, and the new one knows
+        // none of the old one's failures (docs/BEHAVIOR.md BOOT-21, UP-15; a drain cut by its
+        // deadline aborts the send unpolled, RUN-24): a refusal still carried is lost with it,
+        // and the new process meets a refusal that lasts afresh. An engine that answered the
+        // refusal before the restart with another cause, a retry, or a publish over the part is
+        // failed in that tick (`Runner::judge_carried_denial`).
+        if !self.denial_in_flight.is_empty() {
+            self.report.reach.bump("http_fault.denial_lost_at_restart");
+        }
         self.denial_in_flight.clear();
         self.engine_known.forget();
         self.level_zero_begun_at_boot = self.w.remote_recorder.level_zero_begun();
