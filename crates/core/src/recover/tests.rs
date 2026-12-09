@@ -1730,3 +1730,103 @@ fn a_header_probe_the_verified_read_disagrees_with_gets_no_verdict() {
     }
     assert!(judged > 0, "no flip decoded to another header");
 }
+
+/// `fresh`'s two transactions as level-0 files 1 and 2 the way Go stages them: no chain tip in
+/// the node id, so only the comparison of the files below the newest one with the WAL
+/// (`rewritten_below`) can see that an earlier transaction was rewritten.
+fn go_tx_files() -> [Vec<u8>; 2] {
+    const FRAME: u64 = 24 + 512;
+    let head = *reader(fresh().file_bytes()).header();
+    let (salt1, salt2) = (head.salts().salt1, head.salts().salt2);
+    let file = |id: u64, start: u64, pages: [u32; 2], commit: u32| {
+        let origin = WalOrigin::new(32 + start * FRAME, 2 * FRAME, salt1, salt2).unwrap();
+        let fields = crate::sync::header_fields(
+            lsr_ltx::TxidRange::single(txid(id)),
+            nz(commit),
+            PS,
+            origin,
+            ts(7),
+            0,
+        );
+        let mut enc =
+            lsr_ltx::Encoder::new(Vec::new(), lsr_ltx::Header::new(fields).unwrap()).unwrap();
+        for n in pages {
+            enc.write_page(pg(n), &vec![u8::try_from(n).unwrap(); PS.bytes()])
+                .unwrap();
+        }
+        enc.finish(None).unwrap().0
+    };
+    [file(1, 0, [1, 2], 2), file(2, 2, [2, 3], 3)]
+}
+
+/// The boot's verdict over `now` with `go_tx_files` staged, the read of file 1 returning the
+/// bit at `flip` flipped once; a fault is a boot that judged nothing and tries again.
+fn boot_over_go_files(now: &FakeWal, flip: Option<u64>) -> Result<Recovered, Fault> {
+    let [first, second] = go_tx_files();
+    let store = crate::mem::flip::FlipOnce::default();
+    let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(txid(1)));
+    *store.flip.lock().unwrap() = flip.map(|at| (key, at));
+    let newest = crate::conformance::block_on(async {
+        put(&store.inner, 1, &first).await;
+        put(&store.inner, 2, &second).await;
+        let mut r = reader(now.file_bytes());
+        NewestStagedFile::load(&store, Some(BootWal::recovered(&mut r))).await
+    })?
+    .unwrap();
+    Ok(recover(
+        Some(PositionSource::Boot(&newest)),
+        &view(now),
+        None,
+    ))
+}
+
+proptest! {
+    /// A staged file below the newest one that reads back with other bytes once never lets a
+    /// boot continue over a WAL whose first transaction was regrown with other content: either
+    /// the comparison sees the rewrite, or the bad read leaves the newest file unproven. Over the
+    /// original WAL the bad read may cost a snapshot the boot doubts and retries, never a rewind.
+    #[test]
+    fn a_bad_read_below_the_newest_file_never_hides_a_regrown_first_transaction(
+        fills in (fill(), fill()),
+        size in 2_u32..=3,
+        flip in prop::option::of(0_u64..1200),
+    ) {
+        let now = regrown_first(fills, size);
+        let original = fills == (1, 2) && size == 2;
+        let got = boot_over_go_files(&now, flip);
+        prop_assert!(flip.is_some() || got.is_ok(), "{got:?}");
+        let Ok(recovered) = got else {
+            return Ok(());
+        };
+        let unproven = matches!(
+            recovered,
+            Recovered::Snapshot { cause: SnapshotCause::NewestStagedFileUnreadable, .. }
+        );
+        match (original, flip) {
+            (true, None) => prop_assert!(matches!(recovered, Recovered::Continue(_)), "{recovered:?}"),
+            (true, Some(_)) => prop_assert!(
+                matches!(recovered, Recovered::Continue(_)) || unproven,
+                "{flip:?}: {recovered:?}"
+            ),
+            (false, _) => prop_assert!(
+                is_rewound(recovered) || unproven,
+                "{fills:?} {size} {flip:?}: {recovered:?}"
+            ),
+        }
+    }
+}
+
+/// Two faults that hide a rewrite from a boot over files Go staged: a power loss dropped the
+/// first transaction and the application wrote other bytes in its place, and the boot's read
+/// of that transaction's staged file returned a bit flipped in its header. The comparison must
+/// not stop at the bad read and continue over the rewritten WAL.
+#[test]
+fn a_flipped_header_read_below_the_newest_file_does_not_hide_a_rewrite() {
+    let now = regrown_first((1, 0xEE), 2);
+    assert!(is_rewound(boot_over_go_files(&now, None).unwrap()));
+    let recovered = boot_over_go_files(&now, Some(50));
+    assert!(
+        !matches!(recovered, Ok(Recovered::Continue(_))),
+        "a rewritten WAL continued: {recovered:?}"
+    );
+}

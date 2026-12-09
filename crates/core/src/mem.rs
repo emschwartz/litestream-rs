@@ -466,6 +466,8 @@ impl Upload for MemUpload {
 }
 
 #[cfg(test)]
+pub(crate) mod flip;
+#[cfg(test)]
 pub(crate) mod reread;
 #[cfg(test)]
 pub(crate) mod short;
