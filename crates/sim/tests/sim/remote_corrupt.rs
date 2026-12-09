@@ -156,17 +156,16 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
     assert!(reported > 0, "maintenance reported the object in no run");
 }
 
-/// Another writer's files at ids the engine burned as its own, and a shrink between them and
-/// the engine's next file: the replica holds the Go-shaped writer's `6-6` and `7-7` (the
-/// database vacuumed to 6 pages before the second) where the engine had staged its bridge
-/// `6-7`, and the engine, taking those ids as its own (`docs/decisions/D425.md`), puts its
-/// cap `8-8` of 7 pages and page 1 above them. The first snapshot merges both writers' files,
-/// finds page 7 surviving the shrink in `6-6`, and maintenance degrades `RemoteCorrupt`:
-/// a true report of a chain no database ever was. The judge failed it as a bug before
-/// (`docs/decisions/D439.md`); the next snapshot reads the database and the run passes.
-#[test]
-fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
-    let ops = [
+/// Another writer's files at ids the engine burned as its own, and a shrink between them: the
+/// replica holds the Go-shaped writer's `6-6` and `7-7` (the database vacuumed to 6 pages before
+/// the second) where the engine had staged its bridge `6-7` and not sent it. The engine took
+/// those ids as its own (`docs/decisions/D425.md`), put its cap `8-8` of 7 pages and page 1
+/// above them, and its first snapshot refused the merge of both writers' files
+/// (`docs/decisions/D439.md`). Now the listing that would confirm `7-7` finds no chain checksum in
+/// it where the staged bridge records one, and the engine stops for another writer before it puts
+/// anything above it (`docs/decisions/D497.md`, fresh seed 0x44d0aa1f00bb92b2).
+fn d439_ops() -> Vec<Op> {
+    vec![
         Op::Vacuum { page_size: None },
         Op::SecondWriter { ticks: 4 },
         Op::Spill,
@@ -190,8 +189,11 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
             hold: Hold::Wal(WalOp::TearHeader),
             ticks: 4,
         },
-    ];
-    let opts = Opts {
+    ]
+}
+
+fn d439_opts() -> Opts {
+    Opts {
         drawn: true,
         block_crash_law: true,
         overlap: true,
@@ -208,40 +210,51 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
         ),
         record: true,
         ..Opts::default()
-    };
-    let report = match run_ops(Seed::new(0x44d0_aa1f_00bb_92b2), &ops, &opts) {
+    }
+}
+
+/// The engine never stopped for the other writer: a scenario judging the merges of both writers'
+/// files needs the chain built, and a stop would let its assertions of "nothing refused" pass for
+/// nothing.
+fn assert_built_on_the_other_writer(report: &lsr_sim::run::RunReport) {
+    assert!(
+        !report
+            .seen
+            .iter()
+            .any(|seen| matches!(seen, Seen::Stop(lsr_core::StopCause::OtherWriter))),
+        "the engine stopped for the other writer before the chain was built"
+    );
+}
+
+/// The responses that continue past another writer: the engine builds on its files.
+fn interleave() -> lsr_core::Responses {
+    lsr_core::Responses {
+        other_writer: lsr_core::OtherWriter::ContinueAndInterleaveHistories,
+        ..lsr_core::Responses::GO_LIKE
+    }
+}
+
+#[test]
+fn a_chain_of_both_writers_files_stops_for_another_writer_before_any_merge() {
+    let report = match run_ops(Seed::new(0x44d0_aa1f_00bb_92b2), &d439_ops(), &d439_opts()) {
         Ok(report) => report,
         Err(failure) => panic!("{failure}"),
     };
+    assert_stopped_before_any_merge(&report);
+}
+
+/// The engine stopped for another writer, and no merge of both writers' files was refused.
+fn assert_stopped_before_any_merge(report: &lsr_sim::run::RunReport) {
     assert!(
-        report.seen.iter().any(|seen| matches!(
-            seen,
-            Seen::Event(Event::Degraded {
-                task: Task::Maintenance,
-                cause: DegradedCause::RemoteCorrupt,
-                ..
-            })
-        )),
-        "maintenance did not report the mixed chain"
+        report
+            .seen
+            .iter()
+            .any(|seen| matches!(seen, Seen::Stop(lsr_core::StopCause::OtherWriter))),
+        "the engine did not stop for the other writer"
     );
-    // What the excuse rests on: the engine named the other writer's `6-6` as the input it could
-    // not merge, that file still stands, and the store damaged nothing.
-    assert!(
-        report.remote_damaged.is_empty(),
-        "the store damaged an object"
-    );
-    assert!(
-        report.reach.get("second_writer.remote_corrupt_excused") > 0,
-        "the excuse was not counted"
-    );
-    // One refusal, judged once and excused once: a second refusal of the same chain, or one the
-    // excuse did not take, shows here.
     assert_eq!(
-        (
-            report.reach.get("second_writer.remote_corrupt_judged"),
-            report.reach.get("second_writer.remote_corrupt_excused"),
-        ),
-        (1, 1),
+        report.reach.get("second_writer.remote_corrupt_judged"),
+        0,
         "{:?}",
         report.reach
     );
@@ -249,14 +262,13 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
 
 /// The same mixed chain, named at the engine's own file: the engine stages `1-2` (8 pages) and
 /// `3-3`, the database shrinks to 7 pages, the Go-shaped other writer puts `4-4` and `5-5` of 7
-/// pages at ids the engine took as its own (`docs/decisions/D425.md`), and the engine puts `6-6`
-/// of 8 pages, page 5 alone, over the state it staged. The first snapshot finds page 8 in `1-2`
-/// surviving the shrink in the other writer's `4-4` and names `1-2`, the engine's own. Every
-/// file of the engine's holds the commit it was staged from, so the other writer's files are the
-/// only ones to blame: the judge failed this as a bug before (fresh seed 0x46965a02acf1824c,
-/// shrunk; `docs/decisions/D459.md`).
-/// The mixed chain of `a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt`,
-/// with the database shrunk before the other writer's files (`shrink`) or left at its size.
+/// pages at ids the engine took as its own (`docs/decisions/D425.md`), and the engine put `6-6`
+/// of 8 pages, page 5 alone, over the state it staged; the first snapshot found page 8 in `1-2`
+/// surviving the shrink in the other writer's `4-4` and named `1-2`, the engine's own (fresh seed
+/// 0x46965a02acf1824c, shrunk; `docs/decisions/D459.md`). Under the default responses the engine
+/// now stops for another writer at the listing that would confirm `5-5` (`docs/decisions/D497.md`);
+/// a configuration that continues past another writer still builds the chain. The ops, with the
+/// database shrunk before the other writer's files (`shrink`) or left at its size.
 fn mixed_chain(shrink: bool) -> Vec<Op> {
     let mut ops = vec![
         Op::Shutdown,
@@ -329,7 +341,7 @@ fn mixed_chain_opts() -> Opts {
 }
 
 #[test]
-fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
+fn a_mixed_chain_named_at_the_engines_own_file_stops_for_another_writer_before_any_merge() {
     let report = match run_ops(
         Seed::new(0x4696_5a02_acf1_824c),
         &mixed_chain(true),
@@ -338,38 +350,7 @@ fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
         Ok(report) => report,
         Err(failure) => panic!("{failure}"),
     };
-    assert!(
-        report.seen.iter().any(|seen| matches!(
-            seen,
-            Seen::Event(Event::Degraded {
-                task: Task::Maintenance,
-                cause: DegradedCause::RemoteCorrupt,
-                ..
-            })
-        )),
-        "maintenance did not report the mixed chain"
-    );
-    // What the excuse rests on: the other writer's files stand above the named key, and the
-    // store damaged nothing.
-    assert!(
-        report.remote_damaged.is_empty(),
-        "the store damaged an object"
-    );
-    assert!(
-        report.reach.get("second_writer.remote_corrupt_excused") > 0,
-        "the excuse was not counted"
-    );
-    // One refusal, judged once and excused once: a second refusal of the same chain, or one the
-    // excuse did not take, shows here.
-    assert_eq!(
-        (
-            report.reach.get("second_writer.remote_corrupt_judged"),
-            report.reach.get("second_writer.remote_corrupt_excused"),
-        ),
-        (1, 1),
-        "{:?}",
-        report.reach
-    );
+    assert_stopped_before_any_merge(&report);
 }
 
 /// The mixed chain with the database never shrunk: the other writer's `4-4` and `5-5` stand
@@ -385,10 +366,15 @@ fn a_mixed_chain_with_no_shrink_excuses_no_refusal() {
         &mixed_chain(false),
         &Opts {
             permanent: Vec::new(),
+            // The default responses stop at the listing that would confirm the other writer's
+            // file inside the engine's bridge (`docs/decisions/D497.md`); this configuration builds
+            // the chain the merges are judged on.
+            responses: interleave(),
             ..mixed_chain_opts()
         },
     )
     .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_built_on_the_other_writer(&report);
     // The other writer's files stood and the snapshot merged them; nothing was refused.
     assert_eq!(
         report.reach.get("second_writer.put"),
@@ -427,10 +413,14 @@ fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
         &ops,
         &Opts {
             permanent: Vec::new(),
+            // As `a_mixed_chain_with_no_shrink_excuses_no_refusal`: the default responses stop
+            // before the chain exists.
+            responses: interleave(),
             ..mixed_chain_opts()
         },
     )
     .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_built_on_the_other_writer(&report);
     // The other writer's files stood, the snapshot merged the chain, and nothing was refused.
     assert_eq!(
         report.reach.get("second_writer.put"),
@@ -454,7 +444,11 @@ fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
 /// `judge-excuses-a-merge-that-took-an-older-copy` lets the oldest copy win, finds `1-2`'s page 8
 /// below the other writer's shrink, and refuses `1-2`; every other condition of the excuse holds,
 /// but a newer copy of the page stands above the shrink, so the run must fail
-/// (`docs/decisions/D459.md`).
+/// (`docs/decisions/D459.md`). Since the default responses stop at the other writer's file inside
+/// the engine's bridge, it runs under the responses that continue past another writer, where no
+/// seed of these operations reaches the older-copy merge, so this stays a regression run
+/// (`docs/decisions/D497.md`). The plant's ledger entry names `faults::app_autocheckpoints`,
+/// where the stale page it keeps gives a restore no commit made.
 #[test]
 fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
     let mut ops = mixed_chain(true);
@@ -466,8 +460,18 @@ fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
     if let Some(op) = shrink.checked_sub(1).and_then(|at| ops.get_mut(at)) {
         *op = Op::CommitInTick { pages: 8 };
     }
-    let report = run_ops(Seed::new(0x4696_5a02_acf1_824c), &ops, &mixed_chain_opts())
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(
+        Seed::new(0x4696_5a02_acf1_824c),
+        &ops,
+        &Opts {
+            // As `a_mixed_chain_with_no_shrink_excuses_no_refusal`: the default responses stop
+            // before the chain exists.
+            responses: interleave(),
+            ..mixed_chain_opts()
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_built_on_the_other_writer(&report);
     assert_eq!(
         report.reach.get("second_writer.put"),
         2,
@@ -687,4 +691,349 @@ fn a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain() {
         );
     }
     assert!(short > 0, "the store left no short object in any run");
+}
+
+/// A level-0 file the store kept damaged behind a sound header and tail, below six later ones:
+/// the boot's read-back passes it (`docs/decisions/D272.md`) and every retry of the level-1
+/// compaction reads all seven inputs again before maintenance reports `RemoteCorrupt` once
+/// more. The read budget allowed each retry two reads, as if it read one header and one
+/// file, and failed the run (fresh simulator seed 0x4fdc8f597c7fa0e6: 104 retries over about
+/// 124 inputs each). A retry is charged the inputs of the compaction over the damaged file.
+#[test]
+fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
+    let ladder = lsr_sim::ladder::Ladder::new(
+        vec![2943, 14715, 73575],
+        220_725,
+        339_802,
+        Some(25751),
+        1638,
+    )
+    .expect("a ladder");
+    let (report, retries) = merge_over_a_damaged_input(Some(ladder));
+    assert!(retries >= 50, "maintenance retried {retries} times");
+    // Judged against excused: every report is counted as charged or not, and most are charged.
+    let charged = report.reach.get("budget.corrupt_retry.charged");
+    let uncharged = report.reach.get("budget.corrupt_retry.uncharged");
+    assert_eq!(charged + uncharged, retries);
+    assert!(charged >= 50, "charged {charged} of {retries}");
+    assert!(
+        report.reach.get("budget.corrupt_retry_inputs") >= 7 * charged,
+        "{:?}",
+        report.reach
+    );
+}
+
+/// A merge that fails on a damaged input is run again no sooner than its level's interval, as
+/// Go's compaction monitor runs it again only at the next interval
+/// (`.upstream/litestream/store.go`, `monitorCompactionLevel`). Under Go's intervals (30 s for
+/// level 1) the engine retried 10 s and then 20 s after a failure, reading every input again.
+#[test]
+fn a_merge_over_a_damaged_input_waits_its_level_interval_before_running_again() {
+    retries_wait(None, std::time::Duration::from_secs(30), 10);
+}
+
+/// The same wait for a level whose interval is longer than the five minutes every other retry
+/// wait is capped at: Go waits the whole interval, and so does the engine (the owner's ruling in
+/// `docs/decisions/D458.md`). The engine waited at most five minutes.
+#[test]
+fn a_merge_over_a_damaged_input_waits_a_level_interval_past_five_minutes() {
+    let ladder =
+        lsr_sim::ladder::Ladder::new(LONG_LEVELS.to_vec(), 86_400_000, 86_400_000, None, 1_000);
+    retries_wait(ladder, std::time::Duration::from_secs(600), 2);
+}
+
+/// Level intervals of ten minutes, an hour and two hours.
+const LONG_LEVELS: [u64; 3] = [600_000, 3_600_000, 7_200_000];
+
+/// Runs the shrunk merge under `ladder` and asserts at least `least` reports of maintenance
+/// degraded `RemoteCorrupt`. Each retry of one process's spell ran at least `interval` after the
+/// last and no later than the first tick past the until the engine announced, and each announced
+/// wait is no longer than `interval` past its tick, plus that tick's step.
+fn retries_wait(
+    ladder: Option<lsr_sim::ladder::Ladder>,
+    interval: std::time::Duration,
+    least: usize,
+) {
+    assert!(ladder.is_some() || interval == std::time::Duration::from_secs(30));
+    let (report, _) = merge_over_a_damaged_input(ladder);
+    // Each attempt: its spell's start, the instant of the tick it ran in, the instant of the last
+    // maintenance pass before that one, its until, and the step from the last tick at an earlier
+    // instant, which the engine's clock may have reached.
+    let mut ticks: (Option<lsr_ltx::Timestamp>, Option<lsr_ltx::Timestamp>) = (None, None);
+    let mut passes: Vec<lsr_ltx::Timestamp> = Vec::new();
+    // Each tick that did other work: a job other than this merge may take the turn at its until.
+    let mut busy: Vec<lsr_ltx::Timestamp> = Vec::new();
+    let mut attempts = Vec::new();
+    for seen in &report.seen {
+        if let Seen::Event(event) = seen
+            && !matches!(
+                event,
+                Event::Idle
+                    | Event::Maintained {
+                        event: lsr_core::MaintainedEvent::Waiting { .. },
+                        ..
+                    }
+                    | Event::Degraded { .. }
+            )
+        {
+            busy.extend(ticks.0);
+        }
+        match seen {
+            Seen::Tick { at, .. } if ticks.0 != Some(*at) => ticks = (Some(*at), ticks.0),
+            Seen::Tick { .. } => {}
+            Seen::Event(Event::Maintained { .. }) => passes.extend(ticks.0),
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                since,
+                until,
+            }) => {
+                if let (Some(at), earlier) = ticks {
+                    let before = passes.iter().rev().find(|pass| **pass < at).copied();
+                    let step = earlier.map_or(std::time::Duration::ZERO, |earlier| {
+                        at.saturating_duration_since(earlier)
+                    });
+                    attempts.push((*since, at, before, *until, step));
+                    passes.push(at);
+                }
+            }
+            Seen::Event(_)
+            | Seen::Stop(_)
+            | Seen::Recovered(_)
+            | Seen::Snapshot(_)
+            | Seen::Oracle => {}
+        }
+    }
+    assert!(attempts.len() >= least, "{} reports", attempts.len());
+    // When each retry really ran, from the ticks it ran in, not from what the engine announced:
+    // no sooner than the interval after the last, and in the first maintenance pass after the
+    // announced until or the one at it, give or take the announcing tick's step, as below. Past
+    // that only while other work held every tick since.
+    for pair in attempts.windows(2) {
+        let [
+            (since_a, at_a, _, until_a, step_a),
+            (since_b, at_b, before_b, _, _),
+        ] = pair
+        else {
+            continue;
+        };
+        if since_a != since_b {
+            continue;
+        }
+        let gap = at_b.saturating_duration_since(*at_a);
+        assert!(
+            gap >= interval,
+            "retried {gap:?} after the last: {attempts:?}"
+        );
+        let due = until_a.saturating_add(*step_a);
+        assert!(
+            before_b.is_none_or(|before| before <= due),
+            "retried at {at_b:?}, a pass past {until_a:?} went by first: {attempts:?}"
+        );
+        assert!(
+            *at_b <= due || busy.iter().any(|tick| *tick >= *until_a && tick < at_b),
+            "retried at {at_b:?}, past {until_a:?} and a {step_a:?} step with nothing else to do: {attempts:?}"
+        );
+    }
+    // What the engine announced: the level's interval from the attempt's tick, give or take the
+    // step from the tick before, which the engine's clock may have reached.
+    for (_, at, _, until, step) in &attempts {
+        let wait = until.saturating_duration_since(*at);
+        assert!(
+            wait <= interval.saturating_add(*step),
+            "announced {wait:?} past its tick, over {interval:?} and a {step:?} step"
+        );
+    }
+}
+
+/// Nine operations shrunk from the seed: a corrupt publish of a level-0 file a kill leaves on the
+/// replica, then a long hold while maintenance retries the merge over it. Returns the report and
+/// how many times maintenance reported `RemoteCorrupt`.
+fn merge_over_a_damaged_input(
+    ladder: Option<lsr_sim::ladder::Ladder>,
+) -> (lsr_sim::RunReport, u64) {
+    let ops = [
+        Op::SecondWriter { ticks: 4 },
+        Op::CommitInTick { pages: 0 },
+        Op::SecondWriter { ticks: 2 },
+        Op::CommitInTick { pages: 0 },
+        Op::SecondWriter { ticks: 4 },
+        Op::SecondWriter { ticks: 2 },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::CorruptPublish,
+        },
+        Op::Hold {
+            hold: Hold::ReadersHeld,
+            ticks: 4,
+        },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::TruncateAtFrame(0)),
+            ticks: 185,
+        },
+    ];
+    let opts = Opts {
+        overlap: true,
+        latency_tail: true,
+        after_restart: AfterRestart::Busy,
+        truncate_pages: std::num::NonZeroU32::new(2),
+        ladder,
+        record: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x4fdc_8f59_7c7f_a0e6), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    // What the charge rests on: the store's own record of the damaged object, and the engine
+    // reporting it again and again.
+    assert!(
+        !report.remote_damaged.is_empty(),
+        "the store damaged nothing"
+    );
+    let retries = report
+        .seen
+        .iter()
+        .filter(|seen| {
+            matches!(
+                seen,
+                Seen::Event(Event::Degraded {
+                    task: Task::Maintenance,
+                    cause: DegradedCause::RemoteCorrupt,
+                    ..
+                })
+            )
+        })
+        .count();
+    (report, u64::try_from(retries).expect("a count"))
+}
+
+/// A level-2 merge over a damaged level-1 file fails and holds level 2 for its interval. Levels
+/// are planned lowest first, so when the hold ends a level-1 merge runs and succeeds before level
+/// 2 runs again. Maintenance must not report that success as a recovery while level 2 is still
+/// held over the damaged file: the next level-2 merge degrades again, and health flaps.
+#[test]
+fn maintenance_does_not_recover_while_a_level_waits_over_a_damaged_input() {
+    let mut scenario = lsr_sim::scenario::corrupt_l1_publish_then_power_loss();
+    // Past the power loss and its restore, half an hour in five-minute steps: level 2's
+    // interval, so level 2 merges over the damaged file again at each.
+    let restore = scenario
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::Restore))
+        .unwrap();
+    scenario.ops.truncate(restore + 1);
+    for _ in 0..6 {
+        scenario.ops.push(Op::Commit {
+            pages: 2,
+            grow: false,
+        });
+        scenario.ops.extend(std::iter::repeat_n(Op::Tick, 4));
+        scenario.ops.push(Op::ClockJump(300_000));
+        scenario.ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    }
+    let opts = Opts {
+        record: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(scenario.seed, &scenario.ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        !report.remote_damaged.is_empty(),
+        "the store damaged nothing"
+    );
+    let mut recovered = false;
+    let mut degraded = 0;
+    for seen in &report.seen {
+        match seen {
+            Seen::Recovered(Task::Maintenance) => recovered = true,
+            Seen::Event(Event::Booted { .. }) => recovered = false,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            }) => {
+                degraded += 1;
+                assert!(
+                    !recovered,
+                    "recovered, then degraded again: {:?}",
+                    report.seen
+                );
+            }
+            Seen::Recovered(_)
+            | Seen::Event(_)
+            | Seen::Stop(_)
+            | Seen::Snapshot(_)
+            | Seen::Oracle
+            | Seen::Tick { .. } => {}
+        }
+    }
+    assert!(degraded >= 3, "{degraded} reports");
+}
+
+/// With retention off and no writes, the snapshot that covers a damaged level-1 file is the last
+/// job for a day. The next listing shows level 2 starting above it, which ends the hold over the
+/// damage, and that pass reports the recovery as it waits: no other job's success comes first
+/// (`docs/decisions/D458.md`).
+#[test]
+fn an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered() {
+    let scenario = lsr_sim::scenario::corrupt_l1_publish_then_power_loss();
+    let opts = Opts {
+        record: true,
+        retention: lsr_core::RetentionMode::Off,
+        ..Opts::default()
+    };
+    let report = match run_ops(scenario.seed, &scenario.ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        !report.remote_damaged.is_empty(),
+        "the store damaged nothing"
+    );
+    let job = |seen: &Seen| match seen {
+        Seen::Event(Event::Maintained { event, .. }) => !matches!(
+            event,
+            lsr_core::MaintainedEvent::Waiting { .. } | lsr_core::MaintainedEvent::Replan
+        ),
+        Seen::Event(_)
+        | Seen::Stop(_)
+        | Seen::Recovered(_)
+        | Seen::Snapshot(_)
+        | Seen::Oracle
+        | Seen::Tick { .. } => false,
+    };
+    let snapshot = report
+        .seen
+        .iter()
+        .rposition(|seen| {
+            matches!(
+                seen,
+                Seen::Event(Event::Maintained {
+                    event: lsr_core::MaintainedEvent::Snapshot(_),
+                    ..
+                })
+            )
+        })
+        .unwrap();
+    let after = report.seen.get(snapshot + 1..).unwrap_or_default();
+    let recovered = after
+        .iter()
+        .position(|seen| matches!(seen, Seen::Recovered(Task::Maintenance)));
+    let next_job = after.iter().position(job);
+    assert!(
+        recovered.is_some_and(|recovered| next_job.is_none_or(|job| recovered < job)),
+        "recovered at {recovered:?}, the next job at {next_job:?}: {:?}",
+        report.seen
+    );
+    // The recovery judge's floor: this recovery came after a level held over the damage.
+    assert!(
+        report.reach.get("recovery_over_damage.judged") >= 1,
+        "{:?}",
+        report.reach
+    );
 }

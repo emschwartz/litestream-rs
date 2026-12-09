@@ -54,6 +54,8 @@ pub enum FaultKind {
     RemoteCorrupt,
     /// [`Fault::RemoteAheadOfLocal`].
     RemoteAheadOfLocal,
+    /// [`Fault::BridgeIdTaken`].
+    BridgeIdTaken,
     /// [`Fault::OwnFileReplaced`].
     OwnFileReplaced,
     /// [`Fault::RemoteRegressed`].
@@ -104,7 +106,7 @@ pub enum FaultKind {
 
 impl FaultKind {
     /// Every fault, in the order of [`Fault`].
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::StoreTransient,
         Self::StoreThrottled,
         Self::StoreCredentials,
@@ -118,6 +120,7 @@ impl FaultKind {
         Self::StoreRefused,
         Self::RemoteCorrupt,
         Self::RemoteAheadOfLocal,
+        Self::BridgeIdTaken,
         Self::OwnFileReplaced,
         Self::RemoteRegressed,
         Self::StagedLost,
@@ -171,6 +174,7 @@ impl From<&Fault> for FaultKind {
             // The simulator's replicas have a path, so no bucket is refused.
             Fault::RemoteCorrupt | Fault::RootRefused(_) => Self::RemoteCorrupt,
             Fault::RemoteAheadOfLocal => Self::RemoteAheadOfLocal,
+            Fault::BridgeIdTaken => Self::BridgeIdTaken,
             Fault::OwnFileReplaced => Self::OwnFileReplaced,
             Fault::RemoteRegressed => Self::RemoteRegressed,
             Fault::StagedLost => Self::StagedLost,
@@ -216,7 +220,9 @@ pub fn stop_of(kind: FaultKind) -> Option<StopCause> {
         FaultKind::StoreTls => Some(StopCause::StoreDenied(Denied::Tls)),
         FaultKind::StoreRefused => Some(StopCause::StoreRefused),
         FaultKind::RemoteCorrupt => Some(StopCause::RemoteCorrupt),
-        FaultKind::RemoteAheadOfLocal | FaultKind::OwnFileReplaced => Some(StopCause::OtherWriter),
+        FaultKind::RemoteAheadOfLocal | FaultKind::BridgeIdTaken | FaultKind::OwnFileReplaced => {
+            Some(StopCause::OtherWriter)
+        }
         FaultKind::RemoteRegressed => Some(StopCause::RemoteRegressed),
         FaultKind::PageSizeChanged => Some(StopCause::PageSizeChanged {
             was: page,
@@ -303,6 +309,7 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
             second_writer_between_whole_listings,
             super::foreign_file_while_down_stops,
         ],
+        FaultKind::BridgeIdTaken => &[go_writes_inside_an_unsent_bridge],
         FaultKind::OwnFileReplaced => &[
             go_puts_over_an_uploaded_file,
             go_puts_another_state_under_an_id_this_engine_wrote,
@@ -836,6 +843,53 @@ pub fn remote_bitrot_on_list_read() -> Scenario {
             Expect::Oracle,
         ],
     )
+}
+
+/// A Go-shaped writer puts a file at each id of a bridge the engine staged and has not sent
+/// yet, then stops. A restart with a new meta directory puts the id past the replica's tip in
+/// doubt, so the engine stages its bridge over that id and the next; its put fails, and the
+/// other writer's files go up at both ids before the engine lists again. The file at the
+/// bridge's second id records no WAL chain checksum, so it is not the engine's own, and the
+/// engine stops for another writer instead of building its cap on it (`docs/decisions/D497.md`).
+/// Before, the engine confirmed the other writer's file and put its cap above it.
+#[must_use]
+pub fn go_writes_inside_an_unsent_bridge() -> Scenario {
+    let failed_put = |ahead| {
+        remote_fault(
+            StoreOp::Upload,
+            ahead,
+            FaultShape::Error(transient(StoreOp::Upload)),
+        )
+    };
+    let mut s = build(
+        "go_writes_inside_an_unsent_bridge",
+        vec![
+            live(),
+            vec![
+                Op::Remote(RemoteOp::GoStart),
+                Op::Shutdown,
+                Op::Meta(MetaOp::DeleteAll),
+                failed_put(0),
+                failed_put(1),
+                failed_put(2),
+                Op::Restart,
+                Op::Tick,
+                Op::Tick,
+                Op::Tick,
+                Op::Tick,
+                commit(1, false),
+                Op::Remote(RemoteOp::GoPut),
+                commit(1, false),
+                Op::Remote(RemoteOp::GoPut),
+                Op::Crash(crate::sqlite::CrashKind::Process),
+            ],
+            ticks(SETTLE),
+            vec![Op::Restore],
+        ],
+        vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle],
+    );
+    s.check = Some(quiet_after_stop);
+    s
 }
 
 /// Another writer put two transactions on the replica while the engine staged
@@ -2011,6 +2065,16 @@ fn found_on_read(mut scenario: Scenario) -> Scenario {
     scenario
 }
 
+/// The damaged file fails every merge of its level that takes it, and no other job's success is
+/// a recovery while that level waits over it (`docs/decisions/D458.md`): maintenance recovers
+/// only once the next snapshot covers the file and retention takes it. The clock moves a day,
+/// past the snapshot interval, and the ticks after let that happen.
+fn covered_by_the_next_snapshot() -> Vec<Op> {
+    let mut ops = vec![Op::ClockJump(86_400_000)];
+    ops.extend(ticks(4 * SETTLE));
+    ops
+}
+
 /// Ticks after the clock jump before level 1's compaction publishes: the checkpoint, the upload
 /// of what it staged and the listing that plans the job.
 const L1_PRE_TICKS: usize = 3;
@@ -2044,6 +2108,7 @@ pub fn corrupt_l1_publish_then_power_loss() -> Scenario {
             vec![Op::Tick, Op::PowerLoss],
             ticks(SETTLE),
             vec![Op::Restore],
+            covered_by_the_next_snapshot(),
         ],
         Vec::new(),
     );
@@ -2063,6 +2128,7 @@ pub fn corrupt_l2_publish_then_power_loss() -> Scenario {
             vec![Op::Tick, Op::PowerLoss],
             ticks(SETTLE),
             vec![Op::Restore],
+            covered_by_the_next_snapshot(),
         ],
         Vec::new(),
     );
