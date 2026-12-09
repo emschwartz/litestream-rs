@@ -72,9 +72,10 @@ struct Excused {
 /// Settles keys sent again with other pages: each is a violation unless it is one of the keys an
 /// outside hand deleted the staged file of, after its put was sent and answered with a failure
 /// that may still land (`World::staged_deleted`), and has not been sent a third content
-/// (`crowded`: the excuse is for two); or, on a store without conditional writes (`merged`
-/// given), a key above level 0 whose two sends read inputs that differ, and only by keys another
-/// hand changed between them ([`inputs_replaced`]). Returns how many each excused.
+/// (`crowded`: the excuse is for two); or (`merged` given) a key above level 0 whose two sends
+/// read inputs that differ, and only by keys another hand changed between them
+/// ([`inputs_replaced`]), on any store: the other writer replaces whatever the store's
+/// conditions (`docs/decisions/D448.md`). Returns how many each excused.
 fn excuse_sent_again(
     sent: &[FileKey],
     deleted: &[FileKey],
@@ -108,17 +109,19 @@ fn excuse_sent_again(
     Ok(excused)
 }
 
-/// On a store without conditional writes, the keys above level 0 sent again with their inputs at
-/// both sends, and the keys another hand changed at the store ([`World::foreign`]).
+/// The keys above level 0 sent again with their inputs at both sends, and the keys another hand
+/// changed at the store ([`World::foreign`]).
 type Merged<'a> = (&'a [SentAgain], &'a [(usize, FileKey)]);
 
 /// Whether the two sends of `again` read inputs that differ, and only by keys another hand
-/// changed at the store between them (`foreign`, [`World::foreign`]), and the second send's
-/// pages are the merge of its inputs as the store held them: a merge of other inputs is other
-/// pages, and no condition could have kept those inputs as they were. Equal inputs, one changed
-/// key no other hand touched in that window, or a second send that is not the merge of what the
-/// store held (a stale or short input list, a snapshot read from a database that is not the
-/// chain), excuse nothing.
+/// changed at the store between them (`foreign`, [`World::foreign`]), and each send's pages
+/// are a merge of its inputs as the store held them (of all of them, or of a chain covering the
+/// key, as the engine merges): a merge of other inputs is other pages, and no condition could
+/// have kept those inputs as they were. The first send's inputs are those of when it began,
+/// since a merge reads them over the ticks it slices, and a touch at that same place in the
+/// recorder counts (`docs/decisions/D448.md`). Equal inputs, one changed key no other hand
+/// touched in that window, or a send that is no merge of what the store held (a stale or short
+/// input list, a snapshot read from a database that is not the chain), excuse nothing.
 fn inputs_replaced(again: &SentAgain, foreign: &[(usize, FileKey)]) -> bool {
     let (first, second) = (&again.first, &again.again);
     let mut changed = first
@@ -127,12 +130,13 @@ fn inputs_replaced(again: &SentAgain, foreign: &[(usize, FileKey)]) -> bool {
         .chain(second.inputs.keys())
         .filter(|key| first.inputs.get(key) != second.inputs.get(key))
         .peekable();
-    second.merged == Some(again.pages)
+    first.merges_to(again.first_pages)
+        && second.merges_to(again.pages)
         && changed.peek().is_some()
         && changed.all(|key| {
             foreign
                 .iter()
-                .any(|(at, touched)| touched == key && *at > first.at && *at <= second.at)
+                .any(|(at, touched)| touched == key && *at >= first.at && *at <= second.at)
         })
 }
 
@@ -166,9 +170,9 @@ impl Runner {
     ///
     /// Two excuses. An outside hand's deletion of a newest staged file whose put was sent
     /// before and may still land ([`World::staged_deleted`], `docs/decisions/D435.md`): the
-    /// engine then has no evidence that the id was ever sent. And, on a store without conditional
-    /// writes, a key above level 0 whose two sends merged inputs that differ only by keys another
-    /// hand changed between them ([`World::foreign`], `docs/decisions/D445.md`). They cover
+    /// engine then has no evidence that the id was ever sent. And, on any store, a key above
+    /// level 0 whose two sends merged inputs that differ only by keys another hand changed between
+    /// them ([`World::foreign`], `docs/decisions/D445.md`, `docs/decisions/D448.md`). They cover
     /// those keys and nothing else. Judged keys are counted, the held keys the law watches apart from the excused
     /// ones; excused keys are counted apart.
     pub(super) fn judge_burned_ids(&mut self) -> Result<(), Violation> {
@@ -195,10 +199,7 @@ impl Runner {
         let again = self.w.remote_recorder.sent_again();
         let fresh_again = again.get(self.sent_again_merged..).unwrap_or_default();
         self.sent_again_merged = again.len();
-        let merged = self
-            .w
-            .no_create_only
-            .then_some((fresh_again, self.w.foreign.as_slice()));
+        let merged = Some((fresh_again, self.w.foreign.as_slice()));
         let upper = fresh
             .iter()
             .filter(|key| key.level() != Level::ZERO)
@@ -412,12 +413,15 @@ mod tests {
 
     /// The pages digest every test merge comes to.
     const MERGED: u64 = 77;
+    /// The pages digest every test merge of a chain comes to.
+    const CHAIN: u64 = 90;
 
     fn sent(at: usize, inputs: &[(FileKey, u64)]) -> InputsAt {
         InputsAt {
             at,
             inputs: inputs.iter().copied().collect::<BTreeMap<_, _>>(),
             merged: Some(MERGED),
+            chains: vec![CHAIN],
         }
     }
 
@@ -433,6 +437,7 @@ mod tests {
             first,
             again: second,
             pages: MERGED,
+            first_pages: MERGED,
         };
         let changed = again(sent(4, &[(a, 1), (b, 2)]), sent(9, &[(a, 1), (b, 3)]));
         assert!(inputs_replaced(&changed, &[(6, b)]));
@@ -442,7 +447,10 @@ mod tests {
         // A changed key no other hand touched, or touched outside the window.
         assert!(!inputs_replaced(&changed, &[]));
         assert!(!inputs_replaced(&changed, &[(6, a)]));
-        assert!(!inputs_replaced(&changed, &[(4, b)]));
+        assert!(!inputs_replaced(&changed, &[(3, b)]));
+        // A touch at the first send's own place counts: a merge reads its inputs after it
+        // begins, and the recorder's length does not order a touch against that read.
+        assert!(inputs_replaced(&changed, &[(4, b)]));
         assert!(!inputs_replaced(&changed, &[(10, b)]));
         // Two changed keys and only one touched by another hand.
         let both = again(sent(4, &[(a, 1), (b, 2)]), sent(9, &[(a, 5), (b, 3)]));
@@ -457,6 +465,20 @@ mod tests {
             ..changed.clone()
         };
         assert!(!inputs_replaced(&laundered, &[(6, b)]));
+        // A second send that is the merge of a chain of its inputs, as the engine merges, is a
+        // merge; so is a first send that is either. A first send that is neither is the
+        // engine's own other pages, whatever changed after it.
+        let chained = SentAgain {
+            pages: CHAIN,
+            first_pages: CHAIN,
+            ..changed.clone()
+        };
+        assert!(inputs_replaced(&chained, &[(6, b)]));
+        let stray_first = SentAgain {
+            first_pages: MERGED + 1,
+            ..changed.clone()
+        };
+        assert!(!inputs_replaced(&stray_first, &[(6, b)]));
         let undecoded = SentAgain {
             again: InputsAt {
                 merged: None,
@@ -466,7 +488,7 @@ mod tests {
         };
         assert!(!inputs_replaced(&undecoded, &[(6, b)]));
 
-        // Through the judge: only on a store without conditional writes, and never at level 0.
+        // Through the judge: never without the record of both sends, and never at level 0.
         let key = fkey(9, 1, 3);
         let foreign = [(6, b)];
         let merged = Some((std::slice::from_ref(&changed), foreign.as_slice()));

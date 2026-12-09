@@ -226,7 +226,7 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "judge.sent_again.foreign_input",
-        "a merge sent again whose inputs another hand changed between the sends, on a store without conditional writes (docs/decisions/D445.md): it needs the other writer, a lost answer and a late put; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` holds it, and a random run draws it rarely",
+        "a merge sent again whose inputs another hand changed between the sends (docs/decisions/D445.md, docs/decisions/D448.md): it needs the other writer and a lost answer; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` and the two scenarios D448 names hold it, and a random run draws it rarely",
     ),
     (
         "check.lost",

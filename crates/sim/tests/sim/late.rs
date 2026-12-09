@@ -511,3 +511,254 @@ fn a_merge_sent_again_over_inputs_another_hand_replaced_is_excused() {
             >= report.reach.get("judge.sent_again.foreign_input")
     );
 }
+
+/// Shrunk from fresh seed 0x4bd15930e4ab01d4 (S3 store with conditional writes): a level-1 merge
+/// is sent with its answer lost, the other writer puts its own file over one of the engine's
+/// level-0 inputs, and the next send merges the inputs as they now stand, other pages under the
+/// key. The engine merges a chain of inputs, never the other writer's overlapping files beside
+/// it, and the change came at the same place in the recorder as the first send: the judge failed
+/// it on all three counts before (docs/decisions/D448.md).
+#[test]
+fn a_merge_whose_input_another_writer_replaced_is_excused_with_conditional_writes() {
+    use lsr_sim::CrashKind;
+    use lsr_sim::generate::WalOp;
+    let ops = [
+        Op::Pause { read: 8, millis: 0 },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Pause { read: 7, millis: 0 },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 0,
+        },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 0,
+        },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 0,
+        },
+        Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 0,
+        },
+        Op::Crash(CrashKind::Process),
+        Op::SecondWriter { ticks: 3 },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 6,
+        },
+        Op::Commit {
+            pages: 4,
+            grow: true,
+        },
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 5,
+        },
+        Op::Meta(MetaOp::DeleteAll),
+        Op::SecondWriter { ticks: 6 },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Crash(CrashKind::Process),
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::WalDamage {
+            op: WalOp::RegrowWithoutCommitMarks(0),
+            ticks: 2,
+        },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::SecondWriter { ticks: 6 },
+        Op::SecondWriter { ticks: 6 },
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::WalDamage {
+            op: WalOp::RegrowWithoutCommitMarks(0),
+            ticks: 3,
+        },
+        Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 3,
+        },
+        Op::Tick,
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::Tick,
+        Op::SecondWriter { ticks: 1 },
+        Op::SecondWriter { ticks: 2 },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 7,
+        },
+        Op::SecondWriter { ticks: 6 },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 4,
+        },
+        Op::SecondWriter { ticks: 6 },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        lying_wal_sync: true,
+        overlap: true,
+        error_domain: true,
+        staging_fs: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        latency_tail: true,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        truncate_pages: std::num::NonZeroU32::new(7),
+        slice_bytes: std::num::NonZeroU64::new(256),
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4bd1_5930_e4ab_01d4), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(report.reach.get("judge.sent_again.foreign_input") >= 1);
+}
+
+/// Shrunk from fresh seed 0x435417a2f3b032a6 (S3 store with conditional writes): a level-1
+/// merge reads its inputs over several ticks, the other writer replaces one of them between
+/// those ticks, and the send's answer is lost; the next send merges the input as it now stands.
+/// The bucket's inputs at the first send's commit already held the other writer's file, so only
+/// the inputs as the merge began show the change (docs/decisions/D448.md).
+#[test]
+fn a_merge_whose_input_was_replaced_while_it_sliced_is_excused() {
+    use lsr_sim::OtherProcessMode;
+    use lsr_sim::generate::{AppAt, AppOp, WalOp};
+    use lsr_sim::run::Condition;
+    let ops = [
+        Op::CommitInTick { pages: 4 },
+        Op::CommitInTick { pages: 4 },
+        Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 0,
+        },
+        Op::Commit {
+            pages: 2,
+            grow: true,
+        },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 0,
+        },
+        Op::Commit {
+            pages: 3,
+            grow: false,
+        },
+        Op::CommitInTick { pages: 1 },
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 0,
+        },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::RegrowWithoutCommitMarks(792_710_619_891_005_358)),
+            ticks: 18,
+        },
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 0,
+        },
+        Op::SecondWriter { ticks: 2 },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::RegrowSameSalts(16_946_851_867_567_577_275)),
+            ticks: 21,
+        },
+        Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 4,
+        },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Commit {
+            pages: 0,
+            grow: true,
+        },
+        Op::SecondWriter { ticks: 1 },
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 0,
+        },
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 75,
+        },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::ReaderEnd,
+        },
+        Op::SecondWriter { ticks: 2 },
+        Op::Commit {
+            pages: 0,
+            grow: true,
+        },
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Checkpoint(OtherProcessMode::Passive),
+        },
+        Op::HttpFault(HttpFault::ConnectionReset(HttpShape::Put)),
+        Op::SecondWriter { ticks: 5 },
+        Op::ClockJump(664),
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::ReaderEnd,
+        },
+        Op::SecondWriter { ticks: 6 },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::SecondWriter { ticks: 4 },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        lying_wal_sync: true,
+        overlap: true,
+        staging_fs: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        latency_tail: true,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        slice_bytes: std::num::NonZeroU64::new(256),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![3665, 14660], 29320, 45272, Some(9477), 2151)
+                .expect("a drawn ladder"),
+        ),
+        permanent: vec![Condition::DiskFull],
+        restore_polls: 1,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4354_17a2_f3b0_32a6), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(report.reach.get("judge.sent_again.foreign_input") >= 1);
+}
