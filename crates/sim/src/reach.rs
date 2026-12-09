@@ -214,7 +214,7 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "second_writer.remote_corrupt_excused",
-        "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the ids a bridge burned and a shrink between the two writers' files (docs/decisions/D439.md); the scenario `remote_corrupt::a_chain_of_both_writers_files_is_reported_as_remote_corrupt` holds it",
+        "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the ids a bridge burned, responses that continue past another writer (the default ones stop there, docs/decisions/D497.md) and a shrink between the two writers' files (docs/decisions/D439.md); no fixed scenario holds it",
     ),
     (
         "second_writer.remote_corrupt_judged",

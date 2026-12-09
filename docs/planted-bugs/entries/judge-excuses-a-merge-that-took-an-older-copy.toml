@@ -1,10 +1,11 @@
-# The merge lets the oldest input holding a page win instead of the newest, so it finds the
-# engine's 1-2 holding page 8 below the other writer's shrink and refuses it, though the engine's
-# 6-6 rewrote page 8 above the shrink. The judge's excuse now needs no level-0 input above the
-# shrinking file to hold the page, read from the store (docs/decisions/D459.md).
+# The merge lets the oldest input holding a page win instead of the newest, so a compaction
+# keeps a stale copy of a page an engine file above it rewrote, and a restore through that
+# compaction gives a state no commit made. The judge-excuse scenario it was written for
+# (docs/decisions/D459.md) now stops at the listing before any mixed chain exists
+# (docs/decisions/D497.md); the plain history judge kills it instead.
 name = "judge-excuses-a-merge-that-took-an-older-copy"
 fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
-tests = ["remote_corrupt::a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal"]
+tests = ["faults::app_autocheckpoints"]
 unaided = 50

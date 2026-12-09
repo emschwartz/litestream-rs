@@ -2517,7 +2517,11 @@ impl Actor {
                 &self.engine.witnesses,
             );
             let bound = self.upload_bound(plan);
-            let with = (&self.engine.witnesses, self.guard());
+            let with = (
+                &self.engine.witnesses,
+                self.guard(),
+                self.kept.cfg.responses.other_writer,
+            );
             let uploaded = upload_step(
                 &mut self.engine.reach,
                 (env.staging, env.remote),
@@ -3770,7 +3774,12 @@ async fn boot_listing<L: Role, R: Role>(
     // At boot a replica ahead of the local newest staged file is `recover`'s to judge (a
     // snapshot after it), not the uploader's (a stop), so the listing names no newest staged file.
     let start = UploadState::ListFirst { confirmed: None };
-    let listed = crate::upload::list_step(start, staging, remote, Some(Txid::MAX), None).await;
+    let other_writer = match takeover {
+        Takeover::Off => OtherWriter::ContinueAndInterleaveHistories,
+        Takeover::Vouch(_) => OtherWriter::Stop,
+    };
+    let listed =
+        crate::upload::list_step(start, staging, remote, Some(Txid::MAX), None, other_writer).await;
     let (upload, diverged, empty, inventory) = match listed {
         Ok((
             Uploaded {
