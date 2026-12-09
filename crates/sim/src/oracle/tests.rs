@@ -711,6 +711,30 @@ fn a_deleted_snapshot_keeps_the_older_content_window_shut() {
     assert!(!held.passes(txid(3)));
 }
 
+/// The recorder keeps a level-0 object's bytes only while its key is past every snapshot the
+/// bucket took: a snapshot drops what it ends at or past, so the kept bytes stay bounded by what
+/// the bucket itself holds past its newest snapshot (docs/decisions/D463.md).
+#[test]
+fn kept_level_zero_bytes_end_at_each_snapshot() {
+    let f = fixture();
+    let digest = |n: u64, fill: u8| {
+        crate::store::content_digest(&ltx(
+            n,
+            n,
+            1,
+            fill,
+            Some(origin(u32::try_from(n).unwrap(), u32::try_from(n).unwrap())),
+        ))
+    };
+    assert!(f.recorder.body(&fkey(0, 2, 2), digest(2, 11)).is_some());
+    put(&f.store, 9, 1, 2, &ltx(1, 2, 1, 11, None));
+    assert!(f.recorder.body(&fkey(0, 2, 2), digest(2, 11)).is_none());
+    assert!(f.recorder.body(&fkey(0, 3, 3), digest(3, 12)).is_some());
+    put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 10, Some(origin(1, 1))));
+    let late = crate::store::content_digest(&ltx(2, 2, 1, 10, Some(origin(1, 1))));
+    assert!(f.recorder.body(&fkey(0, 2, 2), late).is_none());
+}
+
 /// A key put with three contents is not excused: the write-once law fires.
 #[test]
 fn a_key_sent_three_contents_is_not_excused() {

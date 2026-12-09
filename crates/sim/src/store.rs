@@ -1334,7 +1334,11 @@ struct TapState {
     events: Vec<RecorderEvent>,
     // The bytes of each level-0 object the bucket took, by key and content digest: what a key
     // held before a late put landed over it (`RecorderLog::body`).
+    // Bounded by `snapshot_through`: a key at or below a snapshot's end is out of the window the
+    // bytes serve (docs/decisions/D463.md), so its bytes are dropped and never kept again.
     bodies: BTreeMap<(FileKey, u64), Arc<Vec<u8>>>,
+    // The newest transaction any level-9 snapshot the bucket took ends at.
+    snapshot_through: Option<Txid>,
     counts: RecorderCounts,
     /// The key of each upload that has begun and neither committed, aborted nor been dropped, and
     /// the bytes written to it, by the id its [`Open`] holds.
@@ -1388,6 +1392,28 @@ impl std::fmt::Debug for TapState {
 }
 
 impl TapState {
+    /// Notes an object the bucket took: a level-0 object's bytes are kept while its key is past
+    /// every snapshot, and a level-9 snapshot drops the bytes of every key it ends at or past.
+    fn landed_body(
+        &mut self,
+        key: FileKey,
+        digest: u64,
+        bytes: impl FnOnce() -> Option<Arc<Vec<u8>>>,
+    ) {
+        let end = key.range().max();
+        if key.level().is_snapshot() {
+            let through = self.snapshot_through.map_or(end, |was| was.max(end));
+            self.snapshot_through = Some(through);
+            self.bodies
+                .retain(|(kept, _), _| kept.range().max() > through);
+        } else if key.level() == Level::ZERO
+            && self.snapshot_through.is_none_or(|through| end > through)
+            && let Some(bytes) = bytes()
+        {
+            self.bodies.insert((key, digest), bytes);
+        }
+    }
+
     /// The clock now and the latest the code under test has been told, both
     /// at 0 without a clock.
     fn times(&self) -> (Timestamp, Timestamp) {
@@ -1562,7 +1588,7 @@ impl RecorderLog {
         self.with(|s| {
             let (at, high) = s.times();
             for (key, now) in changes {
-                s.events.push(match now {
+                let event = match now {
                     None => RecorderEvent::Delete {
                         keys: vec![key],
                         at,
@@ -1572,9 +1598,7 @@ impl RecorderLog {
                         let header = bytes.get(..HEADER_LEN).and_then(parse_header);
                         let digest = content_digest(&bytes);
                         let begun = s.unlanded.remove(&(key, digest)).unwrap_or(at);
-                        if key.level() == Level::ZERO {
-                            s.bodies.insert((key, digest), Arc::new(bytes.clone()));
-                        }
+                        s.landed_body(key, digest, || Some(Arc::new(bytes.clone())));
                         if s.multi_sent
                             .get(&(key, digest))
                             .is_some_and(|began| s.last_sweep > Some(*began))
@@ -1594,7 +1618,8 @@ impl RecorderLog {
                             high,
                         }
                     }
-                });
+                };
+                s.events.push(event);
             }
         });
     }
@@ -2192,9 +2217,7 @@ impl<S: ObjectStore> TapUpload<S> {
                     s.counts.create_only_refused_bytes.saturating_add(wrote);
             }
             if landed {
-                if let Some(kept) = kept {
-                    s.bodies.insert((key, digest), kept);
-                }
+                s.landed_body(key, digest, || kept);
                 s.counts.committed_bytes = s.counts.committed_bytes.saturating_add(wrote);
                 let (at, high) = s.times();
                 s.events.push(RecorderEvent::Put {
