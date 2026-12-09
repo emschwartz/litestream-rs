@@ -79,7 +79,7 @@ fn go_restores_and_compacts_a_first_file_bridge_and_its_cap() {
 
 /// A dead process's put of `1-1` with an older database lands beside the bridge. Every restore
 /// takes the bridge. Go's level-0 compaction seeks from id 1, meets the stale file and then the
-/// bridge at the same first id, and refuses the set by name (`compactor.go:152-154` at the
+/// bridge at the same first id, and refuses the set by name (`compactor.go:183-185` at the
 /// pinned commit): it writes nothing and never merges the stale pages.
 #[test]
 #[ignore = "runs the pinned Go binaries; just compat"]

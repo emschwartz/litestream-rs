@@ -1,5 +1,5 @@
 # The upstream test map: every Go test at the pinned upstream commits (litestream
-# 1da5cb2, ltx v0.5.3), as listed in docs/upstream-test-map/upstream-tests.txt by
+# f0d0c5d, ltx v0.5.3), as listed in docs/upstream-test-map/upstream-tests.txt by
 # scripts/upstream-tests.sh, mapped to exactly one of:
 #   counterpart = "<nextest binary id>::<test path>" (or a list): Rust tests that check
 #                 the same behaviour, each one `cargo nextest list` prints;
@@ -45,13 +45,17 @@ go-replica-helper = "Go-only helper: Replica.TimeBounds computes a replica's old
 go-file-resolver = "Go-only: resolving a file:// replica path written with the pre-0.5 percent-escaping. The Rust CLI takes a directory path as given."
 backend-azure = "Azure Blob Storage backend: backends other than S3 and a local directory are not in v1 (docs/PLAN.md section 1)."
 go-reset = "`litestream reset` is one of Go's subcommands v1 does not have. The replicator recovers from a missing staging directory by itself (lsr-sim::faults meta_dir_deleted_mid_run)."
-go-library-api = "Go library API (DB.EnsureExists) with no caller in cmd/ at 1da5cb2. A Rust replicator never restores implicitly: restore is the caller's explicit call (lsr-core restore), and starting on a missing database is the caller's choice."
+go-library-api = "Go library API (DB.EnsureExists) with no caller in cmd/ at f0d0c5d. A Rust replicator never restores implicitly: restore is the caller's explicit call (lsr-core restore), and starting on a missing database is the caller's choice."
 go-ltx-encode = "Go-only: the `ltx encode-db` debugging command (a database file to a snapshot LTX file, written over a chosen output). Rust snapshots only from a live WAL source (lsr-core snapshot::tests::snapshot_equals_model) and has no such command."
 go-encoder = "Go-only: the encoder's runtime state machine. Rust's Encoder takes the header in Encoder::new and finish(self) consumes it (crates/ltx/src/encoder.rs), so a page before the header or a call after close does not compile."
 event-sink = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and a database's series exist exactly while it is in the daemon (the lsr-sidecar metrics module doc lists every Go series and why)."
 go-ltx-pos = "Go-only: ltx.Pos (a TXID and a post-apply checksum) and its text form, used by Go's status output and its v0.3-era position files. Rust keeps positions as typed values (lsr-core position) with no text form."
 ca-file = "Go's `ca-file` key and `caFile` (`ca-file`) URL parameter, a CA file for the S3 replica's TLS, are not built until someone asks for them (#595). Both are refused at load, naming the ways to trust a private CA today (lsr-config::config::classes::a_ca_file_is_refused_with_the_ways_to_trust_a_private_ca, lsr-config::config::map::s3_refusals)."
 go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, used by Go's JSON and CLI. Rust never reads a checksum from text; the binary forms are covered by lsr-ltx header and trailer tests."
+go-cache = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs."
+go-warn-once = "Go-only: a log warning Go repeats at most once per process when compaction or position calculation passes a gap that a snapshot covers. The Rust library has no logger; it reports through EventSink events (docs/PLAN.md section 3), and verify reports a hole behind the newest snapshot as older history, not a finding (lsr-core::verify::tests::a_hole_behind_the_newest_snapshot_is_older_history_and_the_newest_staged_file_is_fine)."
+go-failed-open = "Go-only: a failed DB.Open must drop the half-built local state it kept (file handle, read transaction, page size). A Rust replicator builds nothing until its meta directory and database open, a database path that is a directory is refused at load (lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused), and a meta directory that cannot be used fails the start (lsr-replica::meta::tests::a_meta_directory_that_cannot_hold_the_lock_file_fails)."
+go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fetches again at the exact offset when the guess fell short. Rust reads the index by the size field in exact ranged reads (lsr-ltx::index::tests::region_len_reads_the_size_field; lsr-core::maintain::audit::tests::the_reads_are_a_header_and_the_tail_past_the_index), and a size field that lies is refused (lsr-ltx::ltx::errors::index_size_field)."
 
 ["litestream/_examples/library/library_example_test.go"]
 "TestLibraryExampleFileBackend" = { counterpart = "lsr-compat::compat::live_source::live_sync_chain_restores" }
@@ -380,6 +384,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReadConfigFile" = { counterpart = ["lsr-config::config::go::global_credentials_propagate_into_replicas", "lsr-config::config::go::variables_expand_and_unset_ones_are_empty", "lsr-config::config::go::no_expand_env_keeps_the_text", "lsr-config::config::go::directory_entry_keeps_its_meta_dir"] }
 "TestReadConfigFile/DirectoryMetaDir" = { counterpart = "lsr-config::config::go::directory_entry_keeps_its_meta_dir" }
 "TestReadConfigFile/ExpandEnv" = { counterpart = "lsr-config::config::go::variables_expand_and_unset_ones_are_empty" }
+"TestReadConfigFile/ExpandEnvDefault" = { counterpart = "lsr-config::config::env::a_default_stands_in_for_an_unset_or_empty_variable" }
 "TestReadConfigFile/NoExpandEnv" = { counterpart = "lsr-config::config::go::no_expand_env_keeps_the_text" }
 "TestReadConfigFile/PropagateGlobalSettings" = { counterpart = "lsr-config::config::go::global_credentials_propagate_into_replicas" }
 "TestReadConfigFile_SQLiteConnectionString" = { counterpart = "lsr-config::config::go::sqlite_connection_string_prefixes_are_stripped" }
@@ -414,6 +419,9 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestRegisterCommand_Run/TooManyArguments" = { reason = "@control-socket-cli" }
 
 ["litestream/cmd/litestream/replicate_test.go"]
+"TestNewMetricsServer" = { counterpart = ["lsr-cli::cli::sidecar::metrics_and_health_are_served_on_exactly_the_given_address", "lsr-sidecar::http::tests::a_head_that_trickles_past_the_deadline_is_dropped"] }
+"TestNewMetricsServer/does not expose /debug/pprof/" = { counterpart = "lsr-cli::cli::sidecar::metrics_and_health_are_served_on_exactly_the_given_address" }
+"TestNewMetricsServer/serves /metrics" = { counterpart = "lsr-cli::cli::sidecar::metrics_and_health_are_served_on_exactly_the_given_address" }
 "TestReplicateCommand_ParseFlags_EmptyDatabasePath" = { missing = "an empty database path on the command line is refused with a clear error (upstream #1669); a config entry with no path is refused at load, but the two-argument form is untested" }
 "TestReplicateCommand_Run_PathIsDirectory" = { counterpart = "lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused" }
 "TestReplicateCommand_Run_PathIsDirectory/CLIPathIsDirectory" = { counterpart = "lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused" }
@@ -518,6 +526,28 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 ["litestream/cmd/litestream/version_test.go"]
 "TestResolveVersion" = { reason = "Go-only: reading the version from Go's embedded build info." }
 
+["litestream/cmd/s3lease/main_test.go"]
+"TestAcquireLease_RetriesUntilAvailable" = { reason = "@leaser" }
+"TestMain_ParseFlags_CommandKeepsFlags" = { reason = "@leaser" }
+"TestMain_Run_FailedGroupKillAfterExitSkipsLeaseRelease" = { reason = "@leaser" }
+"TestMain_Run_FailedKillSkipsLeaseRelease" = { reason = "@leaser" }
+"TestMain_Run_ForwardsSignal" = { reason = "@leaser" }
+"TestMain_Run_KillsCommandWhenRenewFails" = { reason = "@leaser" }
+"TestMain_Run_ProcessGroup" = { reason = "@leaser" }
+"TestMain_Run_RejectsExpiredAcquisition" = { reason = "@leaser" }
+"TestMain_Run_ReleasesLeaseAfterCommandExit" = { reason = "@leaser" }
+"TestMain_Run_ReleasesLeaseAfterStartError" = { reason = "@leaser" }
+"TestMain_Run_ReleasesLeaseWhenSignalArrivesAfterAcquire" = { reason = "@leaser" }
+"TestMain_Run_RenewErrorOnExit" = { reason = "@leaser" }
+"TestMain_Run_SimulatedS3_CommittedPutLostResponse" = { reason = "@leaser" }
+"TestMain_Run_SimulatedS3_ContentionAndMutualExclusion" = { reason = "@leaser" }
+"TestMain_Run_SimulatedS3_LateRenewalDeletesLatestETag" = { reason = "@leaser" }
+"TestProcessHarness" = { reason = "@leaser" }
+"TestRenewLease_Expiry" = { reason = "@leaser" }
+"TestRenewLease_Shutdown" = { reason = "@leaser" }
+"TestRunConfig_Validate" = { reason = "@leaser" }
+"TestWaitForProcess_SignalAfterExitPreservesWaitResult" = { reason = "@leaser" }
+
 ["litestream/compactor_test.go"]
 "TestCompactor_Compact/L0GapAtSeek" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestCompactor_Compact/L0GapAtStart" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
@@ -533,6 +563,8 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestCompactor_CompactClosesPipeOnWriteError" = { counterpart = "lsr-core::compact::tests::a_failed_upload_write_aborts_and_an_abort_failure_does_not_replace_the_error" }
 "TestCompactor_CompactDoesNotReopenSourcesAfterClose" = { reason = "Go-only: a resumable reader reopening HTTP streams after the pipe closed. Rust reads each input in bounded ranged reads with no open stream (docs/PLAN.md phase 1, restore executor), so there is nothing to reopen or leak." }
 "TestCompactor_CompactResumesRemoteSourceAfterDisconnect" = { counterpart = ["lsr-store-s3::store-s3::faults::cases::a_truncated_get_is_transient_never_a_short_read", "lsr-core::maintain::tests::a_failing_level_backs_off_and_others_run"] }
+"TestCompactor_CompactSnapshotBaseline" = { counterpart = ["lsr-core::maintain::tests::level_one_starts_above_the_snapshot_and_stays_contiguous", "lsr-core::maintain::tests::a_level_with_files_takes_what_the_snapshot_holds_too"] }
+"TestCompactor_CompactSnapshotBaselineWithoutDestination" = { counterpart = ["lsr-core::maintain::tests::a_hole_in_the_source_is_the_same_hole_in_the_destination", "lsr-core::maintain::tests::level_one_starts_above_the_snapshot_and_stays_contiguous"] }
 "TestCompactor_CompactWithVerification" = { counterpart = "lsr-core::maintain::tests::an_output_taken_at_another_size_is_deleted_by_the_executor" }
 "TestCompactor_CompactWithVerification/VerificationEnabled" = { counterpart = ["lsr-core::maintain::tests::an_output_taken_at_another_size_is_deleted_by_the_executor", "lsr-core::actor::tests::audit::a_damaged_output_the_store_refused_is_read_back_and_rebuilt", "lsr-core::actor::tests::audit::a_boot_reads_back_the_newest_file_of_each_level_once"] }
 "TestCompactor_EnforceL0Retention" = { counterpart = "lsr-core::maintain::retain::tests::a_covered_level_zero_file_wakes_when_it_is_old_enough" }
@@ -548,8 +580,11 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestCompactor_EnforceSnapshotRetention_RetentionDisabled" = { counterpart = ["lsr-core::maintain::retain::tests::switch::with_retention_off_no_snapshot_compacted_or_level_zero_file_is_deleted", "lsr-core::maintain::retain::tests::switch::six_hours_with_retention_off_compact_and_snapshot_and_delete_nothing"] }
 "TestCompactor_MaxLTXFileInfo" = { counterpart = "lsr-core::inventory::tests::level_is_the_slice_of_that_level_in_key_order" }
 "TestCompactor_MaxLTXFileInfo/NoFiles" = { counterpart = "lsr-core::maintain::tests::an_empty_replica_with_nothing_published_has_nothing_to_do" }
-"TestCompactor_MaxLTXFileInfo/WithCache" = { reason = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs." }
+"TestCompactor_MaxLTXFileInfo/WithCache" = { reason = "@go-cache" }
 "TestCompactor_MaxLTXFileInfo/WithFiles" = { counterpart = "lsr-core::inventory::tests::level_is_the_slice_of_that_level_in_key_order" }
+"TestCompactor_SnapshotBaselineLocalProbe" = { missing = "when the replica has lost a level-0 file that a snapshot covers and its staged copy remains, level 1 compaction reads the staged copy instead of abandoning the range; a staged copy that is not there carries on, and any other read error is returned, never skipped (upstream #1155, #1673)" }
+"TestCompactor_SnapshotBaselineStraddler" = { counterpart = ["lsr-core::maintain::tests::a_source_file_straddling_the_destination_max_is_skipped_as_in_go", "lsr-core::maintain::tests::a_source_that_straddles_the_destinations_newest_file_is_not_filled_under"] }
+"TestCompactor_SnapshotBaselineWarnsOnce" = { reason = "@go-warn-once" }
 "TestCompactor_VerifyLevelConsistency" = { counterpart = "lsr-core::verify::tests::a_clean_replica_has_no_findings_at_either_depth" }
 "TestCompactor_VerifyLevelConsistency/ContiguousFiles" = { counterpart = "lsr-core::verify::tests::a_clean_replica_has_no_findings_at_either_depth" }
 "TestCompactor_VerifyLevelConsistency/EmptyLevel" = { counterpart = "lsr-core::verify::tests::an_empty_replica_has_no_finding_but_is_not_restorable" }
@@ -558,12 +593,37 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestCompactor_VerifyLevelConsistency/SingleFile" = { counterpart = "lsr-core::verify::tests::a_young_replica_of_level_zero_files_from_one_has_no_findings" }
 "TestCompactor_CompactChecksumModes" = { counterpart = ["lsr-core::compact::tests::a_tracked_chain_carries_its_checksums_and_restores_through_its_chain_check", "lsr-core::compact::tests::a_mixed_tracked_and_untracked_set_yields_an_untracked_output_with_no_checksums"] }
 "TestCompactor_CompactCorruptMixedInput" = { counterpart = "lsr-core::compact::tests::a_flipped_byte_in_any_input_names_that_input_and_publishes_nothing" }
+"TestCompactor_VerifyLevelConsistency_MultipleGapsCachesSnapshot" = { counterpart = "lsr-core::verify::tests::a_hole_behind_the_newest_snapshot_is_older_history_and_the_newest_staged_file_is_fine" }
 
 ["litestream/db_internal_test.go"]
+"TestDB_CloseKeepsWALAfterMonitorCheckpoint" = { counterpart = "lsr-sqlite::sqlite::faults::the_wal_survives_the_replicator_closing_last" }
 "TestDB_Compact_ReturnsL0RetentionError" = { reason = "Go-only plumbing: DB.Compact runs the level-0 retention sweep and returns its error. In Rust retention is its own job of the maintenance step with its own error path." }
 "TestDB_EnforceL0RetentionByTime_CachedL1" = { reason = "Go-only: a cache of the newest level-1 file the retention sweep reads instead of listing. Rust keeps no such cache (AGENTS.md: no caching without a measurement)." }
 "TestDB_EnforceL0RetentionByTime_Cancellation" = { reason = "@go-context" }
 "TestDB_EnforceL0RetentionByTime_IteratorError" = { reason = "Go-only plumbing: an iterator error returned by the compactor's source listing. Rust lists with one fallible call per page, so no deferred iterator error exists." }
+"TestDB_OpenReturnsLocalInitializationError" = { reason = "@go-failed-open" }
+"TestDB_OpenReturnsLocalInitializationError/MetaPathBlockedResetsPageSize" = { reason = "@go-failed-open" }
+"TestDB_OpenReturnsLocalInitializationError/PathIsDirectory" = { reason = "@go-failed-open" }
+"TestDB_PassiveCheckpointFullBackfillProofUsesSealedOffset" = { counterpart = ["lsr-core::checkpoint::tests::a_passive_with_nothing_in_the_way_seals_then_follows_the_writer_restart", "lsr-core::checkpoint::tests::the_seal_takes_every_committed_transaction_in_one_file"] }
+"TestDB_PassiveCheckpointProofWithPinnedGeneration" = { counterpart = ["lsr-sqlite::sqlite::truncate_proof::a_commit_anywhere_around_a_truncate_restores_whole", "lsr-core::checkpoint::tests::a_truncate_follows_the_new_generation_without_a_snapshot"] }
+"TestDB_PassiveCheckpointReclaimsWAL" = { counterpart = ["lsr-sqlite::sqlite::wal_size::a_wal_several_times_the_limit_shrinks_with_truncate_out_of_reach", "lsr-sqlite::sqlite::wal_size::the_wal_size_limit_can_be_off_or_another_size"] }
+"TestDB_PassiveCheckpointSealedWALStaysIncremental" = { counterpart = "lsr-core::checkpoint::tests::a_passive_with_nothing_in_the_way_seals_then_follows_the_writer_restart" }
+"TestDB_PassiveCheckpoint_AppWriteBeforeSeqBump" = { counterpart = ["lsr-core::checkpoint::tests::a_passive_overtaken_at_its_bump_is_pinned_and_not_a_fault", "lsr-core::checkpoint::tests::a_restart_after_the_move_is_an_overtaken_checkpoint"] }
+"TestDB_PersistWALOnEveryConnection" = { reason = "Go-only: database/sql opens pooled connections on demand and Go sets PERSIST_WAL on each. Rust opens exactly two connections, a reader and a writer, and sets it on both when it opens them (crates/sqlite/src/conn.rs; lsr-sqlite::sqlite::wal_size::the_default_limit_is_64_mib_and_a_last_close_keeps_the_wal)." }
+"TestDB_ReadLockSurvivesCallerCancellation" = { reason = "@go-context" }
+"TestDB_ReadMarkZeroPermitsOneWALRestart" = { counterpart = ["lsr-core::source::fake::tests::fact_2_under_read_mark_zero_the_next_write_restarts_once", "lsr-sqlite::sqlite::faults::the_read_lock_on_read_mark_zero_blocks_every_backfill_past_it"] }
+"TestDB_SequenceWriteFailureRestoresJournalLimit" = { reason = "Go-only: Go lowers journal_size_limit around its sequence write and must restore it when the write fails. Rust sets the limit once on its writer connection and never changes it per write (crates/sqlite/src/conn.rs)." }
+"TestDB_SnapshotRejectsMissingReadLock" = { counterpart = "lsr-core::snapshot::tests::a_retaken_read_transaction_is_read_tx_lost" }
+"TestDB_SnapshotRejectsResetAfterFailedCheckpoint" = { counterpart = ["lsr-core::checkpoint::tests::a_fault_after_the_passive_ran_leaves_the_position_pinned", "lsr-core::snapshot::tests::a_wal_restarted_since_the_proof_is_wal_moved"] }
+"TestDB_SnapshotRejectsWALGenerationChange" = { counterpart = ["lsr-core::snapshot::tests::a_wal_restarted_since_the_proof_is_wal_moved", "lsr-core::sync::tests::a_scan_over_a_restarted_wal_is_wal_moved"] }
+"TestDB_SyncExternalWALResetTakesBoundarySnapshot" = { counterpart = ["lsr-core::actor::tests::index_reset::a_commit_after_the_position_under_a_reset_index_is_a_snapshot", "lsr-core::actor::tests::index_reset::the_next_commit_after_a_reset_with_the_read_transaction_retaken_is_a_snapshot"] }
+"TestDB_SyncReacquiresReadLockAfterCheckpointError" = { counterpart = ["lsr-core::checkpoint::tests::a_lost_retake_leaves_the_position_unpinned", "lsr-core::sync::tests::a_position_pinned_to_another_epoch_is_read_tx_lost"] }
+"TestDB_SyncRejectsWALResetDuringPageCopy" = { counterpart = ["lsr-core::sync::tests::a_page_that_changes_between_scan_and_read_is_a_retry_and_stages_nothing", "lsr-core::sync::tests::a_scan_over_a_restarted_wal_is_wal_moved"] }
+"TestDB_SyncSnapshotsWhenWALResetsAfterVerification" = { counterpart = ["lsr-core::actor::tests::index_reset::a_commit_after_the_position_under_a_reset_index_is_a_snapshot", "lsr-core::sync::tests::a_snapshot_under_a_reset_index_takes_every_page_from_the_database_and_proves_nothing"] }
+"TestDB_VerifyWALResetProof" = { counterpart = ["lsr-core::recover::tests::rule_9a_a_reset_index_with_nothing_after_the_position_continues_as_it_was", "lsr-core::recover::tests::rule_9a_a_commit_the_position_never_covered_under_a_reset_index_is_a_snapshot", "lsr-core::recover::tests::rule_9a_a_pinned_position_with_a_commit_after_it_under_a_reset_index_is_an_abandoned_frame"] }
+"TestDB_WALResetAfterReopen" = { counterpart = ["lsr-core::recover::tests::go_parity_a_salt_reset_at_boot_snapshots", "lsr-sqlite::sqlite::app_at_defaults::the_apps_last_close_while_the_replicator_is_down_deletes_the_wal"] }
+"TestDB_WALResetSnapshotConsistentWithCompetingCheckpoint" = { counterpart = ["lsr-core::snapshot::tests::snapshot_ignores_concurrent_backfill", "lsr-sqlite::sqlite::faults::the_read_lock_on_read_mark_zero_blocks_every_backfill_past_it"] }
+"TestDB_WALResetWhileStoppedWithStaleFrame" = { counterpart = ["lsr-core::recover::tests::a_shorter_chain_regrown_in_front_of_residue_is_a_rewind_without_the_wal_index", "lsr-core::recover::tests::frames_regrown_from_a_header_written_again_are_a_rewind"] }
 "TestStore_L0RetentionMonitor_Expiry" = { counterpart = "lsr-core::maintain::retain::tests::a_covered_level_zero_file_wakes_when_it_is_old_enough" }
 "TestStore_L0RetentionMonitor_ExplicitSweep" = { reason = "Go-only: the store monitor's explicit-sweep entry point. Rust retention runs only inside the maintenance step." }
 "TestStore_L0RetentionMonitor_IdleBound" = { counterpart = "lsr-core::actor::tests::listing::an_idle_hour_lists_a_bounded_number_of_requests" }
@@ -571,7 +631,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestStore_L0RetentionMonitor_Reset" = { reason = "@go-reset" }
 "TestStore_L0RetentionMonitor_RetryFailure" = { reason = "Go-only: the monitor's retry of a failed sweep on its next tick. Rust reports a failing job as a degraded state with a capped wait (D7)." }
 "TestAddDurationToCounter" = { reason = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and litestream_sync_seconds and litestream_checkpoint_seconds are not emitted: the health handle keeps no time totals for them (the lsr-sidecar metrics module doc lists every Go series and why)." }
-"TestApplySyncExecutor_PreservesInvalidatedPosCache" = { reason = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs." }
+"TestApplySyncExecutor_PreservesInvalidatedPosCache" = { reason = "@go-cache" }
 "TestApplySyncResult" = { reason = "Go-only: copying a sync result into the DB's mutable fields. Rust's sync step is a pure function returning the next position (lsr-core sync::tests::a_staging_commit_error_returns_the_same_step_and_the_retry_overwrites_the_file)." }
 "TestApplySyncResult/L0FileInfo" = { reason = "Go-only: see TestApplySyncResult; the Rust step returns its staged file's key and position as values." }
 "TestApplySyncResult/NilPosPreservesExisting" = { reason = "Go-only: see TestApplySyncResult; a Rust step that stages nothing returns the position unchanged (lsr-core sync::tests::an_idle_step_returns_the_committed_end_pinned)." }
@@ -584,7 +644,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestDB_CheckpointDoesNotTriggerSnapshot/TruncateMode" = { counterpart = "lsr-core::checkpoint::tests::a_truncate_follows_the_new_generation_without_a_snapshot" }
 "TestDB_CheckpointPageGapWithConcurrentWrites" = { counterpart = ["lsr-core::checkpoint::tests::a_commit_before_the_truncate_is_sealed_not_snapshotted", "lsr-sqlite::sqlite::truncate_proof::a_commit_anywhere_around_a_truncate_restores_whole", "lsr-core::sync::tests::staged_chain_equals_sqlites_checkpoint_at_any_cap"] }
 "TestDB_CheckpointPassiveRestartSkipsTruncate" = { counterpart = ["lsr-core::checkpoint::tests::a_passive_with_nothing_in_the_way_seals_then_follows_the_writer_restart", "lsr-core::checkpoint::tests::decide_follows_the_ladder"] }
-"TestDB_CheckpointPassive_CachesLastLTXPage" = { reason = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs." }
+"TestDB_CheckpointPassive_CachesLastLTXPage" = { reason = "@go-cache" }
 "TestDB_CheckpointTruncateSkipsRepeatedPassiveWithoutProgress" = { counterpart = ["lsr-core::checkpoint::tests::a_truncate_that_could_not_restart_waits_an_interval", "lsr-core::checkpoint::tests::the_failed_state_stays_at_the_threshold"] }
 "TestDB_Checkpoint_ErrorMetrics" = { reason = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and the litestream_checkpoint_* series are not emitted: the counts carry no checkpoint mode (lsr_checkpoints_total has the count) (the lsr-sidecar metrics module doc lists every Go series and why)." }
 "TestDB_Checkpoint_UpdatesMetrics" = { reason = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and the litestream_checkpoint_* series are not emitted: the counts carry no checkpoint mode (lsr_checkpoints_total has the count) (the lsr-sidecar metrics module doc lists every Go series and why)." }
@@ -599,7 +659,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestDB_Issue994_RunawayDiskUsage" = { counterpart = ["lsr-core::actor::tests::prune_keeps_exactly_the_uncompacted_and_the_newest_staged_file", "lsr-sim::resources::tests::an_idle_window_wants_no_staged_file_no_checkpoint_and_no_unexplained_listing"] }
 "TestDB_L0RetentionMetrics" = { reason = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and litestream_l0_retention_files_total is not emitted: retention keeps no per-pass counts (the lsr-sidecar metrics module doc lists every Go series and why)." }
 "TestDB_LastPageMatch_RejectsChangedWAL" = { counterpart = "lsr-core::recover::tests::rule_9_a_last_page_that_differs_snapshots" }
-"TestDB_LastPageMatch_ReusesVerifiedPage" = { reason = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs." }
+"TestDB_LastPageMatch_ReusesVerifiedPage" = { reason = "@go-cache" }
 "TestDB_LockExecDoesNotStarveQueuedWaiter" = { reason = "Go-only: fairness and context handling of Go mutexes shared between goroutines (the exec, sync and checkpoint locks). The Rust engine is one actor driven tick by tick with no shared locks (docs/PLAN.md section 3)." }
 "TestDB_MonitorRetriesAndRecoversFromLTXStagingDiskFull" = { counterpart = "lsr-sim::sim::faults::disk_full_on_staging" }
 "TestDB_MultipleCheckpointsWithWrites" = { counterpart = ["lsr-core::checkpoint::tests::a_passive_that_restarts_the_wal_starts_a_new_generation_file", "lsr-compat::compat::live_matches_sim::outside_checkpoints_and_restarts"] }
@@ -641,8 +701,9 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplica_SyncOnceLimitsLTXFiles" = { counterpart = "lsr-core::upload::tests::files_per_tick_is_honoured_and_asks_to_step_again" }
 "TestSyncRestoreIntegrity" = { counterpart = "lsr-compat::compat::live_source::live_sync_chain_restores" }
 "TestSyncRestoreIntegrity_WithCheckpoints" = { counterpart = "lsr-compat::compat::live_matches_sim::outside_checkpoints_and_restarts" }
-"TestVerifyAndSync_DelaysExpectedTruncationStateMutationUntilApply" = { counterpart = "lsr-core::sync::tests::a_staging_commit_error_returns_the_same_step_and_the_retry_overwrites_the_file" }
+"TestVerifyAndSync_DelaysResetSnapshotStateMutationUntilApply" = { counterpart = "lsr-core::sync::tests::a_staging_commit_error_returns_the_same_step_and_the_retry_overwrites_the_file" }
 "TestVerifyAndSync_DelaysStateMutationUntilApply" = { counterpart = "lsr-core::sync::tests::a_staging_commit_error_returns_the_same_step_and_the_retry_overwrites_the_file" }
+"TestVerifyAndSync_TruncationWithoutNewWritesTakesSnapshot" = { counterpart = "lsr-core::recover::tests::go_parity_a_wal_truncated_after_synced_to_end_is_now_a_snapshot" }
 "TestWALReaderPageMapLimitStopsAtCommittedFrame" = { counterpart = "lsr-wal::wal::synthetic::committed_limit_stops_at_the_end_and_never_reads_past_it" }
 "TestWALReaderPageMapEndOffsetStopsBeforeStraddlingTransaction" = { counterpart = "lsr-wal::wal::synthetic::committed_limit_stops_at_the_end_and_never_reads_past_it" }
 "TestWALReaderPageMapEndOffsetStopsBeforeStraddlingTransaction/AtCommitBoundary" = { counterpart = "lsr-wal::wal::synthetic::committed_limit_stops_at_the_end_and_never_reads_past_it" }
@@ -770,6 +831,8 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 ["litestream/gs/replica_client_test.go"]
 "TestReplicaClient_InitContextCanceled" = { reason = "@backend-gcs" }
 "TestReplicaClient_InitContextCanceled/disable_new_auth=" = { reason = "@backend-gcs" }
+"TestReplicaClient_InitUsesJSONReadsAgainstEmulator" = { reason = "@backend-gcs" }
+"TestReplicaClient_InitUsesJSONReadsAgainstEmulator/missing object" = { reason = "@backend-gcs" }
 "TestReplicaClient_LTXFilesSeek" = { reason = "@backend-gcs" }
 "TestReplicaClient_OpenLTXFileReadsFullObject" = { reason = "@backend-gcs" }
 "TestReplicaClient_WriteLTXFileAbortsOnSourceError" = { reason = "@backend-gcs" }
@@ -906,6 +969,10 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplicaClient_BareBucketRootPrefix/LTXFilesIgnoresNestedSubdirectoryLTX" = { reason = "@backend-oss" }
 
 ["litestream/replica_client_test.go"]
+"TestFetchPageIndex_CorruptFooterSize" = { counterpart = ["lsr-core::maintain::audit::tests::an_index_size_that_is_zero_or_runs_into_the_header_fails", "lsr-ltx::ltx::errors::index_size_field"] }
+"TestFetchPageIndex_ExactBoundaryAndFallback" = { reason = "@go-fetch-page-index" }
+"TestFetchPageIndex_ExactBoundaryAndFallback/exact boundary off==0 avoids second fetch" = { reason = "@go-fetch-page-index" }
+"TestFetchPageIndex_ExactBoundaryAndFallback/fallback fetch uses exact positive page index offset" = { reason = "@go-fetch-page-index" }
 "TestFetchPageIndex_ShortRead" = { counterpart = "lsr-core::restore::tests::a_file_cut_short_is_truncated_not_a_shorter_database" }
 "TestReplicaClient_DeleteWALSegments" = { counterpart = ["lsr-store-fs::tests::conformance_cases::delete_is_idempotent", "lsr-store-s3::store-s3::store::cases::conformance_cases::delete_is_idempotent"] }
 "TestReplicaClient_LTX" = { counterpart = ["lsr-store-fs::tests::conformance_cases::paging_at_every_limit", "lsr-store-s3::store-s3::store::cases::conformance_cases::paging_at_every_limit"] }
@@ -929,15 +996,20 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplicaClient_WriteLTXFile" = { counterpart = ["lsr-store-fs::tests::commit_lands_where_go_looks_with_the_created_at_as_mtime", "lsr-store-s3::store-s3::store::cases::conformance_cases::chunks_concatenate_and_created_at_survives"] }
 
 ["litestream/replica_internal_test.go"]
-"TestApplyLTXFile_CorruptOrTruncatedLeavesDBUntouched" = { reason = "@restore-follow" }
 "TestApplyLTXFile_Readers" = { reason = "@restore-follow" }
+"TestApplyLTXFile_Spool" = { reason = "@restore-follow" }
 "TestCompactor_Compact_SourceListingError" = { reason = "Go-only plumbing: an iterator error returned by the compactor's source listing. Rust lists with one fallible call per page, so no deferred iterator error exists." }
 "TestReplica_CalcPos" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_CalcPos/AttachedDBPopulatesAndReusesL1Cache" = { reason = "@go-cache" }
+"TestReplica_CalcPos/DifferentAttachedReplicaFallsBackToSelf" = { reason = "@go-cache" }
 "TestReplica_CalcPos/L0ListingErrorPropagates" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_CalcPos/UnattachedDBFallsBackToReplica" = { reason = "@go-cache" }
+"TestReplica_CalcPosSnapshotWarnsOnce" = { reason = "@go-warn-once" }
 "TestReplica_Follow_ApplyError" = { reason = "@restore-follow" }
 "TestReplica_Follow_GapFillPartialProgress" = { reason = "@restore-follow" }
 "TestReplica_Follow_NormalizesWALHeaderOnResume" = { reason = "@restore-follow" }
 "TestReplica_Follow_PartialProgressPersisted" = { reason = "@restore-follow" }
+"TestReplica_Follow_Startup" = { reason = "@restore-follow" }
 "TestReplica_SyncOnce_GapHealClearsListingOnError" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestReplica_SyncOnce_GapHealLimitedBatches" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestApplyLTXFile_ChangeCounter" = { reason = "@restore-follow" }
@@ -968,8 +1040,10 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplica_UploadLTXFile_OpenErrorReturnsLTXError/PermissionDenied" = { counterpart = "lsr-core::fault::tests::from_staging_refused_is_local_io_and_checksum_is_fsync" }
 
 ["litestream/replica_test.go"]
+"TestDB_Close_MissingLocalL0SnapshotFallbackDoesNotDeadlock" = { reason = "Go-only: a lock-ordering deadlock between Close and the snapshot fallback after a missing staged level-0 file. The Rust engine is one actor driven tick by tick with no shared locks (docs/PLAN.md section 3)." }
+"TestReplica_ColdStart_DeduplicatesL1Listing" = { counterpart = ["lsr-core::actor::tests::steady::a_restart_lists_the_replica_before_its_first_maintenance_pass", "lsr-core::actor::tests::listing::the_pass_after_its_own_compaction_lists_nothing_to_learn_the_window_is_closed"] }
+"TestReplica_Follow_SnapshotGapRecovery" = { reason = "@restore-follow" }
 "TestReplica_InvalidatePos_HealsL0Gap" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
-"TestReplica_InvalidatePos_MissingLocalFileReturnsLTXError" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestReadTXIDFile" = { reason = "@restore-follow" }
 "TestReadTXIDFile/EmptyFile" = { reason = "@restore-follow" }
 "TestReadTXIDFile/MalformedFile" = { reason = "@restore-follow" }
@@ -999,6 +1073,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplica_CalcRestoreTarget/TimestampBeforeAllFiles" = { counterpart = "lsr-core::plan::tests::without_an_eligible_snapshot_the_outcome_says_so" }
 "TestReplica_CalcRestoreTarget/TimestampInSnapshotRange" = { counterpart = "lsr-core::plan::tests::a_snapshot_can_straddle_the_instant_too" }
 "TestReplica_ContextCancellationNoLogs" = { reason = "@go-context" }
+"TestReplica_InvalidatePos_MissingLocalL0FallsBackToSnapshot" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestReplica_RestoreAndReplicateAfterDataLoss" = { counterpart = "lsr-sqlite::sqlite::faults::a_restore_after_data_loss_replicates_into_the_same_replica" }
 
 "TestReplica_RestoreReplanBounded" = { counterpart = "lsr-core::restore::tests::files_vanishing_on_every_attempt_are_unstable" }
@@ -1044,6 +1119,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplica_Restore_InvalidFileSize/TruncatedFile" = { counterpart = "lsr-core::restore::tests::a_file_cut_short_is_truncated_not_a_shorter_database" }
 "TestReplica_Restore_OpensPlanConcurrently" = { reason = "Go-only: opening every planned file concurrently. Rust restores read files one bounded range at a time (docs/PLAN.md phase 1, restore executor; AGENTS.md: no parallelism without a measurement)." }
 "TestReplica_Restore_RemovesTempFileOnFailure" = { counterpart = "lsr-replica::local::tests::a_failed_restore_leaves_no_target_and_no_scratch" }
+"TestReplica_SnapshotCoveredGapPrefersLocalHeal" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestReplica_Sync" = { counterpart = "lsr-compat::compat::live_source::live_sync_chain_restores" }
 "TestReplica_TimeBounds" = { reason = "@go-replica-helper" }
 "TestReplica_TimeBounds/ErrorOnLevel" = { reason = "@go-replica-helper" }
@@ -1165,6 +1241,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestLeaser_RenewLease_LostLease" = { reason = "@leaser" }
 "TestLeaser_RenewLease_NilLease" = { reason = "@leaser" }
 "TestLeaser_Type" = { reason = "@leaser" }
+"TestReplicaClient_NewLeaser" = { reason = "@leaser" }
 
 ["litestream/s3/write_timeout_test.go"]
 "TestS3TransportResponseHeaderTimeout" = { missing = "a response that never starts ends the request after a bound on the wait for headers (#398)" }
@@ -1218,6 +1295,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestReplicaClient_Init_BucketValidation" = { counterpart = "lsr-config::config::s3url::each_bad_shape_is_refused" }
 "TestReplicaClient_Init_BucketValidation/EmptyBucket" = { counterpart = "lsr-config::config::s3url::each_bad_shape_is_refused" }
 "TestReplicaClient_Init_BucketValidation/ValidBucket" = { counterpart = "lsr-config::config::s3url::reads_the_documented_form" }
+"TestReplicaClient_LTXFiles_StartAfter" = { counterpart = ["lsr-store-s3::request::tests::list_page_seeks_with_start_after", "lsr-store-s3::store-s3::fake::cases::listing_pages_with_tokens_and_seeks_with_start_after"] }
 "TestReplicaClient_MultipartUploadThreshold" = { counterpart = ["lsr-store-s3::store-s3::store::cases::exactly_part_size_uses_multipart", "lsr-store-s3::store-s3::store::cases::one_below_part_size_uses_put"] }
 "TestReplicaClient_NoSSE_Headers" = { counterpart = "lsr-store-s3::request::tests::provider_headers_and_no_checksum_headers" }
 "TestReplicaClient_ProviderEndpointDetection" = { counterpart = "lsr-store-s3::config::tests::provider_comes_from_the_host" }
@@ -1346,7 +1424,9 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestStore_SyncDB_ConcurrentCapture" = { reason = "Go-only: fairness and context handling of Go mutexes shared between goroutines (the exec, sync and checkpoint locks). The Rust engine is one actor driven tick by tick with no shared locks (docs/PLAN.md section 3)." }
 
 ["litestream/store_test.go"]
+"TestStore_CompactDB/DBNotReadyBeforeFirstSync" = { counterpart = "lsr-core::actor::tests::local::a_requested_snapshot_waits_for_the_boot" }
 "TestStore_CompactDB/L0GapHealsViaReplica" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestStore_CompactDBWaitsForStartupSync" = { counterpart = "lsr-core::actor::tests::local::a_requested_snapshot_waits_for_the_boot" }
 "TestStore_EnforceSnapshotRetention_ExistingGap" = { missing = "retention keeps every file the next level has not consumed even when a level has a hole (#593, upstream #1627)" }
 "TestStore_Close_StopsMonitorsBeforeClosingDBs" = { reason = "v1's shutdown drains what is in flight up to `shutdown-sync-timeout` instead of cancelling it: a drain past its deadline stops (lsr-core::actor::tests::drain_deadline_stops) and a second signal cuts it at once (lsr-cli::cli::daemon::a_second_signal_cuts_the_drain)." }
 "TestStore_CompactDB" = { counterpart = "lsr-core::maintain::tests::level_one_goes_before_level_two_and_both_before_the_snapshot" }
@@ -1356,6 +1436,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestStore_CompactDB/Snapshot" = { counterpart = "lsr-core::maintain::tests::a_first_snapshot_is_due_at_once" }
 "TestStore_CompactDB/SnapshotNoProgress" = { counterpart = "lsr-core::maintain::tests::an_idle_database_writes_no_snapshot_however_old_the_last_one" }
 "TestStore_Integration" = { counterpart = ["lsr-sim::sim::fixed_seeds::fixed::seeds_1_to_8", "lsr-compat::compat::live_source::live_sync_chain_restores"] }
+"TestStore_OpenDefersReplicaRecovery" = { counterpart = ["lsr-replica::replica::replicator::start_returns_with_the_read_lock_held_and_stop_drains_every_commit", "lsr-replica::replica::replicator::a_refused_boot_is_degraded_and_recovers"] }
 "TestStore_Open_InitError" = { reason = "A deliberate departure: a database whose replica fails to open or start leaves the others replicating, where Go's Store refuses to open at all, and the exit code says so at shutdown (lsr-cli::cli::daemon::one_database_failing_to_start_leaves_the_other_replicating)." }
 "TestStore_Open_InitErrorDoesNotOpenDBs" = { reason = "A deliberate departure: a database whose replica fails to open or start leaves the others replicating, where Go's Store refuses to open at all, and the exit code says so at shutdown (lsr-cli::cli::daemon::one_database_failing_to_start_leaves_the_other_replicating)." }
 "TestStore_SetRetentionEnabled" = { counterpart = ["lsr-core::maintain::retain::tests::switch::retention_is_enforced_by_default_as_in_go", "lsr-core::maintain::retain::tests::switch::switching_retention_back_on_resumes_deletes_under_the_usual_rules", "lsr-sim::sim::retention::switching_retention_on_in_a_running_engine_resumes_deletes"] }
@@ -1538,6 +1619,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestVFSFile_CorruptedPageIndexRecovery" = { reason = "@go-vfs" }
 "TestVFSFile_HeaderForcesDeleteJournal" = { reason = "@go-vfs" }
 "TestVFSFile_HydratedLevel1DoesNotRegressNewerL0Pages" = { reason = "@go-vfs" }
+"TestVFSFile_HydrationCatchUpAcrossSnapshotAdoption" = { reason = "@go-vfs" }
 "TestVFSFile_HydrationUpdateFailureDisablesHydration" = { reason = "@go-vfs" }
 "TestVFSFile_Hydration_Basic" = { reason = "@go-vfs" }
 "TestVFSFile_Hydration_CloseEarly" = { reason = "@go-vfs" }
@@ -1560,6 +1642,10 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestVFSFile_PendingIndexRace" = { reason = "@go-vfs" }
 "TestVFSFile_PendingIndexReplacementRemovesStalePages" = { reason = "@go-vfs" }
 "TestVFSFile_PendingLevel1DoesNotRegressNewerL0Pages" = { reason = "@go-vfs" }
+"TestVFSFile_PollHydratedSnapshotShrinkTruncates" = { reason = "@go-vfs" }
+"TestVFSFile_PollIdleSnapshot" = { reason = "@go-vfs" }
+"TestVFSFile_PollIdleSnapshotEventually" = { reason = "@go-vfs" }
+"TestVFSFile_PollIdleSnapshotListRate" = { reason = "@go-vfs" }
 "TestVFSFile_PollLevel1DoesNotRegressNewerL0Pages" = { reason = "@go-vfs" }
 "TestVFSFile_PollLevel1KeepsNewerL0Page" = { reason = "@go-vfs" }
 "TestVFSFile_PollLevel1KeepsWatermarkForCoveredFile" = { reason = "@go-vfs" }
@@ -1570,7 +1656,13 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 "TestVFSFile_PollLevel1RepointsEqualTXIDPage" = { reason = "@go-vfs" }
 "TestVFSFile_PollLevel1RepointsEqualTXIDPageBeforeSuccessor" = { reason = "@go-vfs" }
 "TestVFSFile_PollLevel1RepointsPageBelowWatermark" = { reason = "@go-vfs" }
+"TestVFSFile_PollMixedSnapshotL0AndL1Gap" = { reason = "@go-vfs" }
 "TestVFSFile_PollOlderLevel1KeepsNewerL0Growth" = { reason = "@go-vfs" }
+"TestVFSFile_PollPrefersStraddlerToSnapshot" = { reason = "@go-vfs" }
+"TestVFSFile_PollSnapshotBehindGlobalPosition" = { reason = "@go-vfs" }
+"TestVFSFile_PollSnapshotCoveredGap" = { reason = "@go-vfs" }
+"TestVFSFile_PollSnapshotGapBypassesIdleCadence" = { reason = "@go-vfs" }
+"TestVFSFile_PollSnapshotGapReplacesIndex" = { reason = "@go-vfs" }
 "TestVFSFile_PollStraddlingLevel1DoesNotRegressNewerL0Pages" = { reason = "@go-vfs" }
 "TestVFSFile_PollingCancelsBlockedLTXFiles" = { reason = "@go-vfs" }
 "TestVFSFile_ReadAtLockPageBoundary" = { reason = "@go-vfs" }
