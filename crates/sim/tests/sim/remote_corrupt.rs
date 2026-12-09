@@ -4,8 +4,8 @@
 
 use std::io::ErrorKind;
 
-use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreOp, Task};
-use lsr_sim::generate::{MetaOp, WalOp};
+use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreError, StoreOp, Task};
+use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{
     AfterRestart, ClockLaw, CrashKind, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target,
@@ -226,6 +226,101 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
     );
     // What the excuse rests on: the engine named the other writer's `6-6` as the input it could
     // not merge, that file still stands, and the store damaged nothing.
+    assert!(
+        report.remote_damaged.is_empty(),
+        "the store damaged an object"
+    );
+    assert!(
+        report.reach.get("second_writer.remote_corrupt_excused") > 0,
+        "the excuse was not counted"
+    );
+}
+
+/// The same mixed chain, named at the engine's own file: the engine stages `1-2` (8 pages) and
+/// `3-3`, the database shrinks to 7 pages, the Go-shaped other writer puts `4-4` and `5-5` of 7
+/// pages at ids the engine took as its own (`docs/decisions/D425.md`), and the engine puts `6-6`
+/// of 8 pages, page 5 alone, over the state it staged. The first snapshot finds page 8 in `1-2`
+/// surviving the shrink in the other writer's `4-4` and names `1-2`, the engine's own. Every
+/// file of the engine's holds the commit it was staged from, so the other writer's files are the
+/// only ones to blame: the judge failed this as a bug before (fresh seed 0x46965a02acf1824c,
+/// shrunk; `docs/decisions/D459.md`).
+#[test]
+fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
+    let ops = [
+        Op::Shutdown,
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::ScratchExhausted {
+                key: lsr_core::FileKey::snapshot(lsr_ltx::Txid::MIN),
+            }),
+        },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Tick,
+        Op::HttpFault(HttpFault::BodyMismatch(HttpShape::List)),
+        Op::CommitInTick { pages: 2 },
+        Op::CommitInTick { pages: 3 },
+        Op::CommitInTick { pages: 0 },
+        Op::Tick,
+        Op::CommitInTick { pages: 1 },
+        Op::Shrink { pages: 1 },
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::SecondWriter { ticks: 1 },
+        Op::SecondWriter { ticks: 1 },
+        Op::CommitInTick { pages: 0 },
+        Op::CommitInTick { pages: 0 },
+        Op::CommitInTick { pages: 0 },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 1,
+        },
+        Op::WalDamage {
+            op: WalOp::RegrowWithoutCommitMarks(0),
+            ticks: 1,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        error_domain: true,
+        staging_fs: true,
+        remote_s3: true,
+        no_create_only: true,
+        clock_law: ClockLaw::EachRead,
+        truncate_pages: std::num::NonZeroU32::new(6),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(
+                vec![3072, 12288, 36864],
+                73728,
+                113_073,
+                Some(22426),
+                2951,
+            )
+            .expect("a ladder"),
+        ),
+        permanent: vec![Condition::DeletesDenied, Condition::ReadersHeld],
+        restore_polls: 3,
+        record: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x4696_5a02_acf1_824c), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        report.seen.iter().any(|seen| matches!(
+            seen,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            })
+        )),
+        "maintenance did not report the mixed chain"
+    );
+    // What the excuse rests on: the other writer's files stand above the named key, and the
+    // store damaged nothing.
     assert!(
         report.remote_damaged.is_empty(),
         "the store damaged an object"

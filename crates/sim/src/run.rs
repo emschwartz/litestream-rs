@@ -2421,29 +2421,34 @@ impl Runner {
             .any(|info| damaged.contains(&info.key))
     }
 
-    /// Whether `cause` is maintenance's `RemoteCorrupt` over an input of the other writer's: the
-    /// tick's merge named the input it could not take (`Event::CorruptInput`), and that key
-    /// still holds the file the other writer put there, at its length. The engine takes another
-    /// writer's file at an id it burned as its own (`docs/decisions/D425.md`) and puts its next
-    /// file above it; merging the two, maintenance can find a page that survives a shrink, or a
-    /// regrow that skips one, and refuse the set: a true report of a chain no database was
-    /// (`docs/decisions/D439.md`). An input of the engine's own, or any other task, excuses
-    /// nothing. The key a merge names need not be the culprit (a page that survives a shrink
-    /// names the older file, the shrink sits in a later one), so every level-0 file of the
-    /// engine's above the named key must also hold the commit the model says it was staged from.
-    /// Each excuse is counted.
+    /// Whether `cause` is maintenance's `RemoteCorrupt` over a chain that holds the other writer's
+    /// files: the tick's merge named the input it could not take (`Event::CorruptInput`), that
+    /// key is still on the replica, and it or a level-0 key above it holds the file the other
+    /// writer put there, at its length. The engine takes another writer's file at an id it burned
+    /// as its own (`docs/decisions/D425.md`) and puts its next file above it; merging the two,
+    /// maintenance can find a page that survives a shrink, or a regrow that skips one, and refuse
+    /// the set: a true report of a chain no database was (`docs/decisions/D439.md`). The key a
+    /// merge names need not be the culprit: a page that survives a shrink names the older file,
+    /// which may be the engine's own below the other writer's shrink (`docs/decisions/D459.md`),
+    /// or the other writer's below a shrink of the engine's. So every level-0 file of the engine's
+    /// from the named key up, the named one included, must hold the commit the model says it was
+    /// staged from, and the other writer's file is the only input left to blame. A chain with no
+    /// file of the other writer's, or another task's `RemoteCorrupt`, excuses nothing. Each
+    /// excuse is counted.
     fn foreign_input_refused(&self, cause: DegradedCause) -> bool {
         let maintenance = self
             .actor
             .degraded(Task::Maintenance)
             .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt);
         let foreign = self.corrupt_input.is_some_and(|key| {
-            self.w
-                .remote_raw
-                .stored()
-                .iter()
-                .any(|info| info.key == key && self.w.go.stands(&key, info.size))
-                && self.engine_files_hold_above(key)
+            let stored = self.w.remote_raw.stored();
+            stored.iter().any(|info| info.key == key)
+                && stored.iter().any(|info| {
+                    info.key.level() == lsr_core::Level::ZERO
+                        && info.key.range().min() >= key.range().min()
+                        && self.w.go.stands(&info.key, info.size)
+                })
+                && self.engine_files_hold_from(key)
         });
         let excused = cause == DegradedCause::RemoteCorrupt && maintenance && foreign;
         if excused {
@@ -2452,14 +2457,15 @@ impl Runner {
         excused
     }
 
-    /// Whether every level-0 file on the replica above `named` that the other writer did not put
-    /// decodes whole and holds, in its commit size and each of its pages, the commit the model
-    /// says it was staged from: the engine's files that a merge refusal may in truth be about.
-    fn engine_files_hold_above(&self, named: FileKey) -> bool {
+    /// Whether every level-0 file on the replica from `named` up that the other writer did not
+    /// put, `named` included, decodes whole and holds, in its commit size and each of its pages,
+    /// the commit the model says it was staged from: the engine's files that a merge refusal may
+    /// in truth be about.
+    fn engine_files_hold_from(&self, named: FileKey) -> bool {
         self.w.remote_raw.stored().iter().all(|info| {
             let key = info.key;
             if key.level() != lsr_core::Level::ZERO
-                || key.range().min() <= named.range().max()
+                || key.range().min() < named.range().min()
                 || self.w.go.stands(&key, info.size)
             {
                 return true;
