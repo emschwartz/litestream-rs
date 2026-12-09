@@ -181,8 +181,8 @@ fn two_clock_set_backs_add_up_in_the_retry_allowance() {
         fault: Fault::StoreTransient,
         until: at(held.unix_millis() + cap + millis),
     };
-    capped(&waits(30_000), held, slack).unwrap();
-    capped(&waits(30_001), held, slack).unwrap_err();
+    capped(&waits(30_000), held, slack, None).unwrap();
+    capped(&waits(30_001), held, slack, None).unwrap_err();
     // Half of the 10 s the wall ran on between the two set-backs closed part of the first lead.
     assert_eq!(slew_after(Some(once), at(1_010_000), 30_000).1, 25_000);
     // A lead that closed long ago adds nothing.
@@ -266,6 +266,35 @@ fn a_drain_is_owed_one_page_cap_after_a_bridge_and_no_second_bridge() {
         3 * file > bridged,
         "a bridge sent twice before its cap overruns"
     );
+}
+
+/// Maintenance degraded `RemoteCorrupt` may wait its failing level's interval and no longer, as
+/// Go's merge over a damaged input runs again at that level's next interval
+/// (`docs/decisions/D458.md`): a level-1 merge held five minutes, or an hour, fails. Any other
+/// degraded wait keeps the five-minute cap.
+#[test]
+fn a_merge_over_a_damaged_input_may_wait_its_own_level_interval() {
+    let at = Timestamp::from_unix_millis;
+    let began = at(1_000_000);
+    let degraded = |cause, millis: i64| Event::Degraded {
+        task: lsr_core::Task::Maintenance,
+        cause,
+        since: began,
+        until: at(began.unix_millis() + millis),
+    };
+    let corrupt = lsr_core::DegradedCause::RemoteCorrupt;
+    let cap = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
+    let level_one = Some(Duration::from_secs(30));
+    capped(&degraded(corrupt, 30_000), began, 0, level_one).unwrap();
+    capped(&degraded(corrupt, 30_001), began, 0, level_one).unwrap_err();
+    capped(&degraded(corrupt, cap), began, 0, level_one).unwrap_err();
+    capped(&degraded(corrupt, 3_600_000), began, 0, level_one).unwrap_err();
+    let level_three = Some(Duration::from_secs(3_600));
+    capped(&degraded(corrupt, 3_600_000), began, 0, level_three).unwrap();
+    capped(&degraded(corrupt, 3_600_001), began, 0, level_three).unwrap_err();
+    let other = lsr_core::DegradedCause::StoreRefused;
+    capped(&degraded(other, cap), began, 0, level_three).unwrap();
+    capped(&degraded(other, cap + 1), began, 0, level_three).unwrap_err();
 }
 
 /// A wait is kept per task, the later of two, and a task's success clears its own alone.

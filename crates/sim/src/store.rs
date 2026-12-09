@@ -1422,6 +1422,11 @@ struct TapState {
     rejected: Vec<FileKey>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
     listed: Listed,
+    // By key, since [`RecorderLog::take_whole_reads`] last took them: the bytes read in one run
+    // from offset 0, and whether that run reached the object's end.
+    whole_reads: BTreeMap<FileKey, (u64, bool)>,
+    // The keys read from offset 0 since `RecorderLog::take_whole_reads` last took them.
+    opened: BTreeSet<FileKey>,
     // The keys read or opened since [`RecorderLog::take_read_keys`] last took them: a merge's
     // inputs among them.
     read_keys: BTreeSet<FileKey>,
@@ -1478,6 +1483,23 @@ impl TapState {
                 (now, high.at_least(now))
             },
         )
+    }
+}
+
+/// Replica keys as reads touched them ([`RecorderLog::take_whole_reads`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reads {
+    /// Read whole: every byte, from offset 0 on.
+    pub whole: BTreeSet<FileKey>,
+    /// Read from offset 0, whole or not.
+    pub opened: BTreeSet<FileKey>,
+}
+
+impl Reads {
+    /// Adds `more`.
+    pub fn extend(&mut self, more: Self) {
+        self.whole.extend(more.whole);
+        self.opened.extend(more.opened);
     }
 }
 
@@ -1554,6 +1576,49 @@ impl RecorderLog {
     #[must_use]
     pub fn take_listed(&self) -> Listed {
         std::mem::take(&mut lock(&self.state).listed)
+    }
+
+    /// The keys read whole since this was last called: every byte, in reads that start at offset
+    /// 0 and each begin where the one before ended, the last answered with fewer bytes than it
+    /// asked for. A header read, a tail read and an end probe (ranges inside the object, or a
+    /// read that does not start where the run stands) never make one.
+    /// A run not yet at its end stays, and goes on across calls: a merge sliced across ticks
+    /// reads an input in more than one. With them, the keys read from offset 0 at all.
+    #[must_use]
+    pub fn take_whole_reads(&self) -> Reads {
+        let mut state = lock(&self.state);
+        let whole = state
+            .whole_reads
+            .iter()
+            .filter(|(_, (_, ended))| *ended)
+            .map(|(key, _)| *key)
+            .collect();
+        state.whole_reads.retain(|_, (_, ended)| !*ended);
+        Reads {
+            whole,
+            opened: std::mem::take(&mut state.opened),
+        }
+    }
+
+    /// Extends `key`'s run of reads from offset 0 by a read of `len` at `offset` that answered
+    /// `answered` bytes. A read at offset 0 starts an unfinished run again.
+    fn note_read(&self, key: FileKey, offset: u64, len: ReadLen, answered: Option<usize>) {
+        let Some(got) = answered.map(|got| u64::try_from(got).unwrap_or(u64::MAX)) else {
+            return;
+        };
+        self.with(|s| {
+            if offset == 0 {
+                s.opened.insert(key);
+            }
+            let run = s.whole_reads.entry(key).or_insert((0, false));
+            // A whole read stays one; a new run from 0 replaces only an unfinished one.
+            if offset == 0 && !run.1 {
+                *run = (0, false);
+            }
+            if offset == run.0 && !run.1 {
+                *run = (run.0.saturating_add(got), got < len.get());
+            }
+        });
     }
 
     /// How many events there are: the created-at time the model records per commit.
@@ -1762,15 +1827,18 @@ impl<S> Recorder<S> {
 struct RecorderOpened {
     inner: Box<dyn Opened>,
     log: RecorderLog,
+    key: FileKey,
 }
 
 impl Opened for RecorderOpened {
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
+        let key = self.key;
         self.log.with(|s| bump(&mut s.counts.reads));
         let log = self.log.clone();
         Box::pin(async move {
             let out = self.inner.read(offset, len).await;
             log.read_answered(out.as_ref());
+            log.note_read(key, offset, len, out.as_ref().ok().map(Vec::len));
             out
         })
     }
@@ -1804,6 +1872,8 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         });
         let out = self.inner.read(key, offset, len).await;
         self.log.read_answered(out.as_ref());
+        self.log
+            .note_read(*key, offset, len, out.as_ref().ok().map(Vec::len));
         out
     }
 
@@ -1815,6 +1885,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             let held: Box<dyn Opened> = Box::new(RecorderOpened {
                 inner,
                 log: self.log.clone(),
+                key: *key,
             });
             held
         });
@@ -1836,6 +1907,8 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         });
         let out = self.inner.read_with_created_at(file, len).await;
         self.log.read_answered(out.as_ref().map(|(bytes, _)| bytes));
+        let answered = out.as_ref().ok().map(|(bytes, _)| bytes.len());
+        self.log.note_read(file.key, 0, len, answered);
         out
     }
 
@@ -1934,6 +2007,8 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
 /// A create-only commit the store refused as `CreateOnlyUnsupported` (`docs/decisions.md` D79).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateOnlyRefusal {
+    /// The file the refused commit named.
+    pub key: FileKey,
     /// The id the upload held among open ones ([`Recorder::open_written`]).
     pub open: u64,
     /// Where the upload began among begun uploads and boot sweeps.
@@ -2346,6 +2421,7 @@ impl<S: ObjectStore> TapUpload<S> {
                     .map(|(id, (_, sent))| (*id, *sent))
                     .collect();
                 s.create_only_refusals.push(CreateOnlyRefusal {
+                    key,
                     open: open_id,
                     begun_seq,
                     answered_seq,
