@@ -3252,9 +3252,12 @@ fn a_hold_over_a_damaged_input_ends_only_on_what_a_listing_shows() {
     // A level-2 file that covers it, on any listing.
     state.settle_damage(&inv(vec![file(2, 1, 5, T0)]), false);
     assert!(!state.held_over_damage());
-    // The input gone from a whole listing.
+    // The input gone from a whole listing, though its level still holds a later file.
     let mut state = held();
-    state.settle_damage(&inv(vec![snap(4, T0), file(2, 1, 4, T0)]), true);
+    state.settle_damage(
+        &inv(vec![snap(4, T0), file(1, 6, 6, T0), file(2, 1, 4, T0)]),
+        true,
+    );
     assert!(!state.held_over_damage());
     // Level 2 empty, so it starts above a snapshot that covers the input.
     let mut state = held();
