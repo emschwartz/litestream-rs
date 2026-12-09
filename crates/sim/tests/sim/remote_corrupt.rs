@@ -156,17 +156,16 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
     assert!(reported > 0, "maintenance reported the object in no run");
 }
 
-/// Another writer's files at ids the engine burned as its own, and a shrink between them and
-/// the engine's next file: the replica holds the Go-shaped writer's `6-6` and `7-7` (the
-/// database vacuumed to 6 pages before the second) where the engine had staged its bridge
-/// `6-7`, and the engine, taking those ids as its own (`docs/decisions/D425.md`), puts its
-/// cap `8-8` of 7 pages and page 1 above them. The first snapshot merges both writers' files,
-/// finds page 7 surviving the shrink in `6-6`, and maintenance degrades `RemoteCorrupt`:
-/// a true report of a chain no database ever was. The judge failed it as a bug before
-/// (`docs/decisions/D439.md`); the next snapshot reads the database and the run passes.
-#[test]
-fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
-    let ops = [
+/// Another writer's files at ids the engine burned as its own, and a shrink between them: the
+/// replica holds the Go-shaped writer's `6-6` and `7-7` (the database vacuumed to 6 pages before
+/// the second) where the engine had staged its bridge `6-7` and not sent it. The engine took
+/// those ids as its own (`docs/decisions/D425.md`), put its cap `8-8` of 7 pages and page 1
+/// above them, and its first snapshot refused the merge of both writers' files
+/// (`docs/decisions/D439.md`). Now the listing that would confirm `7-7` finds no chain checksum in
+/// it where the staged bridge records one, and the engine stops for another writer before it puts
+/// anything above it (`docs/decisions/D478.md`, fresh seed 0x44d0aa1f00bb92b2).
+fn d439_ops() -> Vec<Op> {
+    vec![
         Op::Vacuum { page_size: None },
         Op::SecondWriter { ticks: 4 },
         Op::Spill,
@@ -190,8 +189,11 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
             hold: Hold::Wal(WalOp::TearHeader),
             ticks: 4,
         },
-    ];
-    let opts = Opts {
+    ]
+}
+
+fn d439_opts() -> Opts {
+    Opts {
         drawn: true,
         block_crash_law: true,
         overlap: true,
@@ -208,40 +210,38 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
         ),
         record: true,
         ..Opts::default()
-    };
-    let report = match run_ops(Seed::new(0x44d0_aa1f_00bb_92b2), &ops, &opts) {
+    }
+}
+
+/// The responses that continue past another writer: the engine builds on its files.
+fn interleave() -> lsr_core::Responses {
+    lsr_core::Responses {
+        other_writer: lsr_core::OtherWriter::ContinueAndInterleaveHistories,
+        ..lsr_core::Responses::GO_LIKE
+    }
+}
+
+#[test]
+fn a_chain_of_both_writers_files_stops_for_another_writer_before_any_merge() {
+    let report = match run_ops(Seed::new(0x44d0_aa1f_00bb_92b2), &d439_ops(), &d439_opts()) {
         Ok(report) => report,
         Err(failure) => panic!("{failure}"),
     };
+    assert_stopped_before_any_merge(&report);
+}
+
+/// The engine stopped for another writer, and no merge of both writers' files was refused.
+fn assert_stopped_before_any_merge(report: &lsr_sim::run::RunReport) {
     assert!(
-        report.seen.iter().any(|seen| matches!(
-            seen,
-            Seen::Event(Event::Degraded {
-                task: Task::Maintenance,
-                cause: DegradedCause::RemoteCorrupt,
-                ..
-            })
-        )),
-        "maintenance did not report the mixed chain"
+        report
+            .seen
+            .iter()
+            .any(|seen| matches!(seen, Seen::Stop(lsr_core::StopCause::OtherWriter))),
+        "the engine did not stop for the other writer"
     );
-    // What the excuse rests on: the engine named the other writer's `6-6` as the input it could
-    // not merge, that file still stands, and the store damaged nothing.
-    assert!(
-        report.remote_damaged.is_empty(),
-        "the store damaged an object"
-    );
-    assert!(
-        report.reach.get("second_writer.remote_corrupt_excused") > 0,
-        "the excuse was not counted"
-    );
-    // One refusal, judged once and excused once: a second refusal of the same chain, or one the
-    // excuse did not take, shows here.
     assert_eq!(
-        (
-            report.reach.get("second_writer.remote_corrupt_judged"),
-            report.reach.get("second_writer.remote_corrupt_excused"),
-        ),
-        (1, 1),
+        report.reach.get("second_writer.remote_corrupt_judged"),
+        0,
         "{:?}",
         report.reach
     );
@@ -249,14 +249,13 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
 
 /// The same mixed chain, named at the engine's own file: the engine stages `1-2` (8 pages) and
 /// `3-3`, the database shrinks to 7 pages, the Go-shaped other writer puts `4-4` and `5-5` of 7
-/// pages at ids the engine took as its own (`docs/decisions/D425.md`), and the engine puts `6-6`
-/// of 8 pages, page 5 alone, over the state it staged. The first snapshot finds page 8 in `1-2`
-/// surviving the shrink in the other writer's `4-4` and names `1-2`, the engine's own. Every
-/// file of the engine's holds the commit it was staged from, so the other writer's files are the
-/// only ones to blame: the judge failed this as a bug before (fresh seed 0x46965a02acf1824c,
-/// shrunk; `docs/decisions/D459.md`).
-/// The mixed chain of `a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt`,
-/// with the database shrunk before the other writer's files (`shrink`) or left at its size.
+/// pages at ids the engine took as its own (`docs/decisions/D425.md`), and the engine put `6-6`
+/// of 8 pages, page 5 alone, over the state it staged; the first snapshot found page 8 in `1-2`
+/// surviving the shrink in the other writer's `4-4` and named `1-2`, the engine's own (fresh seed
+/// 0x46965a02acf1824c, shrunk; `docs/decisions/D459.md`). Under the default responses the engine
+/// now stops for another writer at the listing that would confirm `5-5` (`docs/decisions/D478.md`);
+/// a configuration that continues past another writer still builds the chain. The ops, with the
+/// database shrunk before the other writer's files (`shrink`) or left at its size.
 fn mixed_chain(shrink: bool) -> Vec<Op> {
     let mut ops = vec![
         Op::Shutdown,
@@ -329,7 +328,7 @@ fn mixed_chain_opts() -> Opts {
 }
 
 #[test]
-fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
+fn a_mixed_chain_named_at_the_engines_own_file_stops_for_another_writer_before_any_merge() {
     let report = match run_ops(
         Seed::new(0x4696_5a02_acf1_824c),
         &mixed_chain(true),
@@ -338,38 +337,7 @@ fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
         Ok(report) => report,
         Err(failure) => panic!("{failure}"),
     };
-    assert!(
-        report.seen.iter().any(|seen| matches!(
-            seen,
-            Seen::Event(Event::Degraded {
-                task: Task::Maintenance,
-                cause: DegradedCause::RemoteCorrupt,
-                ..
-            })
-        )),
-        "maintenance did not report the mixed chain"
-    );
-    // What the excuse rests on: the other writer's files stand above the named key, and the
-    // store damaged nothing.
-    assert!(
-        report.remote_damaged.is_empty(),
-        "the store damaged an object"
-    );
-    assert!(
-        report.reach.get("second_writer.remote_corrupt_excused") > 0,
-        "the excuse was not counted"
-    );
-    // One refusal, judged once and excused once: a second refusal of the same chain, or one the
-    // excuse did not take, shows here.
-    assert_eq!(
-        (
-            report.reach.get("second_writer.remote_corrupt_judged"),
-            report.reach.get("second_writer.remote_corrupt_excused"),
-        ),
-        (1, 1),
-        "{:?}",
-        report.reach
-    );
+    assert_stopped_before_any_merge(&report);
 }
 
 /// The mixed chain with the database never shrunk: the other writer's `4-4` and `5-5` stand
@@ -385,6 +353,10 @@ fn a_mixed_chain_with_no_shrink_excuses_no_refusal() {
         &mixed_chain(false),
         &Opts {
             permanent: Vec::new(),
+            // The default responses stop at the listing that would confirm the other writer's
+            // file inside the engine's bridge (`docs/decisions/D478.md`); this configuration builds
+            // the chain the merges are judged on.
+            responses: interleave(),
             ..mixed_chain_opts()
         },
     )
@@ -427,6 +399,9 @@ fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
         &ops,
         &Opts {
             permanent: Vec::new(),
+            // As `a_mixed_chain_with_no_shrink_excuses_no_refusal`: the default responses stop
+            // before the chain exists.
+            responses: interleave(),
             ..mixed_chain_opts()
         },
     )
