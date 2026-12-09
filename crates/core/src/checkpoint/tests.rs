@@ -764,7 +764,7 @@ fn a_position_after_a_checkpoint_is_pinned_at_the_epoch_it_retook() {
 /// The protocol's own steps take no cap (the sync cap stays outside the checkpoint): a seal that
 /// stopped at one would checkpoint frames it has not staged.
 #[test]
-fn the_seal_takes_every_committed_transaction_whatever_the_cap() {
+fn the_seal_takes_every_committed_transaction_in_one_file() {
     let mut rig = Rig::new();
     let proof = rig.proof();
     rig.commit(&[3]);

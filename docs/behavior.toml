@@ -765,7 +765,7 @@ response = "continue. No snapshot"
 signal = "`lsr_checkpoints_total`"
 at_risk = "None"
 recovery = "n/a"
-detected_by = "core::`sync_precedes_checkpoint_same_tick`, core::`a_passive_with_nothing_in_the_way_seals_then_follows_the_writer_restart`, core::`the_seal_takes_every_committed_transaction_whatever_the_cap`"
+detected_by = "core::`sync_precedes_checkpoint_same_tick`, core::`a_passive_with_nothing_in_the_way_seals_then_follows_the_writer_restart`, core::`the_seal_takes_every_committed_transaction_in_one_file`"
 
 [[row]]
 table = "Checkpoint"
@@ -2554,7 +2554,7 @@ response = "The cap stops a file after the first transaction that reaches it, so
 signal = "none"
 at_risk = "None expected"
 recovery = "n/a"
-detected_by = "core::`the_seal_takes_every_committed_transaction_whatever_the_cap`"
+detected_by = "core::`the_seal_takes_every_committed_transaction_in_one_file`"
 
 [[row]]
 table = "Circumstances the code does not distinguish"
