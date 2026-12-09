@@ -1,0 +1,14 @@
+diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
+index 70b9af94b..5a8e82d59 100644
+--- a/crates/sim/src/run.rs
++++ b/crates/sim/src/run.rs
+@@ -1490,9 +1490,6 @@ impl Runner {
+         let Some(tip) = refused.filter(|_| step == Step::Stopped(StopCause::OtherWriter)) else {
+             return Ok(step);
+         };
+-        if self.refusal_judged.replace(tip) == Some(tip) {
+-            return Ok(step);
+-        }
+         if self.foreign_stands()? {
+             self.report.reach.bump("refusal.foreign");
+             return Ok(step);

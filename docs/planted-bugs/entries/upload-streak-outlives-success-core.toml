@@ -1,0 +1,10 @@
+# The same plant as upload-streak-outlives-success, against the core actor: a failure after an
+# upload that made progress must wait as a first failure, not on the streak kept from before.
+name = "upload-streak-outlives-success-core"
+fix = "plant"
+package = "lsr-core"
+patch = "upload-streak-outlives-success"
+tests = [
+    "actor::tests::a_failure_after_progress_waits_as_a_first_failure",
+]
+unaided_miss = "Needs upload failures, then a success, then one more failure before a judged wait; the named permanent-tail scenarios deal that history, and a random run lines it up rarely."

@@ -591,6 +591,86 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
     assert!(behind > 0, "no drain waited behind the short file");
 }
 
+/// The engine's own snapshot at the replica's next id is on its way when another writer puts
+/// a file at that id and merges it into a level-1 file. The engine's upload then goes over the
+/// other writer's file (the store has no conditional writes) and the store keeps it short. A
+/// drain runs out of time, and every boot after it finds the newest level-0 file torn under a
+/// level-1 file that holds it, so it reports `RemoteCorrupt` and never writes its staged copy
+/// there (docs/decisions/D063.md). The drain asked again ends at that report, and the staged
+/// files stay (docs/decisions/D477.md).
+#[test]
+fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
+    let ops = [
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 85,
+        },
+        Op::Hold {
+            hold: Hold::SlowStaging(470),
+            ticks: 3,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Rate {
+                per_mille: 54,
+                err: StoreError::Denied {
+                    op: StoreOp::Upload,
+                    why: lsr_core::Denied::Credentials,
+                },
+            },
+        },
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 42,
+        },
+        Op::Shutdown,
+        Op::Shutdown,
+        Op::Hold {
+            hold: Hold::SlowStaging(900),
+            ticks: 8,
+        },
+        Op::Shutdown,
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 19,
+        },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::RegrowSameSalts(3_337_186_835_801_210_476)),
+            ticks: 34,
+        },
+        Op::Hold {
+            hold: Hold::SecondWriter,
+            ticks: 9,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        overlap: true,
+        error_domain: true,
+        no_create_only: true,
+        after_restart: AfterRestart::Retry,
+        slice_bytes: std::num::NonZeroU64::new(256),
+        record: true,
+        ..Opts::default()
+    };
+    // The history the simulator shrank to; the seed draws the other writer's turns.
+    let report = run_ops(Seed::new(0x4be5_a72a_e123_4076), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        report.reach.get("drain.damaged_tip_held_above") > 0,
+        "no drain waited behind the short file a level-1 file holds"
+    );
+    assert!(!report.remote_damaged.is_empty(), "no damage on record");
+}
+
 /// The same short file with its local copy still there is sent again, and the drain ends with
 /// everything on the replica: an upload that stays degraded then is stuck.
 #[test]
@@ -608,6 +688,11 @@ fn a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain() {
         };
         short += u32::from(!report.remote_damaged.is_empty());
         assert_eq!(report.reach.get("drain.damaged_tip"), 0, "seed {seed}");
+        assert_eq!(
+            report.reach.get("drain.damaged_tip_held_above"),
+            0,
+            "seed {seed}"
+        );
     }
     assert!(short > 0, "the store left no short object in any run");
 }

@@ -201,6 +201,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the healthy tail's process sent an upload a store without conditional writes refused: needs that store and a tail process that had not uploaded before (docs/decisions/D440.md); the scenario `create_only::the_first_refused_upload_of_the_tail_process_is_no_waste` holds it",
     ),
     (
+        "tail.create_only_in_flight_abort_excused",
+        "an upload of the tail's process in flight when the store answered its first create-only refusal, aborted to begin again as a replace: needs that store and two uploads in flight at its first answer (docs/decisions/D472.md, docs/decisions/D479.md); no fixed scenario holds it: the shortened history that reached it before the engine aborted such uploads (`create_only::an_upload_in_flight_at_the_first_refusal_sends_nothing_the_store_refuses`) now meets its refusal before the tail, and the swarm draws the overlap about once in several thousand fresh seeds",
+    ),
+    (
         "staged.moved_up_over_tick_bound",
         "a boot moved a local course's files up to level 0 and their bytes passed what one sync may stage in a tick: needs an outage across a restart with more staged than that (docs/decisions/D451.md); the scenario `faults::a_long_course_moves_up_in_one_boot` holds it",
     ),
@@ -270,7 +274,7 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "judge.sent_again.foreign_input",
-        "a merge sent again whose inputs another hand changed between the sends, on a store without conditional writes (docs/decisions/D445.md): it needs the other writer, a lost answer and a late put; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` holds it, and a random run draws it rarely",
+        "a merge sent again whose inputs another hand changed between the sends (docs/decisions/D445.md, docs/decisions/D448.md): it needs the other writer and a lost answer; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` and the two scenarios D448 names hold it, and a random run draws it rarely",
     ),
     (
         "check.lost",

@@ -99,6 +99,8 @@ pub(crate) struct Inner {
     /// The current hold of the read transaction: this open's own holder and how many times it
     /// has been taken.
     pub(crate) epoch: ReadLockHold,
+    /// The page read-ahead of this hold (`pages.rs`).
+    pub(crate) ahead: crate::pages::ReadAhead,
     /// The id of the last barrier or write lock handed out, and of the last one handed back:
     /// a lock is outstanding while they differ. Whether the reader is pinned or the writer is in
     /// its transaction is not stored but read from SQLite (`is_autocommit`), so a failed
@@ -243,6 +245,7 @@ impl Sqlite {
             wal_id,
             page_size,
             epoch: ReadLockHold::first(),
+            ahead: crate::pages::ReadAhead::default(),
             issued: 0,
             returned: 0,
         };

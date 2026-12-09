@@ -141,3 +141,30 @@ fn staging_emptied_by_an_operation_is_a_cause_for_a_refusal_after_a_newer_snapsh
         panic!("{failure}");
     }
 }
+
+/// A process restarts over staging that holds every file it put on the replica: the boot
+/// continues and refuses nothing. The judge of refusals (`after_refusal` in `sim/src/run.rs`)
+/// fails a boot that refuses its own files with staging intact; this run is where a boot that
+/// distrusts its own staging meets that judge.
+#[test]
+fn a_restart_over_intact_staging_refuses_nothing() {
+    let commit = || Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let mut ops = vec![commit()];
+    ops.extend(std::iter::repeat_n(Op::Tick, 3));
+    ops.push(commit());
+    ops.extend(std::iter::repeat_n(Op::Tick, 4));
+    ops.push(Op::Crash(CrashKind::Process));
+    ops.extend(std::iter::repeat_n(Op::Tick, 3));
+    ops.push(commit());
+    ops.extend(std::iter::repeat_n(Op::Tick, 2));
+    let report = run(1, false, &ops);
+    assert_eq!(
+        report.reach.get("stop.OtherWriter"),
+        0,
+        "a boot refused its own files"
+    );
+    assert!(report.crashes > 0, "the run never restarted");
+}

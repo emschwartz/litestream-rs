@@ -132,6 +132,13 @@ macro_rules! wire_checksum {
 
 wire_checksum!(DbChecksum, PageChecksum, FileChecksum);
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Crc64::update`] ran on this thread: the seam the decoder's
+    /// per-page work is counted through, in tests only.
+    pub(crate) static UPDATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A running CRC-64 over a byte stream.
 pub(crate) struct Crc64(Digest);
 
@@ -141,6 +148,8 @@ impl Crc64 {
     }
 
     pub(crate) fn update(&mut self, bytes: &[u8]) {
+        #[cfg(test)]
+        UPDATES.with(|n| n.set(n.get().saturating_add(1)));
         self.0.update(bytes);
     }
 

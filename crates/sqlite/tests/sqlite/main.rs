@@ -50,6 +50,8 @@ mod own_checkpoint;
 #[cfg(test)]
 mod power_loss;
 #[cfg(test)]
+mod read_ahead;
+#[cfg(test)]
 mod sidecar_read_lock;
 #[cfg(test)]
 mod sim_model;

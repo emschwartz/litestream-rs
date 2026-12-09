@@ -87,6 +87,24 @@ fn bridge_cap_slices(slice: u64, page: u64) -> u64 {
     slices_of(ltx_bytes_at_most(1, page), slice).saturating_add(1)
 }
 
+/// Of the level-0 keys in `stored` that end at `tip`, the one a boot reads back (the one that
+/// starts first, so a bridge when there is one, docs/decisions/D431.md, as the engine's
+/// `listed_tail` picks it), when `damaged` names it and `torn` says its stored bytes do not
+/// decode whole; `None` otherwise. The store's record alone is not enough: it keeps a key it
+/// damaged once after a whole write over it and after the key is gone, and it names a single-id
+/// file under a sound bridge that ends at the same id (docs/decisions/D478.md).
+fn torn_tip(
+    tip: Txid,
+    stored: &[FileKey],
+    damaged: &[FileKey],
+    torn: impl Fn(&FileKey) -> bool,
+) -> Option<FileKey> {
+    let tail = (stored.iter().copied())
+        .filter(|key| key.level() == lsr_core::Level::ZERO && key.range().max() == tip)
+        .min_by_key(|key| key.range().min())?;
+    (damaged.contains(&tail) && torn(&tail)).then_some(tail)
+}
+
 /// Whether `key` is a bridge: a level-0 file of two ids.
 fn is_bridge(key: &FileKey) -> bool {
     key.level() == lsr_core::Level::ZERO && key.range().min().next() == Some(key.range().max())
@@ -426,10 +444,17 @@ struct Runner {
     /// Whether the engine had not booted when the refusal judge last took its baseline:
     /// the phase in which the start-up sweep of open uploads runs.
     denials_unbooted: bool,
-    /// A refusal of a part that was still in flight when its tick ended, which the engine learns
-    /// of when it next polls the upload (`docs/decisions/D233.md`, D340): owed a report, or
-    /// overtaken by a stop or a crash.
-    denial_in_flight: Vec<lsr_core::Denied>,
+    /// A refusal of a part that was still in flight when its tick ended, with the file its upload
+    /// was writing, which the engine learns of when the step that owns that file next polls it
+    /// (`docs/decisions/D233.md`, D340, D464): owed a report, or overtaken by a stop or a crash.
+    denial_in_flight: Vec<remote_s3::CarriedPart>,
+    /// How many commits the replica's recorder had counted refused as create-only when the
+    /// refusal judge's tick began: a store without conditional writes answering one in the tick
+    /// is a failure the upload step may report before a carried refusal.
+    create_only_seen: u64,
+    /// The object-level fault hits of the replica's store and of staging when the refusal
+    /// judge's tick began.
+    fault_hits_seen: [Vec<(lsr_core::StoreOp, crate::store::FaultShape, u32)>; 2],
     /// How many requests the S3 wire had seen when the refusal judge's tick began.
     requests_seen: usize,
     // What each task stood degraded with when the refusal judge's tick began: a standing
@@ -546,6 +571,12 @@ struct Runner {
     /// staged at least what it confirmed: until then, a boot may find the
     /// replica ahead of staging with no other writer, and refuse.
     staging_disturbed: bool,
+    /// The tip of the running process's boot refusal ([`Actor::refused_through`]) once it was
+    /// judged, in the tick that made it. A stopped engine reports the same refusal on every later
+    /// tick while the replica moves on under it (its own put, answered as lost, lands over the
+    /// other writer's file), so a refusal is judged against the replica that boot listed, once;
+    /// a refusal at another tip is judged afresh.
+    refusal_judged: Option<lsr_ltx::Txid>,
     /// Staged files a meta operation damaged (a flipped byte, a truncation), each with the
     /// digest it left: while staging still holds those bytes at the replica's newest key or past
     /// it, or as its newest file (a boot reads those, sent or not), the engine meets the damage in its own time (one read never condemns a file: it fails the
@@ -768,6 +799,8 @@ impl Runner {
             denials_unbooted: true,
             denial_in_flight: Vec::new(),
             requests_seen: 0,
+            create_only_seen: 0,
+            fault_hits_seen: [Vec::new(), Vec::new()],
             degraded_before: Vec::new(),
             reads_lying: false,
             sites: SeededEntropy::new(seed.stream(19)),
@@ -811,6 +844,7 @@ impl Runner {
             saved_takeover: None,
             taken_through: None,
             staging_disturbed: false,
+            refusal_judged: None,
             damaged_staged: Vec::new(),
             staged_high: None,
             sent_again_settled: 0,
@@ -872,7 +906,15 @@ impl Runner {
     fn reboot(&mut self) {
         self.note_late_sent();
         self.processes = self.processes.saturating_add(1);
-        // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
+        // The old process's in-flight upload dies with it, polled or not, and the new one knows
+        // none of the old one's failures (docs/BEHAVIOR.md BOOT-21, UP-15; a drain cut by its
+        // deadline aborts the send unpolled, RUN-24): a refusal still carried is lost with it,
+        // and the new process meets a refusal that lasts afresh. An engine that answered the
+        // refusal before the restart with another cause, a retry, or a publish over the part is
+        // failed in that tick (`Runner::judge_carried_denial`).
+        if !self.denial_in_flight.is_empty() {
+            self.report.reach.bump("http_fault.denial_lost_at_restart");
+        }
         self.denial_in_flight.clear();
         self.engine_known.forget();
         self.level_zero_begun_at_boot = self.w.remote_recorder.level_zero_begun();
@@ -886,6 +928,7 @@ impl Runner {
         self.damage_found.clear();
         self.staged_at_start = self.w.staged_level_zero();
         self.booted = false;
+        self.refusal_judged = None;
         self.w.start_driver();
         let base = actor_config();
         self.app_before = self.app_seen();
@@ -1486,6 +1529,9 @@ impl Runner {
         let Some(tip) = refused.filter(|_| step == Step::Stopped(StopCause::OtherWriter)) else {
             return Ok(step);
         };
+        if self.refusal_judged.replace(tip) == Some(tip) {
+            return Ok(step);
+        }
         if self.foreign_stands()? {
             self.report.reach.bump("refusal.foreign");
             return Ok(step);
@@ -2131,12 +2177,13 @@ impl Runner {
             | Event::CheckpointHeldBack {
                 mode: lsr_core::CheckpointMode::Truncate,
             } => self.nothing_staged_waits(),
-            // The newest file on the replica is damaged and no local copy is left to repair it.
+            // The newest file on the replica is damaged and no local copy is left to repair it, or a
+            // higher file already holds it, so the copy may not go over it.
             Event::Degraded {
                 task: Task::Sync | Task::Upload,
                 cause: DegradedCause::RemoteCorrupt,
                 ..
-            } => self.tip_damaged(),
+            } => self.tip_damaged() || self.tip_damaged_under_held_file(),
             // Nothing staged can go up until an operator acts, and the drain ends at its deadline.
             Event::Degraded {
                 task: Task::Sync | Task::Upload,
@@ -2163,33 +2210,62 @@ impl Runner {
         }
     }
 
-    /// Whether the replica's newest transaction is a level-0 file the store itself damaged, whose
-    /// bytes are still damaged now, and staging has no copy of it to send again. Nothing the
-    /// engine may do repairs that. Damage anywhere else, or a copy still staged, is no excuse: an
-    /// upload that stays degraded then is stuck.
+    /// Whether the replica's newest level-0 file, as a boot reads it back, is one the store itself
+    /// damaged, whose stored bytes still do not decode whole ([`Self::damaged_tip_key`]), and
+    /// staging has no copy of it to send again. Nothing the engine may do repairs that. Damage
+    /// anywhere else, damage a whole write has since replaced, or a copy still staged, is no
+    /// excuse: an upload that stays degraded then is stuck (docs/decisions/D478.md).
     fn tip_damaged(&self) -> bool {
-        let Some(tip) = self.w.remote_newest().and_then(Txid::new) else {
-            return false;
-        };
-        // The tip's key holds two ids when it is a bridge (docs/decisions/D431.md), so it is found
-        // by where it ends, not built from the tip alone.
-        let staged = self.w.staged_level_zero();
-        self.w.remote_faults.damaged().iter().any(|key| {
-            key.level() == lsr_core::Level::ZERO
-                && key.range().max() == tip
-                && !staged.contains(key)
+        self.damaged_tip_key()
+            .is_some_and(|key| !self.w.staged_level_zero().contains(&key))
+    }
+
+    /// Whether the replica's newest level-0 file, as a boot reads it back, is one the store itself
+    /// damaged, whose bytes are still damaged now ([`Self::damaged_tip_key`]), while a level 1 to
+    /// 9 file on the replica already holds its newest transaction. The engine then never writes its
+    /// staged copy over the damage: the transaction would have a second content beside the higher
+    /// file, so it reports `RemoteCorrupt` until an operator acts (docs/decisions/D063.md, D477).
+    /// Read from the store's own bytes, never the engine's word; a copy still staged changes
+    /// nothing here, unlike [`Self::tip_damaged`].
+    fn tip_damaged_under_held_file(&self) -> bool {
+        self.damaged_tip_key().is_some_and(|key| {
+            let tip = key.range().max();
+            self.w.remote_raw.stored().iter().any(|info| {
+                info.key.level() != lsr_core::Level::ZERO && info.key.range().contains(tip)
+            })
+        })
+    }
+
+    /// The replica's newest level-0 key as a boot reads it back (of the keys that end at the
+    /// replica's newest id, the one that starts first, so a bridge when there is one), when the
+    /// store damaged it and its stored bytes still do not decode whole; `None` otherwise. The
+    /// store's record alone keeps a key it damaged once even after a whole write over it.
+    fn damaged_tip_key(&self) -> Option<FileKey> {
+        let tip = self.w.remote_newest().and_then(Txid::new)?;
+        let stored: Vec<FileKey> = (self.w.remote_raw.stored().into_iter())
+            .map(|info| info.key)
+            .collect();
+        torn_tip(tip, &stored, &self.w.remote_faults.damaged(), |key| {
+            crate::world::read_all(&self.w.remote_raw, key)
+                .is_ok_and(|bytes| crate::world::decoded(&bytes).is_none())
         })
     }
 
     /// The staged files past the replica's newest transaction, while that one is damaged for good
-    /// ([`Self::tip_damaged`]); empty otherwise.
+    /// ([`Self::tip_damaged`]); with the tip's own staged copy too when a higher file holds the
+    /// tip ([`Self::tip_damaged_under_held_file`]), since the engine keeps that copy as well; empty
+    /// otherwise.
     fn staged_past_damaged_tip(&self) -> Vec<FileKey> {
-        if !self.tip_damaged() {
+        let held = self.tip_damaged_under_held_file();
+        if !self.tip_damaged() && !held {
             return Vec::new();
         }
         let tip = self.w.remote_newest();
         let mut staged = self.w.staged_level_zero();
-        staged.retain(|key| Some(key.range().max().get()) > tip);
+        staged.retain(|key| {
+            let max = Some(key.range().max().get());
+            max > tip || (held && max == tip)
+        });
         staged
     }
 
@@ -2290,6 +2366,9 @@ impl Runner {
                     owed = self.staged_past_damaged_tip();
                     if !owed.is_empty() {
                         self.report.reach.bump("drain.damaged_tip");
+                    }
+                    if self.tip_damaged_under_held_file() {
+                        self.report.reach.bump("drain.damaged_tip_held_above");
                     }
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));

@@ -136,8 +136,125 @@ pub struct WalReader<R> {
     header: WalHeader,
 }
 
+/// The most bytes one read fetches ahead when scanning or reading pages: 64 KiB,
+/// fifteen frames of a 4 KiB-page WAL. It is as large as a kernel's usual readahead,
+/// so a read that takes it costs about what a smaller one does, while a run of
+/// contiguous frames pays one seek and one read per window instead of per frame. A
+/// larger one saves little more and a read that does not need it copies it for
+/// nothing. At least one frame whatever the page size, so a 64 KiB page reads as it did.
+const WINDOW_BYTES: u64 = 64 * 1024;
+
+/// The frames a window of [`WINDOW_BYTES`] holds, at least one.
+fn window_frames(page_size: PageSize) -> usize {
+    let frames = WINDOW_BYTES.checked_div(frame_len(page_size)).unwrap_or(1);
+    usize_from(u32::try_from(frames).unwrap_or(u32::MAX)).max(1)
+}
+
+/// Whole frames a scan has read in one read and not yet used. A plain `next_tx` call
+/// makes one of its own and drops it, so the reader carries nothing between calls; a
+/// [`TxRun`] keeps one for its calls. A call from a position other than where the last
+/// one stopped drops what it holds.
+#[derive(Debug)]
+struct Ahead {
+    buf: Vec<u8>,
+    /// Where `buf` starts in the file.
+    start: u64,
+    frame: usize,
+    used: usize,
+    whole: usize,
+    /// Bytes of the frame after the whole ones when the file ended inside it.
+    partial: usize,
+    ended: bool,
+}
+
+impl Ahead {
+    fn new(frame: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            start: 0,
+            frame,
+            used: 0,
+            whole: 0,
+            partial: 0,
+            ended: false,
+        }
+    }
+
+    /// Whether the next frame needs a read.
+    const fn drained(&self) -> bool {
+        self.used >= self.whole && !self.ended
+    }
+
+    /// Where the next unused whole frame starts; the start of the window when none was read.
+    fn position(&self) -> u64 {
+        let used = u64::try_from(self.used).unwrap_or(u64::MAX);
+        let frame = u64::try_from(self.frame).unwrap_or(u64::MAX);
+        self.start.saturating_add(used.saturating_mul(frame))
+    }
+
+    /// Reads up to `frames` frames from `at`; a short read means the file ended.
+    fn fill<R: Read + Seek>(&mut self, reader: &mut R, at: u64, frames: usize) -> io::Result<()> {
+        self.buf.resize(self.frame.saturating_mul(frames), 0);
+        let found = read_at(reader, at, &mut self.buf)?;
+        self.start = at;
+        self.used = 0;
+        self.whole = found.checked_div(self.frame).unwrap_or(0);
+        self.partial = found.checked_rem(self.frame).unwrap_or(0);
+        self.ended = found < self.buf.len();
+        Ok(())
+    }
+
+    /// The next whole frame, or, once the whole ones are used up after the file ended,
+    /// the bytes found of a frame it cut short (zero when it ended on a boundary).
+    fn take(&mut self) -> Result<&[u8], usize> {
+        let at = self.used;
+        self.used = self.used.saturating_add(1);
+        self.buf
+            .chunks_exact(self.frame)
+            .take(self.whole)
+            .nth(at)
+            .ok_or(self.partial)
+    }
+}
+
+/// The bytes the last read of a [`PageRun`] fetched, kept for the next calls of that run,
+/// whose frames are usually the ones that follow. It lives as long as the run does and
+/// any error drops it.
+#[derive(Debug, Default)]
+struct PageWindow {
+    start: u64,
+    buf: Vec<u8>,
+    filled: usize,
+    /// Where the frame after the last one asked for starts.
+    following: u64,
+    /// Frames the next read fetches: one, doubling while frames arrive in order, so a
+    /// run of pages scattered across the WAL never pays for bytes it does not use.
+    run: usize,
+}
+
+impl PageWindow {
+    fn copy_to(&self, at: u64, out: &mut [u8]) -> bool {
+        let served = at
+            .checked_sub(self.start)
+            .and_then(|rel| usize::try_from(rel).ok())
+            .and_then(|rel| {
+                let held = self.buf.get(..self.filled)?;
+                held.get(rel..rel.checked_add(out.len())?)
+            });
+        served.is_some_and(|bytes| {
+            out.copy_from_slice(bytes);
+            true
+        })
+    }
+}
+
+/// Bytes in one frame, as a length.
+fn frame_bytes(page_size: PageSize) -> usize {
+    usize_from(u32::try_from(frame_len(page_size)).unwrap_or(0))
+}
+
 fn frame_buf(page_size: PageSize) -> Vec<u8> {
-    vec![0; usize_from(u32::try_from(frame_len(page_size)).unwrap_or(0))]
+    vec![0; frame_bytes(page_size)]
 }
 
 /// Fills `buf` from `at`; `false` when the file ends first, so the caller reports a
@@ -413,9 +530,40 @@ impl<R: Read + Seek> WalReader<R> {
         cursor: &FrameCursor,
         limit: ScanLimit,
     ) -> Result<TxOutcome, WalError> {
+        let mut ahead = Ahead::new(frame_bytes(self.header.page_size()));
+        self.next_tx_via(&mut ahead, 1, cursor, limit)
+    }
+
+    /// A run of `next_tx` calls that read the frames after each one in a single read.
+    ///
+    /// Open one for a loop that calls `next_tx` back to back and does nothing in between
+    /// that depends on the file being read again. A run answers from the file as it was
+    /// when it read each window of up to [`WINDOW_BYTES`] ahead, and carries the file's
+    /// end: a change to bytes it already read, or frames that arrive after its last
+    /// read, are not seen by its later calls, which a plain `next_tx` would see. Only a
+    /// caller that has something holding those frames in place (the read lock on a
+    /// wal-index mark above zero, for the frames below the committed end it counts)
+    /// may open one; a caller without such a hold uses `next_tx`.
+    #[must_use]
+    pub fn tx_run(&mut self) -> TxRun<'_, R> {
+        TxRun {
+            ahead: Ahead::new(frame_bytes(self.header.page_size())),
+            wal: self,
+        }
+    }
+
+    fn next_tx_via(
+        &mut self,
+        ahead: &mut Ahead,
+        most: usize,
+        cursor: &FrameCursor,
+        limit: ScanLimit,
+    ) -> Result<TxOutcome, WalError> {
         self.check_cursor(cursor, limit)?;
         let page_size = self.header.page_size();
-        let mut buf = frame_buf(page_size);
+        if ahead.position() != cursor.next.get() {
+            *ahead = Ahead::new(frame_bytes(page_size));
+        }
         let mut at = *cursor;
         let mut frames = Vec::new();
         loop {
@@ -428,23 +576,36 @@ impl<R: Read + Seek> WalReader<R> {
                     Err(WalError::EndNotAtCommit { end: end.offset() })
                 };
             }
-            let found = read_at(&mut self.reader, at.next.get(), &mut buf)?;
-            if found < buf.len() {
-                let pending = frames.len();
-                let tail = match (limit, found, pending) {
-                    (ScanLimit::Committed(_), _, _) => {
-                        return Err(WalError::TruncatedBelowCommitted { offset: at.next });
+            if ahead.drained() {
+                // Under a committed end, never past it.
+                let left = match limit {
+                    ScanLimit::Committed(end) => {
+                        end.frame_count().saturating_sub(at.next.frame_index())
                     }
-                    (ScanLimit::FirstInvalidFrame, 0, 0) => Tail::Clean,
-                    (ScanLimit::FirstInvalidFrame, 0, pending) => Tail::Uncommitted {
-                        frames: u32::try_from(pending).unwrap_or(u32::MAX),
-                    },
-                    (ScanLimit::FirstInvalidFrame, _, _) => Tail::PartialFrame,
+                    ScanLimit::FirstInvalidFrame => u32::MAX,
                 };
-                return Ok(stop(cursor, tail));
+                let frames = most.min(usize_from(left)).max(1);
+                ahead.fill(&mut self.reader, at.next.get(), frames)?;
             }
+            let buf = match ahead.take() {
+                Ok(buf) => buf,
+                Err(found) => {
+                    let pending = frames.len();
+                    let tail = match (limit, found, pending) {
+                        (ScanLimit::Committed(_), _, _) => {
+                            return Err(WalError::TruncatedBelowCommitted { offset: at.next });
+                        }
+                        (ScanLimit::FirstInvalidFrame, 0, 0) => Tail::Clean,
+                        (ScanLimit::FirstInvalidFrame, 0, pending) => Tail::Uncommitted {
+                            frames: u32::try_from(pending).unwrap_or(u32::MAX),
+                        },
+                        (ScanLimit::FirstInvalidFrame, _, _) => Tail::PartialFrame,
+                    };
+                    return Ok(stop(cursor, tail));
+                }
+            };
             let frame = match verify_frame(
-                &buf,
+                buf,
                 self.header.byte_order(),
                 page_size,
                 at.salts,
@@ -526,14 +687,83 @@ impl<R: Read + Seek> WalReader<R> {
     /// # Errors
     /// [`ReadPageError`]; [`ReadPageError::ChangedSinceScan`] when the bytes differ from the scan's.
     pub fn read_page(&mut self, frame: &FrameRef, buf: &mut [u8]) -> Result<(), ReadPageError> {
-        let result = self.read_page_inner(frame, buf);
+        self.read_page_via(None, frame, buf)
+    }
+
+    /// A run of page reads that fetch the frames after each one in a single read.
+    ///
+    /// Each page it returns is read from the file no earlier than the run's last miss
+    /// and is checked against the scan's digest, so what it hands out is what the scan
+    /// saw. It reads at most [`WINDOW_BYTES`] ahead, and only while pages arrive in
+    /// file order. Keep one for as long as a caller reads pages without anything else
+    /// in between (a step's encode call), not for a whole step, so a byte served is
+    /// never much older than the call that asks for it.
+    #[must_use]
+    pub fn page_run(&mut self) -> PageRun<'_, R> {
+        PageRun {
+            wal: self,
+            window: PageWindow::default(),
+        }
+    }
+
+    fn read_page_via(
+        &mut self,
+        window: Option<&mut PageWindow>,
+        frame: &FrameRef,
+        buf: &mut [u8],
+    ) -> Result<(), ReadPageError> {
+        let mut window = window;
+        let result = self.read_page_inner(window.as_deref_mut(), frame, buf);
         if result.is_err() {
             buf.fill(0);
+            if let Some(win) = window {
+                win.filled = 0;
+            }
         }
         result
     }
 
-    fn read_page_inner(&mut self, frame: &FrameRef, buf: &mut [u8]) -> Result<(), ReadPageError> {
+    /// Fills `out` with the page at `at`, from `window` when it holds the page and
+    /// otherwise by a read, which fetches a new window when there is one; `false` when
+    /// the file ends before the page does.
+    fn page_bytes(
+        &mut self,
+        window: Option<&mut PageWindow>,
+        frame: &FrameRef,
+        at: u64,
+        out: &mut [u8],
+    ) -> io::Result<bool> {
+        let Some(win) = window else {
+            return read_full(&mut self.reader, at, out);
+        };
+        let in_order = frame.offset.get() == win.following;
+        win.following = frame.offset.next_frame().map_or(0, WalOffset::get);
+        if win.copy_to(at, out) {
+            return Ok(true);
+        }
+        win.run = if in_order {
+            win.run
+                .saturating_mul(2)
+                .min(window_frames(self.header.page_size()))
+        } else {
+            1
+        };
+        let span = frame_bytes(self.header.page_size())
+            .saturating_mul(win.run.saturating_sub(1))
+            .saturating_add(out.len());
+        win.buf.resize(span, 0);
+        win.start = at;
+        win.filled = 0;
+        win.filled = read_at(&mut self.reader, at, &mut win.buf)?;
+        Ok(win.copy_to(at, out))
+    }
+
+    fn read_page_inner(
+        &mut self,
+        window: Option<&mut PageWindow>,
+        frame: &FrameRef,
+        buf: &mut [u8],
+    ) -> Result<(), ReadPageError> {
         let page_size = self.header.page_size();
         if frame.offset.page_size() != page_size {
             return Err(ReadPageError::PageSizeMismatch {
@@ -552,13 +782,65 @@ impl<R: Read + Seek> WalReader<R> {
             .get()
             .saturating_add(u64::try_from(FRAME_HEADER_LEN).unwrap_or(0));
         let (pgno, offset) = (frame.pgno, frame.offset);
-        if !read_full(&mut self.reader, at, buf)? {
+        if !self.page_bytes(window, frame, at, buf)? {
             return Err(ReadPageError::Truncated { pgno, offset });
         }
         if PageChecksum::of(pgno, buf) != frame.digest {
             return Err(ReadPageError::ChangedSinceScan { pgno, offset });
         }
         Ok(())
+    }
+}
+
+/// `next_tx` calls over one [`WalReader`] that share a window of frames read ahead; see
+/// [`WalReader::tx_run`].
+#[derive(Debug)]
+pub struct TxRun<'a, R> {
+    wal: &'a mut WalReader<R>,
+    ahead: Ahead,
+}
+
+impl<R: Read + Seek> TxRun<'_, R> {
+    /// [`WalReader::next_tx`], answered from the window the run holds where it holds the
+    /// frames; a call from another position than the last one stopped at starts afresh.
+    ///
+    /// # Errors
+    /// As [`WalReader::next_tx`].
+    pub fn next_tx(
+        &mut self,
+        cursor: &FrameCursor,
+        limit: ScanLimit,
+    ) -> Result<TxOutcome, WalError> {
+        let most = window_frames(self.wal.header.page_size());
+        self.wal.next_tx_via(&mut self.ahead, most, cursor, limit)
+    }
+
+    /// The reader this run reads through, for what is not a `next_tx` call.
+    pub fn wal(&mut self) -> &mut WalReader<R> {
+        self.wal
+    }
+}
+
+/// Page reads over one [`WalReader`] that share a window of frames read ahead; see
+/// [`WalReader::page_run`].
+#[derive(Debug)]
+pub struct PageRun<'a, R> {
+    wal: &'a mut WalReader<R>,
+    window: PageWindow,
+}
+
+impl<R: Read + Seek> PageRun<'_, R> {
+    /// [`WalReader::read_page`], served from the window when it holds the page.
+    ///
+    /// # Errors
+    /// As [`WalReader::read_page`].
+    pub fn read_page(&mut self, frame: &FrameRef, buf: &mut [u8]) -> Result<(), ReadPageError> {
+        self.wal.read_page_via(Some(&mut self.window), frame, buf)
+    }
+
+    /// The reader this run reads through, for what is not a page read.
+    pub fn wal(&mut self) -> &mut WalReader<R> {
+        self.wal
     }
 }
 

@@ -4,4 +4,4 @@ name = "whole-file-beside-a-job-uncounted"
 fix = "claude/merge-bound"
 package = "lsr-core"
 tests = ["actor::tests::sliced_compaction::a_file_put_whole_beside_a_compaction_counts_ahead_of_the_wal_step"]
-unaided = 100
+unaided_miss = "Needs a waiting commit, a compaction job part-way through its slices and a level-0 file put whole in the same tick, a backlog shape the swarm does not draw (not found in 300 seeds at 15a4df3c1)."

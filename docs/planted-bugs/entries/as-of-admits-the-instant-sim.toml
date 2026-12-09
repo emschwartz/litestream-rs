@@ -1,0 +1,7 @@
+name = "as-of-admits-the-instant-sim"
+fix = "plant"
+package = "lsr-sim"
+tests = [
+    "restore_during_ticks::backwards_stamps_count_a_file_stamped_at_the_instant_as_past_it",
+]
+unaided = 1

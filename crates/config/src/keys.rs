@@ -1,4 +1,4 @@
-//! Every key Go's `Config` defines at 1da5cb2 (`cmd/litestream/main.go`,
+//! Every key Go's `Config` defines at f0d0c5d (`cmd/litestream/main.go`,
 //! `server.go`, `internal/log.go`), section by section, with what Go reads it
 //! as and how litestream-rs treats it:
 //! implemented, off-only unless asked for, or a knob with no effect. One table
