@@ -1103,6 +1103,7 @@ impl Runner {
         self.report.reach.bump(format!("crash.{}", variant(&kind)));
         self.report.crashes = self.report.crashes.saturating_add(1);
         if kind == CrashKind::Power {
+            self.fail_stop.power_lost(self.staged_txid());
             self.report.power_losses = self.report.power_losses.saturating_add(1);
             self.spilled.clear();
             self.readers.clear();
