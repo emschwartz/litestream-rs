@@ -323,8 +323,9 @@ fn a_checkpoint_file_that_changes_no_page_does_not_trip_after_a_day_long_step() 
         },
         Op::CommitInTick { pages: 3 },
     ];
-    // The commit's file lands; the idle checkpoint (the sixth tick after) stages its seal.
-    ops.extend(ticks(3));
+    // The commit's file lands (a first start sends its bridge and cap first, two ticks more);
+    // the idle checkpoint (the sixth tick after) stages its seal.
+    ops.extend(ticks(5));
     ops.push(down(StoreOp::Upload, timeout(StoreOp::Upload)));
     ops.extend(ticks(6));
     ops.push(Op::ClockJump(93_600_000));
