@@ -8,4 +8,4 @@ test_bin = "sim"
 tests = [
     "barrier::a_backlog_whose_reader_leaves_after_the_copy_is_not_copied_under_the_barrier",
 ]
-unaided = 50
+unaided_miss = "Needs another process's reader to hold the backlog copy back and then end inside the same tick, between the copy and the PASSIVE's barrier; the swarm draws an in-tick reader end at a random call and has not met that place in 300 seeds, and the barrier scenario places it at each call."
