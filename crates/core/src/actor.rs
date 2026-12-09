@@ -2378,7 +2378,6 @@ impl Actor {
             &mut self.engine.pages,
             &mut *env.ck,
             env.staging,
-            &self.kept.cfg.sync,
             &self.kept.cfg.checkpoint,
             self.engine.checkpoint.blocked().and_then(|was| was.bumped),
             env.clock,

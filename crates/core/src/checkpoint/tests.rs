@@ -20,8 +20,6 @@ use crate::store::{ObjectStore, PageLimit, ReadLen};
 
 const PS: PageSize = PageSize::MIN;
 
-use std::num::NonZeroU64;
-
 fn pg(n: u32) -> PageNo {
     PageNo::new(n, PS).unwrap()
 }
@@ -412,19 +410,6 @@ impl Rig {
         proof: SyncedThrough,
         mode: CheckpointMode,
     ) -> Result<Checkpointed, CheckpointFailed> {
-        self.run_with(proof, mode, &SyncConfig::default())
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "the protocol's own result, returned as is"
-    )]
-    fn run_with(
-        &mut self,
-        proof: SyncedThrough,
-        mode: CheckpointMode,
-        cfg: &SyncConfig,
-    ) -> Result<Checkpointed, CheckpointFailed> {
         block_on(checkpoint(
             proof,
             mode,
@@ -433,7 +418,6 @@ impl Rig {
             &mut PageChecksumTable::new(),
             &mut self.ck,
             &self.store,
-            cfg,
             &CheckpointConfig::default(),
             None,
             &crate::env::FakeClock::new(ts(5000)),
@@ -544,7 +528,6 @@ fn a_seal_that_changes_no_page_is_reported_quiet() {
         &mut table,
         &mut rig.ck,
         &rig.store,
-        &SyncConfig::default(),
         &CheckpointConfig::default(),
         None,
         &crate::env::FakeClock::new(ts(5000)),
@@ -778,25 +761,24 @@ fn a_position_after_a_checkpoint_is_pinned_at_the_epoch_it_retook() {
     assert_eq!(done.staged.position().continuity(), Continuity::Held(after));
 }
 
-/// The protocol's own steps ignore the sync cap: a seal that stopped at the
-/// cap would checkpoint frames it has not staged.
+/// The protocol's own steps take no cap (the sync cap stays outside the checkpoint): a seal that
+/// stopped at one would checkpoint frames it has not staged.
 #[test]
 fn the_seal_takes_every_committed_transaction_whatever_the_cap() {
-    let run = |cfg: &SyncConfig| {
-        let mut rig = Rig::new();
-        let proof = rig.proof();
-        rig.commit(&[3]);
-        rig.commit(&[2]);
-        rig.commit(&[1, 3]);
-        let done = rig.run_with(proof, CheckpointMode::Passive, cfg).unwrap();
-        let files: Vec<_> = done.staged.files().iter().map(|f| f.key).collect();
-        (files, done.staged.position().txid(), done.outcome)
-    };
-    let capped = SyncConfig {
-        cap: NonZeroU64::new(1),
-        ..SyncConfig::default()
-    };
-    assert_eq!(run(&capped), run(&SyncConfig::default()));
+    let mut rig = Rig::new();
+    let proof = rig.proof();
+    rig.commit(&[3]);
+    rig.commit(&[2]);
+    rig.commit(&[1, 3]);
+    let done = rig.run(proof, CheckpointMode::Passive).unwrap();
+    let ids: Vec<u64> = done
+        .staged
+        .files()
+        .iter()
+        .map(|f| f.key.range().max().get())
+        .collect();
+    // One file seals all three commits; the second is the checkpoint's own frame.
+    assert_eq!(ids, [2, 3]);
 }
 
 /// The read transaction a PASSIVE retakes under its barrier pins the position from the moment
@@ -1200,7 +1182,6 @@ fn run_on(
         &mut PageChecksumTable::new(),
         ck,
         &rig.store,
-        &SyncConfig::default(),
         policy,
         None,
         &crate::env::FakeClock::new(ts(5000)),

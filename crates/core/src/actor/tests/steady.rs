@@ -257,7 +257,6 @@ fn the_rest_of_a_capped_sync_follows_at_once() {
     let mut actor = Actor::new(ActorConfig {
         sync: SyncConfig {
             cap: NonZeroU64::new(1),
-            ..SyncConfig::default()
         },
         ..paced()
     });

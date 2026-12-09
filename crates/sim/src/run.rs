@@ -372,7 +372,6 @@ pub fn actor_config() -> ActorConfig {
     ActorConfig {
         sync: SyncConfig {
             cap: NonZeroU64::new(SYNC_CAP),
-            ..SyncConfig::default()
         },
         checkpoint: CheckpointConfig {
             interval: Some(Duration::from_secs(60)),

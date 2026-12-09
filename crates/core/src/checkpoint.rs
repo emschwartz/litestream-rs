@@ -631,7 +631,6 @@ struct Protocol<'a, W, P, C, L> {
     pages: &'a mut PageChecksumTable,
     ck: &'a mut C,
     staging: &'a L,
-    cfg: SyncConfig,
     /// [`CheckpointConfig::barrier_frames`].
     barrier_frames: u32,
     /// Read after each step's committed read for that step's file.
@@ -685,10 +684,8 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
         // transaction it carries (see `Env::clock`).
         let stamp = self.clock.now();
         wal_barrier(&mut *self.wal)?;
-        let cfg = SyncConfig {
-            cap: None,
-            ..self.cfg
-        };
+        // Uncapped: a seal that stopped at the cap would checkpoint frames it has not staged.
+        let cfg = SyncConfig { cap: None };
         let synced = sync_step(
             step,
             &mut reader,
@@ -997,7 +994,6 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
     pages: &mut PageChecksumTable,
     ck: &mut C,
     staging: &L,
-    cfg: &SyncConfig,
     policy: &CheckpointConfig,
     bumped: Option<Txid>,
     clock: &dyn Clock,
@@ -1009,7 +1005,6 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
         pages,
         ck,
         staging: &staging,
-        cfg: *cfg,
         barrier_frames: policy.barrier_frames(),
         clock,
         staged: Staged {

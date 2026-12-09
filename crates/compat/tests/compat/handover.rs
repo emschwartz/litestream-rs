@@ -373,7 +373,6 @@ fn rust_chain(ps: u32, cap: Option<u64>) -> (Vec<Vec<u8>>, Vec<u8>) {
     }
     let cfg = SyncConfig {
         cap: cap.and_then(std::num::NonZeroU64::new),
-        node_id: 0,
     };
     let mut run = |step: Step, wal: &FakeWal, now: i64| {
         let mut reader = WalReader::open(Cursor::new(wal.file_bytes())).expect("wal");
