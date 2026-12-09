@@ -1,0 +1,19 @@
+diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
+index d2c7e559a..b48fc700f 100644
+--- a/crates/core/src/compact.rs
++++ b/crates/core/src/compact.rs
+@@ -1036,12 +1036,13 @@ impl Writing {
+                         continue;
+                     }
+                 };
++                // Planted: the shrink check runs before the output's commit bound.
++                self.merge.check_survives_shrink(pgno, winner)?;
+                 if !self.header.pages().contains(pgno) {
+                     continue;
+                 }
+                 self.merge.check_unheld(self.unchecked_from, pgno.get())?;
+                 self.unchecked_from = pgno.get().saturating_add(1);
+-                self.merge.check_survives_shrink(pgno, winner)?;
+                 encoder
+                     .write_page(pgno, self.merge.page(winner))
+                     .map_err(CompactError::Encode)?;
