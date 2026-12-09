@@ -193,6 +193,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the ids a bridge burned and a shrink between the two writers' files (docs/decisions/D439.md); the scenario `remote_corrupt::a_chain_of_both_writers_files_is_reported_as_remote_corrupt` holds it",
     ),
     (
+        "second_writer.remote_corrupt_judged",
+        "maintenance degraded on a merge that named an input, judged for the mixed-chain excuse whatever the verdict (docs/decisions/D459.md); the floor the excused count is held to, in `remote_corrupt`'s scenarios",
+    ),
+    (
         "liveness.excused_by_taint",
         "a tail commit not timed because another writer's files stand at the tip unresolved, which a fresh process took for its own (docs/decisions/D322.md)",
     ),

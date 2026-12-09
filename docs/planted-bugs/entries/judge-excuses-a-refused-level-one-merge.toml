@@ -1,0 +1,10 @@
+# The engine writes a level-1 file one page short, and the merge into level 2 refuses it with
+# maintenance's RemoteCorrupt. The judge once excused any named key when the other writer had a
+# level-0 file standing, so this engine defect could pass; the excuse is now for a level-0 key among
+# the refused merge's own inputs (docs/decisions/D459.md).
+name = "judge-excuses-a-refused-level-one-merge"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["remote_corrupt::a_refused_merge_of_the_engines_level_one_files_is_judged_in_full"]
+unaided_miss = "Only level-1 file 5-5 is written short, and a random history rarely merges it into level 2 before a snapshot covers it; the named scenario holds it."
