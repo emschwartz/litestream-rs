@@ -234,10 +234,14 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
         report.reach.get("second_writer.remote_corrupt_excused") > 0,
         "the excuse was not counted"
     );
-    // Every excuse was judged first, and counted as judged.
-    assert!(
-        report.reach.get("second_writer.remote_corrupt_judged")
-            >= report.reach.get("second_writer.remote_corrupt_excused"),
+    // One refusal, judged once and excused once: a second refusal of the same chain, or one the
+    // excuse did not take, shows here.
+    assert_eq!(
+        (
+            report.reach.get("second_writer.remote_corrupt_judged"),
+            report.reach.get("second_writer.remote_corrupt_excused"),
+        ),
+        (1, 1),
         "{:?}",
         report.reach
     );
@@ -251,9 +255,10 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
 /// file of the engine's holds the commit it was staged from, so the other writer's files are the
 /// only ones to blame: the judge failed this as a bug before (fresh seed 0x46965a02acf1824c,
 /// shrunk; `docs/decisions/D459.md`).
-#[test]
-fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
-    let ops = [
+/// The mixed chain of `a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt`,
+/// with the database shrunk before the other writer's files (`shrink`) or left at its size.
+fn mixed_chain(shrink: bool) -> Vec<Op> {
+    let mut ops = vec![
         Op::Shutdown,
         Op::StoreFault {
             target: Target::Staging,
@@ -287,7 +292,17 @@ fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
             ticks: 1,
         },
     ];
-    let opts = Opts {
+    if !shrink {
+        ops.retain(|op| !matches!(op, Op::Shrink { .. }));
+        // Time for the merges into level 1 and the snapshot, while the run judges each tick.
+        ops.push(Op::ClockJump(31_000));
+        ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    }
+    ops
+}
+
+fn mixed_chain_opts() -> Opts {
+    Opts {
         drawn: true,
         block_crash_law: true,
         error_domain: true,
@@ -310,8 +325,16 @@ fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
         restore_polls: 3,
         record: true,
         ..Opts::default()
-    };
-    let report = match run_ops(Seed::new(0x4696_5a02_acf1_824c), &ops, &opts) {
+    }
+}
+
+#[test]
+fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
+    let report = match run_ops(
+        Seed::new(0x4696_5a02_acf1_824c),
+        &mixed_chain(true),
+        &mixed_chain_opts(),
+    ) {
         Ok(report) => report,
         Err(failure) => panic!("{failure}"),
     };
@@ -336,10 +359,47 @@ fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
         report.reach.get("second_writer.remote_corrupt_excused") > 0,
         "the excuse was not counted"
     );
-    // Every excuse was judged first, and counted as judged.
-    assert!(
-        report.reach.get("second_writer.remote_corrupt_judged")
-            >= report.reach.get("second_writer.remote_corrupt_excused"),
+    // One refusal, judged once and excused once: a second refusal of the same chain, or one the
+    // excuse did not take, shows here.
+    assert_eq!(
+        (
+            report.reach.get("second_writer.remote_corrupt_judged"),
+            report.reach.get("second_writer.remote_corrupt_excused"),
+        ),
+        (1, 1),
+        "{:?}",
+        report.reach
+    );
+}
+
+/// The mixed chain with the database never shrunk: the other writer's `4-4` and `5-5` stand
+/// above the engine's files at the same size, so no merge of them can find a page surviving a
+/// shrink. A clean engine merges them. The plant `judge-excuses-a-refusal-the-other-writer-did-not-cause`
+/// makes the merge's shrink check refuse a page at the commit size, naming the engine's `1-2`
+/// while the other writer's files are among the inputs; none of them shrank, so the refusal is
+/// the engine's and the run must fail (`docs/decisions/D459.md`).
+#[test]
+fn a_mixed_chain_with_no_shrink_excuses_no_refusal() {
+    let report = run_ops(
+        Seed::new(0x4696_5a02_acf1_824c),
+        &mixed_chain(false),
+        &Opts {
+            permanent: Vec::new(),
+            ..mixed_chain_opts()
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    // The other writer's files stood and the snapshot merged them; nothing was refused.
+    assert_eq!(
+        report.reach.get("second_writer.put"),
+        2,
+        "{:?}",
+        report.reach
+    );
+    assert!(report.reach.get("put.level.9") > 0, "{:?}", report.reach);
+    assert_eq!(
+        report.reach.get("second_writer.remote_corrupt_judged"),
+        0,
         "{:?}",
         report.reach
     );
