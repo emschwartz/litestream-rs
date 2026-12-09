@@ -1124,9 +1124,12 @@ impl World {
         u64::try_from(pending).unwrap_or(u64::MAX)
     }
 
-    /// The keys at `level` its next compaction would merge, read around the wrappers: those past
-    /// the newest file one level up, or, with none there, past the newest snapshot's end, since
-    /// an empty level starts above it (`docs/decisions/D224.md`).
+    /// The keys at `level` its next compaction would merge, read around the wrappers. From the
+    /// contract, not the engine's planner: each level stays contiguous from its first file, so
+    /// the next merge one level up continues right after that level's newest file, or, with
+    /// none there, after the newest snapshot's end, since an empty level starts above it
+    /// (`docs/decisions/D224.md`). A file that starts at or below that point would overlap what
+    /// the level already holds, so no merge takes it, whatever its end.
     #[must_use]
     pub fn remote_merge_inputs(&self, level: lsr_core::Level) -> Vec<lsr_core::FileKey> {
         let list = |level| {
@@ -1147,7 +1150,7 @@ impl World {
             .or_else(|| newest(list(lsr_core::Level::SNAPSHOT), true));
         list(level)
             .into_iter()
-            .filter(|file| Some(file.key.range().max()) > covered)
+            .filter(|file| Some(file.key.range().min()) > covered)
             .map(|file| file.key)
             .collect()
     }
