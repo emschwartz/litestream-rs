@@ -569,6 +569,16 @@ pub enum Violation {
         /// Failures in a row.
         retries: u32,
     },
+    /// Maintenance reported a recovery while the inputs of a level whose merge failed on a
+    /// damaged input, as the store's record of the reads showed, still held a file the store
+    /// damaged: the next merge of that level fails again (`docs/decisions/D458.md`).
+    #[error("maintenance recovered while level {level}'s inputs still hold damaged {key}")]
+    RecoveredOverDamage {
+        /// The inputs' level.
+        level: u8,
+        /// The damaged input.
+        key: String,
+    },
     /// A task is degraded by a persistent cause no fault of the run explains (or by the
     /// engine's own bug, which nothing explains).
     #[error("bug fault: a task is degraded: {cause:?}")]

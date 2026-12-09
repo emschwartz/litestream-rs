@@ -1107,27 +1107,44 @@ impl World {
     /// wrappers: the inputs of the next level-1 compaction.
     #[must_use]
     pub fn remote_level_zero_pending(&self) -> u64 {
-        self.remote_inputs_at(lsr_core::Level::ZERO)
-    }
-
-    /// How many files `level` holds on the replica past the newest file one level up, read
-    /// around the wrappers: the inputs of the compaction from `level`.
-    #[must_use]
-    pub fn remote_inputs_at(&self, level: lsr_core::Level) -> u64 {
-        u64::try_from(self.remote_pending(level).len()).unwrap_or(u64::MAX)
-    }
-
-    /// The keys at `level` on the replica past the newest file one level up, read around the
-    /// wrappers: the inputs of that level's next compaction.
-    #[must_use]
-    pub fn remote_pending(&self, level: lsr_core::Level) -> Vec<lsr_core::FileKey> {
+        use lsr_core::Level;
         let list = |level| {
             block_on(crate::store::list_whole(&self.remote_raw, level))
                 .map(|listing| listing.files)
                 .unwrap_or_default()
         };
-        let covered = lsr_core::Level::new(level.get().saturating_add(1))
-            .and_then(|above| list(above).iter().map(|file| file.key.range().max()).max());
+        let covered = list(Level::new(1).unwrap_or(Level::ZERO))
+            .iter()
+            .map(|file| file.key.range().max())
+            .max();
+        let pending = list(Level::ZERO)
+            .iter()
+            .filter(|file| Some(file.key.range().max()) > covered)
+            .count();
+        u64::try_from(pending).unwrap_or(u64::MAX)
+    }
+
+    /// The keys at `level` its next compaction would merge, read around the wrappers: those past
+    /// the newest file one level up, or, with none there, past the newest snapshot's end, since
+    /// an empty level starts above it (`docs/decisions/D224.md`).
+    #[must_use]
+    pub fn remote_merge_inputs(&self, level: lsr_core::Level) -> Vec<lsr_core::FileKey> {
+        let list = |level| {
+            block_on(crate::store::list_whole(&self.remote_raw, level))
+                .map(|listing| listing.files)
+                .unwrap_or_default()
+        };
+        let newest = |files: Vec<lsr_core::FileInfo>, from_one: bool| {
+            files
+                .iter()
+                .filter(|file| !from_one || file.key.range().min().get() == 1)
+                .map(|file| file.key.range().max())
+                .max()
+        };
+        let above = lsr_core::Level::new(level.get().saturating_add(1));
+        let covered = above
+            .and_then(|above| newest(list(above), false))
+            .or_else(|| newest(list(lsr_core::Level::SNAPSHOT), true));
         list(level)
             .into_iter()
             .filter(|file| Some(file.key.range().max()) > covered)

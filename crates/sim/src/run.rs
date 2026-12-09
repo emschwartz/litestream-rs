@@ -628,6 +628,9 @@ struct Runner {
     /// The replica keys read since maintenance's last job ended, as the store saw them
     /// (`RecorderLog::take_whole_reads`): one attempt's, over every tick it was sliced across.
     attempt_reads: crate::store::Reads,
+    /// The levels whose merge, as the store's record of the reads showed, failed over a damaged
+    /// input in this process ([`Runner::judge_recovery_over_damage`]).
+    damage_held: std::collections::BTreeSet<lsr_core::Level>,
     /// Bucket rollbacks and removals of the newest file: each may cost the
     /// engine a relist once it learns of the loss.
     regressions: u32,
@@ -828,6 +831,7 @@ impl Runner {
             boot_inputs: 0,
             corrupt: crate::budget::CorruptRetries::default(),
             attempt_reads: crate::store::Reads::default(),
+            damage_held: std::collections::BTreeSet::new(),
             regressions: 0,
             settling: false,
             pacing: false,
@@ -858,6 +862,7 @@ impl Runner {
         // Go compacts at once when it starts, so a new process's first merge is Go's too.
         self.corrupt.process_started();
         self.attempt_reads = crate::store::Reads::default();
+        self.damage_held.clear();
         self.staged_at_start = self.w.staged_level_zero();
         self.booted = false;
         self.w.start_driver();
@@ -1573,7 +1578,7 @@ impl Runner {
             slack,
             self.longest_interval(),
         )?;
-        self.note_recovered();
+        self.note_recovered()?;
         if let Event::Uploaded(did) = event {
             self.w.acked.on_did(did);
         }
@@ -1911,14 +1916,40 @@ impl Runner {
         }
     }
 
-    fn note_recovered(&mut self) {
+    fn note_recovered(&mut self) -> Result<(), Violation> {
+        let mut recovered = Vec::new();
         for (was, task) in self.degraded.iter_mut().zip(Task::ALL) {
             let now = self.actor.degraded(task).is_some();
-            if *was && !now && self.record {
-                self.report.seen.push(Seen::Recovered(task));
+            if *was && !now {
+                recovered.push(task);
             }
             *was = now;
         }
+        for task in recovered {
+            if self.record {
+                self.report.seen.push(Seen::Recovered(task));
+            }
+            if task == Task::Maintenance {
+                self.judge_recovery_over_damage()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Maintenance recovered: no level whose merge the store's record showed failing over a
+    /// damaged input this process may still hold that input (`docs/decisions/D458.md`).
+    fn judge_recovery_over_damage(&mut self) -> Result<(), Violation> {
+        let damaged = self.w.remote_faults.damaged();
+        for level in std::mem::take(&mut self.damage_held) {
+            let pending = self.w.remote_merge_inputs(level);
+            if let Some(key) = pending.iter().find(|key| damaged.contains(key)) {
+                return Err(Violation::RecoveredOverDamage {
+                    level: level.get(),
+                    key: key.to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn hold_marked(&mut self, hold: crate::generate::Hold, ticks: u8) -> Result<(), Violation> {
@@ -3904,10 +3935,13 @@ impl Runner {
         let source = lsr_core::Level::ALL
             .into_iter()
             .filter(|level| level.get() < 8)
-            .map(|level| (level, self.w.remote_pending(level)))
+            .map(|level| (level, self.w.remote_merge_inputs(level)))
             .filter(|(_, pending)| crate::budget::merged(pending, &damaged, &self.attempt_reads))
             .map(|(level, pending)| (level, u64::try_from(pending.len()).unwrap_or(u64::MAX)))
             .last();
+        if let Some((source, _)) = source {
+            self.damage_held.insert(source);
+        }
         let job = source.and_then(|(source, inputs)| {
             let destination = lsr_core::Level::new(source.get().saturating_add(1))?;
             // Go's interval for the level, from the configuration the driver gave the engine.
