@@ -15,7 +15,10 @@
 //! those files, the replica its process planned from. A dead process's late level-0 upload
 //! excuses no stop for another writer: no level-0 id a put may still land at is taken again with
 //! a single-id file (the bridge, `docs/decisions/D425.md` and `docs/decisions/D431.md`), so the
-//! excuse `docs/decisions/D399.md` made is gone.
+//! excuse `docs/decisions/D399.md` made is gone. A late delete that takes a key the engine
+//! distrusted and wrote again since it was sent is the loss `docs/decisions/D388.md` accepts:
+//! the key's transactions no other file covers are lost, as after a rollback
+//! (`docs/decisions/D446.md`).
 
 use lsr_core::{DegradedCause, FileInfo, FileKey, Level, StopCause, Task, WriteMode};
 
@@ -32,6 +35,9 @@ pub(super) struct LateSent {
     events: usize,
     /// The files the replica held then: what the process planned from.
     files: Vec<FileInfo>,
+    /// The keys the engine distrusted then: only those can a late delete take as the loss
+    /// `docs/decisions/D388.md` accepts.
+    distrusted: Vec<FileKey>,
 }
 
 impl LateSent {
@@ -238,6 +244,7 @@ impl Runner {
             reported: self.actor.degraded(Task::Upload).is_some(),
             events: self.w.remote_recorder.events().len(),
             files: self.w.remote_raw.stored(),
+            distrusted: self.w.distrusted(),
         };
         self.late_sent.resize(late, sent);
     }
@@ -257,6 +264,15 @@ impl Runner {
         let sent = (at < self.late_sent.len()).then(|| self.late_sent.remove(at));
         let reported = sent.as_ref().is_some_and(|sent| sent.reported);
         let events = self.w.remote_recorder.events();
+        if let Some(sent) = &sent {
+            let took = self
+                .w
+                .late_delete_took(sent.events, &sent.distrusted, from..events.len());
+            self.report.reach.add(
+                "late_delete.took_a_rewritten_key",
+                u64::try_from(took).unwrap_or(u64::MAX),
+            );
+        }
         self.w.taint.landed_late(from..events.len());
         if let Some(sent) = sent {
             self.late_landed.push((from..events.len(), sent));

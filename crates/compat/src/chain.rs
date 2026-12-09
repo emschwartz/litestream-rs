@@ -355,7 +355,6 @@ fn config(maintenance: Maintenance) -> ActorConfig {
     ActorConfig {
         sync: SyncConfig {
             cap: NonZeroU64::new(SYNC_CAP),
-            node_id: 0,
         },
         checkpoint: CheckpointConfig {
             interval: Some(secs(2)),

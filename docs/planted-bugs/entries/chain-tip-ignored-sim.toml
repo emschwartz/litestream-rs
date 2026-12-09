@@ -1,0 +1,9 @@
+# The chain-tip-ignored plant against the simulator scenario the swarm shrank to (seed
+# 0x434225729ac8a224, found once by a fresh swarm seed).
+name = "chain-tip-ignored-sim"
+patch = "chain-tip-ignored"
+fix = "claude/latest-head"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["regrown_tail::a_wiped_meta_over_a_regrown_identical_tail_drains_to_the_head"]
+unaided_miss = "Found once by a fresh swarm seed after the nightly sets had run for weeks without it: it needs a lying-disk power loss, a redo that regrows the newest replicated frame byte for byte at its offset, and a wiped meta directory, in that order."

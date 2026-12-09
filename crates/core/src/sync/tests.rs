@@ -675,7 +675,6 @@ fn a_snapshot_under_a_reset_index_takes_every_page_from_the_database_and_proves_
 fn capped(cap: u64) -> SyncConfig {
     SyncConfig {
         cap: NonZeroU64::new(cap),
-        node_id: 0,
     }
 }
 
@@ -1335,7 +1334,7 @@ fn sync_copy(chain: &mut Chain, copy: &Copy, ps: PageSize, cap: Option<NonZeroU6
         bytes: copy.db.clone(),
         page_size: ps,
     };
-    let cfg = SyncConfig { cap, node_id: 0 };
+    let cfg = SyncConfig { cap };
     loop {
         let step = chain.position.map_or(
             Step::Snapshot {

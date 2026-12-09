@@ -380,7 +380,7 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
                     | LastPageCheck::NoFrame(_)
                     | LastPageCheck::Rewritten => false,
                 };
-                if matched && !range.agrees(&self.seen, commit) {
+                if (matched && !range.agrees(&self.seen, commit)) || chain_moved(&checked, header) {
                     LastPageCheck::Rewritten
                 } else {
                     checked
@@ -648,6 +648,18 @@ pub(crate) fn wal_range<R: Read + Seek>(
             .collect(),
         commit: map.commit(),
     })
+}
+
+/// Whether the WAL's chain checksum at the file's end is not the one the file recorded
+/// (`crate::chain_tip`): a frame before its range was rewritten, though the range itself matches.
+/// A file that records none, or ends at the WAL's start where no frame precedes it, says nothing.
+fn chain_moved(checked: &LastPageCheck, header: &Header) -> bool {
+    let LastPageCheck::Match { cursor, .. } = checked else {
+        return false;
+    };
+    cursor.next().frame_index() > 0
+        && crate::chain_tip::claimed(header.fields().node_id)
+            .is_some_and(|recorded| recorded != cursor.checksum())
 }
 
 /// The scan from the origin stopped short of the newest staged file's end. If the header still names

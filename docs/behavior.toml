@@ -104,9 +104,9 @@ id = "BOOT-9"
 circumstance = "Same salts, but the committed end or the file is shorter than the staged end, or the WAL holds other pages or another commit size in the staged file's range (`recover.rs`)"
 response = "snapshot, `LocalRewound`"
 signal = "`local_rewound`; `RecoverEvent::LocalRewound`"
-at_risk = "The replica holds commits the database lost. They stay restorable by id until retention removes them. The latest state becomes the rewound database (G2). Not detected, as under Go (issue #12): a regrown last transaction byte-identical in the staged range over an earlier transaction that differs, once the staged copies of that earlier range are pruned (about 30 s after upload) or with a brand-new meta directory; the replica then keeps the earlier transaction as it was and the database holds another. A staged snapshot that took a page from a dropped frame, over a regrown WAL that agrees on every page it holds, is caught late: the boot carries on, the next file is uploaded over a mixed state, and `DatabasePageMismatch` follows at the next read of that page (D173 note)"
+at_risk = "The replica holds commits the database lost. They stay restorable by id until retention removes them. The latest state becomes the rewound database (G2). A regrown last transaction byte-identical in the staged range over an earlier transaction that differs, and a staged snapshot that took a page from a dropped frame, are caught by the WAL chain checksum each level-0 file lsr writes records in its node id, from staging or read back from the replica (D449, issue #12). Not detected, as under Go: the same over a newest level-0 file Go or an lsr before D449 wrote (node id 0), once the staged copies of the earlier range are pruned (about 30 s after upload) or with a brand-new meta directory; the replica then keeps the earlier transaction as it was and the database holds another"
 recovery = "Automatic"
-detected_by = "core::`a_committed_end_before_the_newest_staged_file_is_a_rewind`, core::`a_range_regrown_with_another_commit_size_is_a_rewind`, core::`a_shorter_chain_regrown_in_front_of_residue_is_a_rewind_without_the_wal_index`, sim::`power_loss_wal_rewind`, sim::`a_redo_replays_past_the_commits_a_power_loss_took`; plant::`anchor-any-tail`"
+detected_by = "core::`a_committed_end_before_the_newest_staged_file_is_a_rewind`, core::`a_range_regrown_with_another_commit_size_is_a_rewind`, core::`a_shorter_chain_regrown_in_front_of_residue_is_a_rewind_without_the_wal_index`, core::`a_boot_continues_over_a_regrown_first_transaction_only_when_it_is_the_original`, core::`review_a_rewind_of_two_transactions_regrowing_an_identical_newest_staged_file_is_caught`, sim::`power_loss_wal_rewind`, sim::`a_redo_replays_past_the_commits_a_power_loss_took`, sim::`a_wiped_meta_over_a_regrown_identical_tail_drains_to_the_head`; plant::`anchor-any-tail`, plant::`chain-tip-ignored`"
 survived_by = "sim::`a_power_loss_on_a_lying_disk_leaves_the_replica_restorable_while_it_lies`"
 recovered_by = "sim::`power_loss_wal_rewind`, sim::`a_redo_replays_past_the_commits_a_power_loss_took`, sim::`a_power_loss_on_a_lying_disk_leaves_the_replica_restorable_while_it_lies`"
 notes = "S: the disk still drops syncs when the replica is judged after the power loss and again at the end of the hold. The run takes one `LocalRewound` snapshot, which the test does not assert"
@@ -765,7 +765,7 @@ response = "continue. No snapshot"
 signal = "`lsr_checkpoints_total`"
 at_risk = "None"
 recovery = "n/a"
-detected_by = "core::`sync_precedes_checkpoint_same_tick`, core::`a_passive_with_nothing_in_the_way_seals_then_follows_the_writer_restart`, core::`the_seal_takes_every_committed_transaction_whatever_the_cap`"
+detected_by = "core::`sync_precedes_checkpoint_same_tick`, core::`a_passive_with_nothing_in_the_way_seals_then_follows_the_writer_restart`, core::`the_seal_takes_every_committed_transaction_in_one_file`"
 
 [[row]]
 table = "Checkpoint"
@@ -888,6 +888,17 @@ signal = "`generation_changed` when the salts are fresh"
 at_risk = "None"
 recovery = "Automatic"
 detected_by = "core::`a_truncate_overtaken_at_its_bump_stays_pinned`, core::`a_truncate_overtaken_at_its_bump_follows_the_next_generation`, sqlite::`a_truncate_overtaken_at_its_bump_fails_nothing`; plant::`busy-bump-fails-the-checkpoint`, plant::`busy-bump-fails-the-checkpoint-sqlite`"
+
+[[row]]
+table = "Checkpoint"
+id = "CKPT-13"
+circumstance = "More frames wait than a barrier may copy (twice the PASSIVE threshold, at least 64), and another connection's read holds back the copy that runs with no barrier held (D307)"
+response = "The checkpoint counts the backlog again after that copy. Still past the bound, it ends held back (`HeldBack`) and the PASSIVE under the barrier does not run, so it never copies the backlog the reader held back, even when the reader leaves just before it. Where a TRUNCATE was due the attempt counts as a blocked TRUNCATE, so a reader that stays is reported as CKPT-3's stall; otherwise it waits as a busy PASSIVE does. Within the bound, the PASSIVE follows as always. A seal that falls short at the move is taken once more under the same barrier; two short seals end as `LockBusy` (D447)"
+signal = "debug \"checkpoint skipped: another reader holds the WAL backlog\"; `readers_held` on the checkpoint task after eight where a TRUNCATE was due"
+at_risk = "None. The WAL grows while the reader stays, as it does under any reader"
+recovery = "The reader ends"
+detected_by = "core::`a_backlog_copy_a_reader_held_back_ends_the_checkpoint`, core::`a_reader_holding_the_backlog_copy_back_is_a_stall`, core::`seals_short_of_the_end_twice_move_no_read_and_copy_nothing`, sim::`a_reader_holding_the_backlog_copy_back_is_reported_as_readers_held`, sim::`a_backlog_whose_reader_leaves_after_the_copy_is_not_copied_under_the_barrier`, oracle::`BarrierCopiedFrames`"
+notes = "Before, the PASSIVE followed a held-back copy: a reader that left between the two made one barrier copy the whole backlog (simulator seed 0x4a5e2a254e075276, 129 frames)"
 
 [[row]]
 table = "Upload"
@@ -2543,7 +2554,7 @@ response = "The cap stops a file after the first transaction that reaches it, so
 signal = "none"
 at_risk = "None expected"
 recovery = "n/a"
-detected_by = "core::`the_seal_takes_every_committed_transaction_whatever_the_cap`"
+detected_by = "core::`the_seal_takes_every_committed_transaction_in_one_file`"
 
 [[row]]
 table = "Circumstances the code does not distinguish"

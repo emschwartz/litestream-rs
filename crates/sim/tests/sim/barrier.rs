@@ -1,5 +1,6 @@
 //! The application's wait on the engine's write barrier (`lsr_sim::barrier`).
 
+use lsr_sim::generate::{AppAt, AppOp};
 use lsr_sim::run::run_ops;
 use lsr_sim::{Op, Opts, Seed};
 
@@ -29,6 +30,14 @@ fn every_checkpoint_lets_the_application_write_again_within_its_tick() {
         "{:?}",
         report.reach
     );
+    // The copy check bites on barriers that copied more than was committed unseen; none here
+    // copies past the bound, so none is excused.
+    assert!(
+        report.reach.get("barrier.copy_judged") >= 4,
+        "{:?}",
+        report.reach
+    );
+    assert_eq!(report.reach.get("barrier.copy_excused"), 0);
 }
 /// Another reader holds checkpoints back while 80 frames are committed and synced, as a level-9
 /// snapshot holds its read for its whole upload, then lets go: the checkpoint after copies that
@@ -59,6 +68,40 @@ fn a_backlog_a_reader_held_back_is_not_copied_under_the_barrier() {
         report.reach
     );
     assert!(report.max_wal_frames > 64, "{report:?}");
+}
+
+/// The same backlog, but the reader lets go inside the checkpoint's tick, at each of its calls
+/// in turn. Where it leaves after the backlog copy it held back, and before the PASSIVE under
+/// the next barrier, that PASSIVE would copy the whole backlog with every writer waiting: the
+/// engine counts the backlog again after the copy and asks again later instead.
+#[test]
+fn a_backlog_whose_reader_leaves_after_the_copy_is_not_copied_under_the_barrier() {
+    for call in 0..40 {
+        let commit = || Op::Commit {
+            pages: 2,
+            grow: false,
+        };
+        let mut ops = vec![Op::Tick, Op::OtherProcessReader { begin: true }];
+        ops.extend((0..40).map(|_| commit()));
+        ops.extend([
+            Op::Tick,
+            commit(),
+            Op::Tick,
+            commit(),
+            Op::AppInTick {
+                at: AppAt::Call(call),
+                op: AppOp::ReaderEnd,
+            },
+            Op::Tick,
+            Op::Tick,
+            Op::Tick,
+        ]);
+        let report = match run_ops(Seed::new(1), &ops, &Opts::default()) {
+            Ok(report) => report,
+            Err(failure) => panic!("reader leaving at call {call}: {failure}"),
+        };
+        assert!(report.max_wal_frames > 64, "{call}: {report:?}");
+    }
 }
 
 /// The application holds its write transaction open across a tick whose checkpoint asks for
