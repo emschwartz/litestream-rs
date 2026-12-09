@@ -12,4 +12,4 @@ index bd9311c23..31f55f9c7 100644
 +        let _ = (&self.stage, mode);
      }
  
-     /// Reads the inputs on until `budget` bytes of them were read, opening them first and then
+     /// Where its output's parts stand; an output not begun has none.
