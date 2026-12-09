@@ -78,6 +78,15 @@ impl Runner {
             reads_lying: self.reads_lying,
         };
         self.fail_stop.saw(tick);
+        let booted_now = matches!(
+            ended,
+            TickEnd::Done(Tick::Ran {
+                event: Event::Booted { .. },
+                ..
+            })
+        );
+        self.fail_stop
+            .bumps_and_boot(self.w.sqlite.bumps(), began, booted_now.then_some(settled));
         let believed = matches!(
             ended,
             TickEnd::Done(Tick::Ran {
@@ -146,6 +155,9 @@ impl Runner {
         }
         if now.rewind_snapshot > was.rewind_snapshot {
             self.report.reach.bump("failstop.excused.rewind_snapshot");
+        }
+        if now.earlier_bump > was.earlier_bump {
+            self.report.reach.bump("failstop.excused.earlier_bump");
         }
     }
 
