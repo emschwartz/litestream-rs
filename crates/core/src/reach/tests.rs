@@ -10,7 +10,7 @@
 //! judged by its bytes against staging, a staged file lost twice is dropped with what follows it,
 //! and a boot lists, drops what diverged and recovers. Any listed tail may read torn, whoever put
 //! it and whatever staging holds under its key, so two faults may meet on one key: a staged copy
-//! lost or other while the replica's object under it reads torn (`docs/decisions/D481.md`).
+//! lost or other while the replica's object under it reads torn (`docs/decisions/D495.md`).
 //! Three laws are judged at every step:
 //! - an own put is never judged another writer's (a stop for another writer names a file only
 //!   another writer put);
@@ -627,7 +627,7 @@ impl World {
 
     /// Whether a boot can read the replica's tail torn (`torn`) and drop the newest staged file
     /// (`lose`). Any tail may read torn, whoever put it and whatever staging holds under its
-    /// key (`docs/decisions/D481.md`); one with no staged copy that verifies fails the boot's
+    /// key (`docs/decisions/D495.md`); one with no staged copy that verifies fails the boot's
     /// listing, which is taken again. Only a staged file above every key the replica lists is
     /// dropped here.
     fn boot_possible(&self, torn: bool, lose: bool) -> bool {
@@ -961,7 +961,7 @@ fn another_writers_file_at_an_id_in_doubt_nothing_holds_is_seen() {
 /// After another boot that reads the replica's `1-2` torn, the put of the new bridge is refused
 /// as taken, and the relist finds the replica's `1-2` whole and other than staging: the engine's
 /// own earlier bridge, at ids the takeover record it holds covers, never another writer's
-/// (docs/decisions/D481.md).
+/// (docs/decisions/D495.md).
 #[test]
 fn a_bridge_sent_again_over_its_own_landed_bridge_is_its_own() {
     let torn = Event::Crash {
@@ -986,7 +986,7 @@ fn a_bridge_sent_again_over_its_own_landed_bridge_is_its_own() {
 /// `1-2` is staged again, the lost `3-3` lands, and the new bridge's put is refused as taken.
 /// The relist must judge the replica against the ledger's own reach, as the uploader's listing
 /// does: `3-3` is the engine's own lost put, at an id in doubt its record reaches
-/// (docs/decisions/D481.md).
+/// (docs/decisions/D495.md).
 #[test]
 fn a_relist_after_a_refused_bridge_takes_its_own_lost_put_as_its_own() {
     let history = [

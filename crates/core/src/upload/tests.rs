@@ -1923,7 +1923,7 @@ fn bridge_key(n: u64) -> FileKey {
 /// own earlier bridge), and its create-only put is refused. A lost put of `3` from before a
 /// restart landed past it, at the id in doubt that staging held when the boot began. The relist
 /// after the refusal judges the replica against the ledger's own reach, as the uploader's
-/// listing does: `3` is this engine's own file, not another writer's (docs/decisions/D481.md).
+/// listing does: `3` is this engine's own file, not another writer's (docs/decisions/D495.md).
 #[test]
 fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
@@ -1954,7 +1954,7 @@ fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
 /// newest file torn on two reads, at an id one of this engine's own bridges vouched for. The relist
 /// judges it as the uploader's listing does: the object stands and the listing reports a
 /// divergence. Judged with no vouched ids, it would confirm the replica's other file at 1 as this
-/// engine's and write the staged copy over the torn tail (docs/decisions/D481.md).
+/// engine's and write the staged copy over the torn tail (docs/decisions/D495.md).
 #[test]
 fn a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id() {
     let (staging, remote) = (MemStore::new(), MemStore::new());

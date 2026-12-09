@@ -2,7 +2,7 @@
 # object at the diverged id is its own, not the takeover record it holds. A bridge staged again
 # over the engine's own landed bridge (a boot read the landed one torn, the staged copy was then
 # lost) is refused, and the relist that finds the replica's bridge whole stops for another writer
-# over the engine's own file (docs/decisions/D481.md). The ledger model in
+# over the engine's own file (docs/decisions/D495.md). The ledger model in
 # crates/core/src/reach/tests.rs mirrors this decision in its own code, so only the simulator
 # scenario runs the engine's.
 name = "running-divergence-ignores-the-takeover-record-sim"

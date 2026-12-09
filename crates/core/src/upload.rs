@@ -1144,7 +1144,7 @@ async fn taken<L: Role, S: Role>(
     }
     // The relist judges the refused key from a fresh listing and a byte compare, against what
     // the ledger takes as this engine's own, as the uploader's own listing is: an id in doubt
-    // a lost put of an earlier process landed at is not another writer's (docs/decisions/D481.md).
+    // a lost put of an earlier process landed at is not another writer's (docs/decisions/D495.md).
     let bound = reach.own_through(newest_staged);
     let (listed, _, _) =
         list_step(list_first(state), staging, remote, bound, reach.vouched()).await?;

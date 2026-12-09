@@ -1,5 +1,5 @@
 //! The engine stages the bridge `1-2` again over its own landed bridge, after a boot read the
-//! landed one torn and the staged copy was then lost (`docs/decisions/D481.md`).
+//! landed one torn and the staged copy was then lost (`docs/decisions/D495.md`).
 
 use lsr_core::{Event, StoreOp};
 use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, Op};
