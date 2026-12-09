@@ -23,7 +23,8 @@
 //! flight: a job that restarts from scratch with nothing failing wastes a slice each time. The
 //! one upload a store without conditional writes refuses for the tail's process, its first
 //! create-only write, is how the process finds out (D79) and is not counted
-//! (docs/decisions/D440.md).
+//! (docs/decisions/D440.md), nor are the bytes sent before that answer to an upload then in
+//! flight that the engine aborts to begin again as a replace (docs/decisions/D479.md).
 //!
 //! The WAL stays small through the tail ([`wal_bound`]): with no reader holding a snapshot, Go
 //! checkpoints PASSIVE after a sync that leaves the minimum of synced frames, so the next commit
@@ -863,35 +864,37 @@ impl Runner {
         Ok(None)
     }
 
-    /// The bytes the tail sent to create-only uploads the store refused that no engine could
-    /// have sent otherwise, given the refusals counted before the tail (`tail_from`) and the
-    /// bytes each upload open then held (`written0`). A store without conditional writes
-    /// refuses each process's first create-only upload once it is sent whole, which is how the
-    /// process finds out (D79); an upload begun before that answer (a merge's output beside a
-    /// level-0 file, both in flight) goes out create-only too and is refused whole. One begun
-    /// after the answer is waste (docs/decisions/D440.md, docs/decisions/D472.md).
+    /// The bytes the tail sent that no engine could have kept from uploads the store never
+    /// took, given the refusals counted before the tail (`tail_from`) and the bytes each upload
+    /// open then held (`written0`). A store without conditional writes refuses each process's
+    /// first create-only upload once it is sent whole, which is how the process finds out (D79),
+    /// so those bytes are excused. An upload in flight when that answer came (a merge's output
+    /// beside a level-0 file) was begun create-only too; the engine aborts it and begins it
+    /// again as a replace, so the bytes sent to it before the answer are excused when it was
+    /// aborted, and none sent after. A replacing upload in flight then (a snapshot) would not
+    /// have been refused, so its abort is no part of the excuse. Any other refused upload is waste
+    /// (docs/decisions/D440.md, docs/decisions/D472.md, docs/decisions/D479.md).
     fn refusals_excused(&mut self, tail_from: u64, written0: &BTreeMap<u64, u64>) -> u64 {
         let refusals = self.w.remote_recorder.create_only_refusals();
-        let process = usize::try_from(self.create_only_refused_at_boot).unwrap_or(usize::MAX);
-        let Some(answered) = refusals.get(process).map(|first| first.answered_seq) else {
+        let process = self.create_only_refused_at_boot;
+        let first = usize::try_from(process)
+            .ok()
+            .and_then(|at| refusals.get(at));
+        let Some(first) = first.filter(|_| process >= tail_from) else {
             return 0;
         };
-        let from = usize::try_from(tail_from)
-            .unwrap_or(usize::MAX)
-            .max(process);
-        let mut excused = 0_u64;
-        for (at, refusal) in refusals.iter().enumerate().skip(from) {
-            if refusal.begun_seq > answered {
+        let before = |id: &u64| written0.get(id).copied().unwrap_or(0);
+        self.report.reach.bump("tail.create_only_refusal_excused");
+        let mut excused = first.bytes.saturating_sub(before(&first.open));
+        for (id, sent) in &first.open_then {
+            // Still open, its bytes are not counted as waste yet (`open_bytes`).
+            if !self.w.remote_recorder.aborted(*id) || self.w.remote_recorder.is_open(*id) {
                 continue;
             }
-            self.report.reach.bump("tail.create_only_refusal_excused");
-            if at != process {
-                self.report
-                    .reach
-                    .bump("tail.create_only_refusal_in_flight_excused");
-            }
-            let before = written0.get(&refusal.open).copied().unwrap_or(0);
-            excused = excused.saturating_add(refusal.bytes.saturating_sub(before));
+            self.report
+                .reach
+                .bump("tail.create_only_in_flight_abort_excused");
+            excused = excused.saturating_add(sent.saturating_sub(before(id)));
         }
         excused
     }
