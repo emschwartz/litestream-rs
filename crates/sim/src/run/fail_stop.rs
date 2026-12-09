@@ -91,7 +91,7 @@ impl Runner {
             began,
             booted_now.then_some(settled),
         );
-        if self.fail_stop.awaits_earlier_bump() {
+        if self.fail_stop.awaits_bump() {
             let held = self.w.replica_newest_commit();
             self.fail_stop.replica_holds(held);
         }
