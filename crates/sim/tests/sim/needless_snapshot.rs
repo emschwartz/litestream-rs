@@ -469,9 +469,22 @@ fn a_flipped_header_probe_after_a_clean_stop_is_no_rewind() {
     let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     // The flip must land on the boot's read of the file below the newest and be caught there,
     // or this tests nothing: a change in how many staging reads the boot makes first would move
-    // it. The boot doubts the newest file once and reads again; it snapshots nothing.
-    assert!(
-        report.reach.get("retrying.StagedLost") >= 1,
-        "the flipped read was never caught"
+    // it. The boot doubts the newest file once and reads again, and snapshots nothing.
+    assert_eq!(
+        report.reach.get("retrying.StagedLost"),
+        1,
+        "one doubted read"
+    );
+    assert_eq!(
+        report.reach.get("retrying.LocalIo"),
+        0,
+        "no other read fault"
+    );
+    assert_eq!(
+        report
+            .reach
+            .get("snapshot.staged.NewestStagedFileUnreadable"),
+        0,
+        "the second read continued"
     );
 }
