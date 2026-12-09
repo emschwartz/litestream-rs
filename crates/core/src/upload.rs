@@ -104,7 +104,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use lsr_ltx::{Decoder, Txid, TxidRange, Verified};
 
 use crate::fault::role::{Replica, Role, Staging};
-use crate::fault::{BugSite, Fault};
+use crate::fault::{BugSite, Fault, OtherWriter};
 use crate::inventory::{EmptyLevels, Inventory, InventoryError};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::ltx_read::verified;
@@ -274,7 +274,8 @@ pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
     witnesses: &Witnesses,
 ) -> Result<Uploaded, UploadFailed> {
     let (staging, remote) = (&Staging(staging), &Replica(remote));
-    let with = (witnesses, WriteMode::New);
+    // Outside an engine nothing is configured: the default response to another writer.
+    let with = (witnesses, WriteMode::New, OtherWriter::Stop);
     let mut in_flight = InFlight::default();
     let mut reach = ReplicaReach::at(state);
     loop {
@@ -303,7 +304,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
     reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
     newest_staged: Option<Txid>,
-    (witnesses, mode): (&Witnesses, WriteMode),
+    (witnesses, mode, other_writer): (&Witnesses, WriteMode, OtherWriter),
     (in_flight, budget): (&mut InFlight, &mut u64),
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
@@ -319,8 +320,9 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             did: Did::Nothing,
         })),
         (UploadPlan::List, _) => {
+            let vouched = reach.vouched();
             let (listed, _, _) =
-                list_step(state, staging, remote, newest_staged, reach.vouched()).await?;
+                list_step(state, staging, remote, newest_staged, vouched, other_writer).await?;
             Ok(Some(listed))
         }
         (UploadPlan::Upload(key), Some(sending)) => {
@@ -330,7 +332,8 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
                 Err(err) => return settle_put(state, key, Err(err)).map(Some),
             };
             let stores = (staging, remote);
-            put_step(reach, stores, sending, newest_staged, (in_flight, budget)).await
+            let flight = (in_flight, budget);
+            put_step(reach, stores, sending, newest_staged, flight, other_writer).await
         }
         // No witness: the file is refused unread, as a lost one is.
         (UploadPlan::Upload(_), None) => Err(fail(state, Fault::StagedLost)),
@@ -353,13 +356,15 @@ pub(crate) fn inventory_fault<R: Role>(err: &InventoryError) -> Fault {
 
 /// The uploader's listing of every level, what it showed of which levels 1 to 8 are
 /// empty (the boot keeps that for maintenance, `EmptyLevels`), and the listing itself (the
-/// boot judges its staged copies against it, [`staged_replaced`]).
+/// boot judges its staged copies against it, [`staged_replaced`]). `other_writer` is the
+/// configured response to another writer: one that continues past it checks nothing.
 pub(crate) async fn list_step<L: Role, S: Role>(
     state: UploadState,
     staging: &L,
     remote: &S,
     newest_staged: Option<Txid>,
     vouched: Option<Txid>,
+    other_writer: OtherWriter,
 ) -> Result<(Uploaded, EmptyLevels, Inventory), UploadFailed> {
     let starts = Level::ALL.map(ListAt::first);
     let inventory = Inventory::load_from(remote, &starts)
@@ -379,7 +384,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
         Some(tail) if newest > confirmed => {
             let listed = listed_tail(&inventory, tail);
             let verdict = match listed {
-                Some(info) => judge_tail(staging, remote, info.key, info.size)
+                Some(info) => judge_tail((staging, remote), info.key, info.size, other_writer)
                     .await
                     .map_err(|fault| fail(state, fault))?,
                 // The newest transaction is in a higher level only: nothing
@@ -523,10 +528,10 @@ enum TailVerdict {
 /// back: an older one was confirmed by its own commit, and reading every key at boot would
 /// be a whole replica scan.
 async fn judge_tail<L: Role, S: Role>(
-    staging: &L,
-    remote: &S,
+    (staging, remote): (&L, &S),
     key: FileKey,
     size: u64,
+    other_writer: OtherWriter,
 ) -> Result<TailVerdict, Fault> {
     let tail = key.range().max();
     let after = key.range().min().prev().map(TxidRange::single);
@@ -542,6 +547,17 @@ async fn judge_tail<L: Role, S: Role>(
     });
     if bridged {
         return Ok(TailVerdict::Bridged);
+    }
+    let judged = match other_writer {
+        OtherWriter::Stop => page.files.first(),
+        OtherWriter::ContinueAndInterleaveHistories => None,
+    };
+    if let Some(bridge) = judged.filter(|staged| {
+        key.range().min() == tail
+            && staged.key.range().max() == tail
+            && staged.key.range().min() < tail
+    }) {
+        return bridge_second_id(staging, remote, &bridge.key, &key).await;
     }
     let Some(staged) = page.files.first().filter(|staged| staged.key == key) else {
         return remote_decodes(remote, &key)
@@ -593,6 +609,58 @@ async fn judge_tail<L: Role, S: Role>(
             TailVerdict::Diverged
         },
     )
+}
+
+/// Judges a single-id file `key` the replica holds at the second id of `bridge`, a bridge this
+/// engine staged and has not sent. The bridge took both ids as this engine's own
+/// (`docs/decisions/D425.md`), but only a put built from the same frames can be its own there,
+/// and such a put records the same WAL chain checksum at the same end (`crate::chain_tip`). A
+/// file that claims another checksum, or none (Go writes none), is another writer's: confirmed,
+/// it would put this engine's next file over another writer's database
+/// (`docs/decisions/D497.md`). The replica's header comes from the read that verifies the
+/// object, which confirming it takes anyway; the bridge's comes from staging.
+async fn bridge_second_id<L: Role, S: Role>(
+    staging: &L,
+    remote: &S,
+    bridge: &FileKey,
+    key: &FileKey,
+) -> Result<TailVerdict, Fault> {
+    let theirs = verified(remote, key, CHUNK, S::fault)
+        .await?
+        .ok_or(Fault::RemoteCorrupt)?;
+    let theirs = crate::chain_tip::claimed(theirs.header().fields().node_id);
+    // One read never condemns: a claim that differs is read again before it stops the engine.
+    let first = claims(staging, bridge, theirs).await?;
+    if first == Some(true) {
+        return Ok(TailVerdict::Sound);
+    }
+    match (first, claims(staging, bridge, theirs).await?) {
+        (Some(false), Some(false)) => Err(Fault::BridgeIdTaken),
+        // A header that does not read leaves nothing to compare, as with the staging directory
+        // gone: the file is judged as before, and the boot's own read of the damaged newest
+        // staged file decides. Failing here would fail every boot before that read.
+        _ => Ok(TailVerdict::Sound),
+    }
+}
+
+/// Whether one read of the staged bridge's header claims `theirs`, the chain checksum the
+/// replica's file at the bridge's second id records; `None` when the header does not read. A
+/// file that claims no checksum (Go's) never matches.
+///
+/// # Errors
+/// The staging store's fault when the read fails other than for a missing or unusable file.
+async fn claims<L: Role>(
+    staging: &L,
+    bridge: &FileKey,
+    theirs: Option<lsr_wal::WalChecksum>,
+) -> Result<Option<bool>, Fault> {
+    match crate::recover::read_header(staging, bridge, L::fault).await {
+        Ok(ours) => Ok(ours.map(|ours| {
+            theirs.is_some() && crate::chain_tip::claimed(ours.fields().node_id) == theirs
+        })),
+        Err(Fault::StagedLost) => Ok(None),
+        Err(fault) => Err(fault),
+    }
 }
 
 /// Whether the replica's object is known to be `size` bytes long.
@@ -1033,6 +1101,7 @@ async fn put_step<L: Role, S: Role>(
     mut sending: Box<Sending>,
     newest_staged: Option<Txid>,
     (in_flight, budget): (&mut InFlight, &mut u64),
+    other_writer: OtherWriter,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
     let token = sending.token;
@@ -1060,7 +1129,14 @@ async fn put_step<L: Role, S: Role>(
     match outcome {
         Err(PutError::Taken) => {
             let stores = (staging, remote);
-            taken(reach, stores, &token, newest_staged, in_flight).await
+            taken(
+                reach,
+                stores,
+                (&token, newest_staged),
+                in_flight,
+                other_writer,
+            )
+            .await
         }
         outcome => settle_put(state, token.key(), outcome).map(Some),
     }
@@ -1102,9 +1178,9 @@ fn list_first(state: UploadState) -> UploadState {
 async fn taken<L: Role, S: Role>(
     reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
-    token: &Witnessed,
-    newest_staged: Option<Txid>,
+    (token, newest_staged): (&Witnessed, Option<Txid>),
     in_flight: &mut InFlight,
+    other_writer: OtherWriter,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
     let key = token.key();
@@ -1142,8 +1218,19 @@ async fn taken<L: Role, S: Role>(
     if same_bytes(staging, remote, &key).await.map_err(relist)? {
         return Ok(Some(already));
     }
-    // The relist judges the refused key from a fresh listing and a byte compare.
-    let (listed, _, _) = list_step(list_first(state), staging, remote, newest_staged, None).await?;
+    // The relist judges the refused key from a fresh listing and a byte compare, against what
+    // the ledger takes as this engine's own, as the uploader's own listing is: an id in doubt
+    // a lost put of an earlier process landed at is not another writer's (docs/decisions/D495.md).
+    let bound = reach.own_through(newest_staged);
+    let (listed, _, _) = list_step(
+        list_first(state),
+        staging,
+        remote,
+        bound,
+        reach.vouched(),
+        other_writer,
+    )
+    .await?;
     // The bucket just refused the key as taken, yet the listing ends below it: a listing that
     // hides the newest file. Taken as it stands, it would plan the same key again, and the
     // refusal, the read-back and the relist would repeat with no wait inside one tick (issue

@@ -1124,6 +1124,44 @@ impl World {
         u64::try_from(pending).unwrap_or(u64::MAX)
     }
 
+    /// The keys at `level` its next compaction would merge, read around the wrappers. From the
+    /// contract, not the engine's planner: each level stays contiguous from its first file, so
+    /// the next merge one level up continues right after that level's newest file, or, with
+    /// none there, after the newest snapshot's end, since an empty level starts above it
+    /// (`docs/decisions/D224.md`). A file that starts at or below that point would overlap what
+    /// the level already holds, so no merge takes it, whatever its end.
+    #[must_use]
+    pub fn remote_merge_inputs(&self, level: lsr_core::Level) -> Vec<lsr_core::FileKey> {
+        let list = |level| {
+            block_on(crate::store::list_whole(&self.remote_raw, level))
+                .map(|listing| listing.files)
+                .unwrap_or_default()
+        };
+        let newest = |files: Vec<lsr_core::FileInfo>, from_one: bool| {
+            files
+                .iter()
+                .filter(|file| !from_one || file.key.range().min().get() == 1)
+                .map(|file| file.key.range().max())
+                .max()
+        };
+        let above = lsr_core::Level::new(level.get().saturating_add(1));
+        let covered = above
+            .and_then(|above| newest(list(above), false))
+            .or_else(|| newest(list(lsr_core::Level::SNAPSHOT), true));
+        list(level)
+            .into_iter()
+            .filter(|file| Some(file.key.range().min()) > covered)
+            .map(|file| file.key)
+            .collect()
+    }
+
+    /// Whether the replica lists no file at `level`, read around the wrappers.
+    #[must_use]
+    pub fn remote_level_empty(&self, level: lsr_core::Level) -> bool {
+        block_on(crate::store::list_whole(&self.remote_raw, level))
+            .is_ok_and(|listing| listing.files.is_empty())
+    }
+
     /// How many files the replica holds at every level, read around the wrappers: what a restore
     /// of its whole state could read.
     #[must_use]
