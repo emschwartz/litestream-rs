@@ -1,0 +1,8 @@
+# The tail judge keeps a task's announced wait only past a failed request of that task. Attributed
+# by operation alone, a failed put of a compaction or snapshot output counts as the upload task's,
+# so an upload wait in the same tick stands on maintenance's failure (docs/decisions/D461.md).
+name = "judge-counts-a-maintenance-put-failure-as-the-uploads"
+fix = "plant"
+package = "lsr-sim"
+tests = ["run::tests::a_failed_request_is_its_tasks_by_key"]
+unaided_miss = "Needs a maintenance put failure and an upload wait announced in one tick with no upload failure; the unit test sets the attribution directly."

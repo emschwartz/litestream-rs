@@ -145,6 +145,9 @@ struct Entry {
 
 #[derive(Debug)]
 struct FaultState {
+    // Each call a scheduled fault failed or changed, by its operation and the key it was for:
+    // what tells which task's request failed.
+    failed: Vec<(StoreOp, Option<FileKey>)>,
     lists: u32,
     reads: u32,
     uploads: u32,
@@ -192,7 +195,16 @@ impl FaultState {
     }
 
     /// Counts the call and returns the first scheduled fault it triggers.
-    fn decide(&mut self, call: Call) -> Verdict {
+    fn decide(&mut self, call: Call, key: Option<FileKey>) -> Verdict {
+        let op = call.op();
+        let verdict = self.decide_op(call);
+        if !matches!(verdict, Verdict::Pass) {
+            self.failed.push((op, key));
+        }
+        verdict
+    }
+
+    fn decide_op(&mut self, call: Call) -> Verdict {
         let op = call.op();
         let seen = {
             let slot = self.count(op);
@@ -359,6 +371,13 @@ impl FaultHandle {
             .map_or(0, |entry| entry.hits)
     }
 
+    /// Each call a scheduled fault failed or changed, oldest first: its operation and the key it
+    /// was for (none for a listing).
+    #[must_use]
+    pub fn failed(&self) -> Vec<(StoreOp, Option<FileKey>)> {
+        lock(&self.state).failed.clone()
+    }
+
     /// Every scheduled fault that failed or changed at least one call, with
     /// how many it did.
     #[must_use]
@@ -498,6 +517,7 @@ impl<S> Faults<S> {
             })
             .collect();
         let state = FaultState {
+            failed: Vec::new(),
             lists: 0,
             reads: 0,
             uploads: 0,
@@ -565,8 +585,8 @@ impl<S> Faults<S> {
         }
     }
 
-    fn verdict(&self, call: Call) -> Verdict {
-        lock(&self.state).decide(call)
+    fn verdict(&self, call: Call, key: Option<FileKey>) -> Verdict {
+        lock(&self.state).decide(call, key)
     }
 
     /// The error a scheduled [`FaultShape::Scratch`] gives the sweep, if one stands.
@@ -614,7 +634,7 @@ struct FaultsOpened {
 impl Opened for FaultsOpened {
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
-            let verdict = lock(&self.state).decide(Call::Read);
+            let verdict = lock(&self.state).decide(Call::Read, Some(self.key));
             if let Verdict::Fail(err) = &verdict {
                 return Err(err.clone());
             }
@@ -649,7 +669,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> Result<Listing, StoreError> {
-        if let Verdict::Fail(err) = self.verdict(Call::List) {
+        if let Verdict::Fail(err) = self.verdict(Call::List, None) {
             return Err(err);
         }
         let listing = self.inner.list(level, after, limit).await?;
@@ -657,7 +677,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        let verdict = self.verdict(Call::Read);
+        let verdict = self.verdict(Call::Read, Some(*key));
         if let Verdict::Fail(err) = &verdict {
             return Err(err.clone());
         }
@@ -685,7 +705,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
     }
 
     async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
-        if let Verdict::Fail(err) = self.verdict(Call::Read) {
+        if let Verdict::Fail(err) = self.verdict(Call::Read, Some(file.key)) {
             return Err(err);
         }
         self.inner.created_at(file).await
@@ -696,7 +716,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        let verdict = self.verdict(Call::Read);
+        let verdict = self.verdict(Call::Read, Some(file.key));
         if let Verdict::Fail(err) = &verdict {
             return Err(err.clone());
         }
@@ -716,7 +736,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         mode: WriteMode,
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
-        if let Verdict::Fail(err) = self.verdict(Call::Begin) {
+        if let Verdict::Fail(err) = self.verdict(Call::Begin, Some(*key)) {
             return Err(err);
         }
         let inner = self
@@ -737,7 +757,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
     /// damage the store keeps: the engine tried to remove it and could not,
     /// whether this layer failed the delete or the store under it did.
     async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
-        if let Verdict::Fail(err) = self.verdict(Call::Delete) {
+        if let Verdict::Fail(err) = self.verdict(Call::Delete, keys.first().copied()) {
             let mut state = lock(&self.state);
             let kept: Vec<FileKey> = keys
                 .iter()
@@ -919,7 +939,7 @@ impl<U: Upload> FaultsUpload<U> {
         chunk: &[u8],
         again: Option<&dyn Reread>,
     ) -> Result<(), StoreError> {
-        if let Verdict::Fail(err) = lock(&self.state).decide(Call::Write) {
+        if let Verdict::Fail(err) = lock(&self.state).decide(Call::Write, Some(self.key)) {
             return Err(err);
         }
         write_of(&mut self.inner, chunk, again).await?;
@@ -930,7 +950,7 @@ impl<U: Upload> FaultsUpload<U> {
     }
 
     async fn commit_inner(self) -> Result<FileInfo, StoreError> {
-        let verdict = lock(&self.state).decide(Call::Commit);
+        let verdict = lock(&self.state).decide(Call::Commit, Some(self.key));
         if matches!(
             verdict,
             Verdict::AfterPublish(_) | Verdict::SizeMismatch | Verdict::Checksum | Verdict::Corrupt

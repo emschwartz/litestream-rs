@@ -150,36 +150,56 @@ impl Runner {
         u32::try_from(reads).unwrap_or(u32::MAX)
     }
 
+    /// The failed requests of the sync and the upload task the fault layers logged so far, as
+    /// `(sync, upload)`, each told by the key it was for: a level-0 key is a commit's way to the
+    /// replica, any other (a compaction's or a snapshot's output, a scratch snapshot) is
+    /// maintenance's. The sync task's are its staging writes of level-0 files and the WAL reads
+    /// SQLite failed; the upload task's are its reads of staged level-0 files and its puts of
+    /// level-0 files to the replica, by the object store's faults and the wire's. A wait a task
+    /// announces is kept only past one of its own (`docs/decisions/D461.md`).
+    pub(super) fn task_faults(&self) -> (u64, u64) {
+        use crate::generate::Target;
+        use lsr_core::StoreOp;
+        let failed = (self.w.staging_faults.failed().into_iter())
+            .map(|(op, key)| (Target::Staging, op, key))
+            .chain(
+                (self.w.remote_faults.failed().into_iter())
+                    .map(|(op, key)| (Target::Remote, op, key)),
+            );
+        // A put or multipart request the wire failed is the store's upload of the key it named.
+        let wire = self.w.remote_raw.wire().map_or_else(Vec::new, |wire| {
+            (wire.fired().iter().zip(wire.fired_paths()))
+                .filter(|(fault, _)| {
+                    matches!(
+                        fault.on(),
+                        Shape::Put | Shape::CreateMultipart | Shape::UploadPart | Shape::Complete
+                    )
+                })
+                .map(|(_, path)| {
+                    (
+                        Target::Remote,
+                        StoreOp::Upload,
+                        crate::remote::key_of_path(&path),
+                    )
+                })
+                .collect()
+        });
+        let taken = self.w.sqlite.taken_injections().len();
+        let (mut sync, mut upload) = (u64::try_from(taken).unwrap_or(u64::MAX), 0_u64);
+        for (store, op, key) in failed.chain(wire) {
+            match super::task_of_failure(store, op, key) {
+                Some(Task::Sync) => sync = sync.saturating_add(1),
+                Some(Task::Upload) => upload = upload.saturating_add(1),
+                Some(Task::Checkpoint | Task::Prune | Task::Maintenance) | None => {}
+            }
+        }
+        (sync, upload)
+    }
+
     /// The replica's fault fires for the fail-stop judge (`crate::failstop::fired`): the
     /// object-level layer's, and the provider faults the S3 store's requests met. A provider
     /// fault is doubtful when the bucket took the write before the answer went wrong, and a
     /// refusal when it denied the request (or a policy refused a key inside a delete).
-    /// The failed requests of the sync and the upload task the fault layers logged so far, as
-    /// `(sync, upload)`: the sync task's staging writes and the WAL reads SQLite failed; the
-    /// upload task's reads of staged files and its puts to the replica, by the object store's
-    /// faults on uploads and the wire's on put and multipart requests. A wait a task announces
-    /// is kept only past one of its own (`docs/decisions/D461.md`).
-    pub(super) fn task_faults(&self) -> (u64, u64) {
-        let ops = |faults, op| u64::from(super::op_faults(faults, op));
-        let wire = (self.w.remote_raw.wire())
-            .map_or_else(Vec::new, |wire| wire.fired())
-            .iter()
-            .filter(|fault| {
-                matches!(
-                    fault.on(),
-                    Shape::Put | Shape::CreateMultipart | Shape::UploadPart | Shape::Complete
-                )
-            })
-            .count();
-        let taken = self.w.sqlite.taken_injections().len();
-        let sync = ops(&self.w.staging_faults, lsr_core::StoreOp::Upload)
-            .saturating_add(u64::try_from(taken).unwrap_or(u64::MAX));
-        let upload = ops(&self.w.remote_faults, lsr_core::StoreOp::Upload)
-            .saturating_add(ops(&self.w.staging_faults, lsr_core::StoreOp::Read))
-            .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
-        (sync, upload)
-    }
-
     pub(super) fn remote_fired(&self) -> Fired {
         let object = fired(&self.w.remote_faults);
         let provider = self
