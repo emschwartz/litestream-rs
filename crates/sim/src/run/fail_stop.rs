@@ -37,6 +37,7 @@ impl Runner {
                 Event::Booted { .. }
                 | Event::Synced { .. }
                 | Event::Checkpointed { .. }
+                | Event::CheckpointHeldBack { .. }
                 // The tick's sync ran; only its checkpoint waits for the write lock.
                 | Event::CheckpointDeferred { .. }
                 | Event::Uploaded(_)
@@ -69,6 +70,7 @@ impl Runner {
                         | Event::Synced { .. }
                         | Event::Resnapshot(_)
                         | Event::Checkpointed { .. }
+                        | Event::CheckpointHeldBack { .. }
                         | Event::CheckpointDeferred { .. },
                     ..
                 })

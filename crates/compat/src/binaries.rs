@@ -98,14 +98,24 @@ pub const FIRST_WAL_INDEX_END_PATCH: u32 = 19;
 pub const WAL_INDEX_END_COMMIT: &str = "bcd69ae";
 
 /// The first release tag whose compaction goes past a hole above level 0 (upstream
-/// [`HOLE_PASSED_COMMIT`], #1673): the one after v0.5.19, which lacks it. No release holds it
-/// yet; `hole_passing_follows_the_clone` in `tests/compat/releases.rs` checks each one that is
-/// added to [`KNOWN_RELEASES`].
+/// [`HOLE_PASSED_COMMIT`], #1673). `git tag --contains` the commit lists v0.5.20 and no earlier
+/// tag; `hole_passing_follows_the_clone` in `tests/compat/releases.rs` checks the same of every
+/// known release.
 pub const FIRST_HOLE_PASSED_PATCH: u32 = 20;
 
 /// The upstream commit that made Go's compaction take the files before a hole and go on:
 /// "fix(compaction): compact up to a TXID gap above L0 (#1673)", 2026-12-03.
 pub const HOLE_PASSED_COMMIT: &str = "27b5e33da";
+
+/// The first release tag that goes on past a WAL reset only with a proof it made itself while
+/// it ran (upstream [`RESET_PROOF_COMMIT`], #1616). `git tag --contains` the commit lists
+/// v0.5.20 and no earlier tag; `reset_proof_follows_the_clone` in `tests/compat/releases.rs`
+/// checks the same of every known release.
+pub const FIRST_RESET_PROOF_PATCH: u32 = 20;
+
+/// The upstream commit that made Go snapshot after every WAL reset it cannot prove it followed:
+/// "fix(db): preserve WAL reset continuity across checkpoints and restarts (#1616)", 2026-12-08.
+pub const RESET_PROOF_COMMIT: &str = "db5db08";
 
 /// A Go build the live tests run: its binary name (a tag, a short commit or `main`) and
 /// the page encoding derived from it.
@@ -201,6 +211,28 @@ impl GoBuild {
         }
     }
 
+    /// Whether this build goes on past a WAL reset (salts that changed, or a WAL shorter than the
+    /// position) only with a proof it made itself while it ran ([`RESET_PROOF_COMMIT`]). Such a
+    /// build has no proof at its first sync after a start, so it always snapshots there after
+    /// a reset, and gives one of two reasons, "wal salt reset" or "wal truncated"
+    /// (`verifyWithExecutor`, `db.go`). Earlier builds can go on past a restart when the last
+    /// synced frame is still in the WAL, and word their reasons differently.
+    ///
+    /// The pinned commit is older than it. Any other commit and `main` count as holding it, so
+    /// a commit older than it fails loudly on the reason it logs.
+    pub fn requires_reset_proof(&self) -> bool {
+        match GoVersion::parse(&self.name) {
+            Some(
+                GoVersion::V0_5_0
+                | GoVersion::V0_5_15
+                | GoVersion::V0_5_16
+                | GoVersion::V0_5_18
+                | GoVersion::Head,
+            ) => false,
+            None => release_patch(&self.name).is_none_or(|n| n >= FIRST_RESET_PROOF_PATCH),
+        }
+    }
+
     /// Where the built VFS extension lives; an error naming the build script when absent.
     pub fn vfs_library(&self) -> Result<PathBuf, CompatError> {
         file_in_bin(&format!("litestream-vfs-{}.so", self.name))
@@ -260,10 +292,15 @@ pub const QUIRKS: &[QuirkEntry] = &[];
 /// (`s3/replica_client.go`), `LITESTREAM_REPLICA_URL` in its VFS (`cmd/litestream-vfs/main.go`),
 /// and the snapshot retry and the wal-index end by ancestry (`git merge-base --is-ancestor`
 /// feb65fb and bcd69ae). No quirk: the default toolchain builds it.
-pub const KNOWN_RELEASES: [&str; 20] = [
+///
+/// v0.5.20 was read at its tag, commit f0d0c5d, nine commits past the pinned 1da5cb2: the same
+/// four by the same reading (`go.mod` still names ltx v0.5.3), and it is the first release that
+/// goes past a hole above level 0 (27b5e33da by ancestry). No quirk: the default toolchain
+/// builds it.
+pub const KNOWN_RELEASES: [&str; 21] = [
     "v0.5.0", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4", "v0.5.5", "v0.5.6", "v0.5.7", "v0.5.8",
     "v0.5.9", "v0.5.10", "v0.5.11", "v0.5.12", "v0.5.13", "v0.5.14", "v0.5.15", "v0.5.16",
-    "v0.5.17", "v0.5.18", "v0.5.19",
+    "v0.5.17", "v0.5.18", "v0.5.19", "v0.5.20",
 ];
 
 /// The environment variable naming the builds to test, space separated.
@@ -439,6 +476,7 @@ mod tests {
             ("v0.5.15", PageEncoding::Frame),
             ("v0.5.16", PageEncoding::Block),
             ("v0.5.19", PageEncoding::Block),
+            ("v0.5.20", PageEncoding::Block),
             ("v0.5.100", PageEncoding::Block),
             ("1da5cb2", PageEncoding::Block),
             ("main", PageEncoding::Block),
@@ -456,6 +494,7 @@ mod tests {
             ("v0.5.16", true),
             ("v0.5.18", true),
             ("v0.5.19", true),
+            ("v0.5.20", true),
             ("1da5cb2", true),
             ("main", true),
         ] {
@@ -476,6 +515,7 @@ mod tests {
             ("v0.5.15", true),
             ("v0.5.18", true),
             ("v0.5.19", true),
+            ("v0.5.20", true),
             ("1da5cb2", true),
             ("main", true),
         ] {
@@ -490,6 +530,7 @@ mod tests {
             ("v0.5.16", false),
             ("v0.5.18", false),
             ("v0.5.19", true),
+            ("v0.5.20", true),
             ("1da5cb2", true),
             ("main", true),
         ] {
@@ -509,6 +550,24 @@ mod tests {
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).compacts_past_a_hole(), passes, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_builds_with_the_upstream_fix_require_a_reset_proof() {
+        for (name, required) in [
+            ("v0.5.16", false),
+            ("v0.5.18", false),
+            ("v0.5.19", false),
+            ("v0.5.20", true),
+            ("1da5cb2", false),
+            ("main", true),
+        ] {
+            assert_eq!(
+                GoBuild::new(name).requires_reset_proof(),
+                required,
+                "{name}"
+            );
         }
     }
 

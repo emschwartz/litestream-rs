@@ -133,8 +133,8 @@ struct WalState {
     copied_size: u32,
     /// What [`WalSource::modified`] answers: set by the test, `None` until it is.
     modified: Option<Timestamp>,
-    /// The read transaction lapses at the next `sync`, a step's WAL barrier.
-    lapse_at_sync: bool,
+    /// The read transaction lapses at each of this many next `sync`s, a step's WAL barrier.
+    lapses: u32,
 }
 
 /// A transaction armed to commit at a later read.
@@ -325,7 +325,7 @@ impl FakeWal {
             copied: BTreeMap::new(),
             copied_size: 0,
             modified: None,
-            lapse_at_sync: false,
+            lapses: 0,
         };
         state.write_header();
         Self {
@@ -443,7 +443,12 @@ impl FakeWal {
     /// The read transaction lapses and is taken again at the next `sync`: a step that read the
     /// committed end before it proves nothing at the epoch after it.
     pub fn lapse_at_next_sync(&self) {
-        lock(&self.state).lapse_at_sync = true;
+        self.lapse_at_next_syncs(1);
+    }
+
+    /// As [`Self::lapse_at_next_sync`], at each of the next `n`.
+    pub fn lapse_at_next_syncs(&self, n: u32) {
+        lock(&self.state).lapses = n;
     }
 
     /// Answers `committed` with this value, whatever the file holds; `None` goes
@@ -640,7 +645,8 @@ impl WalSource for FakeWal {
 
     fn sync(&mut self) -> Result<(), SourceError> {
         let mut state = lock(&self.state);
-        if std::mem::take(&mut state.lapse_at_sync) {
+        if state.lapses > 0 {
+            state.lapses = state.lapses.saturating_sub(1);
             state.epoch = state.epoch.next();
             state.take_read_lock();
         }

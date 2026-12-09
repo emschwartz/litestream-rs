@@ -1,0 +1,12 @@
+# After a backlog copy that another reader held back, the checkpoint goes on to the PASSIVE under
+# the write barrier without counting the backlog again: a reader that lets go before the PASSIVE
+# asks makes it copy the whole backlog with every writer waiting, and a reader that stays is
+# never reported (docs/decisions/D447.md).
+name = "held-back-copy-followed-by-the-passive"
+fix = "claude/barrier-frames"
+package = "lsr-core"
+tests = [
+    "checkpoint::tests::a_backlog_copy_a_reader_held_back_ends_the_checkpoint",
+    "actor::tests::blocked_truncate::a_reader_holding_the_backlog_copy_back_is_a_stall",
+]
+unaided = 50

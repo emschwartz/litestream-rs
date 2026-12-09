@@ -450,3 +450,44 @@ fn a_late_put_of_a_dead_process_lands_beside_the_next_process_bridge() {
         }
     }
 }
+
+/// A delete that lands late after its key was put again takes the new copy. When the engine
+/// distrusted the key (here a file it repaired) before the delete was sent, that is the loss
+/// `docs/decisions/D388.md` accepts: the key's transactions no other file covers are lost, so a
+/// restore that needs them may refuse. A key distrusted only after the send, or never, is judged
+/// in full: nothing is lost.
+#[test]
+fn a_late_delete_loses_only_a_key_distrusted_before_it_was_sent_and_put_again() {
+    use lsr_store_s3::{Fault, Shape};
+    for (before, after) in [(true, false), (false, true), (false, false)] {
+        let mut runner = s3_runner(Opts::default());
+        let key = level_key(1, 900, 901);
+        put_file(&runner, key);
+        if before {
+            runner.w.repaired.push(key);
+        }
+        wire(&runner).push(Fault::LandsLate {
+            on: Shape::DeleteObjects,
+        });
+        lsr_core::conformance::block_on(runner.w.remote.delete(&[key])).unwrap_err();
+        runner.note_late_sent();
+        if after {
+            runner.w.repaired.push(key);
+        }
+        lsr_core::conformance::block_on(runner.w.remote.delete(&[key])).unwrap();
+        put_file(&runner, key);
+        assert!(runner.land_late(0).unwrap());
+        assert!(runner.w.remote_raw.stored().iter().all(|f| f.key != key));
+        let lost: Vec<u64> = runner.w.lost.iter().map(|txid| txid.get()).collect();
+        let took = runner.report.reach.get("late_delete.took_a_rewritten_key");
+        if before {
+            assert_eq!((lost, took), (vec![900, 901], 1));
+        } else {
+            assert_eq!(
+                (lost, took),
+                (vec![], 0),
+                "distrusted after the send: {after}"
+            );
+        }
+    }
+}
