@@ -63,9 +63,9 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
             // adds no stop of its own before it snapshots. The second writer's files land on
             // the two ids the snapshot above the first took, which the engine holds as its own:
             // a put of them may have been its own still in flight (`docs/decisions/D425.md`).
-            Ok(report) if report.reach.get("boot.identity_checked") == 0 => {
-                Some(format!("seed {n}: no boot checked the database against the replica"))
-            }
+            Ok(report) if report.reach.get("boot.identity_checked") == 0 => Some(format!(
+                "seed {n}: no boot checked the database against the replica"
+            )),
             Ok(report) => {
                 let stops = report
                     .seen
