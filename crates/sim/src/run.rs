@@ -1271,14 +1271,12 @@ impl Runner {
             // What this boot attempt finds staged now, files a store outage left in a local
             // course among them (`crate::cost::Spare`).
             self.spare = self.boot_spare();
-        } else {
-            // A boot's spare is for its own tick: nothing after it may spend what is left.
-            self.spare = crate::cost::Spare::default();
-        }
-        if booting {
             self.boot_inputs = self
                 .boot_inputs
                 .saturating_add(self.w.remote_level_zero_pending());
+        } else {
+            // A boot's spare is for its own tick: nothing after it may spend what is left.
+            self.spare = crate::cost::Spare::default();
         }
         if booting && self.w.staged_level_zero().is_empty() {
             self.restore_files = self
@@ -1377,6 +1375,16 @@ impl Runner {
                 .map_err(|e| bug_fault(e.to_string()))?;
             limits.list_calls = crate::resources::list_calls(peaks);
         }
+        // A boot that moves a local course's files up to level 0 writes their bytes again, a
+        // copy of what was staged before: each file's bytes once (docs/decisions/D451.md).
+        if stats.staging.written_bytes > limits.staged_bytes {
+            let raw = self.w.staging_recorder.events();
+            let (_, slot) = crate::slot::as_staged(&raw, staged_at);
+            if slot.moved_up_bytes > 0 {
+                self.report.reach.bump("staged.moved_up_over_tick_bound");
+            }
+            limits.staged_bytes = limits.staged_bytes.saturating_add(slot.moved_up_bytes);
+        }
         per_tick(&stats, limits)?;
         self.judge_tick_cost(&stats, (at, staged_at))?;
         let replica_fired = self.remote_fired().all > fired0.0.all;
@@ -1399,15 +1407,7 @@ impl Runner {
             read_faults0,
             (booting, staging_fired),
         )?;
-        // A task's wait is kept only when a request of that task failed in the tick, as the fault
-        // layers logged it: a wait with no failure of its own behind it is the engine's doing and
-        // excuses nothing (docs/decisions/D461.md).
-        let announcing = std::mem::take(&mut self.announcing);
-        let ((sync0, upload0), (sync, upload)) = (task_faults0, self.task_faults());
-        self.announced.keep(Announced {
-            sync: announcing.sync.filter(|_| sync > sync0),
-            upload: announcing.upload.filter(|_| upload > upload0),
-        });
+        self.keep_announced(task_faults0);
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
@@ -1582,6 +1582,19 @@ impl Runner {
             self.w.sqlite.wal_header_salts(),
             self.w.sqlite.our_reader_pins_wal(),
         );
+    }
+
+    /// Keeps a task's wait announced in the tick only when a request of that task failed in it,
+    /// as the fault layers logged it: a wait with no failure of its own behind it is the engine's
+    /// doing and excuses nothing (docs/decisions/D461.md). `before` is [`Self::task_faults`] at
+    /// the tick's start.
+    fn keep_announced(&mut self, before: (u64, u64)) {
+        let announcing = std::mem::take(&mut self.announcing);
+        let ((sync0, upload0), (sync, upload)) = (before, self.task_faults());
+        self.announced.keep(Announced {
+            sync: announcing.sync.filter(|_| sync > sync0),
+            upload: announcing.upload.filter(|_| upload > upload0),
+        });
     }
 
     /// Takes in a tick that ran: records it, checks its retry wait, and

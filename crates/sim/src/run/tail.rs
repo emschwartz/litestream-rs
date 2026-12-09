@@ -37,7 +37,7 @@
 
 use std::time::Duration;
 
-use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Tick};
+use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Task, Tick};
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
@@ -701,7 +701,10 @@ impl Runner {
                         } else {
                             sending
                         };
-                        sending = self.judge_clean_attempt(stats.event.as_ref(), own)?;
+                        let first_refusal = stats.remote.create_only_refused == 1
+                            && self.refusals_this_process() == 1;
+                        sending =
+                            self.judge_clean_attempt(stats.event.as_ref(), own, first_refusal)?;
                     }
                 }
                 if self.faults_fired_under(rule) != faults0 {
@@ -815,12 +818,18 @@ impl Runner {
     /// the livelock the attempts budget would otherwise take for bad luck. An upload still open
     /// at the end of the tick is a put whose parts are not yet answered (the S3 store sending in
     /// parts, `docs/decisions/D233.md`): the attempt goes on into the ticks that wait for them
-    /// and is judged where the upload ends (`docs/decisions/D361.md`). Returns the upload when
-    /// it is still open.
+    /// and is judged where the upload ends (`docs/decisions/D361.md`). A store without
+    /// conditional writes refuses each process's first create-only put, which the engine reports
+    /// and puts again as a replace on the next tick (D79, `docs/decisions/D394.md`): an attempt
+    /// that met that refusal (`first_refusal`, from the recorder: the tick's one refusal and its
+    /// process's first) and ended on the cause it raises leaves the publish to the next attempt,
+    /// which is judged as any (`docs/decisions/D450.md`). Returns the upload when it is still
+    /// open.
     fn judge_clean_attempt(
         &mut self,
         event: Option<&Event>,
         own: Option<u64>,
+        first_refusal: bool,
     ) -> Result<Option<u64>, Violation> {
         let published = matches!(
             event,
@@ -830,6 +839,20 @@ impl Runner {
         );
         if published {
             self.report.reach.bump("liveness.clean_attempt_published");
+            return Ok(None);
+        }
+        let refused = matches!(
+            event,
+            Some(Event::Degraded {
+                task: Task::Upload,
+                cause: DegradedCause::ConditionalWritesUnsupported,
+                ..
+            })
+        );
+        if first_refusal && refused {
+            self.report
+                .reach
+                .bump("liveness.clean_attempt_create_only_refused");
             return Ok(None);
         }
         let open = own.filter(|id| self.w.remote_recorder.is_open(*id));
@@ -848,6 +871,15 @@ impl Runner {
         );
         within(Bound::CleanAttemptsUnpublished, u64::from(stuck), 0)?;
         Ok(None)
+    }
+
+    /// Create-only puts the store refused since the current process started.
+    fn refusals_this_process(&self) -> u64 {
+        self.w
+            .remote_recorder
+            .counts()
+            .create_only_refused
+            .saturating_sub(self.create_only_refused_at_boot)
     }
 
     /// [`Self::faults_fired`] for the faults that can delay a commit under `rule`: with
