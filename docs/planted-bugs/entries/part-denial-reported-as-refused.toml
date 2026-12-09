@@ -5,10 +5,12 @@
 # the tick that polls it fail on the refusal judge's in-tick check ("... reported [StoreRefused]").
 # The seeds that carry the refusal to a later tick (7 of 64) fail on the rule for a carried refusal
 # ("StoreRefused at the upload's next poll"); with that rule disabled they fail only on the drain at
-# the end of the history ("a task is degraded"). No engine plant can show the defect only at the
-# later poll: the engine's state when it meets the refusal is the same in both kinds of seed (the
-# send in flight, nothing yet sent in the step), since only the simulator knows in which tick the
-# part was refused. The checker canary for the carried rule alone is the unit test
+# the end of the history ("a task is degraded"). No engine plant that shows the defect only at the
+# later poll was built. The two tried keyed on the engine's state when it meets the refusal, which
+# is the same in both kinds of seed (the send in flight, nothing yet sent in the step). Not yet
+# tried: a plant where the standing `ConditionalWritesUnsupported` cause hides the new refusal's
+# cause, which would mostly hit carried seeds. Until one exists, the checker canary for the carried
+# rule alone is the unit test
 # `run::remote_s3::tests::a_carried_refusal_answered_with_another_cause_at_the_poll_fails`.
 #
 # The unaided budget measures the in-tick check: random seeds carry no refusal (D457, coverage),
