@@ -1279,10 +1279,15 @@ pub struct InputsAt {
     /// The pages a merge of those inputs holds, digested as a send's pages are
     /// ([`merge_digest`]); `None` when an input does not decode whole or there is none.
     pub merged: Option<u64>,
+    /// The pages of each merge of a chain of those inputs that covers the key's range, each
+    /// file starting where the one before it ended, digested the same way. The engine merges
+    /// such a chain only (`lsr_core::CompactionInputs`): where another writer's files overlap
+    /// the engine's, the merge of every input is not what it sends (`docs/decisions/D448.md`).
+    pub chains: Vec<u64>,
 }
 
 impl InputsAt {
-    fn of(at: usize, inputs: &BTreeMap<FileKey, Vec<u8>>) -> Self {
+    pub(crate) fn of(at: usize, key: &FileKey, inputs: &BTreeMap<FileKey, Vec<u8>>) -> Self {
         Self {
             at,
             inputs: inputs
@@ -1290,8 +1295,50 @@ impl InputsAt {
                 .map(|(key, bytes)| (*key, content_digest(bytes)))
                 .collect(),
             merged: merge_digest(inputs),
+            chains: chain_digests(key.range(), inputs),
         }
     }
+
+    /// Whether `pages` are a merge of these inputs: of all of them, or of a chain of them that
+    /// covers the key's range.
+    #[must_use]
+    pub fn merges_to(&self, pages: u64) -> bool {
+        self.merged == Some(pages) || self.chains.contains(&pages)
+    }
+}
+
+/// The most chains [`chain_digests`] merges: a bound on the work, far past what the
+/// simulator's overlapping files make.
+const MAX_CHAINS: usize = 64;
+
+/// The pages of each chain of `inputs` that covers `range`, each file starting at the
+/// transaction after the one before it ends, merged as [`merge_digest`] merges. At most
+/// [`MAX_CHAINS`] chains.
+fn chain_digests(range: TxidRange, inputs: &BTreeMap<FileKey, Vec<u8>>) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut stack: Vec<Vec<&FileKey>> = vec![Vec::new()];
+    while let Some(chain) = stack.pop() {
+        if out.len() >= MAX_CHAINS {
+            break;
+        }
+        let next = match chain.last() {
+            None => Some(range.min()),
+            Some(last) if last.range().max() == range.max() => {
+                let files = chain.iter().filter_map(|key| inputs.get(*key));
+                out.extend(merge_of(files));
+                continue;
+            }
+            Some(last) => last.range().max().next(),
+        };
+        for key in inputs.keys() {
+            if Some(key.range().min()) == next && key.range().max() <= range.max() {
+                let mut longer = chain.clone();
+                longer.push(key);
+                stack.push(longer);
+            }
+        }
+    }
+    out
 }
 
 /// A key at level 1 or above sent again with other pages after a put of it was answered with a
@@ -1306,6 +1353,8 @@ pub struct SentAgain {
     pub again: InputsAt,
     /// The pages the send with other pages held, digested as [`InputsAt::merged`] is.
     pub pages: u64,
+    /// The pages the send in doubt held, digested the same way.
+    pub first_pages: u64,
 }
 
 /// How many requests the bucket under a store holds to land late now. Read beneath the store.
@@ -1771,7 +1820,16 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
         let mut begun = Timestamp::from_unix_millis(0);
+        let mut begun_inputs = None;
         self.log.with(|s| {
+            // A merge reads its inputs after it begins, over as many ticks as it slices: the
+            // send in doubt is judged against the inputs as they stood then (`docs/decisions/D448.md`).
+            if key.level() != Level::ZERO {
+                begun_inputs = s
+                    .inputs
+                    .as_ref()
+                    .map(|inputs| (s.events.len(), inputs(key)));
+            }
             bump(&mut s.counts.begins);
             begun = s.times().0;
             if key.level() == Level::ZERO {
@@ -1792,6 +1850,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             head: Vec::new(),
             body: Vec::new(),
             begun_seq: self.log.next_seq(),
+            begun_inputs,
             wrote: 0,
             digest: DIGEST_SEED,
             first: Arc::default(),
@@ -1859,6 +1918,8 @@ pub struct TapUpload<S: ObjectStore> {
     body: Vec<u8>,
     /// Where the upload began among begun uploads and boot sweeps (`TapState::seq`).
     begun_seq: u64,
+    /// For a key above level 0, the recorder's length and the merge's inputs when it began.
+    begun_inputs: Option<(usize, BTreeMap<FileKey, Vec<u8>>)>,
     wrote: u64,
     digest: u64,
     /// The bytes handed over with a source to read them back from: the first read, which
@@ -1994,9 +2055,14 @@ fn pages_digest(bytes: &[u8]) -> Option<u64> {
 /// holds it (inputs in key order, oldest first), the newest input's commit as the size, and no
 /// page past it. `None` with no input or one that does not decode whole.
 fn merge_digest(inputs: &BTreeMap<FileKey, Vec<u8>>) -> Option<u64> {
+    merge_of(inputs.values())
+}
+
+/// [`merge_digest`] of `files`, oldest first: each page from the last file holding it.
+fn merge_of<'a>(files: impl IntoIterator<Item = &'a Vec<u8>>) -> Option<u64> {
     let mut pages: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut commit = None;
-    for bytes in inputs.values() {
+    for bytes in files {
         let mut decoder = lsr_ltx::Decoder::new();
         let mut rest = bytes.as_slice();
         while !rest.is_empty() {
@@ -2117,6 +2183,7 @@ impl<S: ObjectStore> TapUpload<S> {
             head,
             body,
             begun_seq,
+            begun_inputs,
             wrote,
             digest,
             first,
@@ -2145,7 +2212,7 @@ impl<S: ObjectStore> TapUpload<S> {
             // at each send say whether another hand changed them between.
             let inputs_now = |s: &TapState| {
                 let inputs = s.inputs.as_ref().map(|inputs| inputs(&key));
-                InputsAt::of(s.events.len(), &inputs.unwrap_or_default())
+                InputsAt::of(s.events.len(), &key, &inputs.unwrap_or_default())
             };
             let merged = key.level() != Level::ZERO;
             if let Some(pages) = pages {
@@ -2157,11 +2224,13 @@ impl<S: ObjectStore> TapUpload<S> {
                     s.sent_other_pages.push(key);
                     if merged && let Some(first) = s.doubted_inputs.get(&key).cloned() {
                         let again = inputs_now(s);
+                        let first_pages = s.doubted_pages.get(&key).copied().unwrap_or_default();
                         s.sent_again.push(SentAgain {
                             key,
                             first,
                             again,
                             pages,
+                            first_pages,
                         });
                     }
                 }
@@ -2178,7 +2247,10 @@ impl<S: ObjectStore> TapUpload<S> {
                     });
                     if may_land(err, beneath) {
                         if merged && !s.doubted_pages.contains_key(&key) {
-                            let first = inputs_now(s);
+                            let first = begun_inputs.as_ref().map_or_else(
+                                || inputs_now(s),
+                                |(at, inputs)| InputsAt::of(*at, &key, inputs),
+                            );
                             s.doubted_inputs.insert(key, first);
                         }
                         s.doubted_pages.entry(key).or_insert(pages);
