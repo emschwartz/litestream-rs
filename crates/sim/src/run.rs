@@ -643,6 +643,10 @@ struct Runner {
     /// The permanent-fault tail just ended: the healthy tail's first commit finds the WAL as the
     /// held conditions left it, so only it is spared the WAL bound.
     after_permanent: bool,
+    /// The latest retry wait the sync or the upload task announced since the process booted
+    /// (`Event::Retrying`, `Event::Degraded`): a tail's first commit that begins inside it
+    /// waits it out before its file can go up (`docs/decisions/D461.md`).
+    announced_wait: Timestamp,
     /// A restore polled between ticks ([`Opts::restore_polls`]), when the run draws one.
     restoring: Option<during_ticks::Restoring>,
 }
@@ -806,6 +810,7 @@ impl Runner {
             permanent: Vec::new(),
             permanent_seen: Vec::new(),
             after_permanent: false,
+            announced_wait: Timestamp::from_unix_millis(0),
             restoring: None,
             puts_judged: 0,
             put_back: 0,
@@ -1534,11 +1539,33 @@ impl Runner {
 
     /// Takes in a tick that ran: records it, checks its retry wait, and
     /// moves the clock as a driver would.
+    /// Keeps [`Self::announced_wait`]: a boot starts with no wait, and only the tasks on a
+    /// commit's way to the replica count.
+    fn note_wait(&mut self, event: &Event) {
+        if matches!(event, Event::Booted { .. }) {
+            self.announced_wait = Timestamp::from_unix_millis(0);
+        }
+        if let Event::Retrying {
+            waits: lsr_core::Waits::Task(Task::Sync | Task::Upload),
+            until,
+            ..
+        }
+        | Event::Degraded {
+            task: Task::Sync | Task::Upload,
+            until,
+            ..
+        } = event
+        {
+            self.announced_wait = self.announced_wait.max(*until);
+        }
+    }
+
     fn ran(&mut self, event: &Event, next: Next, began: Timestamp) -> Result<Step, Violation> {
         if self.record {
             self.report.seen.push(Seen::Event(event.clone()));
         }
         self.note_event(event);
+        self.note_wait(event);
         self.judge_snapshot(event)?;
         let began = self.latest.map_or(began, |latest| latest.max(began));
         self.latest = Some(began);

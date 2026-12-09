@@ -229,6 +229,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "a key sent again with other pages after an outside hand deleted the newest staged file whose put was in doubt, the accepted limit of docs/decisions/D435.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
     ),
     (
+        "tail.first_commit_waits_announced",
+        "a tail whose first commit begins inside a retry wait the sync or upload task announced before the tail (docs/decisions/D461.md): it needs a fault that fires in the final drain or idle with a long backoff; `liveness::a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail` holds it",
+    ),
+    (
         "history.excused.outside_staged_delete",
         "a put in doubt that an outside deletion of staging left landing over the other content sent since under its key (docs/decisions/D460.md): it needs the deletion, a reuse and then the landing; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it, and a random run draws it rarely",
     ),
