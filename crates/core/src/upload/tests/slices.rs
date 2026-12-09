@@ -18,7 +18,7 @@ pub(super) fn step<L: ObjectStore, S: ObjectStore>(
         &mut ReplicaReach::at(state),
         (&Staging(staging), &Replica(remote)),
         Some(txid(2)),
-        (witnesses, WriteMode::New),
+        (witnesses, WriteMode::New, OtherWriter::Stop),
         (in_flight, &mut left),
     ));
     (stepped, left)

@@ -54,6 +54,8 @@ pub enum FaultKind {
     RemoteCorrupt,
     /// [`Fault::RemoteAheadOfLocal`].
     RemoteAheadOfLocal,
+    /// [`Fault::BridgeIdTaken`].
+    BridgeIdTaken,
     /// [`Fault::OwnFileReplaced`].
     OwnFileReplaced,
     /// [`Fault::RemoteRegressed`].
@@ -104,7 +106,7 @@ pub enum FaultKind {
 
 impl FaultKind {
     /// Every fault, in the order of [`Fault`].
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::StoreTransient,
         Self::StoreThrottled,
         Self::StoreCredentials,
@@ -118,6 +120,7 @@ impl FaultKind {
         Self::StoreRefused,
         Self::RemoteCorrupt,
         Self::RemoteAheadOfLocal,
+        Self::BridgeIdTaken,
         Self::OwnFileReplaced,
         Self::RemoteRegressed,
         Self::StagedLost,
@@ -171,6 +174,7 @@ impl From<&Fault> for FaultKind {
             // The simulator's replicas have a path, so no bucket is refused.
             Fault::RemoteCorrupt | Fault::RootRefused(_) => Self::RemoteCorrupt,
             Fault::RemoteAheadOfLocal => Self::RemoteAheadOfLocal,
+            Fault::BridgeIdTaken => Self::BridgeIdTaken,
             Fault::OwnFileReplaced => Self::OwnFileReplaced,
             Fault::RemoteRegressed => Self::RemoteRegressed,
             Fault::StagedLost => Self::StagedLost,
@@ -216,7 +220,9 @@ pub fn stop_of(kind: FaultKind) -> Option<StopCause> {
         FaultKind::StoreTls => Some(StopCause::StoreDenied(Denied::Tls)),
         FaultKind::StoreRefused => Some(StopCause::StoreRefused),
         FaultKind::RemoteCorrupt => Some(StopCause::RemoteCorrupt),
-        FaultKind::RemoteAheadOfLocal | FaultKind::OwnFileReplaced => Some(StopCause::OtherWriter),
+        FaultKind::RemoteAheadOfLocal | FaultKind::BridgeIdTaken | FaultKind::OwnFileReplaced => {
+            Some(StopCause::OtherWriter)
+        }
         FaultKind::RemoteRegressed => Some(StopCause::RemoteRegressed),
         FaultKind::PageSizeChanged => Some(StopCause::PageSizeChanged {
             was: page,
@@ -303,6 +309,7 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
             second_writer_between_whole_listings,
             super::foreign_file_while_down_stops,
         ],
+        FaultKind::BridgeIdTaken => &[go_writes_inside_an_unsent_bridge],
         FaultKind::OwnFileReplaced => &[
             go_puts_over_an_uploaded_file,
             go_puts_another_state_under_an_id_this_engine_wrote,
