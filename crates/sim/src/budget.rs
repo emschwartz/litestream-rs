@@ -167,6 +167,24 @@ pub fn merged(pending: &[FileKey], damaged: &[FileKey], reads: &crate::store::Re
         })
 }
 
+/// The damaged input a failed merge over `pending` found, as an attempt's `reads` show it: the
+/// only `damaged` input it read whole. With more than one, the merge stopped at one of them and
+/// the store's record cannot say which; with none, it found nothing the store damaged.
+#[must_use]
+pub fn found(
+    pending: &[FileKey],
+    damaged: &[FileKey],
+    reads: &crate::store::Reads,
+) -> Option<FileKey> {
+    let mut read = pending
+        .iter()
+        .filter(|key| damaged.contains(key) && reads.whole.contains(key));
+    match (read.next(), read.next()) {
+        (Some(only), None) => Some(*only),
+        (Some(_), Some(_)) | (None, _) => None,
+    }
+}
+
 /// What one merge into `destination` reads of each input from the replica, in files smaller
 /// than the read chunk (every file the simulator writes is): the whole input in one read, and
 /// for a level-1 merge first the input's trailer, which it compares with the staged copy
@@ -523,6 +541,25 @@ mod tests {
             &[key(4)],
             &reads(&[key(4)], &[key(4), key(1)])
         ));
+    }
+
+    /// A failed merge found the one damaged input it read whole; of two read whole it found one
+    /// the record cannot name, and one it never read it did not find.
+    #[test]
+    fn a_failed_merge_found_the_only_damaged_input_it_read_whole() {
+        let key = |n| key(0, n, n);
+        let pending = [key(1), key(2), key(3)];
+        let reads = |whole: &[FileKey]| crate::store::Reads {
+            whole: whole.iter().copied().collect(),
+            opened: whole.iter().copied().collect(),
+        };
+        let both = [key(1), key(2)];
+        assert_eq!(
+            found(&pending, &both, &reads(&[key(1), key(3)])),
+            Some(key(1))
+        );
+        assert_eq!(found(&pending, &both, &reads(&[key(1), key(2)])), None);
+        assert_eq!(found(&pending, &both, &reads(&[key(3)])), None);
     }
 
     /// A merge into level 2 or above reads each input once, as Go's does: a retry that read

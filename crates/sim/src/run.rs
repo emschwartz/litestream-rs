@@ -630,7 +630,7 @@ struct Runner {
     attempt_reads: crate::store::Reads,
     /// The levels whose merge, as the store's record of the reads showed, failed over a damaged
     /// input in this process ([`Runner::judge_recovery_over_damage`]).
-    damage_held: std::collections::BTreeSet<lsr_core::Level>,
+    damage_found: std::collections::BTreeMap<lsr_core::Level, FoundDamage>,
     /// The failing level's interval for this tick's `RemoteCorrupt` report, as
     /// [`Runner::charge_corrupt_retry`] found it: the longest wait [`capped`] allows it.
     corrupt_wait: Option<Duration>,
@@ -834,7 +834,7 @@ impl Runner {
             boot_inputs: 0,
             corrupt: crate::budget::CorruptRetries::default(),
             attempt_reads: crate::store::Reads::default(),
-            damage_held: std::collections::BTreeSet::new(),
+            damage_found: std::collections::BTreeMap::new(),
             corrupt_wait: None,
             regressions: 0,
             settling: false,
@@ -866,7 +866,7 @@ impl Runner {
         // Go compacts at once when it starts, so a new process's first merge is Go's too.
         self.corrupt.process_started();
         self.attempt_reads = crate::store::Reads::default();
-        self.damage_held.clear();
+        self.damage_found.clear();
         self.staged_at_start = self.w.staged_level_zero();
         self.booted = false;
         self.w.start_driver();
@@ -1936,17 +1936,21 @@ impl Runner {
     }
 
     /// Maintenance recovered: no level whose merge the store's record showed failing over a
-    /// damaged input this process may still hold that input (`docs/decisions/D458.md`).
+    /// damaged input this process may still take the input the engine found (the only damaged
+    /// one its failing attempt read whole) as an input of its next merge. A second damaged input
+    /// is the engine's to find on a later merge, not before (`docs/decisions/D458.md`).
     fn judge_recovery_over_damage(&mut self) -> Result<(), Violation> {
-        self.report.reach.bump(if self.damage_held.is_empty() {
+        let found: Vec<(lsr_core::Level, FileKey)> = std::mem::take(&mut self.damage_found)
+            .into_iter()
+            .filter_map(|(level, found)| found.key.map(|key| (level, key)))
+            .collect();
+        self.report.reach.bump(if found.is_empty() {
             "recovery_over_damage.skipped"
         } else {
             "recovery_over_damage.judged"
         });
-        let damaged = self.w.remote_faults.damaged();
-        for level in std::mem::take(&mut self.damage_held) {
-            let pending = self.w.remote_merge_inputs(level);
-            if let Some(key) = pending.iter().find(|key| damaged.contains(key)) {
+        for (level, key) in found {
+            if self.w.remote_merge_inputs(level).contains(&key) {
                 return Err(Violation::RecoveredOverDamage {
                     level: level.get(),
                     key: key.to_string(),
@@ -3917,6 +3921,14 @@ impl Runner {
     }
 }
 
+/// A level whose merge the store's record showed failing over a damaged input in this process
+/// ([`Runner::judge_recovery_over_damage`]).
+#[derive(Clone, Copy, Debug)]
+struct FoundDamage {
+    /// The damaged input the engine found: the only one the failing attempt read whole.
+    key: Option<FileKey>,
+}
+
 impl Runner {
     /// Charges a `RemoteCorrupt` retry of maintenance to the read budget (`docs/decisions/D458.md`)
     /// when the store's record of the attempt's reads, over every tick since maintenance's last
@@ -3942,7 +3954,9 @@ impl Runner {
             })
             .last();
         if let Some((source, _)) = source {
-            self.damage_held.insert(source);
+            let pending = self.w.remote_merge_inputs(source);
+            let key = crate::budget::found(&pending, &damaged, &self.attempt_reads);
+            self.damage_found.insert(source, FoundDamage { key });
         }
         // The wait the failing level may keep: its own interval, the level above the merge the
         // store's record shows, or else above the input the engine named in this tick.
