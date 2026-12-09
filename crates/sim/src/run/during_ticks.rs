@@ -409,10 +409,10 @@ impl Runner {
 
 impl Runner {
     /// Whether, since the recorder held `began` events, a level-0 or snapshot file was put whose
-    /// created-at time is before `instant` (`AsOf` admits only those, docs/decisions/D476.md):
-    /// an upload that waited in staging, or a snapshot stamped when it began, so an `AsOf` made
-    /// before it landed may give an older state than one made after (a compaction's output
-    /// carries no commit the replica lacked).
+    /// created-at time is before `instant`, the only files `AsOf` admits
+    /// (docs/decisions/D476.md). Such a file is an upload that waited in staging, or a snapshot
+    /// stamped when it began, so an `AsOf` made before it landed may give an older state than one
+    /// made after. A compaction's output carries no commit the replica lacked, so it is not counted.
     fn commit_arrived_stamped_before(&self, began: usize, instant: Timestamp) -> bool {
         self.w
             .remote_recorder
