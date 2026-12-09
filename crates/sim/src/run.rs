@@ -962,6 +962,8 @@ impl Runner {
         self.unwatched = true;
         self.degraded = [false; 5];
         self.latest = None;
+        // A new process's engine starts its clock at the wall reading: no lead to allow for.
+        self.slew = None;
         self.forcings.rebooted();
         self.gate_restarted();
     }
@@ -4386,11 +4388,17 @@ impl Runner {
 /// The allowance after a step back of `back` milliseconds at `held`, on top of the one `before`
 /// it. Each step adds half of itself to the engine's lead as the wall reaches `held`. The lead
 /// left from before the step stays, less half of what the wall has run past its own `held`: set-backs
-/// add up, so keeping only the larger one called a true wait too long.
+/// add up, so keeping only the larger one called a true wait too long. A second step that comes
+/// before the wall is back at the first's `held` keeps that `held`: the engine's time stood
+/// there, held plus the lead, and the wall's lower reading at the second step would put the bound
+/// under it (the fail-stop judge reads engine time from it, `run::fail_stop`).
 fn slew_after(before: Option<(Timestamp, u64)>, held: Timestamp, back: u64) -> (Timestamp, u64) {
-    let left = before.map_or(0, |(was, slack)| {
+    let (held, left) = before.map_or((held, 0), |(was, slack)| {
         let ran = held.unix_millis().saturating_sub(was.unix_millis());
-        slack.saturating_sub(u64::try_from(ran).unwrap_or(0) / 2)
+        (
+            held.max(was),
+            slack.saturating_sub(u64::try_from(ran).unwrap_or(0) / 2),
+        )
     });
     (held, left.saturating_add(back.div_ceil(2)))
 }
