@@ -272,6 +272,26 @@ impl Runner {
                 u64::try_from(took).unwrap_or(u64::MAX),
             );
         }
+        // A put an outside hand left in doubt when it deleted the newest staged file
+        // (docs/decisions/D435.md) lands over the other content the engine sent since under the
+        // same key: the replica goes back to the older commit, which no report of the engine's
+        // can follow, as the accepted limit says (docs/decisions/D460.md). Only a key sent with
+        // two contents whose bytes the landing changed excuses the next `Latest`.
+        let twice: Vec<FileKey> = (self.w.sent_twice_outside().into_iter())
+            .map(|sent| sent.key)
+            .collect();
+        let now_held = self.w.remote_raw.landed();
+        let over_outside_delete = events.get(from..).unwrap_or_default().iter().any(|event| {
+            matches!(event, RecorderEvent::Put { key, .. }
+                if twice.contains(key)
+                    && before.iter().any(|(held, digest)| held == key && now_held(key) != Some(*digest)))
+        });
+        if over_outside_delete {
+            self.w.history.excuse_regression();
+            self.report
+                .reach
+                .bump("history.excused.outside_staged_delete");
+        }
         self.w.taint.landed_late(from..events.len());
         if let Some(sent) = sent {
             self.late_landed.push((from..events.len(), sent));
