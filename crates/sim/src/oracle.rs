@@ -70,6 +70,9 @@ pub enum Bound {
     DrainTicks,
     /// Ticks in one drain that sent a slice of a staged file ([`crate::run`]'s `drain_slices`).
     DrainSlices,
+    /// Ticks in a row of one identity check after the last boot: each reads a tick's bytes of
+    /// the replica or finishes a file of it (`docs/decisions/D510.md`).
+    IdentityCheckTicks,
     /// Times a drain was asked again after its deadline.
     DrainsAskedAgain,
     /// Attempts a commit took to reach the replica under a rate of failing requests.
@@ -126,6 +129,7 @@ impl fmt::Display for Bound {
             Self::UploadBuffer => "upload buffer",
             Self::DrainTicks => "ticks to drain",
             Self::DrainSlices => "slices to drain",
+            Self::IdentityCheckTicks => "ticks of one identity check",
             Self::DrainsAskedAgain => "drains asked again",
             Self::DrainAttempts => "attempts to drain",
             Self::CleanAttemptsUnpublished => {
