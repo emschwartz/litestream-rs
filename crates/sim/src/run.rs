@@ -430,6 +430,13 @@ struct Runner {
     /// of when it next polls the upload (`docs/decisions/D233.md`, D340): owed a report, or
     /// overtaken by a stop or a crash.
     denial_in_flight: Vec<lsr_core::Denied>,
+    /// How many commits the replica's recorder had counted refused as create-only when the
+    /// refusal judge's tick began: a store without conditional writes answering one in the tick
+    /// is a failure the upload step may report before a carried refusal.
+    create_only_seen: u64,
+    /// The object-level fault hits of the replica's store and of staging when the refusal
+    /// judge's tick began.
+    fault_hits_seen: [Vec<(lsr_core::StoreOp, crate::store::FaultShape, u32)>; 2],
     /// How many requests the S3 wire had seen when the refusal judge's tick began.
     requests_seen: usize,
     // What each task stood degraded with when the refusal judge's tick began: a standing
@@ -756,6 +763,8 @@ impl Runner {
             denials_unbooted: true,
             denial_in_flight: Vec::new(),
             requests_seen: 0,
+            create_only_seen: 0,
+            fault_hits_seen: [Vec::new(), Vec::new()],
             degraded_before: Vec::new(),
             reads_lying: false,
             sites: SeededEntropy::new(seed.stream(19)),
@@ -856,7 +865,15 @@ impl Runner {
     fn reboot(&mut self) {
         self.note_late_sent();
         self.processes = self.processes.saturating_add(1);
-        // The old process's in-flight upload dies with it; the new one meets the refusal afresh.
+        // The old process's in-flight upload dies with it, polled or not, and the new one knows
+        // none of the old one's failures (docs/BEHAVIOR.md BOOT-21, UP-15; a drain cut by its
+        // deadline aborts the send unpolled, RUN-24): a refusal still carried is lost with it,
+        // and the new process meets a refusal that lasts afresh. An engine that answered the
+        // refusal before the restart with another cause, a retry, or a publish over the part is
+        // failed in that tick (`Runner::judge_carried_denial`).
+        if !self.denial_in_flight.is_empty() {
+            self.report.reach.bump("http_fault.denial_lost_at_restart");
+        }
         self.denial_in_flight.clear();
         self.engine_known.forget();
         self.level_zero_begun_at_boot = self.w.remote_recorder.level_zero_begun();
