@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/checkpoint.rs b/crates/core/src/checkpoint.rs
-index 40a937b..78dfad7 100644
+index 15e2a54f4..cc93c71e3 100644
 --- a/crates/core/src/checkpoint.rs
 +++ b/crates/core/src/checkpoint.rs
-@@ -607,6 +607,7 @@ struct Protocol<'a, W, P, C, L> {
+@@ -606,6 +606,7 @@ struct Protocol<'a, W, P, C, L> {
      barrier_frames: u32,
      /// Read after each step's committed read for that step's file.
      clock: &'a dyn Clock,
@@ -10,17 +10,17 @@ index 40a937b..78dfad7 100644
      staged: Staged,
      run: Option<CheckpointRun>,
      /// [`Blocked::bumped`] of the TRUNCATE before this one.
-@@ -654,7 +655,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
+@@ -653,7 +654,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
          let committed = self.wal.committed().map_err(Fault::from_source)?;
          // After the committed read, so the file's created-at time follows every
          // transaction it carries (see `Env::clock`).
 -        let stamp = self.clock.now();
 +        let stamp = self.started;
          wal_barrier(&mut *self.wal)?;
-         let cfg = SyncConfig {
-             cap: None,
-@@ -965,6 +966,7 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
-         cfg: *cfg,
+         // Uncapped: a seal that stopped at the cap would checkpoint frames it has not staged.
+         let cfg = SyncConfig { cap: None };
+@@ -960,6 +961,7 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
+         staging: &staging,
          barrier_frames: policy.barrier_frames(),
          clock,
 +        started: clock.now(),
