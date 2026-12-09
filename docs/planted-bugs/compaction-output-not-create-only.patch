@@ -1,12 +1,12 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index f0e7601c7..9743bafcd 100644
+index 889367863..b75749def 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1118,6 +1118,7 @@ impl Merging {
+@@ -1177,6 +1177,7 @@ impl Merging {
+         patient: bool,
          mode: WriteMode,
      ) -> Result<Self, Outcome> {
-         let output = FileKey::new(level, inputs.range());
 +        let mode = WriteMode::Replace;
-         let zero = inputs
-             .files()
-             .iter()
+         self.job.unbegun_writes_as(mode);
+         let budget = budget.saturating_sub(std::mem::take(&mut self.checked));
+         let sliced = if self.staged {
