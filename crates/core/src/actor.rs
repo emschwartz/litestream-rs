@@ -2865,6 +2865,8 @@ impl Actor {
             .maintain
             .state
             .set_kept_restore_point(self.kept.kept_restore_point());
+        // Before the decision: a pass that waits reports the recovery (`Self::act_on`).
+        self.engine.maintain.state.settle_damage(planned, true);
         let decided = {
             let (cfg, state) = (&self.kept.cfg.maintenance, &mut self.engine.maintain.state);
             let mut step = |resolved: &ResolvedCreatedAt| {
@@ -3049,10 +3051,16 @@ impl Actor {
                     // The whole interval, past the five minutes every other retry wait is
                     // capped at: the owner's ruling, to match Go (docs/decisions/D458.md).
                     let until = now.saturating_add(interval.as_duration());
+                    let input =
+                        if let MaintainError::Compact(CompactError::Input { key, .. }) = &err {
+                            Some(*key)
+                        } else {
+                            None
+                        };
                     self.engine
                         .maintain
                         .state
-                        .hold_over_damage(compact.level(), until);
+                        .hold_over_damage(compact.level(), until, input);
                 }
                 let waiter = self.job_waiter(job, now);
                 return self.fault(waiter, fault, now);

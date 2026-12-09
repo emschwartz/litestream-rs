@@ -552,3 +552,60 @@ fn maintenance_does_not_recover_while_a_level_waits_over_a_damaged_input() {
     }
     assert!(degraded >= 3, "{degraded} reports");
 }
+
+/// With retention off and no writes, the snapshot that covers a damaged level-1 file is the last
+/// job for a day. The next listing shows level 2 starting above it, which ends the hold over the
+/// damage, and that pass reports the recovery as it waits: no other job's success comes first
+/// (`docs/decisions/D458.md`).
+#[test]
+fn an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered() {
+    let scenario = lsr_sim::scenario::corrupt_l1_publish_then_power_loss();
+    let opts = Opts {
+        record: true,
+        retention: lsr_core::RetentionMode::Off,
+        ..Opts::default()
+    };
+    let report = match run_ops(scenario.seed, &scenario.ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        !report.remote_damaged.is_empty(),
+        "the store damaged nothing"
+    );
+    let job = |seen: &Seen| match seen {
+        Seen::Event(Event::Maintained { event, .. }) => !matches!(
+            event,
+            lsr_core::MaintainedEvent::Waiting { .. } | lsr_core::MaintainedEvent::Replan
+        ),
+        Seen::Event(_)
+        | Seen::Stop(_)
+        | Seen::Recovered(_)
+        | Seen::Snapshot(_)
+        | Seen::Oracle
+        | Seen::Tick { .. } => false,
+    };
+    let snapshot = report
+        .seen
+        .iter()
+        .rposition(|seen| {
+            matches!(
+                seen,
+                Seen::Event(Event::Maintained {
+                    event: lsr_core::MaintainedEvent::Snapshot(_),
+                    ..
+                })
+            )
+        })
+        .unwrap();
+    let after = report.seen.get(snapshot + 1..).unwrap_or_default();
+    let recovered = after
+        .iter()
+        .position(|seen| matches!(seen, Seen::Recovered(Task::Maintenance)));
+    let next_job = after.iter().position(job);
+    assert!(
+        recovered.is_some_and(|recovered| next_job.is_none_or(|job| recovered < job)),
+        "recovered at {recovered:?}, the next job at {next_job:?}: {:?}",
+        report.seen
+    );
+}

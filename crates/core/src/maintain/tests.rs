@@ -3154,3 +3154,65 @@ fn a_staged_copy_bad_at_its_end_starts_the_merge_again_from_the_replica() {
         whole(&want, &job.output_key())
     );
 }
+
+/// A hold over a damaged input ends only on what a listing shows of that input, never on the
+/// level planning nothing for another reason (`docs/decisions/D458.md`): here level 1 waits out
+/// a distrusted output, so level 2 has no inputs it may read, while the damaged one stands.
+#[test]
+fn a_hold_over_a_damaged_input_ends_only_on_what_a_listing_shows() {
+    let damaged = key(1, 5, 5);
+    let held = || {
+        let mut state = MaintainState::default();
+        fail_a_compaction_at(&mut state, 2, vec![file(1, 5, 5, T0)]);
+        state.hold_over_damage(level(2), at(T0 + 300_000), Some(damaged));
+        state
+    };
+    let listed = inv(vec![
+        snap(4, T0 - 100_000),
+        file(1, 5, 5, T0),
+        file(1, 6, 6, T0),
+        file(2, 1, 4, T0),
+    ]);
+    let mut state = held();
+    let distrusted = CompactJob::new(inputs(&[file(0, 6, 6, T0)]), level(1)).unwrap();
+    let failed = Outcome::Failed(MaintainError::OutputDistrusted {
+        key: key(1, 6, 6),
+        source: CompactError::Dest(delete_fails()),
+    });
+    state.record(at(T0 + 299_000), &Job::Compact(distrusted), &failed);
+    drop(due_state(
+        &listed,
+        at(T0 + 300_000),
+        &defaults(),
+        Some(txid(6)),
+        &mut state,
+    ));
+    assert!(
+        state.held_over_damage(),
+        "level 2 was idle, not past the damage"
+    );
+    state.settle_damage(&listed, true);
+    assert!(
+        state.held_over_damage(),
+        "the input stands past level 2's newest file"
+    );
+    // A short listing that shows neither level 2 nor the input proves nothing.
+    state.settle_damage(&inv(vec![snap(9, T0)]), false);
+    assert!(state.held_over_damage());
+    // A level-2 file that covers it, on any listing.
+    state.settle_damage(&inv(vec![file(2, 1, 5, T0)]), false);
+    assert!(!state.held_over_damage());
+    // The input gone from a whole listing.
+    let mut state = held();
+    state.settle_damage(&inv(vec![snap(4, T0), file(2, 1, 4, T0)]), true);
+    assert!(!state.held_over_damage());
+    // Level 2 empty, so it starts above a snapshot that covers the input.
+    let mut state = held();
+    state.settle_damage(&inv(vec![snap(5, T0), file(1, 5, 5, T0)]), true);
+    assert!(!state.held_over_damage());
+    // This engine deleted it.
+    let mut state = held();
+    let delete = DeleteJob::new(vec![damaged]).unwrap();
+    state.record(at(T0), &Job::Delete(delete), &Outcome::Deleted { count: 1 });
+    assert!(!state.held_over_damage());
+}

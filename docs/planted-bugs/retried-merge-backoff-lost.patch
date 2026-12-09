@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 4161c161d..42cb25240 100644
+index ae3bd6720..0acedb786 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
 @@ -1181,8 +1181,8 @@ impl Actor {
@@ -14,10 +14,10 @@ index 4161c161d..42cb25240 100644
              }
          }
 diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
-index 06f4b8587..a1d1dc5a1 100644
+index 11b96f813..2895ecb86 100644
 --- a/crates/core/src/maintain/state.rs
 +++ b/crates/core/src/maintain/state.rs
-@@ -255,7 +255,8 @@ impl MaintainState {
+@@ -267,7 +267,8 @@ impl MaintainState {
              failures,
              RETRY_BASE,
          );
@@ -27,12 +27,12 @@ index 06f4b8587..a1d1dc5a1 100644
          self.retries.insert(
              level,
              Retry {
-@@ -272,7 +273,7 @@ impl MaintainState {
-     /// [`Self::held_over_damage`] until it merges or has nothing left to merge.
-     pub(crate) fn hold_over_damage(&mut self, level: Level, until: Timestamp) {
+@@ -290,7 +291,7 @@ impl MaintainState {
+         input: Option<FileKey>,
+     ) {
          if let Some(retry) = self.retries.get_mut(&level) {
 -            retry.until = retry.until.max(until);
 +            let _ = until;
-             retry.damaged = true;
+             retry.damaged = input;
          }
      }

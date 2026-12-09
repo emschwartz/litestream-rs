@@ -666,6 +666,11 @@ fn covered(have: &[ListAt], want: &ListAt) -> bool {
 }
 
 impl Tail {
+    /// The listed tails compaction and snapshot planning read.
+    pub(crate) const fn planning(&self) -> &Inventory {
+        &self.planning
+    }
+
     /// Lists what `remembered` says the plan needs. Right after this engine's own job the
     /// listing the last pass made stands in for the levels it covered (the job changed nothing
     /// it listed but the output the engine noted); level 0 is listed again when an upload was

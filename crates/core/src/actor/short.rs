@@ -91,6 +91,10 @@ impl Actor {
             )));
         }
         self.listing_confirmed();
+        self.engine
+            .maintain
+            .state
+            .settle_damage(tail.planning(), false);
         let decided = {
             let (cfg, state) = (&self.kept.cfg.maintenance, &self.engine.maintain.state);
             let mut step = |resolved: &ResolvedCreatedAt| {

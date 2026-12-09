@@ -47,6 +47,7 @@ use super::audit::ReadBackFrom;
 use super::{CompactJob, DeleteJob, Job, MaintainError, Outcome};
 use crate::compact::{CompactError, MAX_INPUTS};
 use crate::fault::{Backoff, Fault, backoff_wait};
+use crate::inventory::Inventory;
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::store::StoreError;
 
@@ -83,9 +84,9 @@ const RETRY_BASE: Duration = Duration::from_secs(10);
 struct Retry {
     failures: NonZeroU32,
     until: Timestamp,
-    /// The level's merge failed on a damaged input: it stands until the level merges or has
-    /// nothing left to merge, whenever its wait ends.
-    damaged: bool,
+    /// The damaged input the level's merge failed on: it stands, whenever the wait ends, until
+    /// the level merges or a listing shows the input gone or covered ([`MaintainState::settle_damage`]).
+    damaged: Option<FileKey>,
 }
 
 /// Maintenance memory. Start with [`Default`]; feed every job's outcome to
@@ -222,6 +223,17 @@ impl MaintainState {
     }
 
     fn record_delete(&mut self, now: Timestamp, job: &DeleteJob, outcome: &Outcome) {
+        // A delete of a damaged input ends the hold over it: no merge reads it again.
+        if let Outcome::Deleted { .. } = outcome {
+            for retry in self.retries.values_mut() {
+                if retry
+                    .damaged
+                    .is_some_and(|input| job.keys().binary_search(&input).is_ok())
+                {
+                    retry.damaged = None;
+                }
+            }
+        }
         let hit: Vec<Level> = self
             .distrusted
             .iter()
@@ -261,7 +273,7 @@ impl MaintainState {
             Retry {
                 failures,
                 until,
-                damaged: false,
+                damaged: None,
             },
         );
     }
@@ -269,24 +281,49 @@ impl MaintainState {
     /// Keeps a level whose merge failed on a damaged input from being planned again before
     /// `until`, its failure count as it was, as Go's compaction runs again only at the next
     /// interval (`docs/decisions/D458.md`). The damage stands past `until`: the level is still
-    /// [`Self::held_over_damage`] until it merges or has nothing left to merge.
-    pub(crate) fn hold_over_damage(&mut self, level: Level, until: Timestamp) {
+    /// [`Self::held_over_damage`] over `input` until it merges or the input is no longer one.
+    /// An output the encoder refused names no input, and holds the level with nothing to settle.
+    pub(crate) fn hold_over_damage(
+        &mut self,
+        level: Level,
+        until: Timestamp,
+        input: Option<FileKey>,
+    ) {
         if let Some(retry) = self.retries.get_mut(&level) {
             retry.until = retry.until.max(until);
-            retry.damaged = true;
+            retry.damaged = input;
         }
     }
 
-    /// Whether a level's last merge failed on a damaged input it has not merged past yet: no
-    /// other job's success is a recovery of maintenance meanwhile.
+    /// Whether a level's last merge failed on a damaged input that is still one: no other job's
+    /// success is a recovery of maintenance meanwhile.
     pub(crate) fn held_over_damage(&self) -> bool {
-        self.retries.values().any(|retry| retry.damaged)
+        self.retries.values().any(|retry| retry.damaged.is_some())
     }
 
-    /// The level has nothing to merge: the input that failed its merge is no longer one.
-    pub(super) fn nothing_to_merge(&mut self, level: Level) {
-        if let Some(retry) = self.retries.get_mut(&level) {
-            retry.damaged = false;
+    /// Ends each hold over a damaged input that `inventory` shows is no longer an input of its
+    /// level: a file at the level that covers it, or, on a `whole` listing, the input gone, or
+    /// an empty level starting above a snapshot that covers it (D224). A short listing shows
+    /// only some levels' newest files, so what it does not show proves nothing.
+    pub(crate) fn settle_damage(&mut self, inventory: &Inventory, whole: bool) {
+        for (level, retry) in &mut self.retries {
+            let Some(input) = retry.damaged else {
+                continue;
+            };
+            let dst = inventory.level(*level);
+            let start = dst
+                .last()
+                .map(|info| info.key.range().max())
+                .or_else(|| whole.then(|| super::snapshot_end(inventory)).flatten());
+            let covered = start.is_some_and(|start| start >= input.range().max());
+            let gone = whole
+                && !inventory
+                    .level(input.level())
+                    .iter()
+                    .any(|f| f.key == input);
+            if covered || gone {
+                retry.damaged = None;
+            }
         }
     }
 
