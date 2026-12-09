@@ -553,6 +553,12 @@ struct Runner {
     /// staged at least what it confirmed: until then, a boot may find the
     /// replica ahead of staging with no other writer, and refuse.
     staging_disturbed: bool,
+    /// The tip of the running process's boot refusal ([`Actor::refused_through`]) once it was
+    /// judged, in the tick that made it. A stopped engine reports the same refusal on every later
+    /// tick while the replica moves on under it (its own put, answered as lost, lands over the
+    /// other writer's file), so a refusal is judged against the replica that boot listed, once;
+    /// a refusal at another tip is judged afresh.
+    refusal_judged: Option<lsr_ltx::Txid>,
     /// Staged files a meta operation damaged (a flipped byte, a truncation), each with the
     /// digest it left: while staging still holds those bytes at the replica's newest key or past
     /// it, or as its newest file (a boot reads those, sent or not), the engine meets the damage in its own time (one read never condemns a file: it fails the
@@ -808,6 +814,7 @@ impl Runner {
             saved_takeover: None,
             taken_through: None,
             staging_disturbed: false,
+            refusal_judged: None,
             damaged_staged: Vec::new(),
             staged_high: None,
             sent_again_settled: 0,
@@ -883,6 +890,7 @@ impl Runner {
         self.fail_stop.started();
         self.staged_at_start = self.w.staged_level_zero();
         self.booted = false;
+        self.refusal_judged = None;
         self.w.start_driver();
         let base = actor_config();
         self.app_before = self.app_seen();
@@ -1482,6 +1490,9 @@ impl Runner {
         let Some(tip) = refused.filter(|_| step == Step::Stopped(StopCause::OtherWriter)) else {
             return Ok(step);
         };
+        if self.refusal_judged.replace(tip) == Some(tip) {
+            return Ok(step);
+        }
         if self.foreign_stands()? {
             self.report.reach.bump("refusal.foreign");
             return Ok(step);
