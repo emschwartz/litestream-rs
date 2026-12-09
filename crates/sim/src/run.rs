@@ -435,6 +435,9 @@ struct Runner {
     /// refusal judge's tick began: a store without conditional writes answering one in the tick
     /// is a failure the upload step may report before a carried refusal.
     create_only_seen: u64,
+    /// The object-level fault hits of the replica's store and of staging when the refusal
+    /// judge's tick began.
+    fault_hits_seen: [Vec<(lsr_core::StoreOp, crate::store::FaultShape, u32)>; 2],
     /// How many requests the S3 wire had seen when the refusal judge's tick began.
     requests_seen: usize,
     // What each task stood degraded with when the refusal judge's tick began: a standing
@@ -745,6 +748,7 @@ impl Runner {
             denial_in_flight: Vec::new(),
             requests_seen: 0,
             create_only_seen: 0,
+            fault_hits_seen: [Vec::new(), Vec::new()],
             degraded_before: Vec::new(),
             reads_lying: false,
             sites: SeededEntropy::new(seed.stream(19)),

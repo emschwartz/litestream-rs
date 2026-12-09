@@ -23,7 +23,10 @@ const fn expected(fault: HttpFault) -> Option<Denied> {
 }
 use lsr_store_s3::{Fault, Shape};
 
-use lsr_core::{Degraded, DegradedCause, Denied, Event, StopCause, Task, Tick, Waits};
+use lsr_core::{
+    CorruptCause, Degraded, DegradedCause, Denied, Event, Fault as EngineFault, Stall, StopCause,
+    StoreError, Task, Tick, Waits,
+};
 
 use crate::failstop::{Fired, fired};
 use crate::generate::{HttpFault, PartsOp};
@@ -195,6 +198,7 @@ impl Runner {
             self.requests_seen = wire.request_count();
         }
         self.create_only_seen = self.w.remote_recorder.counts().create_only_refused;
+        self.fault_hits_seen = [self.w.remote_faults.hits(), self.w.staging_faults.hits()];
     }
 
     fn denial_counts(&self, wire: &crate::remote::Wire) -> (Vec<Fault>, u64, u64) {
@@ -350,15 +354,21 @@ impl Runner {
                     .any(|why| degraded.cause == DegradedCause::StoreDenied(*why))
             })
         });
-        let met_another = self.met_another_failure();
-        if upload_failure(ended).is_some() && (reported || !met_another) {
-            self.report.reach.bump("http_fault.denial_carried.judged");
-        }
-        match carried_end(ended, reported, met_another) {
+        let others = self.other_failures();
+        let polled = upload_failure(ended).is_some();
+        match carried_end(ended, reported, &others) {
             CarriedEnd::Owed => return Ok(()),
-            CarriedEnd::Settled(counter) => self.report.reach.bump(counter),
+            CarriedEnd::Settled(counter) => {
+                if polled {
+                    self.report.reach.bump("http_fault.denial_carried.judged");
+                }
+                self.report.reach.bump(counter);
+            }
             CarriedEnd::Excused => self.report.reach.bump("http_fault.denial_carried.excused"),
             CarriedEnd::Wrong(got) => {
+                if polled {
+                    self.report.reach.bump("http_fault.denial_carried.judged");
+                }
                 return Err(Violation::DenialMisreported {
                     expected: carried,
                     got,
@@ -369,19 +379,45 @@ impl Runner {
         Ok(())
     }
 
-    /// Whether the tick met a failure besides the refusals carried into it: a fault that fired
-    /// (a provider fault, a refused delete, an object-level fault on the replica or staging), or
-    /// a create-only commit the bucket refused.
-    fn met_another_failure(&self) -> bool {
-        let create_only =
-            self.w.remote_recorder.counts().create_only_refused > self.create_only_seen;
-        let faults = self.w.remote_raw.wire().is_some_and(|wire| {
-            let (fired, refused, others) = self.denial_counts(wire);
-            fired.len() > self.denials_seen.0
-                || refused > self.denials_seen.1
-                || others > self.denials_seen.2
-        });
-        create_only || faults
+    /// The failures the tick met besides the refusals carried into it, as what each could make
+    /// the upload step report instead (`OtherFailures`): the provider faults that fired, deletes
+    /// a policy refused, the object-level faults on the replica and on staging, and create-only
+    /// commits the bucket refused.
+    fn other_failures(&self) -> OtherFailures {
+        let mut others = OtherFailures {
+            create_only: self.w.remote_recorder.counts().create_only_refused
+                > self.create_only_seen,
+            ..OtherFailures::default()
+        };
+        if let Some(wire) = self.w.remote_raw.wire() {
+            for fault in wire.fired().get(self.denials_seen.0..).unwrap_or_default() {
+                match crate::remote::denial_of(fault) {
+                    Some(why) => others.persistent.push(DegradedCause::StoreDenied(why)),
+                    // Every other provider fault the simulator draws is a throttle, a server
+                    // error, a timeout, a reset, a cut body, a wrong ETag or a body the store
+                    // refused against its checksum: each a retry (UP-5, UP-8).
+                    None => others.transient = true,
+                }
+            }
+        }
+        if self.w.remote_raw.refused_deletes() > self.denials_seen.1 {
+            others
+                .persistent
+                .push(DegradedCause::StoreDenied(Denied::Permission));
+        }
+        let [remote_seen, staging_seen] = &self.fault_hits_seen;
+        for shape in new_hits(remote_seen, &self.w.remote_faults.hits()) {
+            others.add_remote(&shape);
+        }
+        // Every staging failure is a retry: the engine reads any error of the staging store as
+        // a local one (`LocalIo`, `LocalDiskFull`, `StagedLost`, `LocalFsyncFailed`).
+        if new_hits(staging_seen, &self.w.staging_faults.hits())
+            .next()
+            .is_some()
+        {
+            others.transient = true;
+        }
+        others
     }
 
     /// At the end of a history, after every fault healed and the engine drained, no refusal may
@@ -582,7 +618,7 @@ enum CarriedEnd {
     /// The engine reported one of them, or a crash or a stop overtook them; the counter says
     /// which.
     Settled(&'static str),
-    /// The upload step failed on another cause in a tick that met another failure. The step
+    /// The upload step failed with an answer another failure of the tick explains. The step
     /// reports the first failure it meets and ends the send, which drops the refused part's
     /// answer with it: nothing is owed any more, and a later send of the file meets a lasting
     /// refusal afresh.
@@ -591,9 +627,25 @@ enum CarriedEnd {
     Wrong(String),
 }
 
-/// The upload step's failure a tick ended on, as the refusal judge names it: the upload task
-/// degraded, or retrying.
-fn upload_failure(ended: &TickEnd<Tick>) -> Option<String> {
+/// The upload step's failure a tick ended on: the upload task degraded, or retrying.
+#[derive(Debug, PartialEq, Eq)]
+enum UploadFailure {
+    /// Degraded with this cause.
+    Degraded(DegradedCause),
+    /// Retrying after this fault.
+    Retry(EngineFault),
+}
+
+impl std::fmt::Display for UploadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Degraded(cause) => write!(f, "{cause:?}"),
+            Self::Retry(fault) => write!(f, "a retry of {fault:?}"),
+        }
+    }
+}
+
+fn upload_failure(ended: &TickEnd<Tick>) -> Option<UploadFailure> {
     match ended {
         TickEnd::Done(Tick::Ran {
             event:
@@ -603,7 +655,7 @@ fn upload_failure(ended: &TickEnd<Tick>) -> Option<String> {
                     ..
                 },
             ..
-        }) => Some(format!("{cause:?}")),
+        }) => Some(UploadFailure::Degraded(*cause)),
         TickEnd::Done(Tick::Ran {
             event:
                 Event::Retrying {
@@ -612,24 +664,197 @@ fn upload_failure(ended: &TickEnd<Tick>) -> Option<String> {
                     ..
                 },
             ..
-        }) => Some(format!("a retry of {fault:?}")),
+        }) => Some(UploadFailure::Retry(*fault)),
         TickEnd::Done(_) | TickEnd::Crashed { .. } => None,
     }
 }
 
+/// What the failures a tick met besides the carried refusals could make the upload step report
+/// in their place (docs/decisions/D457.md). The step reports the first failure it meets, so an
+/// answer one of them explains excuses the poll; any other answer is a misreport.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OtherFailures {
+    /// A fault the engine answers with a retry: a throttle, a server error, a timeout or a reset,
+    /// a body refused against its checksum (UP-8), a commit taken at another size, a staging
+    /// failure.
+    transient: bool,
+    /// The bucket refused a create-only commit (UP-18).
+    create_only: bool,
+    /// The persistent causes faults in the tick name: a new refusal (UP-4), a refused or
+    /// corrupt object.
+    persistent: Vec<DegradedCause>,
+}
+
+impl OtherFailures {
+    /// An object-level fault of the replica's store.
+    fn add_remote(&mut self, shape: &crate::store::FaultShape) {
+        use crate::store::FaultShape;
+        match shape {
+            FaultShape::Error(err)
+            | FaultShape::ErrorAfterPublish(err)
+            | FaultShape::Rate { err, .. } => self.add_store_error(err),
+            FaultShape::SizeMismatch
+            | FaultShape::ChecksumMismatch
+            | FaultShape::CorruptPublish
+            | FaultShape::Hang
+            | FaultShape::HangAfterPublish
+            | FaultShape::HangEvery
+            | FaultShape::Scratch(_) => self.transient = true,
+            // A flipped read is retried, or found as a rotten object.
+            FaultShape::FlipByteOnRead { .. } => {
+                self.transient = true;
+                self.persistent.push(DegradedCause::RemoteCorrupt);
+            }
+        }
+    }
+
+    /// A store error, as the response table names it (docs/BEHAVIOR.md: UP-4 for a refusal of
+    /// access, UP-5 and UP-8 for retries, UP-18 for create-only writes, UP-21 for a refused
+    /// object).
+    fn add_store_error(&mut self, err: &StoreError) {
+        match err {
+            StoreError::Transient { .. }
+            | StoreError::Throttled { .. }
+            | StoreError::NotFound { .. }
+            | StoreError::AlreadyExists { .. }
+            | StoreError::ScratchExhausted { .. } => self.transient = true,
+            StoreError::Denied { why, .. } => {
+                self.persistent.push(DegradedCause::StoreDenied(*why));
+            }
+            StoreError::Refused { .. } | StoreError::ObjectTooLarge { .. } => {
+                self.persistent.push(DegradedCause::StoreRefused);
+            }
+            StoreError::CreateOnlyUnsupported { .. } => self.create_only = true,
+            StoreError::Corrupt { cause, .. } => match cause {
+                CorruptCause::CommitSizeMismatch { .. }
+                | CorruptCause::ChecksumMismatch { .. }
+                | CorruptCause::PartCountMismatch { .. } => self.transient = true,
+                CorruptCause::NotARegularFile
+                | CorruptCause::TimestampOutOfRange
+                | CorruptCause::BadCreatedAt => self.persistent.push(DegradedCause::RemoteCorrupt),
+            },
+            StoreError::RootRefused { why } => {
+                self.persistent.push(DegradedCause::RootRefused(*why));
+            }
+        }
+    }
+
+    /// Whether one of these failures explains `failure`: a retry of a transient fault, or a
+    /// stall that retries reached, for a transient; the unsupported-write cause, for a refused
+    /// create-only commit; the persistent cause a fault names. Exhaustive, so a new cause or
+    /// fault is placed here before it builds.
+    fn excuse(&self, failure: &UploadFailure) -> bool {
+        match failure {
+            UploadFailure::Retry(fault) => match fault {
+                EngineFault::StoreTransient
+                | EngineFault::StoreThrottled { .. }
+                | EngineFault::RemoteObjectMissing
+                | EngineFault::UploadAmbiguous
+                | EngineFault::UploadChecksumMismatch
+                | EngineFault::StagedLost
+                | EngineFault::LocalDiskFull
+                | EngineFault::LocalIo
+                | EngineFault::LocalFsyncFailed => self.transient,
+                EngineFault::CreateOnlyUnsupported => self.create_only,
+                EngineFault::StoreDenied(_)
+                | EngineFault::StoreRefused
+                | EngineFault::RemoteCorrupt
+                | EngineFault::RootRefused(_)
+                | EngineFault::RemoteAheadOfLocal
+                | EngineFault::OwnFileReplaced
+                | EngineFault::RemoteRegressed
+                | EngineFault::WalSyncFailed
+                | EngineFault::SqliteBusy
+                | EngineFault::ReadersHeld
+                | EngineFault::WritesHeld
+                | EngineFault::WalMoved
+                | EngineFault::WalIndexInconsistent
+                | EngineFault::WalChangedUnderRead
+                | EngineFault::NothingToSnapshot
+                | EngineFault::ReadTxLost
+                | EngineFault::PageSizeChanged { .. }
+                | EngineFault::WalCorruptBelowCommitted
+                | EngineFault::WalTruncatedBelowCommitted
+                | EngineFault::WalUnlinked
+                | EngineFault::DatabasePageMismatch { .. }
+                | EngineFault::ShutdownDeadline
+                | EngineFault::Bug(_) => false,
+            },
+            UploadFailure::Degraded(cause) => match cause {
+                DegradedCause::ConditionalWritesUnsupported => self.create_only,
+                DegradedCause::Stalled(stall) => {
+                    self.transient
+                        && match stall {
+                            Stall::StoreTransient
+                            | Stall::StoreThrottled
+                            | Stall::RemoteObjectMissing
+                            | Stall::UploadAmbiguous
+                            | Stall::UploadChecksumMismatch
+                            | Stall::StagedLost
+                            | Stall::LocalDiskFull
+                            | Stall::LocalIo
+                            | Stall::LocalFsyncFailed => true,
+                            Stall::SqliteBusy
+                            | Stall::ReadersHeld
+                            | Stall::WalMoved
+                            | Stall::WalIndexInconsistent
+                            | Stall::WalChangedUnderRead
+                            | Stall::NothingToSnapshot
+                            | Stall::ReadTxLost => false,
+                        }
+                }
+                DegradedCause::StoreDenied(_)
+                | DegradedCause::StoreRefused
+                | DegradedCause::RemoteCorrupt
+                | DegradedCause::RootRefused(_) => self.persistent.contains(cause),
+                DegradedCause::OtherWriter
+                | DegradedCause::RemoteRegressed
+                | DegradedCause::WalCorrupt
+                | DegradedCause::WalTruncated
+                | DegradedCause::WalUnlinked
+                | DegradedCause::WalSyncFailed
+                | DegradedCause::PageSizeChanged { .. }
+                | DegradedCause::DatabasePageMismatch { .. }
+                | DegradedCause::PendingCapReached
+                | DegradedCause::ReplicaHole
+                | DegradedCause::Bug => false,
+            },
+        }
+    }
+}
+
+/// The shapes of the object-level faults whose hits grew from `seen` to `now`, once per
+/// shape (two scheduled entries of one shape are summed).
+fn new_hits<'a>(
+    seen: &'a [(lsr_core::StoreOp, crate::store::FaultShape, u32)],
+    now: &'a [(lsr_core::StoreOp, crate::store::FaultShape, u32)],
+) -> impl Iterator<Item = crate::store::FaultShape> + 'a {
+    let total = |list: &[(lsr_core::StoreOp, crate::store::FaultShape, u32)],
+                 op: lsr_core::StoreOp,
+                 shape: &crate::store::FaultShape| {
+        list.iter()
+            .filter(|(at, held, _)| *at == op && held == shape)
+            .map(|(_, _, hits)| u64::from(*hits))
+            .sum::<u64>()
+    };
+    now.iter()
+        .filter(move |(op, shape, _)| total(now, *op, shape) > total(seen, *op, shape))
+        .map(|(_, shape, _)| shape.clone())
+}
+
 /// The verdict on refusals carried into a tick that ended `ended`: `reported` when a task
-/// stands degraded with one of them, `met_another` when the tick met another failure
-/// ([`Runner::met_another_failure`]). An upload step that failed on another cause with nothing
-/// else met answered the refusal wrongly (UP-4: a refusal is reported as the access it names).
-fn carried_end(ended: &TickEnd<Tick>, reported: bool, met_another: bool) -> CarriedEnd {
+/// stands degraded with one of them, `others` the other failures the tick met. An upload step
+/// that failed with an answer none of them explains answered the refusal wrongly (UP-4: a
+/// refusal is reported as the access it names).
+fn carried_end(ended: &TickEnd<Tick>, reported: bool, others: &OtherFailures) -> CarriedEnd {
     if reported {
         return CarriedEnd::Settled("http_fault.denial_reported_later");
     }
-    if let Some(got) = upload_failure(ended) {
-        return if met_another {
+    if let Some(failure) = upload_failure(ended) {
+        return if others.excuse(&failure) {
             CarriedEnd::Excused
         } else {
-            CarriedEnd::Wrong(format!("{got} at the upload's next poll"))
+            CarriedEnd::Wrong(format!("{failure} at the upload's next poll"))
         };
     }
     match ended {
@@ -685,27 +910,103 @@ mod tests {
         })
     }
 
+    fn upload_retry(fault: lsr_core::Fault) -> TickEnd<Tick> {
+        TickEnd::Done(Tick::Ran {
+            event: Event::Retrying {
+                waits: Waits::Task(Task::Upload),
+                fault,
+                until: lsr_ltx::Timestamp::from_unix_millis(1_700_000_057_000),
+            },
+            next: lsr_core::Next::Now,
+        })
+    }
+
     /// The checker can fail: a refusal carried into a tick whose upload step reports another
-    /// cause, with no other failure met, is a misreport; with another failure met it is excused
-    /// and no longer owed; the engine's own report settles it.
+    /// cause is a misreport unless another failure of the tick explains that cause; an excused
+    /// answer is no longer owed; the engine's own report settles it.
     #[test]
     fn a_carried_refusal_answered_with_another_cause_at_the_poll_fails() {
+        let none = OtherFailures::default();
+        let transient = OtherFailures {
+            transient: true,
+            ..OtherFailures::default()
+        };
+        let create_only = OtherFailures {
+            create_only: true,
+            ..OtherFailures::default()
+        };
+        let refused_object = OtherFailures {
+            persistent: vec![DegradedCause::StoreRefused],
+            ..OtherFailures::default()
+        };
         let refused = upload_degraded(DegradedCause::StoreRefused);
+        let wrong = || CarriedEnd::Wrong("StoreRefused at the upload's next poll".to_owned());
+        assert_eq!(carried_end(&refused, false, &none), wrong());
+        // A transient fault in the tick explains no persistent cause.
+        assert_eq!(carried_end(&refused, false, &transient), wrong());
+        assert_eq!(carried_end(&refused, false, &create_only), wrong());
+        // A refused object in the tick explains the refused-object cause.
         assert_eq!(
-            carried_end(&refused, false, false),
-            CarriedEnd::Wrong("StoreRefused at the upload's next poll".to_owned())
+            carried_end(&refused, false, &refused_object),
+            CarriedEnd::Excused
         );
-        assert_eq!(carried_end(&refused, false, true), CarriedEnd::Excused);
+        let retry = upload_retry(lsr_core::Fault::StoreTransient);
+        assert_eq!(carried_end(&retry, false, &transient), CarriedEnd::Excused);
+        assert!(matches!(
+            carried_end(&retry, false, &create_only),
+            CarriedEnd::Wrong(_)
+        ));
+        let stalled = upload_degraded(DegradedCause::Stalled(lsr_core::Stall::StoreThrottled));
+        assert_eq!(
+            carried_end(&stalled, false, &transient),
+            CarriedEnd::Excused
+        );
+        assert!(matches!(
+            carried_end(&stalled, false, &none),
+            CarriedEnd::Wrong(_)
+        ));
+        let unsupported = upload_degraded(DegradedCause::ConditionalWritesUnsupported);
+        assert_eq!(
+            carried_end(&unsupported, false, &create_only),
+            CarriedEnd::Excused
+        );
+        assert!(matches!(
+            carried_end(&unsupported, false, &transient),
+            CarriedEnd::Wrong(_)
+        ));
+        let unsupported_retry = upload_retry(lsr_core::Fault::CreateOnlyUnsupported);
+        assert_eq!(
+            carried_end(&unsupported_retry, false, &create_only),
+            CarriedEnd::Excused
+        );
+        assert!(matches!(
+            carried_end(&unsupported_retry, false, &transient),
+            CarriedEnd::Wrong(_)
+        ));
+        // A new refusal in the tick explains the access it names, and only that one.
+        let new_refusal = OtherFailures {
+            persistent: vec![DegradedCause::StoreDenied(Denied::Credentials)],
+            ..OtherFailures::default()
+        };
+        let credentials = upload_degraded(DegradedCause::StoreDenied(Denied::Credentials));
+        assert_eq!(
+            carried_end(&credentials, false, &new_refusal),
+            CarriedEnd::Excused
+        );
+        assert!(matches!(
+            carried_end(&credentials, false, &transient),
+            CarriedEnd::Wrong(_)
+        ));
         let right = upload_degraded(DegradedCause::StoreDenied(Denied::Permission));
         assert_eq!(
-            carried_end(&right, true, false),
+            carried_end(&right, true, &none),
             CarriedEnd::Settled("http_fault.denial_reported_later")
         );
         let idle = TickEnd::Done(Tick::Ran {
             event: Event::Idle,
             next: lsr_core::Next::Now,
         });
-        assert_eq!(carried_end(&idle, false, false), CarriedEnd::Owed);
+        assert_eq!(carried_end(&idle, false, &transient), CarriedEnd::Owed);
     }
 
     /// A store without conditional writes stands degraded for the whole process; a refused
