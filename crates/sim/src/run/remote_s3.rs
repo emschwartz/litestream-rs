@@ -336,7 +336,7 @@ impl Runner {
                 } else {
                     "http_fault.denial_in_flight.other_step"
                 });
-            self.denial_in_flight.extend(owed.kinds.iter().copied());
+            self.denial_in_flight.extend(owed.refused_parts);
             return Ok(());
         }
         // The engine ends a send in flight whenever the file it plans next is another (`take_for`
@@ -383,45 +383,63 @@ impl Runner {
 
     /// A part's refusal carried from an earlier tick ends when the engine reports it, when a stop
     /// or a crash overtakes it (the stop is the report, and the next upload meets the refusal
-    /// afresh), and is wrong when the engine publishes a file instead: the refused part belongs
-    /// to the upload that file would have completed.
+    /// afresh), or when the maintenance job it belonged to aborts its upload; it is wrong when
+    /// the engine publishes its file over it, or when the upload step answers a level-0 part with
+    /// another failure. Each carried part is judged against its own file ([`CarriedPart`]), so a
+    /// snapshot's refused part is never judged at the level-0 upload (docs/decisions/D464.md).
     ///
     /// # Errors
     /// [`Violation::DenialMisreported`].
     fn judge_carried_denial(&mut self, ended: &TickEnd<Tick>) -> Result<(), Violation> {
-        let Some(&carried) = self.denial_in_flight.first() else {
+        if self.denial_in_flight.is_empty() {
             return Ok(());
-        };
+        }
         // Refusals carried from several ticks: the engine reports one, as it does for a batch.
         let reported = Task::ALL.iter().any(|task| {
             self.actor.degraded(*task).is_some_and(|degraded| {
                 self.denial_in_flight
                     .iter()
-                    .any(|why| degraded.cause == DegradedCause::StoreDenied(*why))
+                    .any(|part| degraded.cause == DegradedCause::StoreDenied(part.why))
             })
         });
         let others = self.other_failures();
-        let polled = upload_failure(ended).is_some();
-        match carried_end(ended, reported, &others) {
-            CarriedEnd::Owed => return Ok(()),
-            CarriedEnd::Settled(counter) => {
-                if polled {
-                    self.report.reach.bump("http_fault.denial_carried.judged");
+        // A job that ends before its step met a part's answer aborts the part's upload: a drain,
+        // which runs no maintenance (`end_sliced` in `crates/core/src/actor.rs`), a failure of
+        // the job on something else, or a replan. The S3 store sends no abort for an upload whose
+        // failure the engine already collected, so an abort is never a refusal met and dropped.
+        let aborted: Vec<String> = match self.w.remote_raw.wire() {
+            Some(wire) => wire
+                .requests_from(self.requests_seen)
+                .into_iter()
+                .filter(|request| request.shape == Some(Shape::Abort))
+                .map(|request| request.path)
+                .collect(),
+            None => Vec::new(),
+        };
+        let polled = upload_failure(ended).is_some()
+            && self
+                .denial_in_flight
+                .iter()
+                .any(|part| part.owner() == Task::Upload);
+        if polled {
+            self.report.reach.bump("http_fault.denial_carried.judged");
+        }
+        let mut owed = Vec::new();
+        for part in std::mem::take(&mut self.denial_in_flight) {
+            let ended_job = aborted.contains(&part.path);
+            match carried_end(ended, &part, reported, ended_job, &others) {
+                CarriedEnd::Owed => owed.push(part),
+                CarriedEnd::Settled(counter) => self.report.reach.bump(counter),
+                CarriedEnd::Excused => self.report.reach.bump("http_fault.denial_carried.excused"),
+                CarriedEnd::Wrong(got) => {
+                    return Err(Violation::DenialMisreported {
+                        expected: part.why,
+                        got,
+                    });
                 }
-                self.report.reach.bump(counter);
-            }
-            CarriedEnd::Excused => self.report.reach.bump("http_fault.denial_carried.excused"),
-            CarriedEnd::Wrong(got) => {
-                if polled {
-                    self.report.reach.bump("http_fault.denial_carried.judged");
-                }
-                return Err(Violation::DenialMisreported {
-                    expected: carried,
-                    got,
-                });
             }
         }
-        self.denial_in_flight.clear();
+        self.denial_in_flight = owed;
         Ok(())
     }
 
@@ -474,8 +492,8 @@ impl Runner {
     /// [`Violation::DenialMisreported`].
     pub(super) fn denial_unresolved(&self) -> Result<(), Violation> {
         match self.denial_in_flight.first() {
-            Some(&expected) => Err(Violation::DenialMisreported {
-                expected,
+            Some(part) => Err(Violation::DenialMisreported {
+                expected: part.why,
                 got: "nothing: a refused part was never reported, overtaken or published over"
                     .to_owned(),
             }),
@@ -488,6 +506,8 @@ impl Runner {
         let wire = self.w.remote_raw.wire()?;
         let (fired_now, refused, others) = self.denial_counts(wire);
         let new = fired_now.get(self.denials_seen.0..).unwrap_or_default();
+        let fired_paths = wire.fired_paths();
+        let new_paths = fired_paths.get(self.denials_seen.0..).unwrap_or_default();
         let deletes_refused = refused > self.denials_seen.1;
         // The start-up sweep of open uploads is the only sender of ListMultipartUploads, and of
         // the aborts in the boot's phase: a permission refusal of either is D206's skip. Any
@@ -508,6 +528,19 @@ impl Runner {
         let denials: Vec<&Fault> = new
             .iter()
             .filter(|fault| !sweep(fault) && crate::remote::denial_of(fault).is_some())
+            .collect();
+        // Each refused part with the file its upload was writing: the transport logs the path of
+        // the request each fault met.
+        let refused_parts: Vec<CarriedPart> = new
+            .iter()
+            .zip(new_paths)
+            .filter(|(fault, _)| fault.on() == Shape::UploadPart)
+            .filter_map(|(fault, path)| {
+                crate::remote::denial_of(fault).map(|why| CarriedPart {
+                    why,
+                    path: path.clone(),
+                })
+            })
             .collect();
         let mut kinds: Vec<Denied> = denials
             .iter()
@@ -542,7 +575,9 @@ impl Runner {
             .filter(|request| request.shape == Some(Shape::UploadPart))
             .map(|request| request.path.clone())
             .collect();
+        // A refused delete has no part to wait for: its tick owes the report.
         let parts_only = !denials.is_empty()
+            && !deletes_refused
             && denials.iter().all(|fault| {
                 matches!(
                     fault,
@@ -556,6 +591,7 @@ impl Runner {
             first: kinds.first().copied(),
             parts_only,
             part_paths,
+            refused_parts,
             sweep: swept,
             kinds,
             may_drop,
@@ -662,8 +698,8 @@ fn level_zero(path: &str) -> bool {
 enum CarriedEnd {
     /// Nothing answered them: they stay owed.
     Owed,
-    /// The engine reported one of them, or a crash or a stop overtook them; the counter says
-    /// which.
+    /// The engine reported one of them, a crash or a stop overtook them, or the maintenance job
+    /// the part belonged to aborted its upload; the counter says which.
     Settled(&'static str),
     /// The upload step failed with an answer another failure of the tick explains. The step
     /// reports the first failure it meets and ends the send, which drops the refused part's
@@ -890,30 +926,66 @@ fn new_hits<'a>(
         .map(|(_, shape, _)| shape.clone())
 }
 
-/// The verdict on refusals carried into a tick that ended `ended`: `reported` when a task
-/// stands degraded with one of them, `others` the other failures the tick met. An upload step
-/// that failed with an answer none of them explains answered the refusal wrongly (UP-4: a
-/// refusal is reported as the access it names).
-fn carried_end(ended: &TickEnd<Tick>, reported: bool, others: &OtherFailures) -> CarriedEnd {
+/// The verdict on one refused part carried into a tick that ended `ended`: `reported` when a
+/// task stands degraded with one of the carried refusals, `aborted` when the tick aborted the
+/// part's own upload, `others` the other failures the tick met. An upload step that failed with
+/// an answer none of them explains answered a level-0 part's refusal wrongly (UP-4: a refusal
+/// is reported as the access it names); it says nothing of a maintenance job's part.
+fn carried_end(
+    ended: &TickEnd<Tick>,
+    part: &CarriedPart,
+    reported: bool,
+    aborted: bool,
+    others: &OtherFailures,
+) -> CarriedEnd {
     if reported {
         return CarriedEnd::Settled("http_fault.denial_reported_later");
     }
-    if let Some(failure) = upload_failure(ended) {
-        return if others.excuse(&failure) {
-            CarriedEnd::Excused
-        } else {
-            CarriedEnd::Wrong(format!("{failure} at the upload's next poll"))
-        };
+    match part.owner() {
+        Task::Upload => {
+            if let Some(failure) = upload_failure(ended) {
+                return if others.excuse(&failure) {
+                    CarriedEnd::Excused
+                } else {
+                    CarriedEnd::Wrong(format!("{failure} at the upload's next poll"))
+                };
+            }
+        }
+        // A job that ended before its step met the part's answer (a drain, a failure on
+        // something else, a replan) aborted the part's upload: the next job meets a lasting
+        // refusal afresh, as after a restart.
+        Task::Maintenance if aborted => {
+            return CarriedEnd::Settled("http_fault.denial_carried.job_ended");
+        }
+        Task::Maintenance | Task::Sync | Task::Checkpoint | Task::Prune => {}
     }
     match ended {
         TickEnd::Crashed { .. } => CarriedEnd::Settled("http_fault.denial_overtaken"),
         _ if stops_for_an_operator(ended) => CarriedEnd::Settled("http_fault.denial_overtaken"),
-        TickEnd::Done(Tick::Ran {
-            event: Event::Uploaded(lsr_core::Did::Put(_)),
-            ..
-        }) => CarriedEnd::Wrong("a file published over the refused part".to_owned()),
+        TickEnd::Done(Tick::Ran { event, .. }) if published_over(event, part) => {
+            CarriedEnd::Wrong("a file published over the refused part".to_owned())
+        }
         TickEnd::Done(_) => CarriedEnd::Owed,
     }
+}
+
+/// Whether `event` publishes over a refused part: for a level-0 part, any level-0 upload (the
+/// upload task sends one file at a time and polls that send before it plans another, so a file
+/// published while the part is carried completed the refused send or dropped it unpolled); for
+/// a maintenance job's part, that job's own output, by its key.
+fn published_over(event: &Event, part: &CarriedPart) -> bool {
+    if let Event::Uploaded(lsr_core::Did::Put(_)) = event {
+        return part.owner() == Task::Upload;
+    }
+    if let Event::Maintained {
+        event:
+            lsr_core::MaintainedEvent::Compacted(info) | lsr_core::MaintainedEvent::Snapshot(info),
+        ..
+    } = event
+    {
+        return part.owner() == Task::Maintenance && part.path.ends_with(&info.key.to_string());
+    }
+    false
 }
 
 /// Whether a tick ended in a stop that tells an operator what to fix: the stop is itself the
@@ -939,6 +1011,28 @@ struct Owed {
     parts_only: bool,
     /// The paths of the part requests the tick sent: which uploads they belonged to.
     part_paths: Vec<String>,
+    /// The refused part requests, each with the file it belonged to.
+    refused_parts: Vec<CarriedPart>,
+}
+
+/// A part refusal carried to a later tick: what it refused, and the request path of the file
+/// its upload was writing, which says whose step polls it: the upload task's for a level-0
+/// file, a maintenance job's for any other (docs/decisions/D464.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CarriedPart {
+    why: Denied,
+    path: String,
+}
+
+impl CarriedPart {
+    /// The task whose step polls this part's upload.
+    fn owner(&self) -> Task {
+        if level_zero(&self.path) {
+            Task::Upload
+        } else {
+            Task::Maintenance
+        }
+    }
 }
 
 #[cfg(test)]
@@ -969,11 +1063,104 @@ mod tests {
         })
     }
 
+    fn part(path: &str) -> CarriedPart {
+        CarriedPart {
+            why: Denied::Permission,
+            path: path.to_owned(),
+        }
+    }
+
+    fn ran(event: Event) -> TickEnd<Tick> {
+        TickEnd::Done(Tick::Ran {
+            event,
+            next: lsr_core::Next::Now,
+        })
+    }
+
+    /// A refused part of a maintenance job (here a snapshot's, level 9) is judged against that
+    /// job only: the level-0 upload's poll and publish say nothing of it, the job's own output
+    /// published over it fails, and the job's abort of its upload ends it (#691).
+    #[test]
+    fn a_carried_snapshot_part_is_judged_against_its_own_job() {
+        let snapshot = "/sim/db/0009/0000000000000001-0000000000000003.ltx";
+        let job_part = part(snapshot);
+        let none = OtherFailures::default();
+        let info = |level: u8, min: u64, max: u64| {
+            let range = lsr_ltx::Txid::new(min)
+                .zip(lsr_ltx::Txid::new(max))
+                .and_then(|(min, max)| lsr_ltx::TxidRange::new(min, max))
+                .expect("a range");
+            lsr_core::FileInfo {
+                key: lsr_core::FileKey::new(lsr_core::Level::new(level).expect("a level"), range),
+                size: 164,
+                listed: lsr_core::ListedTime::LastModified(lsr_ltx::Timestamp::from_unix_millis(0)),
+            }
+        };
+        let level_zero = ran(Event::Uploaded(lsr_core::Did::Put(info(0, 4, 4))));
+        assert_eq!(
+            carried_end(&level_zero, &job_part, false, false, &none),
+            CarriedEnd::Owed
+        );
+        let upload_refused = upload_degraded(DegradedCause::StoreRefused);
+        assert_eq!(
+            carried_end(&upload_refused, &job_part, false, false, &none),
+            CarriedEnd::Owed
+        );
+        let snapshot_put = ran(Event::Maintained {
+            event: lsr_core::MaintainedEvent::Snapshot(info(9, 1, 3)),
+            created_at_read: 0,
+        });
+        assert!(matches!(
+            carried_end(&snapshot_put, &job_part, false, false, &none),
+            CarriedEnd::Wrong(_)
+        ));
+        let other_snapshot = ran(Event::Maintained {
+            event: lsr_core::MaintainedEvent::Snapshot(info(9, 1, 9)),
+            created_at_read: 0,
+        });
+        assert_eq!(
+            carried_end(&other_snapshot, &job_part, false, false, &none),
+            CarriedEnd::Owed
+        );
+        let at = lsr_ltx::Timestamp::from_unix_millis(1_700_000_057_000);
+        let job_refused = ran(Event::Degraded {
+            task: Task::Maintenance,
+            cause: DegradedCause::StoreRefused,
+            since: at,
+            until: at,
+        });
+        // The job failed on something else first: the part stays owed until the job's abort.
+        assert_eq!(
+            carried_end(&job_refused, &job_part, false, false, &none),
+            CarriedEnd::Owed
+        );
+        assert_eq!(
+            carried_end(&job_refused, &job_part, false, true, &none),
+            CarriedEnd::Settled("http_fault.denial_carried.job_ended")
+        );
+        let idle = ran(Event::Idle);
+        assert_eq!(
+            carried_end(&idle, &job_part, false, true, &none),
+            CarriedEnd::Settled("http_fault.denial_carried.job_ended")
+        );
+        // An abort ends no level-0 part: the upload step polls its send before another.
+        let upload_part = part("/sim/db/0000/0000000000000004-0000000000000004.ltx");
+        assert_eq!(
+            carried_end(&idle, &upload_part, false, true, &none),
+            CarriedEnd::Owed
+        );
+        assert!(matches!(
+            carried_end(&level_zero, &upload_part, false, false, &none),
+            CarriedEnd::Wrong(_)
+        ));
+    }
+
     /// The checker can fail: a refusal carried into a tick whose upload step reports another
     /// cause is a misreport unless another failure of the tick explains that cause; an excused
     /// answer is no longer owed; the engine's own report settles it.
     #[test]
     fn a_carried_refusal_answered_with_another_cause_at_the_poll_fails() {
+        let upload_part = part("/sim/db/0000/0000000000000004-0000000000000004.ltx");
         let none = OtherFailures::default();
         let transient = OtherFailures {
             transient: true,
@@ -989,46 +1176,58 @@ mod tests {
         };
         let refused = upload_degraded(DegradedCause::StoreRefused);
         let wrong = || CarriedEnd::Wrong("StoreRefused at the upload's next poll".to_owned());
-        assert_eq!(carried_end(&refused, false, &none), wrong());
+        assert_eq!(
+            carried_end(&refused, &upload_part, false, false, &none),
+            wrong()
+        );
         // A transient fault in the tick explains no persistent cause.
-        assert_eq!(carried_end(&refused, false, &transient), wrong());
-        assert_eq!(carried_end(&refused, false, &create_only), wrong());
+        assert_eq!(
+            carried_end(&refused, &upload_part, false, false, &transient),
+            wrong()
+        );
+        assert_eq!(
+            carried_end(&refused, &upload_part, false, false, &create_only),
+            wrong()
+        );
         // A refused object in the tick explains the refused-object cause.
         assert_eq!(
-            carried_end(&refused, false, &refused_object),
+            carried_end(&refused, &upload_part, false, false, &refused_object),
             CarriedEnd::Excused
         );
         let retry = upload_retry(lsr_core::Fault::StoreTransient);
-        assert_eq!(carried_end(&retry, false, &transient), CarriedEnd::Excused);
+        assert_eq!(
+            carried_end(&retry, &upload_part, false, false, &transient),
+            CarriedEnd::Excused
+        );
         assert!(matches!(
-            carried_end(&retry, false, &create_only),
+            carried_end(&retry, &upload_part, false, false, &create_only),
             CarriedEnd::Wrong(_)
         ));
         let stalled = upload_degraded(DegradedCause::Stalled(lsr_core::Stall::StoreThrottled));
         assert_eq!(
-            carried_end(&stalled, false, &transient),
+            carried_end(&stalled, &upload_part, false, false, &transient),
             CarriedEnd::Excused
         );
         assert!(matches!(
-            carried_end(&stalled, false, &none),
+            carried_end(&stalled, &upload_part, false, false, &none),
             CarriedEnd::Wrong(_)
         ));
         let unsupported = upload_degraded(DegradedCause::ConditionalWritesUnsupported);
         assert_eq!(
-            carried_end(&unsupported, false, &create_only),
+            carried_end(&unsupported, &upload_part, false, false, &create_only),
             CarriedEnd::Excused
         );
         assert!(matches!(
-            carried_end(&unsupported, false, &transient),
+            carried_end(&unsupported, &upload_part, false, false, &transient),
             CarriedEnd::Wrong(_)
         ));
         let unsupported_retry = upload_retry(lsr_core::Fault::CreateOnlyUnsupported);
         assert_eq!(
-            carried_end(&unsupported_retry, false, &create_only),
+            carried_end(&unsupported_retry, &upload_part, false, false, &create_only),
             CarriedEnd::Excused
         );
         assert!(matches!(
-            carried_end(&unsupported_retry, false, &transient),
+            carried_end(&unsupported_retry, &upload_part, false, false, &transient),
             CarriedEnd::Wrong(_)
         ));
         // A new refusal in the tick explains the access it names, and only that one.
@@ -1038,23 +1237,26 @@ mod tests {
         };
         let credentials = upload_degraded(DegradedCause::StoreDenied(Denied::Credentials));
         assert_eq!(
-            carried_end(&credentials, false, &new_refusal),
+            carried_end(&credentials, &upload_part, false, false, &new_refusal),
             CarriedEnd::Excused
         );
         assert!(matches!(
-            carried_end(&credentials, false, &transient),
+            carried_end(&credentials, &upload_part, false, false, &transient),
             CarriedEnd::Wrong(_)
         ));
         let right = upload_degraded(DegradedCause::StoreDenied(Denied::Permission));
         assert_eq!(
-            carried_end(&right, true, &none),
+            carried_end(&right, &upload_part, true, false, &none),
             CarriedEnd::Settled("http_fault.denial_reported_later")
         );
         let idle = TickEnd::Done(Tick::Ran {
             event: Event::Idle,
             next: lsr_core::Next::Now,
         });
-        assert_eq!(carried_end(&idle, false, &transient), CarriedEnd::Owed);
+        assert_eq!(
+            carried_end(&idle, &upload_part, false, false, &transient),
+            CarriedEnd::Owed
+        );
     }
 
     /// A store without conditional writes stands degraded for the whole process; a refused

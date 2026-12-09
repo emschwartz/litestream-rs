@@ -8,8 +8,25 @@ pub(super) const QUARTER_MIB: u64 = 256 * 1024;
 /// One step that may read `budget` bytes; also the bytes of the budget it left.
 pub(super) fn step<L: ObjectStore, S: ObjectStore>(
     state: UploadState,
-    (staging, remote): (&L, &S),
+    stores: (&L, &S),
     witnesses: &Witnesses,
+    in_flight: &mut InFlight,
+    budget: u64,
+) -> (Result<Option<Uploaded>, UploadFailed>, u64) {
+    step_as(
+        state,
+        stores,
+        (witnesses, WriteMode::New),
+        in_flight,
+        budget,
+    )
+}
+
+/// [`step`] under the guard `mode`.
+fn step_as<L: ObjectStore, S: ObjectStore>(
+    state: UploadState,
+    (staging, remote): (&L, &S),
+    (witnesses, mode): (&Witnesses, WriteMode),
     in_flight: &mut InFlight,
     budget: u64,
 ) -> (Result<Option<Uploaded>, UploadFailed>, u64) {
@@ -18,7 +35,7 @@ pub(super) fn step<L: ObjectStore, S: ObjectStore>(
         &mut ReplicaReach::at(state),
         (&Staging(staging), &Replica(remote)),
         Some(txid(2)),
-        (witnesses, WriteMode::New, OtherWriter::Stop),
+        (witnesses, mode, OtherWriter::Stop),
         (in_flight, &mut left),
     ));
     (stepped, left)
@@ -391,6 +408,34 @@ fn a_torn_object_under_the_key_is_replaced_a_slice_a_step() {
     assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
     assert_eq!(restarts, 1, "the refusal started the file again, once");
     assert_eq!(remote.log().modes, [WriteMode::New, WriteMode::Replace]);
+    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+}
+
+/// A send begun create-only before the store said it cannot make create-only writes (a merge's
+/// output refused meanwhile) sends no more of it: the store would refuse it once whole. The
+/// next step, under the replace guard, sends the file again from its first byte.
+#[test]
+fn a_create_only_send_begun_before_the_refusal_is_sent_again_by_replacing() {
+    let (staging, witnesses, bytes) = staged_big();
+    let remote = Probe::default();
+    let stores = (&staging, &remote);
+    let state = UploadState::At(None);
+    let mut in_flight = InFlight::default();
+    let (sent, _) = step(state, stores, &witnesses, &mut in_flight, QUARTER_MIB);
+    assert_eq!(sent, Ok(None));
+    assert!(in_flight.sent().is_some_and(|sent| sent > 0));
+    remote.inner.refuse_create_only();
+    let put = loop {
+        let with = (&witnesses, WriteMode::Replace);
+        match step_as(state, stores, with, &mut in_flight, QUARTER_MIB).0 {
+            Ok(Some(uploaded)) => break uploaded,
+            Ok(None) => {}
+            Err(failed) => panic!("{failed:?}"),
+        }
+    };
+    assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
+    assert_eq!(remote.log().modes, [WriteMode::New, WriteMode::Replace]);
+    assert_eq!(remote.log().aborts, 1, "the create-only send is aborted");
     assert_eq!(read_all(&remote.inner, &key(1)), bytes);
 }
 

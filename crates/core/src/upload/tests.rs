@@ -2007,7 +2007,7 @@ fn a_foreign_file_at_a_staged_bridge_second_id_is_another_writer() {
 /// The staged bridge's header does not read (truncated by a crash or damage) while another
 /// writer's file stands at its second id. There is no checksum to compare, as when the staging
 /// directory is gone, so the file is judged as before the comparison existed and the boot's own
-/// read of the damaged newest staged file decides (`docs/decisions/D478.md`). Failing the listing
+/// read of the damaged newest staged file decides (`docs/decisions/D497.md`). Failing the listing
 /// instead would fail every boot before it reached that read, and the engine would retry forever.
 #[test]
 fn a_staged_bridge_whose_header_does_not_read_is_not_compared() {

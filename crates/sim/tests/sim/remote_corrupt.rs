@@ -163,7 +163,7 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
 /// above them, and its first snapshot refused the merge of both writers' files
 /// (`docs/decisions/D439.md`). Now the listing that would confirm `7-7` finds no chain checksum in
 /// it where the staged bridge records one, and the engine stops for another writer before it puts
-/// anything above it (`docs/decisions/D478.md`, fresh seed 0x44d0aa1f00bb92b2).
+/// anything above it (`docs/decisions/D497.md`, fresh seed 0x44d0aa1f00bb92b2).
 fn d439_ops() -> Vec<Op> {
     vec![
         Op::Vacuum { page_size: None },
@@ -266,7 +266,7 @@ fn assert_stopped_before_any_merge(report: &lsr_sim::run::RunReport) {
 /// of 8 pages, page 5 alone, over the state it staged; the first snapshot found page 8 in `1-2`
 /// surviving the shrink in the other writer's `4-4` and named `1-2`, the engine's own (fresh seed
 /// 0x46965a02acf1824c, shrunk; `docs/decisions/D459.md`). Under the default responses the engine
-/// now stops for another writer at the listing that would confirm `5-5` (`docs/decisions/D478.md`);
+/// now stops for another writer at the listing that would confirm `5-5` (`docs/decisions/D497.md`);
 /// a configuration that continues past another writer still builds the chain. The ops, with the
 /// database shrunk before the other writer's files (`shrink`) or left at its size.
 fn mixed_chain(shrink: bool) -> Vec<Op> {
@@ -367,7 +367,7 @@ fn a_mixed_chain_with_no_shrink_excuses_no_refusal() {
         &Opts {
             permanent: Vec::new(),
             // The default responses stop at the listing that would confirm the other writer's
-            // file inside the engine's bridge (`docs/decisions/D478.md`); this configuration builds
+            // file inside the engine's bridge (`docs/decisions/D497.md`); this configuration builds
             // the chain the merges are judged on.
             responses: interleave(),
             ..mixed_chain_opts()
@@ -447,7 +447,7 @@ fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
 /// (`docs/decisions/D459.md`). Since the default responses stop at the other writer's file inside
 /// the engine's bridge, it runs under the responses that continue past another writer, where no
 /// seed of these operations reaches the older-copy merge: the plant is retired and this stays a
-/// regression run (`docs/decisions/D478.md`).
+/// regression run (`docs/decisions/D497.md`).
 #[test]
 fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
     let mut ops = mixed_chain(true);
@@ -586,6 +586,86 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
     assert!(behind > 0, "no drain waited behind the short file");
 }
 
+/// The engine's own snapshot at the replica's next id is on its way when another writer puts
+/// a file at that id and merges it into a level-1 file. The engine's upload then goes over the
+/// other writer's file (the store has no conditional writes) and the store keeps it short. A
+/// drain runs out of time, and every boot after it finds the newest level-0 file torn under a
+/// level-1 file that holds it, so it reports `RemoteCorrupt` and never writes its staged copy
+/// there (docs/decisions/D063.md). The drain asked again ends at that report, and the staged
+/// files stay (docs/decisions/D477.md).
+#[test]
+fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
+    let ops = [
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 85,
+        },
+        Op::Hold {
+            hold: Hold::SlowStaging(470),
+            ticks: 3,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Rate {
+                per_mille: 54,
+                err: StoreError::Denied {
+                    op: StoreOp::Upload,
+                    why: lsr_core::Denied::Credentials,
+                },
+            },
+        },
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 42,
+        },
+        Op::Shutdown,
+        Op::Shutdown,
+        Op::Hold {
+            hold: Hold::SlowStaging(900),
+            ticks: 8,
+        },
+        Op::Shutdown,
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 19,
+        },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::RegrowSameSalts(3_337_186_835_801_210_476)),
+            ticks: 34,
+        },
+        Op::Hold {
+            hold: Hold::SecondWriter,
+            ticks: 9,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        overlap: true,
+        error_domain: true,
+        no_create_only: true,
+        after_restart: AfterRestart::Retry,
+        slice_bytes: std::num::NonZeroU64::new(256),
+        record: true,
+        ..Opts::default()
+    };
+    // The history the simulator shrank to; the seed draws the other writer's turns.
+    let report = run_ops(Seed::new(0x4be5_a72a_e123_4076), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        report.reach.get("drain.damaged_tip_held_above") > 0,
+        "no drain waited behind the short file a level-1 file holds"
+    );
+    assert!(!report.remote_damaged.is_empty(), "no damage on record");
+}
+
 /// The same short file with its local copy still there is sent again, and the drain ends with
 /// everything on the replica: an upload that stays degraded then is stuck.
 #[test]
@@ -603,6 +683,11 @@ fn a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain() {
         };
         short += u32::from(!report.remote_damaged.is_empty());
         assert_eq!(report.reach.get("drain.damaged_tip"), 0, "seed {seed}");
+        assert_eq!(
+            report.reach.get("drain.damaged_tip_held_above"),
+            0,
+            "seed {seed}"
+        );
     }
     assert!(short > 0, "the store left no short object in any run");
 }

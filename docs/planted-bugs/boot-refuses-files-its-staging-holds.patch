@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index a2729ef33..37b6fd79d 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -4034,7 +4034,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
+         verdict,
+         Some(Recovered::Continue(_) | Recovered::WalRestarted(_))
+     );
+-    let unvouched = confirmed.filter(|tip| !vouched && gate.above(*tip));
++    let unvouched = confirmed.filter(|_| !vouched);
+     // A WAL that vouches for the replica's newest file makes it this engine's to build on, but
+     // staging behind it cannot show that nothing was sent past it. In the file's own WAL
+     // generation the engine continues from it, and its next file is a bridge of the changes

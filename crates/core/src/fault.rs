@@ -92,7 +92,7 @@ pub enum Fault {
     RemoteAheadOfLocal,
     /// The replica's newest file is a single-id file at the second id of a bridge this engine
     /// staged and has not sent, and it does not claim the WAL chain checksum the bridge records
-    /// there: another writer's (`docs/decisions/D478.md`).
+    /// there: another writer's (`docs/decisions/D497.md`).
     BridgeIdTaken,
     /// A level 0 to 8 file this process put is listed at another length: another writer put
     /// over it. Go's uploads replace whatever the key holds, so one transaction then has two

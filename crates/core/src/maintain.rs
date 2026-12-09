@@ -117,7 +117,7 @@ use crate::fault::role::Role;
 use crate::inventory::{Inventory, is_snapshot_start};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::plan::PlanOutcome;
-use crate::publish::Handoff;
+use crate::publish::{Handoff, Parts};
 use crate::store::{CorruptCause, ObjectStore, ReadLen, StoreError, WriteMode};
 use crate::witness::Sent;
 use retain::{Retention, retention};
@@ -1076,7 +1076,7 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
     // A patient slice with no limit on its bytes ends the merge, unless it found a staged copy
     // gone or unreadable and began again from the replica's copies, which happens once at most.
     for _ in 0..2 {
-        merging = match merging.slice((local, replica), u64::MAX, true).await {
+        merging = match merging.slice((local, replica), u64::MAX, true, mode).await {
             Ok(merging) => merging,
             Err(outcome) => return outcome,
         };
@@ -1124,7 +1124,6 @@ pub(crate) struct Merging {
     staged: bool,
     inputs: CompactionInputs,
     level: Level,
-    mode: WriteMode,
 }
 
 impl Merging {
@@ -1158,7 +1157,6 @@ impl Merging {
                 staged,
                 inputs: inputs.clone(),
                 level,
-                mode,
             }),
             Err(err) => Err(judge(Err(err), output, replica).await),
         }
@@ -1166,7 +1164,9 @@ impl Merging {
 
     /// The next slice ([`Compacting::slice`]): the merge to go on with, or how it ended. Staged
     /// inputs that turn out missing or unreadable start it again from the replica's copies, from
-    /// its first page.
+    /// its first page. An output not begun yet is written under `mode`, the engine's guard
+    /// now: a store can say it cannot make create-only writes after the merge was planned
+    /// ([`Compacting::unbegun_writes_as`]).
     ///
     /// # Errors
     /// How the merge ended.
@@ -1175,14 +1175,57 @@ impl Merging {
         (local, replica): (&L, &R),
         budget: u64,
         patient: bool,
+        mode: WriteMode,
     ) -> Result<Self, Outcome> {
+        let output = FileKey::new(self.level, self.inputs.range());
+        self.job.unbegun_writes_as(mode);
+        if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
+            // The store said it cannot make create-only writes after this output began as one,
+            // so it would refuse the output once every byte of it was sent. Once its parts are
+            // answered it begins again under the replace mode (`docs/decisions/D479.md`); until
+            // then it encodes nothing more and waits for them (asking may start the one part
+            // already waiting, on S3). A part that failed ends the merge as
+            // a slice would have. The cost is one abort and the inputs opened again (one
+            // read each), which the refused output would have cost too, as a later run of the
+            // same merge; the saving is the rest of the output, its parts and the commit the
+            // store would refuse.
+            match self.job.parts().await {
+                Ok(Parts::Busy) => {
+                    self.job.handoff.waits = true;
+                    return Ok(self);
+                }
+                Err(err) => {
+                    self.job.abort().await;
+                    return Err(judge(Err(err), output, replica).await);
+                }
+                Ok(Parts::Settled) => {
+                    let reopened = open(
+                        self.staged,
+                        &self.inputs,
+                        self.level,
+                        (local, replica),
+                        mode,
+                    );
+                    let refused = match reopened.await {
+                        Ok((job, staged)) => {
+                            self.staged = staged;
+                            std::mem::replace(&mut self.job, job)
+                        }
+                        Err(err) => {
+                            self.job.abort().await;
+                            return Err(judge(Err(err), output, replica).await);
+                        }
+                    };
+                    refused.abort().await;
+                }
+            }
+        }
         let budget = budget.saturating_sub(std::mem::take(&mut self.checked));
         let sliced = if self.staged {
             self.job.slice(local, replica, budget, patient).await
         } else {
             self.job.slice(replica, replica, budget, patient).await
         };
-        let output = FileKey::new(self.level, self.inputs.range());
         let ended = match sliced {
             Ok(None) => return Ok(self),
             Ok(Some(trailer)) => self.job.commit(trailer).await,
@@ -1194,8 +1237,7 @@ impl Merging {
                         CompactError::InputVanished { .. } | CompactError::Input { .. }
                     );
                 if again {
-                    let reopened =
-                        open(false, &self.inputs, self.level, (local, replica), self.mode);
+                    let reopened = open(false, &self.inputs, self.level, (local, replica), mode);
                     match reopened.await {
                         Ok((job, staged)) => {
                             return Ok(Self {

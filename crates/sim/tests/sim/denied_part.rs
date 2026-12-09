@@ -258,3 +258,54 @@ fn a_part_refused_in_another_tasks_step_is_reported_before_a_clean_restart() {
         "no seed refused a part in another task's step"
     );
 }
+
+/// A part of maintenance's snapshot (level 9) is refused while the level-0 upload also sends,
+/// in a tick that ends with the upload still sending. The drain at the end of the history ends
+/// the snapshot job without polling it (a drain runs no maintenance and aborts a job part-way),
+/// then publishes the level-0 file. The refusal belonged to the snapshot's file: that publish is
+/// no publish over it, and the drain's abort of the job ends what was owed (#691).
+#[test]
+fn a_refused_snapshot_part_is_not_judged_against_a_level_zero_publish() {
+    let ops = [
+        Op::Shutdown,
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::CommitInTick { pages: 1 },
+        Op::HttpFault(HttpFault::Denied(
+            HttpShape::UploadPart,
+            DenialCode::AllAccessDisabled,
+        )),
+        Op::Tick,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        remote_parts: Parts::new(64, 3),
+        clock_law: ClockLaw::EachRead,
+        ..Opts::default()
+    };
+    let mut failed = Vec::new();
+    let mut cancelled_seeds = 0;
+    for n in 1..=64 {
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => {
+                if report.reach.get("http_fault.denial_carried.job_ended") > 0 {
+                    cancelled_seeds += 1;
+                }
+            }
+            Err(failure) => failed.push(format!("seed {n}: {failure}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // Which tick the snapshot's part meets the fault in is the seed's draw: some must carry it
+    // to the drain that cancels the job.
+    assert!(
+        cancelled_seeds > 0,
+        "no seed carried a snapshot's refused part to the drain"
+    );
+}

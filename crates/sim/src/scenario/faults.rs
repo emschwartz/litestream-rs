@@ -850,7 +850,7 @@ pub fn remote_bitrot_on_list_read() -> Scenario {
 /// doubt, so the engine stages its bridge over that id and the next; its put fails, and the
 /// other writer's files go up at both ids before the engine lists again. The file at the
 /// bridge's second id records no WAL chain checksum, so it is not the engine's own, and the
-/// engine stops for another writer instead of building its cap on it (`docs/decisions/D478.md`).
+/// engine stops for another writer instead of building its cap on it (`docs/decisions/D497.md`).
 /// Before, the engine confirmed the other writer's file and put its cap above it.
 #[must_use]
 pub fn go_writes_inside_an_unsent_bridge() -> Scenario {

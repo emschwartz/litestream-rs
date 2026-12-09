@@ -2,7 +2,7 @@ diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
 index d2c7e559a..a48c76aa6 100644
 --- a/crates/core/src/compact.rs
 +++ b/crates/core/src/compact.rs
-@@ -615,10 +615,11 @@ impl Opening {
+@@ -615,11 +615,12 @@ impl Opening {
          let encoder = Encoder::new(out, header).map_err(CompactError::Encode)?;
          let key = FileKey::new(self.level, self.range);
          let created_at = header.fields().timestamp;
@@ -16,6 +16,7 @@ index d2c7e559a..a48c76aa6 100644
 +        let upload = Writer::over(raw, key, self.mode).boxed();
          Ok(Writing {
              merge,
+             mode: self.mode,
              header,
 @@ -943,10 +944,9 @@ impl Compacting {
          };

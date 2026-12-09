@@ -1,7 +1,7 @@
 # The listing confirms a single-id file at the second id of a bridge the engine staged and has not
 # sent without comparing its LTX node id with the WAL chain checksum the bridge records there, so a
 # Go writer's file inside the bridge is taken as the engine's own and the engine builds on it
-# (docs/decisions/D478.md).
+# (docs/decisions/D497.md).
 name = "bridge-second-id-unjudged"
 fix = "claude/reserved-range-check"
 package = "lsr-core"

@@ -383,3 +383,62 @@ fn a_wal_emptied_again_in_the_tick_that_staged_a_snapshot_justifies_the_next_one
         panic!("{failure}");
     }
 }
+
+/// A put lands late, after its file is gone from staging. The engine sends its newest staged
+/// file, and the request is held on its way to the bucket; the file is then deleted from
+/// staging, and the held put lands. The replica now holds a transaction staging does not, and
+/// the next boot snapshots above it (`BehindRemote`). The deletion forces that snapshot: an
+/// upload that took the replica past staging is no proof that the replica holds what staging
+/// does and nothing more, so it does not clear the edit from the forcing window (shrunk from a
+/// fresh nightly-mix seed, where the window forgot the edit and called the snapshot needless).
+/// The power loss and the faults around it are what the shrink kept: under the block crash law
+/// and a lying disk they leave a boot whose position is the older staged file while the newer
+/// one is still sent. The draw is the seed's; the assertion on the forced snapshot fails loudly
+/// if a change to the draws stops the run reaching the case. The forcing window's own unit test
+/// (`an_upload_past_the_newest_staged_file_keeps_the_staging_edit`) pins the rule without draws.
+#[test]
+fn a_late_put_of_a_file_gone_from_staging_forces_the_boot_snapshot() {
+    use lsr_core::{Denied, StoreError, StoreOp};
+    use lsr_sim::generate::{HttpFault, HttpShape, MetaOp};
+    use lsr_sim::{FaultShape, OtherProcessMode, Target};
+    let ops = [
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Read,
+            ahead: 2,
+            shape: FaultShape::Error(StoreError::Denied {
+                op: StoreOp::Read,
+                why: Denied::ClockSkew,
+            }),
+        },
+        Op::Shutdown,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::ReaderEnd,
+        },
+        Op::Crash(CrashKind::Power),
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Checkpoint(OtherProcessMode::Passive),
+        },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::LandLate(0),
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        lying_wal_sync: true,
+        remote_s3: true,
+        no_create_only: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(3), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("step {}: {}", failure.step, failure.violation),
+    };
+    assert!(
+        report.reach.get("needless_snapshot.forced.BehindRemote") > 0,
+        "the boot snapshots above the replica"
+    );
+}
