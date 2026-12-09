@@ -1,19 +1,19 @@
 diff --git a/crates/core/src/sync.rs b/crates/core/src/sync.rs
-index 06298f3f3..4107116e5 100644
+index d4fe1c561..141547b3c 100644
 --- a/crates/core/src/sync.rs
 +++ b/crates/core/src/sync.rs
-@@ -968,7 +968,13 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
+@@ -957,7 +957,13 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
      let page_size = wal.header().page_size();
      let commit = commit_of(&scanned.map, db)?;
      let plan = Plan::new(&scanned.map, start.prev_commit(), commit, page_size);
--    let header = created_at(&start, &scanned, wal, commit, cfg.node_id, now)?;
+-    let header = created_at(&start, &scanned, wal, commit, now)?;
 +    // Planted: the first file above a bridge at id 7 names a commit one page too long.
 +    let stamped = if start.txid.get() == 8 {
 +        commit.checked_add(1).unwrap_or(commit)
 +    } else {
 +        commit
 +    };
-+    let header = created_at(&start, &scanned, wal, stamped, cfg.node_id, now)?;
++    let header = created_at(&start, &scanned, wal, stamped, now)?;
      let key = FileKey::new(Level::ZERO, header.txids());
      let (file, last_written, witness, changes) = stage_recorded(
          staging,

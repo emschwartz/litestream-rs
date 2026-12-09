@@ -68,6 +68,9 @@ struct CountingUpload {
     newest: Arc<std::sync::Mutex<Option<FileKey>>>,
     /// The store a commit deletes its object from at once, when it does.
     drops: Option<MemStore>,
+    /// The store's `cuts_at_commit` and `cut_off`: when the first is set, the commit fails
+    /// unpublished and cuts the store off.
+    cuts: (Arc<AtomicBool>, Arc<AtomicBool>),
 }
 
 impl CountingUpload {
@@ -101,6 +104,15 @@ impl Upload for CountingUpload {
     }
 
     async fn commit(self) -> Result<FileInfo, StoreError> {
+        let (cuts, cut_off) = &self.cuts;
+        if cuts.swap(false, Ordering::SeqCst) {
+            cut_off.store(true, Ordering::SeqCst);
+            self.inner.abort().await?;
+            return Err(StoreError::Transient {
+                op: StoreOp::Upload,
+                kind: ErrorKind::ConnectionReset,
+            });
+        }
         let info = self.inner.commit().await?;
         *self.newest.lock().unwrap() = Some(self.key);
         if let Some(store) = self.drops {
@@ -188,6 +200,12 @@ struct Counting {
     /// What an upload's next questions about its parts are answered, in order; with none
     /// left, that no part is in flight.
     flights: Arc<std::sync::Mutex<std::collections::VecDeque<Flight>>>,
+    /// While set, every call fails as a dropped connection and reaches nothing: a host cut off
+    /// from the store, whose calls all fail until it reaches the store again.
+    cut_off: Arc<AtomicBool>,
+    /// While set, the next commit fails as a dropped connection before it publishes, and the
+    /// store is cut off from then on: a host that lost the store in the middle of a put.
+    cuts_at_commit: Arc<AtomicBool>,
 }
 
 /// The clock a hanging call moves on, and by how much.
@@ -202,7 +220,8 @@ impl Counting {
         self.calls.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn request(&self, request: Request, level: Level) {
+    /// Records the call; the error it fails with, when the store is cut off.
+    fn request(&self, request: Request, level: Level) -> Option<StoreError> {
         self.count();
         let cap = self.request_cap.load(Ordering::SeqCst);
         assert!(
@@ -210,6 +229,18 @@ impl Counting {
             "more than {cap} requests: an engine that spins on the store"
         );
         self.requests.lock().unwrap().push((request, level));
+        let op = match request {
+            Request::List => StoreOp::List,
+            Request::Get | Request::Head => StoreOp::Read,
+            Request::Put => StoreOp::Upload,
+            Request::Delete => StoreOp::Delete,
+        };
+        self.cut_off
+            .load(Ordering::SeqCst)
+            .then_some(StoreError::Transient {
+                op,
+                kind: ErrorKind::ConnectionReset,
+            })
     }
 
     /// How many requests of each kind and level were made from the `from`th on.
@@ -297,7 +328,7 @@ impl ObjectStore for Counting {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> impl Future<Output = Result<Listing, StoreError>> + Send {
-        self.request(Request::List, level);
+        let cut = self.request(Request::List, level);
         self.lists.fetch_add(1, Ordering::SeqCst);
         let cap = self.page_cap.load(Ordering::SeqCst);
         let limit = u16::try_from(cap)
@@ -319,10 +350,13 @@ impl ObjectStore for Counting {
         if self.hides_newest.load(Ordering::SeqCst) {
             hidden.extend(*self.newest.lock().unwrap());
         }
-        let listed = self.inner.list(level, after, limit);
+        let inner = self.inner.clone();
         let entries = self.listed.clone();
         async move {
-            let mut page = listed.await?;
+            if let Some(err) = cut {
+                return Err(err);
+            }
+            let mut page = inner.list(level, after, limit).await?;
             entries.fetch_add(
                 u64::try_from(page.files.len()).unwrap_or(u64::MAX),
                 Ordering::SeqCst,
@@ -342,7 +376,7 @@ impl ObjectStore for Counting {
         offset: u64,
         len: ReadLen,
     ) -> impl Future<Output = Result<Vec<u8>, StoreError>> + Send {
-        self.request(Request::Get, key.level());
+        let cut = self.request(Request::Get, key.level());
         let moves = (key.level() != Level::ZERO).then(|| self.moves_epoch_on_read.clone());
         if offset == 0 {
             self.reads.lock().unwrap().push(*key);
@@ -362,11 +396,14 @@ impl ObjectStore for Counting {
                 Some(_) | None => None,
             }
         };
-        let read = self.inner.read(key, offset, len);
+        let inner = self.inner.clone();
         let tally = self.read_bytes.clone();
         let (log, logged) = (Arc::clone(&self.read_log), *key);
         async move {
-            let mut bytes = read.await?;
+            if let Some(err) = cut {
+                return Err(err);
+            }
+            let mut bytes = inner.read(&logged, offset, len).await?;
             let got = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             tally.fetch_add(got, Ordering::SeqCst);
             log.lock().unwrap().push((logged, offset, got));
@@ -388,8 +425,14 @@ impl ObjectStore for Counting {
         &self,
         file: &FileInfo,
     ) -> impl Future<Output = Result<CreatedAt, StoreError>> + Send {
-        self.request(Request::Head, file.key.level());
-        self.inner.created_at(file)
+        let cut = self.request(Request::Head, file.key.level());
+        let (inner, file) = (self.inner.clone(), *file);
+        async move {
+            if let Some(err) = cut {
+                return Err(err);
+            }
+            inner.created_at(&file).await
+        }
     }
 
     fn read_with_created_at(
@@ -397,13 +440,16 @@ impl ObjectStore for Counting {
         file: &FileInfo,
         len: ReadLen,
     ) -> impl Future<Output = Result<(Vec<u8>, CreatedAt), StoreError>> + Send {
-        self.request(Request::Get, file.key.level());
+        let cut = self.request(Request::Get, file.key.level());
         self.reads.lock().unwrap().push(file.key);
-        let read = self.inner.read_with_created_at(file, len);
+        let (inner, file) = (self.inner.clone(), *file);
         let tally = self.read_bytes.clone();
         let (log, logged) = (Arc::clone(&self.read_log), file.key);
         async move {
-            let (bytes, created_at) = read.await?;
+            if let Some(err) = cut {
+                return Err(err);
+            }
+            let (bytes, created_at) = inner.read_with_created_at(&file, len).await?;
             let got = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             tally.fetch_add(got, Ordering::SeqCst);
             log.lock().unwrap().push((logged, 0, got));
@@ -418,7 +464,7 @@ impl ObjectStore for Counting {
         mode: WriteMode,
         len: Option<u64>,
     ) -> impl Future<Output = Result<Self::Upload, StoreError>> + Send {
-        self.request(Request::Put, key.level());
+        let cut = self.request(Request::Put, key.level());
         if let Some(wal) = self.moves_epoch.lock().unwrap().take() {
             wal.set_epoch(wal.epoch().next());
         }
@@ -439,22 +485,28 @@ impl ObjectStore for Counting {
                 None => false,
             }
         };
-        let begun = self.inner.begin_sized_upload(key, created_at, mode, len);
+        let inner = self.inner.clone();
         let created = self.commit_says_created.then_some(created_at);
         let flights = Arc::clone(&self.flights);
         let (key, newest) = (*key, Arc::clone(&self.newest));
+        let cuts = (Arc::clone(&self.cuts_at_commit), Arc::clone(&self.cut_off));
         let drops = self
             .drops_newest
             .load(Ordering::SeqCst)
             .then(|| self.inner.clone());
         async move {
+            if let Some(err) = cut {
+                return Err(err);
+            }
             if refused {
                 return Err(StoreError::Transient {
                     op: StoreOp::Upload,
                     kind: ErrorKind::ConnectionReset,
                 });
             }
-            let inner = begun.await?;
+            let inner = inner
+                .begin_sized_upload(&key, created_at, mode, len)
+                .await?;
             Ok(CountingUpload {
                 inner,
                 created,
@@ -462,17 +514,26 @@ impl ObjectStore for Counting {
                 key,
                 newest,
                 drops,
+                cuts,
             })
         }
     }
 
     fn delete(&self, keys: &[FileKey]) -> impl Future<Output = Result<(), StoreError>> + Send {
-        self.request(
+        let cut = self.request(
             Request::Delete,
             keys.first().map_or(Level::ZERO, FileKey::level),
         );
-        self.deletes.lock().unwrap().extend_from_slice(keys);
-        self.inner.delete(keys)
+        let (inner, keys) = (self.inner.clone(), keys.to_vec());
+        if cut.is_none() {
+            self.deletes.lock().unwrap().extend_from_slice(&keys);
+        }
+        async move {
+            if let Some(err) = cut {
+                return Err(err);
+            }
+            inner.delete(&keys).await
+        }
     }
 }
 
@@ -2809,6 +2870,7 @@ mod boot_truncated;
 mod checkpoint_failed;
 mod create_only;
 mod degraded;
+mod fence_after_retention;
 mod first_start;
 mod hidden_newest;
 mod index_reset;

@@ -600,6 +600,7 @@ impl Worker {
             | EngineEvent::CounterUncompared { .. }
             | EngineEvent::CheckingIdentity { .. } => true,
             EngineEvent::Checkpointed { .. }
+            | EngineEvent::CheckpointHeldBack { .. }
             | EngineEvent::CheckpointDeferred { .. }
             | EngineEvent::Maintained { .. }
             | EngineEvent::Idle
@@ -653,6 +654,11 @@ impl Worker {
                 if *busy {
                     bump(&mut counters.checkpoints_busy);
                 }
+            }
+            // A reader held the checkpoint back: counted as a busy one, as SQLite's own busy is.
+            EngineEvent::CheckpointHeldBack { .. } => {
+                bump(&mut counters.checkpoints);
+                bump(&mut counters.checkpoints_busy);
             }
             EngineEvent::Uploaded(Did::Put(_) | Did::AlreadyPut(_)) => bump(&mut counters.uploads),
             EngineEvent::Retrying { .. } | EngineEvent::Degraded { .. } => {

@@ -619,6 +619,11 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
                 ("retry_at", until.to_string().into()),
             ],
         ),
+        EngineEvent::CheckpointHeldBack { mode } => (
+            LogLevel::Debug,
+            "checkpoint skipped: another reader holds the WAL backlog",
+            vec![("mode", debug(mode))],
+        ),
         EngineEvent::CheckpointDeferred { until } => (
             LogLevel::Debug,
             "checkpoint skipped: the database's write lock is busy",

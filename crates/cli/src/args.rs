@@ -445,7 +445,7 @@ pub enum UsageError {
     #[error("cannot specify index & timestamp to restore")]
     GoTxidAndTimestamp,
     /// `-f`, Go's follow mode, which is not built.
-    #[error("-f (follow mode) is not built in litestream-rs yet (issue #177)")]
+    #[error("-f (follow mode) is not built in litestream-rs yet (issue #435)")]
     FollowNotBuilt,
     /// An argument that is not UTF-8, which a flag value cannot be.
     #[error("argument {position} is not valid UTF-8")]
