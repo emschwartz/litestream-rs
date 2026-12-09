@@ -1,5 +1,8 @@
-# A stall threshold no outage reaches: a plain-retry fault never degrades, the defect 538bd84
-# fixed, judged by the simulator's health-truth check under a long outage hold.
+# A plain-retry fault never degrades, the defect 538bd84 fixed, judged by the simulator's
+# health-truth check under a long outage hold. The plant moves the failure count a stall needs out
+# of reach inside the engine (the check on the count), not the constant: the simulator reads
+# STALLED_AFTER to know when a stall is owed, so raising the constant moved the oracle with it and
+# the swarm could not see the plant.
 name = "stall-never-reported-sim"
 fix = "538bd84"
 package = "lsr-sim"
