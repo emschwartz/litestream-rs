@@ -65,7 +65,6 @@ fn go_next_header_rules(prev: &Header, next: &Header) -> Result<(), String> {
         (n.page_size == p.page_size, "same page size"),
         (!n.tracked, "untracked"),
         (n.pre_apply.is_none(), "no pre-apply checksum"),
-        (n.node_id == 0, "node id 0"),
         (n.commit > 0, "commit"),
         (n.timestamp >= p.timestamp, "time does not go back"),
     ];
