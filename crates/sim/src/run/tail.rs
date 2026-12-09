@@ -796,7 +796,7 @@ impl Runner {
     /// and puts again as a replace on the next tick (D79, `docs/decisions/D394.md`): an attempt
     /// that met that refusal (`first_refusal`, from the recorder: the tick's one refusal and its
     /// process's first) and ended on the cause it raises leaves the publish to the next attempt,
-    /// which is judged as any (`docs/decisions/D446.md`). Returns the upload when it is still
+    /// which is judged as any (`docs/decisions/D450.md`). Returns the upload when it is still
     /// open.
     fn judge_clean_attempt(
         &mut self,

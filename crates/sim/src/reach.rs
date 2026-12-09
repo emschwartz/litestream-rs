@@ -182,11 +182,11 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "staged.moved_up_over_tick_bound",
-        "a boot moved a local course's files up to level 0 and their bytes passed what one sync may stage in a tick: needs an outage across a restart with more staged than that (docs/decisions/D447.md); the scenario `faults::a_long_course_moves_up_in_one_boot` holds it",
+        "a boot moved a local course's files up to level 0 and their bytes passed what one sync may stage in a tick: needs an outage across a restart with more staged than that (docs/decisions/D451.md); the scenario `faults::a_long_course_moves_up_in_one_boot` holds it",
     ),
     (
         "liveness.clean_attempt_create_only_refused",
-        "an attempt with every request answered met its process's first create-only refusal, which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D446.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
+        "an attempt with every request answered met its process's first create-only refusal, which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D450.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
     ),
     (
         "second_writer.remote_corrupt_excused",

@@ -274,7 +274,7 @@ fn a_hang_that_failed_too_few_uploads_for_a_stall_owes_no_report() {
 /// attempt in which no fault fires, and the store refuses it, as such a store refuses each
 /// process's first. The engine reports the cause and puts again as a replace on the next tick
 /// (UP-18, docs/decisions/D394.md). The judge of clean attempts took the refusal for an attempt
-/// that published nothing (docs/decisions/D446.md).
+/// that published nothing (docs/decisions/D450.md).
 #[test]
 fn a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock() {
     use lsr_core::{StoreError, StoreOp};

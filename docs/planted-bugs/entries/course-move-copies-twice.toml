@@ -1,7 +1,7 @@
 # The boot that moves a local course's files up to level 0 writes each one twice. The second write is
 # refused (the key is taken), so nothing on disk differs, but the tick writes every byte of the
 # course again: the simulator's staged-bytes bound allows a move each file's bytes once
-# (docs/decisions/D447.md), and this is what it still catches past that allowance.
+# (docs/decisions/D451.md), and this is what it still catches past that allowance.
 name = "course-move-copies-twice"
 fix = "plant"
 package = "lsr-sim"

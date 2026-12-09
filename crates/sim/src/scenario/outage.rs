@@ -122,7 +122,7 @@ const LONG_ROUNDS: u32 = 160;
 /// more bytes than one tick's sync may stage. The boot that lists the replica moves every one
 /// of them up to level 0 in its own tick (BOOT-27), which writes their bytes again; that is
 /// a move, staging nothing new, and the tick's bound on staged bytes must not take it for
-/// staging (`docs/decisions/D447.md`).
+/// staging (`docs/decisions/D451.md`).
 #[must_use]
 pub fn a_long_course_moves_up_in_one_boot() -> Scenario {
     let mut s = build(

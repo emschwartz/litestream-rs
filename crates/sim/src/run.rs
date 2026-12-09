@@ -1317,7 +1317,7 @@ impl Runner {
             limits.list_calls = crate::resources::list_calls(peaks);
         }
         // A boot that moves a local course's files up to level 0 writes their bytes again, a
-        // copy of what was staged before: each file's bytes once (docs/decisions/D447.md).
+        // copy of what was staged before: each file's bytes once (docs/decisions/D451.md).
         if stats.staging.written_bytes > limits.staged_bytes {
             let raw = self.w.staging_recorder.events();
             let (_, slot) = crate::slot::as_staged(&raw, staged_at);
