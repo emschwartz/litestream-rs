@@ -81,8 +81,9 @@ fn be32(bytes: &[u8], at: usize) -> Option<u32> {
 
 /// Go's `verifyWithExecutor` as a yes or no: would it continue incrementally?
 ///
-/// A salt reset after a matching last page runs Go's `detectFullCheckpoint`,
-/// which is not transcribed; that case answers `false`.
+/// A salt reset answers `false`: Go from db5db08 (v0.5.20, the pinned commit) snapshots
+/// after any reset it holds no proof for, and earlier builds run `detectFullCheckpoint` after
+/// a matching last page, which is not transcribed.
 fn go_would_continue(newest: &Header, newest_pages: &[(PageNo, Vec<u8>)], wal: &[u8]) -> bool {
     let fields = newest.fields();
     let Some(origin) = fields.wal else {
