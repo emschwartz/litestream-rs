@@ -78,6 +78,30 @@ fn a_bridge_staged_again_over_its_own_landed_bridge_is_its_own_after_a_restart()
         .filter(|seen| matches!(seen, Seen::Event(Event::Resnapshot(_))))
         .count();
     assert_eq!(drops, 2);
+    // The second drop is the running divergence after the restart, whose boot kept the staged
+    // bridge to send: it read the replica's bridge torn and planned no snapshot.
+    let order: Vec<&Event> = report
+        .seen
+        .iter()
+        .filter_map(|seen| {
+            if let Seen::Event(event @ (Event::Booted { .. } | Event::Resnapshot(_))) = seen {
+                Some(event)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert!(
+        order.windows(3).any(|marks| matches!(
+            marks,
+            [
+                Event::Resnapshot(_),
+                Event::Booted { cause: None },
+                Event::Resnapshot(_)
+            ]
+        )),
+        "{order:?}"
+    );
     assert_eq!(
         puts(
             &report.remote_events,
