@@ -649,6 +649,105 @@ fn a_chain_is_excused_only_where_its_file_holds_the_older_content() {
     assert!(matches!(got, Violation::PathDependent { .. }), "{got:?}");
 }
 
+/// A file holding `pages` (page number and fill), of as many pages as its highest.
+fn ltx_pages(min: u64, max: u64, pages: &[(u32, u8)], wal: Option<lsr_ltx::WalOrigin>) -> Vec<u8> {
+    let commit = pages.iter().map(|(p, _)| *p).max().unwrap();
+    let header = lsr_ltx::Header::new(lsr_ltx::HeaderFields {
+        tracked: false,
+        page_size: ps(),
+        commit: commit.max(2),
+        txids: lsr_ltx::TxidRange::new(txid(min), txid(max)).unwrap(),
+        timestamp: lsr_ltx::Timestamp::from_unix_millis(
+            1_000_i64.saturating_add(i64::try_from(max).unwrap()),
+        ),
+        pre_apply: None,
+        wal,
+        node_id: 0,
+    })
+    .unwrap();
+    let mut encoder = lsr_ltx::Encoder::new(Vec::new(), header).unwrap();
+    for (p, fill) in pages {
+        encoder.write_page(pgno(*p), &page(*fill)).unwrap();
+    }
+    encoder.finish(None).unwrap().0
+}
+
+/// The pages of four commits over a database of two pages: only commits 1 and 2 write page 2,
+/// so a restore past file 2 takes page 2 from it.
+const TWO_PAGES: [&[(u32, u8)]; 4] = [
+    &[(1, 10), (2, 20)],
+    &[(1, 11), (2, 21)],
+    &[(1, 12)],
+    &[(1, 13)],
+];
+
+/// [`fixture`] over [`TWO_PAGES`]: four commits and four faithful level-0 files.
+fn two_page_fixture() -> Fixture {
+    let raw = MemStore::new();
+    let store = Recorder::new(raw.clone());
+    let recorder = store.log();
+    let mut model = Model::new(PageImage::from_bytes(ps(), &[]));
+    for (n, written) in (1..=4_u32).zip(TWO_PAGES) {
+        let pages: Vec<(PageNo, Vec<u8>)> = written
+            .iter()
+            .map(|(p, fill)| (pgno(*p), page(*fill)))
+            .collect();
+        let app = AppCommit {
+            salts: SALTS,
+            end: wal_end(n),
+        };
+        model.commit(&pages, 2, app, recorder.len());
+        let t = u64::from(n);
+        put(
+            &store,
+            0,
+            t,
+            t,
+            &ltx_pages(t, t, written, Some(origin(n, n))),
+        );
+    }
+    Fixture {
+        model,
+        recorder,
+        store,
+        raw,
+    }
+}
+
+/// Key 2's older content, the late put: commit 1's pages under id 2.
+fn older_two() -> Vec<u8> {
+    ltx_pages(2, 2, TWO_PAGES[0], Some(origin(1, 1)))
+}
+
+/// The newer key 2, then 3 and 4 on it, then the late older put over 2, then a snapshot of 1 to
+/// 4. A restore to 3 still reads key 2 (the snapshot ends past it) and takes page 2 from the
+/// older content: it is judged with the newer bytes put back, so the recorder must still hold
+/// them after the snapshot (docs/decisions/D463.md).
+#[test]
+fn a_restore_below_a_later_snapshot_still_has_the_newer_bytes() {
+    let f = two_page_fixture();
+    put(&f.store, 0, 2, 2, &older_two());
+    put(
+        &f.store,
+        9,
+        1,
+        4,
+        &ltx_pages(1, 4, &[(1, 13), (2, 21)], None),
+    );
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+    assert!(
+        sent.len() == 1 && sent.iter().all(|s| s.newer.is_some()),
+        "{sent:?}"
+    );
+    let ground = Ground {
+        sent_twice: &sent,
+        ..Ground::default()
+    };
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let done = check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground).unwrap();
+    assert!(done.restores_through_older > 0, "{done:?}");
+}
+
 /// A restore past a key that holds its older content is judged with the newer bytes put back, so
 /// a wrong file later on the same path still fails (docs/decisions/D463.md). Key 2 holds the older
 /// of its two contents, its newer bytes are kept, and file 3 holds pages no commit had.
@@ -711,28 +810,30 @@ fn a_deleted_snapshot_keeps_the_older_content_window_shut() {
     assert!(!held.passes(txid(3)));
 }
 
-/// The recorder keeps a level-0 object's bytes only while its key is past every snapshot the
-/// bucket took: a snapshot drops what it ends at or past, so the kept bytes stay bounded by what
-/// the bucket itself holds past its newest snapshot (docs/decisions/D463.md).
+/// The recorder keeps a level-0 object's bytes, under each content the key took, until a delete
+/// through it removes the key: a later snapshot keeps them, so the kept bytes stay bounded by the
+/// level-0 keys the bucket holds (docs/decisions/D463.md).
 #[test]
-fn kept_level_zero_bytes_end_at_each_snapshot() {
+fn kept_level_zero_bytes_end_when_the_key_is_deleted() {
     let f = fixture();
-    let digest = |n: u64, fill: u8| {
-        crate::store::content_digest(&ltx(
-            n,
-            n,
-            1,
-            fill,
-            Some(origin(u32::try_from(n).unwrap(), u32::try_from(n).unwrap())),
-        ))
-    };
-    assert!(f.recorder.body(&fkey(0, 2, 2), digest(2, 11)).is_some());
-    put(&f.store, 9, 1, 2, &ltx(1, 2, 1, 11, None));
-    assert!(f.recorder.body(&fkey(0, 2, 2), digest(2, 11)).is_none());
-    assert!(f.recorder.body(&fkey(0, 3, 3), digest(3, 12)).is_some());
-    put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 10, Some(origin(1, 1))));
-    let late = crate::store::content_digest(&ltx(2, 2, 1, 10, Some(origin(1, 1))));
-    assert!(f.recorder.body(&fkey(0, 2, 2), late).is_none());
+    let newer = crate::store::content_digest(&ltx(2, 2, 1, 11, Some(origin(2, 2))));
+    let older = ltx(2, 2, 1, 10, Some(origin(1, 1)));
+    put(&f.store, 0, 2, 2, &older);
+    put(&f.store, 9, 1, 3, &ltx(1, 3, 1, 12, None));
+    let older = crate::store::content_digest(&older);
+    assert!(f.recorder.body(&fkey(0, 2, 2), newer).is_some());
+    assert!(f.recorder.body(&fkey(0, 2, 2), older).is_some());
+    block_on(f.store.delete(&[fkey(0, 2, 2)])).unwrap();
+    assert!(f.recorder.body(&fkey(0, 2, 2), newer).is_none());
+    assert!(f.recorder.body(&fkey(0, 2, 2), older).is_none());
+    assert!(
+        f.recorder
+            .body(
+                &fkey(0, 3, 3),
+                crate::store::content_digest(&ltx(3, 3, 1, 12, Some(origin(3, 3))))
+            )
+            .is_some()
+    );
 }
 
 /// A key put with three contents is not excused: the write-once law fires.

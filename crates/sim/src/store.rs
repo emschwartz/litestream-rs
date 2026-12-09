@@ -1334,11 +1334,10 @@ struct TapState {
     events: Vec<RecorderEvent>,
     // The bytes of each level-0 object the bucket took, by key and content digest: what a key
     // held before a late put landed over it (`RecorderLog::body`).
-    // Bounded by `snapshot_through`: a key at or below a snapshot's end is out of the window the
-    // bytes serve (docs/decisions/D463.md), so its bytes are dropped and never kept again.
+    // Kept while the bucket holds the key, since any restore that reads the key may need them
+    // (docs/decisions/D463.md), and dropped when a delete through the recorder removes it, so
+    // what is kept is bounded by the level-0 keys the bucket holds, each under every content it took.
     bodies: BTreeMap<(FileKey, u64), Arc<Vec<u8>>>,
-    // The newest transaction any level-9 snapshot the bucket took ends at.
-    snapshot_through: Option<Txid>,
     counts: RecorderCounts,
     /// The key of each upload that has begun and neither committed, aborted nor been dropped, and
     /// the bytes written to it, by the id its [`Open`] holds.
@@ -1392,26 +1391,25 @@ impl std::fmt::Debug for TapState {
 }
 
 impl TapState {
-    /// Notes an object the bucket took: a level-0 object's bytes are kept while its key is past
-    /// every snapshot, and a level-9 snapshot drops the bytes of every key it ends at or past.
+    /// Notes an object the bucket took: a level-0 object's bytes are kept until the key is deleted.
     fn landed_body(
         &mut self,
         key: FileKey,
         digest: u64,
         bytes: impl FnOnce() -> Option<Arc<Vec<u8>>>,
     ) {
-        let end = key.range().max();
-        if key.level().is_snapshot() {
-            let through = self.snapshot_through.map_or(end, |was| was.max(end));
-            self.snapshot_through = Some(through);
-            self.bodies
-                .retain(|(kept, _), _| kept.range().max() > through);
-        } else if key.level() == Level::ZERO
-            && self.snapshot_through.is_none_or(|through| end > through)
+        if key.level() == Level::ZERO
             && let Some(bytes) = bytes()
         {
             self.bodies.insert((key, digest), bytes);
         }
+    }
+
+    /// Records that the bucket deleted `keys`, dropping the bytes kept for them.
+    fn deleted(&mut self, keys: Vec<FileKey>) {
+        self.bodies.retain(|(kept, _), _| !keys.contains(kept));
+        let (at, high) = self.times();
+        self.events.push(RecorderEvent::Delete { keys, at, high });
     }
 
     /// The clock now and the latest the code under test has been told, both
@@ -1589,11 +1587,10 @@ impl RecorderLog {
             let (at, high) = s.times();
             for (key, now) in changes {
                 let event = match now {
-                    None => RecorderEvent::Delete {
-                        keys: vec![key],
-                        at,
-                        high,
-                    },
+                    None => {
+                        s.deleted(vec![key]);
+                        continue;
+                    }
                     Some((bytes, created_at, mode)) => {
                         let header = bytes.get(..HEADER_LEN).and_then(parse_header);
                         let digest = content_digest(&bytes);
@@ -1824,12 +1821,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
                 (Err(_), None) => Vec::new(),
             };
             if !gone.is_empty() {
-                let (at, high) = s.times();
-                s.events.push(RecorderEvent::Delete {
-                    keys: gone,
-                    at,
-                    high,
-                });
+                s.deleted(gone);
             }
         });
         outcome
