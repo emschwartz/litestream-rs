@@ -70,6 +70,25 @@ fn a_short_read_is_written_as_a_const_page_number() {
     );
 }
 
+/// The generator draws a scratch exhaustion with one placeholder key (`domain::placeholder_error`):
+/// that one is written, and the shrinker could not print a history that held it before. Any other
+/// key is refused, since nothing draws it.
+#[test]
+fn the_drawn_scratch_exhaustion_is_written_and_any_other_key_refused() {
+    let drawn = FaultShape::Error(StoreError::ScratchExhausted {
+        key: lsr_core::FileKey::snapshot(lsr_ltx::Txid::MIN),
+    });
+    assert_eq!(
+        shape(&drawn).unwrap(),
+        "FaultShape::Error(StoreError::ScratchExhausted { key: \
+         lsr_core::FileKey::snapshot(lsr_ltx::Txid::MIN) })"
+    );
+    let other = FaultShape::Error(StoreError::ScratchExhausted {
+        key: lsr_core::FileKey::snapshot(lsr_ltx::Txid::new(2).unwrap()),
+    });
+    shape(&other).unwrap_err();
+}
+
 #[test]
 fn a_value_with_no_writer_is_refused() {
     let denied = Op::StoreFault {
