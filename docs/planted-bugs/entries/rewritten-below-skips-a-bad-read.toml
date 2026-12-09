@@ -1,6 +1,6 @@
 # The boot's comparison of the staged files below the newest one with the WAL skips a file that
 # does not read whole and verified, so one bad read hides a rewritten earlier transaction from a
-# boot over files that record no WAL chain checksum (docs/decisions/D482.md).
+# boot over files that record no WAL chain checksum (docs/decisions/D496.md).
 name = "rewritten-below-skips-a-bad-read"
 fix = "claude/rewritten-below"
 package = "lsr-core"
