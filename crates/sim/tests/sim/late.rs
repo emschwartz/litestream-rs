@@ -650,10 +650,11 @@ fn older_content_opts() -> Opts {
     }
 }
 
-/// Both judges excuse the restores past id 3, count them, and still hold id 3 itself to the
-/// older content's commit (the oracle's excuse requires it).
+/// Both judges hold a restore past id 3 that built no commit's database to the same restore with
+/// the newer content of 3 put back, and judge the restores past it that need no such help
+/// (docs/decisions/D463.md).
 #[test]
-fn a_restore_past_a_key_holding_its_older_content_is_excused() {
+fn a_restore_past_a_key_holding_its_older_content_is_judged_with_the_newer_content() {
     let report = run_ops(
         Seed::new(0x4bf6a67b5b7b1018),
         &older_content_ops(true),
@@ -661,8 +662,14 @@ fn a_restore_past_a_key_holding_its_older_content_is_excused() {
     )
     .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
-    assert!(report.reach.get("check.txid.through_older") > 0);
-    assert!(report.reach.get("history.through_older") > 0);
+    for judge in ["check.txid", "history"] {
+        let (past, through) = (
+            report.reach.get(&format!("{judge}.past_older")),
+            report.reach.get(&format!("{judge}.through_older")),
+        );
+        assert!(through > 0, "{judge}: no restore needed the newer content");
+        assert!(past > through, "{judge}: {past} past, {through} repaired");
+    }
 }
 
 /// Without the outside deletion the engine never stages id 3 twice, and nothing is excused.
@@ -674,6 +681,8 @@ fn without_the_outside_delete_no_restore_passes_older_content() {
         &older_content_opts(),
     )
     .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("check.txid.past_older"), 0);
+    assert_eq!(report.reach.get("history.past_older"), 0);
     assert_eq!(report.reach.get("check.txid.through_older"), 0);
     assert_eq!(report.reach.get("history.through_older"), 0);
 }

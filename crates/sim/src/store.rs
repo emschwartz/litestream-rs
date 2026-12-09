@@ -1332,6 +1332,9 @@ pub struct Listed {
 #[derive(Default)]
 struct TapState {
     events: Vec<RecorderEvent>,
+    // The bytes of each level-0 object the bucket took, by key and content digest: what a key
+    // held before a late put landed over it (`RecorderLog::body`).
+    bodies: BTreeMap<(FileKey, u64), Arc<Vec<u8>>>,
     counts: RecorderCounts,
     /// The key of each upload that has begun and neither committed, aborted nor been dropped, and
     /// the bytes written to it, by the id its [`Open`] holds.
@@ -1413,6 +1416,13 @@ impl RecorderLog {
     #[must_use]
     pub fn rejected(&self) -> Vec<FileKey> {
         lock(&self.state).rejected.clone()
+    }
+
+    /// The bytes of the level-0 object `key` whose content digest is `digest`, if the bucket
+    /// ever took one.
+    #[must_use]
+    pub fn body(&self, key: &FileKey, digest: u64) -> Option<Arc<Vec<u8>>> {
+        lock(&self.state).bodies.get(&(*key, digest)).cloned()
     }
 
     /// The keys sent again with other pages after a put of them was answered with a failure
@@ -1562,6 +1572,9 @@ impl RecorderLog {
                         let header = bytes.get(..HEADER_LEN).and_then(parse_header);
                         let digest = content_digest(&bytes);
                         let begun = s.unlanded.remove(&(key, digest)).unwrap_or(at);
+                        if key.level() == Level::ZERO {
+                            s.bodies.insert((key, digest), Arc::new(bytes.clone()));
+                        }
                         if s.multi_sent
                             .get(&(key, digest))
                             .is_some_and(|began| s.last_sweep > Some(*began))
@@ -2087,6 +2100,7 @@ impl<S: ObjectStore> TapUpload<S> {
         } = self;
         let header = parse_header(&head);
         let pages = pages_digest(&body);
+        let kept = (key.level() == Level::ZERO).then(|| Arc::new(body));
         drop((first, open));
         let late_before = lock(&log.state).late.as_ref().map(|late| late());
         let outcome = inner.commit().await;
@@ -2178,6 +2192,9 @@ impl<S: ObjectStore> TapUpload<S> {
                     s.counts.create_only_refused_bytes.saturating_add(wrote);
             }
             if landed {
+                if let Some(kept) = kept {
+                    s.bodies.insert((key, digest), kept);
+                }
                 s.counts.committed_bytes = s.counts.committed_bytes.saturating_add(wrote);
                 let (at, high) = s.times();
                 s.events.push(RecorderEvent::Put {

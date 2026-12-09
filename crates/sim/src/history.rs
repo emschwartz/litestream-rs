@@ -135,7 +135,9 @@ pub struct History {
     // The keys whose replica copy holds the older of two contents an outside deletion of
     // staging let be sent, as of the judgment under way.
     older: Vec<crate::oracle::OlderHeld>,
-    // Restores excused for passing through one of them.
+    // Restores that reached past one of them, and those judged as the same restore with the
+    // newer content put back.
+    past_older: u32,
     through_older: u32,
 }
 
@@ -156,6 +158,7 @@ impl History {
             unjudged: 0,
             corrupt: std::collections::BTreeSet::new(),
             older: Vec::new(),
+            past_older: 0,
             through_older: 0,
         }
     }
@@ -213,9 +216,9 @@ impl History {
     }
 
     /// The keys whose replica copy now holds the older of two contents an outside deletion of
-    /// staging let be sent: until the next call, a restore past one of them, up to the next
+    /// staging let be sent, until the next call: a restore past one of them, up to the next
     /// snapshot, may build a state no commit made (`docs/decisions/D435.md`), and such a state is
-    /// counted, not judged.
+    /// judged as the same restore with the newer content put back.
     pub fn older_held(&mut self, older: Vec<crate::oracle::OlderHeld>) {
         self.older = older;
     }
@@ -289,13 +292,7 @@ impl History {
             damaged,
             taint.map(|(_, span)| span),
         )?;
-        if let Restored::Content(digest, reached) = restored
-            && self.older.iter().any(|o| o.passes(reached))
-            && self.log.find(&digest).is_empty()
-        {
-            self.through_older = self.through_older.saturating_add(1);
-            return Ok(None);
-        }
+        let restored = self.repaired(remote, target, restored)?;
         let Restored::Content(digest, reached) = restored else {
             if let Some((taint, span)) = taint
                 && (restored == Restored::TaintRefused || span.holds_target(target, None))
@@ -318,6 +315,38 @@ impl History {
         };
         taint.judge(span, verdict);
         Ok(None)
+    }
+
+    /// A restore that reached past a key holding the older of two contents an outside deletion
+    /// of staging let be sent, and built a state no commit made, is judged as the same restore
+    /// over a copy of the replica with the newer content put back, when that reaches as far
+    /// (`docs/decisions/D463.md`): every other file on its path is still held to the log.
+    fn repaired(
+        &mut self,
+        remote: &crate::remote::Bucket,
+        target: RestoreTarget,
+        restored: Restored,
+    ) -> Result<Restored, Violation> {
+        let Restored::Content(digest, reached) = restored else {
+            return Ok(restored);
+        };
+        if !self.older.iter().any(|o| o.passes(reached)) {
+            return Ok(restored);
+        }
+        self.past_older = self.past_older.saturating_add(1);
+        if !self.log.find(&digest).is_empty() {
+            return Ok(restored);
+        }
+        let files = crate::oracle::replica_files(remote);
+        for one in self.older.iter().filter(|o| o.passes(reached)) {
+            if let Some(built) = one.repaired(remote, &files, target)?
+                && built.reached == reached
+            {
+                self.through_older = self.through_older.saturating_add(1);
+                return Ok(Restored::Content(built.digest, reached));
+            }
+        }
+        Ok(restored)
     }
 
     /// `AsOf` one millisecond after each of the newest created-at times the store recorded.
@@ -430,6 +459,7 @@ impl History {
             u64::from(self.judge.unreported()),
         );
         reach.add("history.unjudged", u64::from(self.unjudged));
+        reach.add("history.past_older", u64::from(self.past_older));
         reach.add("history.through_older", u64::from(self.through_older));
         reach.add(
             "history.rewinds",

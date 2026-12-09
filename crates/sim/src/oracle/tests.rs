@@ -587,6 +587,7 @@ fn chains_with_contents(
     let sent_twice = [SentTwice {
         key: fkey(0, 3, 3),
         contents: contents(&f, crate::store::content_digest(bytes)),
+        newer: None,
     }];
     let judge = as_of::Judge {
         remote: &remote,
@@ -600,6 +601,7 @@ fn chains_with_contents(
         sent_twice: &sent_twice,
         taint: None,
         nodes: std::cell::OnceCell::new(),
+        past_older: std::cell::Cell::new(0),
         through_older: std::cell::Cell::new(0),
         restores: &restores,
     };
@@ -701,6 +703,7 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
             sent_twice: &[],
             taint: None,
             nodes: std::cell::OnceCell::new(),
+            past_older: std::cell::Cell::new(0),
             through_older: std::cell::Cell::new(0),
             restores: &restores,
         };

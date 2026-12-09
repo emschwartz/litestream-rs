@@ -173,6 +173,22 @@ pub const REQUIRED: &[&str] = &[
 /// listed generator gap.
 pub const UNREQUIRED: &[(&str, &str)] = &[
     (
+        "check.txid.past_older",
+        "restores past a key an outside deletion of staging let hold its older content: only histories with that deletion and a late put reach it (docs/decisions/D463.md)",
+    ),
+    (
+        "check.txid.through_older",
+        "those of them judged with the newer content put back, as rare; a floor of past over through is asserted in late::a_restore_past_a_key_holding_its_older_content_is_judged_with_the_newer_content (docs/decisions/D463.md)",
+    ),
+    (
+        "history.past_older",
+        "the history judge's count of the same restores past such a key (docs/decisions/D463.md)",
+    ),
+    (
+        "history.through_older",
+        "the history judge's count of those judged with the newer content put back (docs/decisions/D463.md)",
+    ),
+    (
         "second_writer.tainted.wrong_unsignalled",
         "a wrong restore inside another writer's range before the engine owed its stop, or one it could never see (a same-length put, a file an earlier process put): counted, not failed (docs/decisions/D321.md)",
     ),

@@ -125,8 +125,11 @@ pub struct Judge<'a> {
     /// The digest of every state the application committed, taken once when a restore inside
     /// the tainted range needs it.
     pub nodes: std::cell::OnceCell<BTreeSet<lsr_history::Digest>>,
-    /// Restores that built no commit's database because they pass through the older of two
-    /// contents sent under one key, excused ([`Judge::passes_older_content`]).
+    /// Restores that reached past a key holding the older of two contents sent under it
+    /// ([`super::paths::OlderHeld`]), judged.
+    pub past_older: std::cell::Cell<u32>,
+    /// Those of them judged by the same restore with the newer content put back
+    /// ([`Judge::repaired_builds`]).
     pub through_older: std::cell::Cell<u32>,
     /// The restores the check shares with the history judge ([`crate::restores`]).
     pub restores: &'a crate::restores::Restores,
@@ -376,34 +379,36 @@ impl Judge<'_> {
         nodes.contains(&digest)
     }
 
-    /// Whether a restore reaching `reached` passes through the older of two contents an outside
-    /// deletion of staging let be sent under one key ([`super::SentTwice`]): the files put
-    /// after the deletion were built on the newer content, so the chain builds a database no
-    /// commit had, the cost `docs/decisions/D435.md` accepts for restores through the key.
-    /// Scoped to a key below `reached` that no snapshot up to `reached` passes over, whose
-    /// replica copy holds the older content, and whose own id restores to that content's commit.
-    fn passes_older_content(&self, reached: Txid) -> Result<bool, Violation> {
-        for older in super::paths::older_held(self.remote, self.files, self.sent_twice)? {
-            if !older.passes(reached) {
-                continue;
-            }
-            // What the excuse saw: the key's own id restores to the older content's commit.
-            let id = older.key.range().max();
-            let Ok(own) = self
-                .restores
-                .restore(self.remote, RestoreTarget::Txid(id))?
-            else {
-                continue;
-            };
-            let image = self
-                .model
-                .rec(older.older)
-                .map(|rec| self.restores.image(rec));
-            if own.reached == id && image == Some(own.digest) {
+    /// Whether a restore of `target` that reached `reached` passed through the older of two
+    /// contents an outside deletion of staging let be sent under one key
+    /// ([`super::paths::OlderHeld`]), counting it into `past_older`; and if so, whether the same
+    /// restore over a copy of the replica with the newer content put back reaches `reached` and
+    /// builds `want`. A wrong file anywhere else on the path still fails it.
+    fn repaired_builds(
+        &self,
+        target: RestoreTarget,
+        reached: Txid,
+        want: lsr_history::Digest,
+    ) -> Result<bool, Violation> {
+        let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
+        for one in older.iter().filter(|o| o.passes(reached)) {
+            if let Some(built) = one.repaired(self.remote, self.files, target)?
+                && built.reached == reached
+                && built.digest == want
+            {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Counts a restore that reached `reached` past a key holding its older content.
+    fn count_past_older(&self, reached: Txid) -> Result<(), Violation> {
+        let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
+        if older.iter().any(|o| o.passes(reached)) {
+            self.past_older.set(self.past_older.get().saturating_add(1));
+        }
+        Ok(())
     }
 
     /// Restores `target`, taking the earlier state when an instant falls
@@ -464,6 +469,7 @@ impl Judge<'_> {
             .ok_or_else(|| {
                 bug_fault(format!("no commit known for transaction {}", reached.get()))
             })?;
+        self.count_past_older(reached)?;
         // Equal digests are equal images. Unequal ones are compared page by page, on a database
         // the restore builds again, to name the first page that differs; an image that differs
         // only in what the comparison ignores (the page size) passes, as it always has.
@@ -471,7 +477,7 @@ impl Judge<'_> {
             && let Ok((_, db)) = crate::restores::run(self.remote, target)?
             && let Some(page) = first_diff(&commit.image, &db)
         {
-            if self.passes_older_content(reached)? {
+            if self.repaired_builds(target, reached, self.restores.image(commit))? {
                 self.through_older
                     .set(self.through_older.get().saturating_add(1));
                 return Ok(Answer::Reached {
