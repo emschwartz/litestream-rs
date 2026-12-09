@@ -2,9 +2,10 @@
 //! (`HttpFault::LandsLate`, `Op::LandLate`).
 
 use lsr_core::StoreOp;
-use lsr_sim::generate::{Hold, HttpFault, HttpShape, MetaOp, Op};
+use lsr_sim::generate::{Hold, HttpFault, HttpShape, MetaOp, Op, WalOp};
+use lsr_sim::ladder::Ladder;
 use lsr_sim::run::run_ops;
-use lsr_sim::{FaultShape, Opts, Seed, Target};
+use lsr_sim::{AfterRestart, FaultShape, Opts, Seed, Target};
 
 fn commit() -> Op {
     Op::Commit {
@@ -663,5 +664,63 @@ fn a_late_delete_of_a_snapshot_written_again_loses_it_and_restores_refuse() {
     assert!(
         report.reach.get("check.lost") > 0,
         "no refusal was judged over the loss"
+    );
+}
+
+/// Another writer's file at transaction 3 stands when a boot refuses replica files through 3, so
+/// the engine stops for it. The engine's own put of 3, sent before and answered as lost, then lands
+/// over that file. The engine stays stopped and reports the same refusal on every later tick; the
+/// runner judged each one again against the replica as it now is, found no other writer's file
+/// standing and staging intact, and called the refusal an engine bug. A refusal is judged in the
+/// tick that made it, against the replica that boot listed.
+#[test]
+fn a_late_put_over_another_writers_file_does_not_reopen_the_refusal() {
+    let ops = [
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 30,
+        },
+        Op::Shrink { pages: 3 },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 7,
+        },
+        Op::CommitInTick { pages: 0 },
+        Op::SecondWriter { ticks: 1 },
+        Op::Hold {
+            hold: Hold::StoreDown(StoreOp::Read),
+            ticks: 2,
+        },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 2,
+        },
+        Op::LandLate(0),
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        overlap: true,
+        error_domain: true,
+        staging_fs: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        no_create_only: true,
+        after_restart: AfterRestart::Busy,
+        slice_bytes: std::num::NonZeroU64::new(1024),
+        ladder: Some(
+            Ladder::new(vec![3688, 14752], 44256, 85236, Some(19114), 3159)
+                .expect("a drawn ladder"),
+        ),
+        restore_polls: 1,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4fb7_e940_9e1e_f1fa), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        report.reach.get("refusal.foreign") > 0 && report.reach.get("http_fault.landed_late") > 0,
+        "the refusal and the late landing were not both reached"
     );
 }
