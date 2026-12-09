@@ -1,0 +1,12 @@
+# A compaction takes each page from the oldest input holding it instead of the newest. The excuse
+# for a merge sent again over inputs another writer replaced (docs/decisions/D448.md) accepts any
+# chain's merge, never pages that are no merge of the inputs: these scenarios still fail with it.
+name = "merge-oldest-copy-wins"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "late::a_merge_whose_input_another_writer_replaced_is_excused_with_conditional_writes",
+    "late::a_merge_whose_input_was_replaced_while_it_sliced_is_excused",
+]
+unaided = 100
