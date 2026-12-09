@@ -87,6 +87,24 @@ fn bridge_cap_slices(slice: u64, page: u64) -> u64 {
     slices_of(ltx_bytes_at_most(1, page), slice).saturating_add(1)
 }
 
+/// Of the level-0 keys in `stored` that end at `tip`, the one a boot reads back (the one that
+/// starts first, so a bridge when there is one, docs/decisions/D431.md, as the engine's
+/// `listed_tail` picks it), when `damaged` names it and `torn` says its stored bytes do not
+/// decode whole; `None` otherwise. The store's record alone is not enough: it keeps a key it
+/// damaged once after a whole write over it and after the key is gone, and it names a single-id
+/// file under a sound bridge that ends at the same id (docs/decisions/D478.md).
+fn torn_tip(
+    tip: Txid,
+    stored: &[FileKey],
+    damaged: &[FileKey],
+    torn: impl Fn(&FileKey) -> bool,
+) -> Option<FileKey> {
+    let tail = (stored.iter().copied())
+        .filter(|key| key.level() == lsr_core::Level::ZERO && key.range().max() == tip)
+        .min_by_key(|key| key.range().min())?;
+    (damaged.contains(&tail) && torn(&tail)).then_some(tail)
+}
+
 /// Whether `key` is a bridge: a level-0 file of two ids.
 fn is_bridge(key: &FileKey) -> bool {
     key.level() == lsr_core::Level::ZERO && key.range().min().next() == Some(key.range().max())
@@ -2117,22 +2135,14 @@ impl Runner {
         }
     }
 
-    /// Whether the replica's newest transaction is a level-0 file the store itself damaged, whose
-    /// bytes are still damaged now, and staging has no copy of it to send again. Nothing the
-    /// engine may do repairs that. Damage anywhere else, or a copy still staged, is no excuse: an
-    /// upload that stays degraded then is stuck.
+    /// Whether the replica's newest level-0 file, as a boot reads it back, is one the store itself
+    /// damaged, whose stored bytes still do not decode whole ([`Self::damaged_tip_key`]), and
+    /// staging has no copy of it to send again. Nothing the engine may do repairs that. Damage
+    /// anywhere else, damage a whole write has since replaced, or a copy still staged, is no
+    /// excuse: an upload that stays degraded then is stuck (docs/decisions/D478.md).
     fn tip_damaged(&self) -> bool {
-        let Some(tip) = self.w.remote_newest().and_then(Txid::new) else {
-            return false;
-        };
-        // The tip's key holds two ids when it is a bridge (docs/decisions/D431.md), so it is found
-        // by where it ends, not built from the tip alone.
-        let staged = self.w.staged_level_zero();
-        self.w.remote_faults.damaged().iter().any(|key| {
-            key.level() == lsr_core::Level::ZERO
-                && key.range().max() == tip
-                && !staged.contains(key)
-        })
+        self.damaged_tip_key()
+            .is_some_and(|key| !self.w.staged_level_zero().contains(&key))
     }
 
     /// Whether the replica's newest level-0 file, as a boot reads it back, is one the store itself
@@ -2157,13 +2167,13 @@ impl Runner {
     /// store's record alone keeps a key it damaged once even after a whole write over it.
     fn damaged_tip_key(&self) -> Option<FileKey> {
         let tip = self.w.remote_newest().and_then(Txid::new)?;
-        let tail = (self.w.remote_raw.stored().into_iter())
+        let stored: Vec<FileKey> = (self.w.remote_raw.stored().into_iter())
             .map(|info| info.key)
-            .filter(|key| key.level() == lsr_core::Level::ZERO && key.range().max() == tip)
-            .min_by_key(|key| key.range().min())?;
-        let torn = crate::world::read_all(&self.w.remote_raw, &tail)
-            .is_ok_and(|bytes| crate::world::decoded(&bytes).is_none());
-        (torn && self.w.remote_faults.damaged().contains(&tail)).then_some(tail)
+            .collect();
+        torn_tip(tip, &stored, &self.w.remote_faults.damaged(), |key| {
+            crate::world::read_all(&self.w.remote_raw, key)
+                .is_ok_and(|bytes| crate::world::decoded(&bytes).is_none())
+        })
     }
 
     /// The staged files past the replica's newest transaction, while that one is damaged for good
