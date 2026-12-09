@@ -54,7 +54,10 @@
 //! every page but `_litestream_seq`'s, with that page pinned by its value, the states in
 //! commit order as the transactions go up. Go restores the replica's newest transaction to the
 //! same pages. The last process stops with SIGINT, and a restore at the newest transaction, by
-//! both, equals the database exactly.
+//! both, equals the database exactly. An id inside a level-0 file of several ids, before its
+//! last, names no state: Rust's first start over the empty replica writes its first file as the
+//! bridge `1-2` (docs/decisions/D431.md), so id 1 was never committed. A restore there must be
+//! refused by both, Rust as inside that file and Go as unavailable, as Go refuses it.
 //!
 //! One exception, for Go builds before v0.5.19 (bcd69ae) only (`GoBuild::reads_wal_index_end`;
 //! #38): such a build reads the WAL file to its last valid frame, so when Rust was stopped
@@ -97,7 +100,7 @@ use lsr_compat::{
     l0_starting_at, list, position, real_now_ms, restore_replica, restore_with_go, snapshots,
     uploaded, wait_boot_file, wait_staged_past, wait_until, wait_uploaded,
 };
-use lsr_core::{Level, RestoreTarget};
+use lsr_core::{Level, PlanOutcome, RestoreError, RestoreTarget};
 use lsr_ltx::Txid;
 use oracle::{Held, Oracle, State, capture, live_seq, restored, seq_root};
 use rusqlite::Connection;
@@ -846,11 +849,17 @@ impl Run {
         };
         let from = self.checked;
         let live = live_seq(&self.fixture);
+        let bridges = bridges(&self.fixture.replica);
         let mut last: Option<State> = None;
         for txid in from + 1..=newest.get() {
             let out = self.output("rs.db");
             let target = RestoreTarget::Txid(Txid::new(txid).expect("txid"));
             let result = restore_replica(&self.fixture.replica, target, &out).expect("sink");
+            if bridges.iter().any(|&(min, max)| (min..max).contains(&txid)) {
+                self.refused_inside_bridge(txid, &result, at);
+                self.checked = txid;
+                continue;
+            }
             assert!(
                 result.is_ok(),
                 "{at}: Rust cannot restore {txid:#x}: {result:?}"
@@ -881,6 +890,35 @@ impl Run {
             assert_eq!(go.pages, last.pages, "{at}: Go and Rust at {newest}");
         }
         newest.get() - from
+    }
+
+    /// `txid` lies inside a level-0 file of several ids, before its last: an id no commit
+    /// took. Rust refuses it as inside that file and Go as unavailable, so a restore there is
+    /// an error on both sides, never a state.
+    fn refused_inside_bridge(
+        &self,
+        txid: u64,
+        rust: &Result<lsr_core::Restored, RestoreError>,
+        at: &str,
+    ) {
+        let inside = |file: &lsr_core::FileKey| {
+            file.level() == Level::ZERO
+                && (file.range().min().get()..file.range().max().get()).contains(&txid)
+        };
+        assert!(
+            matches!(rust, Err(RestoreError::NoPlan(no))
+                if matches!(no.outcome(), PlanOutcome::InsideFile { file, .. } if inside(file))),
+            "{at}: Rust at {txid:#x}, inside a bridge: {rust:?}"
+        );
+        let out = self.output("go.db");
+        let target = Target::Txid { txid };
+        let go = restore_with_go(&self.go, &self.config, &self.fixture.db, &out, target)
+            .expect("go runs");
+        assert!(
+            matches!(&go, GoRestore::Refused { detail } if detail.contains("no matching backup files")),
+            "{at}: Go at {txid:#x}, inside a bridge: {go:?}"
+        );
+        println!("{at}: {txid:#x} lies inside a bridge; Go and Rust both refuse it");
     }
 
     /// Before a Go boot: the uncommitted WAL tail it may take, if the files hold one.
@@ -1087,6 +1125,20 @@ impl Run {
             );
         }
     }
+}
+
+/// The level-0 files of `replica` that span more than one id, as (first, last). Each is a
+/// bridge (docs/decisions/D425.md, D431.md): ids before its last were burned, not committed,
+/// so they name no state of the database. Every start over an empty replica writes one, `1-2`.
+fn bridges(replica: &Path) -> Vec<(u64, u64)> {
+    list(replica)
+        .expect("listing")
+        .files
+        .iter()
+        .filter(|f| f.key.level() == Level::ZERO)
+        .map(|f| (f.key.range().min().get(), f.key.range().max().get()))
+        .filter(|(min, max)| min < max)
+        .collect()
 }
 
 /// Alternates Go and Rust on one prefix for one build, from `seed`, Rust started as `launch`
