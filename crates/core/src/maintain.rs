@@ -32,7 +32,9 @@
 //! (so a compaction never makes its output look older than its inputs), which a
 //! compaction at the start of a window finds in the window before: the file's own
 //! time cannot close the window, so the engine remembers, in memory, that its
-//! compaction did ([`MaintainState::drained_since`], `docs/decisions/D242.md`).
+//! compaction did ([`MaintainState::drained_since`], `docs/decisions/D242.md`). What a short
+//! pass remembers reads the same record, so no pass lists the replica only to learn it
+//! (`docs/decisions/D456.md`).
 //! A job of [`MAX_INPUTS`] files may have left a backlog and closes nothing:
 //! 300 source files drain as three jobs in one window and the last one closes it.
 //! A level is so compacted once per window, as Go's level monitor fires once per
@@ -474,14 +476,22 @@ fn next_window(now: Timestamp, interval: Interval) -> (Timestamp, Timestamp) {
 }
 
 /// When the window of a level that compacts every `interval` next opens, if `output` (a file
-/// this engine just wrote there) was created inside the current one: the planner then waits for
-/// the next window ([`created_after`]). `None` when the window stays open.
-fn window_closed_by(output: &FileInfo, now: Timestamp, interval: Interval) -> Option<Timestamp> {
+/// this engine just wrote there) closed the current one: it was created inside it
+/// ([`created_after`]), or the compaction that wrote it took every source file the level had
+/// (`state`, which records the job first). The planner then waits for the next window, so a
+/// short pass needs no listing to learn it. `None` when the window stays open, as after a job
+/// of [`MAX_INPUTS`] files that may have left a backlog.
+fn window_closed_by(
+    output: &FileInfo,
+    state: &MaintainState,
+    now: Timestamp,
+    interval: Interval,
+) -> Option<Timestamp> {
     let (start, next) = next_window(now, interval);
-    output
+    let created = output
         .created_at()
-        .filter(|created| created.at() > start)
-        .map(|_| next)
+        .is_some_and(|created| created.at() > start);
+    (created || state.drained_since(output.key.level(), start)).then_some(next)
 }
 
 /// When maintenance next lists the replica after an upload at `now`: the
