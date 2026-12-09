@@ -58,6 +58,7 @@ fn a_file_moved_up_was_staged_when_the_slot_took_it() {
         Counts {
             staged: 1,
             moved_up: 1,
+            moved_up_bytes: 1,
             given_up: 0
         }
     );
@@ -81,9 +82,20 @@ fn a_file_deleted_from_the_slot_unmoved_was_given_up() {
         Counts {
             staged: 2,
             moved_up: 0,
+            moved_up_bytes: 0,
             given_up: 2
         }
     );
+}
+
+/// A move written twice moved one file's bytes: the second copy is counted as a move, never
+/// as bytes a move may write, so a tick's staged-bytes bound allows one copy of each.
+#[test]
+fn a_file_moved_up_twice_moved_its_bytes_once() {
+    let raw = [put(LEVEL, 3, 30), put(0, 3, 30), put(0, 3, 30)];
+    let (_, counts) = as_staged(&raw, 0);
+    assert_eq!(counts.moved_up, 2);
+    assert_eq!(counts.moved_up_bytes, 1);
 }
 
 /// A level-0 put of other bytes than the slot's is no move: it is a staging of its own, and
@@ -118,6 +130,7 @@ fn counts_start_where_asked() {
         Counts {
             staged: 0,
             moved_up: 1,
+            moved_up_bytes: 1,
             given_up: 0
         }
     );
