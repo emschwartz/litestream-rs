@@ -2683,8 +2683,12 @@ impl Actor {
         // An id one of this engine's own drops vouched for holds its own
         // earlier upload on the replica (one whose answer was lost), not
         // another writer's: that object stands, and the staged file that
-        // took its id goes, as for a staged file that changed.
-        let vouched = self.engine.reach.vouches(from);
+        // took its id goes, as for a staged file that changed. So does an id
+        // the held takeover record covers, as the boot judges it: a bridge's
+        // record keeps its ids this engine's own across a restart, and a
+        // bridge staged again after a drop meets its own earlier bridge there
+        // (docs/decisions/D495.md).
+        let vouched = self.engine.reach.vouches(from) || self.kept.takeovers.covers(from);
         let ours = match token {
             Some(token) if !vouched => still_holds(env.staging, &token).await,
             Some(_) | None => Ok(false),

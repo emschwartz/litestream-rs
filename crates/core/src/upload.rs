@@ -1142,8 +1142,12 @@ async fn taken<L: Role, S: Role>(
     if same_bytes(staging, remote, &key).await.map_err(relist)? {
         return Ok(Some(already));
     }
-    // The relist judges the refused key from a fresh listing and a byte compare.
-    let (listed, _, _) = list_step(list_first(state), staging, remote, newest_staged, None).await?;
+    // The relist judges the refused key from a fresh listing and a byte compare, against what
+    // the ledger takes as this engine's own, as the uploader's own listing is: an id in doubt
+    // a lost put of an earlier process landed at is not another writer's (docs/decisions/D495.md).
+    let bound = reach.own_through(newest_staged);
+    let (listed, _, _) =
+        list_step(list_first(state), staging, remote, bound, reach.vouched()).await?;
     // The bucket just refused the key as taken, yet the listing ends below it: a listing that
     // hides the newest file. Taken as it stands, it would plan the same key again, and the
     // refusal, the read-back and the relist would repeat with no wait inside one tick (issue
