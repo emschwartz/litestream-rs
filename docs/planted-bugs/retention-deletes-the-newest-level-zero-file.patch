@@ -1,0 +1,40 @@
+diff --git a/crates/core/src/maintain/retain.rs b/crates/core/src/maintain/retain.rs
+index 810a17d62..4d8eb8f6c 100644
+--- a/crates/core/src/maintain/retain.rs
++++ b/crates/core/src/maintain/retain.rs
+@@ -183,7 +183,7 @@ pub(super) fn retention(
+     let Some(newest_created_at) = newest_created_at else {
+         return Ok(Retention::Wait { until: None });
+     };
+-    let anchor = now.min(newest_created_at);
++    let anchor = now;
+     let found = match candidates(
+         inventory,
+         anchor,
+@@ -610,7 +610,7 @@ fn level_zero(
+     let cover = merged_ranges(kept);
+     let files = inventory.level(Level::ZERO);
+     let mut chosen = 0_usize;
+-    for (at, info) in files.iter().enumerate().take(files.len().saturating_sub(1)) {
++    for (at, info) in files.iter().enumerate().take(files.len()) {
+         if !by_keys(scan, &cover, info) {
+             continue;
+         }
+@@ -770,7 +770,7 @@ pub(super) fn short_level_zero(
+     let Some(newest_created_at) = newest else {
+         return Ok(nothing);
+     };
+-    let anchor = now.min(newest_created_at);
++    let anchor = now;
+     // One run per level: `merged_ranges` folds each run in one ascending pass.
+     let listed_levels: Vec<&[FileInfo]> = Level::COMPACTION
+         .iter()
+@@ -801,7 +801,7 @@ pub(super) fn short_level_zero(
+     let level_one_start = Level::new(1)
+         .and_then(|one| listed.level(one).first())
+         .map(|info| info.key.range().min());
+-    for (at, info) in files.iter().enumerate().take(files.len().saturating_sub(1)) {
++    for (at, info) in files.iter().enumerate().take(files.len()) {
+         if keys.len() == MAX_DELETE {
+             settled_min = info.key.range().min();
+             break;
