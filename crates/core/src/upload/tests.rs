@@ -1883,6 +1883,11 @@ fn a_tail_that_fails_two_reads_beside_a_vouched_id_is_not_written_over() {
 
 /// A bridge over transactions `n` and `n + 1`: a whole-database file of two ids.
 fn encode_bridge(n: u64) -> Vec<u8> {
+    encode_bridge_filled(n, 9)
+}
+
+/// [`encode_bridge`] with every page byte `fill`: another bridge under the same key.
+fn encode_bridge_filled(n: u64, fill: u8) -> Vec<u8> {
     let page_size = ps();
     let header = Header::new(HeaderFields {
         tracked: false,
@@ -1900,7 +1905,7 @@ fn encode_bridge(n: u64) -> Vec<u8> {
         encoder
             .write_page(
                 PageNo::new(pgno, page_size).unwrap(),
-                &vec![9; page_size.bytes()],
+                &vec![fill; page_size.bytes()],
             )
             .unwrap();
     }
@@ -1912,6 +1917,37 @@ fn bridge_key(n: u64) -> FileKey {
         Level::ZERO,
         TxidRange::new(txid(n), txid(n.saturating_add(1))).unwrap(),
     )
+}
+
+/// A bridge `1-2` staged again after a drop meets another `1-2` under its key (this engine's
+/// own earlier bridge), and its create-only put is refused. A lost put of `3` from before a
+/// restart landed past it, at the id in doubt that staging held when the boot began. The relist
+/// after the refusal judges the replica against the ledger's own reach, as the uploader's
+/// listing does: `3` is this engine's own file, not another writer's (docs/decisions/D481.md).
+#[test]
+fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
+    let (staging, remote) = (MemStore::new(), MemStore::new());
+    put_bytes(&staging, bridge_key(1), &encode_bridge(1));
+    let earlier = encode_bridge_filled(1, 7);
+    put_bytes(&remote, bridge_key(1), &earlier);
+    put_bytes(&remote, key(3), &encode(3));
+    let witnesses = Witnesses::trust_all(&staging);
+    let doubt = Some(txid(3));
+    let mut reach = ReplicaReach::booted(UploadState::At(None), doubt, Some(txid(4)));
+    assert_eq!(reach.own_through(Some(txid(2))), doubt);
+    let mut budget = SLICE.get();
+    let step = block_on(upload_step(
+        &mut reach,
+        (&Staging(&staging), &Replica(&remote)),
+        Some(txid(2)),
+        (&witnesses, WriteMode::New),
+        (&mut InFlight::default(), &mut budget),
+    ));
+    let uploaded = step
+        .expect("the engine's own landed put read as another writer's")
+        .expect("the step ended");
+    assert_eq!(uploaded.state, UploadState::At(doubt));
+    assert_eq!(read_all(&remote, &bridge_key(1)), earlier);
 }
 
 /// The replica's newest file is the staged bridge's key, torn. The staged copy replaces it, and
