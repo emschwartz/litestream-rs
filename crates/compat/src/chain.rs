@@ -594,7 +594,8 @@ impl Chain {
     /// Commits big inserts until the actor has run a TRUNCATE checkpoint and synced what it
     /// wrote, so the run ends on a WAL restart. The actor only truncates after a PASSIVE
     /// checkpoint failed at the truncate threshold, so an application reader holds the log
-    /// until a checkpoint reports busy and then lets go.
+    /// until a checkpoint reports busy, or reports its backlog copy held back by that reader,
+    /// and then lets go.
     ///
     /// # Errors
     /// [`CompatError`] when SQLite refuses or no truncate happened within the bound.
@@ -615,7 +616,15 @@ impl Chain {
             if ran(CheckpointMode::Truncate, false) {
                 return Ok(());
             }
-            if ran(CheckpointMode::Passive, true) || ran(CheckpointMode::Truncate, true) {
+            let held_back = self
+                .events
+                .iter()
+                .skip(from)
+                .any(|e| matches!(e, Event::CheckpointHeldBack { .. }));
+            if held_back
+                || ran(CheckpointMode::Passive, true)
+                || ran(CheckpointMode::Truncate, true)
+            {
                 reader = None;
             }
         }
