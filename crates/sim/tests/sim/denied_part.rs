@@ -162,6 +162,14 @@ fn a_part_refused_in_another_tasks_step_is_reported_at_the_next_poll() {
                     continue;
                 }
                 carried_seeds += 1;
+                // The upload's next poll was judged by the rule for a carried refusal
+                // (`docs/decisions/D457.md`): random seeds do not reach it, so this scenario is
+                // its coverage, and every seed that carries must reach it.
+                if reach("http_fault.denial_carried.judged") == 0 {
+                    failed.push(format!(
+                        "seed {n}: the carried refusal's poll was not judged"
+                    ));
+                }
                 // The carried refusal ends in the engine's report of it or in a stop, never in
                 // a restart or a history that ends with it still owed.
                 let ended = reach("http_fault.denial_reported_later")
@@ -230,6 +238,11 @@ fn a_part_refused_in_another_tasks_step_is_reported_before_a_clean_restart() {
                     continue;
                 }
                 carried_seeds += 1;
+                if reach("http_fault.denial_carried.judged") == 0 {
+                    failed.push(format!(
+                        "seed {n}: the carried refusal's poll was not judged"
+                    ));
+                }
                 if reach("http_fault.denial_reported_later") == 0
                     || reach("http_fault.denial_lost_at_restart") > 0
                 {
