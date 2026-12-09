@@ -213,6 +213,19 @@ fn d439_opts() -> Opts {
     }
 }
 
+/// The engine never stopped for the other writer: a scenario judging the merges of both writers'
+/// files needs the chain built, and a stop would let its assertions of "nothing refused" pass for
+/// nothing.
+fn assert_built_on_the_other_writer(report: &lsr_sim::run::RunReport) {
+    assert!(
+        !report
+            .seen
+            .iter()
+            .any(|seen| matches!(seen, Seen::Stop(lsr_core::StopCause::OtherWriter))),
+        "the engine stopped for the other writer before the chain was built"
+    );
+}
+
 /// The responses that continue past another writer: the engine builds on its files.
 fn interleave() -> lsr_core::Responses {
     lsr_core::Responses {
@@ -361,6 +374,7 @@ fn a_mixed_chain_with_no_shrink_excuses_no_refusal() {
         },
     )
     .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_built_on_the_other_writer(&report);
     // The other writer's files stood and the snapshot merged them; nothing was refused.
     assert_eq!(
         report.reach.get("second_writer.put"),
@@ -406,6 +420,7 @@ fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
         },
     )
     .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_built_on_the_other_writer(&report);
     // The other writer's files stood, the snapshot merged the chain, and nothing was refused.
     assert_eq!(
         report.reach.get("second_writer.put"),
@@ -441,8 +456,18 @@ fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
     if let Some(op) = shrink.checked_sub(1).and_then(|at| ops.get_mut(at)) {
         *op = Op::CommitInTick { pages: 8 };
     }
-    let report = run_ops(Seed::new(0x4696_5a02_acf1_824c), &ops, &mixed_chain_opts())
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(
+        Seed::new(0x4696_5a02_acf1_824c),
+        &ops,
+        &Opts {
+            // As `a_mixed_chain_with_no_shrink_excuses_no_refusal`: the default responses stop
+            // before the chain exists.
+            responses: interleave(),
+            ..mixed_chain_opts()
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_built_on_the_other_writer(&report);
     assert_eq!(
         report.reach.get("second_writer.put"),
         2,
