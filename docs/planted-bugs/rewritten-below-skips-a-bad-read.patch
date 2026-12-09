@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/recover.rs b/crates/core/src/recover.rs
+index dc6f92e6e..127b542e1 100644
+--- a/crates/core/src/recover.rs
++++ b/crates/core/src/recover.rs
+@@ -494,7 +494,7 @@ async fn rewritten_below<L: Role, R: Read + Seek>(
+             Some((header, view)) => (*header, Some(*view)),
+             None => match read_judged(staging, key, Some(wal.reborrow()), follows).await? {
+                 Some(read) => read,
+-                None => return Ok(Below::Unverified),
++                None => break,
+             },
+         };
+         let Some(at) = Origin::of(&header).filter(follows) else {
