@@ -222,3 +222,72 @@ fn the_first_refused_upload_of_the_tail_process_is_no_waste() {
     // What the excuse rests on: the tail's process met the store's refusal once.
     assert_eq!(report.reach.get("tail.create_only_refusal_excused"), 1);
 }
+/// Simulator seed 0x217, shortened: a store without conditional writes, multipart uploads and
+/// the healthy tail. A level-1 merge was planned create-only while its inputs had yet to open;
+/// a level-0 upload was refused meanwhile, and the merge then began its output create-only all
+/// the same, so the store refused that too once every byte of it was sent. The merge now writes
+/// under the guard of the tick that begins its output, and the tail's process meets one refusal.
+#[test]
+fn a_merge_planned_before_a_refused_upload_begins_its_output_as_a_replace() {
+    use lsr_sim::generate::{MetaOp, WalOp};
+    use lsr_sim::{EnvFault, Hold};
+    let ops = [
+        Op::Spill,
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 133,
+        },
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 87,
+        },
+        Op::Hold {
+            hold: Hold::LyingDisk,
+            ticks: 9,
+        },
+        Op::Hold {
+            hold: Hold::Hang(StoreOp::Read),
+            ticks: 42,
+        },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::RegrowWithoutCommitMarks(1_544_240_318_731_800_801)),
+            ticks: 38,
+        },
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::Hold {
+            hold: Hold::ReadersHeld,
+            ticks: 26,
+        },
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 186,
+        },
+        Op::CommitInTick { pages: 0 },
+        Op::Meta(MetaOp::DeleteAll),
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 198,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        overlap: true,
+        error_domain: true,
+        staging_fs: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        no_create_only: true,
+        latency_tail: true,
+        clock_law: ClockLaw::EachRead,
+        slice_bytes: std::num::NonZeroU64::new(256),
+        remote_parts: lsr_sim::remote::Parts::new(64, 2),
+        permanent: vec![lsr_sim::run::Condition::UploadsHang],
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x217), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    // What the scenario rests on: the tail's process met the store's refusal, once.
+    assert_eq!(report.reach.get("tail.create_only_refusal_excused"), 1);
+}
