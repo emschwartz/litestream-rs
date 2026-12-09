@@ -1,5 +1,19 @@
 # A refused upload part is reported as a refusal to retry (`StoreRefused`) instead of the access
 # an operator must fix: the cause the engine reports when it polls the upload names the wrong fix.
+#
+# Which rule kills it (docs/decisions/D457.md). In the named scenario, seeds whose part is refused in
+# the tick that polls it fail on the refusal judge's in-tick check ("... reported [StoreRefused]").
+# The seeds that carry the refusal to a later tick (7 of 64) fail on the rule for a carried refusal
+# ("StoreRefused at the upload's next poll"); with that rule disabled they fail only on the drain at
+# the end of the history ("a task is degraded"). No engine plant can show the defect only at the
+# later poll: the engine's state when it meets the refusal is the same in both kinds of seed (the
+# send in flight, nothing yet sent in the step), since only the simulator knows in which tick the
+# part was refused. The checker canary for the carried rule alone is the unit test
+# `run::remote_s3::tests::a_carried_refusal_answered_with_another_cause_at_the_poll_fails`.
+#
+# The unaided budget measures the in-tick check: random seeds carry no refusal (D457, coverage),
+# so the swarm finds this plant only through that check (first at seed 0x37 from seed 1, and at
+# 89 of 100 from the nightly base).
 name = "part-denial-reported-as-refused"
 fix = "claude/seed-permission-report"
 package = "lsr-sim"
