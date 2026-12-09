@@ -291,3 +291,91 @@ fn a_merge_planned_before_a_refused_upload_begins_its_output_as_a_replace() {
     // What the scenario rests on: the tail's process met the store's refusal, once.
     assert_eq!(report.reach.get("tail.create_only_refusal_excused"), 1);
 }
+
+/// Simulator seed 0x496bef42e3b041bb, shortened: a store without conditional writes and
+/// multipart uploads, two at once. A level-0 upload and a merge's output were both begun
+/// create-only before the store refused either; both were sent whole and refused. The engine
+/// could not have known when it began the second, so neither counts as waste in the healthy
+/// tail (docs/decisions/D472.md).
+#[test]
+fn a_refused_upload_begun_before_the_first_refusal_was_answered_is_no_waste() {
+    use std::io::ErrorKind;
+
+    use lsr_ltx::PageSize;
+    use lsr_sim::generate::{MetaOp, WalOp};
+    use lsr_sim::{Hold, ladder::Ladder};
+    let ops = [
+        Op::Vacuum {
+            page_size: PageSize::new(2048),
+        },
+        Op::OtherConnectionCommit { pages: 3 },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::TruncateAtFrame(1)),
+            ticks: 7,
+        },
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 4,
+        },
+        Op::Commit {
+            pages: 0,
+            grow: true,
+        },
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 0,
+        },
+        Op::Commit {
+            pages: 1,
+            grow: true,
+        },
+        Op::Tick,
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 4,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 1,
+            shape: FaultShape::ChecksumMismatch,
+        },
+        Op::StagingDamage(MetaOp::FlipNewestByte),
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::List,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::List,
+                kind: ErrorKind::ConnectionReset,
+            }),
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        no_create_only: true,
+        clock_law: ClockLaw::EachRead,
+        truncate_pages: std::num::NonZeroU32::new(2),
+        slice_bytes: std::num::NonZeroU64::new(256),
+        remote_parts: lsr_sim::remote::Parts::new(256, 2),
+        ladder: Some(
+            Ladder::new(vec![4908, 14724], 58896, 92918, Some(13236), 2574).expect("a ladder"),
+        ),
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x496b_ef42_e3b0_41bb), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    // What the excuse rests on: a refusal of an upload begun while the first was in flight.
+    assert!(
+        report
+            .reach
+            .get("tail.create_only_refusal_in_flight_excused")
+            >= 1
+    );
+}
