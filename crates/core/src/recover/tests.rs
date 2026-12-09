@@ -865,8 +865,10 @@ fn the_loader_reads_the_newest_file_and_matches_the_last_page() {
     let wal = fresh();
     let store = crate::MemStore::new();
     let good = encode_newest_staged(&wal, 2, &[(1, 1), (2, 2), (3, 3)], 3);
+    // Transaction 1's own file, made over the same range: it does not chain below the newest.
+    let older = encode_newest_staged(&wal, 1, &[(1, 1), (2, 2), (3, 3)], 3);
     crate::conformance::block_on(async {
-        put(&store, 1, &good).await;
+        put(&store, 1, &older).await;
         put(&store, 2, &good).await;
         let mut r = reader(wal.file_bytes());
         let newest_staged = NewestStagedFile::load(&store, Some(BootWal::recovered(&mut r)))
@@ -1665,70 +1667,63 @@ proptest! {
                 prop_assert!(is_rewound(recovered), "{fills:?} {size}: {recovered:?}");
             }
         }
-        // The boot's separate header probe of the staged file came back with a bit flipped:
-        // a probe that still decodes to another header must get no verdict, whatever the WAL.
-        let bytes = second_tx_file(&fresh());
-        let own = <[u8; HEADER_LEN]>::try_from(&bytes[..HEADER_LEN]).unwrap();
-        let flipped = probe.and_then(|(byte, bit)| {
-            let mut raw = own;
-            raw[byte] ^= 1 << bit;
-            lsr_ltx::Header::decode(&raw).ok()
-        });
-        let header = lsr_ltx::Header::decode(&own).unwrap();
-        if let Some((flipped, at)) = flipped
-            .filter(|flipped| *flipped != header)
-            .and_then(|flipped| Origin::of(&flipped).map(|at| (flipped, at)))
-        {
-            let got = crate::conformance::block_on(async {
-                let mut r = reader(now.file_bytes());
-                let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(txid(2)));
-                let wal = Some(BootWal::recovered(&mut r));
-                view_known_or_checked(&Staging(&store), None, key, &flipped, at, wal).await
-            });
-            prop_assert!(got.is_err(), "{probe:?} over {fills:?} {size}: {got:?}");
+        // The read of the staged file came back with a bit of its header flipped: the boot gets
+        // the clean verdict or an unreadable file, never a verdict resting on the flipped bytes.
+        if let Some((byte, bit)) = probe {
+            let byte = u64::try_from(byte).unwrap();
+            let bytes = second_tx_file(&fresh());
+            let clean = load_newest_flipped(&now, &bytes, None);
+            let got = load_newest_flipped(&now, &bytes, Some((byte, bit)));
+            prop_assert!(
+                got == clean || got == NewestStagedFile::Unreadable { txid: txid(2) },
+                "{probe:?} over {fills:?} {size}: {got:?}"
+            );
         }
     }
 }
 
-/// A boot reads a staged file's header on its own, then reads the whole file on the read that
-/// verifies it. A probe that came back with other bytes (a bit flipped in transit, the file
-/// replaced between the two reads) is no part of that read: a verdict that rests on it, such as
-/// a chain tip that no longer matches the WAL or a transaction id the file does not hold, would
-/// snapshot a database nothing rewound. So a probe that decodes but is not the file's own
-/// header gets no verdict at all, over every single-bit flip of the header.
+/// The newest staged file as a boot over `now` loads it, transaction 2's file staged as `file`,
+/// its read returning bit `flip.1` of byte `flip.0` flipped once.
+fn load_newest_flipped(now: &FakeWal, file: &[u8], flip: Option<(u64, u8)>) -> NewestStagedFile {
+    let store = crate::mem::flip::FlipOnce::default();
+    let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(txid(2)));
+    *store.flip.lock().unwrap() = flip.map(|(at, bit)| (key, at, bit));
+    crate::conformance::block_on(async {
+        put(&store.inner, 2, file).await;
+        let mut r = reader(now.file_bytes());
+        NewestStagedFile::load(&store, Some(BootWal::recovered(&mut r)))
+            .await
+            .unwrap()
+            .unwrap()
+    })
+}
+
+/// A read of the newest staged file that comes back with a bit of its header flipped (in
+/// transit, or the file replaced under the read) is judged on nothing but what that read
+/// verified: a chain tip, a transaction id or a commit size the file does not hold must never
+/// reach the verdict and snapshot a database nothing rewound. Over every single-bit flip of the
+/// header, the boot gets the clean verdict or an unreadable file, which it doubts and reads again.
 #[test]
 fn a_header_probe_the_verified_read_disagrees_with_gets_no_verdict() {
     let wal = fresh();
     let bytes = second_tx_file(&wal);
-    let own = <[u8; HEADER_LEN]>::try_from(&bytes[..HEADER_LEN]).unwrap();
-    let header = lsr_ltx::Header::decode(&own).unwrap();
-    let store = crate::MemStore::new();
-    let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(txid(2)));
-    crate::conformance::block_on(put(&store, 2, &bytes));
-    let mut judged = 0;
-    for byte in 0..HEADER_LEN {
+    let clean = load_newest_flipped(&wal, &bytes, None);
+    assert!(matches!(
+        clean,
+        NewestStagedFile::Readable {
+            last_page: LastPageCheck::Match { .. },
+            ..
+        }
+    ));
+    for byte in 0..u64::try_from(HEADER_LEN).unwrap() {
         for bit in 0..8 {
-            let mut probe = own;
-            probe[byte] ^= 1 << bit;
-            let Some(flipped) = lsr_ltx::Header::decode(&probe)
-                .ok()
-                .filter(|h| *h != header)
-            else {
-                continue;
-            };
-            let Some(at) = Origin::of(&flipped) else {
-                continue;
-            };
-            let got = crate::conformance::block_on(async {
-                let mut r = reader(wal.file_bytes());
-                let wal = Some(BootWal::recovered(&mut r));
-                view_known_or_checked(&Staging(&store), None, key, &flipped, at, wal).await
-            });
-            assert!(got.is_err(), "byte {byte} bit {bit}: {got:?}");
-            judged += 1;
+            let got = load_newest_flipped(&wal, &bytes, Some((byte, bit)));
+            assert!(
+                got == clean || got == NewestStagedFile::Unreadable { txid: txid(2) },
+                "byte {byte} bit {bit}: {got:?}"
+            );
         }
     }
-    assert!(judged > 0, "no flip decoded to another header");
 }
 
 /// `fresh`'s two transactions as level-0 files 1 and 2 the way Go stages them: no chain tip in
@@ -1738,8 +1733,8 @@ fn go_tx_files() -> [Vec<u8>; 2] {
     const FRAME: u64 = 24 + 512;
     let head = *reader(fresh().file_bytes()).header();
     let (salt1, salt2) = (head.salts().salt1, head.salts().salt2);
-    let file = |id: u64, start: u64, pages: [u32; 2], commit: u32| {
-        let origin = WalOrigin::new(32 + start * FRAME, 2 * FRAME, salt1, salt2).unwrap();
+    let file = |id: u64, offset: u64, pages: [u32; 2], commit: u32| {
+        let origin = WalOrigin::new(offset, 2 * FRAME, salt1, salt2).unwrap();
         let fields = crate::sync::header_fields(
             lsr_ltx::TxidRange::single(txid(id)),
             nz(commit),
@@ -1756,7 +1751,7 @@ fn go_tx_files() -> [Vec<u8>; 2] {
         }
         enc.finish(None).unwrap().0
     };
-    [file(1, 0, [1, 2], 2), file(2, 2, [2, 3], 3)]
+    [file(1, 32, [1, 2], 2), file(2, 32 + 2 * FRAME, [2, 3], 3)]
 }
 
 /// The boot's verdict over `now` with `go_tx_files` staged, the read of file 1 returning the
@@ -1765,7 +1760,10 @@ fn boot_over_go_files(now: &FakeWal, flip: Option<u64>) -> Result<Recovered, Fau
     let [first, second] = go_tx_files();
     let store = crate::mem::flip::FlipOnce::default();
     let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(txid(1)));
-    *store.flip.lock().unwrap() = flip.map(|at| (key, at));
+    *store
+        .flip
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = flip.map(|at| (key, at, 0));
     let newest = crate::conformance::block_on(async {
         put(&store.inner, 1, &first).await;
         put(&store.inner, 2, &second).await;

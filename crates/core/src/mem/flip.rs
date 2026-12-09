@@ -9,13 +9,13 @@ use super::MemStore;
 use crate::layout::{CreatedAt, FileInfo, FileKey, Level};
 use crate::store::{Listing, ObjectStore, PageLimit, ReadLen, StoreError, WriteMode};
 
-/// A store whose first read of `key` that covers object offset `at` returns that byte with its
-/// lowest bit flipped.
+/// A store whose first read of `key` that covers object offset `at` returns that byte with
+/// bit `bit` flipped.
 #[derive(Debug, Default)]
 pub(crate) struct FlipOnce {
     pub(crate) inner: MemStore,
-    /// The object and offset still to flip; taken by the read that flips it.
-    pub(crate) flip: Mutex<Option<(FileKey, u64)>>,
+    /// The object, offset and bit still to flip; taken by the read that flips it.
+    pub(crate) flip: Mutex<Option<(FileKey, u64, u8)>>,
 }
 
 impl ObjectStore for FlipOnce {
@@ -37,14 +37,14 @@ impl ObjectStore for FlipOnce {
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
         let mut bytes = self.inner.read(key, offset, len).await?;
         let mut flip = self.flip.lock().unwrap();
-        if let Some((wanted, at)) = *flip
+        if let Some((wanted, at, bit)) = *flip
             && wanted == *key
             && let Some(byte) = at
                 .checked_sub(offset)
                 .and_then(|i| usize::try_from(i).ok())
                 .and_then(|i| bytes.get_mut(i))
         {
-            *byte ^= 1;
+            *byte ^= 1 << (bit % 8);
             *flip = None;
         }
         Ok(bytes)
