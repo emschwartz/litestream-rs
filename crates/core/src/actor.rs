@@ -2496,7 +2496,7 @@ impl Actor {
             self.engine.maintain.passed_over,
             self.engine.job_went_last,
         );
-        let sent = self.engine.in_flight.sent();
+        let progress = self.engine.in_flight.progress();
         self.engine.syncs_ahead = 0;
         self.engine.job_went_last = false;
         // Owed or in its own turn, an upload tick is one that passed prune and maintenance over.
@@ -2533,7 +2533,7 @@ impl Actor {
                 Ok(None)
                     if last == Did::Nothing
                         && self.engine.in_flight.waits()
-                        && self.engine.in_flight.sent() == sent =>
+                        && self.engine.in_flight.progress() == progress =>
                 {
                     (
                         self.engine.syncs_ahead,

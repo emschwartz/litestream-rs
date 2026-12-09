@@ -108,7 +108,7 @@ use crate::fault::{BugSite, Fault};
 use crate::inventory::{EmptyLevels, Inventory, InventoryError};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::ltx_read::verified;
-use crate::publish::{self, Open, Unpublished, Writer};
+use crate::publish::{self, Open, Parts, Unpublished, Writer};
 use crate::reach::{Remember, ReplicaReach};
 use crate::store::{
     Again, BoxFuture, Flight, ListAt, ObjectStore, Opened, PageLimit, ReadLen, Reread, Rest,
@@ -323,7 +323,12 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
                 list_step(state, staging, remote, newest_staged, reach.vouched()).await?;
             Ok(Some(listed))
         }
-        (UploadPlan::Upload(_), Some(sending)) => {
+        (UploadPlan::Upload(key), Some(sending)) => {
+            let sending = match in_flight.under::<L, S>(sending, mode).await {
+                Ok(Some(sending)) => sending,
+                Ok(None) => return Ok(None),
+                Err(err) => return settle_put(state, key, Err(err)).map(Some),
+            };
             let stores = (staging, remote);
             put_step(reach, stores, sending, newest_staged, (in_flight, budget)).await
         }
@@ -899,7 +904,12 @@ pub(crate) struct Sending {
 
 /// The upload task's file part-way sent, if any: at most one, kept between steps.
 #[derive(Debug, Default)]
-pub(crate) struct InFlight(Option<Box<Sending>>);
+pub(crate) struct InFlight {
+    sending: Option<Box<Sending>>,
+    /// How many sends have started: a step that started one again from its first byte read
+    /// it, whatever the offset it reached says.
+    starts: u64,
+}
 
 /// The upload task's word that no send in flight is reading the staged files a caller is
 /// about to delete. Only an [`InFlight`] gives it, and no send starts while it is held.
@@ -909,19 +919,31 @@ pub(crate) struct Unsent<'a>(PhantomData<&'a mut InFlight>);
 impl InFlight {
     /// How many bytes of the file in flight were read and handed to the replica.
     pub(crate) fn sent(&self) -> Option<u64> {
-        self.0.as_ref().map(|sending| sending.offset)
+        self.sending.as_ref().map(|sending| sending.offset)
+    }
+
+    /// Where the send in flight stands: how many sends have started, and [`Self::sent`]. A
+    /// step that leaves it unchanged read nothing.
+    pub(crate) fn progress(&self) -> (u64, Option<u64>) {
+        (self.starts, self.sent())
+    }
+
+    /// A send of `token`'s file from its first byte, written as `mode` says.
+    fn start(&mut self, token: Witnessed, mode: WriteMode) -> Box<Sending> {
+        self.starts = self.starts.wrapping_add(1);
+        Sending::start(token, mode)
     }
 
     /// Whether the send in flight stopped for parts its upload has started: a tick has
     /// nothing to do on it until one ends (the upload wakes the task that asked).
     pub(crate) fn waits(&self) -> bool {
-        self.0.as_ref().is_some_and(|sending| sending.waits)
+        self.sending.as_ref().is_some_and(|sending| sending.waits)
     }
 
     /// Ends the send in flight and aborts the upload it had begun, so that any staged file
     /// may be deleted.
     pub(crate) async fn stop(&mut self) -> Unsent<'_> {
-        if let Some(sending) = self.0.take() {
+        if let Some(sending) = self.sending.take() {
             abort(sending.open).await;
         }
         Unsent(PhantomData)
@@ -930,7 +952,7 @@ impl InFlight {
     /// For a delete of staged files through `through` and no later: `None` while the file in
     /// flight is one of them.
     pub(crate) fn unsent_through(&mut self, through: Txid) -> Option<Unsent<'_>> {
-        self.0
+        self.sending
             .as_ref()
             .is_none_or(|sending| sending.token.key().range().min() > through)
             .then_some(Unsent(PhantomData))
@@ -943,13 +965,54 @@ impl InFlight {
         token: Option<&Witnessed>,
         mode: WriteMode,
     ) -> Option<Box<Sending>> {
-        match (self.0.take(), token) {
+        match (self.sending.take(), token) {
             (Some(sending), Some(token)) if sending.token == *token => Some(sending),
             (stale, token) => {
                 if let Some(stale) = stale {
                     abort(stale.open).await;
                 }
-                token.map(|token| Sending::start(*token, mode))
+                token.map(|token| self.start(*token, mode))
+            }
+        }
+    }
+
+    /// `sending` as the guard `mode` allows: `None` when it waits, kept in flight. A send
+    /// begun create-only while `mode` now replaces is one the store said, meanwhile, it
+    /// cannot make (a merge's output refused): it would refuse this one too once whole. Once
+    /// its parts are answered it starts again from its first byte as a replace
+    /// (`docs/decisions/D479.md`); until then it reads nothing more and waits for them (asking
+    /// may start the one part already waiting, on S3). The
+    /// restart costs one abort and the staged bytes read again, local reads; it saves the rest
+    /// of the file, its parts, and the commit the store would refuse.
+    ///
+    /// # Errors
+    /// A part that failed, as the send's own poll reports it; its upload is aborted.
+    async fn under<L: Role, S: Role>(
+        &mut self,
+        mut sending: Box<Sending>,
+        mode: WriteMode,
+    ) -> Result<Option<Box<Sending>>, PutError> {
+        if !(sending.mode == WriteMode::New && mode == WriteMode::Replace) {
+            return Ok(Some(sending));
+        }
+        let parts = match sending.open.as_mut() {
+            Some(open) => open.parts().await,
+            None => Ok(Parts::Settled),
+        };
+        match parts {
+            Ok(Parts::Settled) => {
+                abort(sending.open.take()).await;
+                Ok(Some(self.start(sending.token, mode)))
+            }
+            Ok(Parts::Busy) => {
+                sending.waits = true;
+                self.sending = Some(sending);
+                Ok(None)
+            }
+            Err(err) => {
+                let fault = sending.notes.fault::<L, S>(&err);
+                abort(sending.open.take()).await;
+                Err(PutError::Before(fault))
             }
         }
     }
@@ -976,7 +1039,7 @@ async fn put_step<L: Role, S: Role>(
     let outcome = match sending.advance(staging, remote, budget).await {
         Ok(stopped @ (Reached::Budget | Reached::Full)) => {
             sending.waits = matches!(stopped, Reached::Full);
-            in_flight.0 = Some(sending);
+            in_flight.sending = Some(sending);
             return Ok(None);
         }
         Ok(Reached::End) => {
@@ -1072,7 +1135,7 @@ async fn taken<L: Role, S: Role>(
     }
     if remote_torn(remote, &key).await.map_err(relist)? {
         // The staged file replaces it, sent a slice a step from its first byte as any file is.
-        in_flight.0 = Some(Sending::start(*token, WriteMode::Replace));
+        in_flight.sending = Some(in_flight.start(*token, WriteMode::Replace));
         return Ok(None);
     }
     // Both verify: a second compare decides, as the listing's read-back does.
