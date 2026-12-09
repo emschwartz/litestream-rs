@@ -1107,22 +1107,14 @@ impl World {
     /// wrappers: the inputs of the next level-1 compaction.
     #[must_use]
     pub fn remote_level_zero_pending(&self) -> u64 {
-        u64::try_from(self.remote_pending(lsr_core::Level::ZERO).len()).unwrap_or(u64::MAX)
+        self.remote_inputs_at(lsr_core::Level::ZERO)
     }
 
-    /// The most inputs a compaction over one of `damaged` could take now, read around the
-    /// wrappers: of the levels 0 to 7 where a damaged key is among the files past the newest file
-    /// one level up, the most such files. Zero when no compaction's inputs hold a damaged key.
+    /// How many files `level` holds on the replica past the newest file one level up, read
+    /// around the wrappers: the inputs of the compaction from `level`.
     #[must_use]
-    pub fn remote_inputs_over(&self, damaged: &[lsr_core::FileKey]) -> u64 {
-        lsr_core::Level::ALL
-            .into_iter()
-            .filter(|level| level.get() < 8)
-            .map(|level| self.remote_pending(level))
-            .filter(|pending| pending.iter().any(|key| damaged.contains(key)))
-            .map(|pending| u64::try_from(pending.len()).unwrap_or(u64::MAX))
-            .max()
-            .unwrap_or(0)
+    pub fn remote_inputs_at(&self, level: lsr_core::Level) -> u64 {
+        u64::try_from(self.remote_pending(level).len()).unwrap_or(u64::MAX)
     }
 
     /// The keys at `level` on the replica past the newest file one level up, read around the

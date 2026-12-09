@@ -622,9 +622,11 @@ struct Runner {
     /// The level-0 files pending a level-1 compaction, summed over every tick that began unbooted
     /// (`crate::budget::Spent::boot_inputs`).
     boot_inputs: u64,
-    /// The inputs of a compaction over a file the store damaged, summed over every tick
-    /// maintenance reported `RemoteCorrupt` (`crate::budget::Spent::corrupt_inputs`).
-    corrupt_inputs: u64,
+    /// The read charge for retries of a compaction over a file the store damaged
+    /// (`crate::budget::Spent::corrupt_inputs`).
+    corrupt: crate::budget::CorruptRetries,
+    /// The replica keys the tick being judged read, as the store saw them.
+    tick_reads: std::collections::BTreeSet<FileKey>,
     /// Bucket rollbacks and removals of the newest file: each may cost the
     /// engine a relist once it learns of the loss.
     regressions: u32,
@@ -823,7 +825,8 @@ impl Runner {
             failed_boots: 0,
             restore_files: 0,
             boot_inputs: 0,
-            corrupt_inputs: 0,
+            corrupt: crate::budget::CorruptRetries::default(),
+            tick_reads: std::collections::BTreeSet::new(),
             regressions: 0,
             settling: false,
             pacing: false,
@@ -1239,7 +1242,9 @@ impl Runner {
         let taken0 = self.w.sqlite.taken_injections().len();
         self.denials_baseline();
         drop(self.w.remote_recorder.take_listed());
+        drop(self.w.remote_recorder.take_read_keys());
         let ended = self.run_one(plan);
+        self.tick_reads = self.w.remote_recorder.take_read_keys();
         let mut shown = self.w.remote_recorder.take_listed();
         // The fault layer fails a listing above the recorder, which then never sees it.
         shown.failed |= op_faults(&self.w.remote_faults, lsr_core::StoreOp::List) > list_faults0;
@@ -1531,10 +1536,7 @@ impl Runner {
             ..
         } = event
         {
-            // The retry merged the inputs over the damaged file again (docs/decisions/D272.md).
-            let inputs = self.w.remote_inputs_over(&self.w.remote_faults.damaged());
-            self.corrupt_inputs = self.corrupt_inputs.saturating_add(inputs);
-            self.report.reach.add("budget.corrupt_retry_inputs", inputs);
+            self.charge_corrupt_retry(began);
         }
         self.judge_snapshot(event)?;
         let began = self.latest.map_or(began, |latest| latest.max(began));
@@ -3837,7 +3839,7 @@ impl Runner {
             degraded_retries: self.report.reach.get("event.Degraded"),
             restores: self.restore_files,
             boot_inputs: self.boot_inputs,
-            corrupt_inputs: self.corrupt_inputs,
+            corrupt_inputs: self.corrupt.inputs(),
         };
         crate::budget::check(
             &self.w.remote_recorder.events(),
@@ -3856,6 +3858,40 @@ impl Runner {
                 .add("check.deletes.at_end", u64::from(judged.compacted));
         }
         self.replica_page_size().map(drop)
+    }
+}
+
+impl Runner {
+    /// Charges a `RemoteCorrupt` retry of maintenance to the read budget (`docs/decisions/D458.md`):
+    /// the compaction whose reads this tick touched a key the store damaged merged its inputs
+    /// again. The level comes from the store's record of the tick's reads, never from the
+    /// engine. A tick that read no damaged key, or past Go's once an interval, is charged nothing.
+    fn charge_corrupt_retry(&mut self, began: Timestamp) {
+        let damaged = self.w.remote_faults.damaged();
+        let source = self
+            .tick_reads
+            .iter()
+            .filter(|key| damaged.contains(key))
+            .map(|key| key.level())
+            .max();
+        let job = source.and_then(|source| {
+            let destination = lsr_core::Level::new(source.get().saturating_add(1))?;
+            let interval = self.maintenance.interval(destination)?;
+            Some((source, destination, interval.millis()))
+        });
+        let charged = job.is_some_and(|(source, destination, interval)| {
+            let inputs = self.w.remote_inputs_at(source);
+            let charged = self.corrupt.charge(destination, inputs, interval, began);
+            if charged {
+                self.report.reach.add("budget.corrupt_retry_inputs", inputs);
+            }
+            charged
+        });
+        self.report.reach.bump(if charged {
+            "budget.corrupt_retry.charged"
+        } else {
+            "budget.corrupt_retry.uncharged"
+        });
     }
 }
 

@@ -393,9 +393,18 @@ fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
             )
         })
         .count();
+    println!(
+        "TMP retries {retries} reach {:?}",
+        report.reach.get("budget.corrupt_retry.charged")
+    );
     assert!(retries >= 50, "maintenance retried {retries} times");
+    // Judged against excused: every report is counted as charged or not, and most are charged.
+    let charged = report.reach.get("budget.corrupt_retry.charged");
+    let uncharged = report.reach.get("budget.corrupt_retry.uncharged");
+    assert_eq!(charged + uncharged, u64::try_from(retries).unwrap());
+    assert!(charged >= 50, "charged {charged} of {retries}");
     assert!(
-        report.reach.get("budget.corrupt_retry_inputs") >= 7 * 50,
+        report.reach.get("budget.corrupt_retry_inputs") >= 7 * charged,
         "{:?}",
         report.reach
     );

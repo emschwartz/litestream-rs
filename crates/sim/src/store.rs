@@ -1345,6 +1345,8 @@ struct TapState {
     rejected: Vec<FileKey>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
     listed: Listed,
+    // The keys read since [`RecorderLog::take_read_keys`] last took them.
+    read_keys: BTreeSet<FileKey>,
     // Deletes of one key with no successful answer.
     unanswered: Vec<FileKey>,
     // When each upload began whose commit failed and did not land, by key and digest: a request
@@ -1468,6 +1470,13 @@ impl RecorderLog {
     #[must_use]
     pub fn take_listed(&self) -> Listed {
         std::mem::take(&mut lock(&self.state).listed)
+    }
+
+    /// The keys read since this was last called: which objects a tick's reads touched, as the
+    /// store saw them.
+    #[must_use]
+    pub fn take_read_keys(&self) -> BTreeSet<FileKey> {
+        std::mem::take(&mut lock(&self.state).read_keys)
     }
 
     /// How many events there are: the created-at time the model records per commit.
@@ -1657,11 +1666,16 @@ impl<S> Recorder<S> {
 struct RecorderOpened {
     inner: Box<dyn Opened>,
     log: RecorderLog,
+    key: FileKey,
 }
 
 impl Opened for RecorderOpened {
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
-        self.log.with(|s| bump(&mut s.counts.reads));
+        let key = self.key;
+        self.log.with(|s| {
+            bump(&mut s.counts.reads);
+            s.read_keys.insert(key);
+        });
         let log = self.log.clone();
         Box::pin(async move {
             let out = self.inner.read(offset, len).await;
@@ -1693,7 +1707,10 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        self.log.with(|s| bump(&mut s.counts.reads));
+        self.log.with(|s| {
+            bump(&mut s.counts.reads);
+            s.read_keys.insert(*key);
+        });
         let out = self.inner.read(key, offset, len).await;
         self.log.read_answered(out.as_ref());
         out
@@ -1704,6 +1721,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             let held: Box<dyn Opened> = Box::new(RecorderOpened {
                 inner,
                 log: self.log.clone(),
+                key: *key,
             });
             held
         });
@@ -1719,7 +1737,10 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        self.log.with(|s| bump(&mut s.counts.reads));
+        self.log.with(|s| {
+            bump(&mut s.counts.reads);
+            s.read_keys.insert(file.key);
+        });
         let out = self.inner.read_with_created_at(file, len).await;
         self.log.read_answered(out.as_ref().map(|(bytes, _)| bytes));
         out

@@ -36,9 +36,10 @@
 //!   [`READS_PER_DEGRADED_RETRY`] per retry of a degraded task (a retry of a persistent
 //!   cause such as a page size change compares the replica's newest file again; the
 //!   doubling wait bounds how often), plus two per input of a compaction over a file the store
-//!   damaged, at each retry that maintenance reports `RemoteCorrupt` ([`Spent::corrupt_inputs`]:
-//!   a body damaged behind a sound header and tail is found only by a whole read, and the
-//!   compaction that read it runs again at each retry, `docs/decisions/D272.md` and D458).
+//!   damaged, at each retry that maintenance reports `RemoteCorrupt`, no more retries than Go's
+//!   once a level interval ([`CorruptRetries`]: a body damaged behind a sound header and tail is
+//!   found only by a whole read, and the compaction that read it runs again at each retry,
+//!   `docs/decisions/D272.md` and D458).
 //! - Each file needs one commit; a failed or ambiguous commit is retried. So
 //!   replica commits are at most two per distinct key put plus one per
 //!   fault hit and crash, and one per second read that was refused or gave other bytes (a
@@ -47,8 +48,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lsr_core::FileKey;
-use lsr_ltx::Txid;
+use lsr_core::{FileKey, Level};
+use lsr_ltx::{Timestamp, Txid};
 
 use crate::oracle::{Bound, Violation, within};
 use crate::store::{RecorderCounts, RecorderEvent};
@@ -89,11 +90,56 @@ pub struct Spent {
     /// began unbooted: the inputs of the level-1 compaction the new process begins, each of whose
     /// trailers it may read once from the replica.
     pub boot_inputs: u64,
-    /// The inputs of a compaction whose inputs hold a file the store damaged (its own record,
-    /// never the engine's), summed over every tick that maintenance reported `RemoteCorrupt`:
-    /// each such retry merges them again, reading each at most twice, until the merge reaches
-    /// the damaged file and refuses it (`docs/decisions/D458.md`).
+    /// The inputs charged by [`CorruptRetries`]: each retry of a compaction over a file the
+    /// store damaged merges them again, reading each at most twice, until the merge reaches the
+    /// damaged file and refuses it (`docs/decisions/D458.md`).
     pub corrupt_inputs: u64,
+}
+
+/// The read charge for retries of a compaction over a file the store damaged
+/// (`docs/decisions/D458.md`). Each tick that maintenance reports `RemoteCorrupt` and whose
+/// reads touched a damaged key at level `k` is a retry of the compaction into `k + 1`, and is
+/// charged that compaction's inputs; how many retries a destination level is charged is capped
+/// at one plus the time since its first charged retry over the level's interval, since Go
+/// runs that compaction once an interval. A retry past the cap is charged nothing.
+#[derive(Debug, Default)]
+pub struct CorruptRetries {
+    /// By destination level: when its first retry was charged, and how many have been since.
+    charged: BTreeMap<Level, (Timestamp, u64)>,
+    /// The inputs charged over the run.
+    inputs: u64,
+}
+
+impl CorruptRetries {
+    /// Charges a retry of the compaction into `destination` at `now`, over `inputs` inputs, when
+    /// the level's `interval_ms` allows one more. Returns whether it was charged.
+    pub fn charge(
+        &mut self,
+        destination: Level,
+        inputs: u64,
+        interval_ms: u64,
+        now: Timestamp,
+    ) -> bool {
+        let (first, count) = self.charged.entry(destination).or_insert((now, 0));
+        let elapsed =
+            u64::try_from(now.saturating_duration_since(*first).as_millis()).unwrap_or(u64::MAX);
+        let allowed = elapsed
+            .checked_div(interval_ms)
+            .unwrap_or(0)
+            .saturating_add(1);
+        if *count >= allowed {
+            return false;
+        }
+        *count = count.saturating_add(1);
+        self.inputs = self.inputs.saturating_add(inputs);
+        true
+    }
+
+    /// The inputs charged so far ([`Spent::corrupt_inputs`]).
+    #[must_use]
+    pub const fn inputs(&self) -> u64 {
+        self.inputs
+    }
 }
 
 /// Judges the run's replica costs.
@@ -390,6 +436,23 @@ mod tests {
             ..spent
         };
         assert!(check(&[], at(allowed), undamaged, &lost, &[]).is_err());
+    }
+
+    /// Go runs a level's compaction once an interval, so a retry of one over a damaged input is
+    /// charged no more often: within the first interval only the first retry is, a second is
+    /// once the interval has passed, and another level keeps its own count.
+    #[test]
+    fn retries_over_a_damaged_input_are_charged_at_most_once_an_interval() {
+        let level = |n| Level::new(n).unwrap();
+        let at = Timestamp::from_unix_millis;
+        let mut retries = CorruptRetries::default();
+        assert!(retries.charge(level(1), 7, 30_000, at(0)));
+        assert!(!retries.charge(level(1), 7, 30_000, at(10_000)));
+        assert!(!retries.charge(level(1), 7, 30_000, at(29_999)));
+        assert!(retries.charge(level(1), 7, 30_000, at(30_000)));
+        assert!(!retries.charge(level(1), 7, 30_000, at(30_001)));
+        assert!(retries.charge(level(2), 3, 60_000, at(30_001)));
+        assert_eq!(retries.inputs(), 7 + 7 + 3);
     }
 
     /// A second read the store was refused, or that gave other bytes, fails the commit that asked
