@@ -735,6 +735,8 @@ pub struct Checked {
     /// Chains left unjudged because a file on them holds the older of two contents an outside
     /// deletion of staging let be sent ([`Ground::sent_twice`]).
     pub chains_excused: u32,
+    /// Restores excused for passing through such a file on the way to a later id.
+    pub restores_through_older: u32,
     /// Files those chains held, counted once each.
     pub chain_files: u32,
     /// Replicas that offered more than one chain: the planner had a choice to force.
@@ -767,6 +769,10 @@ impl Checked {
         reach.add("check.damaged", u64::from(self.damaged));
         reach.add("check.paths.chains", u64::from(self.chains));
         reach.add("check.paths.excused", u64::from(self.chains_excused));
+        reach.add(
+            "check.txid.through_older",
+            u64::from(self.restores_through_older),
+        );
         reach.add("check.paths.files", u64::from(self.chain_files));
         reach.add("check.paths.choice", u64::from(self.chain_choice));
     }
@@ -1170,6 +1176,7 @@ pub fn check_with(
             .taint
             .and_then(|taint| taint.span(recorder).map(|span| (taint, span))),
         nodes: std::cell::OnceCell::new(),
+        through_older: std::cell::Cell::new(0),
         restores: ground.restores.unwrap_or(&unshared),
     };
     let oldest = files
@@ -1211,6 +1218,7 @@ pub fn check_with(
     }
     judge.all(latest, &mut out)?;
     judge.paths(latest, &mut out)?;
+    out.restores_through_older = judge.through_older.get();
     Ok(out)
 }
 
@@ -1232,6 +1240,8 @@ mod as_of;
 mod levels;
 pub mod lost_restore_points;
 mod paths;
+pub use paths::OlderHeld;
+pub(crate) use paths::older_held;
 mod reread;
 mod retention;
 mod witness;

@@ -600,6 +600,7 @@ fn chains_with_contents(
         sent_twice: &sent_twice,
         taint: None,
         nodes: std::cell::OnceCell::new(),
+        through_older: std::cell::Cell::new(0),
         restores: &restores,
     };
     let mut out = Checked::default();
@@ -700,6 +701,7 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
             sent_twice: &[],
             taint: None,
             nodes: std::cell::OnceCell::new(),
+            through_older: std::cell::Cell::new(0),
             restores: &restores,
         };
         let mut out = Checked::default();

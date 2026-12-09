@@ -125,6 +125,9 @@ pub struct Judge<'a> {
     /// The digest of every state the application committed, taken once when a restore inside
     /// the tainted range needs it.
     pub nodes: std::cell::OnceCell<BTreeSet<lsr_history::Digest>>,
+    /// Restores that built no commit's database because they pass through the older of two
+    /// contents sent under one key, excused ([`Judge::passes_older_content`]).
+    pub through_older: std::cell::Cell<u32>,
     /// The restores the check shares with the history judge ([`crate::restores`]).
     pub restores: &'a crate::restores::Restores,
 }
@@ -373,6 +376,36 @@ impl Judge<'_> {
         nodes.contains(&digest)
     }
 
+    /// Whether a restore reaching `reached` passes through the older of two contents an outside
+    /// deletion of staging let be sent under one key ([`super::SentTwice`]): the files put
+    /// after the deletion were built on the newer content, so the chain builds a database no
+    /// commit had, the cost `docs/decisions/D435.md` accepts for restores through the key.
+    /// Scoped to a key below `reached` that no snapshot up to `reached` passes over, whose
+    /// replica copy holds the older content, and whose own id restores to that content's commit.
+    fn passes_older_content(&self, reached: Txid) -> Result<bool, Violation> {
+        for older in super::paths::older_held(self.remote, self.files, self.sent_twice)? {
+            if !older.passes(reached) {
+                continue;
+            }
+            // What the excuse saw: the key's own id restores to the older content's commit.
+            let id = older.key.range().max();
+            let Ok(own) = self
+                .restores
+                .restore(self.remote, RestoreTarget::Txid(id))?
+            else {
+                continue;
+            };
+            let image = self
+                .model
+                .rec(older.older)
+                .map(|rec| self.restores.image(rec));
+            if own.reached == id && image == Some(own.digest) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Restores `target`, taking the earlier state when an instant falls
     /// inside a file, and compares a database it builds with the model.
     pub fn restore(&self, target: RestoreTarget) -> Result<Answer, Violation> {
@@ -438,6 +471,14 @@ impl Judge<'_> {
             && let Ok((_, db)) = crate::restores::run(self.remote, target)?
             && let Some(page) = first_diff(&commit.image, &db)
         {
+            if self.passes_older_content(reached)? {
+                self.through_older
+                    .set(self.through_older.get().saturating_add(1));
+                return Ok(Answer::Reached {
+                    txid: reached,
+                    inside: done.inside,
+                });
+            }
             return Err(Violation::RestoreMismatch {
                 target,
                 commit: commit.id,

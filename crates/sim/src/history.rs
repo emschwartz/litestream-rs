@@ -132,6 +132,11 @@ pub struct History {
     unjudged: u32,
     // States the world adopted from damage, not from a commit: no restore may give one.
     corrupt: std::collections::BTreeSet<Digest>,
+    // The keys whose replica copy holds the older of two contents an outside deletion of
+    // staging let be sent, as of the judgment under way.
+    older: Vec<crate::oracle::OlderHeld>,
+    // Restores excused for passing through one of them.
+    through_older: u32,
 }
 
 impl History {
@@ -150,6 +155,8 @@ impl History {
             first: now.unix_millis(),
             unjudged: 0,
             corrupt: std::collections::BTreeSet::new(),
+            older: Vec::new(),
+            through_older: 0,
         }
     }
 
@@ -203,6 +210,14 @@ impl History {
     #[must_use]
     pub const fn log(&self) -> &Log {
         &self.log
+    }
+
+    /// The keys whose replica copy now holds the older of two contents an outside deletion of
+    /// staging let be sent: until the next call, a restore past one of them, up to the next
+    /// snapshot, may build a state no commit made (`docs/decisions/D435.md`), and such a state is
+    /// counted, not judged.
+    pub fn older_held(&mut self, older: Vec<crate::oracle::OlderHeld>) {
+        self.older = older;
     }
 
     /// Judges the raw replica now.
@@ -274,6 +289,13 @@ impl History {
             damaged,
             taint.map(|(_, span)| span),
         )?;
+        if let Restored::Content(digest, reached) = restored
+            && self.older.iter().any(|o| o.passes(reached))
+            && self.log.find(&digest).is_empty()
+        {
+            self.through_older = self.through_older.saturating_add(1);
+            return Ok(None);
+        }
         let Restored::Content(digest, reached) = restored else {
             if let Some((taint, span)) = taint
                 && (restored == Restored::TaintRefused || span.holds_target(target, None))
@@ -408,6 +430,7 @@ impl History {
             u64::from(self.judge.unreported()),
         );
         reach.add("history.unjudged", u64::from(self.unjudged));
+        reach.add("history.through_older", u64::from(self.through_older));
         reach.add(
             "history.rewinds",
             u64::try_from(self.log.rewinds().len()).unwrap_or(u64::MAX),

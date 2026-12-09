@@ -25,6 +25,7 @@ use lsr_ltx::{Timestamp, Txid};
 use super::as_of::Judge;
 use super::{Checked, PathAnswer, Violation, bug_fault, first_diff};
 use crate::contract::chains::minimal;
+use crate::model::CommitId;
 use crate::store::{RecorderEvent, RecorderLog};
 
 /// The files in `files` last put before an id they hold was put again for another commit
@@ -56,6 +57,80 @@ pub(super) fn stale_files(
         })
         .map(|f| f.key)
         .collect()
+}
+
+/// A key an outside deletion of staging let be sent with two contents whose replica copy holds
+/// the older one, the put that was in doubt (`docs/decisions/D435.md`). The files put after the
+/// deletion were built on the newer content, so a restore past the key's id, up to the next
+/// snapshot, builds a database no commit had: the cost D435 accepts for restores through the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OlderHeld {
+    /// The key.
+    pub key: FileKey,
+    /// The commit the older content holds.
+    pub older: CommitId,
+    /// The end of the first snapshot at or past the key's id, which a restore that far passes
+    /// over the key with.
+    pub until: Option<Txid>,
+}
+
+impl OlderHeld {
+    /// Whether a restore that reached `reached` passed through the key.
+    #[must_use]
+    pub fn passes(&self, reached: Txid) -> bool {
+        self.key.range().max() < reached && self.until.is_none_or(|until| reached < until)
+    }
+}
+
+/// The keys of `sent_twice` whose copy in `remote` (listed as `files`) holds the older of
+/// their two contents.
+///
+/// # Errors
+/// A bug fault when a listed key cannot be read.
+pub(crate) fn older_held(
+    remote: &crate::remote::Bucket,
+    files: &[FileInfo],
+    sent_twice: &[super::SentTwice],
+) -> Result<Vec<OlderHeld>, Violation> {
+    let mut out = Vec::new();
+    for sent in sent_twice.iter().filter(|s| s.contents.len() <= 2) {
+        let key = sent.key;
+        let Some(file) = files.iter().find(|f| f.key == key) else {
+            continue;
+        };
+        let len = u32::try_from(file.size).ok().and_then(ReadLen::new);
+        let Some(len) = len else { continue };
+        let bytes = block_on(remote.read(&key, 0, len))
+            .map_err(|e| bug_fault(format!("reading {key:?}: {e}")))?;
+        let digest = crate::store::content_digest(&bytes);
+        let held = sent
+            .contents
+            .iter()
+            .find(|(d, _)| *d == digest)
+            .and_then(|(_, commit)| *commit);
+        // The files after the deletion were built on the newer content; the older one is the
+        // put that was in doubt.
+        if let Some(held) = held
+            && sent
+                .contents
+                .iter()
+                .any(|(_, c)| c.is_some_and(|c| c > held))
+        {
+            let id = key.range().max();
+            let until = files
+                .iter()
+                .filter(|f| crate::contract::begins_at_one(f))
+                .map(|f| f.key.range().max())
+                .filter(|end| *end >= id)
+                .min();
+            out.push(OlderHeld {
+                key,
+                older: held,
+                until,
+            });
+        }
+    }
+    Ok(out)
 }
 
 impl Judge<'_> {
@@ -148,40 +223,9 @@ impl Judge<'_> {
 
     /// Whether a file of `chain` that an outside deletion of staging excuses holds, as the
     /// replica has it now, the older of its two contents.
-    fn holds_other_content(&self, chain: &[FileKey]) -> Result<bool, Violation> {
-        for key in chain {
-            let Some(sent) = self
-                .sent_twice
-                .iter()
-                .find(|s| s.key == *key && s.contents.len() <= 2)
-            else {
-                continue;
-            };
-            let Some(file) = self.files.iter().find(|f| f.key == *key) else {
-                continue;
-            };
-            let len = u32::try_from(file.size).ok().and_then(ReadLen::new);
-            let Some(len) = len else { continue };
-            let bytes = block_on(self.remote.read(key, 0, len))
-                .map_err(|e| bug_fault(format!("reading {key:?}: {e}")))?;
-            let digest = crate::store::content_digest(&bytes);
-            let held = sent
-                .contents
-                .iter()
-                .find(|(d, _)| *d == digest)
-                .and_then(|(_, commit)| *commit);
-            // The files after the deletion were built on the newer content; the older one is the
-            // put that was in doubt.
-            if let Some(held) = held
-                && sent
-                    .contents
-                    .iter()
-                    .any(|(_, c)| c.is_some_and(|c| c > held))
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    pub(super) fn holds_other_content(&self, chain: &[FileKey]) -> Result<bool, Violation> {
+        let older = older_held(self.remote, self.files, self.sent_twice)?;
+        Ok(chain.iter().any(|key| older.iter().any(|o| o.key == *key)))
     }
 
     /// A fresh store holding `chain`'s files, each with the bytes and the created-at time the
