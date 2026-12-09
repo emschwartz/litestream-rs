@@ -1828,3 +1828,126 @@ fn a_flipped_header_read_below_the_newest_file_does_not_hide_a_rewrite() {
         "a rewritten WAL continued: {recovered:?}"
     );
 }
+
+/// A level-0 file for `range` whose WAL origin is `offset` and `len` bytes long, in the
+/// generation of `salts`, holding `pages` as (page, fill) and put in `store`.
+async fn put_spanning(
+    store: &crate::MemStore,
+    range: (u64, u64),
+    origin: (u64, u64, Salts),
+    pages: &[(u32, u8)],
+    commit_size: u32,
+) {
+    use crate::{ObjectStore, Upload};
+    let range = lsr_ltx::TxidRange::new(txid(range.0), txid(range.1)).unwrap();
+    let (offset, len, at) = origin;
+    let origin = WalOrigin::new(offset, len, at.salt1, at.salt2).unwrap();
+    let fields = crate::sync::header_fields(range, nz(commit_size), PS, origin, ts(7), 0);
+    let mut enc = lsr_ltx::Encoder::new(Vec::new(), lsr_ltx::Header::new(fields).unwrap()).unwrap();
+    for (n, fill) in pages {
+        enc.write_page(pg(*n), &vec![*fill; PS.bytes()]).unwrap();
+    }
+    let bytes = enc.finish(None).unwrap().0;
+    let key = FileKey::new(Level::ZERO, range);
+    let mut up = store
+        .begin_upload(&key, ts(7), WriteMode::Replace)
+        .await
+        .unwrap();
+    up.write(&bytes).await.unwrap();
+    up.commit().await.unwrap();
+}
+
+/// The loader's verdict over `wal` for what `store` holds.
+fn load_over(wal: &FakeWal, store: &crate::MemStore) -> NewestStagedFile {
+    crate::conformance::block_on(async {
+        let mut r = reader(wal.file_bytes());
+        NewestStagedFile::load(store, Some(BootWal::recovered(&mut r)))
+            .await
+            .unwrap()
+            .unwrap()
+    })
+}
+
+const FRAME_LEN: u64 = 24 + 512;
+
+/// A newest file that covers two ids (a bridge) is judged against the WAL like a single one; one
+/// that covers three or more is no position.
+#[test]
+fn a_newest_staged_bridge_is_judged_and_a_wider_file_is_unreadable() {
+    let live = fresh().file_bytes();
+    let live = reader(live).header().salts();
+    let pages = [(1, 1), (2, 2), (3, 3)];
+    let store = crate::MemStore::new();
+    crate::conformance::block_on(put_spanning(
+        &store,
+        (1, 2),
+        (32, 4 * FRAME_LEN, live),
+        &pages,
+        3,
+    ));
+    let bridge = load_over(&fresh(), &store);
+    assert!(
+        matches!(
+            bridge,
+            NewestStagedFile::Readable {
+                last_page: LastPageCheck::Match { .. },
+                ..
+            }
+        ),
+        "{bridge:?}"
+    );
+    let store = crate::MemStore::new();
+    crate::conformance::block_on(put_spanning(
+        &store,
+        (1, 3),
+        (32, 4 * FRAME_LEN, live),
+        &pages,
+        3,
+    ));
+    let wide = load_over(&fresh(), &store);
+    assert_eq!(wide, NewestStagedFile::Unreadable { txid: txid(3) });
+}
+
+/// A staged file below the newest that the live chain does not reach has bytes that disagree with
+/// the WAL and still causes no rewind: a gap in the same generation, or another generation
+/// that ends where the newest file starts, is history a snapshot already answered.
+#[test]
+fn a_staged_file_the_chain_does_not_reach_is_not_compared() {
+    // Three one-frame transactions; the newest file holds the third, at offset 32 + 2 frames.
+    let wal = FakeWal::new(PS, salts(10));
+    for n in 1..=3 {
+        commit(&wal, &[n], n);
+    }
+    let live = reader(wal.file_bytes()).header().salts();
+    let cases = [
+        // Same salts, ends one frame short of where the newest file starts.
+        (live, 32),
+        // Another generation that ends exactly where the newest file starts.
+        (salts(99), 32 + FRAME_LEN),
+    ];
+    for (at, offset) in cases {
+        let store = crate::MemStore::new();
+        crate::conformance::block_on(async {
+            put_spanning(&store, (1, 1), (offset, FRAME_LEN, at), &[(1, 0xEE)], 1).await;
+            put_spanning(
+                &store,
+                (3, 3),
+                (32 + 2 * FRAME_LEN, FRAME_LEN, live),
+                &[(3, 3)],
+                3,
+            )
+            .await;
+        });
+        let got = load_over(&wal, &store);
+        assert!(
+            matches!(
+                got,
+                NewestStagedFile::Readable {
+                    last_page: LastPageCheck::Match { .. },
+                    ..
+                }
+            ),
+            "{at:?}: {got:?}"
+        );
+    }
+}
