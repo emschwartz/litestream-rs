@@ -1951,7 +1951,7 @@ fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
 }
 
 /// A put refused as taken whose read-back verifies, and the relist after it reads the replica's
-/// newest file torn on two reads, at an id one of this engine's own drops vouched for. The relist
+/// newest file torn on two reads, at an id one of this engine's own bridges vouched for. The relist
 /// judges it as the uploader's listing does: the object stands and the listing reports a
 /// divergence. Judged with no vouched ids, it would confirm the replica's other file at 1 as this
 /// engine's and write the staged copy over the torn tail (docs/decisions/D481.md).
