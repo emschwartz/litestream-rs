@@ -22,8 +22,10 @@
 
 use lsr_core::{DegradedCause, FileInfo, FileKey, Level, StopCause, Task, WriteMode};
 
-use super::Runner;
+use super::{Runner, Step};
 use crate::oracle::Violation;
+use crate::oracle::bug_fault;
+use crate::sqlite::CrashKind;
 use crate::store::{RecorderEvent, SentAgain};
 
 /// One request kept to land late, as the runner saw it when it was sent.
@@ -38,6 +40,8 @@ pub(super) struct LateSent {
     /// The keys the engine distrusted then: only those can a late delete take as the loss
     /// `docs/decisions/D388.md` accepts.
     distrusted: Vec<FileKey>,
+    /// The process that sent it ([`Runner::processes`]).
+    process: u32,
 }
 
 impl LateSent {
@@ -244,8 +248,54 @@ impl Runner {
             events: self.w.remote_recorder.events().len(),
             files: self.w.remote_raw.stored(),
             distrusted: self.w.distrusted(),
+            process: self.processes,
         };
         self.late_sent.resize(late, sent);
+    }
+
+    /// A running engine that stopped for another writer over a file this database's own earlier
+    /// process put: a request that process sent landed late, after staging lost the file it sent
+    /// (damage, a wipe) and the app committed on, so the replica holds a whole LTX file under a
+    /// key past the engine's confirmed position that the engine never staged. Nothing in the
+    /// object tells it from another writer's, and a snapshot above it would interleave two
+    /// histories, so the stop is the engine's documented answer (`Actor::diverged`), as a boot's
+    /// refusal of the same object is (`Runner::after_refusal`). The operator then starts the
+    /// engine again, and its boot judges the object as recovery does (docs/decisions/D452.md).
+    /// The stop is excused once per such object, only while it stands at the bytes the late
+    /// request put, at the id the engine uploads next, with staging not holding those bytes, and
+    /// no file of the other writer's stands.
+    pub(super) fn own_late_stop(&mut self, step: Step) -> Result<Step, Violation> {
+        if step != Step::Stopped(StopCause::OtherWriter)
+            || self.actor.refused_through().is_some()
+            || self.own_late.is_empty()
+            || self.foreign_stands()?
+        {
+            return Ok(step);
+        }
+        let landed = self.w.remote_raw.landed();
+        // The id the engine uploads next, which its listing judged the object at.
+        let next = self.actor.replicated().and_then(lsr_ltx::Txid::next);
+        let mut stands = None;
+        for (at, (key, digest)) in self.own_late.iter().enumerate() {
+            if landed(key) == Some(*digest)
+                && Some(key.range().min()) == next
+                && self
+                    .w
+                    .staging_departs_from_remote(*key)
+                    .map_err(|err| bug_fault(format!("reading the stores failed: {err}")))?
+            {
+                stands = Some(at);
+                break;
+            }
+        }
+        let Some(at) = stands else {
+            return Ok(step);
+        };
+        // One excuse per object: a stop over it again, after the restart's boot, is the engine's.
+        self.own_late.remove(at);
+        self.report.reach.bump("stop.other_writer.own_late");
+        self.restart(CrashKind::Process);
+        Ok(Step::Crashed)
     }
 
     /// Delivers the late request at `at` and judges what it replaced by what the process that
@@ -273,6 +323,20 @@ impl Runner {
             );
         }
         self.w.taint.landed_late(from..events.len());
+        if sent
+            .as_ref()
+            .is_some_and(|sent| sent.process < self.processes)
+        {
+            self.own_late
+                .extend(events.get(from..).unwrap_or_default().iter().filter_map(
+                    |event| match event {
+                        RecorderEvent::Put { key, digest, .. } if key.level() == Level::ZERO => {
+                            Some((*key, *digest))
+                        }
+                        RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
+                    },
+                ));
+        }
         if let Some(sent) = sent {
             self.late_landed.push((from..events.len(), sent));
         }
