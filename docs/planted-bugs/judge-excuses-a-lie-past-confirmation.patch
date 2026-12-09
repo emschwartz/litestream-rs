@@ -1,13 +1,14 @@
 diff --git a/crates/sim/src/failstop.rs b/crates/sim/src/failstop.rs
-index 60a721174..6f44cd518 100644
+index eee51bd1c..a9016cf20 100644
 --- a/crates/sim/src/failstop.rs
 +++ b/crates/sim/src/failstop.rs
-@@ -535,7 +535,7 @@ impl FailStopJudge {
+@@ -535,7 +535,8 @@ impl FailStopJudge {
          } else {
              self.lie_hid
          };
 -        self.lie_hid = hid.filter(|(newest, _)| confirmed < Some(*newest));
++        let _ = confirmed;
 +        self.lie_hid = hid;
-         // The engine confirmed the earlier life's bump frame: it no longer dates it.
-         self.forget_replicated_bump(confirmed);
      }
+ 
+     fn judge_now(
