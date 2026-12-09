@@ -2208,6 +2208,50 @@ fn a_store_without_create_only_writes_takes_no_create_only_output() {
     assert_eq!(listed(&replica, 1), vec![job.output_key()]);
 }
 
+/// A merge whose output began create-only before the store said it cannot make create-only
+/// writes sends no more of it: the store would refuse it once whole. The next slice, under the
+/// replace mode, begins it again from its first page and publishes it.
+#[test]
+fn a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing() {
+    let (local, replica) = (MemStore::new(), MemStore::new());
+    three_l0(&local, &replica);
+    let job = l1_job(&replica);
+    let (from, to) = (Staging(&local), Replica(&replica));
+    let sent = Sent::default();
+    let begin = Merging::begin(
+        job.inputs(),
+        job.level(),
+        (&from, &to),
+        &sent,
+        WriteMode::New,
+    );
+    let mut merging = block_on(begin).unwrap();
+    while merging.job.begun_as().is_none() {
+        merging = block_on(merging.slice((&from, &to), 1, true, WriteMode::New)).unwrap();
+    }
+    assert_eq!(merging.job.begun_as(), Some(WriteMode::New));
+    replica.refuse_create_only();
+    let mut out = None;
+    for _ in 0..1_000 {
+        match block_on(merging.slice((&from, &to), 1, true, WriteMode::Replace)) {
+            Ok(next) => {
+                assert_ne!(
+                    next.job.begun_as(),
+                    Some(WriteMode::New),
+                    "sent on create-only"
+                );
+                merging = next;
+            }
+            Err(ended) => {
+                out = Some(ended);
+                break;
+            }
+        }
+    }
+    assert!(matches!(out, Some(Outcome::Compacted { .. })), "{out:?}");
+    assert_eq!(listed(&replica, 1), vec![job.output_key()]);
+}
+
 /// A compaction whose output key already holds an object (an earlier run's
 /// output a listing did not show) writes nothing over it, so a rejected commit
 /// can never delete it: the delete after a failed write takes only what that
@@ -3096,10 +3140,16 @@ fn an_output_closes_the_window_only_when_created_after_its_start() {
     let before = file(1, 1, 1, T0 - 1);
     let on_the_start = file(1, 1, 1, T0);
     let inside = file(1, 1, 1, T0 + 1);
-    assert_eq!(window_closed_by(&before, now, interval), None);
-    assert_eq!(window_closed_by(&on_the_start, now, interval), None);
     assert_eq!(
-        window_closed_by(&inside, now, interval),
+        window_closed_by(&before, &MaintainState::default(), now, interval),
+        None
+    );
+    assert_eq!(
+        window_closed_by(&on_the_start, &MaintainState::default(), now, interval),
+        None
+    );
+    assert_eq!(
+        window_closed_by(&inside, &MaintainState::default(), now, interval),
         Some(at(T0 + 30_000))
     );
 }

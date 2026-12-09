@@ -196,6 +196,17 @@ pub trait DatabaseSink {
     /// Whatever the underlying write reports.
     fn write_page(&mut self, page: PageRef<'_>) -> io::Result<()>;
 
+    /// Writes out any pages the sink holds back, so a failure to write them is reported as
+    /// the page write it is and not as the step that happens to follow. The restore calls it
+    /// at the end of every file, before [Self::truncate]. A sink that writes every page at
+    /// once has nothing to do.
+    ///
+    /// # Errors
+    /// Whatever the underlying write reports.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Makes the length exactly pages times page size. Growth reads as zeros.
     ///
     /// # Errors
@@ -1094,6 +1105,7 @@ fn on_event<K: DatabaseSink>(
 
 fn end_file<K: DatabaseSink>(sink: &mut K, verified: &Verified) -> Result<(), RestoreError> {
     let header = verified.header();
+    sink.flush().map_err(sink_fault(SinkOp::WritePage))?;
     sink.truncate(header.pages(), header.page_size())
         .map_err(sink_fault(SinkOp::Truncate))
 }

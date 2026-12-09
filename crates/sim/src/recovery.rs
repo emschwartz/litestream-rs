@@ -14,6 +14,10 @@
 //! WAL header as they were, big-endian), then closes the connection, whose close checkpoints every recovered frame into the
 //! database file. That file is the database as SQLite recovered it, page for page; page 1 keeps
 //! the made-up header unless a recovered frame wrote page 1.
+//!
+//! The probe uses the host's disk, outside the simulated world. When SQLite stops
+//! before its recovery writes the header (a full disk cannot grow `-shm`), the probe returns
+//! SQLite's error ([`ProbeError::Refused`], docs/decisions/D475.md) rather than a missing header.
 
 use std::io;
 
@@ -58,6 +62,16 @@ pub enum ProbeError {
     /// The wal-index holds no header after the statement.
     #[error("the probe's wal-index holds no header")]
     NoIndex,
+    /// SQLite's statement failed and the wal-index holds no header: SQLite stopped before its
+    /// recovery wrote one. The bytes under test cannot do this (recovery runs before anything
+    /// reads a page); the host can, as a full disk does when `-shm` cannot grow to its first
+    /// region (`SQLITE_IOERR_SHMSIZE`). The error says which, so a host fault does not read as
+    /// a recovery that made no header.
+    #[error(
+        "SQLite failed before its recovery wrote the wal-index header: {0} (extended code {code})",
+        code = .0.sqlite_error().map_or(0, |err| err.extended_code)
+    )]
+    Refused(rusqlite::Error),
 }
 
 fn file_header(page_size: PageSize) -> [u8; 100] {
@@ -101,6 +115,19 @@ fn index_header(shm: &[u8]) -> Option<(u32, u32, Salts, WalChecksum)> {
     Some((word(shm, 16)?, word(shm, 20)?, salts, checksum))
 }
 
+/// The recovered header from `-shm`, or why there is none: a header recovery wrote stands
+/// whatever the statement says, since the statement may fail on the rules' page 1 after it.
+fn read_index(
+    shm: &[u8],
+    statement: rusqlite::Result<()>,
+) -> Result<(u32, u32, Salts, WalChecksum), ProbeError> {
+    match (index_header(shm), statement) {
+        (Some(index), _) => Ok(index),
+        (None, Err(err)) => Err(ProbeError::Refused(err)),
+        (None, Ok(())) => Err(ProbeError::NoIndex),
+    }
+}
+
 /// Runs SQLite's recovery over `db` and `wal` (module doc); `wal` is `None` when there is no
 /// WAL file.
 ///
@@ -129,10 +156,11 @@ pub fn recover(
         std::fs::write(dir.path().join("probe.db-wal"), wal)?;
     }
     let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    // Fails reading page 1 when the WAL wrote the rules' bytes there; recovery ran first.
-    let _ignored = conn.query_row("SELECT count(*) FROM sqlite_master", [], |_row| Ok(()));
+    // Fails reading page 1 when the WAL wrote the rules' bytes there, after recovery ran; that
+    // error matters only when there is no header ([`read_index`]).
+    let statement = conn.query_row("SELECT count(*) FROM sqlite_master", [], |_row| Ok(()));
     let shm = std::fs::read(dir.path().join("probe.db-shm"))?;
-    let (mx_frame, db_pages, salts, checksum) = index_header(&shm).ok_or(ProbeError::NoIndex)?;
+    let (mx_frame, db_pages, salts, checksum) = read_index(&shm, statement)?;
     conn.close().map_err(|(_conn, err)| err)?;
     let image = std::fs::read(&path)?;
     Ok(Recovered {
@@ -143,3 +171,6 @@ pub fn recover(
         image,
     })
 }
+
+#[cfg(test)]
+mod tests;

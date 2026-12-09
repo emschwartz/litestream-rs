@@ -11,10 +11,17 @@
 //!   becomes nothing (not `$`).
 //! - `${}` and an unclosed `${` are dropped; a `$` followed by anything else
 //!   (a space, `}`, `-`) or at the very end is kept.
-//! - There is no default syntax: `${A:-b}` looks up the name `A:-b`.
+//! - `${NAME:-default}` takes the default when NAME is unset or empty
+//!   (Go v0.5.20 and later). The default runs to the first `}` and may hold
+//!   colons; it is literal, never expanded again. `${:-x}` has no name
+//!   before the `:-`, so it looks up the whole name `:-x`, as Go does. The
+//!   other shell forms (`${A-b}`, `${A:+b}`) look up their whole text as
+//!   a name, which is never set. Go v0.5.19 and earlier looked up `A:-b` as
+//!   one name, so such a file expanded to nothing there; this follows the
+//!   newer release, which is what a file using the form was written for.
 //!
-//! An unset variable expands to nothing, as in Go; the loader warns once per
-//! name. The expansion happens before parsing, so a value that holds `:`, `#`
+//! An unset variable with no default expands to nothing, as in Go; the loader
+//! warns once per name. The expansion happens before parsing, so a value that holds `:`, `#`
 //! or a newline changes the YAML around it, exactly as it does in Go.
 //!
 //! **Paths.** Go's `expand` (`cmd/litestream/main.go`): strip one `sqlite3://`
@@ -110,22 +117,35 @@ fn expand_with(text: &str, env: &dyn Env, probe: bool) -> Expanded {
         match name {
             None if width > 0 => {}
             None => out.push('$'),
-            Some("PID") => out.push_str(&env.pid().to_string()),
-            Some(name) => match env.var(name) {
-                Some(value) => out.push_str(&value),
-                None => {
-                    let index = match unset.iter().position(|seen| seen == name) {
-                        Some(index) => index,
-                        None => {
-                            unset.push(name.to_owned());
-                            unset.len().saturating_sub(1)
+            Some(key) => {
+                // Go splits `NAME:-default` at the first `:-` and keeps the whole key
+                // when nothing precedes it.
+                let (name, default) = match key.split_once(":-") {
+                    Some((name, default)) if !name.is_empty() => (name, Some(default)),
+                    _ => (key, None),
+                };
+                if name == "PID" {
+                    out.push_str(&env.pid().to_string());
+                } else {
+                    match (env.var(name), default) {
+                        (Some(value), Some(default)) if value.is_empty() => out.push_str(default),
+                        (Some(value), _) => out.push_str(&value),
+                        (None, Some(default)) => out.push_str(default),
+                        (None, None) => {
+                            let index = match unset.iter().position(|seen| seen == name) {
+                                Some(index) => index,
+                                None => {
+                                    unset.push(name.to_owned());
+                                    unset.len().saturating_sub(1)
+                                }
+                            };
+                            if probe {
+                                out.push_str(&probe_sentinel(index));
+                            }
                         }
-                    };
-                    if probe {
-                        out.push_str(&probe_sentinel(index));
                     }
                 }
-            },
+            }
         }
         rest = after.get(width..).unwrap_or("");
     }
@@ -261,7 +281,7 @@ mod tests {
         Fake(HashMap::from([("A", "x"), ("B_2", "y"), ("EMPTY", "")]))
     }
 
-    /// Each case was run through Go 1.24's `os.Expand` with the same mapping.
+    /// Each case was run through Go 1.24's `os.Expand` with the mapping of Go v0.5.20.
     #[test]
     fn expands_as_go_os_expand() {
         let cases = [
@@ -281,7 +301,18 @@ mod tests {
             ("a$", "a$"),
             ("$ x", "$ x"),
             ("$}", "$}"),
-            ("${A:-b}", ""),
+            ("${A:-b}", "x"),
+            ("${NOPE:-b}", "b"),
+            ("${EMPTY:-b}", "b"),
+            ("${NOPE:-}|", "|"),
+            ("${NOPE:-a:b:-c}", "a:b:-c"),
+            ("${NOPE:-a}b}", "ab}"),
+            ("${NOPE:-$A}", "$A"),
+            ("${PID:-b}", "4242"),
+            ("${:-b}", ""),
+            ("${NOPE-b}", ""),
+            ("${NOPE:+b}", ""),
+            ("$NOPE:-b", ":-b"),
             ("pa$word", "pa"),
             ("$EMPTY|", "|"),
             ("caf\u{e9} $A", "caf\u{e9} x"),
@@ -296,6 +327,14 @@ mod tests {
     fn unset_names_are_listed_once() {
         let expanded = expand_env("$NOPE ${NOPE} $A $OTHER $$", &env());
         assert_eq!(expanded.unset, ["NOPE", "OTHER", "$"]);
+    }
+
+    /// A default is what the writer asked for, so its name is not reported as unset.
+    #[test]
+    fn a_name_with_a_default_is_not_listed_unset() {
+        let expanded = expand_env("${NOPE:-x} ${EMPTY:-y} ${:-z}", &env());
+        assert_eq!(expanded.text, "x y ");
+        assert_eq!(expanded.unset, [":-z"]);
     }
 
     #[test]

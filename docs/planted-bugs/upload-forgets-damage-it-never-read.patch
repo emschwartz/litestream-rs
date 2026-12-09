@@ -1,12 +1,12 @@
 --- a/crates/sim/src/forcing.rs
 +++ b/crates/sim/src/forcing.rs
-@@ -405,8 +405,7 @@
-             && newest_kept
+@@ -448,8 +448,7 @@
              && took
                  .zip(newest_staged)
--                .is_some_and(|(took, newest)| took >= newest)
+                 .is_some_and(|(took, newest)| took >= newest)
+-            && replica_within
 -            && !world.staged_differs_from_replica();
-+                .is_some_and(|(took, newest)| took >= newest);
++            && replica_within;
          let staged = self.take_staging(staging, world, reach)?;
          let grew = self.snapshots.take_counts(counts, &self.window, reach)?;
          let checkable = ended && !self.in_tick.contains(&Forcing::StagingFault);

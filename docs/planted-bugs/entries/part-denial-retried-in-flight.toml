@@ -7,5 +7,6 @@ test_bin = "sim"
 tests = [
     "denied_part::a_part_refused_in_flight_is_reported_at_the_next_poll_never_published_over",
     "denied_part::a_part_refused_in_flight_is_overtaken_by_a_stop_not_misreported",
+    "denied_part::a_part_refused_in_another_tasks_step_is_reported_before_a_clean_restart",
 ]
 unaided = 300

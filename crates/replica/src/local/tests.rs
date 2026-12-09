@@ -80,6 +80,7 @@ fn a_second_restore_of_one_target_is_refused_while_the_first_lives() {
     let target = dir.path().join("db");
     let mut first = FileSink::create(&target).unwrap();
     first.write_page(page(1, &[1; 512])).unwrap();
+    first.truncate(DbPages::new(1), ps(512)).unwrap();
     assert!(matches!(
         FileSink::create(&target),
         Err(CreateError::RestoreInProgress(path)) if path == dir.path().join("db.restore")
@@ -645,4 +646,111 @@ fn only_a_missing_file_counts_as_absent() {
     let sink = FileSink::create_over(&target, Existing::Any).unwrap();
     fs::create_dir(suffixed(&target, "-wal")).unwrap();
     ReplaceFs::remove_journals(&sink).unwrap_err();
+}
+
+fn page4k(n: u32, fill: u8) -> (PageNo, [u8; 4096]) {
+    (PageNo::new(n, ps(4096)).unwrap(), [fill; 4096])
+}
+
+fn put(sink: &mut FileSink, n: u32, fill: u8) {
+    let (pgno, data) = page4k(n, fill);
+    sink.write_page(PageRef::new(pgno, ps(4096), &data).unwrap())
+        .unwrap();
+}
+
+/// Consecutive pages reach the file in runs of at most `RUN_BYTES`: 1,024 pages of 4 KiB
+/// (4 MiB) are 4 positioned writes where one write per page made 1,024.
+#[test]
+fn consecutive_pages_are_written_in_runs() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("db");
+    let mut sink = FileSink::create(&target).unwrap();
+    for n in 1..=1024 {
+        put(&mut sink, n, u8::try_from(n % 251).unwrap());
+    }
+    sink.truncate(DbPages::new(1024), ps(4096)).unwrap();
+    assert_eq!(sink.run.writes, 4);
+    sink.publish().unwrap();
+    let got = fs::read(&target).unwrap();
+    assert_eq!(got.len(), 1024 * 4096);
+    for (i, chunk) in got.chunks(4096).enumerate() {
+        let want = u8::try_from((i + 1) % 251).unwrap();
+        assert!(chunk.iter().all(|byte| *byte == want), "page {}", i + 1);
+    }
+}
+
+/// A page out of order, a page written twice and a gap each end a run and land where they
+/// belong, the later write winning; what is read back is what a write per page would give.
+#[test]
+fn pages_out_of_order_and_rewritten_land_correctly() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("db");
+    let mut sink = FileSink::create(&target).unwrap();
+    for (n, fill) in [
+        (3, 3),
+        (1, 1),
+        (2, 2),
+        (2, 9),
+        (3, 8),
+        (5, 5),
+        (4, 4),
+        (5, 7),
+    ] {
+        put(&mut sink, n, fill);
+    }
+    let size = ps(4096);
+    // The checksum reads the file, so it must see the held run.
+    let seen = sink.checksum(DbPages::new(5), size).unwrap();
+    let mut want = DbChecksum::EMPTY;
+    for (n, fill) in [(1, 1), (2, 9), (3, 8), (4, 4), (5, 7)] {
+        let (pgno, data) = page4k(n, fill);
+        want = want.toggle(PageChecksum::of(pgno, &data));
+    }
+    assert_eq!(seen, want);
+    sink.truncate(DbPages::new(4), size).unwrap();
+    sink.publish().unwrap();
+    let got = fs::read(&target).unwrap();
+    let fills: Vec<u8> = got.chunks(4096).map(|chunk| chunk[0]).collect();
+    assert_eq!(fills, [1, 9, 8, 4]);
+}
+
+/// A run that cannot be written is never dropped silently: the step that needs the file
+/// reports it, the sync after it reports it again, and only a reset starts clean.
+#[test]
+fn a_run_that_failed_to_write_fails_every_step_until_a_reset() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("db");
+    let mut sink = FileSink::create(&target).unwrap();
+    let real = std::mem::replace(&mut sink.file, File::open(dir.path()).unwrap());
+    put(&mut sink, 1, 1);
+    let size = ps(4096);
+    assert!(sink.truncate(DbPages::new(1), size).is_err());
+    assert!(PublishFs::sync_scratch(&mut sink).is_err());
+    sink.file = real;
+    sink.reset().unwrap();
+    PublishFs::sync_scratch(&mut sink).unwrap();
+    assert_eq!(fs::metadata(sink.scratch_path()).unwrap().len(), 0);
+}
+
+/// The last run of a file is written before its truncate, so a failure to write it is a failed
+/// page write, never a failed truncate that did not run.
+#[test]
+fn a_failed_write_of_a_files_last_run_is_reported_as_a_page_write() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("db");
+    let store = replica(&snapshot_bytes(3, 7));
+    let mut sink = FileSink::create(&target).unwrap();
+    // A descriptor that cannot be written to: every page goes to the run, and the flush fails.
+    sink.file = File::open(dir.path()).unwrap();
+    let err = block_on(restore(&store, RestoreTarget::Latest, sink)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RestoreError::Sink {
+                op: lsr_core::SinkOp::WritePage,
+                ..
+            }
+        ),
+        "{err}"
+    );
 }

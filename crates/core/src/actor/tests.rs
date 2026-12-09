@@ -140,6 +140,8 @@ struct Counting {
     lists: Arc<AtomicU32>,
     /// The file entries those listings returned, summed.
     listed: Arc<AtomicU64>,
+    /// Every listing call in order: the level and the key it lists after, if any.
+    list_log: Arc<std::sync::Mutex<Vec<ListCall>>>,
     reads: Arc<std::sync::Mutex<Vec<FileKey>>>,
     /// Every read in order, from any offset: the key, the offset and how many bytes it returned.
     read_log: Arc<std::sync::Mutex<Vec<(FileKey, u64, u64)>>>,
@@ -208,6 +210,9 @@ struct Counting {
     cuts_at_commit: Arc<AtomicBool>,
 }
 
+/// A listing call: the level it lists and the key it lists after, if any.
+type ListCall = (Level, Option<TxidRange>);
+
 /// The clock a hanging call moves on, and by how much.
 type Hang = (Arc<FakeClock>, Duration);
 
@@ -263,6 +268,21 @@ impl Counting {
 
     fn listed(&self) -> u64 {
         self.listed.load(Ordering::SeqCst)
+    }
+
+    /// The listing calls from the `from`th on, as [`Counting::list_log`] keeps them.
+    fn lists_from(&self, from: usize) -> Vec<ListCall> {
+        self.list_log
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(from)
+            .copied()
+            .collect()
+    }
+
+    fn lists_made(&self) -> usize {
+        self.list_log.lock().unwrap().len()
     }
 
     /// How often `key`'s bytes were read from their start.
@@ -330,6 +350,7 @@ impl ObjectStore for Counting {
     ) -> impl Future<Output = Result<Listing, StoreError>> + Send {
         let cut = self.request(Request::List, level);
         self.lists.fetch_add(1, Ordering::SeqCst);
+        self.list_log.lock().unwrap().push((level, after));
         let cap = self.page_cap.load(Ordering::SeqCst);
         let limit = u16::try_from(cap)
             .ok()

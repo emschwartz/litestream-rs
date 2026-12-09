@@ -104,6 +104,9 @@ impl UreqTransport {
             // socket and, over TLS, a handshake. The pool holds as many as the widest batch.
             .max_idle_connections(POOL_IDLE)
             .max_idle_connections_per_host(POOL_IDLE)
+            // `max_idle_age` stays at ureq's 15 s on purpose: ureq does not send a request again
+            // when a pooled connection died unseen, so a longer age turns into reported faults
+            // (docs/decisions/D455.md).
             // Each connection, idle ones too, holds an input and an output buffer of this
             // size (ureq's 128 KiB each): 16 of them were 4 MiB of an idle process.
             .input_buffer_size(CONN_BUFFER)

@@ -463,8 +463,8 @@ fn rig() -> Rig {
     let fixture = all_fixtures()
         .unwrap()
         .into_iter()
-        .find(|f| f.ends_with("small-4096") && f.to_string_lossy().contains("1da5cb2"))
-        .expect("the 1da5cb2 small-4096 fixture");
+        .find(|f| f.ends_with("small-4096") && f.to_string_lossy().contains("f0d0c5d"))
+        .expect("the f0d0c5d small-4096 fixture");
     let manifest = Manifest::load(&fixture).unwrap();
     let txid = manifest
         .targets

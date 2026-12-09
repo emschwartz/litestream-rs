@@ -1,0 +1,8 @@
+# The runner judges a boot's refusal again on every tick the stopped engine reports it, against the
+# replica as it is then: once the engine's own late put lands over the other writer's file, no
+# foreign file stands and the old refusal is reported as an engine bug.
+name = "refusal-judged-again-on-every-stopped-tick"
+fix = "claude/boot-refused-files"
+package = "lsr-sim"
+tests = ["late::a_late_put_over_another_writers_file_does_not_reopen_the_refusal"]
+unaided_miss = "The plant sits in the simulator's own judge: the swarm meets it only when a late put of the engine's lands over another writer's file after a boot refused it, a history the nightly mix draws rarely; the named scenario feeds the case directly."

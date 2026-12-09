@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+--- a/crates/core/src/maintain.rs
++++ b/crates/core/src/maintain.rs
+@@ -491,7 +491,7 @@ fn window_closed_by(
+     let created = output
+         .created_at()
+         .is_some_and(|created| created.at() > start);
+-    (created || state.drained_since(output.key.level(), start)).then_some(next)
++    (created || (false && state.drained_since(output.key.level(), start))).then_some(next)
+ }
+ 
+ /// When maintenance next lists the replica after an upload at `now`: the
