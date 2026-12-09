@@ -3953,7 +3953,15 @@ impl Runner {
                 (level, u64::try_from(read).unwrap_or(u64::MAX))
             })
             .last();
-        if let Some((source, _)) = source {
+        // The one job the store's record cannot tell from a level-1 merge: the seed snapshot,
+        // planned while the bucket holds no snapshot (`maintain::plan_snapshot`), whose retries
+        // read level 0 whole too. It keeps the doubling wait and holds no level.
+        let seed = source
+            .map(|(source, _)| source)
+            .or_else(|| self.corrupt_input.map(|key| key.level()))
+            .is_some_and(|source| source.get() == 0)
+            && self.w.remote_level_empty(lsr_core::Level::SNAPSHOT);
+        if let Some((source, _)) = source.filter(|_| !seed) {
             let pending = self.w.remote_merge_inputs(source);
             let key = crate::budget::found(&pending, &damaged, &self.attempt_reads);
             self.damage_found.insert(source, FoundDamage { key });
@@ -3966,7 +3974,8 @@ impl Runner {
             .and_then(|source| lsr_core::Level::new(source.get().saturating_add(1)));
         self.corrupt_wait = failing
             .and_then(|level| self.maintenance.interval(level))
-            .map(lsr_core::Interval::as_duration);
+            .map(lsr_core::Interval::as_duration)
+            .map(|wait| if seed { wait.max(MAX_BACKOFF) } else { wait });
         let job = source.and_then(|(source, inputs)| {
             let destination = lsr_core::Level::new(source.get().saturating_add(1))?;
             // Go's interval for the level, from the configuration the driver gave the engine.
@@ -4102,11 +4111,11 @@ fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
 /// Every retry wait is capped: a persistent fault's at [`MAX_BACKOFF`], a
 /// retried one's at the later of that and the wait the store named. A merge over a damaged
 /// input waits its level's interval, as Go's runs again only at the next one
-/// (`docs/decisions/D458.md`), so maintenance degraded `RemoteCorrupt` may wait the later of
-/// that cap and `level_wait`, the failing level's interval as the driver configured it. The
-/// cap stays because the store's record cannot tell a failed merge from a snapshot reading the
-/// same inputs, which keeps the doubling wait; when a held merge really runs again is judged
-/// in the scenarios (`docs/decisions/D458.md`).
+/// (`docs/decisions/D458.md`), so maintenance degraded `RemoteCorrupt` waits at most
+/// `level_wait`, the failing level's interval as the driver configured it. Only the seed
+/// snapshot, which the store's record cannot tell from a level-1 merge and which keeps the
+/// doubling wait, comes with `level_wait` raised to the cap ([`Runner::charge_corrupt_retry`]).
+/// When a held merge really runs again is judged in the scenarios.
 fn capped(
     event: &Event,
     began: Timestamp,
@@ -4119,7 +4128,18 @@ fn capped(
             cause: DegradedCause::RemoteCorrupt,
             until,
             ..
-        } => (*until, level_wait),
+        } => {
+            // Exactly the failing level's interval, as Go's (docs/decisions/D458.md); the seed
+            // snapshot's doubling wait comes here already raised to the cap.
+            let cap = level_wait.unwrap_or(MAX_BACKOFF);
+            return within(
+                Bound::RetryWait,
+                u64::try_from(until.unix_millis().saturating_sub(began.unix_millis())).unwrap_or(0),
+                u64::try_from(cap.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(slack),
+            );
+        }
         Event::Degraded { until, .. } => (*until, None),
         Event::Retrying {
             until,

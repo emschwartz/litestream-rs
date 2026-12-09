@@ -1155,6 +1155,13 @@ impl World {
             .collect()
     }
 
+    /// Whether the replica lists no file at `level`, read around the wrappers.
+    #[must_use]
+    pub fn remote_level_empty(&self, level: lsr_core::Level) -> bool {
+        block_on(crate::store::list_whole(&self.remote_raw, level))
+            .is_ok_and(|listing| listing.files.is_empty())
+    }
+
     /// How many files the replica holds at every level, read around the wrappers: what a restore
     /// of its whole state could read.
     #[must_use]

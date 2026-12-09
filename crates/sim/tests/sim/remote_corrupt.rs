@@ -393,23 +393,43 @@ fn retries_wait(
     assert!(ladder.is_some() || interval == std::time::Duration::from_secs(30));
     let (report, _) = merge_over_a_damaged_input(ladder);
     // Each attempt: its spell's start, the instant of the tick it ran in, the instant of the last
-    // maintenance pass before that one, and its until.
-    let mut tick = None;
+    // maintenance pass before that one, its until, and the step from the last tick at an earlier
+    // instant, which the engine's clock may have reached.
+    let mut ticks: (Option<lsr_ltx::Timestamp>, Option<lsr_ltx::Timestamp>) = (None, None);
     let mut passes: Vec<lsr_ltx::Timestamp> = Vec::new();
+    // Each tick that did other work: a job other than this merge may take the turn at its until.
+    let mut busy: Vec<lsr_ltx::Timestamp> = Vec::new();
     let mut attempts = Vec::new();
     for seen in &report.seen {
+        if let Seen::Event(event) = seen
+            && !matches!(
+                event,
+                Event::Idle
+                    | Event::Maintained {
+                        event: lsr_core::MaintainedEvent::Waiting { .. },
+                        ..
+                    }
+                    | Event::Degraded { .. }
+            )
+        {
+            busy.extend(ticks.0);
+        }
         match seen {
-            Seen::Tick { at, .. } => tick = Some(*at),
-            Seen::Event(Event::Maintained { .. }) => passes.extend(tick),
+            Seen::Tick { at, .. } if ticks.0 != Some(*at) => ticks = (Some(*at), ticks.0),
+            Seen::Tick { .. } => {}
+            Seen::Event(Event::Maintained { .. }) => passes.extend(ticks.0),
             Seen::Event(Event::Degraded {
                 task: Task::Maintenance,
                 cause: DegradedCause::RemoteCorrupt,
                 since,
                 until,
             }) => {
-                if let Some(at) = tick {
+                if let (Some(at), earlier) = ticks {
                     let before = passes.iter().rev().find(|pass| **pass < at).copied();
-                    attempts.push((*since, at, before, *until));
+                    let step = earlier.map_or(std::time::Duration::ZERO, |earlier| {
+                        at.saturating_duration_since(earlier)
+                    });
+                    attempts.push((*since, at, before, *until, step));
                     passes.push(at);
                 }
             }
@@ -423,9 +443,14 @@ fn retries_wait(
     assert!(attempts.len() >= least, "{} reports", attempts.len());
     // When each retry really ran, from the ticks it ran in, not from what the engine announced:
     // no sooner than the interval after the last, and in the first maintenance pass after the
-    // announced until or the one at it.
+    // announced until or the one at it, give or take the announcing tick's step, as below. Past
+    // that only while other work held every tick since.
     for pair in attempts.windows(2) {
-        let [(since_a, at_a, _, until_a), (since_b, at_b, before_b, _)] = pair else {
+        let [
+            (since_a, at_a, _, until_a, step_a),
+            (since_b, at_b, before_b, _, _),
+        ] = pair
+        else {
             continue;
         };
         if since_a != since_b {
@@ -436,20 +461,22 @@ fn retries_wait(
             gap >= interval,
             "retried {gap:?} after the last: {attempts:?}"
         );
+        let due = until_a.saturating_add(*step_a);
         assert!(
-            before_b.is_none_or(|before| before <= *until_a),
+            before_b.is_none_or(|before| before <= due),
             "retried at {at_b:?}, a pass past {until_a:?} went by first: {attempts:?}"
+        );
+        assert!(
+            *at_b <= due || busy.iter().any(|tick| *tick >= *until_a && tick < at_b),
+            "retried at {at_b:?}, past {until_a:?} and a {step_a:?} step with nothing else to do: {attempts:?}"
         );
     }
     // What the engine announced: the level's interval from the attempt's tick, give or take the
     // step from the tick before, which the engine's clock may have reached.
-    for (_, at, before, until) in &attempts {
-        let step = before.map_or(std::time::Duration::ZERO, |before| {
-            at.saturating_duration_since(before)
-        });
+    for (_, at, _, until, step) in &attempts {
         let wait = until.saturating_duration_since(*at);
         assert!(
-            wait <= interval.saturating_add(step),
+            wait <= interval.saturating_add(*step),
             "announced {wait:?} past its tick, over {interval:?} and a {step:?} step"
         );
     }

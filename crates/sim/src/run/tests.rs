@@ -267,10 +267,10 @@ fn a_drain_is_owed_one_page_cap_after_a_bridge_and_no_second_bridge() {
     );
 }
 
-/// Maintenance degraded `RemoteCorrupt` may wait its failing level's interval, as Go's merge over
-/// a damaged input runs again only at that level's next interval (`docs/decisions/D458.md`), and
-/// never past the five-minute cap any wait keeps unless that interval is longer: a level-1 merge
-/// held for an hour fails. Any other degraded wait keeps the cap.
+/// Maintenance degraded `RemoteCorrupt` may wait its failing level's interval and no longer, as
+/// Go's merge over a damaged input runs again at that level's next interval
+/// (`docs/decisions/D458.md`): a level-1 merge held five minutes, or an hour, fails. Any other
+/// degraded wait keeps the five-minute cap.
 #[test]
 fn a_merge_over_a_damaged_input_may_wait_its_own_level_interval() {
     let at = Timestamp::from_unix_millis;
@@ -284,8 +284,9 @@ fn a_merge_over_a_damaged_input_may_wait_its_own_level_interval() {
     let corrupt = lsr_core::DegradedCause::RemoteCorrupt;
     let cap = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
     let level_one = Some(Duration::from_secs(30));
-    capped(&degraded(corrupt, cap), began, 0, level_one).unwrap();
-    capped(&degraded(corrupt, cap + 1), began, 0, level_one).unwrap_err();
+    capped(&degraded(corrupt, 30_000), began, 0, level_one).unwrap();
+    capped(&degraded(corrupt, 30_001), began, 0, level_one).unwrap_err();
+    capped(&degraded(corrupt, cap), began, 0, level_one).unwrap_err();
     capped(&degraded(corrupt, 3_600_000), began, 0, level_one).unwrap_err();
     let level_three = Some(Duration::from_secs(3_600));
     capped(&degraded(corrupt, 3_600_000), began, 0, level_three).unwrap();
