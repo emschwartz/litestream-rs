@@ -4,4 +4,4 @@ name = "busy-truncate-taken-as-proof"
 fix = "claude/truncate-proof"
 package = "lsr-core"
 tests = ["a_busy_truncate_takes_no_snapshot"]
-unaided = 50
+unaided = 276
