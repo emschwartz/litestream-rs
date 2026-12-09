@@ -121,7 +121,11 @@ def reap_lock_holders() -> None:
     descriptor, so what holds it once a command has ended is what a planted bug left behind: a
     test's child (`sidecar::exec_child`) that would keep the next run waiting. For where there is
     no `/proc` to read sessions from (macOS)."""
-    holders = subprocess.run(["lsof", "-t", str(LOCK)], capture_output=True, text=True, check=False)
+    try:
+        holders = subprocess.run(["lsof", "-t", str(LOCK)], capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        print("planted-bugs: no lsof, so a process a plant left behind is not cleared", file=sys.stderr)
+        return
     for word in holders.stdout.split():
         pid = int(word)
         command = subprocess.run(["ps", "-o", "command=", "-p", word], capture_output=True,
@@ -280,7 +284,8 @@ def compile_problems(patches: list[Path], head: str, check=check_tree) -> list[t
 def blame(group: list[Path], err: str, head: str, check, problems: list[tuple[str, str]]) -> None:
     """Narrows a group of patches that fail to compile together to the ones that fail alone, by
     halves: a stale patch costs about two checks per halving, not one per patch of the round. A
-    group whose halves both compile is a clash between plants, not a stale patch, and names none."""
+    group whose halves both compile is a clash between plants, not a stale patch, and names none (the
+    ledger run plants each patch alone and says BUILD for one that does not build)."""
     if len(group) == 1:
         problems.append((group[0].name, err))
         return
@@ -288,9 +293,16 @@ def blame(group: list[Path], err: str, head: str, check, problems: list[tuple[st
     for half in (group[:middle], group[middle:]):
         reset_tree(head)
         kept = [p for p in half if patch_applies(p)]
-        problems += [(p.name, "applied in a round, not in a half of it") for p in half if p not in kept]
         if kept and (half_err := check()):
             blame(kept, half_err, head, check, problems)
+        # A patch that built on another's change does not apply without it: alone it either applies
+        # and is checked, or does not apply at all.
+        for patch in (p for p in half if p not in kept):
+            reset_tree(head)
+            if not patch_applies(patch):
+                problems.append((patch.name, "applied in a round, not alone"))
+            elif alone := check():
+                problems.append((patch.name, alone))
 
 
 def build(bug: dict) -> str | None:
