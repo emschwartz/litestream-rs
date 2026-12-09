@@ -32,6 +32,10 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
         Op::Tick,
         Op::CommitInTick { pages: 0 },
         Op::Tick,
+        // Without these two ticks the restart's boot never checks the database against the
+        // replica, and the run proves nothing about the identity path.
+        Op::Tick,
+        Op::Tick,
         Op::EnvFault(EnvFault::WipeStaging),
         Op::WalDamage {
             op: WalOp::RegrowSameSalts(0),
@@ -53,12 +57,15 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
     let failed: Vec<String> = (1..=16)
         .filter_map(|n| match run_ops(Seed::new(n), &ops, &opts) {
             Err(failure) => Some(format!("seed {n}: {}", failure.violation)),
-            // The engine took the identity path: the first writer start stops it twice (its own
-            // stop, then the refusal of the restart that follows), and the boot that proved the
-            // database is the replica adds no stop of its own before it snapshots. The second
-            // writer's files land on the two ids the snapshot above the first took, which the
-            // engine holds as its own: a put of them may have been its own still in flight
-            // (`docs/decisions/D425.md`).
+            // The engine took the identity path: it checked the database against the replica,
+            // each of the two writer starts stops it twice (its own stop, then the refusal of
+            // the restart that follows), and the boot that proved the database is the replica
+            // adds no stop of its own before it snapshots. The second writer's files land on
+            // the two ids the snapshot above the first took, which the engine holds as its own:
+            // a put of them may have been its own still in flight (`docs/decisions/D425.md`).
+            Ok(report) if report.reach.get("boot.identity_checked") == 0 => {
+                Some(format!("seed {n}: no boot checked the database against the replica"))
+            }
             Ok(report) => {
                 let stops = report
                     .seen
@@ -81,7 +88,7 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
                             after.iter().any(|seen| matches!(seen, Seen::Snapshot(_)))
                         })
                     });
-                (stops != 2 || !snapshot_after_boot)
+                (stops != 4 || !snapshot_after_boot)
                     .then(|| format!("seed {n}: not the identity path ({stops} stops)"))
             }
         })
