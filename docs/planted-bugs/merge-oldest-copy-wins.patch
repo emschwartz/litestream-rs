@@ -1,0 +1,22 @@
+diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
+index d2c7e559a..a900c68b0 100644
+--- a/crates/core/src/compact.rs
++++ b/crates/core/src/compact.rs
+@@ -707,14 +707,14 @@ impl Merge {
+         let Some(pgno) = self.all().filter_map(|input| input.head).min() else {
+             return Ok(Merged::End);
+         };
+-        let mut winner = 0;
++        let mut winner = None;
+         for (at, input) in self.all_mut().enumerate() {
+             if input.head == Some(pgno) {
+-                winner = at;
++                winner = winner.or(Some(at));
+                 input.head = None;
+             }
+         }
+-        Ok(Merged::Page(pgno, winner))
++        Ok(Merged::Page(pgno, winner.unwrap_or(0)))
+     }
+ 
+     fn page(&self, at: usize) -> &[u8] {
