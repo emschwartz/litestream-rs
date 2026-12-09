@@ -979,3 +979,41 @@ fn the_engines_own_restart_of_the_wal_after_a_boot_does_not_trip() {
     let report = run(&ops);
     assert_eq!(age_trips(&report), 0, "{:?}", report.trips);
 }
+
+/// A process dies after its own PASSIVE left the bump frame past the synced position (a reader
+/// holds the WAL), and the next process meets that frame at boot with staging refusing every
+/// write past the bound. It cannot tell the frame from a commit without staging it, so it dates
+/// it from its first look and trips. With nothing of the application's off the replica, the
+/// judge's exemption for committed frames the engine never read already excuses that trip and
+/// counts it: the owner's ruling for this case needs no new exemption (docs/decisions/D462.md).
+#[test]
+fn an_earlier_processs_bump_frame_met_at_boot_with_staging_down_is_excused() {
+    let mut ops = vec![commit(), Op::OtherProcessReader { begin: true }];
+    ops.extend(ticks(6));
+    ops.extend([
+        Op::ClockJump(61_000),
+        Op::Tick,
+        Op::Crash(lsr_sim::CrashKind::Process),
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Rate {
+                per_mille: 1000,
+                err: timeout(StoreOp::Upload),
+            },
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::ClockJump(BOUND + 100_000),
+    ]);
+    ops.extend(ticks(5));
+    let report = run(&ops);
+    assert!(age_trips(&report) > 0, "{:?}", report.trips);
+    assert_eq!(
+        report.reach.get("failstop.excused.unread_wal"),
+        1,
+        "excused as frames the engine never read: {:?}",
+        report.trips
+    );
+}
