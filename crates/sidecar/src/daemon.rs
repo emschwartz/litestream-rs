@@ -400,7 +400,7 @@ impl Daemon {
 
     /// Go's `restoreIfNeeded`.
     ///
-    /// A restore records a trust record through what it restored, in the meta directory
+    /// A restore records a takeover record through what it restored, in the meta directory
     /// `config` names, so the replicator started on it builds on the replica instead of
     /// refusing it.
     fn restore(

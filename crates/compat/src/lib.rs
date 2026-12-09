@@ -63,10 +63,10 @@ mod workload;
 
 pub use bench::run as bench_vs_go;
 pub use binaries::{
-    FIRST_HOLE_PASSED_PATCH, FIRST_WAL_INDEX_END_PATCH, GoBuild, GoVersion, HOLE_PASSED_COMMIT,
-    KNOWN_RELEASES, LIVE_MODULE, PageEncoding, QUIRKS, Quirk, QuirkEntry, S3_MODULE, VERSIONS_ENV,
-    WAL_INDEX_END_COMMIT, builds_in, builds_under_test, go_binary, go_dump_binary, is_live_test,
-    workspace_root,
+    FIRST_HOLE_PASSED_PATCH, FIRST_RESET_PROOF_PATCH, FIRST_WAL_INDEX_END_PATCH, GoBuild,
+    GoVersion, HOLE_PASSED_COMMIT, KNOWN_RELEASES, LIVE_MODULE, PageEncoding, QUIRKS, Quirk,
+    QuirkEntry, RESET_PROOF_COMMIT, S3_MODULE, VERSIONS_ENV, WAL_INDEX_END_COMMIT, builds_in,
+    builds_under_test, go_binary, go_dump_binary, is_live_test, workspace_root,
 };
 pub use chain::{
     AppFixture, Chain, Outside, Point, STEP_MS, Shape, Written, clock_ending_now, real_now_ms,

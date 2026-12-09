@@ -1,0 +1,11 @@
+# The boot ignores the WAL chain checksum a level-0 file records in its node id
+# (docs/decisions/D449.md), so a WAL regrown byte for byte in the newest file's range over an
+# earlier range that differs is continued again (issue #12).
+name = "chain-tip-ignored"
+fix = "claude/latest-head"
+package = "lsr-core"
+tests = [
+    "recover::remote::tests::review_a_rewind_of_two_transactions_regrowing_an_identical_newest_staged_file_is_caught",
+    "recover::tests::a_boot_continues_over_a_regrown_first_transaction_only_when_it_is_the_original",
+]
+unaided_miss = "Found once by a fresh swarm seed after the nightly sets had run for weeks without it: it needs a lying-disk power loss, a redo that regrows the newest replicated frame byte for byte at its offset, and a wiped meta directory, in that order."

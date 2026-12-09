@@ -237,6 +237,9 @@ struct Run {
     /// Whether the Go build reads the committed WAL end from the wal-index (upstream
     /// bcd69ae); without it, the one known mismatch of `uncommitted.rs` is accepted.
     fixed: bool,
+    /// Whether the Go build snapshots after every WAL reset it holds no proof for (upstream
+    /// db5db08), which is which reasons its boot snapshot may give (`generation.rs`).
+    reset_proof: bool,
     /// The uncommitted WAL tail the running Go process booted on, if any.
     tail: Option<uncommitted::Tail>,
     /// Go boots that found such a tail, and restores at which Go was seen to have taken it.
@@ -304,6 +307,7 @@ impl Run {
             busy: 0,
             held,
             fixed: build.reads_wal_index_end(),
+            reset_proof: build.requires_reset_proof(),
             tail: None,
             tails: 0,
             taken: 0,
@@ -638,7 +642,7 @@ impl Run {
     fn expected_cause(&self, kind: Kind, cause: Option<String>, at: &str) -> String {
         let allowed = match kind {
             Kind::Rust => self.expect.rust_causes(),
-            Kind::Go => self.expect.go_reasons(),
+            Kind::Go => self.expect.go_reasons(self.reset_proof),
         };
         match (kind, self.launch, cause) {
             (Kind::Rust, Launch::Arguments | Launch::ConfigFile, None) => {

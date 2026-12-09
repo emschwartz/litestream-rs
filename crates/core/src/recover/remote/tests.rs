@@ -1,8 +1,8 @@
 use lsr_ltx::{Encoder, Header, PageSize, WalOrigin};
 
 use super::super::tests::{
-    commit, encode_newest_staged, fresh, is_rewound, nz, pg, put, reader, regrown, salts, ts, txid,
-    view,
+    commit, encode_newest_staged, fresh, is_rewound, nz, pg, put, reader, regrown, salts,
+    second_tx_file, ts, txid, view,
 };
 use super::*;
 use crate::fault::SnapshotCause;
@@ -241,14 +241,11 @@ fn a_replica_newest_staged_file_over_one_read_is_checked_whole() {
 
 /// A rewind that drops the newest staged file and the transaction before it, then regrows
 /// both: the first with other bytes, the newest staged file byte for byte. The compare of the whole
-/// newest staged file sees only the newest staged file's range, which is identical, so boot continues
-/// although the replica's first transaction is not the database's. Closing it
-/// needs local state that ties the WAL's checksum chain to the newest staged file, which the
-/// replica format has no field for.
+/// newest staged file sees only its own range, which is identical; the WAL's running frame
+/// checksum at its end, which lsr writes into the node id (docs/decisions/D449.md), differs, so a
+/// boot with a wiped meta directory takes a snapshot. Issue #12.
 #[test]
-#[ignore = "open defect, issue #12: a rewind of two or more transactions that regrows a byte-identical newest staged file passes the compare of the whole newest staged file, so this test fails"]
 fn review_a_rewind_of_two_transactions_regrowing_an_identical_newest_staged_file_is_caught() {
-    let before = fresh();
     let after = FakeWal::new(PS, salts(10));
     after.append_tx(
         &[
@@ -258,34 +255,12 @@ fn review_a_rewind_of_two_transactions_regrowing_an_identical_newest_staged_file
         nz(2),
     );
     commit(&after, &[2, 3], 3);
-    let head = *reader(before.file_bytes()).header();
-    let origin = WalOrigin::new(
-        32 + 2 * FRAME,
-        2 * FRAME,
-        head.salts().salt1,
-        head.salts().salt2,
-    )
-    .unwrap();
-    let fields = crate::sync::header_fields(
-        lsr_ltx::TxidRange::single(txid(2)),
-        nz(3),
-        PS,
-        origin,
-        ts(7),
-        0,
-    );
-    let mut enc = Encoder::new(Vec::new(), Header::new(fields).unwrap()).unwrap();
-    enc.write_page(pg(2), &vec![2; PS.bytes()]).unwrap();
-    enc.write_page(pg(3), &vec![3; PS.bytes()]).unwrap();
-    let remote = holding(&enc.finish(None).unwrap().0);
+    let remote = holding(&second_tx_file(&fresh()));
     let newest_staged = newest_replica_file(&remote, &after).unwrap().unwrap();
     let recovered = recover(
         Some(PositionSource::Boot(&newest_staged)),
         &view(&after),
         Some(txid(2)),
     );
-    assert!(
-        matches!(recovered, Recovered::Snapshot { .. }),
-        "{recovered:?}"
-    );
+    assert!(is_rewound(recovered), "{recovered:?}");
 }

@@ -1,16 +1,16 @@
 //! The release table covers upstream: every `v0.5.N` tag in the clone is known (so a new
 //! upstream release needs a page-encoding decision here instead of dropping out unnoticed), no known
-//! release has vanished, and the releases said to read the wal-index's committed end are
-//! exactly the tags that contain the upstream fix. Needs only the clone (`just upstream`), no
-//! Go toolchain.
+//! release has vanished, and the releases said to read the wal-index's committed end, to compact
+//! past a hole, or to require a proof of a WAL reset are exactly the tags that contain the
+//! upstream commit. Needs only the clone (`just upstream`), no Go toolchain.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use lsr_compat::{
-    GoBuild, GoVersion, HOLE_PASSED_COMMIT, KNOWN_RELEASES, QUIRKS, WAL_INDEX_END_COMMIT,
-    workspace_root,
+    GoBuild, GoVersion, HOLE_PASSED_COMMIT, KNOWN_RELEASES, QUIRKS, RESET_PROOF_COMMIT,
+    WAL_INDEX_END_COMMIT, workspace_root,
 };
 
 fn clone() -> PathBuf {
@@ -88,41 +88,61 @@ fn wal_index_end_follows_the_clone() {
     }
 }
 
-/// `GoBuild::compacts_past_a_hole` names exactly the known releases that contain upstream's
-/// fix, and the pinned head does not contain it. A clone made before the fix does not have the
-/// commit, so nothing in it contains it; a pin or release that does brings the commit along.
-#[test]
-#[ignore = "reads the upstream clone; just compat-tags"]
-fn hole_passing_follows_the_clone() {
-    let has = git(&[
-        "cat-file",
-        "-e",
-        &format!("{HOLE_PASSED_COMMIT}^{{commit}}"),
-    ]);
+/// `said` is true of exactly the builds that contain `commit` upstream: the pinned head, and
+/// each known release. A clone made before the commit does not have it, so nothing in it
+/// contains it; a pin or release that does brings the commit along.
+fn follows_the_clone(commit: &str, first_patch: &str, said: fn(&GoBuild) -> bool) {
+    let has = git(&["cat-file", "-e", &format!("{commit}^{{commit}}")]);
     let fetched = has.status.success();
     let head = GoVersion::Head.name();
     let in_head = fetched
-        && git(&["merge-base", "--is-ancestor", HOLE_PASSED_COMMIT, head])
+        && git(&["merge-base", "--is-ancestor", commit, head])
             .status
             .success();
     assert_eq!(
-        GoBuild::from(GoVersion::Head).compacts_past_a_hole(),
+        said(&GoBuild::from(GoVersion::Head)),
         in_head,
-        "the pinned {head} contains {HOLE_PASSED_COMMIT}: {in_head}"
+        "the pinned {head} contains {commit}: {in_head}"
     );
-    let fixed = if fetched {
-        release_tags_with(&["--contains", HOLE_PASSED_COMMIT])
+    let holding = if fetched {
+        release_tags_with(&["--contains", commit])
     } else {
         BTreeSet::new()
     };
     for name in KNOWN_RELEASES {
         assert_eq!(
-            GoBuild::new(name).compacts_past_a_hole(),
-            fixed.contains(name),
-            "{name}: contains {HOLE_PASSED_COMMIT} upstream: {}; set FIRST_HOLE_PASSED_PATCH",
-            fixed.contains(name)
+            said(&GoBuild::new(name)),
+            holding.contains(name),
+            "{name}: contains {commit} upstream: {}; set {first_patch}",
+            holding.contains(name)
         );
     }
+}
+
+/// `GoBuild::compacts_past_a_hole` names exactly the known releases that contain upstream's
+/// fix, and the pinned head as the clone has it.
+#[test]
+#[ignore = "reads the upstream clone; just compat-tags"]
+fn hole_passing_follows_the_clone() {
+    follows_the_clone(
+        HOLE_PASSED_COMMIT,
+        "FIRST_HOLE_PASSED_PATCH",
+        GoBuild::compacts_past_a_hole,
+    );
+}
+
+/// `GoBuild::requires_reset_proof` names exactly the known releases that contain upstream's
+/// change, and the pinned head as the clone has it, so the alternation tests hold each build to
+/// the reasons its own `db.go` gives for a boot snapshot, and a release that gains the change
+/// fails here until `FIRST_RESET_PROOF_PATCH` names it.
+#[test]
+#[ignore = "reads the upstream clone; just compat-tags"]
+fn reset_proof_follows_the_clone() {
+    follows_the_clone(
+        RESET_PROOF_COMMIT,
+        "FIRST_RESET_PROOF_PATCH",
+        GoBuild::requires_reset_proof,
+    );
 }
 
 /// A quirk row names a release the table knows, so a typo cannot hide a quirk.

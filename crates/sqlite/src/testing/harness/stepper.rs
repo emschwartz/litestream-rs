@@ -326,7 +326,6 @@ impl<B: Backend> Stepper<B> {
             &mut self.pages,
             &mut ck,
             &self.staging,
-            &SyncConfig::default(),
             &lsr_core::CheckpointConfig::default(),
             None,
             &lsr_core::FakeClock::new(Timestamp::from_unix_millis(self.now)),

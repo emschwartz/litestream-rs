@@ -1,17 +1,17 @@
 diff --git a/crates/core/src/recover.rs b/crates/core/src/recover.rs
-index 2a6906587..082d576ae 100644
+index 011f116ec..359599c9e 100644
 --- a/crates/core/src/recover.rs
 +++ b/crates/core/src/recover.rs
-@@ -382,7 +382,7 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
+@@ -380,7 +380,7 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
                      | LastPageCheck::NoFrame(_)
                      | LastPageCheck::Rewritten => false,
                  };
--                if matched && !range.agrees(&self.seen, commit) {
-+                if matched && !range.agrees(&self.seen, commit) && !matched {
+-                if (matched && !range.agrees(&self.seen, commit)) || chain_moved(&checked, header) {
++                if (matched && !range.agrees(&self.seen, commit) && !matched) || chain_moved(&checked, header) {
                      LastPageCheck::Rewritten
                  } else {
                      checked
-@@ -685,9 +685,7 @@ fn match_last_page<R: Read + Seek>(
+@@ -682,9 +682,7 @@ fn match_last_page<R: Read + Seek>(
  ) -> Result<LastPageCheck, Fault> {
      let last_page = match (check, pages.last) {
          (FrameCheck::Frame(frame), _) => match pages.wanted {

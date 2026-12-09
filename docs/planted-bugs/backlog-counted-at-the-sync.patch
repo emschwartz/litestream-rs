@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/checkpoint.rs b/crates/core/src/checkpoint.rs
+index 4fc50ed6d..592e24e96 100644
+--- a/crates/core/src/checkpoint.rs
++++ b/crates/core/src/checkpoint.rs
+@@ -753,7 +753,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
+     /// transaction the PASSIVE retook still held ([`Self::truncate_held`]).
+     async fn checkpoint(&mut self, truncate: bool) -> Result<CheckpointOutcome, Fault> {
+         let before = self.header()?;
+-        if self.backlog()? > self.barrier_frames {
++        if self.position().synced().offset().frame_index() > self.barrier_frames {
+             if let Some(outcome) = self.copy_backlog().await? {
+                 return Ok(outcome);
+             }

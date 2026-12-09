@@ -344,6 +344,14 @@ pub enum Event {
         /// When the checkpoint is asked for again.
         until: Timestamp,
     },
+    /// A checkpoint was due over more frames than one barrier may copy, and another
+    /// connection's read held back the copy that runs with no barrier held, so the PASSIVE
+    /// did not run ([`CheckpointOutcome::HeldBack`]). Where a TRUNCATE was due it counts
+    /// toward the readers-held stall.
+    CheckpointHeldBack {
+        /// The mode that was due.
+        mode: CheckpointMode,
+    },
     /// A step that writes to the database waited instead of running: the replicator holds the
     /// application's writes ([`Fault::WritesHeld`]). Not a failure: nothing is counted, and
     /// the task never stalls or degrades for it.
@@ -2370,7 +2378,6 @@ impl Actor {
             &mut self.engine.pages,
             &mut *env.ck,
             env.staging,
-            &self.kept.cfg.sync,
             &self.kept.cfg.checkpoint,
             self.engine.checkpoint.blocked().and_then(|was| was.bumped),
             env.clock,
@@ -2409,6 +2416,9 @@ impl Actor {
         let busy = match done.outcome {
             CheckpointOutcome::Busy | CheckpointOutcome::Blocked { .. } => true,
             CheckpointOutcome::Overtaken => run.is_some_and(|run| run.busy),
+            CheckpointOutcome::HeldBack => {
+                return self.ran(Event::CheckpointHeldBack { mode }, now);
+            }
             CheckpointOutcome::LockBusy
             | CheckpointOutcome::NotRestarted
             | CheckpointOutcome::Restarted

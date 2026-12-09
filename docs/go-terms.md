@@ -15,6 +15,7 @@ A translation aid for reading this code beside Go Litestream, LTX and SQLite. Ea
 | `PositionSource`, `Position` | `ltx.Pos` | `.upstream/ltx/ltx.go:76` |
 | `Txid` | `ltx.TXID` | `.upstream/ltx/ltx.go:137` |
 | staged file (`staging`) | `ltxStagingFile` | `.upstream/litestream/db.go:1640` |
+| working folder (the user docs), meta directory (the code, error messages, `meta-path`, `meta-dir`, `--meta-dir`), staging directory (its `ltx/0`) | the meta path, `.<name>-litestream` (`MetaPath`, `MetaDirSuffix`) | `.upstream/litestream/db.go:348`, `:605` |
 | `Task` | one monitor loop (database) | `.upstream/litestream/db.go:3322` |
 | `Task` (replica uploads) | one monitor loop (replica) | `.upstream/litestream/replica.go:392` |
 | `Task` (compaction, L0 retention) | one monitor loop per level | `.upstream/litestream/store.go:591`, `:658` |
