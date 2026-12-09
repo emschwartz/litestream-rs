@@ -382,8 +382,9 @@ fn a_merge_over_a_damaged_input_waits_a_level_interval_past_five_minutes() {
 const LONG_LEVELS: [u64; 3] = [600_000, 3_600_000, 7_200_000];
 
 /// Runs the shrunk merge under `ladder` and asserts at least `least` reports of maintenance
-/// degraded `RemoteCorrupt`, each retry of one process's spell at least `interval` after the last,
-/// and each wait no longer than `interval` past its tick, plus that tick's step.
+/// degraded `RemoteCorrupt`. Each retry of one process's spell ran at least `interval` after the
+/// last and no later than the first tick past the until the engine announced, and each announced
+/// wait is no longer than `interval` past its tick, plus that tick's step.
 fn retries_wait(
     ladder: Option<lsr_sim::ladder::Ladder>,
     interval: std::time::Duration,
@@ -391,32 +392,26 @@ fn retries_wait(
 ) {
     assert!(ladder.is_some() || interval == std::time::Duration::from_secs(30));
     let (report, _) = merge_over_a_damaged_input(ladder);
-    // Each report with the tick it came in, and the tick before that one.
-    let mut ticks = (None, None);
-    let mut untils: Vec<(lsr_ltx::Timestamp, lsr_ltx::Timestamp)> = Vec::new();
+    // Each attempt: its spell's start, the instant of the tick it ran in, the instant of the last
+    // maintenance pass before that one, and its until.
+    let mut tick = None;
+    let mut passes: Vec<lsr_ltx::Timestamp> = Vec::new();
+    let mut attempts = Vec::new();
     for seen in &report.seen {
         match seen {
-            Seen::Tick { at, .. } => ticks = (Some(*at), ticks.0),
+            Seen::Tick { at, .. } => tick = Some(*at),
+            Seen::Event(Event::Maintained { .. }) => passes.extend(tick),
             Seen::Event(Event::Degraded {
                 task: Task::Maintenance,
                 cause: DegradedCause::RemoteCorrupt,
                 since,
                 until,
             }) => {
-                // No longer than the level's interval from the tick, give or take the step
-                // from the tick before it, which the engine's clock may have reached.
-                let (Some(at), before) = ticks else {
-                    continue;
-                };
-                let step = before.map_or(std::time::Duration::ZERO, |before| {
-                    at.saturating_duration_since(before)
-                });
-                let wait = until.saturating_duration_since(at);
-                assert!(
-                    wait <= interval.saturating_add(step),
-                    "waited {wait:?} past its tick, over {interval:?} and a {step:?} step"
-                );
-                untils.push((*since, *until));
+                if let Some(at) = tick {
+                    let before = passes.iter().rev().find(|pass| **pass < at).copied();
+                    attempts.push((*since, at, before, *until));
+                    passes.push(at);
+                }
             }
             Seen::Event(_)
             | Seen::Stop(_)
@@ -425,19 +420,38 @@ fn retries_wait(
             | Seen::Oracle => {}
         }
     }
-    assert!(untils.len() >= least, "{} reports", untils.len());
-    // One process's spell keeps its start; each retry is the one before plus a wait.
-    for pair in untils.windows(2) {
-        let [(since_a, until_a), (since_b, until_b)] = pair else {
+    assert!(attempts.len() >= least, "{} reports", attempts.len());
+    // When each retry really ran, from the ticks it ran in, not from what the engine announced:
+    // no sooner than the interval after the last, and in the first maintenance pass after the
+    // announced until or the one at it.
+    for pair in attempts.windows(2) {
+        let [(since_a, at_a, _, until_a), (since_b, at_b, before_b, _)] = pair else {
             continue;
         };
-        if since_a == since_b {
-            let gap = until_b.saturating_duration_since(*until_a);
-            assert!(
-                gap >= interval,
-                "retried {gap:?} after the last retry: {untils:?}"
-            );
+        if since_a != since_b {
+            continue;
         }
+        let gap = at_b.saturating_duration_since(*at_a);
+        assert!(
+            gap >= interval,
+            "retried {gap:?} after the last: {attempts:?}"
+        );
+        assert!(
+            before_b.is_none_or(|before| before <= *until_a),
+            "retried at {at_b:?}, a pass past {until_a:?} went by first: {attempts:?}"
+        );
+    }
+    // What the engine announced: the level's interval from the attempt's tick, give or take the
+    // step from the tick before, which the engine's clock may have reached.
+    for (_, at, before, until) in &attempts {
+        let step = before.map_or(std::time::Duration::ZERO, |before| {
+            at.saturating_duration_since(before)
+        });
+        let wait = until.saturating_duration_since(*at);
+        assert!(
+            wait <= interval.saturating_add(step),
+            "announced {wait:?} past its tick, over {interval:?} and a {step:?} step"
+        );
     }
 }
 

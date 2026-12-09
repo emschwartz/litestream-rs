@@ -3959,7 +3959,7 @@ impl Runner {
             self.damage_found.insert(source, FoundDamage { key });
         }
         // The wait the failing level may keep: its own interval, the level above the merge the
-        // store's record shows, or else above the input the engine named in this tick.
+        // store's record shows, or else above the input the engine named this tick.
         let failing = source
             .map(|(source, _)| source)
             .or_else(|| self.corrupt_input.map(|key| key.level()))
@@ -4103,7 +4103,10 @@ fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
 /// retried one's at the later of that and the wait the store named. A merge over a damaged
 /// input waits its level's interval, as Go's runs again only at the next one
 /// (`docs/decisions/D458.md`), so maintenance degraded `RemoteCorrupt` may wait the later of
-/// that cap and `level_wait`, the failing level's interval as the driver configured it.
+/// that cap and `level_wait`, the failing level's interval as the driver configured it. The
+/// cap stays because the store's record cannot tell a failed merge from a snapshot reading the
+/// same inputs, which keeps the doubling wait; when a held merge really runs again is judged
+/// in the scenarios (`docs/decisions/D458.md`).
 fn capped(
     event: &Event,
     began: Timestamp,
