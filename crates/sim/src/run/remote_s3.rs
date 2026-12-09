@@ -581,6 +581,7 @@ const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
         | Event::Synced { .. }
         | Event::Checkpointed { .. }
         | Event::CheckpointDeferred { .. }
+        | Event::CheckpointHeldBack { .. }
         | Event::WritesHeld { .. } => true,
         Event::Maintained { .. } => level_zero_parts,
         Event::Degraded { task, .. } => match task {
