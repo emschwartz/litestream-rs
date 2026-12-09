@@ -116,11 +116,11 @@ in_review = "#89 keeps the staged snapshot if the process dies before uploading 
 table = "Boot"
 id = "BOOT-10"
 circumstance = "Same salts and length, but the frame before the staged end is not a commit frame, or its page differs from the staged file's"
-response = "snapshot, `PrevFrameMismatch` or `LastPageMismatch`. A `LastPageMismatch` that nothing the boot's pass proved explains rests on one read of the newest staged file: the first boot fails with `StagedLost` and only the next boot that reads the same snapshots (D168)"
+response = "snapshot, `PrevFrameMismatch` or `LastPageMismatch`. A `LastPageMismatch` that nothing the boot's pass proved explains rests on one read of the newest staged file: the first boot fails with `StagedLost` and only the next boot that reads the same snapshots (D168). The doubt lasts until a boot finishes, so a boot cut short by an identity check that runs over several ticks reads the file again and does not doubt it afresh"
 signal = "`prev_frame_mismatch`, `last_page_mismatch`"
 at_risk = "As BOOT-7"
 recovery = "Automatic"
-detected_by = "core::`rule_8_a_frame_before_the_end_that_does_not_verify_is_prev_frame_mismatch`, core::`rule_9_a_last_page_that_differs_snapshots`, core::`witness::one_lying_read_of_the_newest_staged_pages_retries_the_boot`, sim::`wal_rewritten_same_length`, sim::`wal_regrown_same_salts_diff_bytes`"
+detected_by = "core::`rule_8_a_frame_before_the_end_that_does_not_verify_is_prev_frame_mismatch`, core::`rule_9_a_last_page_that_differs_snapshots`, core::`witness::one_lying_read_of_the_newest_staged_pages_retries_the_boot`, core::`vouch::a_doubted_read_outlives_a_sliced_identity_check`, sim::`wal_rewritten_same_length`, sim::`wal_regrown_same_salts_diff_bytes`"
 recovered_by = "sim::`wal_rewritten_same_length`, sim::`wal_regrown_same_salts_diff_bytes`"
 
 [[row]]

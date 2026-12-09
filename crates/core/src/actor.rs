@@ -1617,6 +1617,9 @@ impl Actor {
             },
             ..Engine::fresh()
         };
+        // The suspect, the pass's or the newest file's, stood until a boot judged it: a boot cut
+        // short (an identity check over several ticks, a takeover to record) reads it again.
+        self.kept.suspect_staged = None;
         // The boot listing found nothing to confirm: maintenance plans its first job from what
         // this engine puts, not from listing again what the boot just listed.
         if self.engine.reach.confirmed().is_none() {
@@ -3815,7 +3818,9 @@ struct BootStaged {
 /// One read never condemns a file. The first staged file that fails verification is deleted,
 /// with all after it, only when it is `suspect`, the file a read on an earlier tick failed on;
 /// otherwise it becomes the suspect and the boot fails with `StagedLost`, to read it again on
-/// the next try. The first pending file that does not follow the file before it is deleted,
+/// the next try. A pass that finds nothing wrong leaves `suspect` as it was: the boot clears it
+/// once it is booted, so a boot that stops part-way (`BootStep::Checking`) keeps the doubt
+/// `Actor::doubt_newest_read` raised on an earlier try. The first pending file that does not follow the file before it is deleted,
 /// with all after it, once a second pass agrees; two passes that disagree retry the boot.
 ///
 /// The listing leaves a torn newest key unconfirmed, for its staged copy to
@@ -3890,7 +3895,6 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
             (None, Some(from))
         }
     };
-    *suspect = None;
     let dropped = match (diverged, lost) {
         (Some(from), _) => Dropped::Diverged(from),
         (None, Some(from)) => Dropped::Unreadable(from),
