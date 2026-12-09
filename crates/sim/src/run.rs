@@ -1341,6 +1341,16 @@ impl Runner {
                 .map_err(|e| bug_fault(e.to_string()))?;
             limits.list_calls = crate::resources::list_calls(peaks);
         }
+        // A boot that moves a local course's files up to level 0 writes their bytes again, a
+        // copy of what was staged before: each file's bytes once (docs/decisions/D451.md).
+        if stats.staging.written_bytes > limits.staged_bytes {
+            let raw = self.w.staging_recorder.events();
+            let (_, slot) = crate::slot::as_staged(&raw, staged_at);
+            if slot.moved_up_bytes > 0 {
+                self.report.reach.bump("staged.moved_up_over_tick_bound");
+            }
+            limits.staged_bytes = limits.staged_bytes.saturating_add(slot.moved_up_bytes);
+        }
         per_tick(&stats, limits)?;
         self.judge_tick_cost(&stats, (at, staged_at))?;
         let replica_fired = self.remote_fired().all > fired0.0.all;
