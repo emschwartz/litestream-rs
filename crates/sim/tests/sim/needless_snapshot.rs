@@ -465,7 +465,11 @@ fn a_flipped_header_probe_after_a_clean_stop_is_no_rewind() {
         drawn: true,
         ..Opts::default()
     };
-    if let Err(failure) = run_ops(Seed::new(1), &ops, &opts) {
-        panic!("{failure}");
-    }
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    // The flip must land on the probe and be caught there, or this tests nothing: a change in
+    // how many staging reads the boot makes first would move it.
+    assert!(
+        report.reach.get("retrying.LocalIo") >= 1,
+        "the flipped probe was never caught"
+    );
 }
