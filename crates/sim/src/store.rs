@@ -1348,6 +1348,8 @@ struct TapState {
     // By key, since [`RecorderLog::take_whole_reads`] last took them: the bytes read in one run
     // from offset 0, and whether that run reached the object's end.
     whole_reads: BTreeMap<FileKey, (u64, bool)>,
+    // The keys read from offset 0 since `RecorderLog::take_whole_reads` last took them.
+    opened: BTreeSet<FileKey>,
     // Deletes of one key with no successful answer.
     unanswered: Vec<FileKey>,
     // When each upload began whose commit failed and did not land, by key and digest: a request
@@ -1401,6 +1403,23 @@ impl TapState {
                 (now, high.at_least(now))
             },
         )
+    }
+}
+
+/// Replica keys as reads touched them ([`RecorderLog::take_whole_reads`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reads {
+    /// Read whole: every byte, from offset 0 on.
+    pub whole: BTreeSet<FileKey>,
+    /// Read from offset 0, whole or not.
+    pub opened: BTreeSet<FileKey>,
+}
+
+impl Reads {
+    /// Adds `more`.
+    pub fn extend(&mut self, more: Self) {
+        self.whole.extend(more.whole);
+        self.opened.extend(more.opened);
     }
 }
 
@@ -1477,13 +1496,22 @@ impl RecorderLog {
     /// 0 and each begin where the one before ended, the last answered with fewer bytes than it
     /// asked for. A header read, a tail read and an end probe (ranges inside the object, or a
     /// read that does not start where the run stands) never make one.
+    /// A run not yet at its end stays, and goes on across calls: a merge sliced across ticks
+    /// reads an input in more than one. With them, the keys read from offset 0 at all.
     #[must_use]
-    pub fn take_whole_reads(&self) -> BTreeSet<FileKey> {
-        std::mem::take(&mut lock(&self.state).whole_reads)
-            .into_iter()
+    pub fn take_whole_reads(&self) -> Reads {
+        let mut state = lock(&self.state);
+        let whole = state
+            .whole_reads
+            .iter()
             .filter(|(_, (_, ended))| *ended)
-            .map(|(key, _)| key)
-            .collect()
+            .map(|(key, _)| *key)
+            .collect();
+        state.whole_reads.retain(|_, (_, ended)| !*ended);
+        Reads {
+            whole,
+            opened: std::mem::take(&mut state.opened),
+        }
     }
 
     /// Extends `key`'s run of reads from offset 0 by a read of `len` at `offset` that answered
@@ -1493,6 +1521,9 @@ impl RecorderLog {
             return;
         };
         self.with(|s| {
+            if offset == 0 {
+                s.opened.insert(key);
+            }
             let run = s.whole_reads.entry(key).or_insert((0, false));
             // A whole read stays one; a new run from 0 replaces only an unfinished one.
             if offset == 0 && !run.1 {

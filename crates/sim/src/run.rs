@@ -623,11 +623,11 @@ struct Runner {
     /// (`crate::budget::Spent::boot_inputs`).
     boot_inputs: u64,
     /// The read charge for retries of a compaction over a file the store damaged
-    /// (`crate::budget::Spent::corrupt_inputs`).
+    /// (`crate::budget::Spent::corrupt_reads`).
     corrupt: crate::budget::CorruptRetries,
-    /// The replica keys the tick being judged read whole, as the store saw them
-    /// (`RecorderLog::take_whole_reads`).
-    tick_reads: std::collections::BTreeSet<FileKey>,
+    /// The replica keys read since maintenance's last job ended, as the store saw them
+    /// (`RecorderLog::take_whole_reads`): one attempt's, over every tick it was sliced across.
+    attempt_reads: crate::store::Reads,
     /// Bucket rollbacks and removals of the newest file: each may cost the
     /// engine a relist once it learns of the loss.
     regressions: u32,
@@ -827,7 +827,7 @@ impl Runner {
             restore_files: 0,
             boot_inputs: 0,
             corrupt: crate::budget::CorruptRetries::default(),
-            tick_reads: std::collections::BTreeSet::new(),
+            attempt_reads: crate::store::Reads::default(),
             regressions: 0,
             settling: false,
             pacing: false,
@@ -857,6 +857,7 @@ impl Runner {
         self.fail_stop.started();
         // Go compacts at once when it starts, so a new process's first merge is Go's too.
         self.corrupt.process_started();
+        self.attempt_reads = crate::store::Reads::default();
         self.staged_at_start = self.w.staged_level_zero();
         self.booted = false;
         self.w.start_driver();
@@ -1247,7 +1248,8 @@ impl Runner {
         drop(self.w.remote_recorder.take_listed());
         drop(self.w.remote_recorder.take_whole_reads());
         let ended = self.run_one(plan);
-        self.tick_reads = self.w.remote_recorder.take_whole_reads();
+        self.attempt_reads
+            .extend(self.w.remote_recorder.take_whole_reads());
         let mut shown = self.w.remote_recorder.take_listed();
         // The fault layer fails a listing above the recorder, which then never sees it.
         shown.failed |= op_faults(&self.w.remote_faults, lsr_core::StoreOp::List) > list_faults0;
@@ -1540,6 +1542,17 @@ impl Runner {
         } = event
         {
             self.charge_corrupt_retry(began);
+        }
+        // A maintenance job ended: the next attempt's reads start from nothing.
+        if matches!(
+            event,
+            Event::Maintained { .. }
+                | Event::Degraded {
+                    task: Task::Maintenance,
+                    ..
+                }
+        ) {
+            self.attempt_reads = crate::store::Reads::default();
         }
         self.judge_snapshot(event)?;
         let began = self.latest.map_or(began, |latest| latest.max(began));
@@ -3847,7 +3860,7 @@ impl Runner {
             degraded_retries: self.report.reach.get("event.Degraded"),
             restores: self.restore_files,
             boot_inputs: self.boot_inputs,
-            corrupt_inputs: self.corrupt.inputs(),
+            corrupt_reads: self.corrupt.reads(),
         };
         crate::budget::check(
             &self.w.remote_recorder.events(),
@@ -3871,10 +3884,11 @@ impl Runner {
 
 impl Runner {
     /// Charges a `RemoteCorrupt` retry of maintenance to the read budget (`docs/decisions/D458.md`)
-    /// when the store's record of the tick's reads shows a merge: a key the store damaged and
-    /// another of the same level's pending inputs, each read whole. That level's compaction merged
-    /// its inputs again. Never from the engine's state. A tick that shows no such merge, or that
-    /// comes sooner than Go's once an interval, is charged nothing.
+    /// when the store's record of the attempt's reads, over every tick since maintenance's last
+    /// job ended, shows a merge: a pending input the store damaged, read whole, and either not
+    /// its level's newest file or read beside another pending input of its level. That level's
+    /// compaction merged its inputs again. Never from the engine's state. An attempt that shows
+    /// no such merge, or that comes sooner than Go's once an interval, is charged nothing.
     /// The longest level interval in the configuration the driver gave the engine.
     fn longest_interval(&self) -> Duration {
         lsr_core::Level::ALL
@@ -3887,15 +3901,11 @@ impl Runner {
 
     fn charge_corrupt_retry(&mut self, began: Timestamp) {
         let damaged = self.w.remote_faults.damaged();
-        let merged = |pending: &[FileKey], reads: &std::collections::BTreeSet<FileKey>| {
-            let read: Vec<&FileKey> = pending.iter().filter(|key| reads.contains(key)).collect();
-            read.len() >= 2 && read.iter().any(|key| damaged.contains(key))
-        };
         let source = lsr_core::Level::ALL
             .into_iter()
             .filter(|level| level.get() < 8)
             .map(|level| (level, self.w.remote_pending(level)))
-            .filter(|(_, pending)| merged(pending, &self.tick_reads))
+            .filter(|(_, pending)| crate::budget::merged(pending, &damaged, &self.attempt_reads))
             .map(|(level, pending)| (level, u64::try_from(pending.len()).unwrap_or(u64::MAX)))
             .last();
         let job = source.and_then(|(source, inputs)| {

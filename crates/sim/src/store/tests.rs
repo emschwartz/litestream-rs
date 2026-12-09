@@ -751,7 +751,7 @@ fn a_failed_put_holds_its_key_only_while_the_bucket_may_still_take_it() {
 
 /// Only a read of every byte from offset 0 counts as reading an object whole (the read budget's
 /// sign of a merge, `docs/decisions/D458.md`): a header, a tail, an end probe and a whole read
-/// that skipped its start do not, a read in chunks that reaches the end does.
+/// that skipped its start do not, a read in chunks that reaches the end does, across takes too.
 #[test]
 fn only_every_byte_from_the_start_is_a_whole_read() {
     let recorder = Recorder::new(MemStore::new());
@@ -777,9 +777,22 @@ fn only_every_byte_from_the_start_is_a_whole_read() {
     read(chunked, 0, 100);
     read(chunked, 0, 64);
     read(chunked, 64, size);
+    let reads = log.take_whole_reads();
     assert_eq!(
-        log.take_whole_reads().into_iter().collect::<Vec<_>>(),
+        reads.whole.into_iter().collect::<Vec<_>>(),
         vec![whole, chunked]
     );
-    assert!(log.take_whole_reads().is_empty());
+    assert_eq!(
+        reads.opened.into_iter().collect::<Vec<_>>(),
+        vec![whole, ranged, chunked]
+    );
+    assert_eq!(log.take_whole_reads(), Reads::default());
+    // A run split across two takes, as a merge sliced across ticks reads, is one whole read.
+    read(chunked, 0, 64);
+    assert!(log.take_whole_reads().whole.is_empty());
+    read(chunked, 64, size);
+    assert_eq!(
+        log.take_whole_reads().whole.into_iter().collect::<Vec<_>>(),
+        vec![chunked]
+    );
 }

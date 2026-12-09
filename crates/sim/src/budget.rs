@@ -35,8 +35,9 @@
 //!   ([`Spent::restores`]), plus
 //!   [`READS_PER_DEGRADED_RETRY`] per retry of a degraded task (a retry of a persistent
 //!   cause such as a page size change compares the replica's newest file again; the
-//!   doubling wait bounds how often), plus two per input of a compaction over a file the store
-//!   damaged, at each retry that maintenance reports `RemoteCorrupt`, no more retries than Go's
+//!   doubling wait bounds how often), plus what one merge reads of each input of a compaction over
+//!   a file the store damaged ([`reads_per_input`]), at each retry that maintenance reports
+//!   `RemoteCorrupt`, no more retries than Go's
 //!   once a level interval ([`CorruptRetries`]: a body damaged behind a sound header and tail is
 //!   found only by a whole read, and the compaction that read it runs again at each retry,
 //!   `docs/decisions/D272.md` and D458).
@@ -90,10 +91,11 @@ pub struct Spent {
     /// began unbooted: the inputs of the level-1 compaction the new process begins, each of whose
     /// trailers it may read once from the replica.
     pub boot_inputs: u64,
-    /// The inputs charged by [`CorruptRetries`]: each retry of a compaction over a file the
-    /// store damaged merges them again, reading each at most twice, until the merge reaches the
-    /// damaged file and refuses it (`docs/decisions/D458.md`).
-    pub corrupt_inputs: u64,
+    /// The reads charged by [`CorruptRetries`]: each retry of a compaction over a file the
+    /// store damaged merges its inputs again, reading each as one merge does
+    /// ([`reads_per_input`]), until the merge reaches the damaged file and refuses it
+    /// (`docs/decisions/D458.md`).
+    pub corrupt_reads: u64,
 }
 
 /// The read charge for retries of a compaction over a file the store damaged
@@ -106,8 +108,8 @@ pub struct Spent {
 pub struct CorruptRetries {
     /// By destination level: when its last retry was charged.
     charged: BTreeMap<Level, Timestamp>,
-    /// The inputs charged over the run.
-    inputs: u64,
+    /// The reads charged over the run.
+    reads: u64,
 }
 
 impl CorruptRetries {
@@ -128,7 +130,9 @@ impl CorruptRetries {
             }
         }
         self.charged.insert(destination, now);
-        self.inputs = self.inputs.saturating_add(inputs);
+        self.reads = self
+            .reads
+            .saturating_add(inputs.saturating_mul(reads_per_input(destination)));
         true
     }
 
@@ -138,11 +142,39 @@ impl CorruptRetries {
         self.charged.clear();
     }
 
-    /// The inputs charged so far ([`Spent::corrupt_inputs`]).
+    /// The reads charged so far ([`Spent::corrupt_reads`]).
     #[must_use]
-    pub const fn inputs(&self) -> u64 {
-        self.inputs
+    pub const fn reads(&self) -> u64 {
+        self.reads
     }
+}
+
+/// Whether an attempt's `reads` show a merge of a level whose `pending` inputs (oldest first)
+/// hold a `damaged` one (`docs/decisions/D458.md`): a damaged input read whole that is not its
+/// level's newest file, or that was read beside another of the level's inputs. A boot's checks
+/// read only a level's newest file whole, and nothing beside it at that level; a merge that stops
+/// at the damaged file may have read none of the others to its end.
+#[must_use]
+pub fn merged(pending: &[FileKey], damaged: &[FileKey], reads: &crate::store::Reads) -> bool {
+    pending
+        .iter()
+        .filter(|key| damaged.contains(key) && reads.whole.contains(key))
+        .any(|key| {
+            pending.last() != Some(key)
+                || pending
+                    .iter()
+                    .any(|other| other != key && reads.opened.contains(other))
+        })
+}
+
+/// What one merge into `destination` reads of each input from the replica, in files smaller
+/// than the read chunk (every file the simulator writes is): the whole input in one read, and
+/// for a level-1 merge first the input's trailer, which it compares with the staged copy
+/// (`docs/decisions/D236.md`). Go opens each input once; a merge that read an input again, to
+/// check it before merging, would overrun this.
+#[must_use]
+pub fn reads_per_input(destination: Level) -> u64 {
+    if destination.get() == 1 { 2 } else { 1 }
 }
 
 /// Judges the run's replica costs.
@@ -185,7 +217,7 @@ pub fn check(
                 .saturating_mul(READS_PER_DEGRADED_RETRY),
         )
         .saturating_add(spent.restores.saturating_mul(READS_PER_RESTORED_FILE))
-        .saturating_add(spent.corrupt_inputs.saturating_mul(2));
+        .saturating_add(spent.corrupt_reads);
     within(Bound::ReadCalls, counts.reads, reads)?;
     let keys = u64::try_from(last.len()).unwrap_or(u64::MAX);
     let commits = keys
@@ -416,14 +448,15 @@ mod tests {
     }
 
     /// Maintenance degraded `RemoteCorrupt` forty times on a compaction of seven inputs, one of
-    /// them damaged by the store: each retry reads the seven again. Reads within two per input a
-    /// retry pass; one more fails, and the same reads with nothing damaged fail too.
+    /// them damaged by the store: each retry of the level-1 merge reads the seven again, each trailer
+    /// and then each whole. Reads within two per input a retry pass; one more fails, and the same
+    /// reads with nothing damaged fail too.
     #[test]
     fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
         let retries = 40;
         let spent = Spent {
             degraded_retries: retries,
-            corrupt_inputs: retries * 7,
+            corrupt_reads: retries * 7 * reads_per_input(Level::new(1).unwrap()),
             ..Spent::default()
         };
         let allowed = READS_PER_BOOT + retries * (READS_PER_DEGRADED_RETRY + 7 * 2);
@@ -435,7 +468,7 @@ mod tests {
         assert_eq!(check(&[], at(allowed), spent, &lost, &[]), Ok(()));
         assert!(check(&[], at(allowed + 1), spent, &lost, &[]).is_err());
         let undamaged = Spent {
-            corrupt_inputs: 0,
+            corrupt_reads: 0,
             ..spent
         };
         assert!(check(&[], at(allowed), undamaged, &lost, &[]).is_err());
@@ -455,7 +488,67 @@ mod tests {
         assert!(retries.charge(level(1), 7, 30_000, at(30_000)));
         assert!(!retries.charge(level(1), 7, 30_000, at(30_001)));
         assert!(retries.charge(level(2), 3, 60_000, at(30_001)));
-        assert_eq!(retries.inputs(), 7 + 7 + 3);
+        // Two reads an input into level 1, one into level 2.
+        assert_eq!(retries.reads(), (7 + 7) * 2 + 3);
+    }
+
+    /// A merge shows in the store's reads however few inputs it read to their end, and a boot's
+    /// whole read of a level's newest file alone is no merge.
+    #[test]
+    fn a_merge_shows_by_its_damaged_input_read_whole() {
+        let key = |n| key(0, n, n);
+        let pending = [key(1), key(2), key(3)];
+        let reads = |whole: &[FileKey], opened: &[FileKey]| crate::store::Reads {
+            whole: whole.iter().copied().collect(),
+            opened: opened.iter().copied().collect(),
+        };
+        // A merge that stopped at the damaged oldest input, the others not read to their end.
+        assert!(merged(&pending, &[key(1)], &reads(&[key(1)], &[key(1)])));
+        // The damaged newest input read whole beside another input, as a merge opens them.
+        assert!(merged(
+            &pending,
+            &[key(3)],
+            &reads(&[key(3)], &[key(2), key(3)])
+        ));
+        // A boot's whole read of the damaged newest file alone, or of an undamaged file.
+        assert!(!merged(&pending, &[key(3)], &reads(&[key(3)], &[key(3)])));
+        assert!(!merged(
+            &pending,
+            &[key(1)],
+            &reads(&[key(2)], &[key(1), key(2)])
+        ));
+        // A damaged file that is no input.
+        assert!(!merged(
+            &pending,
+            &[key(4)],
+            &reads(&[key(4)], &[key(4), key(1)])
+        ));
+    }
+
+    /// A merge into level 2 or above reads each input once, as Go's does: a retry that read
+    /// every input twice, checking it before the merge, overruns the charge.
+    #[test]
+    fn a_retry_above_level_one_is_charged_one_read_an_input() {
+        let mut retries = CorruptRetries::default();
+        assert!(retries.charge(
+            Level::new(2).unwrap(),
+            5,
+            300_000,
+            Timestamp::from_unix_millis(0)
+        ));
+        let spent = Spent {
+            degraded_retries: 1,
+            corrupt_reads: retries.reads(),
+            ..Spent::default()
+        };
+        let allowed = READS_PER_BOOT + READS_PER_DEGRADED_RETRY + 5;
+        let at = |reads| RecorderCounts {
+            reads,
+            ..RecorderCounts::default()
+        };
+        let lost = BTreeSet::new();
+        assert_eq!(check(&[], at(allowed), spent, &lost, &[]), Ok(()));
+        assert!(check(&[], at(allowed + 5), spent, &lost, &[]).is_err());
     }
 
     /// Go runs each level's compaction at once when a process starts, so a new process's first
@@ -491,7 +584,7 @@ mod tests {
         let degraded_retries = 24 + 200;
         let spent = Spent {
             degraded_retries,
-            corrupt_inputs: retries.inputs(),
+            corrupt_reads: retries.reads(),
             ..Spent::default()
         };
         let reads = degraded_retries * 7;
