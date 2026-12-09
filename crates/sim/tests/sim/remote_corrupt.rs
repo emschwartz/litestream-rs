@@ -365,7 +365,31 @@ fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
 /// level 1) the engine retried 10 s and then 20 s after a failure, reading every input again.
 #[test]
 fn a_merge_over_a_damaged_input_waits_its_level_interval_before_running_again() {
-    let (report, _) = merge_over_a_damaged_input(None);
+    retries_wait(None, std::time::Duration::from_secs(30), 10);
+}
+
+/// The same wait for a level whose interval is longer than the five minutes every other retry
+/// wait is capped at: Go waits the whole interval, and so does the engine (the owner's ruling in
+/// `docs/decisions/D458.md`). The engine waited at most five minutes.
+#[test]
+fn a_merge_over_a_damaged_input_waits_a_level_interval_past_five_minutes() {
+    let ladder =
+        lsr_sim::ladder::Ladder::new(LONG_LEVELS.to_vec(), 86_400_000, 86_400_000, None, 1_000);
+    retries_wait(ladder, std::time::Duration::from_secs(600), 2);
+}
+
+/// Level intervals of ten minutes, an hour and two hours.
+const LONG_LEVELS: [u64; 3] = [600_000, 3_600_000, 7_200_000];
+
+/// Runs the shrunk merge under `ladder` and asserts at least `least` reports of maintenance
+/// degraded `RemoteCorrupt`, each retry of one process's spell at least `interval` after the last.
+fn retries_wait(
+    ladder: Option<lsr_sim::ladder::Ladder>,
+    interval: std::time::Duration,
+    least: usize,
+) {
+    assert!(ladder.is_some() || interval == std::time::Duration::from_secs(30));
+    let (report, _) = merge_over_a_damaged_input(ladder);
     let untils: Vec<(lsr_ltx::Timestamp, lsr_ltx::Timestamp)> = report
         .seen
         .iter()
@@ -384,7 +408,7 @@ fn a_merge_over_a_damaged_input_waits_its_level_interval_before_running_again() 
             | Seen::Tick { .. } => None,
         })
         .collect();
-    assert!(untils.len() >= 10, "{} reports", untils.len());
+    assert!(untils.len() >= least, "{} reports", untils.len());
     // One process's spell keeps its start; each retry is the one before plus a wait.
     for pair in untils.windows(2) {
         let [(since_a, until_a), (since_b, until_b)] = pair else {
@@ -393,7 +417,7 @@ fn a_merge_over_a_damaged_input_waits_its_level_interval_before_running_again() 
         if since_a == since_b {
             let gap = until_b.saturating_duration_since(*until_a);
             assert!(
-                gap >= std::time::Duration::from_secs(30),
+                gap >= interval,
                 "retried {gap:?} after the last retry: {untils:?}"
             );
         }

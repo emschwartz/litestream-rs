@@ -3046,10 +3046,9 @@ impl Actor {
                     && let Job::Compact(compact) = job
                     && let Some(interval) = self.kept.cfg.maintenance.interval(compact.level())
                 {
-                    // Never past the cap every retry wait keeps (D7): above five minutes a level
-                    // retries sooner than Go does.
-                    let wait = interval.as_duration().min(crate::fault::MAX_BACKOFF);
-                    let until = now.saturating_add(wait);
+                    // The whole interval, past the five minutes every other retry wait is
+                    // capped at: the owner's ruling, to match Go (docs/decisions/D458.md).
+                    let until = now.saturating_add(interval.as_duration());
                     self.engine
                         .maintain
                         .state
