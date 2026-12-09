@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/checkpoint.rs b/crates/core/src/checkpoint.rs
+index 4fc50ed6d..17c638120 100644
+--- a/crates/core/src/checkpoint.rs
++++ b/crates/core/src/checkpoint.rs
+@@ -914,7 +914,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
+         // copy back may let go before it asks (docs/decisions/D447.md). Seals that fell short
+         // twice moved no read and copied nothing; the next sync's proof lets the checkpoint try
+         // again.
+-        if self.backlog()? > self.barrier_frames {
++        if !moved && self.backlog()? > self.barrier_frames {
+             return Ok(Some(if moved {
+                 CheckpointOutcome::HeldBack
+             } else {

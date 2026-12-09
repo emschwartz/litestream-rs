@@ -171,7 +171,7 @@ const SETS: &[(&str, &str)] = &[
     ),
     (
         "db.truncate-page-n",
-        "`Config.checkpoint.truncate_pages`: WAL pages that trigger a TRUNCATE checkpoint (Go's default, 121359, when unset or 0); less than 0 never truncates. Each TRUNCATE that moves the WAL costs one full copy of the database, read from disk and uploaded as a snapshot.",
+        "`Config.checkpoint.truncate_pages`: WAL pages that trigger a TRUNCATE checkpoint (Go's default, 121359, when unset or 0); less than 0 never truncates. A TRUNCATE that empties the WAL is followed with no copy of the database, unless nothing proves it swallowed no commit (docs/decisions/D263.md).",
     ),
     (
         "db.max-sync-wal-bytes",
@@ -198,23 +198,36 @@ const SETS: &[(&str, &str)] = &[
         "replica.url",
         "`DbPlan::replica`: the whole replica as a URL (`s3://` or `file://`).",
     ),
-    ("rust.app-autocheckpoint", "`Config.app_autocheckpoint`."),
+    (
+        "rust.app-autocheckpoint",
+        "`Config.app_autocheckpoint`: the `wal_autocheckpoint` the application's connections run, in frames (`0` or `off` for none; SQLite's 1000 when unset). It decides nothing: health uses it to tell when the application's own checkpoints cannot run.",
+    ),
     ("rust.responses", CONTAINER),
     (
         "rust.if-replication-stops",
-        "`Config.if_replication_stops`.",
+        "`Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report`, `hold-start` (the default) or `stop-app` (docs/running.md).",
     ),
     (
         "rust.max-unreplicated-age",
-        "`Config.max_unreplicated_age`.",
+        "`Config.max_unreplicated_age`: how long a commit may wait for the replica before `stop-app` holds the application; 10 minutes by default, at least 5.",
     ),
-    ("rust.snapshot-read-limit", "`Config.snapshot_read_limit`."),
+    (
+        "rust.snapshot-read-limit",
+        "`Config.snapshot_read_limit`: the most bytes a second read from the database file for a whole-database read (the first copy, a level-9 snapshot, the scheduled verify); unset, as fast as the disk allows (docs/running.md).",
+    ),
 ];
 
 fn sets(tag: &str, name: &str) -> Option<String> {
     if tag == "responses" {
         let field = name.replace('-', "_");
-        return Some(format!("`Config.responses.{field}`."));
+        let values = if name == "other-writer" {
+            "`stop` (the default) or `continue-and-interleave-histories`"
+        } else {
+            "`keep-trying` (the default) or `stop`"
+        };
+        return Some(format!(
+            "`Config.responses.{field}`: what this failure does when it persists, {values}."
+        ));
     }
     let id = format!("{tag}.{name}");
     SETS.iter()
@@ -222,22 +235,22 @@ fn sets(tag: &str, name: &str) -> Option<String> {
         .map(|(_, text)| (*text).to_owned())
 }
 
-fn off_value(at: OffValue) -> &'static str {
+/// Which values of an unsupported key load, as a sentence.
+fn accepted(at: OffValue) -> &'static str {
     match at {
-        OffValue::False => "`false` or empty",
-        OffValue::Empty => "empty",
-        OffValue::EmptyList => "an empty list",
-        OffValue::Any => "any value, since it matters only with a feature that is refused",
+        OffValue::False => "Accepted only when `false` or empty.",
+        OffValue::Empty => "Accepted only when empty.",
+        OffValue::EmptyList => "Accepted only as an empty list.",
+        OffValue::Any => {
+            "Accepted at any value: it matters only beside a setting that is itself refused."
+        }
     }
 }
 
 fn row(tag: &str, key: &Key) -> Option<String> {
     let treatment = match key.rule {
         Rule::Implemented => sets(tag, key.name)?,
-        Rule::OffOnly(at, feature) => format!(
-            "Not supported ({feature}). Accepted at {}; any other value is refused.",
-            off_value(at)
-        ),
+        Rule::OffOnly(at, feature) => format!("Not supported: {feature}. {}", accepted(at)),
         Rule::NoEffect(why) => format!("No effect: {why}."),
     };
     Some(format!("| `{}` | {treatment} |\n", key.name))
@@ -254,12 +267,11 @@ fn render() -> Result<String, String> {
          `lsr_replica::Config`, a `ReplicaPlan` (open it with `lsr_config::open_store`), and the \
          restore-if-missing setting. The tables say what each key sets in it. \"Daemon only\" keys \
          are read by `lsr replicate` and are not in a plan.\n\n\
-         `busy-timeout` has no effect, and the reason is worth a sentence: Go's `busy-timeout` is how \
-         long Go's own SQLite connections wait on a lock, while litestream-rs's connections never wait \
-         (a busy timeout of zero): a checkpoint that finds the write lock busy is skipped and asked \
-         for again within a second (`docs/decisions/D225.md`); the TRUNCATE wait it guarded in Go \
-         is replaced by asking SQLite at once: a TRUNCATE a reader blocks reports busy and leaves the \
-         WAL as it was.\n",
+         `busy-timeout` has no effect, for a reason worth stating. In Go it is how long Go's own \
+         SQLite connections wait on a lock. litestream-rs's connections never wait (a busy timeout \
+         of zero). A checkpoint that finds the write lock busy is skipped and asked for again \
+         within a second (`docs/decisions/D225.md`). A TRUNCATE that a reader blocks reports busy \
+         at once and leaves the WAL as it was, where Go waited.\n",
     );
     for (heading, tag, keys) in GROUPS {
         out.push_str("\n## ");
