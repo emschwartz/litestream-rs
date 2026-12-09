@@ -748,3 +748,29 @@ fn a_failed_put_holds_its_key_only_while_the_bucket_may_still_take_it() {
         assert_eq!(noted, kept, "kept to land late: {kept}");
     }
 }
+
+/// A key deleted while a put of it is in doubt keeps the bytes it held: the put may land late
+/// over the key with older content, and a restore through it is judged with them. Once the put
+/// lands, a delete drops them (docs/decisions/D463.md).
+#[test]
+fn a_key_with_a_put_in_doubt_keeps_its_bytes_through_a_delete() {
+    let recorder = Recorder::new(Faults::new(
+        MemStore::new(),
+        vec![(StoreOp::Upload, 2, FaultShape::Error(boom()))],
+        1,
+    ));
+    let log = recorder.log();
+    let key = fkey(0, 3, 3);
+    let older = ltx(3, 3, 1, 1, Some(origin(1, 1)));
+    let newer = ltx(3, 3, 1, 2, Some(origin(2, 2)));
+    let newer_digest = content_digest(&newer);
+    assert!(block_on(put_bytes(&recorder, key, &older)).is_err());
+    block_on(put_bytes(&recorder, key, &newer)).unwrap();
+    log.forget(&[key]);
+    assert!(log.body(&key, newer_digest).is_some(), "a put is in doubt");
+    log.landed_late(vec![(key, Some((older.clone(), None, WriteMode::Replace)))]);
+    assert!(log.body(&key, newer_digest).is_some());
+    log.forget(&[key]);
+    assert!(log.body(&key, newer_digest).is_none());
+    assert!(log.body(&key, content_digest(&older)).is_none());
+}

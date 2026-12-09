@@ -1405,9 +1405,19 @@ impl TapState {
         }
     }
 
+    /// Drops the bytes kept for `keys`, the bucket having deleted them, except for a key with a
+    /// put still in doubt: when that put lands late over the key, a restore through it is judged
+    /// with the bytes the key held before (docs/decisions/D463.md).
+    fn forget(&mut self, keys: &[FileKey]) {
+        let unlanded = &self.unlanded;
+        self.bodies.retain(|(kept, _), _| {
+            !keys.contains(kept) || unlanded.keys().any(|(doubted, _)| doubted == kept)
+        });
+    }
+
     /// Records that the bucket deleted `keys`, dropping the bytes kept for them.
     fn deleted(&mut self, keys: Vec<FileKey>) {
-        self.bodies.retain(|(kept, _), _| !keys.contains(kept));
+        self.forget(&keys);
         let (at, high) = self.times();
         self.events.push(RecorderEvent::Delete { keys, at, high });
     }
@@ -1450,11 +1460,10 @@ impl RecorderLog {
     }
 
     /// Drops the bytes kept for `keys`, which another hand deleted from the bucket past the
-    /// recorder, so what it keeps stays bounded by the level-0 keys the bucket holds.
+    /// recorder, so what it keeps stays bounded by the level-0 keys the bucket holds or has a put
+    /// in doubt for.
     pub fn forget(&self, keys: &[FileKey]) {
-        lock(&self.state)
-            .bodies
-            .retain(|(kept, _), _| !keys.contains(kept));
+        lock(&self.state).forget(keys);
     }
 
     /// The keys sent again with other pages after a put of them was answered with a failure
