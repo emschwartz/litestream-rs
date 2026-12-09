@@ -1554,7 +1554,12 @@ impl Runner {
             self.slew = None;
         }
         let slack = self.slew.map_or(0, |(_, slack)| slack);
-        capped(event, self.w.high.at_least(began), slack)?;
+        capped(
+            event,
+            self.w.high.at_least(began),
+            slack,
+            self.longest_interval(),
+        )?;
         self.note_recovered();
         if let Event::Uploaded(did) = event {
             self.w.acked.on_did(did);
@@ -3870,6 +3875,16 @@ impl Runner {
     /// another of the same level's pending inputs, each read whole. That level's compaction merged
     /// its inputs again. Never from the engine's state. A tick that shows no such merge, or that
     /// comes sooner than Go's once an interval, is charged nothing.
+    /// The longest level interval in the configuration the driver gave the engine.
+    fn longest_interval(&self) -> Duration {
+        lsr_core::Level::ALL
+            .into_iter()
+            .filter_map(|level| self.maintenance.interval(level))
+            .map(lsr_core::Interval::as_duration)
+            .max()
+            .unwrap_or(Duration::ZERO)
+    }
+
     fn charge_corrupt_retry(&mut self, began: Timestamp) {
         let damaged = self.w.remote_faults.damaged();
         let merged = |pending: &[FileKey], reads: &std::collections::BTreeSet<FileKey>| {
@@ -3885,11 +3900,8 @@ impl Runner {
             .last();
         let job = source.and_then(|(source, inputs)| {
             let destination = lsr_core::Level::new(source.get().saturating_add(1))?;
-            let interval = self.maintenance.interval(destination)?;
-            // The engine's wait is capped at MAX_BACKOFF (D7), so Go's interval is too.
-            let interval = interval
-                .millis()
-                .min(u64::try_from(lsr_core::MAX_BACKOFF.as_millis()).unwrap_or(u64::MAX));
+            // Go's interval for the level, from the configuration the driver gave the engine.
+            let interval = self.maintenance.interval(destination)?.millis();
             Some((inputs, destination, interval))
         });
         let charged = job.is_some_and(|(inputs, destination, interval)| {
@@ -4019,9 +4031,18 @@ fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
 }
 
 /// Every retry wait is capped: a persistent fault's at [`MAX_BACKOFF`], a
-/// retried one's at the later of that and the wait the store named.
-fn capped(event: &Event, began: Timestamp, slack: u64) -> Result<(), Violation> {
+/// retried one's at the later of that and the wait the store named. A merge over a damaged
+/// input waits its level's interval, as Go's runs again only at the next one
+/// (`docs/decisions/D458.md`), so maintenance degraded `RemoteCorrupt` may wait up to
+/// `longest`, the longest level interval the driver configured.
+fn capped(event: &Event, began: Timestamp, slack: u64, longest: Duration) -> Result<(), Violation> {
     let (until, named) = match event {
+        Event::Degraded {
+            task: Task::Maintenance,
+            cause: DegradedCause::RemoteCorrupt,
+            until,
+            ..
+        } => (*until, Some(longest)),
         Event::Degraded { until, .. } => (*until, None),
         Event::Retrying {
             until,
