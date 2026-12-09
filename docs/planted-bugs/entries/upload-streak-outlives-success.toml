@@ -1,0 +1,9 @@
+# The upload task keeps its run of failures across a success, so one fault in the final drain
+# waits a long backoff (32 to 300 s) instead of the first one. The tail judge excused a wait
+# announced before the tail however it came; it now keeps only a wait announced in a tick a
+# fault fired in, until the task next succeeds (docs/decisions/D461.md).
+name = "upload-streak-outlives-success"
+fix = "plant"
+package = "lsr-core"
+tests = ["actor::tests::a_failure_after_progress_waits_as_a_first_failure"]
+unaided_miss = "Needs upload failures, then a success, then one more failure before a judged wait; the core test sets that history directly, and the sim's permanent-tail and fixed-seed runs fail on it too."

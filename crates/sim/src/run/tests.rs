@@ -267,3 +267,22 @@ fn a_drain_is_owed_one_page_cap_after_a_bridge_and_no_second_bridge() {
         "a bridge sent twice before its cap overruns"
     );
 }
+
+/// A wait is kept per task, the later of two, and a task's success clears its own alone.
+#[test]
+fn an_announced_wait_is_cleared_by_its_own_tasks_success() {
+    let at = Timestamp::from_unix_millis;
+    let mut waits = Announced::default();
+    waits.note(Task::Upload, at(30));
+    waits.note(Task::Upload, at(20));
+    waits.note(Task::Sync, at(10));
+    waits.note(Task::Maintenance, at(99));
+    assert_eq!(waits.until(), Some(at(30)));
+    waits.succeeded(Task::Upload);
+    assert_eq!(waits.until(), Some(at(10)));
+    waits.succeeded(Task::Sync);
+    assert_eq!(waits.until(), None);
+    let mut kept = Announced::default();
+    kept.keep(waits);
+    assert_eq!(kept.until(), None);
+}
