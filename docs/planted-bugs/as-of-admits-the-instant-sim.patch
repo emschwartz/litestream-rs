@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/layout.rs b/crates/core/src/layout.rs
+index d8b7d59dd..44960b700 100644
+--- a/crates/core/src/layout.rs
++++ b/crates/core/src/layout.rs
+@@ -501,7 +501,7 @@ impl Stamp {
+     /// before every later instant, as Go's zero time does.
+     #[must_use]
+     pub const fn before(self, instant: Timestamp) -> bool {
+-        self.at.unix_millis() < instant.unix_millis()
++        self.at.unix_millis() <= instant.unix_millis()
+     }
+ 
+     /// Whether the file's newest transaction committed at or after `instant`,

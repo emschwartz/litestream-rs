@@ -250,6 +250,38 @@ jobs:
           [ "$shards" -eq 0 ] || list="[$(seq 0 $((shards - 1)) | paste -sd, -)]"
           echo "shards=$list" >> "$GITHUB_OUTPUT"
 
+  # Every planted-bug patch, planted, still builds (`just planted-bugs-compile`): a patch that applies
+  # but no longer compiles survives `planted-bugs-apply` and the diff job above when the change
+  # edits no file the patch touches, and only the nightly saw it. Runs when the diff touches
+  # anything the patches compile against; the job decides inside, so it always reports.
+  planted-bugs-compile:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: changed
+        run: |
+          if git diff --quiet "origin/$BASE_REF...HEAD" -- crates docs/planted-bugs Cargo.toml Cargo.lock justfile rust-toolchain.toml; then
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          BASE_REF: ${{ github.base_ref }}
+      - if: steps.changed.outputs.relevant == 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+      - if: steps.changed.outputs.relevant == 'true'
+        uses: astral-sh/setup-uv@v6
+      - if: steps.changed.outputs.relevant == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - if: steps.changed.outputs.relevant == 'true'
+        run: just planted-bugs-compile
+
   planted-bugs-diff:
     needs: planted-bugs-select
     if: github.event_name == 'pull_request' && needs.planted-bugs-select.outputs.shards != '[]'

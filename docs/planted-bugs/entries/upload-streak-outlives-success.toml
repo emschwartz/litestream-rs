@@ -2,14 +2,15 @@
 # backoff (32 to 300 s) and soon counts as a stall. The tail judge once excused any wait announced
 # before the tail; it now keeps a task's wait only past a failed request of that task, until
 # the task next succeeds (docs/decisions/D461.md). The sim test fails on the stall the plant
-# reports (Stalled(StoreTransient)), not on the tail's lag bound; the core test
-# actor::tests::a_failure_after_progress_waits_as_a_first_failure fails on the backoff itself.
+# reports (Stalled(StoreTransient)), not on the tail's lag bound. The scenario table
+# permanent_tail::each_condition_meets_its_row passes with the plant applied, so it is not named.
+# upload-streak-outlives-success-core plants the same patch against the core test that fails on
+# the backoff itself.
 name = "upload-streak-outlives-success"
 fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = [
     "permanent_tail::a_clean_attempt_whose_put_waits_for_its_parts_is_judged_where_the_put_ends",
-    "permanent_tail::each_condition_meets_its_row",
 ]
 unaided_miss = "Needs upload failures, then a success, then one more failure before a judged wait; the named permanent-tail scenarios deal that history, and a random run lines it up rarely."

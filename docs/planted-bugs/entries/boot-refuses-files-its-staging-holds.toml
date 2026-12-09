@@ -1,0 +1,8 @@
+# A boot that the WAL does not vouch for refuses the replica's files even when staging holds them
+# all: a plain restart after an upload stops for another writer that does not exist. The
+# simulator's refusal judge is what reports it, in the tick the boot refuses.
+name = "boot-refuses-files-its-staging-holds"
+fix = "plant"
+package = "lsr-sim"
+tests = ["restored_staging::a_restart_over_intact_staging_refuses_nothing"]
+unaided = 100

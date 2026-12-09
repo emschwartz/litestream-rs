@@ -22,9 +22,8 @@ pub enum GoVersion {
     V0_5_16,
     /// A later release on the block encoding.
     V0_5_18,
-    /// The pinned upstream commit 1da5cb2, upstream's main when the pin moved: eight commits past
-    /// the tag v0.5.19 (d642746, the previous pin), so no release has fixtures of its own at this
-    /// commit.
+    /// The pinned upstream commit f0d0c5d, which is the tag v0.5.20 (`git rev-parse
+    /// v0.5.20^{commit}`), so the newest release has no fixtures of its own.
     Head,
 }
 
@@ -45,7 +44,7 @@ impl GoVersion {
             Self::V0_5_15 => "v0.5.15",
             Self::V0_5_16 => "v0.5.16",
             Self::V0_5_18 => "v0.5.18",
-            Self::Head => "1da5cb2",
+            Self::Head => "f0d0c5d",
         }
     }
 
@@ -188,7 +187,7 @@ impl GoBuild {
     /// `mxFrame` first (`walIndexMaxFrame`, `db.go`), from v0.5.19
     /// ([`FIRST_WAL_INDEX_END_PATCH`]).
     ///
-    /// A commit or `main` counts as containing it: the pinned 1da5cb2 and upstream's newest commit both
+    /// A commit or `main` counts as containing it: the pinned f0d0c5d and upstream's newest commit both
     /// do. A commit older than the fix is then held to the strict expectation, so it can fail
     /// loudly on the bug but never pass by an exception it should not get.
     pub fn reads_wal_index_end(&self) -> bool {
@@ -218,17 +217,14 @@ impl GoBuild {
     /// (`verifyWithExecutor`, `db.go`). Earlier builds can go on past a restart when the last
     /// synced frame is still in the WAL, and word their reasons differently.
     ///
-    /// The pinned commit is older than it. Any other commit and `main` count as holding it, so
-    /// a commit older than it fails loudly on the reason it logs.
+    /// The pinned commit holds it (db5db08, #1616). Any other commit and `main` count as holding
+    /// it too, so a commit older than it fails loudly on the reason it logs.
     pub fn requires_reset_proof(&self) -> bool {
         match GoVersion::parse(&self.name) {
             Some(
-                GoVersion::V0_5_0
-                | GoVersion::V0_5_15
-                | GoVersion::V0_5_16
-                | GoVersion::V0_5_18
-                | GoVersion::Head,
+                GoVersion::V0_5_0 | GoVersion::V0_5_15 | GoVersion::V0_5_16 | GoVersion::V0_5_18,
             ) => false,
+            Some(GoVersion::Head) => true,
             None => release_patch(&self.name).is_none_or(|n| n >= FIRST_RESET_PROOF_PATCH),
         }
     }
@@ -293,7 +289,7 @@ pub const QUIRKS: &[QuirkEntry] = &[];
 /// and the snapshot retry and the wal-index end by ancestry (`git merge-base --is-ancestor`
 /// feb65fb and bcd69ae). No quirk: the default toolchain builds it.
 ///
-/// v0.5.20 was read at its tag, commit f0d0c5d, nine commits past the pinned 1da5cb2: the same
+/// v0.5.20 was read at its tag, commit f0d0c5d, the pinned commit: the same
 /// four by the same reading (`go.mod` still names ltx v0.5.3), and it is the first release that
 /// goes past a hole above level 0 (27b5e33da by ancestry). No quirk: the default toolchain
 /// builds it.
@@ -478,7 +474,7 @@ mod tests {
             ("v0.5.19", PageEncoding::Block),
             ("v0.5.20", PageEncoding::Block),
             ("v0.5.100", PageEncoding::Block),
-            ("1da5cb2", PageEncoding::Block),
+            ("f0d0c5d", PageEncoding::Block),
             ("main", PageEncoding::Block),
             ("v0.5.3-beta3", PageEncoding::Block),
         ] {
@@ -495,7 +491,7 @@ mod tests {
             ("v0.5.18", true),
             ("v0.5.19", true),
             ("v0.5.20", true),
-            ("1da5cb2", true),
+            ("f0d0c5d", true),
             ("main", true),
         ] {
             assert_eq!(
@@ -516,7 +512,7 @@ mod tests {
             ("v0.5.18", true),
             ("v0.5.19", true),
             ("v0.5.20", true),
-            ("1da5cb2", true),
+            ("f0d0c5d", true),
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).vfs_reads_files(), files, "{name}");
@@ -531,7 +527,7 @@ mod tests {
             ("v0.5.18", false),
             ("v0.5.19", true),
             ("v0.5.20", true),
-            ("1da5cb2", true),
+            ("f0d0c5d", true),
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).reads_wal_index_end(), fixed, "{name}");
@@ -546,7 +542,7 @@ mod tests {
             ("v0.5.18", false),
             ("v0.5.19", false),
             ("v0.5.20", true),
-            ("1da5cb2", true),
+            ("f0d0c5d", true),
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).compacts_past_a_hole(), passes, "{name}");
@@ -560,7 +556,7 @@ mod tests {
             ("v0.5.18", false),
             ("v0.5.19", false),
             ("v0.5.20", true),
-            ("1da5cb2", false),
+            ("f0d0c5d", true),
             ("main", true),
         ] {
             assert_eq!(

@@ -514,9 +514,9 @@ impl RequestBuilder {
     }
 
     /// ListObjectsV2 of one level, `max_keys` entries, after `after` when given.
-    /// Departure from Go at the pinned commit: it seeks with `start-after`; Go there lists
-    /// from the start and filters on its own side (`s3/replica_client.go`,
-    /// `newFileIterator`). Upstream 5c25a82 seeks the same way (`docs/decisions/D430.md`).
+    /// It seeks with `start-after`, as Go does from upstream 5c25a82 (v0.5.20, the pinned
+    /// commit); Go through v0.5.19 lists from the start and filters on its own side
+    /// (`s3/replica_client.go`, `newFileIterator`, `docs/decisions/D430.md`).
     ///
     /// # Errors
     /// [`RequestError::ClockOutOfRange`].
