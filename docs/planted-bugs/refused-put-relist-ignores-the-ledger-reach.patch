@@ -1,13 +1,16 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 6db213c0c..24f90a51f 100644
+index 6db213c0c..6d3eb358a 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1082,7 +1082,7 @@ async fn taken<L: Role, S: Role>(
+@@ -1082,9 +1082,9 @@ async fn taken<L: Role, S: Role>(
      // The relist judges the refused key from a fresh listing and a byte compare, against what
      // the ledger takes as this engine's own, as the uploader's own listing is: an id in doubt
      // a lost put of an earlier process landed at is not another writer's (docs/decisions/D481.md).
 -    let bound = reach.own_through(newest_staged);
 +    let bound = newest_staged;
      let (listed, _, _) =
-         list_step(list_first(state), staging, remote, bound, reach.vouched()).await?;
+-        list_step(list_first(state), staging, remote, bound, reach.vouched()).await?;
++        list_step(list_first(state), staging, remote, bound, None).await?;
      // The bucket just refused the key as taken, yet the listing ends below it: a listing that
+     // hides the newest file. Taken as it stands, it would plan the same key again, and the
+     // refusal, the read-back and the relist would repeat with no wait inside one tick (issue

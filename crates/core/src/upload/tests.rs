@@ -1950,6 +1950,34 @@ fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
     assert_eq!(read_all(&remote, &bridge_key(1)), earlier);
 }
 
+/// A put refused as taken whose read-back verifies, and the relist after it reads the replica's
+/// newest file torn on two reads, at an id one of this engine's own drops vouched for. The relist
+/// judges it as the uploader's listing does: the object stands and the listing reports a
+/// divergence. Judged with no vouched ids, it would confirm the replica's other file at 1 as this
+/// engine's and write the staged copy over the torn tail (docs/decisions/D481.md).
+#[test]
+fn a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id() {
+    let (staging, remote) = (MemStore::new(), MemStore::new());
+    stage(&staging, 1);
+    stage(&staging, 2);
+    put_bytes(&remote, key(1), &encode_pages(1, 200));
+    put_bytes(&remote, key(2), b"short");
+    let witnesses = Witnesses::trust_all(&staging);
+    let mut reach = ReplicaReach::at(UploadState::At(None));
+    reach.burn(txid(2));
+    let mut budget = SLICE.get();
+    let step = block_on(upload_step(
+        &mut reach,
+        (&Staging(&staging), &Replica(&remote)),
+        Some(txid(2)),
+        (&witnesses, WriteMode::New),
+        (&mut InFlight::default(), &mut budget),
+    ));
+    let uploaded = step.expect("the relist ended").expect("the step ended");
+    assert_eq!(uploaded.did, Did::Diverged { confirmed: txid(2) });
+    assert_eq!(read_all(&remote, &key(2)), b"short");
+}
+
 /// The replica's newest file is the staged bridge's key, torn. The staged copy replaces it, and
 /// the replica stands confirmed below the bridge's first id: that id was the put in doubt the
 /// bridge was made for, and confirming it would skip the bridge and take the next file for one
