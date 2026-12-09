@@ -12,11 +12,14 @@ current tree, or retire the entry with a reason), a test does not run, or a buil
 
     uv run scripts/planted-bugs.py [--only NAME]... [--shard K/N] [--keep] [--no-wait]
     uv run scripts/planted-bugs.py --names
+    uv run scripts/planted-bugs.py --compiles [--no-wait]
     uv run scripts/planted-bugs.py --changed BASE [--list] [--shard K/N]
 
 `--names` checks, without building anything, that every entry's tests exist as `fn <name>` in its
 package (a renamed test leaves its entry unable to run), and that every `fix` written as a commit
-is an ancestor of `origin/main` (a branch's commit is gone once the squash merge lands). `--changed BASE` keeps the entries a pull
+is an ancestor of `origin/main` (a branch's commit is gone once the squash merge lands). `--compiles` plants every patch (the ledger's and the benchmark arms') in the scratch tree
+and runs `cargo check` over every target and feature, no test: a patch that still applies but no
+longer builds is caught in the change that broke it, not by the next nightly. `--changed BASE` keeps the entries a pull
 request against BASE can have affected: the diff touches the entry file, its patch, a file the
 patch edits or a file that defines a named test, or the patch no longer applies; or it touches
 the simulator (`crates/sim/src`), whose judges decide every named test defined in `crates/sim`. `--list` prints
@@ -31,8 +34,9 @@ refuses instead). Every build and test process the run starts inherits the lock,
 killed mid-way still holds it until the last process it left behind exits: a new run never
 applies its patches under an old run's cargo or tests, nor builds into a target dir they are
 still reading. Each build and test command also runs in a session of its own, and every process
-still in that session when the command ends is killed (where `/proc` exists): a planted bug can
-leave a test's child process running, and an orphan must not outlive the run.
+still in that session when the command ends is killed (where `/proc` exists; elsewhere every process
+still holding the lock): a planted bug can leave a test's child process running, and an orphan
+must not outlive the run.
 
 `--unaided` asks another question: would the simulator's swarm find each planted bug with no
 test written for it? The named tests are not run. Each patch is applied and the swarm runs from
@@ -111,11 +115,35 @@ def held() -> tuple[int, ...]:
     return () if LOCK_FD is None else (LOCK_FD,)
 
 
+def reap_lock_holders() -> None:
+    """Kills every process that holds the run lock open, but this one and another run waiting for
+    the lock (its own command line names this script). Everything a run starts inherits the lock's
+    descriptor, so what holds it once a command has ended is what a planted bug left behind: a
+    test's child (`sidecar::exec_child`) that would keep the next run waiting. For where there is
+    no `/proc` to read sessions from (macOS)."""
+    try:
+        holders = subprocess.run(["lsof", "-t", str(LOCK)], capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        print("planted-bugs: no lsof, so a process a plant left behind is not cleared", file=sys.stderr)
+        return
+    for word in holders.stdout.split():
+        pid = int(word)
+        command = subprocess.run(["ps", "-o", "command=", "-p", word], capture_output=True,
+                                 text=True, check=False).stdout
+        if pid == os.getpid() or Path(__file__).name in command:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            continue
+
+
 def reap_session(sid: int) -> None:
     """Kills every process left in session `sid`: a test's child a planted bug never stopped.
-    Linux only (it reads /proc); elsewhere such a process outlives the command."""
+    Without `/proc` it kills the holders of the run lock instead (see reap_lock_holders)."""
     proc = Path("/proc")
     if not proc.is_dir():
+        reap_lock_holders()
         return
     for entry in proc.iterdir():
         if not entry.name.isdigit():
@@ -215,6 +243,66 @@ def nextest_args(bug: dict) -> list[str]:
     else:
         args += ["--lib", "--tests"]
     return args
+
+
+def patch_applies(patch: Path) -> bool:
+    """Applies `patch` to the scratch tree, all or nothing."""
+    return git("apply", "--whitespace=nowarn", str(patch), cwd=TREE, check=False).returncode == 0
+
+
+def check_tree() -> str | None:
+    """None when every target of the scratch tree compiles (tests, benches and every feature
+    included, as clippy sees it), else the tail of the compiler output."""
+    args = ["cargo", "check", "--workspace", "--all-targets", "--all-features", "--locked"]
+    try:
+        p = run(args, BUILD_BOUND, cwd=TREE, env=env())
+    except subprocess.TimeoutExpired:
+        return "build timed out"
+    return None if p.returncode == 0 else "\n".join((p.stdout + p.stderr).splitlines()[-25:])
+
+
+def compile_problems(patches: list[Path], head: str, check=check_tree) -> list[tuple[str, str]]:
+    """The patches that do not compile, as (name, compiler tail). Patches that apply together are
+    planted together and compiled once: a plant is a small edit, so a few rounds cover the ledger
+    where one build per patch would take hours. A round that fails is narrowed by halves (blame),
+    so only a patch that fails alone is named (two plants that clash in one function are not a
+    stale patch). A patch that applies in no round is reported too."""
+    problems: list[tuple[str, str]] = []
+    pending = patches
+    while pending:
+        reset_tree(head)
+        batch = [p for p in pending if patch_applies(p)]
+        pending = [p for p in pending if p not in batch]
+        if not batch:
+            problems += [(p.name, "does not apply to a clean tree") for p in pending]
+            break
+        if err := check():
+            blame(batch, err, head, check, problems)
+    return problems
+
+
+def blame(group: list[Path], err: str, head: str, check, problems: list[tuple[str, str]]) -> None:
+    """Narrows a group of patches that fail to compile together to the ones that fail alone, by
+    halves: a stale patch costs about two checks per halving, not one per patch of the round. A
+    group whose halves both compile is a clash between plants, not a stale patch, and names none (the
+    ledger run plants each patch alone and says BUILD for one that does not build)."""
+    if len(group) == 1:
+        problems.append((group[0].name, err))
+        return
+    middle = len(group) // 2
+    for half in (group[:middle], group[middle:]):
+        reset_tree(head)
+        kept = [p for p in half if patch_applies(p)]
+        if kept and (half_err := check()):
+            blame(kept, half_err, head, check, problems)
+        # A patch that built on another's change does not apply without it: alone it either applies
+        # and is checked, or does not apply at all.
+        for patch in (p for p in half if p not in kept):
+            reset_tree(head)
+            if not patch_applies(patch):
+                problems.append((patch.name, "applied in a round, not alone"))
+            elif alone := check():
+                problems.append((patch.name, alone))
 
 
 def build(bug: dict) -> str | None:
@@ -421,9 +509,13 @@ def main() -> int:
     ap.add_argument("--seeds", type=int, default=100,
                     help="--unaided: seeds run for a plant marked a miss (a budgeted plant runs its budget)")
     ap.add_argument("--base", type=int, default=1_000_001, help="--unaided: first swarm seed")
+    ap.add_argument("--compiles", action="store_true",
+                    help="check that every patch, planted, still compiles (no test runs), then exit")
     ap.add_argument("--no-wait", action="store_true",
                     help="refuse to start while another run holds the lock, instead of waiting")
     opts = ap.parse_args()
+    if opts.compiles:
+        return compiles(opts.no_wait)
     bugs = load_ledger()
     if not bugs:
         print(f"planted-bugs: no entries under {ENTRIES}", file=sys.stderr)
@@ -497,6 +589,40 @@ def main() -> int:
         print(f"planted-bugs: {stale}; no verdict is about this checkout", file=sys.stderr)
         return 1
     return report(rows, opts.keep)
+
+
+def compiles(no_wait: bool) -> int:
+    """`--compiles`: every planted-bug and benchmark patch, planted, builds; see compile_problems."""
+    patches = sorted(PATCHES.glob("*.patch")) + sorted((ROOT / "crates/compat/bench-patches").glob("*.patch"))
+    if not patches:
+        print("planted-bugs: no patches found", file=sys.stderr)
+        return 1
+    try:
+        take_lock(wait=not no_wait)
+    except Busy as busy:
+        print(f"planted-bugs: {busy}", file=sys.stderr)
+        return 2
+    head = checkout_head()
+    try:
+        prepare_tree(head)
+        # A patch that does not compile on a tree that does not compile alone would be blamed on
+        # the patch: the clean tree is built first.
+        if err := check_tree():
+            print(f"planted-bugs: the clean tree does not build:\n{err}", file=sys.stderr)
+            return 1
+        problems = compile_problems(patches, head)
+    except StaleTree as stale:
+        print(f"planted-bugs: {stale}; no verdict is about this checkout", file=sys.stderr)
+        return 1
+    finally:
+        git("checkout", "--force", "--detach", "HEAD", cwd=TREE, check=False)
+    for name, why in problems:
+        print(f"planted-bugs: {name} does not compile (re-express it, see docs/planted-bugs.md):\n{why}",
+              file=sys.stderr)
+    if problems:
+        return 1
+    print(f"planted-bugs: all {len(patches)} patches compile")
+    return 0
 
 
 def load_ledger() -> list[dict]:

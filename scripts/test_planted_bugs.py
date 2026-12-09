@@ -5,7 +5,9 @@
 """
 
 import importlib.util
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -160,6 +162,110 @@ class Fixes(unittest.TestCase):
         got = self.flagged(self.landed, "origin/main")
         self.assertEqual(len(got), 1)
         self.assertIn("origin/main is missing", got[0])
+
+
+class Reaping(unittest.TestCase):
+    """What a plant leaves running and holding the lock, killed where there is no /proc."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.lock = Path(self.dir.name) / "lock"
+        saved, pb.LOCK = pb.LOCK, self.lock
+        self.addCleanup(setattr, pb, "LOCK", saved)
+        self.started: list[subprocess.Popen] = []
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in self.started])
+
+    def spawn_holding_lock(self, *argv: str) -> subprocess.Popen:
+        fd = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o644)
+        os.set_inheritable(fd, True)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *argv], pass_fds=(fd,))
+        os.close(fd)
+        self.started.append(child)
+        return child
+
+    def test_a_process_left_holding_the_lock_is_killed(self):
+        child = self.spawn_holding_lock()
+        pb.reap_lock_holders()
+        child.wait(timeout=10)
+        self.assertNotEqual(child.returncode, 0)
+
+    def test_a_run_waiting_for_the_lock_is_spared(self):
+        # The argument lands in the command line, as the script's name does for a waiting run.
+        child = self.spawn_holding_lock("scripts/planted-bugs.py")
+        pb.reap_lock_holders()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            child.wait(timeout=1)
+
+
+class Compiles(unittest.TestCase):
+    """compile_problems over a scratch repository: a file per plant, "BAD" is what does not build."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name)
+        self.tree = root / "tree"
+        self.tree.mkdir()
+        saved, pb.TREE = pb.TREE, self.tree
+        self.addCleanup(setattr, pb, "TREE", saved)
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.tree,
+                                  check=True, text=True, capture_output=True).stdout
+
+        self.git = git
+        git("init", "-q")
+        (self.tree / "a.txt").write_text("one\ntwo\nthree\n")
+        (self.tree / "b.txt").write_text("x\n")
+        for i in range(8):
+            (self.tree / f"c{i}.txt").write_text("x\n")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        self.head = git("rev-parse", "HEAD").strip()
+        self.patches = root / "patches"
+        self.patches.mkdir()
+        self.checks = 0
+
+    def patch(self, name: str, path: str, old: str, new: str) -> Path:
+        (self.tree / path).write_text((self.tree / path).read_text().replace(old, new))
+        diff = self.git("diff")
+        self.git("checkout", "--", path)
+        out = self.patches / name
+        out.write_text(diff)
+        return out
+
+    def check(self) -> str | None:
+        self.checks += 1
+        built = "".join(p.read_text() for p in self.tree.glob("*.txt"))
+        return "error: BAD" if "BAD" in built else None
+
+    def problems(self, patches: list[Path]) -> list[str]:
+        return [name for name, _ in pb.compile_problems(patches, self.head, self.check)]
+
+    def test_patches_that_compile_apply_in_one_round_and_one_check(self):
+        good = [self.patch("p1.patch", "a.txt", "one", "uno"), self.patch("p2.patch", "b.txt", "x", "y")]
+        self.assertEqual(self.problems(good), [])
+        self.assertEqual(self.checks, 1)
+
+    def test_a_patch_that_does_not_compile_is_named_and_the_others_are_not(self):
+        patches = [self.patch("p1.patch", "a.txt", "one", "uno"), self.patch("p2.patch", "b.txt", "x", "BAD"),
+                   self.patch("p3.patch", "a.txt", "three", "tres")]
+        self.assertEqual(self.problems(patches), ["p2.patch"])
+
+    def test_patches_over_the_same_lines_get_rounds_of_their_own(self):
+        patches = [self.patch("p1.patch", "a.txt", "two", "dos"), self.patch("p2.patch", "a.txt", "two", "BAD")]
+        self.assertEqual(self.problems(patches), ["p2.patch"])
+
+    def test_a_bad_patch_among_many_costs_a_few_checks_not_one_each(self):
+        patches = [self.patch(f"c{i}.patch", f"c{i}.txt", "x", "BAD" if i == 5 else "y") for i in range(8)]
+        self.assertEqual(self.problems(patches), ["c5.patch"])
+        self.assertLessEqual(self.checks, 8)
+
+    def test_a_patch_that_applies_nowhere_is_named(self):
+        stale = self.patches / "stale.patch"
+        stale.write_text(self.patch("tmp.patch", "a.txt", "one", "uno").read_text().replace("one", "gone"))
+        self.assertEqual(self.problems([stale]), ["stale.patch"])
 
 
 if __name__ == "__main__":

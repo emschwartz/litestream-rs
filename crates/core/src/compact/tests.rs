@@ -1853,3 +1853,44 @@ fn a_merge_that_ends_part_way_through_its_opening_leaves_nothing() {
         assert_eq!(list(&spy, 0).len(), if n == 1 { 3 } else { 4 });
     }
 }
+
+/// A merge planned create-only writes its output under the mode it is told while the output is
+/// not begun: a store that said meanwhile it cannot make create-only writes takes the output.
+/// An output already begun keeps the mode it began under, and that store refuses it.
+#[test]
+fn an_output_not_begun_yet_writes_under_the_mode_it_is_told() {
+    let source = MemStore::new();
+    let infos = one_input(&source, 50, false);
+    let dest = MemStore::new();
+    dest.refuse_create_only();
+    let budget = Budget {
+        chunk: ReadLen::new(1 << 20).unwrap(),
+        flush: 1 << 20,
+    };
+    let begin = || {
+        block_on(Compacting::begin_with(
+            &Staging(&source),
+            &inputs(&infos),
+            level(1),
+            WriteMode::New,
+            budget,
+        ))
+        .unwrap()
+    };
+    let mut job = begin();
+    job.unbegun_writes_as(WriteMode::Replace);
+    let trailer = block_on(job.slice(&Staging(&source), &dest, u64::MAX, true))
+        .unwrap()
+        .unwrap();
+    block_on(job.commit(trailer)).unwrap();
+
+    let mut job = begin();
+    let trailer = block_on(job.slice(&Staging(&source), &dest, u64::MAX, true))
+        .unwrap()
+        .unwrap();
+    job.unbegun_writes_as(WriteMode::Replace);
+    assert!(matches!(
+        block_on(job.commit(trailer)),
+        Err(CompactError::Dest(StoreError::CreateOnlyUnsupported { .. }))
+    ));
+}

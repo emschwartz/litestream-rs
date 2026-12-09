@@ -1,0 +1,15 @@
+diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
+index bd9311c23..31f55f9c7 100644
+--- a/crates/core/src/compact.rs
++++ b/crates/core/src/compact.rs
+@@ -887,9 +887,7 @@ impl Compacting {
+     /// meanwhile that it cannot make create-only writes would refuse the output once every
+     /// byte of it was sent (`docs/decisions.md` D79).
+     pub(crate) fn unbegun_writes_as(&mut self, mode: WriteMode) {
+-        if let Stage::Opening(opening) = &mut self.stage {
+-            opening.mode = mode;
+-        }
++        let _ = (&self.stage, mode);
+     }
+ 
+     /// Where its output's parts stand; an output not begun has none.

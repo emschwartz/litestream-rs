@@ -329,8 +329,6 @@ struct State {
     rng: u64,
     forced: Option<Salts>,
     epoch: ReadLockHold,
-    /// Frames the engine's own `bump_seq` wrote, for the fail-stop judge.
-    bumps: u64,
     next_reader: u32,
     next_token: u64,
     barrier: Option<u64>,
@@ -1301,7 +1299,6 @@ impl SimSqlite {
             rng: seed,
             forced: None,
             epoch: ReadLockHold::first(),
-            bumps: 0,
             next_reader: 0,
             next_token: 0,
             barrier: None,
@@ -1976,12 +1973,6 @@ impl SimSqlite {
         self.with(|state| state.index.mx_frame)
     }
 
-    /// How many frames the engine's own `bump_seq` has written.
-    #[must_use]
-    pub fn bumps(&self) -> u64 {
-        self.with(|state| state.bumps)
-    }
-
     /// `nBackfill`.
     #[must_use]
     pub fn backfilled(&self) -> u32 {
@@ -2371,7 +2362,6 @@ impl Checkpointer for SimCheckpointer {
             return Err(SourceError::Io(io::ErrorKind::InvalidInput));
         }
         if state.write(Conn::Writer, &[(first, data)], Some(size)) {
-            state.bumps = state.bumps.saturating_add(1);
             Ok(())
         } else {
             Err(SourceError::Busy)

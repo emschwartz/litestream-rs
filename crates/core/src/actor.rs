@@ -1617,6 +1617,9 @@ impl Actor {
             },
             ..Engine::fresh()
         };
+        // The suspect, the pass's or the newest file's, stood until a boot judged it: a boot cut
+        // short (an identity check over several ticks, a takeover to record) reads it again.
+        self.kept.suspect_staged = None;
         // The boot listing found nothing to confirm: maintenance plans its first job from what
         // this engine puts, not from listing again what the boot just listed.
         if self.engine.reach.confirmed().is_none() {
@@ -2493,7 +2496,7 @@ impl Actor {
             self.engine.maintain.passed_over,
             self.engine.job_went_last,
         );
-        let sent = self.engine.in_flight.sent();
+        let progress = self.engine.in_flight.progress();
         self.engine.syncs_ahead = 0;
         self.engine.job_went_last = false;
         // Owed or in its own turn, an upload tick is one that passed prune and maintenance over.
@@ -2530,7 +2533,7 @@ impl Actor {
                 Ok(None)
                     if last == Did::Nothing
                         && self.engine.in_flight.waits()
-                        && self.engine.in_flight.sent() == sent =>
+                        && self.engine.in_flight.progress() == progress =>
                 {
                     (
                         self.engine.syncs_ahead,
@@ -3284,9 +3287,13 @@ impl Actor {
                 }
             }
             Sliced::Merge(merging) => {
+                // The guard now, not when the merge was planned: an upload refused while the
+                // merge's inputs opened must not leave its output to be refused too (D79).
+                let guard = self.guard();
                 // Boxed: on the heap, the merge's state is not part of every poll frame below
                 // `block_on`, which the half-stack headroom gate measures (`lsr_replica::stack`).
-                match Box::pin(merging.slice((env.staging, env.remote), budget, false)).await {
+                let sliced = merging.slice((env.staging, env.remote), budget, false, guard);
+                match Box::pin(sliced).await {
                     Ok(merging) => Sliced::Merge(merging),
                     Err(outcome) => {
                         notice_refused_input(&mut *env.notice, &outcome);
@@ -3815,7 +3822,9 @@ struct BootStaged {
 /// One read never condemns a file. The first staged file that fails verification is deleted,
 /// with all after it, only when it is `suspect`, the file a read on an earlier tick failed on;
 /// otherwise it becomes the suspect and the boot fails with `StagedLost`, to read it again on
-/// the next try. The first pending file that does not follow the file before it is deleted,
+/// the next try. A pass that finds nothing wrong leaves `suspect` as it was: the boot clears it
+/// once it is booted, so a boot that stops part-way (`BootStep::Checking`) keeps the doubt
+/// `Actor::doubt_newest_read` raised on an earlier try. The first pending file that does not follow the file before it is deleted,
 /// with all after it, once a second pass agrees; two passes that disagree retry the boot.
 ///
 /// The listing leaves a torn newest key unconfirmed, for its staged copy to
@@ -3890,7 +3899,6 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
             (None, Some(from))
         }
     };
-    *suspect = None;
     let dropped = match (diverged, lost) {
         (Some(from), _) => Dropped::Diverged(from),
         (None, Some(from)) => Dropped::Unreadable(from),

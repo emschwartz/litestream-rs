@@ -14,7 +14,7 @@
 //! - `Txid`: the pages must equal that restore's exactly, whatever compacted since.
 //! - `AsOf`: the same, unless the restore reports it took an earlier state because the instant
 //!   fell inside a file compacted since ([`lsr_core::Restored::inside_file`]), or the run put a
-//!   file stamped no later than the instant during the restore's life, or the run's level-0
+//!   file stamped before the instant during the restore's life, or the run's level-0
 //!   stamps run backwards across the instant (`Runner::stamps_straddle`, docs/decisions/D338.md);
 //!   those answers are held to the history judge's as-of bound alone.
 //! - `Latest`: a state the history holds, reached no earlier than the replica's newest
@@ -409,9 +409,10 @@ impl Runner {
 
 impl Runner {
     /// Whether, since the recorder held `began` events, a level-0 or snapshot file was put whose
-    /// created-at time is not after `instant`: an upload that waited in staging, or a snapshot
-    /// stamped when it began, so an `AsOf` made before it landed may give an older state than
-    /// one made after (a compaction's output carries no commit the replica lacked).
+    /// created-at time is before `instant`, the only files `AsOf` admits
+    /// (docs/decisions/D476.md). Such a file is an upload that waited in staging, or a snapshot
+    /// stamped when it began, so an `AsOf` made before it landed may give an older state than one
+    /// made after. A compaction's output carries no commit the replica lacked, so it is not counted.
     fn commit_arrived_stamped_before(&self, began: usize, instant: Timestamp) -> bool {
         self.w
             .remote_recorder
@@ -421,15 +422,16 @@ impl Runner {
             .any(|event| {
                 matches!(event, RecorderEvent::Put { key, created_at, .. }
                     if (key.level() == Level::ZERO || key.level() == Level::SNAPSHOT)
-                        && *created_at <= instant)
+                        && *created_at < instant)
             })
     }
 }
 
 impl Runner {
     /// Whether the level-0 files put in this run carry created-at times that run backwards
-    /// across `instant`: a transaction `a` stamped after it and a later transaction `b`
-    /// stamped at or before it (the clock stepped back across a restart, and the first file
+    /// across `instant`: a transaction `a` stamped at or after it and a later transaction `b`
+    /// stamped before it, the boundary where `AsOf` stops admitting a file
+    /// (docs/decisions/D476.md) (the clock stepped back across a restart, and the first file
     /// after it was stamped from the earlier time), with either restore having reached `a`.
     /// The caller passes the newer of the two restores' transactions: the restore made at the
     /// start may be the one that went past `a`, through a file deleted since.
@@ -455,7 +457,7 @@ impl Runner {
                 continue;
             }
             let txid = key.range().max();
-            if created_at > instant {
+            if created_at >= instant {
                 after = Some(after.map_or(txid, |held| held.min(txid)));
             } else {
                 before.push(txid);

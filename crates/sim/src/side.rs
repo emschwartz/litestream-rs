@@ -274,11 +274,6 @@ macro_rules! side {
             fn take_written(&self) -> Option<Written> {
                 None
             }
-            /// How many frames the engine's own `bump_seq` has written. A backend that does not
-            /// count them reports none, and the fail-stop judge then excuses no trip on them.
-            fn bumps(&self) -> u64 {
-                0
-            }
             $( #[doc = $doc] fn $name(&self $(, $arg: $ty)*) $(-> $ret)?; )*
         }
 
@@ -291,9 +286,6 @@ macro_rules! side {
             }
             fn checkpointer(&self) -> SideCheckpointer {
                 SideCheckpointer::new(SimSqlite::checkpointer(self))
-            }
-            fn bumps(&self) -> u64 {
-                SimSqlite::bumps(self)
             }
             $( fn $name(&self $(, $arg: $ty)*) $(-> $ret)? { SimSqlite::$name(self $(, $arg)*) } )*
         }

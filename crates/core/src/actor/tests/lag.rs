@@ -1078,6 +1078,23 @@ fn a_commit_after_the_engines_own_bump_frame_is_lag() {
     assert!(first_trip(&seen).is_some(), "{seen:?}");
 }
 
+/// An operator's snapshot that takes in a commit made after the engine's own bump frame is lag:
+/// the snapshot starts from the position the bump was written over, but ends past the bump, so
+/// it holds the commit, which is in no other file.
+#[test]
+fn an_operator_snapshot_of_a_commit_after_the_engines_own_bump_frame_is_lag() {
+    let (mut rig, mut actor) = after_its_own_bump();
+    rig.commit(3);
+    actor.request_snapshot();
+    remote_down(&rig, 10_000);
+    let seen = drive(&mut rig, &mut actor, T0 + 62_000, T0 + 62_000 + 2 * BOUND);
+    assert!(
+        actor.staged() > actor.replicated(),
+        "the snapshot is staged"
+    );
+    assert!(first_trip(&seen).is_some(), "{seen:?}");
+}
+
 /// An operator's snapshot staged under a wal-index reset ahead of the WAL header, where the
 /// position is the one the snapshot before it left under the same reset, holds no commit that
 /// snapshot did not: a commit after a reset writes a new header, so the same header and offset

@@ -218,6 +218,12 @@ planted-bugs-apply:
     fi
     echo "planted-bugs-apply: all $found patches apply"
 
+# Every planted-bug patch, planted, still builds: `cargo check` over every target and feature, no
+# test (docs/planted-bugs.md). Patches that apply together are checked together, so the cost is a
+# few workspace checks, not one per patch. Pull requests in CI; not in `check`, which stays quick.
+planted-bugs-compile *args:
+    uv run scripts/planted-bugs.py --compiles {{args}}
+
 # Every planted-bug entry's named tests are defined somewhere under crates/ (a renamed test leaves
 # its entry unable to run, and only the nightly would say so). Seconds, no build.
 planted-bugs-names:
