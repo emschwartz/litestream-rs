@@ -247,8 +247,10 @@ impl Actor {
         };
         match (event, job) {
             (MaintainedEvent::Compacted(info), _) => {
-                let cfg = &self.kept.cfg.maintenance;
-                self.engine.maintain.remembered.note_output(*info, cfg, now);
+                let (cfg, maintain) = (&self.kept.cfg.maintenance, &mut self.engine.maintain);
+                maintain
+                    .remembered
+                    .note_output(*info, cfg, &maintain.state, now);
             }
             // An input is gone, or the output's key already holds an object the listing did not
             // show: someone else is changing the replica, and the next listing is a whole one.

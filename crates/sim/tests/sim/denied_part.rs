@@ -2,10 +2,10 @@
 //! engine's to report when it next polls the upload, or is overtaken by a stop it reports
 //! instead (`docs/decisions/D340.md`).
 
-use lsr_sim::generate::{DenialCode, HttpFault, HttpShape, Op};
+use lsr_sim::generate::{AppAt, AppOp, DenialCode, HttpFault, HttpShape, Op};
 use lsr_sim::remote::Parts;
 use lsr_sim::run::run_ops;
-use lsr_sim::{Opts, Seed};
+use lsr_sim::{ClockLaw, Opts, Seed};
 
 /// The same refusal with no other writer: the engine polls the upload on a later tick and reports
 /// the refusal, and publishes no file over the refused part (`docs/decisions/D340.md`).
@@ -113,4 +113,199 @@ fn a_part_refused_for_an_upload_the_engine_ended_is_not_owed() {
         })
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A part of a level-0 upload is refused in a tick whose step was another task's: on a store
+/// without conditional writes, maintenance's snapshot met the refusal of its create-only commit
+/// and degraded, and the upload in flight was not polled. The refusal is owed at the upload's
+/// next poll, where the engine reports it, not in that tick (`docs/decisions/D457.md`).
+#[test]
+fn a_part_refused_in_another_tasks_step_is_reported_at_the_next_poll() {
+    let ops = [
+        Op::Shutdown,
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::CommitInTick { pages: 1 },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::HttpFault(HttpFault::Denied(
+            HttpShape::UploadPart,
+            DenialCode::AllAccessDisabled,
+        )),
+        Op::Tick,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only: true,
+        remote_parts: Parts::new(64, 3),
+        clock_law: ClockLaw::EachRead,
+        ..Opts::default()
+    };
+    let mut failed = Vec::new();
+    let mut carried_seeds = 0;
+    for n in 1..=64 {
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => {
+                let reach = |key| report.reach.get(key);
+                if reach("http_fault.denial_in_flight.other_step") == 0 {
+                    continue;
+                }
+                carried_seeds += 1;
+                // The upload's next poll was judged by the rule for a carried refusal
+                // (`docs/decisions/D457.md`): random seeds do not reach it, so this scenario is
+                // its coverage, and every seed that carries must reach it.
+                if reach("http_fault.denial_carried.judged") == 0 {
+                    failed.push(format!(
+                        "seed {n}: the carried refusal's poll was not judged"
+                    ));
+                }
+                // The carried refusal ends in the engine's report of it or in a stop, never in
+                // a restart or a history that ends with it still owed.
+                let ended = reach("http_fault.denial_reported_later")
+                    + reach("http_fault.denial_overtaken");
+                if ended == 0 || reach("http_fault.denial_lost_at_restart") > 0 {
+                    failed.push(format!("seed {n}: a carried refusal ended unreported"));
+                }
+            }
+            Err(failure) => failed.push(format!("seed {n}: {failure}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // Which tick the part meets the fault in is the seed's draw: some must carry the refusal
+    // out of another task's step.
+    assert!(
+        carried_seeds > 0,
+        "no seed refused a part in another task's step"
+    );
+}
+
+/// The same refusal carried out of another task's step, then a clean restart: the drain polls the
+/// upload, so the refusal is reported before the process ends, and no file is published over the
+/// refused part on the way (`docs/decisions/D457.md`).
+#[test]
+fn a_part_refused_in_another_tasks_step_is_reported_before_a_clean_restart() {
+    let ops = [
+        Op::Shutdown,
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::CommitInTick { pages: 1 },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::HttpFault(HttpFault::Denied(
+            HttpShape::UploadPart,
+            DenialCode::AllAccessDisabled,
+        )),
+        Op::Tick,
+        Op::Shutdown,
+        Op::Tick,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only: true,
+        remote_parts: Parts::new(64, 3),
+        clock_law: ClockLaw::EachRead,
+        ..Opts::default()
+    };
+    let mut failed = Vec::new();
+    let mut carried_seeds = 0;
+    for n in 1..=64 {
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => {
+                let reach = |key| report.reach.get(key);
+                if reach("http_fault.denial_in_flight.other_step") == 0 {
+                    continue;
+                }
+                carried_seeds += 1;
+                if reach("http_fault.denial_carried.judged") == 0 {
+                    failed.push(format!(
+                        "seed {n}: the carried refusal's poll was not judged"
+                    ));
+                }
+                if reach("http_fault.denial_reported_later") == 0
+                    || reach("http_fault.denial_lost_at_restart") > 0
+                {
+                    failed.push(format!("seed {n}: the restart came before the report"));
+                }
+            }
+            Err(failure) => failed.push(format!("seed {n}: {failure}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert!(
+        carried_seeds > 0,
+        "no seed refused a part in another task's step"
+    );
+}
+
+/// A part of maintenance's snapshot (level 9) is refused while the level-0 upload also sends,
+/// in a tick that ends with the upload still sending. The drain at the end of the history ends
+/// the snapshot job without polling it (a drain runs no maintenance and aborts a job part-way),
+/// then publishes the level-0 file. The refusal belonged to the snapshot's file: that publish is
+/// no publish over it, and the drain's abort of the job ends what was owed (#691).
+#[test]
+fn a_refused_snapshot_part_is_not_judged_against_a_level_zero_publish() {
+    let ops = [
+        Op::Shutdown,
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::CommitInTick { pages: 1 },
+        Op::HttpFault(HttpFault::Denied(
+            HttpShape::UploadPart,
+            DenialCode::AllAccessDisabled,
+        )),
+        Op::Tick,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        remote_parts: Parts::new(64, 3),
+        clock_law: ClockLaw::EachRead,
+        ..Opts::default()
+    };
+    let mut failed = Vec::new();
+    let mut cancelled_seeds = 0;
+    for n in 1..=64 {
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => {
+                if report.reach.get("http_fault.denial_carried.job_ended") > 0 {
+                    cancelled_seeds += 1;
+                }
+            }
+            Err(failure) => failed.push(format!("seed {n}: {failure}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // Which tick the snapshot's part meets the fault in is the seed's draw: some must carry it
+    // to the drain that cancels the job.
+    assert!(
+        cancelled_seeds > 0,
+        "no seed carried a snapshot's refused part to the drain"
+    );
 }

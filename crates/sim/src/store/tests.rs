@@ -657,6 +657,61 @@ fn a_merge_sent_again_is_noted_with_the_inputs_at_each_send() {
     );
 }
 
+/// The engine merges a chain of inputs (`lsr_core::CompactionInputs`): where another writer's
+/// files overlap its own, each chain covering the key's range is a merge the excuse accepts, and
+/// pages from none of them are not (docs/decisions/D448.md).
+#[test]
+fn a_merge_of_any_chain_of_overlapping_inputs_is_a_merge() {
+    let inputs = BTreeMap::from([
+        (fkey(0, 1, 1), ltx(1, 1, 1, 1, None)),
+        (fkey(0, 1, 2), ltx(1, 2, 1, 2, None)),
+        (fkey(0, 2, 2), ltx(2, 2, 1, 3, None)),
+    ]);
+    let at = InputsAt::of(0, &fkey(1, 1, 2), &inputs);
+    assert_eq!(at.chains.len(), 2);
+    let pages =
+        |key: FileKey| merge_digest(&BTreeMap::from([(key, inputs[&key].clone())])).unwrap();
+    // The wide file alone, and the two narrow ones (the later wins), are each a merge.
+    assert!(at.merges_to(pages(fkey(0, 1, 2))));
+    assert!(at.merges_to(pages(fkey(0, 2, 2))));
+    // The narrow file that every chain covers over is no merge of them.
+    assert!(!at.merges_to(pages(fkey(0, 1, 1))));
+}
+
+/// A merge reads its inputs after it begins, over as many ticks as it slices: the send in doubt
+/// is noted with the inputs as they stood when it began, so an input another hand replaced
+/// before its commit shows as changed (docs/decisions/D448.md).
+#[test]
+fn a_send_in_doubt_is_noted_with_the_inputs_as_it_began() {
+    let key = fkey(1, 1, 1);
+    let held = Arc::new(Mutex::new(BTreeMap::from([(
+        fkey(0, 1, 1),
+        ltx(1, 1, 1, 1, None),
+    )])));
+    let probe = Arc::clone(&held);
+    let recorder = Recorder::new(Faults::new(
+        MemStore::new(),
+        vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+        1,
+    ))
+    .with_inputs(Arc::new(move |_: &FileKey| probe.lock().unwrap().clone()));
+    let log = recorder.log();
+    let mut up =
+        block_on(recorder.begin_upload(&key, Timestamp::from_unix_millis(5), WriteMode::New))
+            .unwrap();
+    held.lock()
+        .unwrap()
+        .insert(fkey(0, 1, 1), ltx(1, 1, 1, 2, None));
+    block_on(up.write(&ltx(1, 1, 1, 1, None))).unwrap();
+    block_on(up.commit()).unwrap_err();
+    drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+    let noted = log.sent_again();
+    let last = noted.last().unwrap();
+    assert_ne!(last.first.inputs, last.again.inputs);
+    assert!(last.first.merges_to(last.first_pages));
+    assert!(last.again.merges_to(last.pages));
+}
+
 /// The canary of `Violation::BridgeLandedAfterSweep`: a level-0 upload of two ids sent before
 /// a boot sweep that lands after it is noted; one that lands before the sweep, or a single-id
 /// file, is not.

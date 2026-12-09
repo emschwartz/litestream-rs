@@ -1,4 +1,4 @@
-# A stall threshold no outage reaches (the plant of stall-never-reported-sim): a store that stays
+# A stall that is never reported (the plant of stall-never-reported-sim): a store that stays
 # down for the whole permanent-fault tail is never reported as a stall, so the row for it fails.
 name = "permanent-tail-sees-no-stall"
 fix = "plant"

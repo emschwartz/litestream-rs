@@ -267,3 +267,108 @@ fn a_drain_is_owed_one_page_cap_after_a_bridge_and_no_second_bridge() {
         "a bridge sent twice before its cap overruns"
     );
 }
+
+/// A wait is kept per task, the later of two, and a task's success clears its own alone.
+#[test]
+fn an_announced_wait_is_cleared_by_its_own_tasks_success() {
+    let at = Timestamp::from_unix_millis;
+    let mut waits = Announced::default();
+    waits.note(Task::Upload, at(30));
+    waits.note(Task::Upload, at(20));
+    waits.note(Task::Sync, at(10));
+    waits.note(Task::Maintenance, at(99));
+    assert_eq!(waits.until(), Some(at(30)));
+    waits.succeeded(Task::Upload);
+    assert_eq!(waits.until(), Some(at(10)));
+    waits.succeeded(Task::Sync);
+    assert_eq!(waits.until(), None);
+    let mut kept = Announced::default();
+    kept.keep(waits);
+    assert_eq!(kept.until(), None);
+}
+
+/// A failed request is its task's by key: a level-0 file is a commit's way up, and a compaction's
+/// or snapshot's output is maintenance's, which holds no commit's wait.
+#[test]
+fn a_failed_request_is_its_tasks_by_key() {
+    use crate::generate::Target;
+    use lsr_core::StoreOp;
+    let range = |lo, hi| {
+        lsr_ltx::TxidRange::new(
+            lsr_ltx::Txid::new(lo).unwrap(),
+            lsr_ltx::Txid::new(hi).unwrap(),
+        )
+        .unwrap()
+    };
+    let l0 = Some(FileKey::new(lsr_core::Level::ZERO, range(3, 3)));
+    let l1 = Some(FileKey::new(lsr_core::Level::new(1).unwrap(), range(1, 3)));
+    let snapshot = Some(FileKey::snapshot(lsr_ltx::Txid::MIN));
+    assert_eq!(
+        task_of_failure(Target::Staging, StoreOp::Upload, l0),
+        Some(Task::Sync)
+    );
+    assert_eq!(
+        task_of_failure(Target::Staging, StoreOp::Read, l0),
+        Some(Task::Upload)
+    );
+    assert_eq!(
+        task_of_failure(Target::Remote, StoreOp::Upload, l0),
+        Some(Task::Upload)
+    );
+    for key in [l1, snapshot, None] {
+        for store in [Target::Staging, Target::Remote] {
+            assert_eq!(
+                task_of_failure(store, StoreOp::Upload, key),
+                None,
+                "{key:?}"
+            );
+        }
+    }
+    assert_eq!(task_of_failure(Target::Remote, StoreOp::Read, l0), None);
+}
+
+/// The key a drain's excuse for a damaged newest file rests on (`torn_tip`): the level-0 file a
+/// boot reads back at the newest id, damaged by the store and still not decoding whole. The
+/// store's record alone names more than that (docs/decisions/D478.md).
+#[test]
+fn a_damaged_tip_is_the_tail_a_boot_reads_and_still_torn() {
+    let range = |lo, hi| {
+        lsr_ltx::TxidRange::new(
+            lsr_ltx::Txid::new(lo).unwrap(),
+            lsr_ltx::Txid::new(hi).unwrap(),
+        )
+        .unwrap()
+    };
+    let tip = lsr_ltx::Txid::new(3).unwrap();
+    let single = FileKey::new(lsr_core::Level::ZERO, range(3, 3));
+    let bridge = FileKey::new(lsr_core::Level::ZERO, range(1, 3));
+    let snapshot = FileKey::new(lsr_core::Level::new(9).unwrap(), range(1, 3));
+    let torn = |key: &FileKey| *key == single;
+    let none_torn = |_: &FileKey| false;
+    // Damaged, still torn, and the only level-0 file at the tip.
+    assert_eq!(torn_tip(tip, &[single], &[single], torn), Some(single));
+    assert_eq!(
+        torn_tip(tip, &[bridge], &[bridge], |key: &FileKey| *key == bridge),
+        Some(bridge)
+    );
+    // A whole write went over the damaged key since: the record still names it.
+    assert_eq!(torn_tip(tip, &[single], &[single], none_torn), None);
+    // The damaged key is gone, and a snapshot holds the tip: the record still names it.
+    assert_eq!(torn_tip(tip, &[snapshot], &[single], torn), None);
+    // A sound bridge ends at the same id as the damaged single-id file, and a boot reads the
+    // bridge.
+    assert_eq!(torn_tip(tip, &[single, bridge], &[single], torn), None);
+    // A torn bridge over a whole single-id file is the tail a boot reads.
+    assert_eq!(
+        torn_tip(tip, &[single, bridge], &[bridge], |key: &FileKey| *key
+            == bridge),
+        Some(bridge)
+    );
+    // Torn bytes the store did not make, and damage below the tip.
+    assert_eq!(torn_tip(tip, &[single], &[], torn), None);
+    let below = FileKey::new(lsr_core::Level::ZERO, range(2, 2));
+    assert_eq!(
+        torn_tip(tip, &[below, single], &[below], |_: &FileKey| true),
+        None
+    );
+}

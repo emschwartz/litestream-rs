@@ -135,7 +135,9 @@
 //! - **Restore:** one 4 MiB chunk of the file being read plus 3 MiB: 7 MiB, whatever the
 //!   database's size or the chain's length, since each file is one GET whose body is read as the
 //!   decoder takes it (`a_restore_through_the_real_client_holds_one_chunk`; the same law at one
-//!   to four GiB in `crates/core/tests/core/mem_big.rs`).
+//!   to four GiB in `crates/core/tests/core/mem_big.rs`). A restore into a file ([`local::FileSink`])
+//!   adds its 1 MiB run of pages (`RUN_BYTES`; `docs/decisions/D453.md`), held once, and
+//!   `consecutive_pages_are_written_in_runs` pins that a run is one write.
 //! - **Idle:** a replicator on a quiet database holds about 1 MiB of live heap (the page
 //!   checksum table and the HTTP client's idle connections: up to 16, 160 KiB of buffers each, which only a
 //!   16-wide batch leaves open).
@@ -143,7 +145,11 @@
 //!   at 16 GiB: an 8-byte slot a page in the page checksum table, which a replicator holds for
 //!   good, and about 9 bytes of the file's page index, which it holds while the snapshot is
 //!   written (`snapshot_peak_heap_is_linear_in_pages_with_a_pinned_coefficient`; issue #64 and
-//!   `docs/decisions/D213.md`).
+//!   `docs/decisions/D213.md`). A copy of the database file also holds one read-ahead buffer of at
+//!   most 256 KiB, whatever its size, kept for the source's life and served only under the read
+//!   transaction it was read in
+//!   (`crates/sqlite/tests/sqlite/read_ahead.rs`, `a_sequential_copy_is_one_read_per_run_and_the_pages_are_the_same`;
+//!   `docs/decisions/D454.md`).
 //!
 //! Not in these bounds: SQLite's own page cache, the `reqwest` transport (the gates run the `ureq` one that
 //! `S3Store::new` builds), and what the process's allocator keeps after a free: a resident

@@ -418,7 +418,7 @@ fn a_carried_listing_keeps_its_real_age_and_never_decides_a_delete() {
     known.learn_short(&first, &cfg, &nothing_decided(), at(T0 + 1_000), None);
     block_on(store.delete(&[files[3].key])).unwrap();
     // Our own jobs' outputs: the next passes stand on the carried listing, while it is young.
-    known.note_output(output, &cfg, at(T0 + 2_000));
+    known.note_output(output, &cfg, &MaintainState::default(), at(T0 + 2_000));
     let second = pass(&known, &browse, 2);
     assert!(
         second.made_at == at(T0 + 1_000),
@@ -432,13 +432,23 @@ fn a_carried_listing_keeps_its_real_age_and_never_decides_a_delete() {
             .any(|f| f.key == files[3].key)
     );
     known.learn_short(&second, &cfg, &nothing_decided(), at(T0 + 2_000), None);
-    known.note_output(file(1, 4, 4, T0 + 4_000), &cfg, at(T0 + 4_000));
+    known.note_output(
+        file(1, 4, 4, T0 + 4_000),
+        &cfg,
+        &MaintainState::default(),
+        at(T0 + 4_000),
+    );
     let third = pass(&known, &browse, 4);
     assert!(third.made_at == at(T0 + 1_000));
     known.learn_short(&third, &cfg, &nothing_decided(), at(T0 + 4_000), None);
     // Each hop was under 5 s after the last, but the listing is 6 s old: a real one, which shows
     // the deletion.
-    known.note_output(file(1, 5, 5, T0 + 7_000), &cfg, at(T0 + 7_000));
+    known.note_output(
+        file(1, 5, 5, T0 + 7_000),
+        &cfg,
+        &MaintainState::default(),
+        at(T0 + 7_000),
+    );
     let fourth = pass(&known, &browse, 7);
     assert!(fourth.made_at == at(T0 + 7_000), "a real listing");
     assert!(
@@ -450,7 +460,12 @@ fn a_carried_listing_keeps_its_real_age_and_never_decides_a_delete() {
     );
     // A pass that may delete is never carried.
     known.learn_short(&fourth, &cfg, &nothing_decided(), at(T0 + 7_000), None);
-    known.note_output(file(1, 6, 6, T0 + 8_000), &cfg, at(T0 + 8_000));
+    known.note_output(
+        file(1, 6, 6, T0 + 8_000),
+        &cfg,
+        &MaintainState::default(),
+        at(T0 + 8_000),
+    );
     let deleting = Plan {
         retention: true,
         ..browse
@@ -667,7 +682,12 @@ fn a_pass_that_asked_for_nothing_stops_standing_on_the_listing_before_it() {
     let first = pass(&known, 1);
     known.learn_short(&first, &cfg, &nothing_decided(), at(T0 + 1_000), None);
     block_on(store.delete(&[files[3].key])).unwrap();
-    known.note_output(file(1, 3, 3, T0 + 2_000), &cfg, at(T0 + 2_000));
+    known.note_output(
+        file(1, 3, 3, T0 + 2_000),
+        &cfg,
+        &MaintainState::default(),
+        at(T0 + 2_000),
+    );
     assert!(pass(&known, 2).made_at == at(T0 + 1_000), "carried");
     known.settle();
     let after = pass(&known, 2);
@@ -714,7 +734,12 @@ fn a_carried_listing_stands_in_only_for_the_pages_it_listed() {
         Some(txid(1)),
     );
     // Our own job's output; the next pass also plans level 2, which the carried listing never read.
-    known.note_output(file(1, 2, 2, T0 + 1_500), &cfg, at(T0 + 1_500));
+    known.note_output(
+        file(1, 2, 2, T0 + 1_500),
+        &cfg,
+        &MaintainState::default(),
+        at(T0 + 1_500),
+    );
     let second = pass(&known, vec![level(1), level(2)], 2, 1);
     assert!(
         second.made_at == at(T0 + 1_000),
@@ -738,7 +763,12 @@ fn a_carried_listing_stands_in_only_for_the_pages_it_listed() {
         Some(txid(1)),
     );
     put(&store, &file(0, 2, 2, T0 + 2_500));
-    known.note_output(file(1, 3, 3, T0 + 2_500), &cfg, at(T0 + 2_500));
+    known.note_output(
+        file(1, 3, 3, T0 + 2_500),
+        &cfg,
+        &MaintainState::default(),
+        at(T0 + 2_500),
+    );
     let third = pass(&known, vec![level(1)], 3, 2);
     assert!(
         third.made_at == at(T0 + 1_000),
@@ -854,11 +884,21 @@ fn a_carried_listing_gains_every_output_confirmed_since_it_was_made() {
     let first = pass(&known, vec![level(1), level(2)], 1_000);
     known.learn_short(&first, &cfg, &nothing_decided(), at(T0 + 1_000), None);
     // Two level-1 outputs, with the pass that planned the second between them.
-    known.note_output(file(1, 2, 9, T0 + 1_100), &cfg, at(T0 + 1_100));
+    known.note_output(
+        file(1, 2, 9, T0 + 1_100),
+        &cfg,
+        &MaintainState::default(),
+        at(T0 + 1_100),
+    );
     let second = pass(&known, vec![level(1), level(2)], 1_200);
     assert!(second.made_at == at(T0 + 1_000), "carried");
     known.learn_short(&second, &cfg, &nothing_decided(), at(T0 + 1_200), None);
-    known.note_output(file(1, 10, 10, T0 + 1_300), &cfg, at(T0 + 1_300));
+    known.note_output(
+        file(1, 10, 10, T0 + 1_300),
+        &cfg,
+        &MaintainState::default(),
+        at(T0 + 1_300),
+    );
     let third = pass(&known, vec![level(2)], 1_400);
     assert!(third.made_at == at(T0 + 1_000), "carried");
     let planned: Vec<FileKey> = third
@@ -896,7 +936,12 @@ fn an_output_that_replaces_a_listed_object_ends_the_carried_listing() {
     let first = pass(&known, 1_000);
     known.learn_short(&first, &cfg, &nothing_decided(), at(T0 + 1_000), None);
     // The same key as a listed file, with another created-at time.
-    known.note_output(file(1, 2, 2, T0 + 1_500), &cfg, at(T0 + 1_500));
+    known.note_output(
+        file(1, 2, 2, T0 + 1_500),
+        &cfg,
+        &MaintainState::default(),
+        at(T0 + 1_500),
+    );
     assert!(
         pass(&known, 2_000).made_at == at(T0 + 2_000),
         "a real listing"

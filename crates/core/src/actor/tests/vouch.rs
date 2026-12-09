@@ -1304,6 +1304,49 @@ fn the_identity_check_restores_the_replica_a_slice_a_tick() {
     assert_eq!(super::restored(&rig), 3);
 }
 
+/// The WAL lost its frames and was written again under the same salts, by transactions that
+/// left the database as the replica's newest file (5) does: the frame where 5 ended now holds
+/// another page. A boot with a new meta directory finds the WAL does not vouch for 5, the
+/// identity check restores the replica over several ticks and finds the same database, and the
+/// verdict rests on that one read of 5 (`LastPageMismatch`). That read is doubted once
+/// (`StagedLost`); the next boot runs the check again and, reading the same answer, snapshots. The doubt outlives the check's ticks: a boot that forgot it there would doubt the
+/// same read again every time and never start.
+#[test]
+fn a_doubted_read_outlives_a_sliced_identity_check() {
+    let mut rig = three();
+    let frame = 24 + PS.bytes();
+    let frames = u32::try_from((rig.wal.file_bytes().len() - 32) / frame).unwrap();
+    rig.db.write_page(pg(1), &vec![3; PS.bytes()]);
+    rig.wal.lose_frames_from(0);
+    for n in (0..frames).rev() {
+        let fill: u8 = if n % 2 == 0 { 2 } else { 3 };
+        rig.wal
+            .append_tx(&[(pg(fill.into()), vec![fill; PS.bytes()])], nz(3));
+    }
+    rig.staging = Counting::default();
+    let mut actor = slicing_actor();
+    let seen = rig.follow(&mut actor, T0 + 2, 2_000);
+    let doubts = seen
+        .iter()
+        .filter(|tick| {
+            matches!(
+                event(tick),
+                Some(Event::Retrying {
+                    fault: Fault::StagedLost,
+                    ..
+                })
+            )
+        })
+        .count();
+    let boot = seen.iter().find_map(booted);
+    assert_eq!(
+        (boot, doubts),
+        (Some(Some(SnapshotCause::LastPageMismatch)), 1),
+        "{:?}",
+        seen.iter().take(40).collect::<Vec<_>>()
+    );
+}
+
 /// Another writer's file lands while the check restores the replica: this engine writes nothing
 /// there before it boots, so the newest transaction moving under the check is a second writer,
 /// and the boot stops as it would for any file nothing vouches for.

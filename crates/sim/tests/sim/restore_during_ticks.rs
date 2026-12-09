@@ -90,6 +90,40 @@ fn no_restore_is_polled_unless_the_run_draws_one() {
 /// made at its start stopped at 7.
 #[test]
 fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
+    let reach = backwards_stamps_across_a_crash(ScriptedRestore {
+        after_txid: 11,
+        wait_ticks: 10,
+        as_of_txid: 7,
+        plus_millis: 1,
+        polls: 1,
+    });
+    assert_eq!(reach.get("restore.during.scripted"), 1);
+    assert_eq!(reach.get("restore.during.backwards_stamps"), 1, "{reach:?}");
+}
+
+/// The same geometry with the instant exactly at transaction 8's stamp. `AsOf` admits only files
+/// created strictly before the instant, so 8 is no more eligible than a file stamped later: the
+/// restore made at the start stops at 7, and once retention deletes level 0, the level-1 file
+/// that ends at 11, stamped before the instant, takes this one to 11. The snapshot that ends at 11
+/// is stamped at the instant too, so it is not eligible and explains nothing as a late file. The
+/// judge must count a stamp equal to the instant as past it, as the planner does (fresh simulator
+/// seed 0x4bed55cf546ca20d failed on it, docs/decisions/D476.md).
+#[test]
+fn backwards_stamps_count_a_file_stamped_at_the_instant_as_past_it() {
+    let reach = backwards_stamps_across_a_crash(ScriptedRestore {
+        after_txid: 11,
+        wait_ticks: 10,
+        as_of_txid: 8,
+        plus_millis: 0,
+        polls: 1,
+    });
+    assert_eq!(reach.get("restore.during.scripted"), 1);
+    assert_eq!(reach.get("restore.during.backwards_stamps"), 1, "{reach:?}");
+}
+
+/// Five bursts three seconds apart, transaction 8 uploaded before a process crash, a net step back
+/// of about fifteen seconds and two more bursts, with `restore` placed in it.
+fn backwards_stamps_across_a_crash(restore: ScriptedRestore) -> Reach {
     let burst = |ops: &mut Vec<Op>| {
         ops.extend([
             Op::Commit {
@@ -137,26 +171,13 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
     }
     let opts = Opts {
         ladder: Some(ladder()),
-        restore_script: Some(ScriptedRestore {
-            after_txid: 11,
-            wait_ticks: 10,
-            as_of_txid: 7,
-            plus_millis: 1,
-            polls: 1,
-        }),
+        restore_script: Some(restore),
         ..Opts::default()
     };
-    let report = match run_ops(Seed::new(1), &ops, &opts) {
-        Ok(report) => report,
+    match run_ops(Seed::new(1), &ops, &opts) {
+        Ok(report) => report.reach,
         Err(failure) => panic!("{failure}"),
-    };
-    assert_eq!(report.reach.get("restore.during.scripted"), 1);
-    assert_eq!(
-        report.reach.get("restore.during.backwards_stamps"),
-        1,
-        "{:?}",
-        report.reach
-    );
+    }
 }
 
 /// The clock steps back, so transaction 10 is stamped after the target instant and 11 and 12

@@ -268,3 +268,88 @@ fn a_hang_that_failed_too_few_uploads_for_a_stall_owes_no_report() {
         1
     );
 }
+
+/// A store without conditional writes under a rate of failing requests (shrunk from fresh seed
+/// 0x4b022896ee6a1370): the permanent tail's process makes its first create-only put in an
+/// attempt in which no fault fires, and the store refuses it, as such a store refuses each
+/// process's first. The engine reports the cause and puts again as a replace on the next tick
+/// (UP-18, docs/decisions/D394.md). The judge of clean attempts took the refusal for an attempt
+/// that published nothing (docs/decisions/D450.md).
+#[test]
+fn a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock() {
+    use lsr_core::{StoreError, StoreOp};
+    use lsr_sim::generate::{Hold, MetaOp};
+    use lsr_sim::{FaultShape, Target};
+    use std::io::ErrorKind;
+    let ops = [
+        Op::CommitInTick { pages: 2 },
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 186,
+        },
+        Op::Hold {
+            hold: Hold::StoreDownAll,
+            ticks: 126,
+        },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Hold {
+            hold: Hold::CredentialsRevoked,
+            ticks: 170,
+        },
+        Op::Hold {
+            hold: Hold::SlowStaging(875),
+            ticks: 8,
+        },
+        Op::Hold {
+            hold: Hold::SlowStaging(875),
+            ticks: 9,
+        },
+        Op::Hold {
+            hold: Hold::Hang(StoreOp::Delete),
+            ticks: 20,
+        },
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 92,
+        },
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 29,
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::List,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::List,
+                kind: ErrorKind::Other,
+            }),
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        lying_wal_sync: true,
+        overlap: true,
+        staging_fs: true,
+        kill_after_fault: true,
+        no_create_only: true,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        slice_bytes: std::num::NonZeroU64::new(1024),
+        remote_parts: Parts::new(256, 3),
+        ladder: Some(
+            Ladder::new(vec![2111, 8444, 25332], 101328, 162896, None, 3344)
+                .expect("a drawn ladder"),
+        ),
+        permanent: vec![Condition::RequestsFail(84)],
+        restore_polls: 1,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4b02_2896_ee6a_1370), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(
+        report
+            .reach
+            .get("liveness.clean_attempt_create_only_refused"),
+        1
+    );
+}

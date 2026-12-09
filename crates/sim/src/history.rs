@@ -204,6 +204,17 @@ impl History {
         self.judge.excuse_regression();
     }
 
+    /// A late put the run let land took the replica back to `to`: the next `Latest` may go
+    /// there and nowhere else.
+    pub fn excuse_regression_to(&mut self, to: Digest) {
+        self.judge.excuse_regression_to(to);
+    }
+
+    /// The engine wrote or booted: an excuse of [`Self::excuse_regression_to`] lapses.
+    pub fn withdraw_excuse_to(&mut self) {
+        self.judge.withdraw_excuse_to();
+    }
+
     /// Whether this step judges at random.
     pub fn draw(&self) -> bool {
         self.rng.below(ONE_IN) == 0

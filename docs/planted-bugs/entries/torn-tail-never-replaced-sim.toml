@@ -1,0 +1,11 @@
+# The boot refuses every level-0 tail it judges torn, as if a level 1 to 9 file held it, so a short
+# newest file is never sent again from its staged copy. Proves the drain judge's excuse for a short
+# newest file a higher file holds (docs/decisions/D477.md) still catches an engine that never repairs.
+name = "torn-tail-never-replaced-sim"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "remote_corrupt::a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain",
+]
+unaided_miss = "Needs a store fault that leaves the replica's newest level-0 file short while its staged copy stands, then a drain asked again; the swarm's random faults rarely line that up within a fixed budget."

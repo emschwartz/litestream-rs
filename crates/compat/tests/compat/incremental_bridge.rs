@@ -265,7 +265,7 @@ fn go_compacts_an_incremental_bridge_and_its_cap() {
 /// The dead process's put of `T + 1` (pages 3 and 4 as they were at its commit) lands beside
 /// the bridge. Every restore, Go's and Rust's, takes the bridge and gives its database. Go's
 /// level-0 compaction seeks from `T + 1` and meets the stale file, then the bridge starting at
-/// the same id: it refuses the set by name (`compactor.go:152-154` at the pinned commit) and
+/// the same id: it refuses the set by name (`compactor.go:183-185` at the pinned commit) and
 /// writes nothing, so it never merges the stale pages; the restores stay right.
 #[test]
 #[ignore = "runs the pinned Go binaries; just compat"]

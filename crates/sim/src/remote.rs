@@ -607,6 +607,13 @@ fn replica_key(object: &str) -> Option<FileKey> {
     Some(FileKey::new(level, range))
 }
 
+/// The replica key a request's URL path names, if it names one (a path-style URL puts the
+/// bucket first).
+pub(crate) fn key_of_path(path: &str) -> Option<FileKey> {
+    let (_, rest) = path.split_once(PREFIX)?;
+    replica_key(&format!("{PREFIX}{rest}"))
+}
+
 fn object_key(key: &FileKey) -> String {
     format!("{PREFIX}/{:04x}/{}", key.level().get(), key.file_name())
 }

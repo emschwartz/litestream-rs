@@ -145,6 +145,9 @@ struct Entry {
 
 #[derive(Debug)]
 struct FaultState {
+    // Each call a scheduled fault failed or changed, by its operation and the key it was for:
+    // what tells which task's request failed.
+    failed: Vec<(StoreOp, Option<FileKey>)>,
     lists: u32,
     reads: u32,
     uploads: u32,
@@ -192,7 +195,16 @@ impl FaultState {
     }
 
     /// Counts the call and returns the first scheduled fault it triggers.
-    fn decide(&mut self, call: Call) -> Verdict {
+    fn decide(&mut self, call: Call, key: Option<FileKey>) -> Verdict {
+        let op = call.op();
+        let verdict = self.decide_op(call);
+        if !matches!(verdict, Verdict::Pass) {
+            self.failed.push((op, key));
+        }
+        verdict
+    }
+
+    fn decide_op(&mut self, call: Call) -> Verdict {
         let op = call.op();
         let seen = {
             let slot = self.count(op);
@@ -359,6 +371,13 @@ impl FaultHandle {
             .map_or(0, |entry| entry.hits)
     }
 
+    /// Each call a scheduled fault failed or changed, oldest first: its operation and the key it
+    /// was for (none for a listing).
+    #[must_use]
+    pub fn failed(&self) -> Vec<(StoreOp, Option<FileKey>)> {
+        lock(&self.state).failed.clone()
+    }
+
     /// Every scheduled fault that failed or changed at least one call, with
     /// how many it did.
     #[must_use]
@@ -498,6 +517,7 @@ impl<S> Faults<S> {
             })
             .collect();
         let state = FaultState {
+            failed: Vec::new(),
             lists: 0,
             reads: 0,
             uploads: 0,
@@ -565,8 +585,8 @@ impl<S> Faults<S> {
         }
     }
 
-    fn verdict(&self, call: Call) -> Verdict {
-        lock(&self.state).decide(call)
+    fn verdict(&self, call: Call, key: Option<FileKey>) -> Verdict {
+        lock(&self.state).decide(call, key)
     }
 
     /// The error a scheduled [`FaultShape::Scratch`] gives the sweep, if one stands.
@@ -614,7 +634,7 @@ struct FaultsOpened {
 impl Opened for FaultsOpened {
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
-            let verdict = lock(&self.state).decide(Call::Read);
+            let verdict = lock(&self.state).decide(Call::Read, Some(self.key));
             if let Verdict::Fail(err) = &verdict {
                 return Err(err.clone());
             }
@@ -649,7 +669,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> Result<Listing, StoreError> {
-        if let Verdict::Fail(err) = self.verdict(Call::List) {
+        if let Verdict::Fail(err) = self.verdict(Call::List, None) {
             return Err(err);
         }
         let listing = self.inner.list(level, after, limit).await?;
@@ -657,7 +677,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        let verdict = self.verdict(Call::Read);
+        let verdict = self.verdict(Call::Read, Some(*key));
         if let Verdict::Fail(err) = &verdict {
             return Err(err.clone());
         }
@@ -685,7 +705,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
     }
 
     async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
-        if let Verdict::Fail(err) = self.verdict(Call::Read) {
+        if let Verdict::Fail(err) = self.verdict(Call::Read, Some(file.key)) {
             return Err(err);
         }
         self.inner.created_at(file).await
@@ -696,7 +716,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        let verdict = self.verdict(Call::Read);
+        let verdict = self.verdict(Call::Read, Some(file.key));
         if let Verdict::Fail(err) = &verdict {
             return Err(err.clone());
         }
@@ -716,7 +736,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         mode: WriteMode,
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
-        if let Verdict::Fail(err) = self.verdict(Call::Begin) {
+        if let Verdict::Fail(err) = self.verdict(Call::Begin, Some(*key)) {
             return Err(err);
         }
         let inner = self
@@ -737,7 +757,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
     /// damage the store keeps: the engine tried to remove it and could not,
     /// whether this layer failed the delete or the store under it did.
     async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
-        if let Verdict::Fail(err) = self.verdict(Call::Delete) {
+        if let Verdict::Fail(err) = self.verdict(Call::Delete, keys.first().copied()) {
             let mut state = lock(&self.state);
             let kept: Vec<FileKey> = keys
                 .iter()
@@ -919,7 +939,7 @@ impl<U: Upload> FaultsUpload<U> {
         chunk: &[u8],
         again: Option<&dyn Reread>,
     ) -> Result<(), StoreError> {
-        if let Verdict::Fail(err) = lock(&self.state).decide(Call::Write) {
+        if let Verdict::Fail(err) = lock(&self.state).decide(Call::Write, Some(self.key)) {
             return Err(err);
         }
         write_of(&mut self.inner, chunk, again).await?;
@@ -930,7 +950,7 @@ impl<U: Upload> FaultsUpload<U> {
     }
 
     async fn commit_inner(self) -> Result<FileInfo, StoreError> {
-        let verdict = lock(&self.state).decide(Call::Commit);
+        let verdict = lock(&self.state).decide(Call::Commit, Some(self.key));
         if matches!(
             verdict,
             Verdict::AfterPublish(_) | Verdict::SizeMismatch | Verdict::Checksum | Verdict::Corrupt
@@ -1206,10 +1226,9 @@ pub struct RecorderCounts {
     /// commit that landed and answered with an error), and sending it again is how it finds out.
     pub refused_held_bytes: u64,
     /// Commits the store refused as `CreateOnlyUnsupported`: a store without conditional writes
-    /// answers each process's first create-only upload so (`docs/decisions.md` D79).
+    /// answers each process's first create-only upload so (`docs/decisions.md` D79). Each one
+    /// is a [`CreateOnlyRefusal`] too, at this count's value before it.
     pub create_only_refused: u64,
-    /// The bytes of those uploads, all sent before the store answered.
-    pub create_only_refused_bytes: u64,
     /// Second reads (a store reading back, through the source the engine gave it, bytes it
     /// was handed and let go of) that gave the bytes the engine first handed over.
     pub rereads_given: u64,
@@ -1259,10 +1278,15 @@ pub struct InputsAt {
     /// The pages a merge of those inputs holds, digested as a send's pages are
     /// ([`merge_digest`]); `None` when an input does not decode whole or there is none.
     pub merged: Option<u64>,
+    /// The pages of each merge of a chain of those inputs that covers the key's range, each
+    /// file starting where the one before it ended, digested the same way. The engine merges
+    /// such a chain only (`lsr_core::CompactionInputs`): where another writer's files overlap
+    /// the engine's, the merge of every input is not what it sends (`docs/decisions/D448.md`).
+    pub chains: Vec<u64>,
 }
 
 impl InputsAt {
-    fn of(at: usize, inputs: &BTreeMap<FileKey, Vec<u8>>) -> Self {
+    pub(crate) fn of(at: usize, key: &FileKey, inputs: &BTreeMap<FileKey, Vec<u8>>) -> Self {
         Self {
             at,
             inputs: inputs
@@ -1270,8 +1294,50 @@ impl InputsAt {
                 .map(|(key, bytes)| (*key, content_digest(bytes)))
                 .collect(),
             merged: merge_digest(inputs),
+            chains: chain_digests(key.range(), inputs),
         }
     }
+
+    /// Whether `pages` are a merge of these inputs: of all of them, or of a chain of them that
+    /// covers the key's range.
+    #[must_use]
+    pub fn merges_to(&self, pages: u64) -> bool {
+        self.merged == Some(pages) || self.chains.contains(&pages)
+    }
+}
+
+/// The most chains [`chain_digests`] merges: a bound on the work, far past what the
+/// simulator's overlapping files make.
+const MAX_CHAINS: usize = 64;
+
+/// The pages of each chain of `inputs` that covers `range`, each file starting at the
+/// transaction after the one before it ends, merged as [`merge_digest`] merges. At most
+/// [`MAX_CHAINS`] chains.
+fn chain_digests(range: TxidRange, inputs: &BTreeMap<FileKey, Vec<u8>>) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut stack: Vec<Vec<&FileKey>> = vec![Vec::new()];
+    while let Some(chain) = stack.pop() {
+        if out.len() >= MAX_CHAINS {
+            break;
+        }
+        let next = match chain.last() {
+            None => Some(range.min()),
+            Some(last) if last.range().max() == range.max() => {
+                let files = chain.iter().filter_map(|key| inputs.get(*key));
+                out.extend(merge_of(files));
+                continue;
+            }
+            Some(last) => last.range().max().next(),
+        };
+        for key in inputs.keys() {
+            if Some(key.range().min()) == next && key.range().max() <= range.max() {
+                let mut longer = chain.clone();
+                longer.push(key);
+                stack.push(longer);
+            }
+        }
+    }
+    out
 }
 
 /// A key at level 1 or above sent again with other pages after a put of it was answered with a
@@ -1286,6 +1352,8 @@ pub struct SentAgain {
     pub again: InputsAt,
     /// The pages the send with other pages held, digested as [`InputsAt::merged`] is.
     pub pages: u64,
+    /// The pages the send in doubt held, digested the same way.
+    pub first_pages: u64,
 }
 
 /// How many requests the bucket under a store holds to land late now. Read beneath the store.
@@ -1339,11 +1407,20 @@ struct TapState {
     // what is kept is bounded by the level-0 keys the bucket holds, each under every content it took.
     bodies: BTreeMap<(FileKey, u64), Arc<Vec<u8>>>,
     counts: RecorderCounts,
+    /// Every create-only commit the store refused as `CreateOnlyUnsupported`, in order.
+    create_only_refusals: Vec<CreateOnlyRefusal>,
     /// The key of each upload that has begun and neither committed, aborted nor been dropped, and
     /// the bytes written to it, by the id its [`Open`] holds.
     open: BTreeMap<u64, (FileKey, u64)>,
     /// The id the next upload's [`Open`] takes.
     next_open: u64,
+    /// The ids of the uploads the code under test aborted.
+    aborted: BTreeSet<u64>,
+    /// The ids of the open uploads begun create-only.
+    create_only_open: BTreeSet<u64>,
+    /// The ids of the uploads whose whole size went into `committed_bytes` or
+    /// `refused_held_bytes` when they ended.
+    counted_whole: BTreeSet<u64>,
     clock: Option<(Arc<FakeClock>, HighWater)>,
     landed: Option<Landed>,
     late: Option<Late>,
@@ -1351,6 +1428,9 @@ struct TapState {
     rejected: Vec<FileKey>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
     listed: Listed,
+    // The keys read or opened since [`RecorderLog::take_read_keys`] last took them: a merge's
+    // inputs among them.
+    read_keys: BTreeSet<FileKey>,
     // Deletes of one key with no successful answer.
     unanswered: Vec<FileKey>,
     // When each upload began whose commit failed and whose request the bucket holds to land late,
@@ -1516,6 +1596,12 @@ impl RecorderLog {
         lock(&self.state).events.clone()
     }
 
+    /// The keys read or opened since this was last called.
+    #[must_use]
+    pub fn take_read_keys(&self) -> BTreeSet<FileKey> {
+        std::mem::take(&mut lock(&self.state).read_keys)
+    }
+
     /// What listings answered since this was last called.
     #[must_use]
     pub fn take_listed(&self) -> Listed {
@@ -1580,14 +1666,33 @@ impl RecorderLog {
         lock(&self.state).open.contains_key(&id)
     }
 
-    /// The bytes written to uploads still open: begun, and neither committed, aborted nor
-    /// dropped. Part of `written_bytes` less `committed_bytes` that is not yet wasted.
+    /// Whether the upload `id` ended with its whole size counted as committed or as refused for
+    /// a key the recorder holds: bytes written before a count was taken are in it too.
     #[must_use]
-    pub fn open_bytes(&self) -> u64 {
+    pub fn counted_whole(&self, id: u64) -> bool {
+        lock(&self.state).counted_whole.contains(&id)
+    }
+
+    /// Whether the code under test aborted the upload `id`.
+    #[must_use]
+    pub fn aborted(&self, id: u64) -> bool {
+        lock(&self.state).aborted.contains(&id)
+    }
+
+    /// The bytes written so far to each upload still open, by its id.
+    #[must_use]
+    pub fn open_written(&self) -> BTreeMap<u64, u64> {
         lock(&self.state)
             .open
-            .values()
-            .fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
+            .iter()
+            .map(|(id, (_, bytes))| (*id, *bytes))
+            .collect()
+    }
+
+    /// Every create-only commit the store refused as `CreateOnlyUnsupported`, oldest first.
+    #[must_use]
+    pub fn create_only_refusals(&self) -> Vec<CreateOnlyRefusal> {
+        lock(&self.state).create_only_refusals.clone()
     }
 
     /// Whether an upload of a snapshot (level 9) is open.
@@ -1751,13 +1856,19 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        self.log.with(|s| bump(&mut s.counts.reads));
+        self.log.with(|s| {
+            bump(&mut s.counts.reads);
+            s.read_keys.insert(*key);
+        });
         let out = self.inner.read(key, offset, len).await;
         self.log.read_answered(out.as_ref());
         out
     }
 
     async fn open(&self, key: &FileKey) -> Result<Option<Box<dyn Opened>>, StoreError> {
+        self.log.with(|s| {
+            s.read_keys.insert(*key);
+        });
         let held = self.inner.open(key).await?.map(|inner| {
             let held: Box<dyn Opened> = Box::new(RecorderOpened {
                 inner,
@@ -1777,7 +1888,10 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        self.log.with(|s| bump(&mut s.counts.reads));
+        self.log.with(|s| {
+            bump(&mut s.counts.reads);
+            s.read_keys.insert(file.key);
+        });
         let out = self.inner.read_with_created_at(file, len).await;
         self.log.read_answered(out.as_ref().map(|(bytes, _)| bytes));
         out
@@ -1791,7 +1905,16 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
         let mut begun = Timestamp::from_unix_millis(0);
+        let mut begun_inputs = None;
         self.log.with(|s| {
+            // A merge reads its inputs after it begins, over as many ticks as it slices: the
+            // send in doubt is judged against the inputs as they stood then (`docs/decisions/D448.md`).
+            if key.level() != Level::ZERO {
+                begun_inputs = s
+                    .inputs
+                    .as_ref()
+                    .map(|inputs| (s.events.len(), inputs(key)));
+            }
             bump(&mut s.counts.begins);
             begun = s.times().0;
             if key.level() == Level::ZERO {
@@ -1812,10 +1935,11 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             head: Vec::new(),
             body: Vec::new(),
             begun_seq: self.log.next_seq(),
+            begun_inputs,
             wrote: 0,
             digest: DIGEST_SEED,
             first: Arc::default(),
-            open: Open::new(&self.log, *key),
+            open: Open::new(&self.log, *key, mode),
             log: self.log.clone(),
         })
     }
@@ -1860,6 +1984,23 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 }
 
+/// A create-only commit the store refused as `CreateOnlyUnsupported` (`docs/decisions.md` D79).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateOnlyRefusal {
+    /// The id the upload held among open ones ([`Recorder::open_written`]).
+    pub open: u64,
+    /// Where the upload began among begun uploads and boot sweeps.
+    pub begun_seq: u64,
+    /// The newest such place when the store answered: an upload whose `begun_seq` is at most
+    /// this began before the answer, so no engine could know of it then.
+    pub answered_seq: u64,
+    /// The bytes sent to the upload, all of them before the store answered.
+    pub bytes: u64,
+    /// The bytes sent by then to each other upload still open and begun create-only, by its
+    /// id: what an engine sent to them before it could know of this refusal.
+    pub open_then: BTreeMap<u64, u64>,
+}
+
 /// An upload through [`Recorder`].
 #[derive(Debug)]
 pub struct TapUpload<S: ObjectStore> {
@@ -1874,6 +2015,8 @@ pub struct TapUpload<S: ObjectStore> {
     body: Vec<u8>,
     /// Where the upload began among begun uploads and boot sweeps (`TapState::seq`).
     begun_seq: u64,
+    /// For a key above level 0, the recorder's length and the merge's inputs when it began.
+    begun_inputs: Option<(usize, BTreeMap<FileKey, Vec<u8>>)>,
     wrote: u64,
     digest: u64,
     /// The bytes handed over with a source to read them back from: the first read, which
@@ -1885,7 +2028,7 @@ pub struct TapUpload<S: ObjectStore> {
     open: Open,
 }
 
-/// An upload's place among the recorder's open uploads ([`RecorderLog::open_bytes`]), left
+/// An upload's place among the recorder's open uploads ([`Recorder::open_written`]), left
 /// when it is dropped: by its commit or abort, or with the upload when the engine lets it go.
 #[derive(Debug)]
 struct Open {
@@ -1894,12 +2037,15 @@ struct Open {
 }
 
 impl Open {
-    fn new(log: &RecorderLog, key: FileKey) -> Self {
+    fn new(log: &RecorderLog, key: FileKey, mode: WriteMode) -> Self {
         let mut id = 0;
         log.with(|s| {
             id = s.next_open;
             s.next_open = s.next_open.saturating_add(1);
             s.open.insert(id, (key, 0));
+            if mode == WriteMode::New {
+                s.create_only_open.insert(id);
+            }
         });
         Self {
             id,
@@ -1913,6 +2059,7 @@ impl Drop for Open {
         let id = self.id;
         self.log.with(|s| {
             s.open.remove(&id);
+            s.create_only_open.remove(&id);
         });
     }
 }
@@ -2009,9 +2156,14 @@ fn pages_digest(bytes: &[u8]) -> Option<u64> {
 /// holds it (inputs in key order, oldest first), the newest input's commit as the size, and no
 /// page past it. `None` with no input or one that does not decode whole.
 fn merge_digest(inputs: &BTreeMap<FileKey, Vec<u8>>) -> Option<u64> {
+    merge_of(inputs.values())
+}
+
+/// [`merge_digest`] of `files`, oldest first: each page from the last file holding it.
+fn merge_of<'a>(files: impl IntoIterator<Item = &'a Vec<u8>>) -> Option<u64> {
     let mut pages: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut commit = None;
-    for bytes in inputs.values() {
+    for bytes in files {
         let mut decoder = lsr_ltx::Decoder::new();
         let mut rest = bytes.as_slice();
         while !rest.is_empty() {
@@ -2079,6 +2231,10 @@ impl<S: ObjectStore> Upload for TapUpload<S> {
     }
 
     async fn abort(self) -> Result<(), StoreError> {
+        let id = self.open.id;
+        self.log.with(|s| {
+            s.aborted.insert(id);
+        });
         self.inner.abort().await
     }
 }
@@ -2132,6 +2288,7 @@ impl<S: ObjectStore> TapUpload<S> {
             head,
             body,
             begun_seq,
+            begun_inputs,
             wrote,
             digest,
             first,
@@ -2141,6 +2298,7 @@ impl<S: ObjectStore> TapUpload<S> {
         let header = parse_header(&head);
         let pages = pages_digest(&body);
         let kept = (key.level() == Level::ZERO).then(|| Arc::new(body));
+        let open_id = open.id;
         drop((first, open));
         let late_before = lock(&log.state).late.as_ref().map(|late| late());
         let outcome = inner.commit().await;
@@ -2161,7 +2319,7 @@ impl<S: ObjectStore> TapUpload<S> {
             // at each send say whether another hand changed them between.
             let inputs_now = |s: &TapState| {
                 let inputs = s.inputs.as_ref().map(|inputs| inputs(&key));
-                InputsAt::of(s.events.len(), &inputs.unwrap_or_default())
+                InputsAt::of(s.events.len(), &key, &inputs.unwrap_or_default())
             };
             let merged = key.level() != Level::ZERO;
             // What the bucket says of a failed put, when there is one to ask.
@@ -2187,11 +2345,13 @@ impl<S: ObjectStore> TapUpload<S> {
                     s.sent_other_pages.push(key);
                     if merged && let Some(first) = s.doubted_inputs.get(&key).cloned() {
                         let again = inputs_now(s);
+                        let first_pages = s.doubted_pages.get(&key).copied().unwrap_or_default();
                         s.sent_again.push(SentAgain {
                             key,
                             first,
                             again,
                             pages,
+                            first_pages,
                         });
                     }
                 }
@@ -2199,7 +2359,10 @@ impl<S: ObjectStore> TapUpload<S> {
                     && may_land(err, beneath)
                 {
                     if merged && !s.doubted_pages.contains_key(&key) {
-                        let first = inputs_now(s);
+                        let first = begun_inputs.as_ref().map_or_else(
+                            || inputs_now(s),
+                            |(at, inputs)| InputsAt::of(*at, &key, inputs),
+                        );
                         s.doubted_inputs.insert(key, first);
                     }
                     s.doubted_pages.entry(key).or_insert(pages);
@@ -2234,15 +2397,29 @@ impl<S: ObjectStore> TapUpload<S> {
             };
             if matches!(outcome, Err(StoreError::AlreadyExists { .. })) && held(s) {
                 s.counts.refused_held_bytes = s.counts.refused_held_bytes.saturating_add(wrote);
+                s.counted_whole.insert(open_id);
             }
             if matches!(outcome, Err(StoreError::CreateOnlyUnsupported { .. })) {
                 s.counts.create_only_refused = s.counts.create_only_refused.saturating_add(1);
-                s.counts.create_only_refused_bytes =
-                    s.counts.create_only_refused_bytes.saturating_add(wrote);
+                let answered_seq = s.seq;
+                let open_then = s
+                    .open
+                    .iter()
+                    .filter(|(id, _)| s.create_only_open.contains(id))
+                    .map(|(id, (_, sent))| (*id, *sent))
+                    .collect();
+                s.create_only_refusals.push(CreateOnlyRefusal {
+                    open: open_id,
+                    begun_seq,
+                    answered_seq,
+                    bytes: wrote,
+                    open_then,
+                });
             }
             if landed {
                 s.landed_body(key, digest, || kept);
                 s.counts.committed_bytes = s.counts.committed_bytes.saturating_add(wrote);
+                s.counted_whole.insert(open_id);
                 let (at, high) = s.times();
                 s.events.push(RecorderEvent::Put {
                     key,

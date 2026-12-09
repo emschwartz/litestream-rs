@@ -1,0 +1,11 @@
+# The simulator's forcing window forgets an edit of staging at an upload that reaches the newest
+# staged file, though the upload took the replica past it: a put that lands after its file was
+# deleted from staging. The snapshot the next boot takes above the replica is then called needless.
+name = "upload-forgets-a-replica-past-staging"
+fix = "plant"
+package = "lsr-sim"
+tests = [
+    "an_upload_past_the_newest_staged_file_keeps_the_staging_edit",
+    "a_late_put_of_a_file_gone_from_staging_forces_the_boot_snapshot",
+]
+unaided_miss = "The plant sits in the simulator's own forcing window and needs a put held on its way while its file is deleted from staging, then landed before the next boot; a fresh nightly-mix campaign drew it once, too rarely for a seed budget."

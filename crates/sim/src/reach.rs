@@ -197,8 +197,24 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the healthy tail's process sent an upload a store without conditional writes refused: needs that store and a tail process that had not uploaded before (docs/decisions/D440.md); the scenario `create_only::the_first_refused_upload_of_the_tail_process_is_no_waste` holds it",
     ),
     (
+        "tail.create_only_in_flight_abort_excused",
+        "an upload of the tail's process in flight when the store answered its first create-only refusal, aborted to begin again as a replace: needs that store and two uploads in flight at its first answer (docs/decisions/D472.md, docs/decisions/D479.md); no fixed scenario holds it: the shortened history that reached it before the engine aborted such uploads (`create_only::an_upload_in_flight_at_the_first_refusal_sends_nothing_the_store_refuses`) now meets its refusal before the tail, and the swarm draws the overlap about once in several thousand fresh seeds",
+    ),
+    (
+        "staged.moved_up_over_tick_bound",
+        "a boot moved a local course's files up to level 0 and their bytes passed what one sync may stage in a tick: needs an outage across a restart with more staged than that (docs/decisions/D451.md); the scenario `faults::a_long_course_moves_up_in_one_boot` holds it",
+    ),
+    (
+        "liveness.clean_attempt_create_only_refused",
+        "an attempt with every request answered met its process's first create-only refusal, which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D450.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
+    ),
+    (
         "second_writer.remote_corrupt_excused",
         "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the ids a bridge burned and a shrink between the two writers' files (docs/decisions/D439.md); the scenario `remote_corrupt::a_chain_of_both_writers_files_is_reported_as_remote_corrupt` holds it",
+    ),
+    (
+        "second_writer.remote_corrupt_judged",
+        "maintenance degraded on a merge that named an input, judged for the mixed-chain excuse whatever the verdict (docs/decisions/D459.md); the floor the excused count is held to, in `remote_corrupt`'s scenarios",
     ),
     (
         "liveness.excused_by_taint",
@@ -237,12 +253,24 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "a key sent again with other pages after an outside hand deleted the newest staged file whose put was in doubt, the accepted limit of docs/decisions/D435.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
     ),
     (
+        "tail.first_commit_waits_announced",
+        "a tail whose first commit begins inside a retry wait the sync or upload task announced before the tail (docs/decisions/D461.md): it needs a fault that fires in the final drain or idle with a long backoff; `liveness::a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail` holds it",
+    ),
+    (
+        "history.judged.outside_staged_delete",
+        "a late put landing over a key sent again after an outside deletion of staging, judged for the excuse of docs/decisions/D460.md whatever the verdict; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it",
+    ),
+    (
+        "history.excused.outside_staged_delete",
+        "a put in doubt that an outside deletion of staging left landing over the other content sent since under its key (docs/decisions/D460.md): it needs the deletion, a reuse and then the landing; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it, and a random run draws it rarely",
+    ),
+    (
         "judge.sent_again.merged",
         "a key above level 0 sent again with other pages after a put of it was in doubt: it needs a merge whose answer was lost and a later merge of the same range; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` holds it",
     ),
     (
         "judge.sent_again.foreign_input",
-        "a merge sent again whose inputs another hand changed between the sends, on a store without conditional writes (docs/decisions/D445.md): it needs the other writer, a lost answer and a late put; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` holds it, and a random run draws it rarely",
+        "a merge sent again whose inputs another hand changed between the sends (docs/decisions/D445.md, docs/decisions/D448.md): it needs the other writer and a lost answer; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` and the two scenarios D448 names hold it, and a random run draws it rarely",
     ),
     (
         "check.lost",

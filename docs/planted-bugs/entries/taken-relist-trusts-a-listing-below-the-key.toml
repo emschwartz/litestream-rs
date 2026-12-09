@@ -3,5 +3,5 @@
 name = "taken-relist-trusts-a-listing-below-the-key"
 fix = "claude/issue-540"
 package = "lsr-core"
-tests = ["actor::tests::hidden_newest::a_listing_that_hides_the_newest_file_degrades_and_backs_off"]
+tests = ["upload::tests::a_relist_that_still_hides_the_refused_key_is_a_regression"]
 unaided_miss = "The simulator's store lists every object it holds (issue #469), so a relist after a refused create-only put always shows the refused key."

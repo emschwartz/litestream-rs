@@ -23,7 +23,8 @@
 //! flight: a job that restarts from scratch with nothing failing wastes a slice each time. The
 //! one upload a store without conditional writes refuses for the tail's process, its first
 //! create-only write, is how the process finds out (D79) and is not counted
-//! (docs/decisions/D440.md).
+//! (docs/decisions/D440.md), nor are the bytes sent before that answer to an upload then in
+//! flight that the engine aborts to begin again as a replace (docs/decisions/D479.md).
 //!
 //! The WAL stays small through the tail ([`wal_bound`]): with no reader holding a snapshot, Go
 //! checkpoints PASSIVE after a sync that leaves the minimum of synced frames, so the next commit
@@ -35,9 +36,10 @@
 //!
 //! [`Opts::cost`]: crate::Opts::cost
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Tick};
+use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Task, Tick};
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
@@ -588,32 +590,39 @@ impl Runner {
             self.actor.request_snapshot();
         }
         let remote0 = self.w.remote_recorder.counts();
+        let written0 = self.w.remote_recorder.open_written();
         if !self.tail_commits(TAIL_COMMITS, Rule::Healthy)? {
             return Ok(());
         }
-        let now = self.w.remote_recorder.counts();
-        let spent = crate::resources::delta(remote0, now);
-        // A store without conditional writes refuses each process's first create-only upload
-        // after it is sent whole, which is how the process finds out (D79): the tail excuses
-        // that one, when it is the only refusal this process met (docs/decisions/D440.md).
-        let this_process = now
-            .create_only_refused
-            .saturating_sub(self.create_only_refused_at_boot);
-        let first_refusal = if spent.create_only_refused == 1 && this_process == 1 {
-            self.report.reach.bump("tail.create_only_refusal_excused");
-            spent.create_only_refused_bytes
-        } else {
-            0
-        };
+        let spent = crate::resources::delta(remote0, self.w.remote_recorder.counts());
+        let refused = self.refusals_excused(remote0.create_only_refused, &written0);
         // An upload still open (the snapshot the tail asked for, part-way) wasted nothing yet,
         // and one the store refused for a key it holds from an earlier commit of the same
-        // upload (one that landed and answered with an error) is how the engine finds out.
+        // upload (one that landed and answered with an error) is how the engine finds out. Of an
+        // upload still open, only what the tail sent to it is in `spent`.
+        let open_in_tail = self
+            .w
+            .remote_recorder
+            .open_written()
+            .iter()
+            .map(|(id, now)| now.saturating_sub(written0.get(id).copied().unwrap_or(0)))
+            .fold(0_u64, u64::saturating_add);
+        // An upload open before the tail that ended in it is counted whole as committed (or
+        // refused for a key held), though `spent` holds only what the tail sent to it.
+        let before_tail = written0
+            .iter()
+            .filter(|(id, _)| self.w.remote_recorder.counted_whole(**id))
+            .map(|(_, bytes)| *bytes)
+            .fold(0_u64, u64::saturating_add);
+        let taken = spent
+            .committed_bytes
+            .saturating_add(spent.refused_held_bytes)
+            .saturating_sub(before_tail);
         let wasted = spent
             .written_bytes
-            .saturating_sub(spent.committed_bytes)
-            .saturating_sub(spent.refused_held_bytes)
-            .saturating_sub(first_refusal)
-            .saturating_sub(self.w.remote_recorder.open_bytes());
+            .saturating_sub(taken)
+            .saturating_sub(refused)
+            .saturating_sub(open_in_tail);
         let open = self
             .limits()
             .slice_bytes
@@ -627,8 +636,14 @@ impl Runner {
         let mut recovering = std::mem::take(&mut self.after_permanent);
         // The retry wait a task still serves when a commit begins: an upload that landed and
         // answered with an error waits out its backoff after the commit it belonged to reached
-        // the replica, and holds the next commit's file for the rest of it.
-        let mut held = Timestamp::from_unix_millis(0);
+        // the replica, and holds the next commit's file for the rest of it. The first commit
+        // starts from the wait the engine announced before the tail, if it is still running: a
+        // fault the run's history dealt before the tail began, in a tick it fired in, holds that
+        // commit as long, unless the task has succeeded since (docs/decisions/D461.md).
+        let mut held = (self.announced.until()).unwrap_or(Timestamp::from_unix_millis(0));
+        if held > self.now() {
+            self.report.reach.bump("tail.first_commit_waits_announced");
+        }
         let mut under_snapshot = UnderSnapshot::default();
         for _ in 0..count {
             let frontier = self.replica_frontier();
@@ -695,7 +710,10 @@ impl Runner {
                         } else {
                             sending
                         };
-                        sending = self.judge_clean_attempt(stats.event.as_ref(), own)?;
+                        let first_refusal = stats.remote.create_only_refused == 1
+                            && self.refusals_this_process() == 1;
+                        sending =
+                            self.judge_clean_attempt(stats.event.as_ref(), own, first_refusal)?;
                     }
                 }
                 if self.faults_fired_under(rule) != faults0 {
@@ -809,12 +827,18 @@ impl Runner {
     /// the livelock the attempts budget would otherwise take for bad luck. An upload still open
     /// at the end of the tick is a put whose parts are not yet answered (the S3 store sending in
     /// parts, `docs/decisions/D233.md`): the attempt goes on into the ticks that wait for them
-    /// and is judged where the upload ends (`docs/decisions/D361.md`). Returns the upload when
-    /// it is still open.
+    /// and is judged where the upload ends (`docs/decisions/D361.md`). A store without
+    /// conditional writes refuses each process's first create-only put, which the engine reports
+    /// and puts again as a replace on the next tick (D79, `docs/decisions/D394.md`): an attempt
+    /// that met that refusal (`first_refusal`, from the recorder: the tick's one refusal and its
+    /// process's first) and ended on the cause it raises leaves the publish to the next attempt,
+    /// which is judged as any (`docs/decisions/D450.md`). Returns the upload when it is still
+    /// open.
     fn judge_clean_attempt(
         &mut self,
         event: Option<&Event>,
         own: Option<u64>,
+        first_refusal: bool,
     ) -> Result<Option<u64>, Violation> {
         let published = matches!(
             event,
@@ -824,6 +848,20 @@ impl Runner {
         );
         if published {
             self.report.reach.bump("liveness.clean_attempt_published");
+            return Ok(None);
+        }
+        let refused = matches!(
+            event,
+            Some(Event::Degraded {
+                task: Task::Upload,
+                cause: DegradedCause::ConditionalWritesUnsupported,
+                ..
+            })
+        );
+        if first_refusal && refused {
+            self.report
+                .reach
+                .bump("liveness.clean_attempt_create_only_refused");
             return Ok(None);
         }
         let open = own.filter(|id| self.w.remote_recorder.is_open(*id));
@@ -842,6 +880,50 @@ impl Runner {
         );
         within(Bound::CleanAttemptsUnpublished, u64::from(stuck), 0)?;
         Ok(None)
+    }
+
+    /// The bytes the tail sent that no engine could have kept from uploads the store never
+    /// took, given the refusals counted before the tail (`tail_from`) and the bytes each upload
+    /// open then held (`written0`). A store without conditional writes refuses each process's
+    /// first create-only upload once it is sent whole, which is how the process finds out (D79),
+    /// so those bytes are excused. An upload in flight when that answer came (a merge's output
+    /// beside a level-0 file) was begun create-only too; the engine aborts it and begins it
+    /// again as a replace, so the bytes sent to it before the answer are excused when it was
+    /// aborted, and none sent after. A replacing upload in flight then (a snapshot) would not
+    /// have been refused, so its abort is no part of the excuse. Any other refused upload is waste
+    /// (docs/decisions/D440.md, docs/decisions/D472.md, docs/decisions/D479.md).
+    fn refusals_excused(&mut self, tail_from: u64, written0: &BTreeMap<u64, u64>) -> u64 {
+        let refusals = self.w.remote_recorder.create_only_refusals();
+        let process = self.create_only_refused_at_boot;
+        let first = usize::try_from(process)
+            .ok()
+            .and_then(|at| refusals.get(at));
+        let Some(first) = first.filter(|_| process >= tail_from) else {
+            return 0;
+        };
+        let before = |id: &u64| written0.get(id).copied().unwrap_or(0);
+        self.report.reach.bump("tail.create_only_refusal_excused");
+        let mut excused = first.bytes.saturating_sub(before(&first.open));
+        for (id, sent) in &first.open_then {
+            // Still open, its bytes are not counted as waste yet (`open_in_tail`).
+            if !self.w.remote_recorder.aborted(*id) || self.w.remote_recorder.is_open(*id) {
+                continue;
+            }
+            self.report
+                .reach
+                .bump("tail.create_only_in_flight_abort_excused");
+            excused = excused.saturating_add(sent.saturating_sub(before(id)));
+        }
+        excused
+    }
+
+    /// Create-only puts the store refused since the current process started.
+    fn refusals_this_process(&self) -> u64 {
+        self.w
+            .remote_recorder
+            .counts()
+            .create_only_refused
+            .saturating_sub(self.create_only_refused_at_boot)
     }
 
     /// [`Self::faults_fired`] for the faults that can delay a commit under `rule`: with
