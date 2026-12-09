@@ -449,6 +449,12 @@ struct Runner {
     /// The input the last tick's merge could not take, as the engine named it
     /// (`Event::CorruptInput`).
     corrupt_input: Option<FileKey>,
+    /// The replica keys the engine read since its last maintenance event or boot: the inputs of
+    /// a merge still under way among them.
+    job_reads: std::collections::BTreeSet<FileKey>,
+    /// [`Self::job_reads`] as the tick that named [`Self::corrupt_input`] left them: the refused
+    /// merge's inputs.
+    corrupt_reads: std::collections::BTreeSet<FileKey>,
     /// The replica recorder's count of create-only refusals when the current process started:
     /// each process may meet one (`docs/decisions/D440.md`).
     create_only_refused_at_boot: u64,
@@ -733,6 +739,8 @@ impl Runner {
             engine_known: crate::go_writer::EngineKnown::default(),
             level_zero_begun_at_boot: 0,
             corrupt_input: None,
+            job_reads: std::collections::BTreeSet::new(),
+            corrupt_reads: std::collections::BTreeSet::new(),
             create_only_refused_at_boot: 0,
             go_watch: false,
             denials_seen: (0, 0, 0),
@@ -961,6 +969,13 @@ impl Runner {
         };
         let ended = self.w.run_tick(fut, plan);
         self.corrupt_input = corrupt.get();
+        self.job_reads
+            .extend(self.w.remote_recorder.take_read_keys());
+        self.corrupt_reads = if self.corrupt_input.is_some() {
+            std::mem::take(&mut self.job_reads)
+        } else {
+            std::collections::BTreeSet::new()
+        };
         self.gate_saw_identity_check(checking.get());
         self.w.sim_clock.settle();
         self.app_in_tick_seen();
@@ -1532,6 +1547,10 @@ impl Runner {
     /// Keeps [`Self::announced_wait`]: a boot starts with no wait, and only the tasks on a
     /// commit's way to the replica count.
     fn note_wait(&mut self, event: &Event) {
+        // A finished or failed job, or a boot, ends what the next refusal's inputs can be.
+        if matches!(event, Event::Maintained { .. } | Event::Booted { .. }) {
+            self.job_reads.clear();
+        }
         if matches!(event, Event::Booted { .. }) {
             self.announced_wait = Timestamp::from_unix_millis(0);
         }
@@ -2467,17 +2486,23 @@ impl Runner {
             .actor
             .degraded(Task::Maintenance)
             .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt);
+        let judged = cause == DegradedCause::RemoteCorrupt && maintenance;
         let foreign = self.corrupt_input.is_some_and(|key| {
             let stored = self.w.remote_raw.stored();
-            stored.iter().any(|info| info.key == key)
+            key.level() == lsr_core::Level::ZERO
+                && stored.iter().any(|info| info.key == key)
                 && stored.iter().any(|info| {
                     info.key.level() == lsr_core::Level::ZERO
                         && info.key.range().min() >= key.range().min()
+                        && self.corrupt_reads.contains(&info.key)
                         && self.w.go.stands(&info.key, info.size)
                 })
                 && self.engine_files_hold_from(key)
         });
-        let excused = cause == DegradedCause::RemoteCorrupt && maintenance && foreign;
+        if judged && self.corrupt_input.is_some() {
+            self.w.taint.corrupt_judged();
+        }
+        let excused = judged && foreign;
         if excused {
             self.w.taint.corrupt_excused();
         }
@@ -2500,11 +2525,14 @@ impl Runner {
             let Ok(bytes) = crate::world::read_all(&self.w.remote_raw, &key) else {
                 return false;
             };
-            let origin = crate::store::wal_end(&bytes);
-            let image = self
-                .w
-                .model
-                .staged_commit(key.range().max(), origin)
+            // The model's own note of what was staged under the id, never the WAL lookup the
+            // header alone would allow: the header is the engine's word.
+            let txid = key.range().max();
+            let staged = match crate::store::wal_end(&bytes) {
+                Some((salts, end)) => self.w.model.staged_from(txid, salts, end, usize::MAX),
+                None => self.w.model.staged_as(txid, usize::MAX),
+            };
+            let image = staged
                 .and_then(|commit| self.w.model.rec(commit))
                 .map(|rec| std::rc::Rc::clone(&rec.image));
             let (Some(file), Some(image)) = (crate::world::decoded(&bytes), image) else {

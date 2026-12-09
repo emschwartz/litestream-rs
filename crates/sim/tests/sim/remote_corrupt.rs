@@ -234,6 +234,13 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
         report.reach.get("second_writer.remote_corrupt_excused") > 0,
         "the excuse was not counted"
     );
+    // Every excuse was judged first, and counted as judged.
+    assert!(
+        report.reach.get("second_writer.remote_corrupt_judged")
+            >= report.reach.get("second_writer.remote_corrupt_excused"),
+        "{:?}",
+        report.reach
+    );
 }
 
 /// The same mixed chain, named at the engine's own file: the engine stages `1-2` (8 pages) and
@@ -329,6 +336,50 @@ fn a_mixed_chain_named_at_the_engines_own_file_is_reported_as_remote_corrupt() {
         report.reach.get("second_writer.remote_corrupt_excused") > 0,
         "the excuse was not counted"
     );
+    // Every excuse was judged first, and counted as judged.
+    assert!(
+        report.reach.get("second_writer.remote_corrupt_judged")
+            >= report.reach.get("second_writer.remote_corrupt_excused"),
+        "{:?}",
+        report.reach
+    );
+}
+
+/// The engine's own level-1 files, merged into level 2: a refusal there names a file the
+/// engine wrote, never the other writer's, and the excuse of `docs/decisions/D439.md` is for
+/// level 0 alone (`docs/decisions/D459.md`). A clean engine merges them and degrades nothing; the
+/// plant `judge-excuses-a-refused-level-one-merge` writes level-1 file `5-5` one page short, the
+/// merge into level 2 refuses it, and the run must fail. Only the degraded judge runs, so the
+/// failure is that judge's and not a restore's.
+#[test]
+fn a_refused_merge_of_the_engines_level_one_files_is_judged_in_full() {
+    let mut ops = vec![
+        Op::Commit {
+            pages: 1,
+            grow: true,
+        },
+        Op::Settle,
+        Op::ClockJump(31_000),
+    ];
+    ops.extend(vec![Op::Tick; 6]);
+    ops.extend([
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Settle,
+    ]);
+    let opts = Opts {
+        record: true,
+        judges: lsr_sim::run::Judges {
+            oracle: false,
+            history: false,
+        },
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(7), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    // The merges into level 2 ran: the plant's short file is among their inputs.
+    assert!(report.reach.get("put.level.2") > 0, "{:?}", report.reach);
 }
 
 /// The store keeps 1 byte less than it was sent of the newest level-0 file, and then `lost` says

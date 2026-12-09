@@ -1345,6 +1345,9 @@ struct TapState {
     rejected: Vec<FileKey>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
     listed: Listed,
+    // The keys read or opened since [`RecorderLog::take_read_keys`] last took them: a merge's
+    // inputs among them.
+    read_keys: BTreeSet<FileKey>,
     // Deletes of one key with no successful answer.
     unanswered: Vec<FileKey>,
     // When each upload began whose commit failed and did not land, by key and digest: a request
@@ -1462,6 +1465,12 @@ impl RecorderLog {
     #[must_use]
     pub fn events(&self) -> Vec<RecorderEvent> {
         lock(&self.state).events.clone()
+    }
+
+    /// The keys read or opened since this was last called.
+    #[must_use]
+    pub fn take_read_keys(&self) -> BTreeSet<FileKey> {
+        std::mem::take(&mut lock(&self.state).read_keys)
     }
 
     /// What listings answered since this was last called.
@@ -1693,13 +1702,19 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        self.log.with(|s| bump(&mut s.counts.reads));
+        self.log.with(|s| {
+            bump(&mut s.counts.reads);
+            s.read_keys.insert(*key);
+        });
         let out = self.inner.read(key, offset, len).await;
         self.log.read_answered(out.as_ref());
         out
     }
 
     async fn open(&self, key: &FileKey) -> Result<Option<Box<dyn Opened>>, StoreError> {
+        self.log.with(|s| {
+            s.read_keys.insert(*key);
+        });
         let held = self.inner.open(key).await?.map(|inner| {
             let held: Box<dyn Opened> = Box::new(RecorderOpened {
                 inner,
@@ -1719,7 +1734,10 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        self.log.with(|s| bump(&mut s.counts.reads));
+        self.log.with(|s| {
+            bump(&mut s.counts.reads);
+            s.read_keys.insert(file.key);
+        });
         let out = self.inner.read_with_created_at(file, len).await;
         self.log.read_answered(out.as_ref().map(|(bytes, _)| bytes));
         out
