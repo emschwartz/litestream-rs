@@ -1,0 +1,10 @@
+# A merge from the first transaction refuses its first input, the engine's own level-0 file, as
+# if a page of it survived a shrink, while the other writer's files are among the inputs. The
+# judge once excused that whenever one of the other writer's files was an input; it now needs
+# one that shrank below a page the named file holds, read from the store (docs/decisions/D459.md).
+name = "judge-excuses-a-refusal-the-other-writer-did-not-cause"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["remote_corrupt::a_mixed_chain_with_no_shrink_excuses_no_refusal"]
+unaided_miss = "Only merges from the first transaction with three inputs refuse, and only a run with the other writer's files at the bridge's ids makes the old excuse apply; the named scenario holds both."

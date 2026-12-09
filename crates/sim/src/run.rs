@@ -2520,7 +2520,10 @@ impl Runner {
     /// which may be the engine's own below the other writer's shrink (`docs/decisions/D459.md`),
     /// or the other writer's below a shrink of the engine's. So every level-0 file of the engine's
     /// from the named key up, the named one included, must hold the commit the model says it was
-    /// staged from, and the other writer's file is the only input left to blame. A chain with no
+    /// staged from, and the other writer's file is the only input left to blame. That file must
+    /// also have shrunk the database below a page the named file holds, as the store's bytes
+    /// show: an input of the other writer's that shrank nothing cannot have caused the refusal.
+    /// A chain with no
     /// file of the other writer's, or another task's `RemoteCorrupt`, excuses nothing. Each
     /// excuse is counted.
     fn foreign_input_refused(&self, cause: DegradedCause) -> bool {
@@ -2529,15 +2532,29 @@ impl Runner {
             .degraded(Task::Maintenance)
             .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt);
         let judged = cause == DegradedCause::RemoteCorrupt && maintenance;
+        // Read from the store's own bytes, never the engine's word: the named file's highest
+        // page, and each input's commit size.
+        let decode = |key: &FileKey| {
+            crate::world::read_all(&self.w.remote_raw, key)
+                .ok()
+                .and_then(|bytes| crate::world::decoded(&bytes))
+        };
         let foreign = self.corrupt_input.is_some_and(|key| {
             let stored = self.w.remote_raw.stored();
+            let top =
+                decode(&key).and_then(|file| file.pages.iter().map(|(pgno, _)| pgno.get()).max());
             key.level() == lsr_core::Level::ZERO
                 && stored.iter().any(|info| info.key == key)
+                // One of the other writer's files among the refused merge's inputs shrank the
+                // database below a page the named file holds: the shrink a surviving page breaks.
                 && stored.iter().any(|info| {
                     info.key.level() == lsr_core::Level::ZERO
                         && info.key.range().min() >= key.range().min()
                         && self.corrupt_reads.contains(&info.key)
                         && self.w.go.stands(&info.key, info.size)
+                        && top.is_some_and(|top| {
+                            decode(&info.key).is_some_and(|file| file.fields.commit < top)
+                        })
                 })
                 && self.engine_files_hold_from(key)
         });
