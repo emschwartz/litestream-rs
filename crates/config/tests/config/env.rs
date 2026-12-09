@@ -28,6 +28,34 @@ fn dollar_name_braces_and_pid() {
     assert_eq!(db.replica().unwrap().url(), Some("s3://backups/app"));
 }
 
+/// Go v0.5.20's `ExpandEnvDefault` test: `${NAME:-default}` takes the default when NAME is
+/// unset or empty, the default may hold colons, `$PID` stays the process id, and a name given
+/// a default is not warned of (docs/decisions/D466.md).
+#[test]
+fn a_default_stands_in_for_an_unset_or_empty_variable() {
+    let env = TestEnv::with(&[("SET", "/path/to/db"), ("EMPTY", "")]);
+    let loaded = GoConfig::parse(
+        "dbs:\n  - path: ${SET:-/fallback/db}\n    meta-path: /meta/${NOPE:-app}/${EMPTY:-e}\n    replica:\n      url: ${NOPE:-file:///fallback}\nexec: run ${NOPE:-a:b:-c} ${PID:-x} prefix/${NOPE:-}/suffix\n",
+        Expand::Env,
+        &env,
+    )
+    .unwrap();
+    let db = &loaded.config.dbs()[0];
+    assert_eq!(db.path(), Some(Path::new("/path/to/db")));
+    assert_eq!(db.meta_path(), Some("/meta/app/e"));
+    assert_eq!(db.replica().unwrap().url(), Some("file:///fallback"));
+    assert_eq!(loaded.config.exec(), Some("run a:b:-c 4242 prefix//suffix"));
+    assert!(
+        !loaded
+            .report
+            .warnings
+            .iter()
+            .any(|w| matches!(w.kind, WarningKind::UnsetVariable { .. })),
+        "{:?}",
+        loaded.report.warnings
+    );
+}
+
 #[test]
 fn an_unset_variable_is_empty_and_warned_once() {
     let loaded = GoConfig::parse(
