@@ -2011,10 +2011,10 @@ fn found_on_read(mut scenario: Scenario) -> Scenario {
     scenario
 }
 
-/// A merge that failed on the damaged file runs again only once its level's interval has passed
-/// (`docs/decisions/D458.md`), so no other level's success in between reads as a recovery: the
-/// damage stands until the next snapshot covers it. The clock moves a day, past the snapshot
-/// interval, and the ticks after let the snapshot cover the file and maintenance recover.
+/// The damaged file fails every merge of its level that takes it, and no other job's success is
+/// a recovery while that level waits over it (`docs/decisions/D458.md`): maintenance recovers
+/// only once the next snapshot covers the file and retention takes it. The clock moves a day,
+/// past the snapshot interval, and the ticks after let that happen.
 fn covered_by_the_next_snapshot() -> Vec<Op> {
     let mut ops = vec![Op::ClockJump(86_400_000)];
     ops.extend(ticks(4 * SETTLE));

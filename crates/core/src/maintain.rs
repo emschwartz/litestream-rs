@@ -638,6 +638,9 @@ fn decide(
     }
     for level in levels {
         let step = plan_level(inventory, now, config, *level, state, resolved, View::Whole)?;
+        if matches!(step, Step::Idle) {
+            state.nothing_to_merge(*level);
+        }
         if let Some(job) = absorb(step, &mut until) {
             return Ok(Decided::job(job, gate));
         }

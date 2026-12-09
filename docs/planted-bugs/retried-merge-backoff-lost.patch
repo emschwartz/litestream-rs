@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 89c0d5a61..7a392aca2 100644
+index 4161c161d..42cb25240 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
 @@ -1181,8 +1181,8 @@ impl Actor {
@@ -14,27 +14,25 @@ index 89c0d5a61..7a392aca2 100644
              }
          }
 diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
-index cf8040361..0e394e58c 100644
+index 06f4b8587..a1d1dc5a1 100644
 --- a/crates/core/src/maintain/state.rs
 +++ b/crates/core/src/maintain/state.rs
-@@ -252,7 +252,8 @@ impl MaintainState {
+@@ -255,7 +255,8 @@ impl MaintainState {
              failures,
              RETRY_BASE,
          );
 -        let until = now.saturating_add(wait);
 +        let _ = wait;
 +        let until = now;
-         self.retries.insert(level, Retry { failures, until });
-     }
- 
-@@ -260,9 +261,7 @@ impl MaintainState {
-     /// was: a merge over a damaged input waits its level's interval, as Go's compaction runs
-     /// again only at the next interval (`docs/decisions/D458.md`).
-     pub(crate) fn hold_at_least(&mut self, level: Level, until: Timestamp) {
--        if let Some(retry) = self.retries.get_mut(&level) {
+         self.retries.insert(
+             level,
+             Retry {
+@@ -272,7 +273,7 @@ impl MaintainState {
+     /// [`Self::held_over_damage`] until it merges or has nothing left to merge.
+     pub(crate) fn hold_over_damage(&mut self, level: Level, until: Timestamp) {
+         if let Some(retry) = self.retries.get_mut(&level) {
 -            retry.until = retry.until.max(until);
--        }
-+        let _ = (level, until);
++            let _ = until;
+             retry.damaged = true;
+         }
      }
- 
-     /// Whether any level's failed job is waiting out its backoff at `now`.

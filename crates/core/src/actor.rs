@@ -3052,7 +3052,7 @@ impl Actor {
                     self.engine
                         .maintain
                         .state
-                        .hold_at_least(compact.level(), until);
+                        .hold_over_damage(compact.level(), until);
                 }
                 let waiter = self.job_waiter(job, now);
                 return self.fault(waiter, fault, now);
@@ -3125,7 +3125,10 @@ impl Actor {
     /// (or another level's job) is not its success.
     fn maintained(&mut self, now: Timestamp) {
         let task = self.kept.tasks.get_mut(Task::Maintenance);
-        if self.engine.maintain.state.backing_off(now) {
+        let state = &self.engine.maintain.state;
+        // A level held over a damaged input still fails when it runs again: lower levels run
+        // first, and their success is not a recovery (docs/decisions/D458.md).
+        if state.backing_off(now) || state.held_over_damage() {
             task.clear_wait();
         } else {
             task.succeed();

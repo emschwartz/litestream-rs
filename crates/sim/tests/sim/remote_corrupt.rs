@@ -487,3 +487,68 @@ fn merge_over_a_damaged_input(
         .count();
     (report, u64::try_from(retries).expect("a count"))
 }
+
+/// A level-2 merge over a damaged level-1 file fails and holds level 2 for its interval. Levels
+/// are planned lowest first, so when the hold ends a level-1 merge runs and succeeds before level
+/// 2 runs again. Maintenance must not report that success as a recovery while level 2 is still
+/// held over the damaged file: the next level-2 merge degrades again, and health flaps.
+#[test]
+fn maintenance_does_not_recover_while_a_level_waits_over_a_damaged_input() {
+    let mut scenario = lsr_sim::scenario::corrupt_l1_publish_then_power_loss();
+    // Past the power loss and its restore, half an hour in five-minute steps: level 2's
+    // interval, so level 2 merges over the damaged file again at each.
+    let restore = scenario
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::Restore))
+        .unwrap();
+    scenario.ops.truncate(restore + 1);
+    for _ in 0..6 {
+        scenario.ops.push(Op::Commit {
+            pages: 2,
+            grow: false,
+        });
+        scenario.ops.extend(std::iter::repeat_n(Op::Tick, 4));
+        scenario.ops.push(Op::ClockJump(300_000));
+        scenario.ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    }
+    let opts = Opts {
+        record: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(scenario.seed, &scenario.ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        !report.remote_damaged.is_empty(),
+        "the store damaged nothing"
+    );
+    let mut recovered = false;
+    let mut degraded = 0;
+    for seen in &report.seen {
+        match seen {
+            Seen::Recovered(Task::Maintenance) => recovered = true,
+            Seen::Event(Event::Booted { .. }) => recovered = false,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            }) => {
+                degraded += 1;
+                assert!(
+                    !recovered,
+                    "recovered, then degraded again: {:?}",
+                    report.seen
+                );
+            }
+            Seen::Recovered(_)
+            | Seen::Event(_)
+            | Seen::Stop(_)
+            | Seen::Snapshot(_)
+            | Seen::Oracle
+            | Seen::Tick { .. } => {}
+        }
+    }
+    assert!(degraded >= 3, "{degraded} reports");
+}

@@ -83,6 +83,9 @@ const RETRY_BASE: Duration = Duration::from_secs(10);
 struct Retry {
     failures: NonZeroU32,
     until: Timestamp,
+    /// The level's merge failed on a damaged input: it stands until the level merges or has
+    /// nothing left to merge, whenever its wait ends.
+    damaged: bool,
 }
 
 /// Maintenance memory. Start with [`Default`]; feed every job's outcome to
@@ -253,15 +256,37 @@ impl MaintainState {
             RETRY_BASE,
         );
         let until = now.saturating_add(wait);
-        self.retries.insert(level, Retry { failures, until });
+        self.retries.insert(
+            level,
+            Retry {
+                failures,
+                until,
+                damaged: false,
+            },
+        );
     }
 
-    /// Keeps a failed level from being planned again before `until`, its failure count as it
-    /// was: a merge over a damaged input waits its level's interval, as Go's compaction runs
-    /// again only at the next interval (`docs/decisions/D458.md`).
-    pub(crate) fn hold_at_least(&mut self, level: Level, until: Timestamp) {
+    /// Keeps a level whose merge failed on a damaged input from being planned again before
+    /// `until`, its failure count as it was, as Go's compaction runs again only at the next
+    /// interval (`docs/decisions/D458.md`). The damage stands past `until`: the level is still
+    /// [`Self::held_over_damage`] until it merges or has nothing left to merge.
+    pub(crate) fn hold_over_damage(&mut self, level: Level, until: Timestamp) {
         if let Some(retry) = self.retries.get_mut(&level) {
             retry.until = retry.until.max(until);
+            retry.damaged = true;
+        }
+    }
+
+    /// Whether a level's last merge failed on a damaged input it has not merged past yet: no
+    /// other job's success is a recovery of maintenance meanwhile.
+    pub(crate) fn held_over_damage(&self) -> bool {
+        self.retries.values().any(|retry| retry.damaged)
+    }
+
+    /// The level has nothing to merge: the input that failed its merge is no longer one.
+    pub(super) fn nothing_to_merge(&mut self, level: Level) {
+        if let Some(retry) = self.retries.get_mut(&level) {
+            retry.damaged = false;
         }
     }
 
