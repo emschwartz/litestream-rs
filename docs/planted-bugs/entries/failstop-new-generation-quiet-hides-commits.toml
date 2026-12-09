@@ -1,0 +1,10 @@
+# Every new generation a checkpoint stages after its bump is reported quiet, however many
+# transactions it holds: a commit of the application's that lands right after the bump, in the
+# generation the bump started, is not counted as lag, and fail-stop misses a replica that lacks it.
+name = "failstop-new-generation-quiet-hides-commits"
+fix = "claude/failstop-unrepl"
+package = "lsr-core"
+tests = [
+    "checkpoint::tests::a_new_generation_holding_a_commit_after_the_bump_is_not_quiet",
+]
+unaided_miss = "Needs a commit between the engine's bump and the step that stages the new generation, then the store refusing uploads past the age bound with no later commit: the simulator's judge is lenient by design and cannot see a missed trip."
