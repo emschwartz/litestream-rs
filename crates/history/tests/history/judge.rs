@@ -345,3 +345,40 @@ fn a_restore_past_a_state_the_redo_rebuilt_went_forward() {
         })
     );
 }
+
+/// Latest at node 6; a late put takes the replica back to node 5's content, and the driver
+/// excuses that content alone. Retention taking 5 and 6 so that `Latest` lands on node 4 is
+/// the engine's loss, never the excuse's (docs/decisions/D460.md).
+#[test]
+fn an_excuse_to_one_content_passes_that_content_alone() {
+    let mut log = Log::new(d(0), 0);
+    for n in 1..=6 {
+        log.commit(d(n), i64::from(n) * 10);
+    }
+    let mut judge = Judge::new(AheadMode::Fatal);
+    judge.latest(&log, d(6)).unwrap();
+    judge.excuse_regression_to(d(5));
+    let got = judge.latest(&log, d(4)).unwrap_err();
+    assert!(matches!(got, Anomaly::WentBackwards { .. }), "{got:?}");
+    let mut judge = Judge::new(AheadMode::Fatal);
+    judge.latest(&log, d(6)).unwrap();
+    judge.excuse_regression_to(d(5));
+    judge.latest(&log, d(5)).unwrap();
+    assert_eq!(judge.counts().excused, 1);
+}
+
+/// The scoped excuse lapses at the engine's next write or boot, and at the first `Latest`.
+#[test]
+fn an_excuse_to_one_content_lapses() {
+    let (log, _) = line();
+    let mut judge = Judge::new(AheadMode::Fatal);
+    judge.latest(&log, d(3)).unwrap();
+    judge.excuse_regression_to(d(2));
+    judge.withdraw_excuse_to();
+    judge.latest(&log, d(2)).unwrap_err();
+    let mut judge = Judge::new(AheadMode::Fatal);
+    judge.latest(&log, d(3)).unwrap();
+    judge.excuse_regression_to(d(2));
+    judge.latest(&log, d(3)).unwrap();
+    judge.latest(&log, d(2)).unwrap_err();
+}

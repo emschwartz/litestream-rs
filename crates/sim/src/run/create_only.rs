@@ -276,18 +276,36 @@ impl Runner {
         // (docs/decisions/D435.md) lands over the other content the engine sent since under the
         // same key: the replica goes back to the older commit, which no report of the engine's
         // can follow, as the accepted limit says (docs/decisions/D460.md). Only a key sent with
-        // two contents whose bytes the landing changed excuses the next `Latest`.
-        let twice: Vec<FileKey> = (self.w.sent_twice_outside().into_iter())
-            .map(|sent| sent.key)
-            .collect();
+        // exactly two contents, the newest file on the replica, whose bytes the landing changed,
+        // excuses the next `Latest`, and only onto the database of the commit the landed bytes
+        // were staged from.
+        let twice = self.w.sent_twice_outside();
         let now_held = self.w.remote_raw.landed();
-        let over_outside_delete = events.get(from..).unwrap_or_default().iter().any(|event| {
-            matches!(event, RecorderEvent::Put { key, .. }
-                if twice.contains(key)
-                    && before.iter().any(|(held, digest)| held == key && now_held(key) != Some(*digest)))
-        });
-        if over_outside_delete {
-            self.w.history.excuse_regression();
+        let stored = self.w.remote_raw.stored();
+        let newest = stored.iter().map(|info| info.key.range().max()).max();
+        let back_to = events
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .find_map(|event| {
+                let RecorderEvent::Put { key, .. } = event else {
+                    return None;
+                };
+                let sent = twice
+                    .iter()
+                    .find(|sent| sent.key == *key && sent.contents.len() == 2)?;
+                let now = now_held(key)?;
+                let changed = before
+                    .iter()
+                    .any(|(held, digest)| held == key && *digest != now);
+                let commit = (sent.contents.iter())
+                    .find_map(|(digest, commit)| (*digest == now).then_some(*commit))??;
+                let image = &self.w.model.rec(commit)?.image;
+                (changed && newest == Some(key.range().max()))
+                    .then(|| crate::history::image_digest(image))
+            });
+        if let Some(to) = back_to {
+            self.w.history.excuse_regression_to(to);
             self.report
                 .reach
                 .bump("history.excused.outside_staged_delete");

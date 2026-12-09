@@ -1575,6 +1575,20 @@ impl Runner {
         }
         self.note_event(event);
         self.note_wait(event);
+        // A put or boot of the engine's own makes the replica its doing again: an excuse for a
+        // late put's older content lapses (docs/decisions/D460.md).
+        if matches!(
+            event,
+            Event::Booted { .. }
+                | Event::Uploaded(_)
+                | Event::Maintained {
+                    event: lsr_core::MaintainedEvent::Compacted(_)
+                        | lsr_core::MaintainedEvent::Snapshot(_),
+                    ..
+                }
+        ) {
+            self.w.history.withdraw_excuse_to();
+        }
         self.judge_snapshot(event)?;
         let began = self.latest.map_or(began, |latest| latest.max(began));
         self.latest = Some(began);
