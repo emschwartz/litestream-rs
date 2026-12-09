@@ -1,0 +1,22 @@
+diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
+index d2c7e559a..bb0ad3ec6 100644
+--- a/crates/core/src/compact.rs
++++ b/crates/core/src/compact.rs
+@@ -668,10 +668,16 @@ impl Merge {
+             return Err(CompactError::SnapshotLevel { first: first.key() });
+         }
+         let tracked = self.all().all(|input| input.header.tracked());
++        // Planted: the merge into level 1 from transaction 5 names a commit one page short.
++        let commit = if level.get() == 1 && range.min().get() == 5 {
++            last.header.commit().saturating_sub(1).max(1)
++        } else {
++            last.header.commit()
++        };
+         Header::new(HeaderFields {
+             tracked,
+             page_size: first.header.page_size(),
+-            commit: last.header.commit(),
++            commit,
+             txids: range,
+             timestamp: last.header.fields().timestamp,
+             pre_apply: first.header.fields().pre_apply.filter(|_| tracked),

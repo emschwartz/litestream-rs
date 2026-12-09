@@ -1,0 +1,14 @@
+diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
+index 60d42aa77..a89805d44 100644
+--- a/crates/sim/src/run.rs
++++ b/crates/sim/src/run.rs
+@@ -4391,7 +4391,8 @@ fn task_of_failure(
+ ) -> Option<Task> {
+     use crate::generate::Target;
+     use lsr_core::StoreOp;
+-    if !key.is_some_and(|key| key.level() == lsr_core::Level::ZERO) {
++    // Planted: any key, at any level, is a commit's way up.
++    if key.is_none() {
+         return None;
+     }
+     match (store, op) {

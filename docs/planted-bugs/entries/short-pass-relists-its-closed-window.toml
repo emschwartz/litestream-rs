@@ -1,0 +1,10 @@
+# What short passes remember ignores the engine's own record that its compaction took every
+# source file: the output carries its last input's time, from the window before, so the level reads
+# as open and the next pass lists level 0 whole only to plan a wait (docs/decisions/D456.md).
+name = "short-pass-relists-its-closed-window"
+fix = "claude/compaction-listing"
+package = "lsr-core"
+tests = [
+    "actor::tests::listing::the_pass_after_its_own_compaction_lists_nothing_to_learn_the_window_is_closed",
+]
+unaided_miss = "A listing more than needed changes nothing the swarm judges; only the core listing tests count requests."

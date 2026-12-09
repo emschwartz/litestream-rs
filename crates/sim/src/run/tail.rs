@@ -627,8 +627,14 @@ impl Runner {
         let mut recovering = std::mem::take(&mut self.after_permanent);
         // The retry wait a task still serves when a commit begins: an upload that landed and
         // answered with an error waits out its backoff after the commit it belonged to reached
-        // the replica, and holds the next commit's file for the rest of it.
-        let mut held = Timestamp::from_unix_millis(0);
+        // the replica, and holds the next commit's file for the rest of it. The first commit
+        // starts from the wait the engine announced before the tail, if it is still running: a
+        // fault the run's history dealt before the tail began, in a tick it fired in, holds that
+        // commit as long, unless the task has succeeded since (docs/decisions/D461.md).
+        let mut held = (self.announced.until()).unwrap_or(Timestamp::from_unix_millis(0));
+        if held > self.now() {
+            self.report.reach.bump("tail.first_commit_waits_announced");
+        }
         let mut under_snapshot = UnderSnapshot::default();
         for _ in 0..count {
             let frontier = self.replica_frontier();

@@ -273,6 +273,53 @@ impl Runner {
                 u64::try_from(took).unwrap_or(u64::MAX),
             );
         }
+        // A put an outside hand left in doubt when it deleted the newest staged file
+        // (docs/decisions/D435.md) lands over the other content the engine sent since under the
+        // same key: the replica goes back to the older commit, which no report of the engine's
+        // can follow, as the accepted limit says (docs/decisions/D460.md). Only a key sent with
+        // exactly two contents, the newest file on the replica, whose bytes the landing changed,
+        // excuses the next `Latest`, and only onto the database of the commit the landed bytes
+        // were staged from.
+        let twice = self.w.sent_twice_outside();
+        let now_held = self.w.remote_raw.landed();
+        let stored = self.w.remote_raw.stored();
+        let newest = stored.iter().map(|info| info.key.range().max()).max();
+        let back_to = events
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .find_map(|event| {
+                let RecorderEvent::Put { key, .. } = event else {
+                    return None;
+                };
+                let sent = twice
+                    .iter()
+                    .find(|sent| sent.key == *key && sent.contents.len() == 2)?;
+                let now = now_held(key)?;
+                let changed = before
+                    .iter()
+                    .any(|(held, digest)| held == key && *digest != now);
+                let commit = (sent.contents.iter())
+                    .find_map(|(digest, commit)| (*digest == now).then_some(*commit))??;
+                let image = &self.w.model.rec(commit)?.image;
+                (changed && newest == Some(key.range().max()))
+                    .then(|| crate::history::image_digest(image))
+            });
+        let judged = events.get(from..).unwrap_or_default().iter().any(|event| {
+            matches!(event, RecorderEvent::Put { key, .. } if twice.iter().any(|sent| sent.key == *key))
+        });
+        if judged {
+            self.report
+                .reach
+                .bump("history.judged.outside_staged_delete");
+        }
+        if let Some(to) = back_to {
+            self.w.history.excuse_regression_to(to);
+            self.excused_to_from = Some(self.w.remote_recorder.events().len());
+            self.report
+                .reach
+                .bump("history.excused.outside_staged_delete");
+        }
         self.w.taint.landed_late(from..events.len());
         if let Some(sent) = sent {
             self.late_landed.push((from..events.len(), sent));

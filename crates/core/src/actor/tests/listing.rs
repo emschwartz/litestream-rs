@@ -24,6 +24,8 @@ struct Seen {
     at: i64,
     event: Option<Event>,
     lists: u32,
+    /// The listing calls of the tick: the level and the key each lists after.
+    listed: Vec<ListCall>,
     /// Keys the replica was asked to delete during the tick.
     deleted: usize,
 }
@@ -52,11 +54,13 @@ fn write_when(
         let mut now = second;
         for _ in 0..100 {
             let (lists, deleted) = (rig.remote.lists(), rig.remote.deleted().len());
+            let made = rig.remote.lists_made();
             let tick = rig.tick(actor, now);
             seen.push(Seen {
                 at: now,
                 event: event(&tick).cloned(),
                 lists: rig.remote.lists() - lists,
+                listed: rig.remote.lists_from(made),
                 deleted: rig.remote.deleted().len() - deleted,
             });
             match next_of(&tick) {
@@ -237,13 +241,15 @@ fn long_history(files: u64, maintenance: Maintenance) -> (Rig, Actor, i64) {
 }
 
 /// LIST requests and listed entries an hour of a steady writer may cost over a long history.
-/// Measured: 610 requests and 161,000 entries at 2,900 level-1 files, 679 and 230,000 at
-/// 20,000 (issue 324). A pass lists only what its decision reads; a retention
+/// Measured: 266 requests and 73,000 entries at 2,900 level-1 files, 337 and 141,000 at
+/// 20,000 (issue 324; 386 and 108,000 at 2,900 before the pass after this engine's own compaction
+/// stopped listing to learn that its window was closed, `docs/decisions/D456.md`). A pass lists
+/// only what its decision reads; a retention
 /// check lists level 0, a level-1 tail and level 9 fresh (a delete is never decided from a
 /// carried listing, which costs about 95 requests an hour); whole listings stay to boot, faults
 /// and one every [`FULL_LISTING_INTERVAL`], about 30 requests each at 20,000 files.
-const REQUESTS_PER_HOUR: u32 = 700;
-const ENTRIES_PER_HOUR: u64 = 250_000;
+const REQUESTS_PER_HOUR: u32 = 400;
+const ENTRIES_PER_HOUR: u64 = 170_000;
 
 /// How a writer behaves over the measured hour, and the replica around it.
 struct Hour {
@@ -325,6 +331,269 @@ fn an_hour_of_uploads_over_20000_level_one_files_lists_a_bounded_number_of_reque
 #[test]
 fn an_hour_of_uploads_over_2900_level_one_files_lists_a_bounded_number_of_requests() {
     an_hour_stays_within_the_bounds(&STEADY);
+}
+
+/// Where the steady hour's LIST requests come from, a tally by cause: the kind of pass
+/// (whole or short), what that pass then did, what the maintenance pass before it did, and per
+/// level whether the request listed the level whole, after a key, or was a further page. Every
+/// cause must be one of [`CAUSES`] and stay within its bound, so a new cause, or one that
+/// grows, fails here with the table printed (`--nocapture`); the rows add up to the hour's count.
+#[test]
+fn the_steady_hours_list_requests_by_cause() {
+    let (mut rig, mut actor, now) = long_history(STEADY.files, (STEADY.maintenance)(STEADY.days));
+    let lists = rig.remote.lists();
+    let seen = write_every_second(&mut rig, &mut actor, now + 1000, 3600);
+    let tally = by_cause(&seen);
+    let total: u32 = tally.values().sum();
+    for (cause, count) in &tally {
+        eprintln!("{count:>5}  {cause}");
+    }
+    eprintln!("{total:>5}  in all");
+    assert_eq!(total, rig.remote.lists() - lists);
+    for (cause, count) in &tally {
+        let measured = CAUSES
+            .iter()
+            .find(|(known, _)| known == cause)
+            .map(|(_, n)| *n);
+        let Some(measured) = measured else {
+            panic!("{count} LIST requests from a cause the table does not hold: {cause}");
+        };
+        // The same headroom as the hour's bound over its measured count: a fifth, and two
+        // for a cause seen once or twice.
+        let bound = measured + measured / 5 + 2;
+        assert!(
+            *count <= bound,
+            "{count} LIST requests from {cause}, measured {measured}, bound {bound}"
+        );
+    }
+}
+
+/// The causes of the steady hour's LIST requests and how many each made when measured: 266 in
+/// all. The pass after this engine's own level-1 compaction lists nothing
+/// (`docs/decisions/D456.md`); before, it made 119 more.
+const CAUSES: &[(&str, u32)] = &[
+    (
+        "short pass, then compacted into L1, after deleted: L0 whole",
+        1,
+    ),
+    (
+        "short pass, then compacted into L1, after deleted: L1 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L1, after deleted: L9 whole",
+        1,
+    ),
+    (
+        "short pass, then compacted into L1, after waited: L0 whole",
+        116,
+    ),
+    (
+        "short pass, then compacted into L1, after waited: L1 tail",
+        8,
+    ),
+    (
+        "short pass, then compacted into L2, after compacted into L1: L0 whole",
+        1,
+    ),
+    (
+        "short pass, then compacted into L2, after compacted into L1: L2 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L0 whole",
+        12,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L1 tail",
+        4,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L2 tail",
+        4,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L3 tail",
+        4,
+    ),
+    (
+        "short pass, then compacted into L2, after deleted: L9 whole",
+        4,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L0 whole",
+        1,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L1 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L2 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L3 tail",
+        1,
+    ),
+    (
+        "short pass, then compacted into L3, after deleted: L9 whole",
+        1,
+    ),
+    (
+        "short pass, then deleted, after compacted into L3: L0 whole",
+        1,
+    ),
+    (
+        "short pass, then deleted, after compacted into L3: L1 tail",
+        1,
+    ),
+    (
+        "short pass, then deleted, after compacted into L3: L9 whole",
+        1,
+    ),
+    ("short pass, then deleted, after deleted: L0 whole", 30),
+    ("short pass, then deleted, after deleted: L1 tail", 30),
+    ("short pass, then deleted, after deleted: L2 tail", 3),
+    ("short pass, then deleted, after deleted: L3 tail", 3),
+    ("short pass, then deleted, after deleted: L9 whole", 3),
+    ("short pass, then waited, after deleted: L0 whole", 1),
+    ("short pass, then waited, after deleted: L1 tail", 1),
+    ("short pass, then waited, after deleted: L3 tail", 1),
+    (
+        "whole pass, then compacted into L1, after waited: L0 whole",
+        4,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L1 page",
+        9,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L1 whole",
+        4,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L2 whole",
+        4,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L3 whole",
+        4,
+    ),
+    (
+        "whole pass, then compacted into L1, after waited: L9 whole",
+        4,
+    ),
+];
+
+/// What a tick's maintenance did, as one word or so.
+fn outcome(event: Option<&Event>) -> String {
+    match event {
+        Some(Event::Maintained { event, .. }) => match event {
+            MaintainedEvent::Compacted(info) => {
+                format!("compacted into L{}", info.key.level().get())
+            }
+            MaintainedEvent::Snapshot(_) => "snapshot".to_owned(),
+            MaintainedEvent::Deleted(_) => "deleted".to_owned(),
+            MaintainedEvent::Replan => "replan".to_owned(),
+            MaintainedEvent::Repaired(_) => "repaired".to_owned(),
+            MaintainedEvent::Waiting { .. } => "waited".to_owned(),
+        },
+        Some(other) => format!("{other:?}")
+            .split([' ', '(', '{'])
+            .next()
+            .unwrap_or("")
+            .to_owned(),
+        None => "none".to_owned(),
+    }
+}
+
+/// The LIST requests of `seen` keyed by cause, as [`the_steady_hours_list_requests_by_cause`]
+/// describes.
+fn by_cause(seen: &[Seen]) -> std::collections::BTreeMap<String, u32> {
+    let mut tally = std::collections::BTreeMap::new();
+    let mut before = "none".to_owned();
+    for s in seen {
+        let now = outcome(s.event.as_ref());
+        if !s.listed.is_empty() {
+            let whole = s.listed.iter().any(|(l, after)| {
+                (1..=8).contains(&l.get())
+                    && after.is_none()
+                    && s.listed
+                        .iter()
+                        .find(|(m, _)| m == l)
+                        .map(|(_, a)| a.is_none())
+                        == Some(true)
+            });
+            let pass = if whole { "whole" } else { "short" };
+            let mut levels: Vec<u8> = Vec::new();
+            for (l, after) in &s.listed {
+                let how = if levels.contains(&l.get()) {
+                    "page"
+                } else if after.is_none() {
+                    "whole"
+                } else {
+                    "tail"
+                };
+                levels.push(l.get());
+                let key = format!(
+                    "{pass} pass, then {now}, after {before}: L{} {how}",
+                    l.get()
+                );
+                *tally.entry(key).or_default() += 1;
+            }
+        }
+        if matches!(s.event, Some(Event::Maintained { .. })) {
+            before = now;
+        }
+    }
+    tally
+}
+
+/// The pass after this engine's own level-1 compaction lists nothing only to learn that the
+/// compaction closed the level's window: the engine knows it did. Retention is off, so no
+/// level-0 check falls due inside the window either.
+#[test]
+fn the_pass_after_its_own_compaction_lists_nothing_to_learn_the_window_is_closed() {
+    let mut rig = Rig::new();
+    let maintenance = retained(1).with_retention(RetentionMode::Off);
+    let interval = maintenance.interval(level(1)).unwrap();
+    let mut actor = Actor::new(ActorConfig {
+        maintenance,
+        ..cfg()
+    });
+    rig.settle(&mut actor, T0);
+    let seen = write_every_second(&mut rig, &mut actor, T0 + 1000, SECONDS);
+    let opens = |at: i64| {
+        crate::maintain::go_truncate(Timestamp::from_unix_millis(at), interval).unix_millis()
+    };
+    let compacted = compactions(&seen, level(1));
+    assert!(
+        compacted.len() >= 10,
+        "{} level-1 compactions",
+        compacted.len()
+    );
+    // Every tick after a level-1 compaction, in the order they ran, up to the next window.
+    let mut closed_by = None;
+    let mut after = 0;
+    for s in &seen {
+        match &s.event {
+            Some(Event::Maintained {
+                event: MaintainedEvent::Compacted(info),
+                ..
+            }) => {
+                if info.key.level() == level(1) {
+                    closed_by = Some(opens(s.at));
+                }
+            }
+            _ if closed_by == Some(opens(s.at)) => after += s.lists,
+            _ => closed_by = None,
+        }
+    }
+    assert_eq!(
+        after, 0,
+        "LIST requests inside windows this engine's compaction closed"
+    );
 }
 
 /// An idle writer after the history: passes with nothing due ask for nothing.

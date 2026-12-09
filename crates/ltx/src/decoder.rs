@@ -3,10 +3,12 @@
 //! [`Decoder::feed`] takes any slice of the input and returns how much it
 //! consumed and at most one event, so the caller decides how to read: one byte
 //! at a time and the whole file at once produce the same events. Internally the
-//! file is a sequence of units (the header, each part of each page frame, each
-//! index byte, the index size, the trailer); a unit's bytes are collected in a
-//! buffer whose length was bounded before the first byte arrived, see
-//! [`crate::FrameError::FrameTooLong`]. Memory is one page plus one frame.
+//! file is a sequence of units (the header, each part of each page frame, the
+//! index size, the trailer); a unit's bytes are collected in a buffer whose
+//! length was bounded before the first byte arrived, see
+//! [`crate::FrameError::FrameTooLong`]. The index is the exception: its
+//! varints are parsed straight from the fed slice and hashed with one CRC
+//! update per slice, so it needs no buffer. Memory is one page plus one frame.
 //!
 //! Nothing is trusted until [`Decoder::finish`] returns [`Verified`]. The file
 //! checksum is a CRC-64 over: the header; per page its page header, its 4-byte
@@ -177,6 +179,18 @@ impl Decoder {
             if rest.is_empty() {
                 return Ok((consumed, None));
             }
+            if let Inner::Body(body) = &mut self.inner
+                && body.stage == Stage::Index
+            {
+                match body.index_slice(rest) {
+                    Ok(used) => consumed = consumed.saturating_add(used),
+                    Err(err) => {
+                        self.inner = Inner::Failed;
+                        return Err(err);
+                    }
+                }
+                continue;
+            }
             let need = self.need();
             let take = need.saturating_sub(self.unit.len()).min(rest.len());
             self.unit
@@ -296,7 +310,8 @@ impl Body {
     const fn need(&self) -> usize {
         match self.stage {
             Stage::Frames => self.frame.need(),
-            Stage::Index => 1,
+            // Index bytes are taken as slices by `index_slice`, never as units.
+            Stage::Index => 0,
             Stage::IndexSize => 8,
             Stage::Trailer => TRAILER_LEN,
         }
@@ -315,7 +330,7 @@ impl Body {
         self.offset = self.offset.saturating_add(u64_from(unit.len()));
         match self.stage {
             Stage::Frames => self.frame_unit(unit, start),
-            Stage::Index => self.index_byte(unit),
+            Stage::Index => Err(DecodeError::Poisoned),
             Stage::IndexSize => {
                 self.file.update(unit);
                 let found = Cursor::new(unit).u64();
@@ -369,14 +384,27 @@ impl Body {
         }
     }
 
-    fn index_byte(&mut self, unit: &[u8]) -> Result<Step, DecodeError> {
-        self.file.update(unit);
-        self.index_bytes = self.index_bytes.saturating_add(1);
-        let Some(value) = self
-            .varint
-            .push(unit.first().copied().unwrap_or_default())?
-        else {
-            return Ok(Step::Continue);
+    /// Takes index bytes from `input` up to the terminator or its end, hashing
+    /// them with one CRC update, and returns how many it took. A fault ends the
+    /// decode, so the bytes after it need no hash.
+    fn index_slice(&mut self, input: &[u8]) -> Result<usize, DecodeError> {
+        let mut used = 0_usize;
+        for &byte in input {
+            used = used.saturating_add(1);
+            self.index_byte(byte)?;
+            if self.stage != Stage::Index {
+                break;
+            }
+        }
+        self.file.update(input.get(..used).unwrap_or_default());
+        self.offset = self.offset.saturating_add(u64_from(used));
+        self.index_bytes = self.index_bytes.saturating_add(u64_from(used));
+        Ok(used)
+    }
+
+    fn index_byte(&mut self, byte: u8) -> Result<(), DecodeError> {
+        let Some(value) = self.varint.push(byte)? else {
+            return Ok(());
         };
         if self.field == 0 && value == 0 {
             let frames = mem::replace(&mut self.frames, Crc64::new()).finish();
@@ -385,7 +413,7 @@ impl Body {
                 return Err(DecodeError::IndexMismatch);
             }
             self.stage = Stage::IndexSize;
-            return Ok(Step::Continue);
+            return Ok(());
         }
         if self.field == 0 && u32::try_from(value).is_err() {
             return Err(IndexError::PageNumber { value }.into());
@@ -402,7 +430,7 @@ impl Body {
                 return Err(DecodeError::IndexMismatch);
             }
         }
-        Ok(Step::Continue)
+        Ok(())
     }
 
     fn trailer(&mut self, unit: &[u8]) -> Result<Verified, DecodeError> {
@@ -437,9 +465,11 @@ impl Body {
 }
 
 fn hash_entry(crc: &mut Crc64, entry: [u64; 3]) {
-    for value in entry {
-        crc.update(&value.to_be_bytes());
+    let mut bytes = [0_u8; 24];
+    for (out, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(entry) {
+        *out = value.to_be_bytes();
     }
+    crc.update(&bytes);
 }
 
 /// A [`Decoder`] pulling from a reader.
@@ -505,5 +535,58 @@ fn read_retrying(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             other => return other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checksum::UPDATES;
+    use crate::{Encoder, HeaderFields, PageSize, Timestamp, Txid, TxidRange};
+
+    /// A file of `pages` zero pages of 512 bytes, so a large index stays small.
+    fn file(pages: u32) -> Vec<u8> {
+        let page_size = PageSize::new(512).unwrap();
+        let header = Header::new(HeaderFields {
+            tracked: false,
+            page_size,
+            commit: pages,
+            txids: TxidRange::single(Txid::MIN),
+            timestamp: Timestamp::from_unix_millis(7),
+            pre_apply: None,
+            wal: None,
+            node_id: 0,
+        })
+        .unwrap();
+        let mut encoder = Encoder::new(Vec::new(), header).unwrap();
+        for pgno in 1..=pages {
+            let pgno = PageNo::new(pgno, page_size).unwrap();
+            encoder.write_page(pgno, &[0; 512]).unwrap();
+        }
+        encoder.finish(None).unwrap().0
+    }
+
+    /// CRC updates one whole-file decode of `bytes` makes.
+    fn updates(bytes: &[u8]) -> u64 {
+        let mut decoder = Decoder::new();
+        let before = UPDATES.with(std::cell::Cell::get);
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (used, _) = decoder.feed(rest).unwrap();
+            rest = &rest[used..];
+        }
+        decoder.finish().unwrap();
+        UPDATES.with(std::cell::Cell::get).saturating_sub(before)
+    }
+
+    /// The index is hashed once per slice the decoder is handed, not once per
+    /// byte: what a page costs does not grow with the size of its index entry.
+    #[test]
+    fn the_index_costs_no_crc_update_per_byte() {
+        let (small, large) = (file(1_000), file(2_000));
+        let per_page = (updates(&large) - updates(&small)) / 1_000;
+        // Before the index was taken in slices this was 15 here (one update per
+        // index byte, and three per entry hash).
+        assert!(per_page <= 5, "{per_page} CRC updates per page");
     }
 }

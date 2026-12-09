@@ -210,6 +210,8 @@ pub struct Judge {
     // The previous `Latest` restore's content, looked up in the log anew at every judgment.
     previous: Option<Digest>,
     excused: bool,
+    // The one content the driver's scoped excuse lets the next `Latest` go back to.
+    excused_to: Option<Digest>,
     // The engine's loss reports, each by how many rewinds the log had recorded when it came.
     reported: Vec<usize>,
     // How many reports had come when the driver last excused a regression.
@@ -254,6 +256,21 @@ impl Judge {
     pub fn excuse_regression(&mut self) {
         self.excused = true;
         self.excused_after = self.reported.len();
+    }
+
+    /// A request the driver let land late put back an older content of a key (an accepted
+    /// limit): the next `Latest` may go back, onto `to` and no other content. Unlike
+    /// [`Self::excuse_regression`] it covers nothing else, and [`Self::withdraw_excuse_to`]
+    /// takes it back.
+    pub fn excuse_regression_to(&mut self, to: Digest) {
+        self.excused_to = Some(to);
+        self.excused_after = self.reported.len();
+    }
+
+    /// The engine wrote or booted since [`Self::excuse_regression_to`]: what the replica holds
+    /// is its doing again, and the excuse lapses.
+    pub fn withdraw_excuse_to(&mut self) {
+        self.excused_to = None;
     }
 
     /// Whether the rewind at `index` in the log's rewinds may explain a step: signals are not
@@ -328,14 +345,22 @@ impl Judge {
         let previous = self
             .previous
             .map_or_else(Vec::new, |seen| log.find(&seen).to_vec());
-        self.onward(log, &previous, &nodes)?;
+        let excused = self.excused || self.excused_to == Some(digest);
+        self.onward(log, &previous, &nodes, excused)?;
         self.previous = Some(digest);
         self.excused = false;
+        self.excused_to = None;
         Ok(chosen)
     }
 
     /// Whether moving from the previous `Latest` to `nodes` stays on a branch, or is explained.
-    fn onward(&mut self, log: &Log, previous: &[NodeId], nodes: &[NodeId]) -> Result<(), Anomaly> {
+    fn onward(
+        &mut self,
+        log: &Log,
+        previous: &[NodeId],
+        nodes: &[NodeId],
+        excused: bool,
+    ) -> Result<(), Anomaly> {
         let first = |list: &[NodeId]| list.first().map_or(0, |n| n.get());
         let unsignaled = || Anomaly::Unsignaled {
             from: first(previous),
@@ -350,7 +375,7 @@ impl Judge {
             // A rewind the engine has not reported yet, with the driver's excuse standing too
             // (a rollback and a power loss between two looks): the excuse lets it through and
             // is owed a report, as it would be alone.
-            Step::Rewound(_) | Step::Back { .. } if self.excused => {
+            Step::Rewound(_) | Step::Back { .. } if excused => {
                 self.counts.excused = self.counts.excused.saturating_add(1);
                 self.owed.push(self.excused_after);
                 Ok(())

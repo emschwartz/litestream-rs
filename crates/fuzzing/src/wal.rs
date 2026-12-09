@@ -244,10 +244,29 @@ fn check_tx(cursor: &FrameCursor, tx: &CommittedTx) {
 
 /// Scans from `from` to the end under `limit`, at most `steps` calls.
 fn scan(reader: &mut WalReader<Probe>, from: FrameCursor, limit: ScanLimit, steps: u32) -> Scan {
+    let mut run = reader.tx_run();
+    scan_by(|cursor| run.next_tx(cursor, limit), from, steps)
+}
+
+/// [`scan`] through the plain `next_tx`, the path recovery takes.
+fn scan_plain(
+    reader: &mut WalReader<Probe>,
+    from: FrameCursor,
+    limit: ScanLimit,
+    steps: u32,
+) -> Scan {
+    scan_by(|cursor| reader.next_tx(cursor, limit), from, steps)
+}
+
+fn scan_by(
+    mut next: impl FnMut(&FrameCursor) -> Result<TxOutcome, WalError>,
+    from: FrameCursor,
+    steps: u32,
+) -> Scan {
     let mut txs = Vec::new();
     let mut cursor = from;
     for _ in 0..steps {
-        match reader.next_tx(&cursor, limit) {
+        match next(&cursor) {
             Ok(TxOutcome::Tx(tx)) => {
                 check_tx(&cursor, &tx);
                 cursor = *tx.end();
@@ -270,18 +289,27 @@ fn scan(reader: &mut WalReader<Probe>, from: FrameCursor, limit: ScanLimit, step
 }
 
 /// The reference scan: it never fails, reads every byte at most once, and its
-/// tail agrees with the file's length.
+/// tail agrees with the file's length. The plain `next_tx` and a `TxRun` give the
+/// same answer, and each is held to the file's length in bytes delivered (the plain
+/// scan counted from open, the run's from its own start, since it carries the
+/// file's end and reads nothing twice).
 fn whole_scan(reader: &mut WalReader<Probe>, shared: &Shared, frames: u32) -> Scan {
     let start = reader.cursor_at_start();
-    let whole = scan(
-        reader,
-        start,
-        ScanLimit::FirstInvalidFrame,
-        frames.saturating_add(1),
-    );
+    let steps = frames.saturating_add(1);
+    let whole = scan_plain(reader, start, ScanLimit::FirstInvalidFrame, steps);
     let len = u64::try_from(shared.len()).unwrap_or(u64::MAX);
     if shared.stats().delivered > len {
         violation("open and one scan read more bytes than the file holds");
+    }
+    shared.reset();
+    let through_run = scan(reader, start, ScanLimit::FirstInvalidFrame, steps);
+    if shared.stats().delivered > len {
+        violation("a run over a scan read more bytes than the file holds");
+    }
+    if format!("{whole:?}") != format!("{through_run:?}") {
+        violation(&format!(
+            "a run scanned {through_run:?} where the plain scan found {whole:?}"
+        ));
     }
     let Some((at, tail)) = whole.stopped() else {
         violation(&format!("a scan without a committed end failed: {whole:?}"));
@@ -579,6 +607,7 @@ fn check_read_page(wal: &Wal, reader: &mut WalReader<Probe>, whole: &Scan, param
         .collect();
     let mut buf = vec![0; wal.page_size().bytes()];
     check_pages(reader, &frames, &mut buf);
+    same_both_ways(reader, &frames, wal.page_size().bytes());
     let Some(target) = frames.get(
         usize::from(params.flip_frame)
             .checked_rem(frames.len())
@@ -620,9 +649,36 @@ fn check_read_page(wal: &Wal, reader: &mut WalReader<Probe>, whole: &Scan, param
         .copied()
         .collect();
     check_pages(reader, &others, &mut buf);
+    same_both_ways(reader, &others, wal.page_size().bytes());
+    same_both_ways(reader, &[*target], wal.page_size().bytes());
     check_flipped_scan(wal, whole, target);
     wal.shared.flip(at, mask);
     check_pages(reader, &[*target], &mut buf);
+    same_both_ways(reader, &[*target], wal.page_size().bytes());
+}
+
+/// Reading `frames` one call at a time and through a `PageRun` gives the same result
+/// and the same buffer for every frame, an error and its zeroed buffer included.
+fn same_both_ways(reader: &mut WalReader<Probe>, frames: &[FrameRef], page: usize) {
+    let mut buf = vec![0; page];
+    let plain: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            (
+                format!("{:?}", reader.read_page(frame, &mut buf)),
+                buf.clone(),
+            )
+        })
+        .collect();
+    let mut run = reader.page_run();
+    for (frame, expected) in frames.iter().zip(plain) {
+        let got = (format!("{:?}", run.read_page(frame, &mut buf)), buf.clone());
+        if got != expected {
+            violation(&format!(
+                "a page run read {frame:?} differently from read_page"
+            ));
+        }
+    }
 }
 
 /// A changed page breaks its frame's checksum (SQLite's checksum maps any one

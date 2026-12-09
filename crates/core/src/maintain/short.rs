@@ -9,7 +9,9 @@
 //! the tail of a compaction level whose window is open and the level below it, level 1 after the
 //! cover cursor when level-0 retention is due, and level 9 when the snapshot window is open. A pass with nothing due lists nothing, and the
 //! passes after this engine's own jobs reuse a listing at most five seconds old ([`Carry`], which keeps the time it was really made, gains every output this engine confirms meanwhile, and is never used by a pass that may delete).
-//! A level whose own output closed its window is quiet until the next window; level-0 retention is
+//! A level whose window this engine's own compaction closed (its output was created inside it, or
+//! the job took every source file, `docs/decisions/D456.md`) is quiet until the next window, with
+//! no listing to learn it; level-0 retention is
 //! checked every [`Maintenance::retention_check_every`], until a check finds that only a write, this
 //! engine's own compaction or the next whole listing can change its answer
 //! ([`super::retain::ShortZero::settled`]): then no further check is booked. Nothing is written to disk and nothing survives a fault,
@@ -128,7 +130,8 @@ pub(crate) struct Remembered {
     gate: Gate,
     full_owed: bool,
     /// Levels whose compaction window this engine has seen closed (the destination's newest file
-    /// was created inside it), until the next one opens: no listing is needed for them before.
+    /// was created inside it, or this engine's own compaction took every source file), until the
+    /// next one opens: no listing is needed for them before.
     quiet: BTreeMap<Level, Timestamp>,
     /// The same for the snapshot window.
     snapshot_quiet: Option<Timestamp>,
@@ -412,9 +415,15 @@ impl Remembered {
     }
 
     /// A compaction output this engine confirmed: the newest file of its level, and when it
-    /// closes the level's window (its time, that of its last input, is inside it), the level is
-    /// quiet until the next one.
-    pub(crate) fn note_output(&mut self, info: FileInfo, config: &Maintenance, now: Timestamp) {
+    /// closes the level's window (its time, that of its last input, is inside it, or its job
+    /// took every source file, as `state` records), the level is quiet until the next one.
+    pub(crate) fn note_output(
+        &mut self,
+        info: FileInfo,
+        config: &Maintenance,
+        state: &MaintainState,
+        now: Timestamp,
+    ) {
         // A new cover may make a level-0 file deletable.
         self.settled = false;
         let level = info.key.level();
@@ -426,7 +435,7 @@ impl Remembered {
         self.fresh.insert(level);
         if let Some(next) = config
             .interval(level)
-            .and_then(|interval| window_closed_by(&info, now, interval))
+            .and_then(|interval| window_closed_by(&info, state, now, interval))
         {
             self.quiet.insert(level, next);
         }

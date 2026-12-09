@@ -1,0 +1,14 @@
+diff --git a/crates/history/src/judge.rs b/crates/history/src/judge.rs
+index d951c937e..94f6b3ae6 100644
+--- a/crates/history/src/judge.rs
++++ b/crates/history/src/judge.rs
+@@ -345,7 +345,8 @@ impl Judge {
+         let previous = self
+             .previous
+             .map_or_else(Vec::new, |seen| log.find(&seen).to_vec());
+-        let excused = self.excused || self.excused_to == Some(digest);
++        // Planted: the scoped excuse lets the next Latest go back to any node.
++        let excused = self.excused || self.excused_to.is_some();
+         self.onward(log, &previous, &nodes, excused)?;
+         self.previous = Some(digest);
+         self.excused = false;
