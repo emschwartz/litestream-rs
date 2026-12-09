@@ -447,6 +447,41 @@ fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
     );
 }
 
+/// The shrunk mixed chain with the engine's `6-6` holding page 8 at commit 8: the engine
+/// stages `1-2` at 8 pages and `6-6` over page 8 again before the database shrinks to 7, and
+/// the other writer's `4-4` and `5-5` hold 7 pages between them. A merge takes the newest copy
+/// of page 8, `6-6`'s, which no later shrink is below, so a clean engine refuses nothing. The plant
+/// `judge-excuses-a-merge-that-took-an-older-copy` lets the oldest copy win, finds `1-2`'s page 8
+/// below the other writer's shrink, and refuses `1-2`; every other condition of the excuse holds,
+/// but a newer copy of the page stands above the shrink, so the run must fail
+/// (`docs/decisions/D459.md`).
+#[test]
+fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
+    let mut ops = mixed_chain(true);
+    let shrink = ops
+        .iter()
+        .position(|op| matches!(op, Op::Shrink { .. }))
+        .expect("the shrink");
+    // The commit before the shrink writes 8 random pages: with this seed, page 8 among them.
+    if let Some(op) = shrink.checked_sub(1).and_then(|at| ops.get_mut(at)) {
+        *op = Op::CommitInTick { pages: 8 };
+    }
+    let report = run_ops(Seed::new(0x4696_5a02_acf1_824c), &ops, &mixed_chain_opts())
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(
+        report.reach.get("second_writer.put"),
+        2,
+        "{:?}",
+        report.reach
+    );
+    assert_eq!(
+        report.reach.get("second_writer.remote_corrupt_judged"),
+        0,
+        "{:?}",
+        report.reach
+    );
+}
+
 /// The engine's own level-1 files, merged into level 2: a refusal there names a file the
 /// engine wrote, never the other writer's, and the excuse of `docs/decisions/D439.md` is for
 /// level 0 alone (`docs/decisions/D459.md`). A clean engine merges them and degrades nothing; the
