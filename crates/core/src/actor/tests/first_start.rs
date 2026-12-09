@@ -111,9 +111,13 @@ fn the_first_start_sends_no_read_ahead_of_the_snapshot() {
     let mut rig = quiet();
     let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
-    let snapshot = FileKey::snapshot(Txid::new(1).unwrap());
-    assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
-    assert_eq!(rig.remote.reads_of(&snapshot), 0);
+    // The snapshot's key is read from the listing, not written as an id: a first start's
+    // snapshot sits above the bridge, and a key nothing holds is never read.
+    let snapshots = Rig::files(&rig.remote, Level::SNAPSHOT);
+    let [snapshot] = snapshots.as_slice() else {
+        panic!("one snapshot, found {snapshots:?}");
+    };
+    assert_eq!(rig.remote.reads_of(&snapshot.key), 0);
 }
 
 /// A first start moves the database twice, to level 0 and to level 9: the levels between hold
