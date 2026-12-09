@@ -668,8 +668,9 @@ fn an_hour_with_a_level_zero_file_that_stays_lists_a_bounded_number_of_requests(
     an_hour_stays_within_the_bounds(&Hour {
         stuck_level_zero: true,
         requests: 450,
-        // 103,000 with the cursor kept across whole listings, more with it reset each time.
-        entries: 120_000,
+        // 72,809 with the cursor kept across whole listings, and a fifth more for headroom;
+        // 99,410 with it reset at each whole listing.
+        entries: 88_000,
         ..STEADY
     });
 }

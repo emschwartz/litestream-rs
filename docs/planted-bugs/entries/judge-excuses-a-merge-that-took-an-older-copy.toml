@@ -7,4 +7,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["remote_corrupt::a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal"]
-unaided_miss = "A wrong winner changes restored pages and the oracles catch it in most runs; the named scenario holds the one shape the excuse could have hidden, a mixed chain whose page is rewritten above the other writer's shrink."
+unaided = 50
