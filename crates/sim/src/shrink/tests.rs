@@ -163,3 +163,25 @@ fn the_same_failure_shrinks_to_the_same_list() {
     let (a, b) = (run(), run());
     assert_eq!((a.ops, a.runs), (b.ops, b.runs));
 }
+
+/// The permanent conditions are written by their path, as every other field is: a bare variant
+/// name did not compile where the scenario was pasted.
+#[test]
+fn the_permanent_conditions_are_written_by_their_path() {
+    let opts = Opts {
+        permanent: vec![
+            crate::run::Condition::DeletesDenied,
+            crate::run::Condition::RequestsFail(5),
+        ],
+        ..Opts::default()
+    };
+    assert!(
+        opts_fields(&opts).contains(
+            &"permanent: vec![lsr_sim::run::Condition::DeletesDenied, \
+              lsr_sim::run::Condition::RequestsFail(5)]"
+                .to_owned()
+        ),
+        "{:?}",
+        opts_fields(&opts)
+    );
+}
