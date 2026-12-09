@@ -750,14 +750,22 @@ fn a_restore_below_a_later_snapshot_still_has_the_newer_bytes() {
 
 /// A restore past a key that holds its older content is judged with the newer bytes put back, so
 /// a wrong file later on the same path still fails (docs/decisions/D463.md). Key 2 holds the older
-/// of its two contents, its newer bytes are kept, and file 3 holds pages no commit had.
+/// of its two contents, its newer bytes are kept, and file 3 holds a page 1 no commit had. Only key
+/// 2 writes page 2 on the path to 3, so the restore takes page 2 from the key and page 1 from the
+/// wrong file: the repaired copy fixes the one and must still fail on the other.
 #[test]
 fn a_wrong_file_past_a_key_holding_its_older_content_still_fails() {
-    let f = fixture();
-    let older = ltx(2, 2, 1, 10, Some(origin(1, 1)));
-    let newer = ltx(2, 2, 1, 11, Some(origin(2, 2)));
+    let f = two_page_fixture();
+    let older = older_two();
+    let newer = ltx_pages(2, 2, TWO_PAGES[1], Some(origin(2, 2)));
     put(&f.raw, 0, 2, 2, &older);
-    put(&f.raw, 0, 3, 3, &ltx(3, 3, 1, 99, Some(origin(3, 3))));
+    put(
+        &f.raw,
+        0,
+        3,
+        3,
+        &ltx_pages(3, 3, &[(1, 99)], Some(origin(3, 3))),
+    );
     let commit = |n: usize| f.model.commits().get(n).map(|rec| rec.id);
     let sent_twice = [SentTwice {
         key: fkey(0, 2, 2),
