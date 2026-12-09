@@ -292,7 +292,9 @@ impl World {
     /// `Actor::diverged`: the replica's verifying object at `tail` differs from staging.
     fn diverged(&mut self, tail: u64) -> Result<(), Law> {
         let token = self.staged.iter().any(|(key, _)| key.1 == tail);
-        if token && !self.engine().reach.vouches(txid(tail).unwrap()) {
+        let at = txid(tail).unwrap();
+        let engine = self.engine();
+        if token && !engine.reach.vouches(at) && !engine.takeovers.covers(at) {
             let key = self.listed_tail(tail).unwrap().0;
             return self.foreign(key);
         }
@@ -526,10 +528,12 @@ impl World {
                     self.spend(key);
                     confirmed
                 }
-                // `upload::taken`: relisted with the staged bound and no vouched ids.
+                // `upload::taken`: relisted as the uploader's own listing is.
                 Some(_) => {
-                    let pos = self.engine().pos;
-                    self.listed(list_first, pos, 0, false)
+                    let engine = self.engine();
+                    let bound = num(engine.reach.own_through(txid(engine.pos)));
+                    let vouched = num(engine.reach.vouched());
+                    self.listed(list_first, bound, vouched, false)
                 }
             },
         })

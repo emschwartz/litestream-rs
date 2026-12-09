@@ -21,7 +21,7 @@
 //! next, `docs/decisions/D425.md`, and an id of a put whose answer was lost and whose staged
 //! bytes a drop took, `docs/decisions/D351.md`); and no key is sent while a put of it with
 //! other content may still land. The model's exceptions are listed in
-//! `docs/decisions/D427.md`.
+//! `docs/decisions/D427.md`; `docs/decisions/D481.md` brings in two faults on one key.
 
 use lsr_ltx::{Txid, TxidRange};
 
