@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index c81e316d7..a5f2c0491 100644
+index b24ef8666..530c67ab5 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
 @@ -630,12 +630,6 @@ fn decide(
@@ -14,4 +14,4 @@ index c81e316d7..a5f2c0491 100644
 -    }
      for level in levels {
          let step = plan_level(inventory, now, config, *level, state, resolved, View::Whole)?;
-         if matches!(step, Step::Idle) {
+         if let Some(job) = absorb(step, &mut until) {
