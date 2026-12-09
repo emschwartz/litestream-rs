@@ -431,6 +431,10 @@ struct Runner {
     /// of when it next polls the upload (`docs/decisions/D233.md`, D340): owed a report, or
     /// overtaken by a stop or a crash.
     denial_in_flight: Vec<lsr_core::Denied>,
+    /// How many commits the replica's recorder had counted refused as create-only when the
+    /// refusal judge's tick began: a store without conditional writes answering one in the tick
+    /// is a failure the upload step may report before a carried refusal.
+    create_only_seen: u64,
     /// How many requests the S3 wire had seen when the refusal judge's tick began.
     requests_seen: usize,
     // What each task stood degraded with when the refusal judge's tick began: a standing
@@ -740,6 +744,7 @@ impl Runner {
             denials_unbooted: true,
             denial_in_flight: Vec::new(),
             requests_seen: 0,
+            create_only_seen: 0,
             degraded_before: Vec::new(),
             reads_lying: false,
             sites: SeededEntropy::new(seed.stream(19)),

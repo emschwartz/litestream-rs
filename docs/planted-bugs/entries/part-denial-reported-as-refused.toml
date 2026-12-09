@@ -1,0 +1,10 @@
+# A refused upload part is reported as a refusal to retry (`StoreRefused`) instead of the access
+# an operator must fix: the cause the engine reports when it polls the upload names the wrong fix.
+name = "part-denial-reported-as-refused"
+fix = "claude/seed-permission-report"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "denied_part::a_part_refused_in_another_tasks_step_is_reported_at_the_next_poll",
+]
+unaided = 300

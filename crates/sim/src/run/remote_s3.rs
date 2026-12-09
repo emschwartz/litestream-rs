@@ -23,7 +23,7 @@ const fn expected(fault: HttpFault) -> Option<Denied> {
 }
 use lsr_store_s3::{Fault, Shape};
 
-use lsr_core::{Degraded, DegradedCause, Denied, Event, StopCause, Task, Tick};
+use lsr_core::{Degraded, DegradedCause, Denied, Event, StopCause, Task, Tick, Waits};
 
 use crate::failstop::{Fired, fired};
 use crate::generate::{HttpFault, PartsOp};
@@ -194,6 +194,7 @@ impl Runner {
             self.denials_seen = (fired_now.len(), refused, others);
             self.requests_seen = wire.request_count();
         }
+        self.create_only_seen = self.w.remote_recorder.counts().create_only_refused;
     }
 
     fn denial_counts(&self, wire: &crate::remote::Wire) -> (Vec<Fault>, u64, u64) {
@@ -352,6 +353,38 @@ impl Runner {
         match ended {
             _ if reported => self.report.reach.bump("http_fault.denial_reported_later"),
             TickEnd::Crashed { .. } => self.report.reach.bump("http_fault.denial_overtaken"),
+            // The upload step failed on something else while the refusal was owed (UP-4: a
+            // refusal is reported as the access it names). It may: when another fault fired in
+            // the tick, or the bucket refused a create-only commit in it, the step reports
+            // whichever failure it met first, and the refusal stays owed.
+            TickEnd::Done(Tick::Ran {
+                event:
+                    Event::Degraded {
+                        task: Task::Upload,
+                        cause,
+                        ..
+                    },
+                ..
+            }) if !self.met_another_failure() => {
+                return Err(Violation::DenialMisreported {
+                    expected: carried,
+                    got: format!("{cause:?} at the upload's next poll"),
+                });
+            }
+            TickEnd::Done(Tick::Ran {
+                event:
+                    Event::Retrying {
+                        waits: Waits::Task(Task::Upload) | Waits::AtOnce(Task::Upload),
+                        fault,
+                        ..
+                    },
+                ..
+            }) if !self.met_another_failure() => {
+                return Err(Violation::DenialMisreported {
+                    expected: carried,
+                    got: format!("a retry of {fault:?} at the upload's next poll"),
+                });
+            }
             _ if stops_for_an_operator(ended) => {
                 self.report.reach.bump("http_fault.denial_overtaken");
             }
@@ -368,6 +401,21 @@ impl Runner {
         }
         self.denial_in_flight.clear();
         Ok(())
+    }
+
+    /// Whether the tick met a failure besides the refusals carried into it: a fault that fired
+    /// (a provider fault, a refused delete, an object-level fault on the replica or staging), or
+    /// a create-only commit the bucket refused.
+    fn met_another_failure(&self) -> bool {
+        let create_only =
+            self.w.remote_recorder.counts().create_only_refused > self.create_only_seen;
+        let faults = self.w.remote_raw.wire().is_some_and(|wire| {
+            let (fired, refused, others) = self.denial_counts(wire);
+            fired.len() > self.denials_seen.0
+                || refused > self.denials_seen.1
+                || others > self.denials_seen.2
+        });
+        create_only || faults
     }
 
     /// At the end of a history, after every fault healed and the engine drained, no refusal may
