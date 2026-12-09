@@ -430,6 +430,14 @@ impl Forcings {
                 .iter()
                 .any(|key| key.range().max().get() == newest)
         });
+        // Nor while the replica holds a transaction past the newest staged one: a put that lands
+        // after its file was deleted from staging (held on its way, or sent by an earlier
+        // process) takes the replica past staging, which is what a boot answers with a snapshot
+        // above the replica, and the edit or fault that left staging behind is its cause.
+        let replica_within = world
+            .replica_newest()
+            .zip(newest_staged)
+            .is_none_or(|(replica, newest)| replica <= newest);
         // Nor while a staged file has other bytes than the replica's copy of it: a file read on
         // one tick and published on a later one, damaged in between, is published as it was
         // read, and no read of that upload met the damage. The boot that finds it has the edit
@@ -440,6 +448,7 @@ impl Forcings {
             && took
                 .zip(newest_staged)
                 .is_some_and(|(took, newest)| took >= newest)
+            && replica_within
             && !world.staged_differs_from_replica();
         let staged = self.take_staging(staging, world, reach)?;
         let grew = self.snapshots.take_counts(counts, &self.window, reach)?;
@@ -820,8 +829,9 @@ mod tests {
         )
     }
 
-    /// Staging after an edit left an older file behind the replica: 37, which the replica
-    /// never took, beside 43, the newest, which it did.
+    /// Staging after an edit, against a replica whose newest transaction is 43: an older file
+    /// left behind (37, which the replica never took, beside 43, which it did), or staging
+    /// short of the replica (42, after a put of 43 landed once its file was deleted).
     struct LeftBehind {
         staged: Vec<FileKey>,
         /// Whether a staged file has other bytes than the replica's copy.
@@ -917,6 +927,30 @@ mod tests {
             .after_tick((&[], &remote), &whole, none, false, &mut reach)
             .unwrap();
         assert!(!forcings.window.contains(&Forcing::StagingEdited));
+    }
+
+    /// A put that lands after its file was deleted from staging takes the replica past the newest
+    /// staged file, 42: it reaches that file, but the replica now holds 43, which staging lost.
+    /// The edit stays in the window, so the boot that finds the replica ahead and snapshots
+    /// above it has its cause.
+    #[test]
+    fn an_upload_past_the_newest_staged_file_keeps_the_staging_edit() {
+        let mut forcings = Forcings::new();
+        let mut reach = Reach::default();
+        forcings.window.clear();
+        forcings.note(Forcing::StagingEdited);
+        let world = LeftBehind {
+            staged: vec![key(42)],
+            differs: false,
+        };
+        let remote = [remote_put(42), remote_put(43)];
+        let none = SnapshotCounts::default();
+        forcings
+            .after_tick((&[], &remote), &world, none, false, &mut reach)
+            .unwrap();
+        assert!(forcings.window.contains(&Forcing::StagingEdited));
+        let judged = forcings.judge(SnapshotCauseKind::BehindRemote, true, &mut reach);
+        assert!(judged.is_ok(), "{judged:?}");
     }
 
     #[test]
