@@ -451,6 +451,7 @@ fn a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back
     assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
     assert!(report.reach.get("http_fault.landed_late") >= 1);
     assert_eq!(report.reach.get("history.excused.outside_staged_delete"), 1);
+    assert_eq!(report.reach.get("history.judged.outside_staged_delete"), 1);
 }
 
 /// The first process stages the bridge `1-2` and its cap `3-3`, uploads the bridge, and the

@@ -455,6 +455,9 @@ struct Runner {
     /// [`Self::job_reads`] as the tick that named [`Self::corrupt_input`] left them: the refused
     /// merge's inputs.
     corrupt_reads: std::collections::BTreeSet<FileKey>,
+    /// Where the replica's recorder stood when a late put armed the history judge's excuse onto
+    /// its content (`docs/decisions/D460.md`): any put or delete logged after it ends the excuse.
+    excused_to_from: Option<usize>,
     /// The replica recorder's count of create-only refusals when the current process started:
     /// each process may meet one (`docs/decisions/D440.md`).
     create_only_refused_at_boot: u64,
@@ -745,6 +748,7 @@ impl Runner {
             corrupt_input: None,
             job_reads: std::collections::BTreeSet::new(),
             corrupt_reads: std::collections::BTreeSet::new(),
+            excused_to_from: None,
             create_only_refused_at_boot: 0,
             go_watch: false,
             denials_seen: (0, 0, 0),
@@ -1593,19 +1597,11 @@ impl Runner {
         }
         self.note_event(event);
         self.note_wait(event);
-        // A put or boot of the engine's own makes the replica its doing again: an excuse for a
-        // late put's older content lapses (docs/decisions/D460.md).
-        if matches!(
-            event,
-            Event::Booted { .. }
-                | Event::Uploaded(_)
-                | Event::Maintained {
-                    event: lsr_core::MaintainedEvent::Compacted(_)
-                        | lsr_core::MaintainedEvent::Snapshot(_),
-                    ..
-                }
-        ) {
+        // A boot makes the replica the engine's doing again: an excuse for a late put's older
+        // content lapses (docs/decisions/D460.md), as it does at any write the recorder logs.
+        if matches!(event, Event::Booted { .. }) {
             self.w.history.withdraw_excuse_to();
+            self.excused_to_from = None;
         }
         self.judge_snapshot(event)?;
         let began = self.latest.map_or(began, |latest| latest.max(began));
@@ -3161,6 +3157,22 @@ impl Runner {
     fn judge_history(&mut self, ask: crate::history::Ask) -> Result<(), Violation> {
         if !self.judges.history {
             return Ok(());
+        }
+        // Any put or delete the replica took since a late put armed the excuse onto its content,
+        // answered or not, makes the replica another's doing than that put's: the excuse lapses
+        // (docs/decisions/D460.md).
+        if let Some(from) = self.excused_to_from {
+            let events = self.w.remote_recorder.events();
+            let wrote = events.get(from..).unwrap_or_default().iter().any(|event| {
+                matches!(
+                    event,
+                    crate::RecorderEvent::Put { .. } | crate::RecorderEvent::Delete { .. }
+                )
+            });
+            if wrote {
+                self.w.history.withdraw_excuse_to();
+                self.excused_to_from = None;
+            }
         }
         self.marks.judged();
         let damaged = self.w.remote_faults.damaged();

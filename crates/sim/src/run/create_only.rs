@@ -304,8 +304,17 @@ impl Runner {
                 (changed && newest == Some(key.range().max()))
                     .then(|| crate::history::image_digest(image))
             });
+        let judged = events.get(from..).unwrap_or_default().iter().any(|event| {
+            matches!(event, RecorderEvent::Put { key, .. } if twice.iter().any(|sent| sent.key == *key))
+        });
+        if judged {
+            self.report
+                .reach
+                .bump("history.judged.outside_staged_delete");
+        }
         if let Some(to) = back_to {
             self.w.history.excuse_regression_to(to);
+            self.excused_to_from = Some(self.w.remote_recorder.events().len());
             self.report
                 .reach
                 .bump("history.excused.outside_staged_delete");
