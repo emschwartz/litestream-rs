@@ -19,8 +19,11 @@
 )]
 
 use std::path::Path;
+use std::process::Command;
 
-use lsr_core::RestoreTarget;
+use lsr_compat::{GoVersion, go_binary, restore_replica};
+use lsr_core::needs::{Resource, must};
+use lsr_core::{Level, PlanOutcome, RestoreError, RestoreTarget};
 use lsr_ltx::Txid;
 
 use crate::incremental_bridge::{
@@ -98,6 +101,57 @@ fn go_refuses_to_compact_a_stale_first_file_beside_the_bridge() {
     assert!(
         std::fs::read_dir(&level1).map_or(true, |files| files.count() == 0),
         "Go wrote no level-1 file"
+    );
+    restores(dir.path(), &db);
+}
+
+/// Id 1, inside the bridge, names no state of the database: no commit was ever given it. Go
+/// refuses a restore to it as unavailable and Rust as inside the bridge, so a request for it is
+/// an error on both sides, never a shorter or a later history (docs/decisions/D480.md).
+#[test]
+#[ignore = "runs the pinned Go binaries; just compat"]
+fn neither_go_nor_rust_restores_an_id_inside_the_first_file_bridge() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = base_pages(dir.path());
+    bridged(dir.path(), &db, None);
+    let go = must(Resource::GoBuilds, || {
+        go_binary(GoVersion::Head).map_err(|e| e.to_string())
+    });
+    let output = Command::new(go)
+        .arg("restore")
+        .arg("-o")
+        .arg(dir.path().join("go-1.db"))
+        .args(["-txid", "0000000000000001"])
+        .arg(format!("file://{}", dir.path().join("replica").display()))
+        .env_clear()
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && said.contains("txid 0000000000000001 unavailable"),
+        "Go restore to 1: {output:?}"
+    );
+    let rust = restore_replica(
+        &dir.path().join("replica"),
+        RestoreTarget::Txid(Txid::new(1).unwrap()),
+        &dir.path().join("rs-1.db"),
+    )
+    .unwrap();
+    let Err(RestoreError::NoPlan(no)) = &rust else {
+        panic!("Rust restore to 1: {rust:?}");
+    };
+    let PlanOutcome::InsideFile { file, .. } = no.outcome() else {
+        panic!("Rust restore to 1: {rust:?}");
+    };
+    assert_eq!(
+        (
+            file.level(),
+            file.range().min().get(),
+            file.range().max().get()
+        ),
+        (Level::ZERO, 1, 2),
+        "Rust names the bridge"
     );
     restores(dir.path(), &db);
 }
