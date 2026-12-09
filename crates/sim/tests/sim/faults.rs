@@ -470,6 +470,11 @@ fn store_down_across_a_restart() {
 }
 
 #[test]
+fn a_long_course_moves_up_in_one_boot() {
+    run(scenario::a_long_course_moves_up_in_one_boot);
+}
+
+#[test]
 fn store_down_and_the_course_truncates() {
     run(scenario::store_down_and_the_course_truncates);
 }
