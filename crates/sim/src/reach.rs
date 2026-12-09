@@ -221,6 +221,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "a key sent again with other pages after an outside hand deleted the newest staged file whose put was in doubt, the accepted limit of docs/decisions/D435.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
     ),
     (
+        "history.excused.outside_staged_delete",
+        "a put in doubt that an outside deletion of staging left landing over the other content sent since under its key (docs/decisions/D460.md): it needs the deletion, a reuse and then the landing; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it, and a random run draws it rarely",
+    ),
+    (
         "judge.sent_again.merged",
         "a key above level 0 sent again with other pages after a put of it was in doubt: it needs a merge whose answer was lost and a later merge of the same range; `late::a_merge_sent_again_over_inputs_another_hand_replaced_is_excused` holds it",
     ),
