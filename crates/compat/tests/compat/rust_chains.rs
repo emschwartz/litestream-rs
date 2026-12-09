@@ -281,6 +281,83 @@ mod live {
         }
     }
 
+    /// Each level-0 file Rust writes records the WAL's chain checksum in the LTX node id
+    /// (docs/decisions/D449.md), a field Go's `Header.Validate` places no rule on and its
+    /// replicator never reads. Every level-0 file the replica holds at the end carries one, and
+    /// Go restores each of their transactions to the pages Rust restores (the source's, where
+    /// the run recorded the point).
+    #[test]
+    #[ignore = "runs the pinned Go binary; just compat"]
+    fn go_restores_level_zero_files_whose_node_id_holds_a_chain_checksum() {
+        let written = write_chain(60, 4096, 13);
+        let config = go_config(&written);
+        let level_zero: Vec<(Txid, u64)> = list(&written.fixture.replica)
+            .expect("list")
+            .files
+            .iter()
+            .filter(|f| f.key.level() == Level::ZERO)
+            .map(|f| {
+                let bytes = std::fs::read(written.fixture.replica.join(&f.rel)).expect("read");
+                let raw = bytes
+                    .first_chunk::<{ lsr_ltx::HEADER_LEN }>()
+                    .expect("a header");
+                let header = lsr_ltx::Header::decode(raw).expect("decode");
+                (f.key.range().max(), header.fields().node_id)
+            })
+            .collect();
+        assert!(
+            level_zero.len() > 3,
+            "only {} level-0 files",
+            level_zero.len()
+        );
+        assert!(
+            level_zero.iter().all(|(_, node_id)| *node_id != 0),
+            "a level-0 file without a chain checksum: {level_zero:?}"
+        );
+        for build in builds_in(PageEncoding::Block) {
+            let version = build.name();
+            let mut checked = 0;
+            for (txid, _) in &level_zero {
+                let rs = written.fixture.dir().join("rs.db");
+                clear(&rs);
+                let Some(rust) =
+                    rust_restore(&written.fixture.replica, RestoreTarget::Txid(*txid), &rs)
+                else {
+                    continue;
+                };
+                let (go, out) = go_restore(
+                    &build,
+                    &written,
+                    &config,
+                    "tip.db",
+                    Target::Txid { txid: txid.get() },
+                );
+                // A level-0 file a level-1 file already covers is inside that file: no plan
+                // stops there, for either reader.
+                if rust.is_err() {
+                    assert!(
+                        matches!(go, GoRestore::Refused { .. }),
+                        "{version} txid {txid}"
+                    );
+                    continue;
+                }
+                assert_eq!(go, GoRestore::Restored, "{version} txid {txid}");
+                let want = written
+                    .points
+                    .iter()
+                    .find(|p| p.txid == *txid)
+                    .map_or_else(|| restored_pages(&rs), |p| p.page_hashes.clone());
+                assert_eq!(restored_pages(&out), want, "{version} txid {txid}");
+                checked += 1;
+            }
+            assert!(
+                checked > 3,
+                "{version} restored {checked} of {}",
+                level_zero.len()
+            );
+        }
+    }
+
     /// Every transaction Rust can restore, Go restores to the same pages: the recorded points
     /// (their hashes are the source's) and the last transaction of every file the replica holds
     /// at the end (retention has removed most older points, so these are what is left to restore).

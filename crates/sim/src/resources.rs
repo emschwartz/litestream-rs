@@ -200,6 +200,7 @@ const fn lists_allowed(event: &Event) -> bool {
         Event::Synced { .. }
         | Event::Sending { .. }
         | Event::Checkpointed { .. }
+        | Event::CheckpointHeldBack { .. }
         | Event::CheckpointDeferred { .. }
         | Event::Idle
         | Event::Resnapshot(_)
@@ -365,6 +366,7 @@ impl SendTurns {
                 | Event::CorruptInput { .. }
                 | Event::Synced { .. }
                 | Event::Checkpointed { .. }
+                | Event::CheckpointHeldBack { .. }
                 | Event::Maintained { .. }
                 | Event::Idle
                 | Event::Resnapshot(_)

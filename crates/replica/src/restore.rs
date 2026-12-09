@@ -5,7 +5,7 @@
 //! beside the target and publishes it by hard link only after every file verified
 //! ([`crate::local::FileSink`]); an existing target or a stale sidecar is refused, never replaced.
 //!
-//! A restore then records a trust record through the transaction it restored, in the target's
+//! A restore then records a takeover record through the transaction it restored, in the target's
 //! meta directory as the replicator's [`Config`] names it (`Restore::config`; the default
 //! is `.<name>-litestream` beside the target, see `crate::meta`), so a replicator started on
 //! the restored database builds on the replica it came from instead of refusing it.
@@ -37,13 +37,13 @@ pub struct Restore {
     /// The SQLite check run on the restored file before it is published (Go's
     /// `-integrity-check`); off by default, as in Go.
     pub integrity: IntegrityCheck,
-    /// The configuration the database will be replicated with: the trust record goes in its
+    /// The configuration the database will be replicated with: the takeover record goes in its
     /// meta directory (`Config::meta_dir`), where the replicator's start reads it.
     pub config: Config,
 }
 
 /// Restores into a new database at `to` what `how` asks for from `store`, then records the
-/// trust record that lets a replicator build on the replica it came from.
+/// takeover record that lets a replicator build on the replica it came from.
 ///
 /// # Errors
 /// [`RestoreError::Destination`] when `to` (or a sidecar beside it) exists or the scratch file
@@ -54,7 +54,7 @@ pub struct Restore {
 /// [`RestoreError::TrustRecord`], which carries the restore that succeeded.
 pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restored, RestoreError> {
     // A path that names no file has no default meta directory, and is refused before
-    // anything is written rather than restored without a trust record.
+    // anything is written rather than restored without a takeover record.
     let meta = how
         .config
         .meta_dir_for(to)
@@ -77,7 +77,7 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
     Ok(restored)
 }
 
-/// Records a trust record through `through` in the meta directory `meta` (created if
+/// Records a takeover record through `through` in the meta directory `meta` (created if
 /// missing): the database there may replicate over the replica's files through `through`.
 /// Every restore records one itself; this is for a caller retrying a
 /// [`RestoreError::TrustRecord`] with `restored.reached()`, which trusts exactly what was
@@ -91,7 +91,7 @@ pub fn record_trust(meta: &Path, through: Txid) -> io::Result<()> {
 
 /// `lsr trust-local`: the caller trusts the local database over the replica. Records that the
 /// database whose meta directory is `meta` may replicate over everything `store` holds now,
-/// through its newest transaction (a trust record). Returns that transaction, or `None` for
+/// through its newest transaction (a takeover record). Returns that transaction, or `None` for
 /// an empty replica (nothing is written). A replicator's next start then builds on those files
 /// (a snapshot above them) instead of refusing them; a file another writer puts above them
 /// later is refused again. When the replica is the right one instead, [`restore`] from it.
@@ -133,7 +133,7 @@ pub enum IfMissing {
 }
 
 /// Go's `restore -if-db-not-exists`: restores the newest state into `to` only when nothing is
-/// there, recording the trust record in `config`'s meta directory.
+/// there, recording the takeover record in `config`'s meta directory.
 ///
 /// # Errors
 /// As [`restore`], except that an existing target is [`IfMissing::Exists`] and an empty

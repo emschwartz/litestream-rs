@@ -1,0 +1,16 @@
+diff --git a/crates/core/src/recover.rs b/crates/core/src/recover.rs
+index 011f116ec..7d43149a7 100644
+--- a/crates/core/src/recover.rs
++++ b/crates/core/src/recover.rs
+@@ -657,9 +657,8 @@ fn chain_moved(checked: &LastPageCheck, header: &Header) -> bool {
+     let LastPageCheck::Match { cursor, .. } = checked else {
+         return false;
+     };
+-    cursor.next().frame_index() > 0
+-        && crate::chain_tip::claimed(header.fields().node_id)
+-            .is_some_and(|recorded| recorded != cursor.checksum())
++    let _ = header;
++    cursor.next().frame_index() > 0 && false
+ }
+ 
+ /// The scan from the origin stopped short of the newest staged file's end. If the header still names

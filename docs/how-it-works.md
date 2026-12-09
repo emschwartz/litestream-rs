@@ -16,7 +16,7 @@ One page on the mechanism. [go-terms.md](go-terms.md) maps the words used here t
 
 SQLite in WAL mode appends each commit to `app.db-wal` and later copies those pages into the database file (a checkpoint). Once a checkpoint has copied everything, the next writer starts the WAL again from the top, and the old frames are gone.
 
-The replicator holds a read transaction on the database from before the application's first write. That read lock stops any checkpoint from restarting the WAL past frames the replicator has not read. The replicator then runs the checkpoints itself, each one only after it has read through the WAL and staged what it found: a PASSIVE checkpoint once the WAL holds 1,000 pages, or once a minute. A TRUNCATE checkpoint runs once the WAL holds 121,359 pages (`truncate-page-n`), as in Go. A reader that blocks it makes it report busy and leave the WAL as it was; it is asked again later.
+The replicator holds a read transaction on the database from before the application's first write. That read lock stops any checkpoint from restarting the WAL past frames the replicator has not read. The replicator then runs the checkpoints itself, each one only after it has read through the WAL and staged what it found: a PASSIVE checkpoint once the WAL holds 1,000 pages, or once a minute. A TRUNCATE checkpoint runs once the WAL holds 121,359 pages (`truncate-page-n`), as in Go. A reader that blocks the TRUNCATE makes it report busy and leave the WAL as it was, and the replicator asks again later.
 
 It reads only up to the last commit SQLite's wal-index records, never to the end of the file, so frames left by a writer that stopped mid-commit are never replicated.
 
@@ -39,26 +39,28 @@ A merged file holds the newest copy of each page from its inputs, so a restore r
 
 One thread per database does everything, one unit of work at a time, in this order of priority:
 
-1. **Sync.** Every second it reads the wal-index. If commits arrived, it syncs the WAL to disk, reads the new commits, and writes them as one level-0 file in the working folder. Syncing first means the bucket never holds a commit that a power loss could take from the database on an honest disk.
+1. **Sync.** Every second it reads the wal-index. If commits arrived, it syncs the WAL to disk, reads the new commits, and writes them as one level-0 file in the working folder (`.app.db-litestream` beside the database, [below](#the-working-folder)). Syncing first means that, on a disk that honours its syncs, the bucket never holds a commit a power loss could take from the database.
 2. **Checkpoint**, when one is due, in the same step as a sync that reached the WAL's end.
 3. **Upload** each staged file, 8 MiB a turn: a larger file is sent over several turns, with syncs and checkpoints in between, and appears on the replica only when it is whole. Every file is verified on the read that uploads it and sent with a checksum. Uploads are create-only where the store supports it, so a second writer's file is refused instead of overwritten.
 4. **Maintenance**: merges, snapshots and deletes, planned from a listing of the bucket. A restarted process reading the same listing plans the same job.
 
-A failure in one task does not stop the others, but a long unit does: while the thread copies the whole database at level 0 (a first sync, a start that cannot prove the WAL continues), nothing new is synced or uploaded. Snapshots and merges are sent 8 MiB a turn like uploads, with syncs and uploads in between. Each retry waits longer, up to 5 minutes, and a failure that persists becomes a named degraded state.
+A failure in one task does not stop the others. Each retry waits longer, up to 5 minutes, and a failure that persists becomes a named degraded state.
+
+One long unit of work does stop the others. While the thread copies the whole database at level 0 (a first sync, or a start that cannot prove the WAL continues), nothing new is synced or uploaded. Snapshots and merges do not block this way: they are sent 8 MiB a turn like uploads, with syncs and uploads in between.
 
 ## Compaction, snapshots and retention
 
-A level is merged when its window has passed and the level below holds files above it. One job merges at most 128 input files, in one unbroken run of transaction ids: as many as fit its read budget at the smallest read size, so a level-1 window of one file a second up to two minutes long is one merge, as in Go (whose merges have no limit). A merge never deletes its inputs, so a crash at any point leaves a replica that restores.
+A level is merged when its window has passed and the level below holds files above it. One job merges at most 128 input files, taken as one unbroken run of transaction ids (128 is what its read budget holds at the smallest read size). A level-1 window of one file a second, up to two minutes long, is therefore still one merge, as in Go, whose merges have no limit. A longer backlog becomes several files in the level above. A merge never deletes its inputs, so a crash at any point leaves a replica that restores.
 
 A snapshot is a level-9 file holding every page. One is taken on the schedule, and whenever the replicator cannot prove the WAL continues from what it last replicated: a first sync, a deleted or restarted WAL, a `VACUUM`, a database that went backwards. Each snapshot records its cause.
 
-Deletes are a separate job. By default a level-0 file goes 5 minutes after a level-1 file covers it, and snapshots are kept for 24 hours. A file is deleted only when a higher level covers it and the remaining files still restore the newest state. While any task is degraded, the restore point the replica held when the trouble began is kept.
+Deletes are a separate job. By default a level-0 file is deleted 5 minutes after a level-1 file covers it, and snapshots are kept for 24 hours. A file is deleted only when a higher level covers it and the remaining files still restore the newest state. While any task is degraded, the restore point the replica held when the trouble began is kept.
 
 ## Restore
 
 A restore lists the replica and plans a chain: the newest snapshot at or below the target, then the files that continue from it without a hole, up to the target. The target is the newest state, a transaction id, or an instant. When a file later in the chain holds every page of the database (the copy taken when the WAL no longer continues the replica, or a merge of it), the restore starts from that file and skips the files before it.
 
-It checks every file's checksum before the result is put in place. It builds the database in a scratch file beside the target, syncs it, and only then puts it in place, so the target is absent, as it was, or complete (one open exception with `-force` is in [limitations.md](limitations.md)). If the chain has a hole the restore fails with `Gap`. It never returns a shorter history.
+The restore checks every file's checksum before it uses the result. It builds the database in a scratch file beside the target, syncs it, and only then puts it in place, so the target is always absent, as it was, or complete. If the chain has a hole the restore fails with `Gap`. It never returns a shorter history.
 
 Two limits follow from merging. A transaction older than the level-0 retention can be restored only where a remaining file ends on it. An instant that falls inside a merged file is refused unless `--allow-earlier` asks for the newest state before it.
 
@@ -83,16 +85,16 @@ Separately, `if-replication-stops` decides what a stopped or stuck replicator do
 | Value | At start | While running |
 |---|---|---|
 | `report` | Writes are never held. This is what Go does | Report only |
-| `hold-start` (default) | Writes are held until the start is judged, and stay held if that first attempt stops or the store refuses it (wrong credentials, a missing permission). Best effort: a first attempt that fails any other way releases them | Report only |
+| `hold-start` (default) | Writes are held until the start is judged, and stay held if the start stops or the store refuses it (wrong credentials, a missing permission). Best effort: attempts that keep failing any other way for 15 seconds release them | Report only |
 | `stop-app` | As `hold-start` | Writes are also held when replication stops, or when a commit has waited longer than `max-unreplicated-age` (10 minutes by default) and a fresh attempt fails |
 
-"Held" means the replicator keeps SQLite's write lock, so every write, from any process, fails with "database is locked". Reads go on. Under `lsr replicate -exec` the application is also not started, or is stopped. A store that is down does not hold writes at start past the first failed attempt, which with a store that hangs is the request deadline (60 seconds). A refusal holds them.
+"Held" means the replicator keeps SQLite's write lock, so every write, from any process, fails with "database is locked". Reads go on. Under `lsr replicate -exec` the application is also not started, or is stopped. A store that is down holds writes at start for 15 seconds of failed attempts and then releases them; a store that hangs holds them for the request deadline (60 seconds) as well ([decisions/D207.md](decisions/D207.md)). A refusal holds them until the store accepts.
 
 The hold at start ends once the replica is listed and the start is decided. A first snapshot, when one is needed, is taken after that, with writes allowed. The one long hold is a start with no working folder, which compares the database with the replica before it lets writes through.
 
 ## The working folder
 
-Beside each database is a folder named `.<name>-litestream`, as with Go, holding the staged level-0 files under `ltx/0/`. Go and litestream-rs resume from each other's files there. Two files in it are litestream-rs's own, and Go neither reads nor removes them:
+Beside each database is a folder named `.<name>-litestream`, as with Go, holding the staged level-0 files under `ltx/0/`. The config keys, the command-line flags and the error messages call it the meta directory (`meta-path`, `--meta-dir`). Go and litestream-rs resume from each other's files there. Two files in it are litestream-rs's own, and Go neither reads nor removes them:
 
 - `lsr-lock`: an exclusive lock held while a replicator runs, so two never stage into one folder. `lsr replicate` waits for it; the library refuses the second start. It excludes only on a local filesystem, and it does not exclude a Go process.
 - `lsr-takeover`: one line saying this database may replicate above the bucket's files, through one transaction. `lsr trust-local` writes it, and so does a restore of a database a config names (`lsr restore`, and `restore-if-db-not-exists` at start), so a container that restores at start does not then stop. A restore to a path no config names, a backup or a copy, leaves only the database, as Go's does ([decisions/D215.md](decisions/D215.md)).

@@ -1,7 +1,7 @@
 diff --git a/crates/sim/src/run/create_only.rs b/crates/sim/src/run/create_only.rs
 --- a/crates/sim/src/run/create_only.rs
 +++ b/crates/sim/src/run/create_only.rs
-@@ -111,7 +111,9 @@
+@@ -163,7 +163,9 @@ impl Runner {
              return;
          }
          let sent = LateSent {
@@ -11,4 +11,4 @@ diff --git a/crates/sim/src/run/create_only.rs b/crates/sim/src/run/create_only.
 +                || self.report.crashes > 0,
              events: self.w.remote_recorder.events().len(),
              files: self.w.remote_raw.stored(),
-         };
+             distrusted: self.w.distrusted(),

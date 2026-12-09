@@ -23,6 +23,7 @@
 
 mod actor;
 mod app;
+mod chain_tip;
 mod checkpoint;
 mod compact;
 #[cfg(any(test, feature = "testing"))]

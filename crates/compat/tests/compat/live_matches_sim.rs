@@ -432,7 +432,6 @@ impl<S: WalSource, P: PageSource, C: Checkpointer> Engine<S, P, C> {
             &mut lsr_core::PageChecksumTable::new(),
             &mut self.ck,
             &self.staging,
-            &self.cfg,
             &lsr_core::CheckpointConfig::default(),
             None,
             &lsr_core::FakeClock::new(Timestamp::from_unix_millis(self.now)),

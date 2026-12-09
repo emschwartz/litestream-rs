@@ -1,0 +1,11 @@
+# The same plant as held-back-copy-followed-by-the-passive, against the simulator: the barrier
+# oracle finds the backlog the PASSIVE copies once the reader has let go.
+name = "held-back-copy-followed-by-the-passive-sim"
+fix = "claude/barrier-frames"
+package = "lsr-sim"
+patch = "held-back-copy-followed-by-the-passive"
+test_bin = "sim"
+tests = [
+    "barrier::a_backlog_whose_reader_leaves_after_the_copy_is_not_copied_under_the_barrier",
+]
+unaided = 50
