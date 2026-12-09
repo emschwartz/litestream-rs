@@ -2073,12 +2073,13 @@ impl Runner {
             | Event::CheckpointHeldBack {
                 mode: lsr_core::CheckpointMode::Truncate,
             } => self.nothing_staged_waits(),
-            // The newest file on the replica is damaged and no local copy is left to repair it.
+            // The newest file on the replica is damaged and no local copy is left to repair it, or a
+            // higher file already holds it, so the copy may not go over it.
             Event::Degraded {
                 task: Task::Sync | Task::Upload,
                 cause: DegradedCause::RemoteCorrupt,
                 ..
-            } => self.tip_damaged(),
+            } => self.tip_damaged() || self.tip_damaged_under_held_file(),
             // Nothing staged can go up until an operator acts, and the drain ends at its deadline.
             Event::Degraded {
                 task: Task::Sync | Task::Upload,
@@ -2123,15 +2124,52 @@ impl Runner {
         })
     }
 
+    /// Whether the replica's newest level-0 file, as a boot reads it back, is one the store itself
+    /// damaged, whose bytes are still damaged now ([`Self::damaged_tip_key`]), while a level 1 to
+    /// 9 file on the replica already holds its newest transaction. The engine then never writes its
+    /// staged copy over the damage: the transaction would have a second content beside the higher
+    /// file, so it reports `RemoteCorrupt` until an operator acts (docs/decisions/D063.md, D477).
+    /// Read from the store's own bytes, never the engine's word; a copy still staged changes
+    /// nothing here, unlike [`Self::tip_damaged`].
+    fn tip_damaged_under_held_file(&self) -> bool {
+        self.damaged_tip_key().is_some_and(|key| {
+            let tip = key.range().max();
+            self.w.remote_raw.stored().iter().any(|info| {
+                info.key.level() != lsr_core::Level::ZERO && info.key.range().contains(tip)
+            })
+        })
+    }
+
+    /// The replica's newest level-0 key as a boot reads it back (of the keys that end at the
+    /// replica's newest id, the one that starts first, so a bridge when there is one), when the
+    /// store damaged it and its stored bytes still do not decode whole; `None` otherwise. The
+    /// store's record alone keeps a key it damaged once even after a whole write over it.
+    fn damaged_tip_key(&self) -> Option<FileKey> {
+        let tip = self.w.remote_newest().and_then(Txid::new)?;
+        let tail = (self.w.remote_raw.stored().into_iter())
+            .map(|info| info.key)
+            .filter(|key| key.level() == lsr_core::Level::ZERO && key.range().max() == tip)
+            .min_by_key(|key| key.range().min())?;
+        let torn = crate::world::read_all(&self.w.remote_raw, &tail)
+            .is_ok_and(|bytes| crate::world::decoded(&bytes).is_none());
+        (torn && self.w.remote_faults.damaged().contains(&tail)).then_some(tail)
+    }
+
     /// The staged files past the replica's newest transaction, while that one is damaged for good
-    /// ([`Self::tip_damaged`]); empty otherwise.
+    /// ([`Self::tip_damaged`]); with the tip's own staged copy too when a higher file holds the
+    /// tip ([`Self::tip_damaged_under_held_file`]), since the engine keeps that copy as well; empty
+    /// otherwise.
     fn staged_past_damaged_tip(&self) -> Vec<FileKey> {
-        if !self.tip_damaged() {
+        let held = self.tip_damaged_under_held_file();
+        if !self.tip_damaged() && !held {
             return Vec::new();
         }
         let tip = self.w.remote_newest();
         let mut staged = self.w.staged_level_zero();
-        staged.retain(|key| Some(key.range().max().get()) > tip);
+        staged.retain(|key| {
+            let max = Some(key.range().max().get());
+            max > tip || (held && max == tip)
+        });
         staged
     }
 
@@ -2232,6 +2270,9 @@ impl Runner {
                     owed = self.staged_past_damaged_tip();
                     if !owed.is_empty() {
                         self.report.reach.bump("drain.damaged_tip");
+                    }
+                    if self.tip_damaged_under_held_file() {
+                        self.report.reach.bump("drain.damaged_tip_held_above");
                     }
                     self.actor
                         .begin_shutdown(self.actor.shutdown_deadline(self.now()));
