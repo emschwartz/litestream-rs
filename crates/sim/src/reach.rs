@@ -173,6 +173,26 @@ pub const REQUIRED: &[&str] = &[
 /// listed generator gap.
 pub const UNREQUIRED: &[(&str, &str)] = &[
     (
+        "budget.corrupt_retry.charged",
+        "maintenance ticks reporting RemoteCorrupt that the read budget charged a retry of the compaction over a damaged file (docs/decisions/D458.md); the scenario `remote_corrupt::each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs` floors it",
+    ),
+    (
+        "budget.corrupt_retry.uncharged",
+        "maintenance ticks reporting RemoteCorrupt that the read budget charged nothing: no read that tick touched a key the store damaged, or the level's retries already reached Go's one an interval (docs/decisions/D458.md)",
+    ),
+    (
+        "budget.corrupt_retry_inputs",
+        "the read budget's charge for retries of a compaction over a file the store damaged behind a sound header and tail (docs/decisions/D458.md): needs a corrupt publish at level 0 or above that no boot's read-back finds; the scenario `remote_corrupt::each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs` holds it",
+    ),
+    (
+        "recovery_over_damage.judged",
+        "a maintenance recovery after the store's record showed a level's merge failing over a damaged input, judged against that level's inputs (docs/decisions/D458.md): needs a corrupt publish no boot's read-back finds and then a recovery; the scenario `remote_corrupt::an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered` floors it",
+    ),
+    (
+        "recovery_over_damage.skipped",
+        "a maintenance recovery with no merge over a damaged input seen in this process, which the recovery judge has nothing to check against (docs/decisions/D458.md)",
+    ),
+    (
         "second_writer.tainted.wrong_unsignalled",
         "a wrong restore inside another writer's range before the engine owed its stop, or one it could never see (a same-length put, a file an earlier process put): counted, not failed (docs/decisions/D321.md)",
     ),

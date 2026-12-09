@@ -2878,6 +2878,8 @@ impl Actor {
             .maintain
             .state
             .set_kept_restore_point(self.kept.kept_restore_point());
+        // Before the decision: a pass that waits reports the recovery (`Self::act_on`).
+        self.engine.maintain.state.settle_damage(planned, true);
         let decided = {
             let (cfg, state) = (&self.kept.cfg.maintenance, &mut self.engine.maintain.state);
             let mut step = |resolved: &ResolvedCreatedAt| {
@@ -3052,6 +3054,27 @@ impl Actor {
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
                 self.owe_read_back(fault);
+                // Running a merge over a damaged input again reads every input again; Go does
+                // so once a level interval (its compaction monitor waits for the next one after
+                // a failure), and the doubling wait alone came sooner (docs/decisions/D458.md).
+                if fault == Fault::RemoteCorrupt
+                    && let Job::Compact(compact) = job
+                    && let Some(interval) = self.kept.cfg.maintenance.interval(compact.level())
+                {
+                    // The whole interval, past the five minutes every other retry wait is
+                    // capped at: the owner's ruling, to match Go (docs/decisions/D458.md).
+                    let until = now.saturating_add(interval.as_duration());
+                    let input =
+                        if let MaintainError::Compact(CompactError::Input { key, .. }) = &err {
+                            Some(*key)
+                        } else {
+                            None
+                        };
+                    self.engine
+                        .maintain
+                        .state
+                        .hold_over_damage(compact.level(), until, input);
+                }
                 let waiter = self.job_waiter(job, now);
                 return self.fault(waiter, fault, now);
             }
@@ -3123,7 +3146,10 @@ impl Actor {
     /// (or another level's job) is not its success.
     fn maintained(&mut self, now: Timestamp) {
         let task = self.kept.tasks.get_mut(Task::Maintenance);
-        if self.engine.maintain.state.backing_off(now) {
+        let state = &self.engine.maintain.state;
+        // A level held over a damaged input still fails when it runs again: lower levels run
+        // first, and their success is not a recovery (docs/decisions/D458.md).
+        if state.backing_off(now) || state.held_over_damage() {
             task.clear_wait();
         } else {
             task.succeed();

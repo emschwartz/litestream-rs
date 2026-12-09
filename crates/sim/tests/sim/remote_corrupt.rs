@@ -234,6 +234,14 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
         report.reach.get("second_writer.remote_corrupt_excused") > 0,
         "the excuse was not counted"
     );
+    // The read budget's floor on its uncharged reports (docs/decisions/D458.md): with nothing
+    // damaged, no report is a merge over a damaged input, and none earns its inputs.
+    assert!(
+        report.reach.get("budget.corrupt_retry.uncharged") > 0,
+        "{:?}",
+        report.reach
+    );
+    assert_eq!(report.reach.get("budget.corrupt_retry.charged"), 0);
     // One refusal, judged once and excused once: a second refusal of the same chain, or one the
     // excuse did not take, shows here.
     assert_eq!(
@@ -687,4 +695,349 @@ fn a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain() {
         );
     }
     assert!(short > 0, "the store left no short object in any run");
+}
+
+/// A level-0 file the store kept damaged behind a sound header and tail, below six later ones:
+/// the boot's read-back passes it (`docs/decisions/D272.md`) and every retry of the level-1
+/// compaction reads all seven inputs again before maintenance reports `RemoteCorrupt` once
+/// more. The read budget allowed each retry two reads, as if it read one header and one
+/// file, and failed the run (fresh simulator seed 0x4fdc8f597c7fa0e6: 104 retries over about
+/// 124 inputs each). A retry is charged the inputs of the compaction over the damaged file.
+#[test]
+fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
+    let ladder = lsr_sim::ladder::Ladder::new(
+        vec![2943, 14715, 73575],
+        220_725,
+        339_802,
+        Some(25751),
+        1638,
+    )
+    .expect("a ladder");
+    let (report, retries) = merge_over_a_damaged_input(Some(ladder));
+    assert!(retries >= 50, "maintenance retried {retries} times");
+    // Judged against excused: every report is counted as charged or not, and most are charged.
+    let charged = report.reach.get("budget.corrupt_retry.charged");
+    let uncharged = report.reach.get("budget.corrupt_retry.uncharged");
+    assert_eq!(charged + uncharged, retries);
+    assert!(charged >= 50, "charged {charged} of {retries}");
+    assert!(
+        report.reach.get("budget.corrupt_retry_inputs") >= 7 * charged,
+        "{:?}",
+        report.reach
+    );
+}
+
+/// A merge that fails on a damaged input is run again no sooner than its level's interval, as
+/// Go's compaction monitor runs it again only at the next interval
+/// (`.upstream/litestream/store.go`, `monitorCompactionLevel`). Under Go's intervals (30 s for
+/// level 1) the engine retried 10 s and then 20 s after a failure, reading every input again.
+#[test]
+fn a_merge_over_a_damaged_input_waits_its_level_interval_before_running_again() {
+    retries_wait(None, std::time::Duration::from_secs(30), 10);
+}
+
+/// The same wait for a level whose interval is longer than the five minutes every other retry
+/// wait is capped at: Go waits the whole interval, and so does the engine (the owner's ruling in
+/// `docs/decisions/D458.md`). The engine waited at most five minutes.
+#[test]
+fn a_merge_over_a_damaged_input_waits_a_level_interval_past_five_minutes() {
+    let ladder =
+        lsr_sim::ladder::Ladder::new(LONG_LEVELS.to_vec(), 86_400_000, 86_400_000, None, 1_000);
+    retries_wait(ladder, std::time::Duration::from_secs(600), 2);
+}
+
+/// Level intervals of ten minutes, an hour and two hours.
+const LONG_LEVELS: [u64; 3] = [600_000, 3_600_000, 7_200_000];
+
+/// Runs the shrunk merge under `ladder` and asserts at least `least` reports of maintenance
+/// degraded `RemoteCorrupt`. Each retry of one process's spell ran at least `interval` after the
+/// last and no later than the first tick past the until the engine announced, and each announced
+/// wait is no longer than `interval` past its tick, plus that tick's step.
+fn retries_wait(
+    ladder: Option<lsr_sim::ladder::Ladder>,
+    interval: std::time::Duration,
+    least: usize,
+) {
+    assert!(ladder.is_some() || interval == std::time::Duration::from_secs(30));
+    let (report, _) = merge_over_a_damaged_input(ladder);
+    // Each attempt: its spell's start, the instant of the tick it ran in, the instant of the last
+    // maintenance pass before that one, its until, and the step from the last tick at an earlier
+    // instant, which the engine's clock may have reached.
+    let mut ticks: (Option<lsr_ltx::Timestamp>, Option<lsr_ltx::Timestamp>) = (None, None);
+    let mut passes: Vec<lsr_ltx::Timestamp> = Vec::new();
+    // Each tick that did other work: a job other than this merge may take the turn at its until.
+    let mut busy: Vec<lsr_ltx::Timestamp> = Vec::new();
+    let mut attempts = Vec::new();
+    for seen in &report.seen {
+        if let Seen::Event(event) = seen
+            && !matches!(
+                event,
+                Event::Idle
+                    | Event::Maintained {
+                        event: lsr_core::MaintainedEvent::Waiting { .. },
+                        ..
+                    }
+                    | Event::Degraded { .. }
+            )
+        {
+            busy.extend(ticks.0);
+        }
+        match seen {
+            Seen::Tick { at, .. } if ticks.0 != Some(*at) => ticks = (Some(*at), ticks.0),
+            Seen::Tick { .. } => {}
+            Seen::Event(Event::Maintained { .. }) => passes.extend(ticks.0),
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                since,
+                until,
+            }) => {
+                if let (Some(at), earlier) = ticks {
+                    let before = passes.iter().rev().find(|pass| **pass < at).copied();
+                    let step = earlier.map_or(std::time::Duration::ZERO, |earlier| {
+                        at.saturating_duration_since(earlier)
+                    });
+                    attempts.push((*since, at, before, *until, step));
+                    passes.push(at);
+                }
+            }
+            Seen::Event(_)
+            | Seen::Stop(_)
+            | Seen::Recovered(_)
+            | Seen::Snapshot(_)
+            | Seen::Oracle => {}
+        }
+    }
+    assert!(attempts.len() >= least, "{} reports", attempts.len());
+    // When each retry really ran, from the ticks it ran in, not from what the engine announced:
+    // no sooner than the interval after the last, and in the first maintenance pass after the
+    // announced until or the one at it, give or take the announcing tick's step, as below. Past
+    // that only while other work held every tick since.
+    for pair in attempts.windows(2) {
+        let [
+            (since_a, at_a, _, until_a, step_a),
+            (since_b, at_b, before_b, _, _),
+        ] = pair
+        else {
+            continue;
+        };
+        if since_a != since_b {
+            continue;
+        }
+        let gap = at_b.saturating_duration_since(*at_a);
+        assert!(
+            gap >= interval,
+            "retried {gap:?} after the last: {attempts:?}"
+        );
+        let due = until_a.saturating_add(*step_a);
+        assert!(
+            before_b.is_none_or(|before| before <= due),
+            "retried at {at_b:?}, a pass past {until_a:?} went by first: {attempts:?}"
+        );
+        assert!(
+            *at_b <= due || busy.iter().any(|tick| *tick >= *until_a && tick < at_b),
+            "retried at {at_b:?}, past {until_a:?} and a {step_a:?} step with nothing else to do: {attempts:?}"
+        );
+    }
+    // What the engine announced: the level's interval from the attempt's tick, give or take the
+    // step from the tick before, which the engine's clock may have reached.
+    for (_, at, _, until, step) in &attempts {
+        let wait = until.saturating_duration_since(*at);
+        assert!(
+            wait <= interval.saturating_add(*step),
+            "announced {wait:?} past its tick, over {interval:?} and a {step:?} step"
+        );
+    }
+}
+
+/// Nine operations shrunk from the seed: a corrupt publish of a level-0 file a kill leaves on the
+/// replica, then a long hold while maintenance retries the merge over it. Returns the report and
+/// how many times maintenance reported `RemoteCorrupt`.
+fn merge_over_a_damaged_input(
+    ladder: Option<lsr_sim::ladder::Ladder>,
+) -> (lsr_sim::RunReport, u64) {
+    let ops = [
+        Op::SecondWriter { ticks: 4 },
+        Op::CommitInTick { pages: 0 },
+        Op::SecondWriter { ticks: 2 },
+        Op::CommitInTick { pages: 0 },
+        Op::SecondWriter { ticks: 4 },
+        Op::SecondWriter { ticks: 2 },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::CorruptPublish,
+        },
+        Op::Hold {
+            hold: Hold::ReadersHeld,
+            ticks: 4,
+        },
+        Op::Hold {
+            hold: Hold::Wal(WalOp::TruncateAtFrame(0)),
+            ticks: 185,
+        },
+    ];
+    let opts = Opts {
+        overlap: true,
+        latency_tail: true,
+        after_restart: AfterRestart::Busy,
+        truncate_pages: std::num::NonZeroU32::new(2),
+        ladder,
+        record: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x4fdc_8f59_7c7f_a0e6), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    // What the charge rests on: the store's own record of the damaged object, and the engine
+    // reporting it again and again.
+    assert!(
+        !report.remote_damaged.is_empty(),
+        "the store damaged nothing"
+    );
+    let retries = report
+        .seen
+        .iter()
+        .filter(|seen| {
+            matches!(
+                seen,
+                Seen::Event(Event::Degraded {
+                    task: Task::Maintenance,
+                    cause: DegradedCause::RemoteCorrupt,
+                    ..
+                })
+            )
+        })
+        .count();
+    (report, u64::try_from(retries).expect("a count"))
+}
+
+/// A level-2 merge over a damaged level-1 file fails and holds level 2 for its interval. Levels
+/// are planned lowest first, so when the hold ends a level-1 merge runs and succeeds before level
+/// 2 runs again. Maintenance must not report that success as a recovery while level 2 is still
+/// held over the damaged file: the next level-2 merge degrades again, and health flaps.
+#[test]
+fn maintenance_does_not_recover_while_a_level_waits_over_a_damaged_input() {
+    let mut scenario = lsr_sim::scenario::corrupt_l1_publish_then_power_loss();
+    // Past the power loss and its restore, half an hour in five-minute steps: level 2's
+    // interval, so level 2 merges over the damaged file again at each.
+    let restore = scenario
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::Restore))
+        .unwrap();
+    scenario.ops.truncate(restore + 1);
+    for _ in 0..6 {
+        scenario.ops.push(Op::Commit {
+            pages: 2,
+            grow: false,
+        });
+        scenario.ops.extend(std::iter::repeat_n(Op::Tick, 4));
+        scenario.ops.push(Op::ClockJump(300_000));
+        scenario.ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    }
+    let opts = Opts {
+        record: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(scenario.seed, &scenario.ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        !report.remote_damaged.is_empty(),
+        "the store damaged nothing"
+    );
+    let mut recovered = false;
+    let mut degraded = 0;
+    for seen in &report.seen {
+        match seen {
+            Seen::Recovered(Task::Maintenance) => recovered = true,
+            Seen::Event(Event::Booted { .. }) => recovered = false,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            }) => {
+                degraded += 1;
+                assert!(
+                    !recovered,
+                    "recovered, then degraded again: {:?}",
+                    report.seen
+                );
+            }
+            Seen::Recovered(_)
+            | Seen::Event(_)
+            | Seen::Stop(_)
+            | Seen::Snapshot(_)
+            | Seen::Oracle
+            | Seen::Tick { .. } => {}
+        }
+    }
+    assert!(degraded >= 3, "{degraded} reports");
+}
+
+/// With retention off and no writes, the snapshot that covers a damaged level-1 file is the last
+/// job for a day. The next listing shows level 2 starting above it, which ends the hold over the
+/// damage, and that pass reports the recovery as it waits: no other job's success comes first
+/// (`docs/decisions/D458.md`).
+#[test]
+fn an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered() {
+    let scenario = lsr_sim::scenario::corrupt_l1_publish_then_power_loss();
+    let opts = Opts {
+        record: true,
+        retention: lsr_core::RetentionMode::Off,
+        ..Opts::default()
+    };
+    let report = match run_ops(scenario.seed, &scenario.ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    assert!(
+        !report.remote_damaged.is_empty(),
+        "the store damaged nothing"
+    );
+    let job = |seen: &Seen| match seen {
+        Seen::Event(Event::Maintained { event, .. }) => !matches!(
+            event,
+            lsr_core::MaintainedEvent::Waiting { .. } | lsr_core::MaintainedEvent::Replan
+        ),
+        Seen::Event(_)
+        | Seen::Stop(_)
+        | Seen::Recovered(_)
+        | Seen::Snapshot(_)
+        | Seen::Oracle
+        | Seen::Tick { .. } => false,
+    };
+    let snapshot = report
+        .seen
+        .iter()
+        .rposition(|seen| {
+            matches!(
+                seen,
+                Seen::Event(Event::Maintained {
+                    event: lsr_core::MaintainedEvent::Snapshot(_),
+                    ..
+                })
+            )
+        })
+        .unwrap();
+    let after = report.seen.get(snapshot + 1..).unwrap_or_default();
+    let recovered = after
+        .iter()
+        .position(|seen| matches!(seen, Seen::Recovered(Task::Maintenance)));
+    let next_job = after.iter().position(job);
+    assert!(
+        recovered.is_some_and(|recovered| next_job.is_none_or(|job| recovered < job)),
+        "recovered at {recovered:?}, the next job at {next_job:?}: {:?}",
+        report.seen
+    );
+    // The recovery judge's floor: this recovery came after a level held over the damage.
+    assert!(
+        report.reach.get("recovery_over_damage.judged") >= 1,
+        "{:?}",
+        report.reach
+    );
 }
