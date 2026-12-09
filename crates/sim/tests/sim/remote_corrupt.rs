@@ -234,6 +234,14 @@ fn a_chain_of_both_writers_files_is_reported_as_remote_corrupt() {
         report.reach.get("second_writer.remote_corrupt_excused") > 0,
         "the excuse was not counted"
     );
+    // The read budget's floor on its uncharged reports (docs/decisions/D458.md): with nothing
+    // damaged, no report is a merge over a damaged input, and none earns its inputs.
+    assert!(
+        report.reach.get("budget.corrupt_retry.uncharged") > 0,
+        "{:?}",
+        report.reach
+    );
+    assert_eq!(report.reach.get("budget.corrupt_retry.charged"), 0);
 }
 
 /// The store keeps 1 byte less than it was sent of the newest level-0 file, and then `lost` says

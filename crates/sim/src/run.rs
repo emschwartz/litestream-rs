@@ -625,8 +625,8 @@ struct Runner {
     /// The read charge for retries of a compaction over a file the store damaged
     /// (`crate::budget::Spent::corrupt_inputs`).
     corrupt: crate::budget::CorruptRetries,
-    /// The replica keys the tick being judged read to their end, as the store saw them: a merge's
-    /// body reads, never a read-back's header and tail.
+    /// The replica keys the tick being judged read whole, as the store saw them
+    /// (`RecorderLog::take_whole_reads`).
     tick_reads: std::collections::BTreeSet<FileKey>,
     /// Bucket rollbacks and removals of the newest file: each may cost the
     /// engine a relist once it learns of the loss.
@@ -855,6 +855,8 @@ impl Runner {
         self.go_watch = false;
         self.barrier.process_died();
         self.fail_stop.started();
+        // Go compacts at once when it starts, so a new process's first merge is Go's too.
+        self.corrupt.process_started();
         self.staged_at_start = self.w.staged_level_zero();
         self.booted = false;
         self.w.start_driver();
@@ -1243,9 +1245,9 @@ impl Runner {
         let taken0 = self.w.sqlite.taken_injections().len();
         self.denials_baseline();
         drop(self.w.remote_recorder.take_listed());
-        drop(self.w.remote_recorder.take_body_reads());
+        drop(self.w.remote_recorder.take_whole_reads());
         let ended = self.run_one(plan);
-        self.tick_reads = self.w.remote_recorder.take_body_reads();
+        self.tick_reads = self.w.remote_recorder.take_whole_reads();
         let mut shown = self.w.remote_recorder.take_listed();
         // The fault layer fails a listing above the recorder, which then never sees it.
         shown.failed |= op_faults(&self.w.remote_faults, lsr_core::StoreOp::List) > list_faults0;
@@ -3863,25 +3865,34 @@ impl Runner {
 }
 
 impl Runner {
-    /// Charges a `RemoteCorrupt` retry of maintenance to the read budget (`docs/decisions/D458.md`):
-    /// the compaction whose reads this tick touched a key the store damaged merged its inputs
-    /// again. The level comes from the store's record of the tick's reads, never from the
-    /// engine. A tick that read no damaged key, or past Go's once an interval, is charged nothing.
+    /// Charges a `RemoteCorrupt` retry of maintenance to the read budget (`docs/decisions/D458.md`)
+    /// when the store's record of the tick's reads shows a merge: a key the store damaged and
+    /// another of the same level's pending inputs, each read whole. That level's compaction merged
+    /// its inputs again. Never from the engine's state. A tick that shows no such merge, or that
+    /// comes sooner than Go's once an interval, is charged nothing.
     fn charge_corrupt_retry(&mut self, began: Timestamp) {
         let damaged = self.w.remote_faults.damaged();
-        let source = self
-            .tick_reads
-            .iter()
-            .filter(|key| damaged.contains(key))
-            .map(|key| key.level())
-            .max();
-        let job = source.and_then(|source| {
+        let merged = |pending: &[FileKey], reads: &std::collections::BTreeSet<FileKey>| {
+            let read: Vec<&FileKey> = pending.iter().filter(|key| reads.contains(key)).collect();
+            read.len() >= 2 && read.iter().any(|key| damaged.contains(key))
+        };
+        let source = lsr_core::Level::ALL
+            .into_iter()
+            .filter(|level| level.get() < 8)
+            .map(|level| (level, self.w.remote_pending(level)))
+            .filter(|(_, pending)| merged(pending, &self.tick_reads))
+            .map(|(level, pending)| (level, u64::try_from(pending.len()).unwrap_or(u64::MAX)))
+            .last();
+        let job = source.and_then(|(source, inputs)| {
             let destination = lsr_core::Level::new(source.get().saturating_add(1))?;
             let interval = self.maintenance.interval(destination)?;
-            Some((source, destination, interval.millis()))
+            // The engine's wait is capped at MAX_BACKOFF (D7), so Go's interval is too.
+            let interval = interval
+                .millis()
+                .min(u64::try_from(lsr_core::MAX_BACKOFF.as_millis()).unwrap_or(u64::MAX));
+            Some((inputs, destination, interval))
         });
-        let charged = job.is_some_and(|(source, destination, interval)| {
-            let inputs = self.w.remote_inputs_at(source);
+        let charged = job.is_some_and(|(inputs, destination, interval)| {
             let charged = self.corrupt.charge(destination, inputs, interval, began);
             if charged {
                 self.report.reach.add("budget.corrupt_retry_inputs", inputs);

@@ -132,6 +132,12 @@ impl CorruptRetries {
         true
     }
 
+    /// A new process started: Go runs each level's compaction at once when it starts, so the
+    /// first retry of each level after this is charged whatever came before.
+    pub fn process_started(&mut self) {
+        self.charged.clear();
+    }
+
     /// The inputs charged so far ([`Spent::corrupt_inputs`]).
     #[must_use]
     pub const fn inputs(&self) -> u64 {
@@ -450,6 +456,20 @@ mod tests {
         assert!(!retries.charge(level(1), 7, 30_000, at(30_001)));
         assert!(retries.charge(level(2), 3, 60_000, at(30_001)));
         assert_eq!(retries.inputs(), 7 + 7 + 3);
+    }
+
+    /// Go runs each level's compaction at once when a process starts, so a new process's first
+    /// retry is charged even inside the interval of the last one; its second is not.
+    #[test]
+    fn a_new_process_has_its_first_retry_charged() {
+        let level = Level::new(1).unwrap();
+        let at = Timestamp::from_unix_millis;
+        let mut retries = CorruptRetries::default();
+        assert!(retries.charge(level, 7, 30_000, at(0)));
+        assert!(!retries.charge(level, 7, 30_000, at(5_000)));
+        retries.process_started();
+        assert!(retries.charge(level, 7, 30_000, at(6_000)));
+        assert!(!retries.charge(level, 7, 30_000, at(7_000)));
     }
 
     /// Two hours of retries at a correct engine's 300 s cap, then an engine that forgot its wait

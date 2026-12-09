@@ -1119,7 +1119,8 @@ impl World {
 
     /// The keys at `level` on the replica past the newest file one level up, read around the
     /// wrappers: the inputs of that level's next compaction.
-    fn remote_pending(&self, level: lsr_core::Level) -> Vec<lsr_core::FileKey> {
+    #[must_use]
+    pub fn remote_pending(&self, level: lsr_core::Level) -> Vec<lsr_core::FileKey> {
         let list = |level| {
             block_on(crate::store::list_whole(&self.remote_raw, level))
                 .map(|listing| listing.files)

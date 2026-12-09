@@ -748,3 +748,38 @@ fn a_failed_put_holds_its_key_only_while_the_bucket_may_still_take_it() {
         assert_eq!(noted, kept, "kept to land late: {kept}");
     }
 }
+
+/// Only a read of every byte from offset 0 counts as reading an object whole (the read budget's
+/// sign of a merge, `docs/decisions/D458.md`): a header, a tail, an end probe and a whole read
+/// that skipped its start do not, a read in chunks that reaches the end does.
+#[test]
+fn only_every_byte_from_the_start_is_a_whole_read() {
+    let recorder = Recorder::new(MemStore::new());
+    let log = recorder.log();
+    let bytes = ltx(1, 1, 1, 1, None);
+    let size = u64::try_from(bytes.len()).unwrap();
+    let (whole, ranged, chunked) = (fkey(0, 1, 1), fkey(0, 2, 2), fkey(0, 3, 3));
+    for key in [whole, ranged, chunked] {
+        block_on(put_bytes(&recorder, key, &bytes)).unwrap();
+    }
+    let len = |n: u64| ReadLen::new(u32::try_from(n).unwrap()).unwrap();
+    let read = |key: FileKey, offset: u64, n: u64| {
+        block_on(recorder.read(&key, offset, len(n))).unwrap();
+    };
+    // A read-back's header and tail, an end probe, and a read to the end that skipped bytes
+    // 100 to 199.
+    read(ranged, 0, 100);
+    read(ranged, size - 25, 25);
+    read(ranged, size - 1, 2);
+    read(ranged, 200, size);
+    // One read past the end, and one in chunks after a header read.
+    read(whole, 0, size + 1_000);
+    read(chunked, 0, 100);
+    read(chunked, 0, 64);
+    read(chunked, 64, size);
+    assert_eq!(
+        log.take_whole_reads().into_iter().collect::<Vec<_>>(),
+        vec![whole, chunked]
+    );
+    assert!(log.take_whole_reads().is_empty());
+}

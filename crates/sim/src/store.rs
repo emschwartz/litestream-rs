@@ -1345,8 +1345,9 @@ struct TapState {
     rejected: Vec<FileKey>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
     listed: Listed,
-    // The keys a read ran to the end of since [`RecorderLog::take_body_reads`] last took them.
-    body_reads: BTreeSet<FileKey>,
+    // By key, since [`RecorderLog::take_whole_reads`] last took them: the bytes read in one run
+    // from offset 0, and whether that run reached the object's end.
+    whole_reads: BTreeMap<FileKey, (u64, bool)>,
     // Deletes of one key with no successful answer.
     unanswered: Vec<FileKey>,
     // When each upload began whose commit failed and did not land, by key and digest: a request
@@ -1472,22 +1473,35 @@ impl RecorderLog {
         std::mem::take(&mut lock(&self.state).listed)
     }
 
-    /// The keys a read ran to the end of since this was last called: an answer shorter than the
-    /// length asked, as a body read in chunks ends. A header or a tail read (a range inside the
-    /// object, as a read-back makes) never is one.
+    /// The keys read whole since this was last called: every byte, in reads that start at offset
+    /// 0 and each begin where the one before ended, the last answered with fewer bytes than it
+    /// asked for. A header read, a tail read and an end probe (ranges inside the object, or a
+    /// read that does not start where the run stands) never make one.
     #[must_use]
-    pub fn take_body_reads(&self) -> BTreeSet<FileKey> {
-        std::mem::take(&mut lock(&self.state).body_reads)
+    pub fn take_whole_reads(&self) -> BTreeSet<FileKey> {
+        std::mem::take(&mut lock(&self.state).whole_reads)
+            .into_iter()
+            .filter(|(_, (_, ended))| *ended)
+            .map(|(key, _)| key)
+            .collect()
     }
 
-    /// Notes `key` when a read of `len` answered with fewer bytes.
-    fn note_body_read(&self, key: FileKey, len: ReadLen, answered: Option<usize>) {
-        let ended = answered.is_some_and(|got| u64::try_from(got).unwrap_or(u64::MAX) < len.get());
-        if ended {
-            self.with(|s| {
-                s.body_reads.insert(key);
-            });
-        }
+    /// Extends `key`'s run of reads from offset 0 by a read of `len` at `offset` that answered
+    /// `answered` bytes. A read at offset 0 starts an unfinished run again.
+    fn note_read(&self, key: FileKey, offset: u64, len: ReadLen, answered: Option<usize>) {
+        let Some(got) = answered.map(|got| u64::try_from(got).unwrap_or(u64::MAX)) else {
+            return;
+        };
+        self.with(|s| {
+            let run = s.whole_reads.entry(key).or_insert((0, false));
+            // A whole read stays one; a new run from 0 replaces only an unfinished one.
+            if offset == 0 && !run.1 {
+                *run = (0, false);
+            }
+            if offset == run.0 && !run.1 {
+                *run = (run.0.saturating_add(got), got < len.get());
+            }
+        });
     }
 
     /// How many events there are: the created-at time the model records per commit.
@@ -1688,7 +1702,7 @@ impl Opened for RecorderOpened {
         Box::pin(async move {
             let out = self.inner.read(offset, len).await;
             log.read_answered(out.as_ref());
-            log.note_body_read(key, len, out.as_ref().ok().map(Vec::len));
+            log.note_read(key, offset, len, out.as_ref().ok().map(Vec::len));
             out
         })
     }
@@ -1720,7 +1734,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         let out = self.inner.read(key, offset, len).await;
         self.log.read_answered(out.as_ref());
         self.log
-            .note_body_read(*key, len, out.as_ref().ok().map(Vec::len));
+            .note_read(*key, offset, len, out.as_ref().ok().map(Vec::len));
         out
     }
 
@@ -1749,7 +1763,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         let out = self.inner.read_with_created_at(file, len).await;
         self.log.read_answered(out.as_ref().map(|(bytes, _)| bytes));
         let answered = out.as_ref().ok().map(|(bytes, _)| bytes.len());
-        self.log.note_body_read(file.key, len, answered);
+        self.log.note_read(file.key, 0, len, answered);
         out
     }
 
