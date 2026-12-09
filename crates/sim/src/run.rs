@@ -1386,15 +1386,7 @@ impl Runner {
             read_faults0,
             (booting, staging_fired),
         )?;
-        // A task's wait is kept only when a request of that task failed in the tick, as the fault
-        // layers logged it: a wait with no failure of its own behind it is the engine's doing and
-        // excuses nothing (docs/decisions/D461.md).
-        let announcing = std::mem::take(&mut self.announcing);
-        let ((sync0, upload0), (sync, upload)) = (task_faults0, self.task_faults());
-        self.announced.keep(Announced {
-            sync: announcing.sync.filter(|_| sync > sync0),
-            upload: announcing.upload.filter(|_| upload > upload0),
-        });
+        self.keep_announced(task_faults0);
         let step = self.after_refusal(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
@@ -1569,6 +1561,19 @@ impl Runner {
             self.w.sqlite.wal_header_salts(),
             self.w.sqlite.our_reader_pins_wal(),
         );
+    }
+
+    /// Keeps a task's wait announced in the tick only when a request of that task failed in it,
+    /// as the fault layers logged it: a wait with no failure of its own behind it is the engine's
+    /// doing and excuses nothing (docs/decisions/D461.md). `before` is [`Self::task_faults`] at
+    /// the tick's start.
+    fn keep_announced(&mut self, before: (u64, u64)) {
+        let announcing = std::mem::take(&mut self.announcing);
+        let ((sync0, upload0), (sync, upload)) = (before, self.task_faults());
+        self.announced.keep(Announced {
+            sync: announcing.sync.filter(|_| sync > sync0),
+            upload: announcing.upload.filter(|_| upload > upload0),
+        });
     }
 
     /// Takes in a tick that ran: records it, checks its retry wait, and
