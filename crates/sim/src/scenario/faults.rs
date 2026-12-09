@@ -838,6 +838,53 @@ pub fn remote_bitrot_on_list_read() -> Scenario {
     )
 }
 
+/// A Go-shaped writer puts a file at each id of a bridge the engine staged and has not sent
+/// yet, then stops. A restart with a new meta directory puts the id past the replica's tip in
+/// doubt, so the engine stages its bridge over that id and the next; its put fails, and the
+/// other writer's files go up at both ids before the engine lists again. The file at the
+/// bridge's second id records no WAL chain checksum, so it is not the engine's own, and the
+/// engine stops for another writer instead of building its cap on it (`docs/decisions/D478.md`).
+/// Before, the engine confirmed the other writer's file and put its cap above it.
+#[must_use]
+pub fn go_writes_inside_an_unsent_bridge() -> Scenario {
+    let failed_put = |ahead| {
+        remote_fault(
+            StoreOp::Upload,
+            ahead,
+            FaultShape::Error(transient(StoreOp::Upload)),
+        )
+    };
+    let mut s = build(
+        "go_writes_inside_an_unsent_bridge",
+        vec![
+            live(),
+            vec![
+                Op::Remote(RemoteOp::GoStart),
+                Op::Shutdown,
+                Op::Meta(MetaOp::DeleteAll),
+                failed_put(0),
+                failed_put(1),
+                failed_put(2),
+                Op::Restart,
+                Op::Tick,
+                Op::Tick,
+                Op::Tick,
+                Op::Tick,
+                commit(1, false),
+                Op::Remote(RemoteOp::GoPut),
+                commit(1, false),
+                Op::Remote(RemoteOp::GoPut),
+                Op::Crash(crate::sqlite::CrashKind::Process),
+            ],
+            ticks(SETTLE),
+            vec![Op::Restore],
+        ],
+        vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle],
+    );
+    s.check = Some(quiet_after_stop);
+    s
+}
+
 /// Another writer put two transactions on the replica while the engine staged
 /// one. The upload's reply is lost, so the engine lists, and finds the replica
 /// ahead of everything it staged.
