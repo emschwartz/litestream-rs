@@ -4380,6 +4380,28 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
     }
 }
 
+/// The task whose request a call of `op` on `store` for `key` was, when a fault failed it:
+/// a level-0 key is a commit's way to the replica (staged by sync, read back and put by upload);
+/// any other key (a compaction's or a snapshot's output, a scratch snapshot) and a call with no
+/// key are another task's, which no commit waits on (`docs/decisions/D461.md`).
+fn task_of_failure(
+    store: crate::generate::Target,
+    op: lsr_core::StoreOp,
+    key: Option<FileKey>,
+) -> Option<Task> {
+    use crate::generate::Target;
+    use lsr_core::StoreOp;
+    if !key.is_some_and(|key| key.level() == lsr_core::Level::ZERO) {
+        return None;
+    }
+    match (store, op) {
+        (Target::Staging, StoreOp::Upload) => Some(Task::Sync),
+        (Target::Staging, StoreOp::Read) | (Target::Remote, StoreOp::Upload) => Some(Task::Upload),
+        (Target::Staging | Target::Remote, StoreOp::List | StoreOp::Delete)
+        | (Target::Remote, StoreOp::Read) => None,
+    }
+}
+
 /// The retry waits of the two tasks a commit's file passes through on its way up.
 #[derive(Clone, Copy, Debug, Default)]
 struct Announced {

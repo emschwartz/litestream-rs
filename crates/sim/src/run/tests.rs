@@ -286,3 +286,43 @@ fn an_announced_wait_is_cleared_by_its_own_tasks_success() {
     kept.keep(waits);
     assert_eq!(kept.until(), None);
 }
+
+/// A failed request is its task's by key: a level-0 file is a commit's way up, and a compaction's
+/// or snapshot's output is maintenance's, which holds no commit's wait.
+#[test]
+fn a_failed_request_is_its_tasks_by_key() {
+    use crate::generate::Target;
+    use lsr_core::StoreOp;
+    let range = |lo, hi| {
+        lsr_ltx::TxidRange::new(
+            lsr_ltx::Txid::new(lo).unwrap(),
+            lsr_ltx::Txid::new(hi).unwrap(),
+        )
+        .unwrap()
+    };
+    let l0 = Some(FileKey::new(lsr_core::Level::ZERO, range(3, 3)));
+    let l1 = Some(FileKey::new(lsr_core::Level::new(1).unwrap(), range(1, 3)));
+    let snapshot = Some(FileKey::snapshot(lsr_ltx::Txid::MIN));
+    assert_eq!(
+        task_of_failure(Target::Staging, StoreOp::Upload, l0),
+        Some(Task::Sync)
+    );
+    assert_eq!(
+        task_of_failure(Target::Staging, StoreOp::Read, l0),
+        Some(Task::Upload)
+    );
+    assert_eq!(
+        task_of_failure(Target::Remote, StoreOp::Upload, l0),
+        Some(Task::Upload)
+    );
+    for key in [l1, snapshot, None] {
+        for store in [Target::Staging, Target::Remote] {
+            assert_eq!(
+                task_of_failure(store, StoreOp::Upload, key),
+                None,
+                "{key:?}"
+            );
+        }
+    }
+    assert_eq!(task_of_failure(Target::Remote, StoreOp::Read, l0), None);
+}

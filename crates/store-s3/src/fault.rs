@@ -181,6 +181,8 @@ struct Script {
     pending: VecDeque<Fault>,
     seen: Vec<RequestShape>,
     fired: Vec<Fault>,
+    // The URL path of the request each fault in `fired` met, in the same order.
+    fired_paths: Vec<String>,
     paused: Vec<Duration>,
     late: VecDeque<HttpRequest>,
 }
@@ -238,6 +240,12 @@ impl<T: Transport> FaultTransport<T> {
     #[must_use]
     pub fn fired(&self) -> Vec<Fault> {
         self.script().fired.clone()
+    }
+
+    /// The URL path of the request each fault of [`Self::fired`] met, in the same order.
+    #[must_use]
+    pub fn fired_paths(&self) -> Vec<String> {
+        self.script().fired_paths.clone()
     }
 
     /// Requests the client gave up on that have not reached the bucket yet.
@@ -304,6 +312,7 @@ impl<T: Transport> FaultTransport<T> {
             .position(|fault| Some(fault.on()) == shape)?;
         let fault = script.pending.remove(at)?;
         script.fired.push(fault.clone());
+        script.fired_paths.push(request.url().path().to_owned());
         Some(fault)
     }
 }
