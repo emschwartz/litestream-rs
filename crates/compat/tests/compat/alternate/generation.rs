@@ -10,15 +10,16 @@
 //! - Rust, `crates/core/src/recover.rs`: rule 6, salts changed, with a newest staged file read at boot (no
 //!   read lock to prove the restart) is `GenerationChanged`; rule 4, no WAL header
 //!   at all (a TRUNCATE left the file empty), is `WalMissing`.
-//! - Go before upstream db5db08 (through v0.5.19, and the pinned commit), `verifyWithExecutor`
-//!   (`db.go:1782-1925`): a WAL shorter than the newest staged file's end is "wal
+//! - Go before upstream db5db08 (through v0.5.19), `verifyWithExecutor` (`db.go:1782-1925`
+//!   at 1da5cb2, the previous pin): a WAL shorter than the newest staged file's end is "wal
 //!   truncated by another process" (the in-memory `syncedToWALEnd` that excuses it is gone
 //!   after a restart); otherwise salts that changed are "wal header salt reset, snapshotting",
 //!   "last page does not exist in last ltx file, wal overwritten by another process", or "full
 //!   or restart checkpoint detected, snapshotting", whichever branch the offsets reach. Go
 //!   can also continue a changed generation when its last-page heuristic matches and it finds
 //!   no full checkpoint; the test reports that and lets the restores judge it.
-//! - Go from db5db08 on (v0.5.20 and later, `GoBuild::requires_reset_proof`),
+//! - Go from db5db08 on (v0.5.20 and later, the pinned commit among them,
+//!   `GoBuild::requires_reset_proof`),
 //!   `verifyWithExecutor` (`db.go:1865-1940` at v0.5.20): a WAL shorter than the newest staged
 //!   file's end is "wal truncated", and salts that changed are otherwise "wal salt reset". It
 //!   goes on without a snapshot only with a proof the running process made at its own

@@ -566,6 +566,13 @@ impl Run {
                 "{at}: the boot continued {prev} but logged a snapshot cause {cause:?}"
             );
             if expect.may_snapshot() {
+                // A build from upstream db5db08 on has no proof of a reset at boot, so its rule
+                // has no path that continues here (`verifyWithExecutor`, `db.go` at v0.5.20).
+                assert!(
+                    !(process.kind() == Kind::Go && self.reset_proof),
+                    "{at}: Go continued {prev} after the WAL generation changed, with no proof \
+                     of the reset ({expect:?})"
+                );
                 println!("{at}: continued {prev} although the WAL generation changed ({expect:?})");
             }
             return None;
