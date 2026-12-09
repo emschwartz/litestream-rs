@@ -625,4 +625,10 @@ fn an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered() {
         "recovered at {recovered:?}, the next job at {next_job:?}: {:?}",
         report.seen
     );
+    // The recovery judge's floor: this recovery came after a level held over the damage.
+    assert!(
+        report.reach.get("recovery_over_damage.judged") >= 1,
+        "{:?}",
+        report.reach
+    );
 }

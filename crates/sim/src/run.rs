@@ -631,6 +631,9 @@ struct Runner {
     /// The levels whose merge, as the store's record of the reads showed, failed over a damaged
     /// input in this process ([`Runner::judge_recovery_over_damage`]).
     damage_held: std::collections::BTreeSet<lsr_core::Level>,
+    /// The failing level's interval for this tick's `RemoteCorrupt` report, as
+    /// [`Runner::charge_corrupt_retry`] found it: the longest wait [`capped`] allows it.
+    corrupt_wait: Option<Duration>,
     /// Bucket rollbacks and removals of the newest file: each may cost the
     /// engine a relist once it learns of the loss.
     regressions: u32,
@@ -832,6 +835,7 @@ impl Runner {
             corrupt: crate::budget::CorruptRetries::default(),
             attempt_reads: crate::store::Reads::default(),
             damage_held: std::collections::BTreeSet::new(),
+            corrupt_wait: None,
             regressions: 0,
             settling: false,
             pacing: false,
@@ -1572,12 +1576,7 @@ impl Runner {
             self.slew = None;
         }
         let slack = self.slew.map_or(0, |(_, slack)| slack);
-        capped(
-            event,
-            self.w.high.at_least(began),
-            slack,
-            self.longest_interval(),
-        )?;
+        capped(event, self.w.high.at_least(began), slack, self.corrupt_wait)?;
         self.note_recovered()?;
         if let Event::Uploaded(did) = event {
             self.w.acked.on_did(did);
@@ -1939,6 +1938,11 @@ impl Runner {
     /// Maintenance recovered: no level whose merge the store's record showed failing over a
     /// damaged input this process may still hold that input (`docs/decisions/D458.md`).
     fn judge_recovery_over_damage(&mut self) -> Result<(), Violation> {
+        self.report.reach.bump(if self.damage_held.is_empty() {
+            "recovery_over_damage.skipped"
+        } else {
+            "recovery_over_damage.judged"
+        });
         let damaged = self.w.remote_faults.damaged();
         for level in std::mem::take(&mut self.damage_held) {
             let pending = self.w.remote_merge_inputs(level);
@@ -3920,16 +3924,6 @@ impl Runner {
     /// its level's newest file or read beside another pending input of its level. That level's
     /// compaction merged its inputs again. Never from the engine's state. An attempt that shows
     /// no such merge, or that comes sooner than Go's once an interval, is charged nothing.
-    /// The longest level interval in the configuration the driver gave the engine.
-    fn longest_interval(&self) -> Duration {
-        lsr_core::Level::ALL
-            .into_iter()
-            .filter_map(|level| self.maintenance.interval(level))
-            .map(lsr_core::Interval::as_duration)
-            .max()
-            .unwrap_or(Duration::ZERO)
-    }
-
     fn charge_corrupt_retry(&mut self, began: Timestamp) {
         let damaged = self.w.remote_faults.damaged();
         let source = lsr_core::Level::ALL
@@ -3937,11 +3931,28 @@ impl Runner {
             .filter(|level| level.get() < 8)
             .map(|level| (level, self.w.remote_merge_inputs(level)))
             .filter(|(_, pending)| crate::budget::merged(pending, &damaged, &self.attempt_reads))
-            .map(|(level, pending)| (level, u64::try_from(pending.len()).unwrap_or(u64::MAX)))
+            .map(|(level, pending)| {
+                // The inputs the attempt read whole, no more than one merge takes.
+                let read = pending
+                    .iter()
+                    .filter(|key| self.attempt_reads.whole.contains(key))
+                    .count()
+                    .min(lsr_core::MAX_INPUTS);
+                (level, u64::try_from(read).unwrap_or(u64::MAX))
+            })
             .last();
         if let Some((source, _)) = source {
             self.damage_held.insert(source);
         }
+        // The wait the failing level may keep: its own interval, the level above the merge the
+        // store's record shows, or else above the input the engine named in this tick.
+        let failing = source
+            .map(|(source, _)| source)
+            .or_else(|| self.corrupt_input.map(|key| key.level()))
+            .and_then(|source| lsr_core::Level::new(source.get().saturating_add(1)));
+        self.corrupt_wait = failing
+            .and_then(|level| self.maintenance.interval(level))
+            .map(lsr_core::Interval::as_duration);
         let job = source.and_then(|(source, inputs)| {
             let destination = lsr_core::Level::new(source.get().saturating_add(1))?;
             // Go's interval for the level, from the configuration the driver gave the engine.
@@ -4077,16 +4088,21 @@ fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
 /// Every retry wait is capped: a persistent fault's at [`MAX_BACKOFF`], a
 /// retried one's at the later of that and the wait the store named. A merge over a damaged
 /// input waits its level's interval, as Go's runs again only at the next one
-/// (`docs/decisions/D458.md`), so maintenance degraded `RemoteCorrupt` may wait up to
-/// `longest`, the longest level interval the driver configured.
-fn capped(event: &Event, began: Timestamp, slack: u64, longest: Duration) -> Result<(), Violation> {
+/// (`docs/decisions/D458.md`), so maintenance degraded `RemoteCorrupt` may wait the later of
+/// that cap and `level_wait`, the failing level's interval as the driver configured it.
+fn capped(
+    event: &Event,
+    began: Timestamp,
+    slack: u64,
+    level_wait: Option<Duration>,
+) -> Result<(), Violation> {
     let (until, named) = match event {
         Event::Degraded {
             task: Task::Maintenance,
             cause: DegradedCause::RemoteCorrupt,
             until,
             ..
-        } => (*until, Some(longest)),
+        } => (*until, level_wait),
         Event::Degraded { until, .. } => (*until, None),
         Event::Retrying {
             until,

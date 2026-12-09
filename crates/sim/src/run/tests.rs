@@ -180,9 +180,8 @@ fn two_clock_set_backs_add_up_in_the_retry_allowance() {
         fault: Fault::StoreTransient,
         until: at(held.unix_millis() + cap + millis),
     };
-    let hour = Duration::from_secs(3_600);
-    capped(&waits(30_000), held, slack, hour).unwrap();
-    capped(&waits(30_001), held, slack, hour).unwrap_err();
+    capped(&waits(30_000), held, slack, None).unwrap();
+    capped(&waits(30_001), held, slack, None).unwrap_err();
     // Half of the 10 s the wall ran on between the two set-backs closed part of the first lead.
     assert_eq!(slew_after(Some(once), at(1_010_000), 30_000).1, 25_000);
     // A lead that closed long ago adds nothing.
@@ -268,14 +267,14 @@ fn a_drain_is_owed_one_page_cap_after_a_bridge_and_no_second_bridge() {
     );
 }
 
-/// Maintenance degraded `RemoteCorrupt` may wait the longest level interval, as Go's merge over
-/// a damaged input runs again only at its level's next interval (`docs/decisions/D458.md`);
-/// any other degraded wait keeps `MAX_BACKOFF`.
+/// Maintenance degraded `RemoteCorrupt` may wait its failing level's interval, as Go's merge over
+/// a damaged input runs again only at that level's next interval (`docs/decisions/D458.md`), and
+/// never past the five-minute cap any wait keeps unless that interval is longer: a level-1 merge
+/// held for an hour fails. Any other degraded wait keeps the cap.
 #[test]
-fn a_merge_over_a_damaged_input_may_wait_the_longest_level_interval() {
+fn a_merge_over_a_damaged_input_may_wait_its_own_level_interval() {
     let at = Timestamp::from_unix_millis;
     let began = at(1_000_000);
-    let hour = Duration::from_secs(3_600);
     let degraded = |cause, millis: i64| Event::Degraded {
         task: lsr_core::Task::Maintenance,
         cause,
@@ -283,10 +282,15 @@ fn a_merge_over_a_damaged_input_may_wait_the_longest_level_interval() {
         until: at(began.unix_millis() + millis),
     };
     let corrupt = lsr_core::DegradedCause::RemoteCorrupt;
-    capped(&degraded(corrupt, 3_600_000), began, 0, hour).unwrap();
-    capped(&degraded(corrupt, 3_600_001), began, 0, hour).unwrap_err();
     let cap = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
+    let level_one = Some(Duration::from_secs(30));
+    capped(&degraded(corrupt, cap), began, 0, level_one).unwrap();
+    capped(&degraded(corrupt, cap + 1), began, 0, level_one).unwrap_err();
+    capped(&degraded(corrupt, 3_600_000), began, 0, level_one).unwrap_err();
+    let level_three = Some(Duration::from_secs(3_600));
+    capped(&degraded(corrupt, 3_600_000), began, 0, level_three).unwrap();
+    capped(&degraded(corrupt, 3_600_001), began, 0, level_three).unwrap_err();
     let other = lsr_core::DegradedCause::StoreRefused;
-    capped(&degraded(other, cap), began, 0, hour).unwrap();
-    capped(&degraded(other, cap + 1), began, 0, hour).unwrap_err();
+    capped(&degraded(other, cap), began, 0, level_three).unwrap();
+    capped(&degraded(other, cap + 1), began, 0, level_three).unwrap_err();
 }
