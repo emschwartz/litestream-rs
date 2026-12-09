@@ -1449,6 +1449,14 @@ impl RecorderLog {
         lock(&self.state).bodies.get(&(*key, digest)).cloned()
     }
 
+    /// Drops the bytes kept for `keys`, which another hand deleted from the bucket past the
+    /// recorder, so what it keeps stays bounded by the level-0 keys the bucket holds.
+    pub fn forget(&self, keys: &[FileKey]) {
+        lock(&self.state)
+            .bodies
+            .retain(|(kept, _), _| !keys.contains(kept));
+    }
+
     /// The keys sent again with other pages after a put of them was answered with a failure
     /// that may still have landed, in order (`docs/decisions/D425.md`).
     #[must_use]
