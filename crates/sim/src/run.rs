@@ -2556,6 +2556,15 @@ impl Runner {
                                         && decode(&newest)
                                             .is_some_and(|file| file.fields.commit >= top)
                                 })
+                                // And no level-0 input above the shrink holds the page: a merge
+                                // takes the newest copy, so one rewritten there never survives.
+                                && !self.corrupt_reads.iter().any(|above| {
+                                    above.level() == lsr_core::Level::ZERO
+                                        && above.range().min() > info.key.range().max()
+                                        && decode(above).is_some_and(|file| {
+                                            file.pages.iter().any(|(pgno, _)| pgno.get() == top)
+                                        })
+                                })
                         })
                 })
                 && self.engine_files_hold_from(key)
