@@ -165,6 +165,9 @@ struct FaultState {
     // Short objects whose delete has begun and not returned: a crash that drops the call
     // leaves them in the store, as a failed delete would.
     deleting: Vec<FileKey>,
+    // Short objects a crash left in the store by cutting their delete off, that a later delete
+    // removed: damage the store held between the two, which `dealt` keeps counting.
+    kept_then_removed: Vec<FileKey>,
     // Objects a flipped byte reached on a read, once per such read.
     flipped: Vec<FileKey>,
     // Reads, listings and created-at times one batch may hold.
@@ -350,16 +353,24 @@ impl FaultHandle {
         damaged
     }
 
-    /// Every object the store damaged so far, [`Self::damaged`] and those written again since.
+    /// Every object the store damaged so far, [`Self::damaged`] and those written again or
+    /// deleted since, each once, in the order it was first damaged: the list only grows, so a
+    /// caller may compare lengths to tell whether new damage came.
     #[must_use]
     pub fn dealt(&self) -> Vec<FileKey> {
         let state = lock(&self.state);
         let short = state.short_kept.iter().map(|(key, _)| key);
-        short
+        let mut dealt: Vec<FileKey> = Vec::new();
+        for key in short
             .chain(&state.damaged)
             .chain(&state.deleting)
-            .copied()
-            .collect()
+            .chain(&state.kept_then_removed)
+        {
+            if !dealt.contains(key) {
+                dealt.push(*key);
+            }
+        }
+        dealt
     }
 
     /// Calls the fault [`Self::hold`] or [`Self::held`] placed as `held` failed or changed so far.
@@ -529,6 +540,7 @@ impl<S> Faults<S> {
             short_kept: Vec::new(),
             short: Vec::new(),
             deleting: Vec::new(),
+            kept_then_removed: Vec::new(),
             flipped: Vec::new(),
             rejected: Vec::new(),
             widths: [NonZeroUsize::MIN; 3],
@@ -767,15 +779,23 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
             state.damaged.extend(kept);
             return Err(err);
         }
-        {
+        // Calls are awaited one at a time, so a key still marked deleting when a delete of it
+        // begins is one an earlier call left when a crash cut it off.
+        let left_by_crash: Vec<FileKey> = {
             let mut state = lock(&self.state);
             let begun: Vec<FileKey> = keys
                 .iter()
                 .filter(|key| state.short.contains(key))
                 .copied()
                 .collect();
+            let left = begun
+                .iter()
+                .filter(|key| state.deleting.contains(key))
+                .copied()
+                .collect();
             state.deleting.extend(begun);
-        }
+            left
+        };
         let deleted = self.inner.delete(keys).await;
         lock(&self.state).deleting.retain(|key| !keys.contains(key));
         if let Err(err) = deleted {
@@ -792,6 +812,11 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         }
         let mut state = lock(&self.state);
         state.short.retain(|key| !keys.contains(key));
+        for key in left_by_crash {
+            if !state.kept_then_removed.contains(&key) {
+                state.kept_then_removed.push(key);
+            }
+        }
         Ok(())
     }
 

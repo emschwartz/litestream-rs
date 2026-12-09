@@ -317,6 +317,60 @@ fn a_short_object_whose_delete_a_crash_cut_off_is_damage_the_store_keeps() {
     assert!(faults.handle().damaged().is_empty());
 }
 
+/// The store held the short bytes of an object whose delete a crash cut off until a later
+/// delete removed them: the object stays among those the store damaged, so a repair that read
+/// it rotten on the boot between is judged on the bytes the store really held.
+#[test]
+fn a_short_object_a_crash_kept_stays_dealt_after_a_later_delete() {
+    let raw = MemStore::new();
+    let faults = Faults::new(
+        YieldEachCall::new(raw.clone()),
+        vec![(StoreOp::Upload, 0, FaultShape::SizeMismatch)],
+        1,
+    )
+    .corrupting_through(crate::remote::Bucket::Mem(raw.clone()));
+    let info = block_on(async {
+        let mut up = faults
+            .begin_upload(
+                &fkey(9, 1, 3),
+                Timestamp::from_unix_millis(5),
+                WriteMode::New,
+            )
+            .await?;
+        up.write(&ltx(1, 3, 1, 1, None)).await?;
+        up.commit().await
+    })
+    .unwrap();
+    assert!(faults.handle().dealt().is_empty());
+    assert!(matches!(
+        run_until(faults.delete(&[info.key]), Polls::new(0)),
+        RunEnd::Crashed { polls: 0 }
+    ));
+    assert_eq!(faults.handle().dealt(), vec![info.key]);
+    assert!(matches!(
+        run_until(faults.delete(&[info.key]), Polls::new(0)),
+        RunEnd::Crashed { polls: 0 }
+    ));
+    assert_eq!(faults.handle().dealt(), vec![info.key]);
+    block_on(faults.delete(&[info.key])).unwrap();
+    assert_eq!(faults.handle().dealt(), vec![info.key]);
+}
+
+/// A short object the engine deleted at once never stood in the store as damage.
+#[test]
+fn a_short_object_deleted_at_once_is_not_dealt() {
+    let raw = MemStore::new();
+    let faults = Faults::new(
+        raw.clone(),
+        vec![(StoreOp::Upload, 0, FaultShape::SizeMismatch)],
+        1,
+    )
+    .corrupting_through(crate::remote::Bucket::Mem(raw.clone()));
+    let (_, info) = short_write_at(&faults, 1, WriteMode::New);
+    block_on(faults.delete(&[info.key])).unwrap();
+    assert!(faults.handle().dealt().is_empty());
+}
+
 #[test]
 fn a_size_mismatch_without_the_raw_store_only_understates_the_size() {
     let raw = MemStore::new();
