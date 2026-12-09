@@ -958,3 +958,24 @@ fn a_bridge_over_an_earlier_processs_bump_frame_does_not_trip() {
     );
     assert_eq!(age_trips(&report), 0, "{:?}", report.trips);
 }
+
+/// A new process boots with nothing past its position, and its own PASSIVE then restarts the WAL:
+/// the bump frame that restarts it is the new generation's one transaction, staged by the
+/// checkpoint as that generation's first file over the page checksum table the boot left cold.
+/// With the store refusing every upload past the bound, that file holds no commit the replica
+/// lacks and must not trip (fresh swarm seeds 0x4ee28b910107f36c and 0x4fbc3782ba14d1f0).
+#[test]
+fn the_engines_own_restart_of_the_wal_after_a_boot_does_not_trip() {
+    let mut ops = vec![commit()];
+    ops.extend(ticks(6));
+    ops.extend([Op::Restart, Op::Tick, Op::ClockJump(61_000), Op::Tick]);
+    ops.extend([
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        Op::Tick,
+        Op::Tick,
+        Op::ClockJump(BOUND + 100_000),
+    ]);
+    ops.extend(ticks(5));
+    let report = run(&ops);
+    assert_eq!(age_trips(&report), 0, "{:?}", report.trips);
+}
