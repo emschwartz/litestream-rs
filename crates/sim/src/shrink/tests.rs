@@ -156,6 +156,26 @@ fn a_real_failing_run_shrinks_to_the_operations_that_reach_the_failure() {
     );
 }
 
+/// The permanent-fault tail's conditions print by their full path, as the other options do, so
+/// the printed scenario compiles where it is pasted.
+#[test]
+fn the_tail_conditions_print_by_their_full_path() {
+    let opts = Opts {
+        permanent: vec![
+            crate::run::Condition::StoreDown,
+            crate::run::Condition::RequestsFail(5),
+        ],
+        ..Opts::default()
+    };
+    assert_eq!(
+        opts_fields(&opts),
+        vec![
+            "permanent: vec![lsr_sim::run::Condition::StoreDown, lsr_sim::run::Condition::RequestsFail(5)]"
+                .to_owned()
+        ]
+    );
+}
+
 #[test]
 fn the_same_failure_shrinks_to_the_same_list() {
     let weights = Weights::default();
