@@ -8,7 +8,8 @@
 //! invisible to the simulator. Under `EachRead` the swarm finds it unaided: with the bug planted,
 //! 10 of seeds 1 to 3000 fail the history judge's `AsOf` check (seed 7 first), and none fail on
 //! the fixed tree. The run below is the shortest of them, seed 0x681, recorded as its operations
-//! so a later generator cannot lose it.
+//! so a later generator cannot lose it, with two ticks put in front since a first start takes
+//! two more.
 
 use std::num::NonZeroU64;
 
@@ -35,6 +36,9 @@ fn each_read(seed: u64, ops: &[Op]) {
 #[test]
 fn a_commit_after_the_tick_read_its_clock_is_not_stamped_before_it() {
     let ops = [
+        // A first start stages its bridge and cap first, two ticks the recorded run predates.
+        Op::Tick,
+        Op::Tick,
         Op::CommitInTick { pages: 2 },
         Op::Rollback,
         Op::Rollback,
