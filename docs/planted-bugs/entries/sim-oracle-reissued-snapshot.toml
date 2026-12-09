@@ -1,8 +1,9 @@
+# The scenario a_snapshot_id_taken_again_after_a_lost_staged_snapshot no longer kills this
+# plant: the oracle pairs a put that names no WAL frames with the note for its own bytes first
+# (516c115f7), and falls back to the newest note for the id only when no note matches them. The
+# scenario stays as a regression run of a reissued id; the oracle's unit test feeds the fallback.
 name = "sim-oracle-reissued-snapshot"
 fix = "8cd91db"
 package = "lsr-sim"
-tests = [
-    "oracle::tests::oracle_pairs_a_reissued_snapshot_with_its_newest_note",
-    "a_snapshot_id_taken_again_after_a_lost_staged_snapshot",
-]
+tests = ["oracle::tests::oracle_pairs_a_reissued_snapshot_with_its_newest_note"]
 unaided_miss = "The plant sits in the simulator's own judge or model, so the swarm only meets it when a seed makes that judge's exempted case happen; the judge's unit test feeds the case directly."

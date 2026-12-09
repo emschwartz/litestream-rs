@@ -8,7 +8,7 @@ index 24fc0c13d..4d1e02358 100644
          };
 -        self.quiet_at_boot(quiet);
 +        let _ = quiet;
-+        self.quiet_at_boot(BTreeSet::new());
++        self.quiet_at_boot(crate::failstop::QuietFiles::new());
          // A bridge the boot continues from is owed its cap; a boot that snapshots stages its
          // own course (`absorb`).
          let cap_owed = bridge
