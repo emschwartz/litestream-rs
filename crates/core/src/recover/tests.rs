@@ -122,6 +122,36 @@ fn snapshot(after: Option<u64>, cause: SnapshotCause) -> Recovered {
     }
 }
 
+/// The WAL's running frame checksum at the end of `wal`'s last transaction, as lsr writes it
+/// into a level-0 file's node id: the first accumulator in the high half, the second in the low
+/// (docs/decisions/D449.md).
+pub(super) fn chain_tip(wal: &FakeWal) -> u64 {
+    let (cursor, _, _) = end_of(wal.file_bytes()).unwrap();
+    let sum = cursor.checksum();
+    (u64::from(sum.s0()) << 32) | u64::from(sum.s1())
+}
+
+/// `fresh`'s second transaction (pages 2 and 3, database size 3) as transaction 2's level-0
+/// file, staged from `staged` with its chain tip in the node id.
+pub(super) fn second_tx_file(staged: &FakeWal) -> Vec<u8> {
+    const FRAME: u64 = 24 + 512;
+    let head = *reader(staged.file_bytes()).header();
+    let (salt1, salt2) = (head.salts().salt1, head.salts().salt2);
+    let origin = WalOrigin::new(32 + 2 * FRAME, 2 * FRAME, salt1, salt2).unwrap();
+    let fields = crate::sync::header_fields(
+        lsr_ltx::TxidRange::single(txid(2)),
+        nz(3),
+        PS,
+        origin,
+        ts(7),
+        chain_tip(staged),
+    );
+    let mut enc = lsr_ltx::Encoder::new(Vec::new(), lsr_ltx::Header::new(fields).unwrap()).unwrap();
+    enc.write_page(pg(2), &vec![2; PS.bytes()]).unwrap();
+    enc.write_page(pg(3), &vec![3; PS.bytes()]).unwrap();
+    enc.finish(None).unwrap().0
+}
+
 pub(super) fn fresh() -> FakeWal {
     let wal = FakeWal::new(PS, salts(10));
     commit(&wal, &[1, 2], 2);
@@ -1578,4 +1608,61 @@ fn keep_newest_holds_the_newest_up_to_the_cap() {
     let mut one = VecDeque::new();
     keep_newest(&mut one, key(1), 1);
     assert_eq!(one, VecDeque::from([key(1)]));
+}
+
+/// A power loss drops both of `fresh`'s transactions, and the WAL regrows under the same salts:
+/// a first transaction of the same length with any bytes and commit size, then the second byte
+/// for byte. Only the original first transaction is the history transaction 2's file was staged
+/// on; anything else is a rewind, whether the boot reads that file from staging (the copy of
+/// transaction 1 pruned) or back from the replica (a wiped meta directory). Issue #12.
+fn regrown_first(fills: (u8, u8), size: u32) -> FakeWal {
+    let wal = FakeWal::new(PS, salts(10));
+    wal.append_tx(
+        &[
+            (pg(1), vec![fills.0; PS.bytes()]),
+            (pg(2), vec![fills.1; PS.bytes()]),
+        ],
+        nz(size),
+    );
+    commit(&wal, &[2, 3], 3);
+    wal
+}
+
+fn fill() -> impl Strategy<Value = u8> {
+    prop_oneof![Just(1_u8), Just(2_u8), Just(0xEE_u8)]
+}
+
+proptest! {
+    #[test]
+    fn a_boot_continues_over_a_regrown_first_transaction_only_when_it_is_the_original(
+        fills in (fill(), fill()),
+        size in 2_u32..=3,
+    ) {
+        let now = regrown_first(fills, size);
+        let original = fills == (1, 2) && size == 2;
+        let store = crate::MemStore::new();
+        crate::conformance::block_on(put(&store, 2, &second_tx_file(&fresh())));
+        let (staged, remote) = crate::conformance::block_on(async {
+            let mut r = reader(now.file_bytes());
+            let staged = NewestStagedFile::load(&store, Some(BootWal::recovered(&mut r)))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut r = reader(now.file_bytes());
+            let remote =
+                NewestStagedFile::load_remote(&store, Some(BootWal::recovered(&mut r)), txid(2))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            (staged, remote)
+        });
+        for (newest, replica) in [(staged, None), (remote, Some(txid(2)))] {
+            let recovered = recover(Some(PositionSource::Boot(&newest)), &view(&now), replica);
+            if original {
+                prop_assert!(matches!(recovered, Recovered::Continue(_)), "{recovered:?}");
+            } else {
+                prop_assert!(is_rewound(recovered), "{fills:?} {size}: {recovered:?}");
+            }
+        }
+    }
 }
