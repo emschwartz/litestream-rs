@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index a792ce7da..50a883e03 100644
+index e099f930b..2df88907e 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
 @@ -320,6 +320,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
@@ -7,10 +7,10 @@ index a792ce7da..50a883e03 100644
          })),
          (UploadPlan::List, _) => {
 +            in_flight.listed = matches!(state, UploadState::ListFirst { .. });
-             let vouched = reach.vouched();
+             let ids = (reach.vouched(), own_bound(reach));
              let (listed, _, _) =
-                 list_step(state, staging, remote, newest_staged, vouched, other_writer).await?;
-@@ -977,6 +978,7 @@ pub(crate) struct InFlight {
+                 list_step(state, staging, remote, newest_staged, ids, other_writer).await?;
+@@ -1007,6 +1008,7 @@ pub(crate) struct InFlight {
      /// How many sends have started: a step that started one again from its first byte read
      /// it, whatever the offset it reached says.
      starts: u64,
@@ -18,7 +18,7 @@ index a792ce7da..50a883e03 100644
  }
  
  /// The upload task's word that no send in flight is reading the staged files a caller is
-@@ -1104,6 +1106,10 @@ async fn put_step<L: Role, S: Role>(
+@@ -1134,6 +1136,10 @@ async fn put_step<L: Role, S: Role>(
      other_writer: OtherWriter,
  ) -> Result<Option<Uploaded>, UploadFailed> {
      let state = reach.state();

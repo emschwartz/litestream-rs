@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 09ce5ccde..e30f88088 100644
+index e099f930b..6047c02b9 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -454,9 +454,7 @@ async fn judge_tail<L: Role, S: Role>(
+@@ -600,9 +600,7 @@ async fn judge_tail<L: Role, S: Role>(
      }
      // One read never condemns a file: a staged copy that fails to verify is
      // read again before it is taken as torn.
@@ -10,6 +10,6 @@ index 09ce5ccde..e30f88088 100644
 -        && staged_verified(staging, &key).await?.is_none()
 -    {
 +    if staged_verified(staging, &key).await?.is_none() {
-         // Torn on two reads: it says nothing about the replica's object.
-         return remote_decodes(remote, &key)
-             .await
+         // Torn on two reads: it says nothing about the replica's object. Past every id this
+         // engine may have put unconfirmed (`own_bound`), though, the object is not its own: the
+         // staged copy was never sent, so another writer put it (docs/decisions/D575.md).
