@@ -570,6 +570,10 @@ struct Runner {
     /// The newest id this process took as its own through a takeover record, the ones a
     /// bridge burns among them: kept for the process's life, whatever becomes of the record.
     taken_through: Option<lsr_ltx::Txid>,
+    /// The newest replica transaction the engine was handed as its own, whoever put the files, as
+    /// the run read the replica below the engine: at the operator's `lsr trust-local`, or at a
+    /// boot ([`Self::note_boot_handed`]).
+    handed_through: Option<lsr_ltx::Txid>,
     /// Staging was damaged, wiped or put back since the engine last had
     /// staged at least what it confirmed: until then, a boot may find the
     /// replica ahead of staging with no other writer, and refuse.
@@ -847,6 +851,7 @@ impl Runner {
             takeover: None,
             saved_takeover: None,
             taken_through: None,
+            handed_through: None,
             staging_disturbed: false,
             refusal_judged: None,
             damaged_staged: Vec::new(),
@@ -1600,13 +1605,29 @@ impl Runner {
     /// The operator runs `lsr trust-local`: a takeover record through the
     /// replica's newest transaction, for the next process.
     fn trust_local(&mut self) -> Result<(), Violation> {
-        let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
-            .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?
-            .newest();
+        let held = self.replica_newest()?;
         let done = held.map(|tip| {
             self.takeover = Some(lsr_core::TakeoverRecord::through(tip));
+            self.handed_through = self.handed_through.max(Some(tip));
         });
         self.scenario_bool("TrustLocal", done.is_some())
+    }
+
+    /// The replica's newest transaction at any level, read below the engine.
+    fn replica_newest(&self) -> Result<Option<lsr_ltx::Txid>, Violation> {
+        Ok(
+            lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
+                .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?
+                .newest(),
+        )
+    }
+
+    /// After a boot: what the replica held as it booted is the boot's to judge, never this
+    /// deadline's (`Self::judge_go_owed`), whoever put it. Recovery's own judges hold a boot that
+    /// took another writer's files (`Self::restart_while_stopped`, the restore oracles).
+    fn note_boot_handed(&mut self) -> Result<(), Violation> {
+        self.handed_through = self.handed_through.max(self.replica_newest()?);
+        Ok(())
     }
 
     /// Notes a stop the engine chose: a stop that reports a loss is the engine's signal the
@@ -1716,6 +1737,7 @@ impl Runner {
         if matches!(event, Event::Booted { .. }) {
             self.w.history.withdraw_excuse_to();
             self.excused_to_from = None;
+            self.note_boot_handed()?;
         }
         self.judge_snapshot(event)?;
         let began = self.latest.map_or(began, |latest| latest.max(began));
@@ -3118,7 +3140,8 @@ impl Runner {
     /// the replica after a drop has emptied staging below it: docs/decisions/D400.md), or over a
     /// key the engine remembers putting at another length. What this process sent is read at
     /// the store, below the engine; the ids a bridge burned, from the takeover records this
-    /// process held.
+    /// process held, and the confirmed tip, from the engine, each no further than the run's own
+    /// record allows (docs/decisions/D550.md).
     fn go_owed(
         &self,
         shown: &[(lsr_core::FileKey, u64)],
@@ -3131,14 +3154,16 @@ impl Runner {
             .newest_level_zero_begun(self.level_zero_begun_at_boot);
         // A bridge's ids are the engine's own from before it is staged, through the takeover
         // record it asks for: another writer's file at one goes unseen until the cap after the
-        // bridge meets that writer's next id (docs/decisions/D425.md).
-        let burned = self.taken_through;
-        let ours = self
-            .actor
-            .staged()
-            .max(self.actor.replicated())
-            .max(sent)
-            .max(burned);
+        // bridge meets that writer's next id (docs/decisions/D425.md). The record is the
+        // engine's word, the belief under test, so it excuses no further than this run's own
+        // record allows: a bridge's two ids past what any of the engine's processes began a put
+        // of, or what it was handed (`Self::handed_through`). The confirmed tip is the same
+        // belief: a drop that vouched further would otherwise have the engine confirm, and the
+        // judge excuse, the file it should stop for (docs/decisions/D550.md).
+        let begun = self.w.remote_recorder.newest_level_zero_begun(0);
+        let allowed = two_past(begun.max(self.handed_through));
+        let claimed = self.actor.replicated().max(self.taken_through).min(allowed);
+        let ours = self.actor.staged().max(sent).max(claimed);
         Ok(held.files().iter().find_map(|info| {
             if !self.w.go.stands(&info.key, info.size) || !shown.contains(&(info.key, info.size)) {
                 return None;
@@ -4600,6 +4625,13 @@ fn capped(
         u64::try_from(wait).unwrap_or(0),
         millis(cap).saturating_add(slack),
     )
+}
+
+/// The second id past `id`, the second id of all when `id` is `None`: the end of a bridge
+/// placed after `id` (docs/decisions/D425.md).
+fn two_past(id: Option<lsr_ltx::Txid>) -> Option<lsr_ltx::Txid> {
+    id.map_or(Some(lsr_ltx::Txid::MIN), lsr_ltx::Txid::next)
+        .and_then(lsr_ltx::Txid::next)
 }
 
 /// Runs the history of `steps` operations that `seed` names.

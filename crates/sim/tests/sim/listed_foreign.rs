@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 
 use lsr_core::{Denied, Event, SnapshotCause, StopCause, StoreError, StoreOp};
 use lsr_ltx::PageSize;
-use lsr_sim::generate::{MetaOp, Target, WalOp};
+use lsr_sim::generate::{MetaOp, RemoteOp, Target, WalOp};
 use lsr_sim::ladder::Ladder;
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::store::FaultShape;
@@ -249,4 +249,72 @@ fn a_file_at_an_id_the_engine_sent_before_a_drop_is_owed_no_stop() {
     if let Err(failure) = run_ops(Seed::new(0x0000_126d_6ded_42f1), &ops, &opts) {
         panic!("{failure}");
     }
+}
+/// The replica refuses every upload, so the engine stages four commits past what it sent. Then
+/// staging is deleted under the running engine, and it drops what it staged. Another writer then
+/// puts files past the engine's sent ids. The drop may vouch only for ids the engine sent, plus the
+/// two a bridge takes, so the engine stops by the time a listing shows the writer's file past
+/// those. A drop that vouched for every staged id would take the writer's files there as its own,
+/// and the run's judge must not excuse them by the drop's own record (docs/decisions/D550.md).
+#[test]
+fn a_running_drop_vouches_for_no_staged_id_the_engine_never_sent() {
+    let mut ops = Vec::new();
+    for grow in [true, false] {
+        ops.push(Op::Commit { pages: 1, grow });
+        ops.extend(std::iter::repeat_n(Op::Tick, 6));
+    }
+    ops.extend([Op::StoreFault {
+        target: Target::Remote,
+        op: StoreOp::Upload,
+        ahead: 0,
+        shape: FaultShape::Rate {
+            per_mille: 1000,
+            err: StoreError::Transient {
+                op: StoreOp::Upload,
+                kind: ErrorKind::ConnectionReset,
+            },
+        },
+    }]);
+    for _ in 0..4 {
+        ops.push(Op::Commit {
+            pages: 1,
+            grow: false,
+        });
+        ops.extend([Op::Tick, Op::Tick]);
+    }
+    ops.extend([
+        Op::Meta(MetaOp::DeleteAll),
+        Op::Remote(RemoteOp::GoStart),
+        Op::Remote(RemoteOp::GoPut),
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Remote(RemoteOp::GoPut),
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Remote(RemoteOp::GoPut),
+        Op::SecondWriter { ticks: 10 },
+    ]);
+    let opts = Opts {
+        record: true,
+        ..Opts::default()
+    };
+    let mut stopped = 0;
+    for seed in 1..=16 {
+        let report = match run_ops(Seed::new(seed), &ops, &opts) {
+            Ok(report) => report,
+            Err(failure) => panic!("seed {seed}: {failure}"),
+        };
+        if report
+            .seen
+            .iter()
+            .any(|seen| matches!(seen, Seen::Stop(StopCause::OtherWriter)))
+        {
+            stopped += 1;
+        }
+    }
+    assert!(stopped > 0, "no run stopped for the other writer");
 }
