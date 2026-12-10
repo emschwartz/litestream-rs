@@ -289,6 +289,11 @@ spawn name:
     git -C "{{justfile_directory()}}" fetch --quiet origin main
     git -C "{{justfile_directory()}}" worktree add ".worktrees/{{name}}" -b "claude/{{name}}" origin/main
     git -C "{{justfile_directory()}}" config core.hooksPath "{{justfile_directory()}}/scripts/hooks"
+    -just --justfile "{{justfile()}}" clean-targets
+
+# Delete build output in worktrees whose PR has merged ('--dry-run' to list it).
+clean-targets *args:
+    python3 "{{justfile_directory()}}/scripts/clean-merged-targets.py" {{args}}
 
 # The lsr-sqlite suite on the SQLite one libsqlite3-sys version bundles, with the rusqlite
 # release that pairs with it: `just sqlite-build 0.37.0 0.39.0`. CI runs it for every build the
