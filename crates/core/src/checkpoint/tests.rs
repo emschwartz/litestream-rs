@@ -510,7 +510,7 @@ fn a_busy_passive_reports_busy() {
 }
 
 /// A file the seal stages that changes no page the table holds is reported quiet, so
-/// fail-stop does not count it as a commit; a file that changes a page is not.
+/// fail-stop does not count it as a commit; so is the new generation the bump starts alone.
 #[test]
 fn a_seal_that_changes_no_page_is_reported_quiet() {
     let mut rig = Rig::new();
@@ -537,8 +537,84 @@ fn a_seal_that_changes_no_page_is_reported_quiet() {
     assert_eq!(files.len(), 2, "the seal and the new generation");
     assert_eq!(
         done.staged.quiet(),
-        &files[..1],
-        "only the seal: the bump writes a page the table does not hold"
+        &files[..],
+        "the seal, and the new generation of the bump frame alone"
+    );
+}
+
+/// The bump frame that restarts the WAL is the engine's own write: staged alone as the new
+/// generation's first file, it is reported quiet even over a page checksum table that does not
+/// hold the page it rewrites (a boot leaves the table cold), so fail-stop does not count it.
+#[test]
+fn a_new_generation_of_the_bump_frame_alone_is_reported_quiet() {
+    let mut rig = Rig::new();
+    let proof = rig.proof();
+    rig.commit(&[3]);
+    rig.ck.script(script(false, CheckpointEffect::Restart));
+    let done = rig.run(proof, CheckpointMode::Passive).unwrap();
+    assert_eq!(done.outcome, CheckpointOutcome::Restarted);
+    let files: Vec<FileKey> = done.staged.files().iter().map(|f| f.key).collect();
+    assert_eq!(files.len(), 2, "the seal and the new generation");
+    assert!(
+        done.staged.quiet().contains(&files[1]),
+        "{:?}",
+        done.staged.quiet()
+    );
+}
+
+/// A commit of the application's that lands right after the bump, in the new generation the bump
+/// started, is staged with it in that generation's first file: two transactions, so the file is
+/// not quiet and the commit starts the fail-stop clock.
+#[test]
+fn a_new_generation_holding_a_commit_after_the_bump_is_not_quiet() {
+    /// The fake checkpointer, with the application committing as soon as the bump returns.
+    struct CommitAfterBump(FakeCheckpointer, FakeWal);
+    impl Checkpointer for CommitAfterBump {
+        fn begin_barrier(&mut self) -> Result<Barrier, SourceError> {
+            self.0.begin_barrier()
+        }
+        fn end_barrier(&mut self, barrier: Barrier) -> Result<(), SourceError> {
+            self.0.end_barrier(barrier)
+        }
+        fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
+            self.0.checkpoint(mode)
+        }
+        fn renew_read(&mut self) -> Result<ReadLockHold, SourceError> {
+            self.0.renew_read()
+        }
+        fn bump_seq(&mut self) -> Result<(), SourceError> {
+            self.0.bump_seq()?;
+            self.1.append_tx(&[(pg(2), vec![9; PS.bytes()])], nz(3));
+            Ok(())
+        }
+    }
+    let mut rig = Rig::new();
+    let proof = rig.proof();
+    rig.commit(&[3]);
+    let mut wal = rig.wal.clone();
+    let mut ck = CommitAfterBump(FakeCheckpointer::new(wal.clone()), wal.clone());
+    ck.0.script(script(false, CheckpointEffect::Restart));
+    let done = block_on(checkpoint(
+        proof,
+        CheckpointMode::Passive,
+        &mut wal,
+        &mut rig.db,
+        &mut PageChecksumTable::new(),
+        &mut ck,
+        &rig.store,
+        &CheckpointConfig::default(),
+        None,
+        &crate::env::FakeClock::new(ts(5000)),
+    ))
+    .unwrap();
+    assert_eq!(done.outcome, CheckpointOutcome::Restarted);
+    assert_eq!(rig.wal.committed_end().offset().frame_index(), 2);
+    let files: Vec<FileKey> = done.staged.files().iter().map(|f| f.key).collect();
+    assert_eq!(files.len(), 2, "the seal and the new generation");
+    assert!(
+        !done.staged.quiet().contains(&files[1]),
+        "{:?}",
+        done.staged.quiet()
     );
 }
 

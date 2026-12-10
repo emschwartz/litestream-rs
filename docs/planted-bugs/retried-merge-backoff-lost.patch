@@ -1,0 +1,38 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index ae3bd6720..0acedb786 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1181,8 +1181,8 @@ impl Actor {
+             Waiter::Task(task) => {
+                 let interval = self.kept.cfg.retry_interval;
+                 self.kept.tasks.get_mut(task).fail(|attempt| {
+-                    let wait = backoff_wait(backoff, attempt, interval);
+-                    now.saturating_add(wait)
++                    let _ = backoff_wait(backoff, attempt, interval);
++                    now
+                 })
+             }
+         }
+diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
+index 561f056a7..acea8d201 100644
+--- a/crates/core/src/maintain/state.rs
++++ b/crates/core/src/maintain/state.rs
+@@ -267,7 +267,8 @@ impl MaintainState {
+             failures,
+             RETRY_BASE,
+         );
+-        let until = now.saturating_add(wait);
++        let _ = wait;
++        let until = now;
+         self.retries.insert(
+             level,
+             Retry {
+@@ -292,7 +293,7 @@ impl MaintainState {
+         // The interval, not the doubling wait: Go runs the merge once an interval however often
+         // it failed, so a longer wait is no closer to Go than a shorter one.
+         if let Some(retry) = self.retries.get_mut(&level) {
+-            retry.until = until;
++            let _ = until;
+             retry.damaged = input;
+         }
+     }

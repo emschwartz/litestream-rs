@@ -2329,7 +2329,7 @@ impl Actor {
                 self.engine.cap_owed = key.range().min() != key.range().max();
                 self.engine.witnesses.insert(witness);
                 // With a cause pending, the step that wrote was the snapshot.
-                if !changes {
+                if !changes || self.pending().is_none() && self.staged_only_own_frame(txs, &end) {
                     self.note_quiet_file(key);
                 }
                 if let Some(cause) = self.pending() {
@@ -2517,7 +2517,11 @@ impl Actor {
                 &self.engine.witnesses,
             );
             let bound = self.upload_bound(plan);
-            let with = (&self.engine.witnesses, self.guard());
+            let with = (
+                &self.engine.witnesses,
+                self.guard(),
+                self.kept.cfg.responses.other_writer,
+            );
             let uploaded = upload_step(
                 &mut self.engine.reach,
                 (env.staging, env.remote),
@@ -2683,8 +2687,12 @@ impl Actor {
         // An id one of this engine's own drops vouched for holds its own
         // earlier upload on the replica (one whose answer was lost), not
         // another writer's: that object stands, and the staged file that
-        // took its id goes, as for a staged file that changed.
-        let vouched = self.engine.reach.vouches(from);
+        // took its id goes, as for a staged file that changed. So does an id
+        // the held takeover record covers, as the boot judges it: a bridge's
+        // record keeps its ids this engine's own across a restart, and a
+        // bridge staged again after a drop meets its own earlier bridge there
+        // (docs/decisions/D495.md).
+        let vouched = self.engine.reach.vouches(from) || self.kept.takeovers.covers(from);
         let ours = match token {
             Some(token) if !vouched => still_holds(env.staging, &token).await,
             Some(_) | None => Ok(false),
@@ -2878,6 +2886,8 @@ impl Actor {
             .maintain
             .state
             .set_kept_restore_point(self.kept.kept_restore_point());
+        // Before the decision: a pass that waits reports the recovery (`Self::act_on`).
+        self.engine.maintain.state.settle_damage(planned, true);
         let decided = {
             let (cfg, state) = (&self.kept.cfg.maintenance, &mut self.engine.maintain.state);
             let mut step = |resolved: &ResolvedCreatedAt| {
@@ -3052,6 +3062,27 @@ impl Actor {
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
                 self.owe_read_back(fault);
+                // Running a merge over a damaged input again reads every input again; Go does
+                // so once a level interval (its compaction monitor waits for the next one after
+                // a failure), and the doubling wait alone came sooner (docs/decisions/D458.md).
+                if fault == Fault::RemoteCorrupt
+                    && let Job::Compact(compact) = job
+                    && let Some(interval) = self.kept.cfg.maintenance.interval(compact.level())
+                {
+                    // The whole interval, past the five minutes every other retry wait is
+                    // capped at: the owner's ruling, to match Go (docs/decisions/D458.md).
+                    let until = now.saturating_add(interval.as_duration());
+                    let input =
+                        if let MaintainError::Compact(CompactError::Input { key, .. }) = &err {
+                            Some(*key)
+                        } else {
+                            None
+                        };
+                    self.engine
+                        .maintain
+                        .state
+                        .hold_over_damage(compact.level(), until, input);
+                }
                 let waiter = self.job_waiter(job, now);
                 return self.fault(waiter, fault, now);
             }
@@ -3123,7 +3154,10 @@ impl Actor {
     /// (or another level's job) is not its success.
     fn maintained(&mut self, now: Timestamp) {
         let task = self.kept.tasks.get_mut(Task::Maintenance);
-        if self.engine.maintain.state.backing_off(now) {
+        let state = &self.engine.maintain.state;
+        // A level held over a damaged input still fails when it runs again: lower levels run
+        // first, and their success is not a recovery (docs/decisions/D458.md).
+        if state.backing_off(now) || state.held_over_damage() {
             task.clear_wait();
         } else {
             task.succeed();
@@ -3740,7 +3774,12 @@ async fn boot_listing<L: Role, R: Role>(
     // At boot a replica ahead of the local newest staged file is `recover`'s to judge (a
     // snapshot after it), not the uploader's (a stop), so the listing names no newest staged file.
     let start = UploadState::ListFirst { confirmed: None };
-    let listed = crate::upload::list_step(start, staging, remote, Some(Txid::MAX), None).await;
+    let other_writer = match takeover {
+        Takeover::Off => OtherWriter::ContinueAndInterleaveHistories,
+        Takeover::Vouch(_) => OtherWriter::Stop,
+    };
+    let listed =
+        crate::upload::list_step(start, staging, remote, Some(Txid::MAX), None, other_writer).await;
     let (upload, diverged, empty, inventory) = match listed {
         Ok((
             Uploaded {

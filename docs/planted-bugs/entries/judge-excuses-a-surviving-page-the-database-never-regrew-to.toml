@@ -8,4 +8,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["remote_corrupt::a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal"]
-unaided_miss = "Needs the other writer's shrink at the engine's burned ids with no regrowth before a merge; the named scenario holds it, and a random run draws it rarely."
+unaided = 50

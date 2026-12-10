@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use lsr_core::{Denied, StoreError, StoreOp, Trip};
 use lsr_ltx::Timestamp;
+use lsr_sim::generate::MetaOp;
 use lsr_sim::run::run_ops;
 use lsr_sim::{ClockLaw, FaultShape, Op, Opts, RunReport, Seed, Target};
 
@@ -398,6 +399,27 @@ fn a_trip_stands_when_the_clock_steps_back_under_the_bound() {
     ops.extend(ticks(3));
     ops.push(Op::ClockJump(-100_000));
     ops.extend(ticks(3));
+    let report = run(&ops);
+    assert!(age_trips(&report) > 0, "{:?}", report.trips);
+}
+
+/// A trip that comes while the engine's own time holds after a clock step back is on time.
+/// Steps forward bring the commit to just under the bound; the clock then steps back, and the
+/// engine keeps its time and runs on at half the wall's rate (`lsr_core`'s engine clock), so it
+/// reaches the bound and probes while the wall clock is still under it. That trip is the
+/// engine's rule, not an early one: the judge measures the age on the time the engine can have
+/// reached, never on the wall clock after the step back.
+#[test]
+fn a_trip_reached_on_held_engine_time_after_a_step_back_is_on_time() {
+    let mut ops = vec![
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        commit(),
+        Op::Tick,
+        Op::ClockJump(BOUND - 10_000),
+        Op::Tick,
+        Op::ClockJump(-30_000),
+    ];
+    ops.extend(ticks(12));
     let report = run(&ops);
     assert!(age_trips(&report) > 0, "{:?}", report.trips);
 }
@@ -904,4 +926,148 @@ fn a_bridge_with_nothing_new_is_no_lag_while_its_upload_fails() {
         }
         Err(failure) => panic!("{failure}"),
     }
+}
+
+/// A PASSIVE of the engine's own that restarts nothing (a reader holds the WAL) leaves its bump
+/// frame past the synced position; an operator's snapshot then stages it, and the store refuses
+/// every upload past the bound. The snapshot holds that frame and nothing the replica lacks, so
+/// it must not start the clock (fresh swarm seed 0x42598fefb0c5d1ee tripped here).
+#[test]
+fn an_operator_snapshot_of_the_engines_own_frame_does_not_trip() {
+    let mut ops = vec![commit(), Op::OtherProcessReader { begin: true }];
+    ops.extend(ticks(6));
+    ops.extend([
+        Op::ClockJump(61_000),
+        Op::Tick,
+        Op::RequestSnapshot,
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        Op::Tick,
+        Op::Tick,
+        Op::ClockJump(BOUND + 100_000),
+    ]);
+    ops.extend(ticks(5));
+    let report = run(&ops);
+    assert_eq!(age_trips(&report), 0, "{:?}", report.trips);
+}
+
+/// A process stops after its own PASSIVE left the bump frame past the synced position, staging is
+/// wiped, and the next process continues from the replica in a bridge that stages that frame
+/// over a page checksum table the boot left cold. The frame rewrites the page the position ended
+/// on byte for byte, so the bridge changes nothing: with its upload refused past the bound (a
+/// store without conditional writes), it must not trip (fresh swarm seed 0x4c6cf30fc49c70b2,
+/// shrunk).
+#[test]
+fn a_bridge_over_an_earlier_processs_bump_frame_does_not_trip() {
+    let ops = [
+        Op::OtherProcessReader { begin: true },
+        Op::Shrink { pages: 1 },
+        Op::Shrink { pages: 1 },
+        Op::Shutdown,
+        Op::Tick,
+        Op::Tick,
+        Op::StagingDamage(MetaOp::StripNewestOrigin),
+        Op::Meta(MetaOp::DeleteAll),
+        Op::Tick,
+        Op::ClockJump(730_793),
+    ];
+    let report = run_with(
+        &ops,
+        &Opts {
+            no_create_only: true,
+            truncate_pages: std::num::NonZeroU32::new(3),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(age_trips(&report), 0, "{:?}", report.trips);
+}
+
+/// A new process boots with nothing past its position, and its own PASSIVE then restarts the WAL:
+/// the bump frame that restarts it is the new generation's one transaction, staged by the
+/// checkpoint as that generation's first file over the page checksum table the boot left cold.
+/// With the store refusing every upload past the bound, that file holds no commit the replica
+/// lacks and must not trip (fresh swarm seeds 0x4ee28b910107f36c and 0x4fbc3782ba14d1f0).
+#[test]
+fn the_engines_own_restart_of_the_wal_after_a_boot_does_not_trip() {
+    let mut ops = vec![commit()];
+    ops.extend(ticks(6));
+    ops.extend([Op::Restart, Op::Tick, Op::ClockJump(61_000), Op::Tick]);
+    ops.extend([
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        Op::Tick,
+        Op::Tick,
+        Op::ClockJump(BOUND + 100_000),
+    ]);
+    ops.extend(ticks(5));
+    let report = run(&ops);
+    assert_eq!(age_trips(&report), 0, "{:?}", report.trips);
+}
+
+/// A process dies after its own PASSIVE left the bump frame past the synced position (a reader
+/// holds the WAL), and the next process meets that frame at boot with staging refusing every
+/// write past the bound. It cannot tell the frame from a commit without staging it, so it dates
+/// it from its first look and trips. With nothing of the application's off the replica, the
+/// judge's exemption for committed frames the engine never read already excuses that trip and
+/// counts it: the owner's ruling for this case needs no new exemption (docs/decisions/D462.md).
+#[test]
+fn an_earlier_processs_bump_frame_met_at_boot_with_staging_down_is_excused() {
+    let mut ops = vec![commit(), Op::OtherProcessReader { begin: true }];
+    ops.extend(ticks(6));
+    ops.extend([
+        Op::ClockJump(61_000),
+        Op::Tick,
+        Op::Crash(lsr_sim::CrashKind::Process),
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Rate {
+                per_mille: 1000,
+                err: timeout(StoreOp::Upload),
+            },
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::ClockJump(BOUND + 100_000),
+    ]);
+    ops.extend(ticks(5));
+    let report = run(&ops);
+    assert!(age_trips(&report) > 0, "{:?}", report.trips);
+    assert_eq!(
+        report.reach.get("failstop.excused.unread_wal"),
+        1,
+        "excused as frames the engine never read: {:?}",
+        report.trips
+    );
+}
+
+/// A process's own PASSIVE writes a bump frame, and a later one writes another after a young
+/// commit, all with the store refusing uploads; the process dies, and the next one meets the
+/// first frame at boot and dates its trip from that frame's staged stamp, before the tick that
+/// wrote the second. Only the earlier life's bump frames date the stop, and the commit behind
+/// them is younger than the bound, so the judge excuses the trip as docs/decisions/D462.md rules
+/// (fresh swarm seed 0x4d441a4b13337006, shrunk).
+#[test]
+fn a_trip_on_the_first_of_an_earlier_lifes_two_bump_frames_is_excused() {
+    let mut ops = vec![commit()];
+    ops.extend(ticks(6));
+    ops.extend([
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        Op::Restart,
+        Op::Tick,
+        Op::ClockJump(61_000),
+        Op::Tick,
+        Op::ClockJump(BOUND + 100_000),
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::Crash(lsr_sim::CrashKind::Process),
+    ]);
+    ops.extend(ticks(3));
+    let report = run(&ops);
+    assert!(age_trips(&report) > 0, "{:?}", report.trips);
+    assert!(
+        report.reach.get("failstop.excused.earlier_bump") > 0,
+        "excused as an earlier life's bump frame: {:?}",
+        report.trips
+    );
 }

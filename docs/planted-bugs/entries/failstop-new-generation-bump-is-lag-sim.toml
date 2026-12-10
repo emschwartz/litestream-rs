@@ -1,0 +1,9 @@
+name = "failstop-new-generation-bump-is-lag-sim"
+patch = "failstop-new-generation-bump-is-lag"
+fix = "claude/failstop-unrepl"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "failstop::the_engines_own_restart_of_the_wal_after_a_boot_does_not_trip",
+]
+unaided_miss = "Needs a boot that leaves the page checksum table cold, the engine's own PASSIVE restarting the WAL, and the store refusing uploads past the age bound: fresh swarm seeds 0x4ee28b910107f36c and 0x4fbc3782ba14d1f0 found it, at 156 and 269 steps."
