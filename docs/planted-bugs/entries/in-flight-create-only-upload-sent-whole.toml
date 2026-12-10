@@ -7,4 +7,4 @@ tests = [
   "maintain::tests::a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing",
   "upload::tests::slices::a_create_only_send_begun_before_the_refusal_is_sent_again_by_replacing",
 ]
-unaided_miss = "Needs a store without conditional writes and two uploads in flight when it first refuses one; the swarm drew it about once in several thousand fresh seeds (issue 682), and the named scenario holds it."
+unaided = 50
