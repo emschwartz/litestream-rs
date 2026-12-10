@@ -55,7 +55,7 @@ notes = "The boot does not compare a pending file with the WAL (recovery compare
 [[row]]
 table = "Boot"
 id = "BOOT-5"
-circumstance = "A staged file the replica may still need fails verification. First failed read: nothing is deleted, the boot fails with `StagedLost` and runs again. Same file fails on the next try: it and every staged file after it are deleted (the boot's one pass, `witness.rs`, `actor.rs`). Recovery judges the newest staged file from that same read and is held to the same rule: a read that makes it look unreadable fails the boot with `StagedLost` first (D168)"
+circumstance = "A staged file the replica may still need fails verification. First failed read: nothing is deleted, the boot fails with `StagedLost` and runs again. Same file fails on the next try: it and every staged file after it are deleted (the boot's one pass, `witness.rs`, `actor/boot.rs`, `actor.rs`). Recovery judges the newest staged file from that same read and is held to the same rule: a read that makes it look unreadable fails the boot with `StagedLost` first (D168)"
 response = "retry once, then: if recovery continues from the newest file left, continue, and the WAL stages the deleted range again; otherwise snapshot, `NewestStagedFileUnreadable` Before deleting, the engine has the driver keep a takeover record through what the deleted files vouched for (`Event::TakeoverWanted`, BOOT-30), so a crash before the snapshot does not make the next boot refuse them. While running, the same drop leaves its record's ids to the uploader's next listing, never to another-writer judgement (UP-10)."
 signal = "\"retrying\", then none or `newest_staged_file_unreadable`"
 at_risk = "When a snapshot follows: the restore points of the deleted, unpublished files. Their end state is in the snapshot. No committed data is lost"
@@ -67,7 +67,7 @@ notes = "A deleted file the replica already holds leaves staging behind the repl
 [[row]]
 table = "Boot"
 id = "BOOT-6"
-circumstance = "The replica's newest transaction is above the newest staged file's (`recover.rs`), or staging is empty and the replica is not. The replica's newest level-0 file is read and compared with the live WAL (rule 10's whole-range compare, `actor.rs` `boot_recover`)"
+circumstance = "The replica's newest transaction is above the newest staged file's (`recover.rs`), or staging is empty and the replica is not. The replica's newest level-0 file is read and compared with the live WAL (rule 10's whole-range compare, `actor/boot.rs` `boot_recover`)"
 response = "The WAL vouches for it (same salts, same pages and commit size over its range): continue from its end, no snapshot. It does not, and a takeover record (`<meta>/lsr-takeover`) covers the replica's newest transaction: snapshot after it, `BehindRemote`. Neither, and the meta directory is brand new (nothing staged when the boot began, no takeover record): the replica's state at its newest transaction is restored into one checksum a page and compared with the local committed database (the file overlaid with the WAL up to its committed end); the same page size, page count and pages snapshot after it, as a takeover through it would (D170). Not equal, but the database was written after the replica's newest file (the later of the database file's and the WAL's modified times, the WAL's only while it holds a frame, against that file's header timestamp, no slack) and holds at least half of that state's non-zero pages, both sides holding at least three pages: and the replicator's own counter (`_litestream_seq`, read from the local pages and from the replica's page at the same number) is not below the replica's, or cannot be read on either side: snapshot after it, `AheadOfReplica`, with a warning naming the transaction (D194, D214). A counter below the replica's is an older copy of this database: stop, `OtherWriter` (BOOT-22, D214). Otherwise: stop, `OtherWriter` (BOOT-22). `ContinueAndInterleaveHistories` skips the takeover check and snapshots as Go does"
 signal = "none; `behind_remote`; `ahead_of_replica` and its warning; or `other_writer`"
 at_risk = "None, except through `AheadOfReplica`: a database derived from this replica and written after a paused or partitioned writer's last upload is taken for this database plus more, and its snapshot goes on top. On a store with create-only writes a paused litestream-rs writer is refused at its next level-0 put and stops; with Go, or without conditional writes, the histories interleave as under Go (D194). An older copy of the database copied onto a new host passes when it was taken after the replica's last counter bump (the last replicator checkpoint, at most one checkpoint interval, 60 s by default, before the replica's newest file), and the commits after it then leave the replica's newest state; they stay reachable by transaction id until retention removes them (D214). A start after a counter the replica holds that the database never had (a Go build that uploaded a bump SQLite never committed) stops, and `lsr trust-local` answers it"
@@ -79,7 +79,7 @@ notes = "The swarm's judge fails a refusal with staging intact and no other writ
 [[row]]
 table = "Boot"
 id = "BOOT-7"
-circumstance = "No WAL file, or its header is torn (`actor.rs`, `recover.rs`)"
+circumstance = "No WAL file, or its header is torn (`actor.rs`, `actor/boot.rs`, `recover.rs`)"
 response = "snapshot, `WalMissing`. The engine first writes one frame of its own so a WAL header exists. When the working folder still held staged files and no takeover record covers the replica's newest transaction, the replicator's counter (`_litestream_seq`) in the database is first compared with the replica's: below it is an older copy put back, and the start stops, `OtherWriter` (BOOT-22, D397). The replica's counter comes from the newest staged files, then at most 4 replica files of at most 4 MiB each (at most 4 GETs, no listing beyond the boot's own). A counter that cannot be read on either side carries on as before"
 signal = "`wal_missing`; on the stop, `other_writer` and the refusal log line; with no counter to compare, log `could not compare the replicator counter with the replica's` (DEBUG, field `tip`)"
 at_risk = "Commits made after the last staged file and already checkpointed are in the snapshot. Their separate restore points are lost"
@@ -126,7 +126,7 @@ recovered_by = "sim::`wal_rewritten_same_length`, sim::`wal_regrown_same_salts_d
 [[row]]
 table = "Boot"
 id = "BOOT-11"
-circumstance = "A pending staged file does not start where the file before it ended in the WAL (or at a generation's first frame), names no WAL range or leaves a gap in the transactions, or the pending files pass the token cap. A second pass must agree before anything is deleted (`actor.rs`). A file that does not read whole is BOOT-5's"
+circumstance = "A pending staged file does not start where the file before it ended in the WAL (or at a generation's first frame), names no WAL range or leaves a gap in the transactions, or the pending files pass the token cap. A second pass must agree before anything is deleted (`actor/boot.rs`). A file that does not read whole is BOOT-5's"
 response = "The file and all after it are deleted unpublished. If the position still continues, the WAL stages them again: continue. Otherwise snapshot, `StagedUnverified { from }` Before deleting, the engine has the driver keep a takeover record through what the deleted files vouched for (`Event::TakeoverWanted`, BOOT-30), so a crash before the snapshot does not make the next boot refuse them."
 signal = "none, or `staged_unverified`"
 at_risk = "When a snapshot follows: the restore points of the deleted files. No committed data"
@@ -173,7 +173,7 @@ notes = "The scenario flips one byte on one read of a sound object, which heals 
 [[row]]
 table = "Boot"
 id = "BOOT-15"
-circumstance = "The WAL's page size is not the replica's (`actor.rs`)"
+circumstance = "The WAL's page size is not the replica's (`actor/boot.rs`)"
 response = "degraded, `PageSizeChanged`, before anything is staged"
 signal = "`page_size_changed`"
 at_risk = "Replication does not start. The old prefix keeps every state up to the change"
@@ -357,7 +357,7 @@ notes = "A write that fails hands nothing back: the next ask fails `LocalIo` and
 [[row]]
 table = "Boot"
 id = "BOOT-31"
-circumstance = "At boot the replica refuses the sweep of leftover scratch files and open multipart uploads for want of permission (an S3 policy without `s3:ListBucketMultipartUploads` or `s3:AbortMultipartUpload`, as the policy Go's S3 guide publishes; `remove_scratch` in `actor.rs`)"
+circumstance = "At boot the replica refuses the sweep of leftover scratch files and open multipart uploads for want of permission (an S3 policy without `s3:ListBucketMultipartUploads` or `s3:AbortMultipartUpload`, as the policy Go's S3 guide publishes; `remove_scratch` in `actor/boot.rs`)"
 response = "the sweep is skipped, for the rest of the process; the boot goes on to the listing. Any other failure of the sweep (a timeout, a refusal of the credentials, the clock or the bucket) fails the boot attempt as before"
 signal = "log `the replica refused the sweep of leftover uploads at start` once; `Event::ScratchSweepDenied`; `lsr_scratch_sweeps_denied_total` 1; `Counters::scratch_sweeps_denied`"
 at_risk = "Storage only: an upload a killed process left open stays open and billed until a bucket lifecycle rule or an operator removes it"
