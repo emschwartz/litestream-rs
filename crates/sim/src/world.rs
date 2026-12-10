@@ -981,6 +981,16 @@ impl World {
         Some((commit, origin))
     }
 
+    /// Whether staging's newest level-0 file holds a commit a power loss cut from the local
+    /// database ([`crate::model::Model::cut_by`]): a disk that lied about the engine's sync of
+    /// the WAL, or a failed sync whose frames were staged after it (docs/decisions/D173.md), let
+    /// the loss take frames the file was made from, so the WAL no longer holds what it holds.
+    #[must_use]
+    pub fn newest_staged_cut(&self) -> bool {
+        self.newest_staged_commit()
+            .is_some_and(|(commit, _)| self.model.cut_by(commit, usize::MAX))
+    }
+
     /// The staged files that hold commits: level 0's, and those a local course keeps in its slot
     /// (`crate::slot`), oldest first and each transaction once.
     ///
