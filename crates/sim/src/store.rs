@@ -1425,6 +1425,12 @@ pub struct Listed {
 #[derive(Default)]
 struct TapState {
     events: Vec<RecorderEvent>,
+    // The bytes of each level-0 object the bucket took, by key and content digest: what a key
+    // held before a late put landed over it (`RecorderLog::body`).
+    // Kept while the bucket holds the key, since any restore that reads the key may need them
+    // (docs/decisions/D463.md), and dropped when a delete through the recorder removes it, so
+    // what is kept is bounded by the level-0 keys the bucket holds, each under every content it took.
+    bodies: BTreeMap<(FileKey, u64), Arc<Vec<u8>>>,
     counts: RecorderCounts,
     /// Every create-only commit the store refused as `CreateOnlyUnsupported`, in order.
     create_only_refusals: Vec<CreateOnlyRefusal>,
@@ -1457,8 +1463,9 @@ struct TapState {
     read_keys: BTreeSet<FileKey>,
     // Deletes of one key with no successful answer.
     unanswered: Vec<FileKey>,
-    // When each upload began whose commit failed and did not land, by key and digest: a request
-    // that lands late is stamped by when its upload began, not by when it lands.
+    // When each upload began whose commit failed and whose request the bucket holds to land late,
+    // by key and digest: a request that lands late is stamped by when its upload began, not by
+    // when it lands. An entry leaves when its request lands, or when the bucket holds none.
     unlanded: BTreeMap<(FileKey, u64), Timestamp>,
     // The newest transaction of each level-0 upload begun, in order, noted before the store
     // answers: a put whose answer is lost may still hold its id on the replica.
@@ -1495,6 +1502,37 @@ impl std::fmt::Debug for TapState {
 }
 
 impl TapState {
+    /// Notes an object the bucket took: a level-0 object's bytes are kept until the key is deleted.
+    fn landed_body(
+        &mut self,
+        key: FileKey,
+        digest: u64,
+        bytes: impl FnOnce() -> Option<Arc<Vec<u8>>>,
+    ) {
+        if key.level() == Level::ZERO
+            && let Some(bytes) = bytes()
+        {
+            self.bodies.insert((key, digest), bytes);
+        }
+    }
+
+    /// Drops the bytes kept for `keys`, the bucket having deleted them, except for a key with a
+    /// put still in doubt: when that put lands late over the key, a restore through it is judged
+    /// with the bytes the key held before (docs/decisions/D463.md).
+    fn forget(&mut self, keys: &[FileKey]) {
+        let unlanded = &self.unlanded;
+        self.bodies.retain(|(kept, _), _| {
+            !keys.contains(kept) || unlanded.keys().any(|(doubted, _)| doubted == kept)
+        });
+    }
+
+    /// Records that the bucket deleted `keys`, dropping the bytes kept for them.
+    fn deleted(&mut self, keys: Vec<FileKey>) {
+        self.forget(&keys);
+        let (at, high) = self.times();
+        self.events.push(RecorderEvent::Delete { keys, at, high });
+    }
+
     /// The clock now and the latest the code under test has been told, both
     /// at 0 without a clock.
     fn times(&self) -> (Timestamp, Timestamp) {
@@ -1540,6 +1578,20 @@ impl RecorderLog {
     #[must_use]
     pub fn rejected(&self) -> Vec<FileKey> {
         lock(&self.state).rejected.clone()
+    }
+
+    /// The bytes of the level-0 object `key` whose content digest is `digest`, if the bucket
+    /// ever took one.
+    #[must_use]
+    pub fn body(&self, key: &FileKey, digest: u64) -> Option<Arc<Vec<u8>>> {
+        lock(&self.state).bodies.get(&(*key, digest)).cloned()
+    }
+
+    /// Drops the bytes kept for `keys`, which another hand deleted from the bucket past the
+    /// recorder, so what it keeps stays bounded by the level-0 keys the bucket holds or has a put
+    /// in doubt for.
+    pub fn forget(&self, keys: &[FileKey]) {
+        lock(&self.state).forget(keys);
     }
 
     /// The keys sent again with other pages after a put of them was answered with a failure
@@ -1747,16 +1799,16 @@ impl RecorderLog {
         self.with(|s| {
             let (at, high) = s.times();
             for (key, now) in changes {
-                s.events.push(match now {
-                    None => RecorderEvent::Delete {
-                        keys: vec![key],
-                        at,
-                        high,
-                    },
+                let event = match now {
+                    None => {
+                        s.deleted(vec![key]);
+                        continue;
+                    }
                     Some((bytes, created_at, mode)) => {
                         let header = bytes.get(..HEADER_LEN).and_then(parse_header);
                         let digest = content_digest(&bytes);
                         let begun = s.unlanded.remove(&(key, digest)).unwrap_or(at);
+                        s.landed_body(key, digest, || Some(Arc::new(bytes.clone())));
                         if s.multi_sent
                             .get(&(key, digest))
                             .is_some_and(|began| s.last_sweep > Some(*began))
@@ -1776,7 +1828,13 @@ impl RecorderLog {
                             high,
                         }
                     }
-                });
+                };
+                s.events.push(event);
+            }
+            // A held request that landed and changed nothing names no key: once the bucket holds
+            // none, no put in doubt is left.
+            if s.late.as_ref().is_some_and(|late| late() == 0) {
+                s.unlanded.clear();
             }
         });
     }
@@ -2008,12 +2066,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
                 (Err(_), None) => Vec::new(),
             };
             if !gone.is_empty() {
-                let (at, high) = s.times();
-                s.events.push(RecorderEvent::Delete {
-                    keys: gone,
-                    at,
-                    high,
-                });
+                s.deleted(gone);
             }
         });
         outcome
@@ -2344,6 +2397,7 @@ impl<S: ObjectStore> TapUpload<S> {
         } = self;
         let header = parse_header(&head);
         let pages = pages_digest(&body);
+        let kept = (key.level() == Level::ZERO).then(|| Arc::new(body));
         let open_id = open.id;
         drop((first, open));
         let late_before = lock(&log.state).late.as_ref().map(|late| late());
@@ -2368,6 +2422,20 @@ impl<S: ObjectStore> TapUpload<S> {
                 InputsAt::of(s.events.len(), &key, &inputs.unwrap_or_default())
             };
             let merged = key.level() != Level::ZERO;
+            // What the bucket says of a failed put, when there is one to ask.
+            let beneath = match (&outcome, &s.landed) {
+                (Err(_), Some(probe)) => {
+                    let late = s.late.as_ref().map(|late| late());
+                    Some(if probe(&key) == Some(digest) {
+                        Beneath::Holds
+                    } else if late > late_before {
+                        Beneath::HeldLate
+                    } else {
+                        Beneath::Neither
+                    })
+                }
+                (Ok(_) | Err(_), _) => None,
+            };
             if let Some(pages) = pages {
                 if !bridge
                     && s.doubted_pages
@@ -2387,27 +2455,17 @@ impl<S: ObjectStore> TapUpload<S> {
                         });
                     }
                 }
-                if let Err(err) = &outcome {
-                    let beneath = s.landed.as_ref().map(|probe| {
-                        let late = s.late.as_ref().map(|late| late());
-                        if probe(&key) == Some(digest) {
-                            Beneath::Holds
-                        } else if late > late_before {
-                            Beneath::HeldLate
-                        } else {
-                            Beneath::Neither
-                        }
-                    });
-                    if may_land(err, beneath) {
-                        if merged && !s.doubted_pages.contains_key(&key) {
-                            let first = begun_inputs.as_ref().map_or_else(
-                                || inputs_now(s),
-                                |(at, inputs)| InputsAt::of(*at, &key, inputs),
-                            );
-                            s.doubted_inputs.insert(key, first);
-                        }
-                        s.doubted_pages.entry(key).or_insert(pages);
+                if let Err(err) = &outcome
+                    && may_land(err, beneath)
+                {
+                    if merged && !s.doubted_pages.contains_key(&key) {
+                        let first = begun_inputs.as_ref().map_or_else(
+                            || inputs_now(s),
+                            |(at, inputs)| InputsAt::of(*at, &key, inputs),
+                        );
+                        s.doubted_inputs.insert(key, first);
                     }
+                    s.doubted_pages.entry(key).or_insert(pages);
                 }
             }
             // An object the store accepted is recorded. The recorder sits below `Faults`, so a
@@ -2416,15 +2474,20 @@ impl<S: ObjectStore> TapUpload<S> {
             // With a bucket to ask, a failed commit may have published and been removed again
             // (an S3 store deletes an object whose ETag came back wrong before it reports the
             // error): the engine may delete the key either way, so it is listed as rejected.
-            let landed = match (&outcome, &s.landed) {
+            let landed = match (&outcome, beneath) {
                 (Ok(_), _) => true,
-                (Err(_), Some(probe)) => {
+                (Err(_), Some(beneath)) => {
                     s.rejected.push(key);
-                    probe(&key) == Some(digest)
+                    beneath == Beneath::Holds
                 }
                 (Err(_), None) => false,
             };
-            if !landed {
+            // Only a request the bucket holds to land late can still land: a put the bucket
+            // neither took nor holds, or that no bucket can land late, is resolved, and keeping
+            // it would keep its key's bytes past every delete (`TapState::forget`).
+            if beneath == Some(Beneath::HeldLate)
+                && outcome.as_ref().is_err_and(|err| may_land(err, beneath))
+            {
                 s.unlanded.insert((key, digest), begun);
             }
             let held = |s: &TapState| {
@@ -2455,6 +2518,7 @@ impl<S: ObjectStore> TapUpload<S> {
                 });
             }
             if landed {
+                s.landed_body(key, digest, || kept);
                 s.counts.committed_bytes = s.counts.committed_bytes.saturating_add(wrote);
                 s.counted_whole.insert(open_id);
                 let (at, high) = s.times();

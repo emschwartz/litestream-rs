@@ -473,3 +473,17 @@ fn level_peaks_count_files_deleted_since() {
     assert_eq!(peaks.first(), Some(&3));
     assert_eq!(peaks.iter().skip(1).sum::<u64>(), 0);
 }
+
+/// A delete by another hand at the replica drops the bytes the recorder kept for the key, so what
+/// it keeps stays bounded by the level-0 keys the bucket holds (docs/decisions/D463.md).
+#[test]
+fn a_remote_delete_drops_the_kept_bytes_of_its_keys() {
+    let w = world();
+    let bytes = crate::testkit::ltx(1, 1, 1, 7, None);
+    let digest = crate::store::content_digest(&bytes);
+    crate::testkit::put(&w.remote, 0, 1, 1, &bytes);
+    let key = crate::testkit::fkey(0, 1, 1);
+    assert!(w.remote_recorder.body(&key, digest).is_some());
+    w.remote_delete(&[key]).unwrap();
+    assert!(w.remote_recorder.body(&key, digest).is_none());
+}

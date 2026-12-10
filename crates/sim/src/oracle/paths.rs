@@ -14,6 +14,7 @@
 //! avoids them is still restored, and every file put after the reuse is judged.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use lsr_core::conformance::block_on;
 use lsr_core::{
@@ -56,6 +57,144 @@ pub(super) fn stale_files(
         })
         .map(|f| f.key)
         .collect()
+}
+
+/// A key an outside deletion of staging let be sent with two contents whose replica copy holds
+/// the older one, the put that was in doubt (`docs/decisions/D435.md`). The files put after the
+/// deletion were built on the newer content, so a restore past the key's id, up to the next
+/// snapshot, builds a database no commit had: the cost D435 accepts for restores through the key.
+/// Such a restore is judged as the same restore over a copy of the replica with the newer
+/// content put back (`docs/decisions/D463.md`), so every other file on its path is still held
+/// to the commit it covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OlderHeld {
+    /// The key.
+    pub key: FileKey,
+    /// The bytes of the newer content, when the recorder kept them.
+    pub newer: Option<Arc<Vec<u8>>>,
+    /// The end of the first snapshot (level 9) at or past the key's id, which a restore that
+    /// far starts from instead of reading the key.
+    pub until: Option<Txid>,
+}
+
+impl OlderHeld {
+    /// Whether a restore that reached `reached` passed through the key.
+    #[must_use]
+    pub fn passes(&self, reached: Txid) -> bool {
+        self.key.range().max() < reached && self.until.is_none_or(|until| reached < until)
+    }
+
+    /// The same restore of `target` over a copy of `remote` (listed as `files`) whose key holds
+    /// the newer content: `None` when the recorder kept no newer bytes or that restore fails.
+    ///
+    /// # Errors
+    /// A bug fault when the copy cannot be made or the restore publishes nothing.
+    pub fn repaired(
+        &self,
+        remote: &crate::remote::Bucket,
+        files: &[FileInfo],
+        target: RestoreTarget,
+    ) -> Result<Option<crate::restores::Built>, Violation> {
+        if self.newer.is_none() {
+            return Ok(None);
+        }
+        let store = copy_of(remote, files, files.iter().map(|f| f.key), Some(self))?;
+        Ok(crate::restores::run(&store, target)?
+            .ok()
+            .map(|(built, _)| built))
+    }
+}
+
+/// The keys of `sent_twice` whose copy in `remote` (listed as `files`) holds the older of
+/// their two contents, with the newer content's bytes when the recorder kept them.
+///
+/// # Errors
+/// A bug fault when a listed key cannot be read.
+pub(crate) fn older_held(
+    remote: &crate::remote::Bucket,
+    files: &[FileInfo],
+    sent_twice: &[super::SentTwice],
+) -> Result<Vec<OlderHeld>, Violation> {
+    let mut out = Vec::new();
+    for sent in sent_twice.iter().filter(|s| s.contents.len() <= 2) {
+        let key = sent.key;
+        let Some(file) = files.iter().find(|f| f.key == key) else {
+            continue;
+        };
+        let len = u32::try_from(file.size).ok().and_then(ReadLen::new);
+        let Some(len) = len else { continue };
+        let bytes = block_on(remote.read(&key, 0, len))
+            .map_err(|e| bug_fault(format!("reading {key:?}: {e}")))?;
+        let digest = crate::store::content_digest(&bytes);
+        let held = sent
+            .contents
+            .iter()
+            .find(|(d, _)| *d == digest)
+            .and_then(|(_, commit)| *commit);
+        // The files after the deletion were built on the newer content; the older one is the
+        // put that was in doubt.
+        let older = held.is_some_and(|held| {
+            sent.contents
+                .iter()
+                .any(|(_, c)| c.is_some_and(|c| c > held))
+        });
+        if !older {
+            continue;
+        }
+        let newer = sent.newer.clone();
+        let id = key.range().max();
+        // A snapshot the recorder saw put closes the window for good, even once retention
+        // deletes it; one listed now and not put through the recorder closes it too.
+        let listed = files
+            .iter()
+            .filter(|f| f.key.level().is_snapshot())
+            .map(|f| f.key.range().max())
+            .filter(|end| *end >= id)
+            .min();
+        let until = [sent.snapshot, listed].into_iter().flatten().min();
+        out.push(OlderHeld { key, newer, until });
+    }
+    Ok(out)
+}
+
+/// A fresh store holding `keys` of `remote` (listed as `files`), each with the bytes and the
+/// created-at time the replica holds, except `older`'s key, which holds its newer content.
+fn copy_of(
+    remote: &crate::remote::Bucket,
+    files: &[FileInfo],
+    keys: impl Iterator<Item = FileKey>,
+    older: Option<&OlderHeld>,
+) -> Result<MemStore, Violation> {
+    let fail = |what: &dyn std::fmt::Display| bug_fault(format!("copying a chain: {what}"));
+    let store = MemStore::new();
+    for key in keys {
+        let file = files
+            .iter()
+            .find(|f| f.key == key)
+            .ok_or_else(|| fail(&format_args!("{key:?} is not in the listing")))?;
+        let created = file
+            .created_at()
+            .map_or(Timestamp::from_unix_millis(0), |c| c.at());
+        let bytes = match older
+            .filter(|o| o.key == key)
+            .and_then(|o| o.newer.as_ref())
+        {
+            Some(newer) => newer.to_vec(),
+            None => {
+                let len = u32::try_from(file.size)
+                    .ok()
+                    .and_then(ReadLen::new)
+                    .ok_or_else(|| fail(&format_args!("{key:?} has size {}", file.size)))?;
+                block_on(remote.read(&key, 0, len)).map_err(|e| fail(&e))?
+            }
+        };
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let mut up = block_on(store.begin_sized_upload(&key, created, WriteMode::New, Some(size)))
+            .map_err(|e| fail(&e))?;
+        block_on(up.write(&bytes)).map_err(|e| fail(&e))?;
+        block_on(up.commit()).map_err(|e| fail(&e))?;
+    }
+    Ok(store)
 }
 
 impl Judge<'_> {
@@ -148,68 +287,15 @@ impl Judge<'_> {
 
     /// Whether a file of `chain` that an outside deletion of staging excuses holds, as the
     /// replica has it now, the older of its two contents.
-    fn holds_other_content(&self, chain: &[FileKey]) -> Result<bool, Violation> {
-        for key in chain {
-            let Some(sent) = self
-                .sent_twice
-                .iter()
-                .find(|s| s.key == *key && s.contents.len() <= 2)
-            else {
-                continue;
-            };
-            let Some(file) = self.files.iter().find(|f| f.key == *key) else {
-                continue;
-            };
-            let len = u32::try_from(file.size).ok().and_then(ReadLen::new);
-            let Some(len) = len else { continue };
-            let bytes = block_on(self.remote.read(key, 0, len))
-                .map_err(|e| bug_fault(format!("reading {key:?}: {e}")))?;
-            let digest = crate::store::content_digest(&bytes);
-            let held = sent
-                .contents
-                .iter()
-                .find(|(d, _)| *d == digest)
-                .and_then(|(_, commit)| *commit);
-            // The files after the deletion were built on the newer content; the older one is the
-            // put that was in doubt.
-            if let Some(held) = held
-                && sent
-                    .contents
-                    .iter()
-                    .any(|(_, c)| c.is_some_and(|c| c > held))
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    pub(super) fn holds_other_content(&self, chain: &[FileKey]) -> Result<bool, Violation> {
+        let older = older_held(self.remote, self.files, self.sent_twice)?;
+        Ok(chain.iter().any(|key| older.iter().any(|o| o.key == *key)))
     }
 
     /// A fresh store holding `chain`'s files, each with the bytes and the created-at time the
     /// replica holds.
     fn copy(&self, chain: &[FileKey]) -> Result<MemStore, Violation> {
-        let fail = |what: &dyn std::fmt::Display| bug_fault(format!("copying a chain: {what}"));
-        let store = MemStore::new();
-        for key in chain {
-            let file = self
-                .files
-                .iter()
-                .find(|f| f.key == *key)
-                .ok_or_else(|| fail(&format_args!("{key:?} is not in the listing")))?;
-            let len = u32::try_from(file.size)
-                .ok()
-                .and_then(ReadLen::new)
-                .ok_or_else(|| fail(&format_args!("{key:?} has size {}", file.size)))?;
-            let created = file
-                .created_at()
-                .map_or(Timestamp::from_unix_millis(0), |c| c.at());
-            let bytes = block_on(self.remote.read(key, 0, len)).map_err(|e| fail(&e))?;
-            let mut up =
-                block_on(store.begin_sized_upload(key, created, WriteMode::New, Some(file.size)))
-                    .map_err(|e| fail(&e))?;
-            block_on(up.write(&bytes)).map_err(|e| fail(&e))?;
-            block_on(up.commit()).map_err(|e| fail(&e))?;
-        }
-        Ok(store)
+        copy_of(self.remote, self.files, chain.iter().copied(), None)
     }
 }
 

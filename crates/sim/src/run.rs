@@ -3436,6 +3436,12 @@ impl Runner {
             .taint
             .span(&self.w.remote_recorder)
             .map(|span| (&self.w.taint, span));
+        let older = crate::oracle::older_held(
+            &self.w.remote_raw,
+            &crate::oracle::replica_files(&self.w.remote_raw),
+            &self.w.sent_twice_outside(),
+        )?;
+        self.w.history.older_held(older);
         self.w.history.judge(
             &self.w.restores,
             &self.w.remote_raw,
