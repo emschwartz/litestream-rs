@@ -2138,19 +2138,59 @@ proptest::proptest! {
     }
 }
 
+/// The non-test Rust sources of the actor: every `.rs` file under `actor/` outside the test
+/// files, so a module moved out of `actor.rs` is scanned without a list to update.
+fn actor_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if name != "tests" {
+                actor_sources(&path, out);
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn job_match_is_exhaustive() {
-    for (name, source) in [
-        ("actor.rs", include_str!("../actor.rs")),
-        ("actor/boot.rs", include_str!("boot.rs")),
-        ("actor/checkpoint.rs", include_str!("checkpoint.rs")),
-        ("actor/drive.rs", include_str!("drive.rs")),
-        ("actor/state.rs", include_str!("state.rs")),
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![src.join("actor.rs")];
+    actor_sources(&src.join("actor"), &mut files);
+    for known in [
+        "actor.rs",
+        "apart.rs",
+        "boot.rs",
+        "checkpoint.rs",
+        "clock.rs",
+        "drain.rs",
+        "drive.rs",
+        "lag.rs",
+        "local.rs",
+        "once.rs",
+        "once_retention.rs",
+        "parts.rs",
+        "short.rs",
+        "state.rs",
     ] {
-        for (line, text) in source.lines().enumerate() {
+        assert!(
+            files
+                .iter()
+                .any(|f| f.file_name().and_then(|n| n.to_str()) == Some(known)),
+            "the walk missed {known}"
+        );
+    }
+    for path in files {
+        let source = std::fs::read_to_string(&path).unwrap();
+        // An inline test module closes the file's non-test code.
+        let non_test = source.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+        for (line, text) in non_test.lines().enumerate() {
             assert!(
                 !text.contains(concat!("_ ", "=>")),
-                "{name}:{}: a wildcard arm hides a variant",
+                "{}:{}: a wildcard arm hides a variant",
+                path.display(),
                 line + 1
             );
         }
