@@ -2236,12 +2236,30 @@ impl Runner {
 
     /// Whether the replica's newest level-0 file, as a boot reads it back, is one the store itself
     /// damaged, whose stored bytes still do not decode whole ([`Self::damaged_tip_key`]), and
-    /// staging has no copy of it to send again. Nothing the engine may do repairs that. Damage
-    /// anywhere else, damage a whole write has since replaced, or a copy still staged, is no
-    /// excuse: an upload that stays degraded then is stuck (docs/decisions/D478.md).
+    /// staging has no whole copy of it to send again: none, or one a meta operation tore
+    /// ([`Self::staged_copy_torn`]). Nothing the engine may do repairs that. Damage anywhere
+    /// else, damage a whole write has since replaced, or a whole copy still staged, is no excuse:
+    /// an upload that stays degraded then is stuck (docs/decisions/D478.md, D579).
     fn tip_damaged(&self) -> bool {
-        self.damaged_tip_key()
-            .is_some_and(|key| !self.w.staged_level_zero().contains(&key))
+        self.damaged_tip_key().is_some_and(|key| {
+            !self.w.staged_level_zero().contains(&key) || self.staged_copy_torn(&key)
+        })
+    }
+
+    /// Whether staging's copy of `key` holds the very bytes a meta operation of the run left when
+    /// it damaged the file ([`Runner::damaged_staged`]), and they do not decode whole. Such a
+    /// copy can repair nothing, as one that is gone cannot. Read from the world's record and the
+    /// staged bytes, never the engine's word: a staged file the engine itself left torn, or one
+    /// written whole since, excuses nothing.
+    fn staged_copy_torn(&self, key: &FileKey) -> bool {
+        let digest = self.w.staged_digest(key);
+        digest.is_some()
+            && self
+                .damaged_staged
+                .iter()
+                .any(|(damaged, left)| damaged == key && digest == Some(*left))
+            && crate::world::read_all(&self.w.staging_raw, key)
+                .is_ok_and(|bytes| crate::world::decoded(&bytes).is_none())
     }
 
     /// Whether the replica's newest level-0 file, as a boot reads it back, is one the store itself
@@ -2390,6 +2408,9 @@ impl Runner {
                     owed = self.staged_past_damaged_tip();
                     if !owed.is_empty() {
                         self.report.reach.bump("drain.damaged_tip");
+                    }
+                    if (self.damaged_tip_key()).is_some_and(|key| self.staged_copy_torn(&key)) {
+                        self.report.reach.bump("drain.damaged_tip_torn_copy");
                     }
                     if self.tip_damaged_under_held_file() {
                         self.report.reach.bump("drain.damaged_tip_held_above");
