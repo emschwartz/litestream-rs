@@ -488,3 +488,64 @@ fn a_flipped_header_probe_after_a_clean_stop_is_no_rewind() {
         "the second read continued"
     );
 }
+
+/// A clean stop over a staged file with one byte flipped, under a snapshot above it, after the
+/// replica's copy of that file is gone (the replica moved on past it). The upload of the newest
+/// staged file catches the replica up, but the damaged file is still in staging, and the next
+/// boot's comparison below the newest file reads it, finds it does not verify, doubts it once and
+/// snapshots (docs/decisions/D496.md). The edit that damaged it forces that snapshot; the check
+/// forgot the edit once the upload caught up, because it only compared staged files with the
+/// replica's copies and found none to compare this one with. Cut from fresh seed
+/// 0x4ef33a3f9e79a2cd.
+#[test]
+fn a_damaged_staged_file_the_replica_no_longer_holds_forces_the_snapshot() {
+    use lsr_sim::generate::MetaOp;
+    let ops = [
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::StoreFault {
+            target: lsr_sim::Target::Remote,
+            op: lsr_core::StoreOp::Upload,
+            ahead: 1,
+            shape: lsr_sim::FaultShape::CorruptPublish,
+        },
+        Op::Shutdown,
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 2,
+        },
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::FlipNewestByte),
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 4,
+        },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::StagingDamage(MetaOp::FlipNewestByte),
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        overlap: true,
+        error_domain: true,
+        latency_tail: true,
+        after_restart: lsr_sim::AfterRestart::Redo,
+        truncate_pages: std::num::NonZeroU32::new(6),
+        restore_polls: 3,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(0x4ef3_3a3f_9e79_a2cd), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    // Twice: the boot after the second flip, over the newest file, and the boot after the
+    // drain, over the damaged file below the newest.
+    assert_eq!(
+        report
+            .reach
+            .get("needless_snapshot.forced.NewestStagedFileUnreadable"),
+        2
+    );
+}
