@@ -157,7 +157,8 @@ impl Runner {
     /// `(sync, upload)`, each told by the key it was for: a level-0 key is a commit's way to the
     /// replica, any other (a compaction's or a snapshot's output, a scratch snapshot) is
     /// maintenance's. The sync task's are its staging writes of level-0 files and the WAL reads
-    /// SQLite failed; the upload task's are its reads of staged level-0 files and its puts of
+    /// SQLite failed; the upload task's are its reads of level-0 files, staged or on the replica
+    /// (it reads its own upload back when an answer could not be trusted), and its puts of
     /// level-0 files to the replica, by the object store's faults and the wire's. A wait a task
     /// announces is kept only past one of its own (`docs/decisions/D461.md`).
     pub(super) fn task_faults(&self) -> (u64, u64) {
@@ -169,21 +170,22 @@ impl Runner {
                 (self.w.remote_faults.failed().into_iter())
                     .map(|(op, key)| (Target::Remote, op, key)),
             );
-        // A put or multipart request the wire failed is the store's upload of the key it named.
+        // A put or multipart request the wire failed is the store's upload of the key it named,
+        // and a GET or HEAD its read of it.
         let wire = self.w.remote_raw.wire().map_or_else(Vec::new, |wire| {
             (wire.fired().iter().zip(wire.fired_paths()))
-                .filter(|(fault, _)| {
-                    matches!(
-                        fault.on(),
-                        Shape::Put | Shape::CreateMultipart | Shape::UploadPart | Shape::Complete
-                    )
-                })
-                .map(|(_, path)| {
-                    (
-                        Target::Remote,
-                        StoreOp::Upload,
-                        crate::remote::key_of_path(&path),
-                    )
+                .filter_map(|(fault, path)| {
+                    let op = match fault.on() {
+                        Shape::Put
+                        | Shape::CreateMultipart
+                        | Shape::UploadPart
+                        | Shape::Complete => StoreOp::Upload,
+                        Shape::Get | Shape::Head => StoreOp::Read,
+                        Shape::List | Shape::Abort | Shape::DeleteObjects | Shape::ListUploads => {
+                            return None;
+                        }
+                    };
+                    Some((Target::Remote, op, crate::remote::key_of_path(&path)))
                 })
                 .collect()
         });

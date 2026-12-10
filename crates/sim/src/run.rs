@@ -4912,7 +4912,10 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
 /// The task whose request a call of `op` on `store` for `key` was, when a fault failed it:
 /// a level-0 key is a commit's way to the replica (staged by sync, read back and put by upload);
 /// any other key (a compaction's or a snapshot's output, a scratch snapshot) and a call with no
-/// key are another task's, which no commit waits on (`docs/decisions/D461.md`).
+/// key are another task's, which no commit waits on (`docs/decisions/D461.md`). A replica read
+/// of a level-0 key is the upload task's: it reads its own upload back when the answer could not
+/// be trusted (`lsr_core`'s tail verdict), and a compaction that reads the same file as an input
+/// fails as maintenance, announcing no wait of the upload task (`docs/decisions/D580.md`).
 fn task_of_failure(
     store: crate::generate::Target,
     op: lsr_core::StoreOp,
@@ -4925,9 +4928,10 @@ fn task_of_failure(
     }
     match (store, op) {
         (Target::Staging, StoreOp::Upload) => Some(Task::Sync),
-        (Target::Staging, StoreOp::Read) | (Target::Remote, StoreOp::Upload) => Some(Task::Upload),
-        (Target::Staging | Target::Remote, StoreOp::List | StoreOp::Delete)
-        | (Target::Remote, StoreOp::Read) => None,
+        (Target::Staging | Target::Remote, StoreOp::Read) | (Target::Remote, StoreOp::Upload) => {
+            Some(Task::Upload)
+        }
+        (Target::Staging | Target::Remote, StoreOp::List | StoreOp::Delete) => None,
     }
 }
 
