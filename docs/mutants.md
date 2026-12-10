@@ -423,6 +423,16 @@ listing replacement, seeded quiet marks, the provider names of `needs.rs`).
 | `maintain/short.rs` `lowest` | `>` becomes `>=` | `lowest` is `None` on the first iteration, so the `at > 0` check is redundant there. |
 | `identity.rs` `local_against_replica` | the guard `reader.header().page_size() != page_size` becomes `false` | The only caller, `Actor::boot`, already stops with `PageSizeChanged` when the WAL header's page size differs from the replica's; the guard is a kept defensive check. |
 
+### Boot functions moved to `actor/boot.rs`: equivalent survivors of `just mutants-diff`
+
+The move made every line of the boot's code a changed line. Of the three mutants it missed, the gate's
+`held` got a test (`the_gate_holds_the_newer_of_staging_and_the_takeover_record`); these two are equivalent.
+
+| Where | Mutation | Why |
+| --- | --- | --- |
+| `actor/boot.rs` `boot_recover` | `behind`'s `<` becomes `<=` | The staged file is the newest one left in staging after the boot's drops, so its id is at most `gate.local`, the newest id staging held when the boot began. Where it equals the tip, `gate.above(tip)` (`local < tip`) is false and `wanted` is `None` as before. |
+| `actor/boot.rs` `boot_recover` | the guard `matches!(verdict, Some(Recovered::Continue(_)))` becomes `true` | `vouched` holds for `Continue` and `WalRestarted`; `WalRestarted` comes only from a running position (`recover.rs` `restarted`), and the boot judges a `PositionSource::Boot`, so the verdict is always `Continue` here. |
+
 ## wal
 
 `cargo mutants -p lsr-wal --test-package lsr-wal --test-tool nextest --jobs 4 --timeout 240` at commit

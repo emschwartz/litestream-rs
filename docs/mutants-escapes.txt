@@ -79,3 +79,7 @@ replace > with >= in lowest
 replace match guard reader.header\(\).page_size\(\) != page_size with false in local_against_replica
 # core identity.rs Check::begin: the same guard as local_against_replica's; the check runs only when the WAL's page size equals the replica's.
 replace match guard reader.header\(\).page_size\(\) != page_size with false in Check::begin
+# core actor/boot.rs boot_recover: the staged file's id never exceeds the local one (the newest staged id when the boot began, and the boot only drops files), so where the staged id equals the tip the gate's above(tip) is already false and wanted is None either way.
+replace < with <= in boot_recover
+# core actor/boot.rs boot_recover: a vouched verdict is Continue or WalRestarted, and WalRestarted comes only from a running position (recover.rs restarted); a boot judges a PositionSource::Boot, so the guard always holds.
+replace match guard matches!\(verdict, Some\(Recovered::Continue\(_\)\)\) with true in boot_recover
