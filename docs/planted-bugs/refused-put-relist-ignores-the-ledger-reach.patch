@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 06a3ef136..76508f30c 100644
+index e099f930b..381bbfc06 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1221,13 +1221,13 @@ async fn taken<L: Role, S: Role>(
+@@ -1251,13 +1251,13 @@ async fn taken<L: Role, S: Role>(
      // The relist judges the refused key from a fresh listing and a byte compare, against what
      // the ledger takes as this engine's own, as the uploader's own listing is: an id in doubt
      // a lost put of an earlier process landed at is not another writer's (docs/decisions/D495.md).
@@ -13,8 +13,8 @@ index 06a3ef136..76508f30c 100644
          staging,
          remote,
          bound,
--        reach.vouched(),
-+        None,
+-        (reach.vouched(), own_bound(reach)),
++        (None, own_bound(reach)),
          other_writer,
      )
      .await?;

@@ -1105,11 +1105,11 @@ in_review = "#97"
 table = "Upload"
 id = "UP-17"
 circumstance = "A listing while running, after an ambiguous or refused commit, finds the replica's object at the next id verifying and other than the staged file, and the staged file still reads as the exact bytes this process witnessed (`Actor::diverged`, `witness::still_holds`)"
-response = "**stop**, `OtherWriter` (default). A restart stops again while the object stands: the boot refuses the divergence (BOOT-13). A staged file that changed under the engine (a staging backup put back) is judged as a divergence, as before: its staged files go and a snapshot follows"
+response = "**stop**, `OtherWriter` (default). A restart stops again while the object stands: the boot refuses the divergence (BOOT-13). A staged file that changed under the engine (a staging backup put back) is judged as a divergence, as before: its staged files go and a snapshot follows. At an id past every id this engine may have put unconfirmed (confirmed, sent, vouched for or in doubt) the object is another writer's whatever staging holds, a staged copy torn on two reads included: **stop**, `OtherWriter` (`docs/decisions/D575.md`)"
 signal = "`other_writer`; `/healthz` 503"
 at_risk = "Everything committed after the stop is unreplicated until an operator acts"
 recovery = "Operator"
-detected_by = "core::`a_running_engine_stops_when_another_writer_took_its_next_id`, core::`a_divergence_from_a_replaced_staged_file_is_not_another_writer`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_lists_first_stops`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`; plant::`divergence-snapshots-above-another-writer`"
+detected_by = "core::`a_running_engine_stops_when_another_writer_took_its_next_id`, core::`a_divergence_from_a_replaced_staged_file_is_not_another_writer`, core::`upload::tests::a_staged_copy_at_an_unsent_id_does_not_confirm_another_writers_object`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_lists_first_stops`, core::`fence_after_retention::a_writer_cut_off_past_retention_that_puts_first_stops`; plant::`divergence-snapshots-above-another-writer`"
 notes = "Before, the divergence snapshotted above the other writer's file, which interleaves the two histories. A boot's divergence stays recovery's (BOOT-13): it cannot tell an earlier run's upload from another writer's"
 
 [[row]]

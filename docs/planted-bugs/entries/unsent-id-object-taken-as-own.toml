@@ -1,0 +1,7 @@
+# A running listing takes another writer's object at an id this engine staged and never sent as
+# its own, when the staged copy reads torn or differs (docs/decisions/D575.md).
+name = "unsent-id-object-taken-as-own"
+fix = "claude/d550-seeds"
+package = "lsr-core"
+tests = ["upload::tests::a_staged_copy_at_an_unsent_id_does_not_confirm_another_writers_object"]
+unaided_miss = "Needs staged ids never sent, staging deleted or put back, and another writer at one of those ids before the next listing, all in one history; the fresh seeds reached it about once in a thousand, and the named core test sets it directly."

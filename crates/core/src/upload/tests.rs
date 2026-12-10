@@ -1885,7 +1885,7 @@ fn a_tail_that_fails_two_reads_beside_a_vouched_id_is_not_written_over() {
             &Staging(&staging),
             &Replica(&remote),
             Some(txid(2)),
-            vouched,
+            (vouched, Some(Txid::MAX)),
             OtherWriter::Stop,
         ))
         .unwrap()
@@ -2044,7 +2044,7 @@ fn a_foreign_file_at_a_staged_bridge_second_id_is_another_writer() {
             &Staging(&staging),
             &Replica(&remote),
             Some(txid(3)),
-            Some(txid(3)),
+            (Some(txid(3)), Some(Txid::MAX)),
             other_writer,
         ))
         .map(|(listed, _, _)| listed.state)
@@ -2096,7 +2096,7 @@ fn a_staged_bridge_whose_header_does_not_read_is_not_compared() {
         &Staging(&staging),
         &Replica(&remote),
         Some(txid(3)),
-        Some(txid(3)),
+        (Some(txid(3)), Some(Txid::MAX)),
         OtherWriter::Stop,
     ))
     .map(|(listed, _, _)| listed.state)
@@ -2123,4 +2123,33 @@ fn a_late_single_id_file_under_a_staged_bridge_is_gone_over() {
     assert_eq!(step.state, UploadState::At(Some(txid(3))));
     assert_eq!(read_all(&remote.inner, &bridge_key(2)), bridge);
     assert_eq!(read_all(&remote.inner, &key(2)), encode_pages(2, 200));
+}
+
+/// The engine confirmed 2 and sent nothing past it; it staged 3, whose copy now reads torn, or
+/// whole with other bytes (a backup put back looks the same). Another writer put its own 3.
+/// Neither staged copy can make the replica's object at an id this engine never sent a put for
+/// its own: the listing stops for another writer instead of confirming that writer's 3 as this
+/// engine's, or reporting a divergence that snapshots above it (simulator seeds
+/// 0x462b365b956921ae and 0x49f7a71b239e527a, docs/decisions/D575.md).
+#[test]
+fn a_staged_copy_at_an_unsent_id_does_not_confirm_another_writers_object() {
+    for staged_3 in [b"torn".to_vec(), encode(3)] {
+        let (staging, remote) = (MemStore::new(), MemStore::new());
+        for n in 1..=2 {
+            stage(&staging, n);
+            put_bytes(&remote, key(n), &encode(n));
+        }
+        put_bytes(&staging, key(3), &staged_3);
+        put_bytes(&remote, key(3), &encode_pages(3, 200));
+        let witnesses = Witnesses::trust_all(&staging);
+        let confirmed = UploadState::ListFirst {
+            confirmed: Some(txid(2)),
+        };
+        let failed = failure(next_with(confirmed, &staging, &remote, 3, &witnesses));
+        assert_eq!(failed.fault, Fault::RemoteAheadOfLocal);
+        // With nothing known of the replica, as an uploader run outside an engine, the object
+        // is judged by the bytes alone, as before.
+        let listed = next_with(UploadState::Unknown, &staging, &remote, 3, &witnesses).unwrap();
+        assert_eq!(listed.state, UploadState::At(Some(txid(3))));
+    }
 }

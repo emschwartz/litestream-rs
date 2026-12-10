@@ -3778,8 +3778,15 @@ async fn boot_listing<L: Role, R: Role>(
         Takeover::Off => OtherWriter::ContinueAndInterleaveHistories,
         Takeover::Vouch(_) => OtherWriter::Stop,
     };
-    let listed =
-        crate::upload::list_step(start, staging, remote, Some(Txid::MAX), None, other_writer).await;
+    let listed = crate::upload::list_step(
+        start,
+        staging,
+        remote,
+        Some(Txid::MAX),
+        (None, Some(Txid::MAX)),
+        other_writer,
+    )
+    .await;
     let (upload, diverged, empty, inventory) = match listed {
         Ok((
             Uploaded {

@@ -320,9 +320,9 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             did: Did::Nothing,
         })),
         (UploadPlan::List, _) => {
-            let vouched = reach.vouched();
+            let ids = (reach.vouched(), own_bound(reach));
             let (listed, _, _) =
-                list_step(state, staging, remote, newest_staged, vouched, other_writer).await?;
+                list_step(state, staging, remote, newest_staged, ids, other_writer).await?;
             Ok(Some(listed))
         }
         (UploadPlan::Upload(key), Some(sending)) => {
@@ -344,6 +344,21 @@ fn fail(state: UploadState, fault: Fault) -> UploadFailed {
     UploadFailed { state, fault }
 }
 
+/// The newest id the replica may hold this engine's own put of with no listing confirming it:
+/// what it confirmed or sent, what its drops and bridges vouched for, and the id a put of an
+/// earlier process may still land at while it is open. Unbounded while nothing is known of the
+/// replica (an uploader run outside an engine): what earlier processes put is the boot's to
+/// judge.
+fn own_bound(reach: &ReplicaReach) -> Option<Txid> {
+    if matches!(reach.state(), UploadState::Unknown) {
+        return Some(Txid::MAX);
+    }
+    reach
+        .own_reach()
+        .max(reach.vouched())
+        .max(reach.hidden().map(TxidRange::max))
+}
+
 /// A listing failure as the fault the uploader and the actor route.
 pub(crate) fn inventory_fault<R: Role>(err: &InventoryError) -> Fault {
     match err {
@@ -363,7 +378,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
     staging: &L,
     remote: &S,
     newest_staged: Option<Txid>,
-    vouched: Option<Txid>,
+    (vouched, own): (Option<Txid>, Option<Txid>),
     other_writer: OtherWriter,
 ) -> Result<(Uploaded, EmptyLevels, Inventory), UploadFailed> {
     let starts = Level::ALL.map(ListAt::first);
@@ -384,9 +399,11 @@ pub(crate) async fn list_step<L: Role, S: Role>(
         Some(tail) if newest > confirmed => {
             let listed = listed_tail(&inventory, tail);
             let verdict = match listed {
-                Some(info) => judge_tail((staging, remote), info.key, info.size, other_writer)
-                    .await
-                    .map_err(|fault| fail(state, fault))?,
+                Some(info) => {
+                    judge_tail((staging, remote), info.key, info.size, (other_writer, own))
+                        .await
+                        .map_err(|fault| fail(state, fault))?
+                }
                 // The newest transaction is in a higher level only: nothing
                 // at level 0 to read back.
                 None => TailVerdict::Sound,
@@ -413,6 +430,14 @@ pub(crate) async fn list_step<L: Role, S: Role>(
                     .map_or(tail, |info| info.key.range().min())
                     .prev()
                     .max(confirmed),
+                // A staged copy that differs says another writer put the object, or that the
+                // staged file changed under the engine (a backup put back), and only the second
+                // lets the object be this engine's own: at an id it may have put unconfirmed. Past
+                // every such id (`own_bound`) the object is another writer's, whatever staging
+                // holds (docs/decisions/D575.md).
+                TailVerdict::Diverged if Some(tail) > own => {
+                    return Err(fail(state, Fault::RemoteAheadOfLocal));
+                }
                 TailVerdict::Diverged => {
                     return Ok((diverged(tail), empty, inventory));
                 }
@@ -531,7 +556,7 @@ async fn judge_tail<L: Role, S: Role>(
     (staging, remote): (&L, &S),
     key: FileKey,
     size: u64,
-    other_writer: OtherWriter,
+    (other_writer, own): (OtherWriter, Option<Txid>),
 ) -> Result<TailVerdict, Fault> {
     let tail = key.range().max();
     let after = key.range().min().prev().map(TxidRange::single);
@@ -578,7 +603,12 @@ async fn judge_tail<L: Role, S: Role>(
     if staged_verified(staging, &key).await?.is_none()
         && staged_verified(staging, &key).await?.is_none()
     {
-        // Torn on two reads: it says nothing about the replica's object.
+        // Torn on two reads: it says nothing about the replica's object. Past every id this
+        // engine may have put unconfirmed (`own_bound`), though, the object is not its own: the
+        // staged copy was never sent, so another writer put it (docs/decisions/D575.md).
+        if Some(tail) > own {
+            return Err(Fault::RemoteAheadOfLocal);
+        }
         return remote_decodes(remote, &key)
             .await
             .map(|()| TailVerdict::Sound);
@@ -1227,7 +1257,7 @@ async fn taken<L: Role, S: Role>(
         staging,
         remote,
         bound,
-        reach.vouched(),
+        (reach.vouched(), own_bound(reach)),
         other_writer,
     )
     .await?;

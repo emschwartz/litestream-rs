@@ -1,0 +1,25 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index e099f930b..e141d1f8b 100644
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -435,9 +435,6 @@ pub(crate) async fn list_step<L: Role, S: Role>(
+                 // lets the object be this engine's own: at an id it may have put unconfirmed. Past
+                 // every such id (`own_bound`) the object is another writer's, whatever staging
+                 // holds (docs/decisions/D575.md).
+-                TailVerdict::Diverged if Some(tail) > own => {
+-                    return Err(fail(state, Fault::RemoteAheadOfLocal));
+-                }
+                 TailVerdict::Diverged => {
+                     return Ok((diverged(tail), empty, inventory));
+                 }
+@@ -606,9 +603,7 @@ async fn judge_tail<L: Role, S: Role>(
+         // Torn on two reads: it says nothing about the replica's object. Past every id this
+         // engine may have put unconfirmed (`own_bound`), though, the object is not its own: the
+         // staged copy was never sent, so another writer put it (docs/decisions/D575.md).
+-        if Some(tail) > own {
+-            return Err(Fault::RemoteAheadOfLocal);
+-        }
++        let _ = own;
+         return remote_decodes(remote, &key)
+             .await
+             .map(|()| TailVerdict::Sound);
