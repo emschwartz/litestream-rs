@@ -4365,6 +4365,13 @@ impl Runner {
             self.w.remote_recorder.counts(),
             spent,
             &self.w.lost,
+            &self
+                .w
+                .remote_faults
+                .rejected()
+                .into_iter()
+                .chain(self.w.remote_recorder.rejected())
+                .collect(),
             &self.w.go.puts().collect::<Vec<_>>(),
         )?;
         self.idle()?;

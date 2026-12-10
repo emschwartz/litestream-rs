@@ -20,6 +20,15 @@
 //!   cost of the loss, not amplification. Such a key still counts when a
 //!   counted file one level up was merged from it (level-1 `2-5` from level-0 `2`
 //!   to `5` before a rollback took `2` to `4`): that file's bytes came from it.
+//!   Likewise a key the store rejected after it may have published it (taken at another
+//!   size, refused against its checksum) is left out once the engine deleted it and then put
+//!   a wider key from the same start at its level: it merged the inputs again, and inputs
+//!   that arrived meanwhile joined the rebuilt output (level-2 `56-5b`
+//!   taken short, deleted, then `56-5c` from level-1 `56-5b` and `5c`). That is the
+//!   cost of the fault, as a retry under the same key is. A rejected key the engine kept (a
+//!   read-back found it sound, a retry wrote it again) or deleted only after the wider put
+//!   still counts, and so does any key the store took cleanly, so a re-merge of a sound
+//!   output stays over the limit.
 //! - A compaction reads each input once, in chunks larger than any file the
 //!   simulator writes (a level-1 compaction first reads each input's trailer
 //!   from the replica to compare it with the staged copy, then the whole
@@ -202,12 +211,14 @@ pub fn reads_per_input(destination: Level) -> u64 {
 ///
 /// `foreign` is every file another writer put straight into the replica, with
 /// its size: no recorder saw it, but the engine may compact it, so it counts
-/// toward the bytes of its level.
+/// toward the bytes of its level. `rejected` is every key whose commit the store reported
+/// failed or wrong after it may have published it ([`crate::store::FaultHandle::rejected`]).
 pub fn check(
     events: &[RecorderEvent],
     counts: RecorderCounts,
     spent: Spent,
     lost: &BTreeSet<Txid>,
+    rejected: &BTreeSet<FileKey>,
     foreign: &[(FileKey, u64)],
 ) -> Result<(), Violation> {
     let mut last: BTreeMap<FileKey, u64> = BTreeMap::new();
@@ -222,7 +233,7 @@ pub fn check(
         let slot = sized.entry(*key).or_insert(0);
         *slot = (*slot).max(*size);
     }
-    level_bytes(&sized, lost)?;
+    level_bytes(&sized, lost, &rebuilt(events, rejected))?;
     let inputs = compaction_inputs(&sized);
     let reads = inputs
         .saturating_mul(2)
@@ -247,10 +258,17 @@ pub fn check(
     within(Bound::CommitCalls, counts.commits, commits)
 }
 
-fn level_bytes(sized: &BTreeMap<FileKey, u64>, lost: &BTreeSet<Txid>) -> Result<(), Violation> {
+fn level_bytes(
+    sized: &BTreeMap<FileKey, u64>,
+    lost: &BTreeSet<Txid>,
+    rebuilt: &BTreeSet<FileKey>,
+) -> Result<(), Violation> {
     let mut bytes = [0_u64; 10];
     let mut files = [0_u64; 10];
-    for (key, size) in sized.iter().filter(|(key, _)| counted(key, sized, lost)) {
+    for (key, size) in sized
+        .iter()
+        .filter(|(key, _)| counted(key, sized, lost, rebuilt))
+    {
         let level = usize::from(key.level().get());
         if let (Some(b), Some(f)) = (bytes.get_mut(level), files.get_mut(level)) {
             *b = b.saturating_add(*size);
@@ -273,8 +291,16 @@ fn level_bytes(sized: &BTreeMap<FileKey, u64>, lost: &BTreeSet<Txid>) -> Result<
 /// Whether `key` counts toward its level's bytes: it ends at a transaction no
 /// rollback took, or a counted file one level up was merged from it (its
 /// range lies inside that file's), so the bytes that file holds are charged
-/// to the inputs it read.
-fn counted(key: &FileKey, last: &BTreeMap<FileKey, u64>, lost: &BTreeSet<Txid>) -> bool {
+/// to the inputs it read. A key in `rebuilt` never counts.
+fn counted(
+    key: &FileKey,
+    last: &BTreeMap<FileKey, u64>,
+    lost: &BTreeSet<Txid>,
+    rebuilt: &BTreeSet<FileKey>,
+) -> bool {
+    if rebuilt.contains(key) {
+        return false;
+    }
     if !lost.contains(&key.range().max()) {
         return true;
     }
@@ -296,8 +322,35 @@ fn counted(key: &FileKey, last: &BTreeMap<FileKey, u64>, lost: &BTreeSet<Txid>) 
             output.level().get() == above
                 && output.range().min() <= key.range().min()
                 && key.range().max() <= output.range().max()
-                && counted(output, last, lost)
+                && counted(output, last, lost, rebuilt)
         })
+}
+
+/// The `rejected` keys the engine deleted and then replaced, at their level, with a wider key from
+/// the same start put after the delete: an output the store rejected, rebuilt over inputs that
+/// arrived meanwhile, and not put again since. A rejected key never deleted, or put again before
+/// the wider key, was kept
+/// (a read-back found it sound, or a retry rewrote it), so a wider key over it is a re-merge.
+fn rebuilt(events: &[RecorderEvent], rejected: &BTreeSet<FileKey>) -> BTreeSet<FileKey> {
+    let mut deleted: BTreeSet<FileKey> = BTreeSet::new();
+    let mut rebuilt = BTreeSet::new();
+    for event in events {
+        match event {
+            RecorderEvent::Put { key, .. } => {
+                deleted.remove(key);
+                rebuilt.remove(key);
+                rebuilt.extend(deleted.iter().filter(|gone| {
+                    gone.level() == key.level()
+                        && gone.range().min() == key.range().min()
+                        && gone.range().max() < key.range().max()
+                }));
+            }
+            RecorderEvent::Delete { keys, .. } => {
+                deleted.extend(keys.iter().filter(|key| rejected.contains(key)));
+            }
+        }
+    }
+    rebuilt
 }
 
 /// For every key put at levels 1 to 8, the keys one level down that lie
@@ -344,6 +397,14 @@ mod tests {
         }
     }
 
+    fn delete(key: FileKey) -> RecorderEvent {
+        RecorderEvent::Delete {
+            keys: vec![key],
+            at: Timestamp::from_unix_millis(0),
+            high: Timestamp::from_unix_millis(0),
+        }
+    }
+
     /// Another writer's file reaches level 0 without passing a recorder; a
     /// level 1 compacted from it is as large as it, not a level grown from
     /// nothing.
@@ -354,9 +415,12 @@ mod tests {
         let lost = BTreeSet::new();
         let spent = Spent::default();
         let counts = RecorderCounts::default();
-        assert!(check(&events, counts, spent, &lost, &[]).is_err());
+        assert!(check(&events, counts, spent, &lost, &BTreeSet::new(), &[]).is_err());
         let foreign = [(key(0, 2, 2), big)];
-        assert_eq!(check(&events, counts, spent, &lost, &foreign), Ok(()));
+        assert_eq!(
+            check(&events, counts, spent, &lost, &BTreeSet::new(), &foreign),
+            Ok(())
+        );
     }
 
     /// Swarm seed 0x70f: a rollback took transaction 1, the level-1 `1-1` merged before it was
@@ -374,7 +438,90 @@ mod tests {
         ];
         let lost = BTreeSet::from([Txid::new(1).unwrap()]);
         let counts = RecorderCounts::default();
-        assert_eq!(check(&events, counts, Spent::default(), &lost, &[]), Ok(()));
+        assert_eq!(
+            check(
+                &events,
+                counts,
+                Spent::default(),
+                &lost,
+                &BTreeSet::new(),
+                &[]
+            ),
+            Ok(())
+        );
+    }
+
+    /// Seed 0x4921363d538660c0: the store took the level-2 output `1-1` at another size, the
+    /// engine deleted it and merged level 1 again into `1-2` once `2` had arrived there. The
+    /// rejected `1-1` is the fault's cost and is left out; the same two outputs with no
+    /// rejection are a re-merge of a sound file, and stay over the limit.
+    #[test]
+    fn a_rejected_output_rebuilt_wider_at_its_level_counts_once() {
+        let events = [
+            put(key(0, 1, 1), 4000),
+            put(key(0, 2, 2), 660),
+            put(key(1, 1, 1), 4000),
+            put(key(1, 2, 2), 660),
+            put(key(2, 1, 1), 4000),
+            delete(key(2, 1, 1)),
+            put(key(2, 1, 2), 4000),
+        ];
+        let lost = BTreeSet::new();
+        let counts = RecorderCounts::default();
+        let rejected = BTreeSet::from([key(2, 1, 1)]);
+        assert_eq!(
+            check(&events, counts, Spent::default(), &lost, &rejected, &[]),
+            Ok(())
+        );
+        let clean = BTreeSet::new();
+        assert!(check(&events, counts, Spent::default(), &lost, &clean, &[]).is_err());
+    }
+
+    /// A rejected output the engine kept (a read-back found it sound, or a retry wrote it again)
+    /// and then merged again into a wider key at its level is a re-merge, not a rebuild: it
+    /// counts, whether it was never deleted or deleted only after the wider key.
+    #[test]
+    fn a_rejected_output_kept_and_merged_again_counts() {
+        let start = [
+            put(key(0, 1, 1), 4000),
+            put(key(0, 2, 2), 660),
+            put(key(1, 1, 1), 4000),
+            put(key(1, 2, 2), 660),
+            put(key(2, 1, 1), 4000),
+        ];
+        let lost = BTreeSet::new();
+        let counts = RecorderCounts::default();
+        let rejected = BTreeSet::from([key(2, 1, 1)]);
+        let wider = put(key(2, 1, 2), 4000);
+        let kept: Vec<_> = start.iter().cloned().chain([wider.clone()]).collect();
+        assert!(check(&kept, counts, Spent::default(), &lost, &rejected, &[]).is_err());
+        let late = [wider, delete(key(2, 1, 1))];
+        let deleted_after: Vec<_> = start.iter().cloned().chain(late).collect();
+        assert!(
+            check(
+                &deleted_after,
+                counts,
+                Spent::default(),
+                &lost,
+                &rejected,
+                &[]
+            )
+            .is_err()
+        );
+        let rewritten = [
+            delete(key(2, 1, 1)),
+            put(key(2, 1, 1), 4000),
+            put(key(2, 1, 2), 4000),
+        ];
+        let again: Vec<_> = start.iter().cloned().chain(rewritten).collect();
+        assert!(check(&again, counts, Spent::default(), &lost, &rejected, &[]).is_err());
+        let after = [
+            delete(key(2, 1, 1)),
+            put(key(2, 1, 2), 4000),
+            put(key(2, 1, 1), 4000),
+        ];
+        let put_after: Vec<_> = start.iter().cloned().chain(after).collect();
+        assert!(check(&put_after, counts, Spent::default(), &lost, &rejected, &[]).is_err());
     }
 
     /// A boot with nothing staged may restore the replica's state to compare it with the database
@@ -391,8 +538,11 @@ mod tests {
             reads,
             ..RecorderCounts::default()
         };
-        assert_eq!(check(&[], at(allowed), spent, &lost, &[]), Ok(()));
-        assert!(check(&[], at(allowed + 1), spent, &lost, &[]).is_err());
+        assert_eq!(
+            check(&[], at(allowed), spent, &lost, &BTreeSet::new(), &[]),
+            Ok(())
+        );
+        assert!(check(&[], at(allowed + 1), spent, &lost, &BTreeSet::new(), &[]).is_err());
     }
 
     /// Boots that fail one after another each read the replica. Reads within what they allow
@@ -410,8 +560,11 @@ mod tests {
             reads,
             ..RecorderCounts::default()
         };
-        assert_eq!(check(&[], at(allowed), spent, &lost, &[]), Ok(()));
-        assert!(check(&[], at(allowed + 1), spent, &lost, &[]).is_err());
+        assert_eq!(
+            check(&[], at(allowed), spent, &lost, &BTreeSet::new(), &[]),
+            Ok(())
+        );
+        assert!(check(&[], at(allowed + 1), spent, &lost, &BTreeSet::new(), &[]).is_err());
     }
 
     /// Restarts come faster than a level-1 compaction lands, so each new process begins it again
@@ -434,8 +587,21 @@ mod tests {
             reads,
             ..RecorderCounts::default()
         };
-        assert_eq!(check(&events, at(allowed), spent, &lost, &[]), Ok(()));
-        assert!(check(&events, at(allowed + 1), spent, &lost, &[]).is_err());
+        assert_eq!(
+            check(&events, at(allowed), spent, &lost, &BTreeSet::new(), &[]),
+            Ok(())
+        );
+        assert!(
+            check(
+                &events,
+                at(allowed + 1),
+                spent,
+                &lost,
+                &BTreeSet::new(),
+                &[]
+            )
+            .is_err()
+        );
     }
 
     /// A hundred level-0 files, a level-1 file over every ten, and ten boots that each find at
@@ -459,9 +625,22 @@ mod tests {
             reads,
             ..RecorderCounts::default()
         };
-        assert_eq!(check(&events, at(needed), spent, &lost, &[]), Ok(()));
+        assert_eq!(
+            check(&events, at(needed), spent, &lost, &BTreeSet::new(), &[]),
+            Ok(())
+        );
         let every_tick = boots * 10 * 10;
-        assert!(check(&events, at(needed + every_tick), spent, &lost, &[]).is_err());
+        assert!(
+            check(
+                &events,
+                at(needed + every_tick),
+                spent,
+                &lost,
+                &BTreeSet::new(),
+                &[]
+            )
+            .is_err()
+        );
         assert!(needed + every_tick <= needed - boots * 10 + (boots + 1) * 100);
     }
 
@@ -483,13 +662,16 @@ mod tests {
             reads,
             ..RecorderCounts::default()
         };
-        assert_eq!(check(&[], at(allowed), spent, &lost, &[]), Ok(()));
-        assert!(check(&[], at(allowed + 1), spent, &lost, &[]).is_err());
+        assert_eq!(
+            check(&[], at(allowed), spent, &lost, &BTreeSet::new(), &[]),
+            Ok(())
+        );
+        assert!(check(&[], at(allowed + 1), spent, &lost, &BTreeSet::new(), &[]).is_err());
         let undamaged = Spent {
             corrupt_reads: 0,
             ..spent
         };
-        assert!(check(&[], at(allowed), undamaged, &lost, &[]).is_err());
+        assert!(check(&[], at(allowed), undamaged, &lost, &BTreeSet::new(), &[]).is_err());
     }
 
     /// Go runs a level's compaction once an interval, so a retry of one over a damaged input is
@@ -584,8 +766,11 @@ mod tests {
             ..RecorderCounts::default()
         };
         let lost = BTreeSet::new();
-        assert_eq!(check(&[], at(allowed), spent, &lost, &[]), Ok(()));
-        assert!(check(&[], at(allowed + 5), spent, &lost, &[]).is_err());
+        assert_eq!(
+            check(&[], at(allowed), spent, &lost, &BTreeSet::new(), &[]),
+            Ok(())
+        );
+        assert!(check(&[], at(allowed + 5), spent, &lost, &BTreeSet::new(), &[]).is_err());
     }
 
     /// Go runs each level's compaction at once when a process starts, so a new process's first
@@ -629,7 +814,7 @@ mod tests {
             reads,
             ..RecorderCounts::default()
         };
-        assert!(check(&[], counts, spent, &BTreeSet::new(), &[]).is_err());
+        assert!(check(&[], counts, spent, &BTreeSet::new(), &BTreeSet::new(), &[]).is_err());
     }
 
     /// A second read the store was refused, or that gave other bytes, fails the commit that asked
@@ -648,9 +833,26 @@ mod tests {
         };
         let allowed = 2 + refused + differing;
         assert_eq!(
-            check(&events, at(allowed), Spent::default(), &lost, &[]),
+            check(
+                &events,
+                at(allowed),
+                Spent::default(),
+                &lost,
+                &BTreeSet::new(),
+                &[]
+            ),
             Ok(())
         );
-        assert!(check(&events, at(allowed + 1), Spent::default(), &lost, &[]).is_err());
+        assert!(
+            check(
+                &events,
+                at(allowed + 1),
+                Spent::default(),
+                &lost,
+                &BTreeSet::new(),
+                &[]
+            )
+            .is_err()
+        );
     }
 }
