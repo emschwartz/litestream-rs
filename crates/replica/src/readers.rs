@@ -1,13 +1,14 @@
 //! The application's long readers, and the checkpointer that respects them.
 //!
 //! A TRUNCATE checkpoint cannot finish while a reader holds an older snapshot of the database,
-//! and SQLite cannot tell the replicator whether one is coming. The engine's connections never
-//! wait on a lock (a busy timeout of zero), so a TRUNCATE a reader blocks does not wait for it:
-//! it copies what the reader allows into the database file, reports busy, leaves the WAL as it
-//! was and takes no snapshot. An application that says when it reads holds a [`ReaderGuard`] for
-//! each long read: a TRUNCATE asked for while one lives is refused without calling SQLite, as
-//! `SourceError::ReadersHeld` and not as busy (SQLite was never asked), so the engine waits its
-//! backoff and asks again. A FULL checkpoint (the cure after a failed WAL sync runs one) is
+//! and SQLite cannot tell the replicator whether one is coming. The engine waits up to a second
+//! for short readers, holding the application's writes meanwhile (`docs/decisions/D565.md`); a
+//! TRUNCATE a reader still blocks after that copies what the reader allows into the database
+//! file, reports busy, leaves the WAL as it was and takes no snapshot. An application that says
+//! when it reads holds a [`ReaderGuard`] for each long read: a TRUNCATE asked for while one lives
+//! is refused without calling SQLite, as `SourceError::ReadersHeld` and not as busy (SQLite was
+//! never asked), so the engine waits its backoff and asks again, and the PASSIVE ahead of it does
+//! not wait for the reader either. A FULL checkpoint (the cure after a failed WAL sync runs one) is
 //! blocked by readers on older snapshots the same way, also reports busy without waiting, and
 //! is guarded alike. PASSIVE checkpoints never wait on readers and are unaffected.
 //!
@@ -94,9 +95,15 @@ impl Checkpointer for Guarded {
             CheckpointMode::Truncate | CheckpointMode::Full if !self.may_wait() => {
                 Err(SourceError::ReadersHeld)
             }
+            // The TRUNCATE after it will be refused: a PASSIVE that waited for the long reader
+            // would hold the application's writes for nothing.
+            CheckpointMode::PassiveWaiting if !self.may_wait() => {
+                self.sqlite.checkpoint(CheckpointMode::Passive)
+            }
             CheckpointMode::Truncate
             | CheckpointMode::Full
             | CheckpointMode::Passive
+            | CheckpointMode::PassiveWaiting
             | CheckpointMode::Backlog => self.sqlite.checkpoint(mode),
         }
     }

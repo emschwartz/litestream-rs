@@ -11,6 +11,20 @@
 //! checkpoint lock (`SQLITE_BUSY` with counts of -1: [`SourceError::Busy`]); the pragma reports
 //! both as `busy = 1`.
 //!
+//! Ahead of a TRUNCATE the PASSIVE waits (`CheckpointMode::PassiveWaiting`): asked again after
+//! SQLite's default busy handler's waits while readers on older snapshots keep it from copying
+//! every frame. The barrier keeps writers out meanwhile, so every reader that begins sees the
+//! WAL's end and needs nothing it would copy: short readers that always overlap cannot hold it
+//! back. A read retaken over a WAL copied to its end sits on read mark 0, the one mark that does
+//! not keep a TRUNCATE from restarting the WAL, and the TRUNCATE after it then waits too, with
+//! what is left of the same budget, for the readers that began before the copy finished (and,
+//! first, for an application write transaction that holds the write lock). It stops waiting the
+//! moment the wal-index shows a commit past the engine's read: that commit keeps the TRUNCATE
+//! busy on the engine's own read, which no wait ends. Both waits sleep with the backend's lock
+//! held, as any call into it holds it. Go's connection has a
+//! one-second busy timeout and its TRUNCATE waits inside SQLite the same way; the two waits here
+//! share that second (docs/decisions/D565.md).
+//!
 //! A backlog copy is a PASSIVE on the writer connection too, after [`Checkpointer::renew_read`]
 //! moved the read to the WAL's end under the barrier: it copies everything below that read with
 //! no lock of ours held, so no application writer waits for it.
@@ -18,18 +32,89 @@
 use std::ffi::c_int;
 use std::io;
 
-use crate::capi::Handle;
+use crate::capi::{Handle, default_delay, sleep};
+use crate::conn::Inner;
 use crate::error::{rc_error, source_error};
+use crate::shm::Header;
 use crate::{Sqlite, ffi};
 use lsr_core::{Barrier, CheckpointMode, CheckpointRun, Checkpointer, ReadLockHold, SourceError};
 
 fn wal_checkpoint(conn: Handle<'_>, mode: CheckpointMode) -> (c_int, c_int, c_int) {
     let mode = match mode {
-        CheckpointMode::Passive | CheckpointMode::Backlog => ffi::SQLITE_CHECKPOINT_PASSIVE,
+        CheckpointMode::Passive | CheckpointMode::PassiveWaiting | CheckpointMode::Backlog => {
+            ffi::SQLITE_CHECKPOINT_PASSIVE
+        }
         CheckpointMode::Truncate => ffi::SQLITE_CHECKPOINT_TRUNCATE,
         CheckpointMode::Full => ffi::SQLITE_CHECKPOINT_FULL,
     };
     conn.wal_checkpoint(mode)
+}
+
+/// How long the waiting PASSIVE and the TRUNCATE after it may keep writers out, together, in
+/// milliseconds: Go's busy timeout (`DefaultBusyTimeout`).
+const TRUNCATE_WAIT_MS: c_int = 1_000;
+
+/// What a waiting PASSIVE that copied every frame leaves the TRUNCATE after it: the wal-index
+/// header its retaken read began on, and what is left of the wait.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TruncateWait {
+    held: Header,
+    left_ms: c_int,
+}
+
+impl TruncateWait {
+    /// How long the TRUNCATE sleeps before it asks again after busy wait `count` (from 0), with
+    /// the wal-index header reading `now`; `None` to give up. Never once anything was committed
+    /// after the engine's read began (or the header cannot be read whole, as while a writer
+    /// commits): the TRUNCATE is then busy on that read whatever it waits for.
+    fn wait_ms(&self, count: c_int, now: Result<Header, crate::shm::NotReady>) -> Option<c_int> {
+        let held = &self.held;
+        let unchanged = now.is_ok_and(|now| {
+            (now.change, now.mx_frame, now.salt1, now.salt2)
+                == (held.change, held.mx_frame, held.salt1, held.salt2)
+        });
+        default_delay(count, self.left_ms).filter(|_ms| unchanged)
+    }
+}
+
+/// The PASSIVE ahead of a TRUNCATE, with the read transaction ended: asked again after each of
+/// SQLite's default waits while it stops short of the WAL's end, for at most
+/// [`TRUNCATE_WAIT_MS`]. The read comes back whatever SQLite answered; when the copy reached the
+/// end, the hold carries the rest of the wait to the TRUNCATE.
+fn passive_waiting(inner: &mut Inner) -> Result<(c_int, c_int, c_int), SourceError> {
+    inner.end_read()?;
+    let (mut count, mut slept): (c_int, c_int) = (0, 0);
+    let (rc, log, checkpointed) = loop {
+        let run = wal_checkpoint(inner.reader.handle(), CheckpointMode::Passive);
+        let (rc, log, checkpointed) = run;
+        // Only a PASSIVE that ran and stopped short waits: one refused the checkpoint lock, or
+        // one that failed, is the answer.
+        if rc & 0xff != ffi::SQLITE_OK || checkpointed >= log {
+            break run;
+        }
+        let Some(ms) = default_delay(count, TRUNCATE_WAIT_MS) else {
+            break run;
+        };
+        sleep(ms);
+        slept = slept.saturating_add(ms);
+        count = count.saturating_add(1);
+    };
+    inner
+        .begin_read()
+        .map_err(|_lost| SourceError::ReadTxLost)?;
+    if rc & 0xff == ffi::SQLITE_OK
+        && checkpointed >= log
+        && let Ok(held) = inner.wal_index_header()
+        // The read began over a WAL copied to its end, so on mark 0. A torn read leaves the
+        // TRUNCATE to ask once, as it always did.
+        && held.backfilled >= held.mx_frame
+    {
+        inner.truncate_wait = Some(TruncateWait {
+            held,
+            left_ms: TRUNCATE_WAIT_MS.saturating_sub(slept),
+        });
+    }
+    Ok((rc, log, checkpointed))
 }
 
 /// How many descriptors this process holds on the file at `path`, `None` when they cannot be
@@ -108,13 +193,32 @@ impl Checkpointer for Sqlite {
         } else if mode == CheckpointMode::Truncate {
             let shm = inner.shm_path();
             let alone = descriptors_on(&shm) == Some(1);
-            let (rc, log, checkpointed) = wal_checkpoint(inner.free_writer()?, mode);
+            let wait = inner.truncate_wait.take();
+            let writer = inner.free_writer()?;
+            let (rc, log, checkpointed) = match wait {
+                Some(wait) => {
+                    let inner = &*inner;
+                    inner
+                        .writer
+                        .handle()
+                        .wal_checkpoint_waiting(ffi::SQLITE_CHECKPOINT_TRUNCATE, |count| {
+                            wait.wait_ms(count, inner.wal_index_header())
+                                .map(sleep)
+                                .is_some()
+                        })
+                        .map_err(|e| source_error(&e))?
+                }
+                None => wal_checkpoint(writer, mode),
+            };
             let one_sqlite = alone && descriptors_on(&shm) == Some(1);
             // The writer inside a transaction: SQLite ran nothing.
             if rc & 0xff == ffi::SQLITE_LOCKED {
                 return Err(SourceError::Busy);
             }
             (rc, log, checkpointed, one_sqlite)
+        } else if mode == CheckpointMode::PassiveWaiting {
+            let (rc, log, checkpointed) = passive_waiting(&mut inner)?;
+            (rc, log, checkpointed, true)
         } else {
             inner.end_read()?;
             let (rc, log, checkpointed) = wal_checkpoint(inner.reader.handle(), mode);
@@ -285,6 +389,48 @@ mod tests {
             Err(SourceError::Io(io::ErrorKind::InvalidInput))
         );
         sqlite.end_barrier(barrier).unwrap();
+    }
+
+    /// The TRUNCATE after a waiting PASSIVE waits while nothing was committed past the engine's
+    /// read, for what is left of the shared budget, and not at all once a commit landed.
+    #[test]
+    fn a_truncate_waits_only_while_nothing_was_committed() {
+        let held = Header {
+            change: 7,
+            mx_frame: 40,
+            salt1: 1,
+            salt2: 2,
+            backfilled: 40,
+        };
+        let wait = TruncateWait { held, left_ms: 3 };
+        assert_eq!(wait.wait_ms(0, Ok(held)), Some(1));
+        assert_eq!(wait.wait_ms(1, Ok(held)), Some(2));
+        assert_eq!(wait.wait_ms(2, Ok(held)), None, "the budget is spent");
+        let copied = Header {
+            backfilled: 41,
+            ..held
+        };
+        assert_eq!(
+            wait.wait_ms(0, Ok(copied)),
+            Some(1),
+            "another checkpoint copied"
+        );
+        for moved in [
+            Header {
+                change: 8,
+                mx_frame: 41,
+                ..held
+            },
+            Header { change: 8, ..held },
+            Header {
+                salt1: 2,
+                mx_frame: 40,
+                ..held
+            },
+        ] {
+            assert_eq!(wait.wait_ms(0, Ok(moved)), None, "{moved:?}");
+        }
+        assert_eq!(wait.wait_ms(0, Err(crate::shm::NotReady::Torn)), None);
     }
 
     #[test]

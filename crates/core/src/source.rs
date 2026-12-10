@@ -216,13 +216,22 @@ pub trait PageSource {
 pub enum CheckpointMode {
     /// Copy what no reader needs and return.
     Passive,
-    /// Copy everything, then truncate the WAL file to zero bytes; busy, never waiting, while a
-    /// reader or the engine's own read holds frames back.
+    /// Copy everything, then truncate the WAL file to zero bytes; busy while a reader or the
+    /// engine's own read holds frames back. After a [`Self::PassiveWaiting`] that copied every
+    /// frame it waits, for what is left of that PASSIVE's bound, for readers on older marks to
+    /// end, and never once a commit has landed past the engine's read (`docs/decisions/D565.md`).
     Truncate,
     /// Copy everything, waiting for readers, and leave the WAL as it is: its frame counts stay
     /// real, so a caller can tell exactly which frames were copied. The cure after a failed WAL
     /// sync runs it to prove what it copied (issue #197).
     Full,
+    /// A PASSIVE that waits, for a bounded time, for readers on older snapshots to end so it
+    /// can copy every frame, then retakes the read transaction. It runs under the barrier ahead
+    /// of a TRUNCATE: with writers held out, readers that begin meanwhile need no frame it would
+    /// copy, so a stream of short overlapping readers cannot hold it back for ever, and the read
+    /// it retakes over a fully copied WAL is one that lets the TRUNCATE restart it
+    /// (`docs/decisions/D565.md`).
+    PassiveWaiting,
     /// Copy what no reader needs, from the writer connection, and keep the read transaction:
     /// the engine's own read holds the copy at or below its mark, so it copies only frames the
     /// engine has staged and never lets the WAL restart. It takes no write lock, so the

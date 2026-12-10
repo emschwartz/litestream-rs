@@ -766,7 +766,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
             return Ok(CheckpointOutcome::LockBusy);
         }
         let barrier = barrier.map_err(Fault::from_source)?;
-        let sealed = self.seal_and_checkpoint().await;
+        let sealed = self.seal_and_checkpoint(truncate).await;
         let released = self.ck.end_barrier(barrier);
         let run = sealed?;
         released.map_err(Fault::from_source)?;
@@ -951,17 +951,25 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
         Ok(true)
     }
 
-    /// The seal and the PASSIVE, both under the barrier.
+    /// The seal and the PASSIVE, both under the barrier. Ahead of a TRUNCATE the PASSIVE waits
+    /// a bounded time for readers on older snapshots ([`CheckpointMode::PassiveWaiting`]):
+    /// under the barrier no frame is added, so only those readers can keep it from copying
+    /// everything, and a read retaken short of that sits on a mark that keeps the TRUNCATE busy
+    /// (docs/decisions/D565.md).
     ///
     /// The read transaction the checkpoint call retakes is the proof of continuity from here
     /// on, sound only because the barrier keeps writers out from the seal's committed read
     /// until that retake. So the position is pinned to it as the call returns, on every
     /// answer but a lost retake, and stays pinned through any later fault: a writer that
     /// restarts the WAL after the barrier is released is then followed, not snapshotted.
-    async fn seal_and_checkpoint(&mut self) -> Result<CheckpointRun, Fault> {
+    async fn seal_and_checkpoint(&mut self, truncate: bool) -> Result<CheckpointRun, Fault> {
         self.step(Step::Incremental(self.position())).await?;
         let sealed = matches!(self.staged.reached, Reached::Through(_));
-        let run = self.ck.checkpoint(CheckpointMode::Passive);
+        let run = self.ck.checkpoint(if truncate {
+            CheckpointMode::PassiveWaiting
+        } else {
+            CheckpointMode::Passive
+        });
         self.release_read_lock();
         if sealed && run != Err(SourceError::ReadTxLost) {
             // A call that failed otherwise still retook the read transaction (or never
@@ -1033,8 +1041,9 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
         CheckpointMode::Passive => protocol.checkpoint(false).await,
         CheckpointMode::Truncate => protocol.checkpoint(true).await,
         // The policy decides PASSIVE or TRUNCATE; only the cure after a failed WAL sync runs FULL,
-        // outside the protocol, and only the protocol itself copies a backlog.
-        CheckpointMode::Full | CheckpointMode::Backlog => {
+        // outside the protocol, and only the protocol itself copies a backlog or asks for the
+        // waiting PASSIVE ahead of its TRUNCATE.
+        CheckpointMode::Full | CheckpointMode::Backlog | CheckpointMode::PassiveWaiting => {
             Err(BugSite::FullCheckpointInProtocol.hit())
         }
     };

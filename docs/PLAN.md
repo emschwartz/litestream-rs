@@ -153,7 +153,7 @@ Workspace, lint set, CI, pinned Go binaries. Settle what the research left unver
 
 ### Phase 3: syncing on real SQLite
 - `sqlite` crate: actor thread; read transaction held from before the application's first write; `PRAGMA wal_checkpoint(NOOP)` for mxFrame; `sqlite3_wal_checkpoint_v2` for typed busy results; PASSIVE with barrier transaction and seal sync; TRUNCATE on the writer connection with the read transaction kept, followed into the new generation without a snapshot (`docs/decisions/D263.md`); `SQLITE_FCNTL_PERSIST_WAL` and `wal_autocheckpoint = 0` helpers for every application connection; database pages read through one never-closed descriptor or SQLite's own (`SQLITE_FCNTL_FILE_POINTER`).
-- Checkpoint policy: PASSIVE by default; TRUNCATE only when the application reports no pinned readers; never wait on readers while holding the write lock.
+- Checkpoint policy: PASSIVE by default; TRUNCATE only when the application reports no pinned readers; never wait on readers while holding the write lock, except the TRUNCATE's wait of at most one second, as Go's (`docs/decisions/D565.md`).
 - Position recovery from the bucket alone (last L0 header: WAL offset, size, salts, commit), so a missing local directory does not force a snapshot when the WAL still matches.
 - Public API: `start` returns once the read lock is held; `final_sync(deadline)` returns a typed outcome; `health()` is a cheap handle (last synced TXID, age, state, degraded or stop cause).
 - Change detection by 1-second polling (a wal hook is a later optimisation).

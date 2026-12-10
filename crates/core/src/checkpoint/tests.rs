@@ -642,6 +642,8 @@ fn no_snapshot(rig: &Rig, from: usize) {
     }
 }
 
+/// The PASSIVE ahead of the TRUNCATE is the waiting one: under the barrier it may wait out
+/// readers on older snapshots, so the read it retakes can sit on mark 0 (docs/decisions/D565.md).
 #[test]
 fn a_truncate_follows_the_new_generation_without_a_snapshot() {
     let mut rig = Rig::new();
@@ -656,7 +658,7 @@ fn a_truncate_follows_the_new_generation_without_a_snapshot() {
         rig.ck.calls(),
         [
             CheckpointCall::BeginBarrier,
-            CheckpointCall::Checkpoint(CheckpointMode::Passive),
+            CheckpointCall::Checkpoint(CheckpointMode::PassiveWaiting),
             CheckpointCall::EndBarrier,
             CheckpointCall::Checkpoint(CheckpointMode::Truncate),
             CheckpointCall::BumpSeq,
@@ -1297,13 +1299,16 @@ fn a_backlog_past_the_bound_is_copied_with_no_barrier_held() {
             ),
             "{mode:?}: {calls:?}"
         );
-        assert!(calls[4..].contains(&CheckpointCall::Checkpoint(CheckpointMode::Passive)));
-        let expected = match mode {
-            CheckpointMode::Passive => CheckpointOutcome::Restarted,
-            CheckpointMode::Truncate | CheckpointMode::Full | CheckpointMode::Backlog => {
-                CheckpointOutcome::Truncated
+        let (passive, expected) = match mode {
+            CheckpointMode::Passive => (CheckpointMode::Passive, CheckpointOutcome::Restarted),
+            CheckpointMode::Truncate
+            | CheckpointMode::Full
+            | CheckpointMode::Backlog
+            | CheckpointMode::PassiveWaiting => {
+                (CheckpointMode::PassiveWaiting, CheckpointOutcome::Truncated)
             }
         };
+        assert!(calls[4..].contains(&CheckpointCall::Checkpoint(passive)));
         assert_eq!(done.outcome, expected, "{mode:?}");
     }
 }

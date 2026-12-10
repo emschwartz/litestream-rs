@@ -4,7 +4,7 @@ Generated from `crates/config/src/keys.rs` by `crates/config/src/keys/table.rs`;
 
 `lsr_config::load_plan` reads a `litestream.yml` and returns a `Plan`: per database a `lsr_replica::Config`, a `ReplicaPlan` (open it with `lsr_config::open_store`), and the restore-if-missing setting. The tables say what each key sets in it. "Daemon only" keys are read by `lsr replicate` and are not in a plan.
 
-`busy-timeout` has no effect, for a reason worth stating. In Go it is how long Go's own SQLite connections wait on a lock. litestream-rs's connections never wait (a busy timeout of zero). A checkpoint that finds the write lock busy is skipped and asked for again within a second (`docs/decisions/D225.md`). A TRUNCATE that a reader blocks reports busy at once and leaves the WAL as it was, where Go waited.
+`busy-timeout` has no effect, for a reason worth stating. In Go it is how long Go's own SQLite connections wait on a lock. litestream-rs's connections run with a busy timeout of zero. A checkpoint that finds the write lock busy is skipped and asked for again within a second (`docs/decisions/D225.md`). A TRUNCATE waits for readers up to one second, as Go's does with the default `busy-timeout`, whatever this key says; one that a reader still blocks reports busy and leaves the WAL as it was (`docs/decisions/D565.md`).
 
 ## Top level
 

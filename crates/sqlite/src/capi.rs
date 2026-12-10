@@ -554,6 +554,35 @@ impl<'a> Handle<'a> {
         (rc, log, checkpointed)
     }
 
+    /// [`Self::wal_checkpoint`] with `retry` as the connection's busy handler for this one
+    /// call: SQLite asks it before each retry of a lock the checkpoint waits for, with the
+    /// number of retries so far, and retries while it answers `true`. The connection's busy
+    /// timeout is zero again when the call returns.
+    #[expect(unsafe_code, reason = "sqlite3_busy_handler is a C call")]
+    pub(crate) fn wal_checkpoint_waiting(
+        self,
+        mode: c_int,
+        mut retry: impl FnMut(c_int) -> bool,
+    ) -> Result<(c_int, c_int, c_int), SqliteError> {
+        let mut retry: &mut dyn FnMut(c_int) -> bool = &mut retry;
+        let arg = (&raw mut retry).cast::<c_void>();
+        // SAFETY: an open handle (the lifetime), used by this thread alone. `arg` points at
+        // `retry`, which outlives the checkpoint call below, the only place SQLite runs the
+        // handler: the busy timeout set after it replaces the handler before `retry` is dropped.
+        let set = unsafe { ffi::sqlite3_busy_handler(self.db.as_ptr(), Some(on_retry), arg) };
+        self.check(set)?;
+        let run = self.wal_checkpoint(mode);
+        // SAFETY: an open handle. `sqlite3_busy_timeout` fails only for a handle that is not
+        // open, so the handler naming `retry` is gone when this returns.
+        let cleared = unsafe { ffi::sqlite3_busy_timeout(self.db.as_ptr(), 0) };
+        debug_assert_eq!(
+            cleared,
+            ffi::SQLITE_OK,
+            "a busy timeout refused on an open handle"
+        );
+        Ok(run)
+    }
+
     /// The busy handler state of type `T` installed on this connection, read by `read`.
     ///
     /// `read` must not install another state on the same connection: that frees the one it reads.
@@ -679,6 +708,19 @@ pub(crate) fn default_delay(count: c_int, timeout_ms: c_int) -> Option<c_int> {
         delay
     };
     (delay > 0).then_some(delay)
+}
+
+/// The busy handler [`Handle::wal_checkpoint_waiting`] installs for one call.
+#[expect(
+    unsafe_code,
+    reason = "SQLite calls this through a C function pointer with the argument it was given"
+)]
+extern "C" fn on_retry(arg: *mut c_void, count: c_int) -> c_int {
+    // SAFETY: `arg` points at the `&mut dyn FnMut` on `wal_checkpoint_waiting`'s stack, which
+    // lives until after the handler is removed, and SQLite calls the handler only inside that
+    // function's checkpoint call, on its thread.
+    let retry = unsafe { &mut *arg.cast::<&mut dyn FnMut(c_int) -> bool>() };
+    c_int::from(retry(count))
 }
 
 /// The running library's `sqlite3_libversion_number()`.
