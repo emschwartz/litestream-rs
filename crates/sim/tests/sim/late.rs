@@ -918,6 +918,67 @@ fn a_late_delete_of_a_snapshot_written_again_loses_it_and_restores_refuse() {
     );
 }
 
+/// On a bucket without create-only writes, a replacing put is held and its process crashes;
+/// staging then loses the file it sent and the app commits on. The put lands after the next
+/// process booted from the WAL: that engine meets a whole file at the id it staged its own
+/// different file under, cannot tell it from another writer's, and stops. The operator starts
+/// it again and it replicates on (docs/decisions/D491.md).
+fn own_late_ops(damage: bool) -> Vec<Op> {
+    let mut ops = vec![
+        commit(),
+        Op::Settle,
+        Op::Restart,
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Tick,
+        Op::Restart,
+    ];
+    if damage {
+        ops.push(Op::StagingDamage(MetaOp::DeleteNewest));
+    }
+    ops.extend([
+        commit(),
+        Op::Tick,
+        Op::LandLate(0),
+        Op::Settle,
+        commit(),
+        Op::Settle,
+        Op::Restore,
+    ]);
+    ops
+}
+
+/// How many stops the run excused as over an earlier process's late put, and how many boot
+/// refusals the operator answered with `lsr trust-local`.
+fn own_late_stops(damage: bool) -> (u64, u64) {
+    let opts = Opts {
+        no_create_only: true,
+        ..s3()
+    };
+    let report = run_ops(Seed::new(1), &own_late_ops(damage), &opts)
+        .unwrap_or_else(|failure| panic!("damage {damage}: {failure}"));
+    (
+        report.reach.get("stop.other_writer.own_late"),
+        report.reach.get("refusal.trust_local"),
+    )
+}
+
+#[test]
+fn an_earlier_process_put_landing_over_a_lost_staged_file_is_a_stop_then_a_restart() {
+    // The restart's boot refuses the object as recovery does, and the operator trusts local.
+    assert_eq!(own_late_stops(true), (1, 1));
+}
+
+/// With staging intact the next process sends the same file the late put carries: nothing to stop
+/// for, and nothing excused.
+#[test]
+fn the_same_late_put_over_an_intact_staged_file_uses_no_excuse() {
+    assert_eq!(own_late_stops(false), (0, 0));
+}
+
 /// Another writer's file at transaction 3 stands when a boot refuses replica files through 3, so
 /// the engine stops for it. The engine's own put of 3, sent before and answered as lost, then lands
 /// over that file. The engine stays stopped and reports the same refusal on every later tick; the
