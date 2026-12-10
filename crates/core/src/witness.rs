@@ -510,19 +510,60 @@ async fn replica_tip<S: Role>(remote: &S, tip: Txid) -> Result<Option<Decoded>, 
 async fn read_staged<L: Role, R: Read + Seek>(
     staging: &L,
     key: FileKey,
-    mut wal: Option<BootWal<'_, R>>,
+    wal: Option<BootWal<'_, R>>,
 ) -> Result<Option<StagedRead>, Fault> {
-    let mut compare = None;
     let mut pages = Vec::new();
+    let judged = judge_read(
+        staging,
+        key,
+        wal,
+        |_| true,
+        |pgno, checksum| {
+            pages.push((pgno, checksum));
+        },
+    )
+    .await?;
+    let Some((file, view)) = judged else {
+        return Ok(None);
+    };
+    let view = view.unwrap_or(NewestStagedFile::Unreadable {
+        txid: key.range().max(),
+    });
+    Ok(Some(StagedRead { file, pages, view }))
+}
+
+/// Reads the staged file `key` whole, once, verified, one bounded chunk at a time, and judges
+/// it against `wal` as a position when the origin its own header names is one `follows`
+/// accepts: its header and that view, `None` for the view when it names no origin or one
+/// `follows` refuses. `None` when the file does not verify and name exactly `key`. Every
+/// verdict rests on bytes this one read verified (`crate::recover::rewritten_below`).
+pub(crate) async fn read_judged<L: Role, R: Read + Seek>(
+    staging: &L,
+    key: FileKey,
+    wal: Option<BootWal<'_, R>>,
+    follows: impl Fn(&Origin) -> bool,
+) -> Result<Option<(Header, Option<NewestStagedFile>)>, Fault> {
+    let judged = judge_read(staging, key, wal, follows, |_, _| {}).await?;
+    Ok(judged.map(|(file, view)| (file.header, view)))
+}
+
+async fn judge_read<L: Role, R: Read + Seek>(
+    staging: &L,
+    key: FileKey,
+    mut wal: Option<BootWal<'_, R>>,
+    follows: impl Fn(&Origin) -> bool,
+    mut on_page: impl FnMut(PageNo, PageChecksum),
+) -> Result<Option<(Decoded, Option<NewestStagedFile>)>, Fault> {
+    let mut compare = None;
     let file = walk(staging, key, L::fault, |event| {
         match event {
             Event::Header(header) => {
-                if let Some(at) = Origin::of(&header) {
+                if let Some(at) = Origin::of(&header).filter(|at| follows(at)) {
                     compare = Some(Compare::begin(at, wal.take())?);
                 }
             }
             Event::Page(page) => {
-                pages.push((page.pgno(), page.checksum()));
+                on_page(page.pgno(), page.checksum());
                 if let Some(compare) = &mut compare {
                     compare.page(page.pgno(), page.checksum());
                 }
@@ -535,12 +576,10 @@ async fn read_staged<L: Role, R: Read + Seek>(
         return Ok(None);
     };
     let view = match compare {
-        Some(compare) => compare.end(&file.header)?,
-        None => NewestStagedFile::Unreadable {
-            txid: key.range().max(),
-        },
+        Some(compare) => Some(compare.end(&file.header)?),
+        None => None,
     };
-    Ok(Some(StagedRead { file, pages, view }))
+    Ok(Some((file, view)))
 }
 
 /// Where a file sits in its WAL: its generation and the offsets it spans.

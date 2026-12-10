@@ -806,7 +806,7 @@ fn a_merge_whose_input_was_replaced_while_it_sliced_is_excused() {
             op: AppOp::Checkpoint(OtherProcessMode::Passive),
         },
         Op::HttpFault(HttpFault::ConnectionReset(HttpShape::Put)),
-        Op::SecondWriter { ticks: 5 },
+        Op::SecondWriter { ticks: 7 },
         Op::ClockJump(664),
         Op::Tick,
         Op::AppInTick {

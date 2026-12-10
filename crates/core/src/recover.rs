@@ -54,6 +54,7 @@ use crate::position::{Continuity, LastPage, Position, ReadLockHold, WalFileLen};
 use crate::source::CommittedRead;
 use crate::store::{ListAt, ObjectStore, PageLimit, ReadLen, StoreError};
 use crate::witness::MAX_WITNESSED;
+use crate::witness::read_judged;
 
 /// How much of the newest staged file one store read asks for while it is verified.
 const NEWEST_STAGED_READ: ReadLen = ReadLen::CHUNK;
@@ -190,22 +191,29 @@ impl NewestStagedFile {
             return Ok(None);
         };
         let txid = newest.key.range().max();
-        let known = scanned.get(&txid);
-        let header = header_known_or_read(staging, known, &newest.key).await?;
         let unreadable = Self::Unreadable { txid };
         // One id, or two for a bridge (`crate::sync::Step::Snapshot`, `crate::sync::Step::Bridge`).
         let span =
             newest.key.range().min() == txid || newest.key.range().min().next() == Some(txid);
-        let Some(header) = header.filter(|_| span) else {
+        if !span {
             return Ok(Some(unreadable));
+        }
+        let mut wal = wal;
+        // The header and the view come from one read that verified the file whole: a header
+        // read on its own is covered by no checksum and decides nothing.
+        let (header, view) = match scanned.get(&txid) {
+            Some((header, view)) => (*header, Some(*view)),
+            None => {
+                let older = wal.as_mut().map(BootWal::reborrow);
+                match read_judged(staging, newest.key, older, |_| true).await? {
+                    Some(read) => read,
+                    None => return Ok(Some(unreadable)),
+                }
+            }
         };
         let Some(origin) = Origin::of(&header) else {
             return Ok(Some(unreadable));
         };
-        let mut wal = wal;
-        let older = wal.as_mut().map(BootWal::reborrow);
-        let view =
-            view_known_or_checked(staging, known, newest.key, &header, origin, older).await?;
         let Some(Self::Readable {
             last_page: LastPageCheck::Match { .. },
             ..
@@ -216,7 +224,7 @@ impl NewestStagedFile {
         // The newest file matches, but a power loss can have dropped an earlier file's frames and
         // the application written other pages into them: the same comparison runs over the
         // staged files below it that are still in staging and in the live WAL.
-        let rewritten = match wal {
+        let below = match wal {
             Some(mut wal) => {
                 rewritten_below(
                     staging,
@@ -227,7 +235,15 @@ impl NewestStagedFile {
                 )
                 .await?
             }
-            None => false,
+            None => Below::Same,
+        };
+        let rewritten = match below {
+            Below::Same => false,
+            Below::Rewritten => true,
+            // History the comparison could not read proves nothing either way: the newest file
+            // is no position until a read verifies it, as when the newest file itself does not
+            // read (the boot doubts that once and reads again, then snapshots).
+            Below::Unverified => return Ok(Some(unreadable)),
         };
         Ok(Some(match view {
             Some(Self::Readable {
@@ -418,18 +434,31 @@ fn keep_newest(keys: &mut VecDeque<FileKey>, key: FileKey, cap: usize) {
     }
 }
 
+/// What the staged files below the newest one say of the WAL under them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Below {
+    /// Every file the chain reaches holds what the WAL holds in its range.
+    Same,
+    /// One holds other pages than the WAL: an earlier transaction was rewritten.
+    Rewritten,
+    /// One did not read whole and verified, so nothing is known of its range.
+    Unverified,
+}
+
 /// Whether a staged file other than `newest`, made in the generation the live WAL holds, differs from
-/// what the WAL holds in its range (the newest file's comparison, [`NewestStagedFile::checked`]).
+/// what the WAL holds in its range (the newest file's comparison, [`Compare`]).
 /// The newest [`MAX_WITNESSED`] files below it are judged: one the boot's pass read (`scanned`) from
-/// that read, any other (below the replica's newest transaction) read whole here, one at a time.
-/// A file that does not decode is the pass's to refuse, not a rewrite.
+/// that read, any other (below the replica's newest transaction) read whole here, one at a time,
+/// with its header taken from the same verified read. A file that does not read whole and
+/// verified is [`Below::Unverified`], never skipped: one bad read must not pass for a range that
+/// matches.
 async fn rewritten_below<L: Role, R: Read + Seek>(
     staging: &L,
     wal: &mut BootWal<'_, R>,
     newest: Txid,
     mut starts: u64,
     scanned: &Scanned,
-) -> Result<bool, Fault> {
+) -> Result<Below, Fault> {
     let live = wal.reader.header().salts();
     let (mut at, mut keys) = (ListAt::first(Level::ZERO), VecDeque::new());
     loop {
@@ -456,29 +485,32 @@ async fn rewritten_below<L: Role, R: Read + Seek>(
     // file the chain does not reach (a snapshot was taken above it) is history the snapshot
     // already answered, and comparing it would raise the same alarm at every boot.
     for key in keys.into_iter().rev() {
-        let known = scanned.get(&key.range().max());
-        let Some(header) = header_known_or_read(staging, known, &key).await? else {
-            break;
-        };
-        let Some(at) = Origin::of(&header).filter(|at| {
+        let ends = starts;
+        let follows = |at: &Origin| {
             let (salt1, salt2) = at.origin.salts();
-            Salts { salt1, salt2 } == live && at.end.get() == starts
-        }) else {
+            Salts { salt1, salt2 } == live && at.end.get() == ends
+        };
+        let (header, view) = match scanned.get(&key.range().max()) {
+            Some((header, view)) => (*header, Some(*view)),
+            None => match read_judged(staging, key, Some(wal.reborrow()), follows).await? {
+                Some(read) => read,
+                None => return Ok(Below::Unverified),
+            },
+        };
+        let Some(at) = Origin::of(&header).filter(follows) else {
             break;
         };
         starts = at.origin.offset();
-        let view =
-            view_known_or_checked(staging, known, key, &header, at, Some(wal.reborrow())).await?;
         if let Some(NewestStagedFile::Readable { last_page, .. }) = view
             && matches!(
                 last_page,
                 LastPageCheck::Rewritten | LastPageCheck::Mismatch
             )
         {
-            return Ok(true);
+            return Ok(Below::Rewritten);
         }
     }
-    Ok(false)
+    Ok(Below::Same)
 }
 
 /// The WAL a boot reads and the committed end its one wal-index read gave: every range a
@@ -735,33 +767,6 @@ async fn newest_listed<S: ObjectStore>(
             Some(next) => at = next,
             None => return Ok(newest),
         }
-    }
-}
-
-/// The header the boot's pass already read (`known`), else read from `store`.
-async fn header_known_or_read<L: Role>(
-    store: &L,
-    known: Option<&(Header, NewestStagedFile)>,
-    key: &FileKey,
-) -> Result<Option<Header>, Fault> {
-    match known {
-        Some((header, _)) => Ok(Some(*header)),
-        None => read_header(store, key, L::fault).await,
-    }
-}
-
-/// The view the boot's pass already took (`known`), else the file checked against `wal`.
-async fn view_known_or_checked<L: Role, R: Read + Seek>(
-    store: &L,
-    known: Option<&(Header, NewestStagedFile)>,
-    key: FileKey,
-    header: &Header,
-    origin: Origin,
-    wal: Option<BootWal<'_, R>>,
-) -> Result<Option<NewestStagedFile>, Fault> {
-    match known {
-        Some((_, view)) => Ok(Some(*view)),
-        None => NewestStagedFile::checked(store, key, L::fault, None, header, origin, wal).await,
     }
 }
 

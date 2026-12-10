@@ -1,0 +1,11 @@
+# The boot's comparison of the staged files below the newest one with the WAL skips a file that
+# does not read whole and verified, so one bad read hides a rewritten earlier transaction from a
+# boot over files that record no WAL chain checksum (docs/decisions/D496.md).
+name = "rewritten-below-skips-a-bad-read"
+fix = "claude/rewritten-below"
+package = "lsr-core"
+tests = [
+    "recover::tests::a_bad_read_below_the_newest_file_never_hides_a_regrown_first_transaction",
+    "recover::tests::a_flipped_header_read_below_the_newest_file_does_not_hide_a_rewrite",
+]
+unaided_miss = "The simulator's engine records the WAL chain checksum in every staged file it writes, which catches the rewrite through the newest file alone; the comparison below it is the only guard only for files Go staged, which the simulator never stages, and the plant also needs a bad staging read to land on that file."
