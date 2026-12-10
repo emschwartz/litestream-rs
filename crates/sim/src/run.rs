@@ -1151,6 +1151,8 @@ impl Runner {
         self.report.reach.bump(format!("crash.{}", variant(&kind)));
         self.report.crashes = self.report.crashes.saturating_add(1);
         if kind == CrashKind::Power {
+            self.fail_stop
+                .power_lost(self.w.newest_staged_commit().map(|(commit, _)| commit));
             self.report.power_losses = self.report.power_losses.saturating_add(1);
             self.spilled.clear();
             self.readers.clear();

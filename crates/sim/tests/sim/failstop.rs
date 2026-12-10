@@ -1039,3 +1039,35 @@ fn an_earlier_processs_bump_frame_met_at_boot_with_staging_down_is_excused() {
         report.trips
     );
 }
+
+/// A process's own PASSIVE writes a bump frame, and a later one writes another after a young
+/// commit, all with the store refusing uploads; the process dies, and the next one meets the
+/// first frame at boot and dates its trip from that frame's staged stamp, before the tick that
+/// wrote the second. Only the earlier life's bump frames date the stop, and the commit behind
+/// them is younger than the bound, so the judge excuses the trip as docs/decisions/D462.md rules
+/// (fresh swarm seed 0x4d441a4b13337006, shrunk).
+#[test]
+fn a_trip_on_the_first_of_an_earlier_lifes_two_bump_frames_is_excused() {
+    let mut ops = vec![commit()];
+    ops.extend(ticks(6));
+    ops.extend([
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        Op::Restart,
+        Op::Tick,
+        Op::ClockJump(61_000),
+        Op::Tick,
+        Op::ClockJump(BOUND + 100_000),
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::Crash(lsr_sim::CrashKind::Process),
+    ]);
+    ops.extend(ticks(3));
+    let report = run(&ops);
+    assert!(age_trips(&report) > 0, "{:?}", report.trips);
+    assert!(
+        report.reach.get("failstop.excused.earlier_bump") > 0,
+        "excused as an earlier life's bump frame: {:?}",
+        report.trips
+    );
+}
