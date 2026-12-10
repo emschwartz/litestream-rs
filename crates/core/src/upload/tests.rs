@@ -2153,3 +2153,33 @@ fn a_staged_copy_at_an_unsent_id_does_not_confirm_another_writers_object() {
         assert_eq!(listed.state, UploadState::At(Some(txid(3))));
     }
 }
+
+/// The same listing, but this engine's own bound reaches the replica's newest id: it sent that put
+/// and never saw it confirmed, so the object may be its own and a staged copy that reads torn
+/// says nothing against it. Only an id strictly past the bound is another writer's (D575).
+#[test]
+fn a_torn_staged_copy_at_the_own_bound_does_not_stop_the_listing() {
+    let (staging, remote) = (MemStore::new(), MemStore::new());
+    for n in 1..=2 {
+        stage(&staging, n);
+        put_bytes(&remote, key(n), &encode(n));
+    }
+    put_bytes(&staging, key(3), b"torn");
+    put_bytes(&remote, key(3), &encode_pages(3, 200));
+    let listed = |own| {
+        block_on(list_step(
+            UploadState::ListFirst {
+                confirmed: Some(txid(2)),
+            },
+            &Staging(&staging),
+            &Replica(&remote),
+            Some(txid(3)),
+            (None, Some(txid(own))),
+            OtherWriter::Stop,
+        ))
+        .map(|(listed, _, _)| listed.state)
+        .map_err(|failed| failed.fault)
+    };
+    assert_eq!(listed(3), Ok(UploadState::At(Some(txid(3)))));
+    assert_eq!(listed(2), Err(Fault::RemoteAheadOfLocal));
+}
