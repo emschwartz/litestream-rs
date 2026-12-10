@@ -832,97 +832,49 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
 }
 
 /// The store keeps the newest level-0 file 1 byte short, and before the engine sends it again a
-/// flipped byte tears its local copy and the WAL that could rebuild it is deleted. Both copies
-/// now fail to verify, so nothing the engine may do repairs the newest file: every boot reports
-/// `RemoteCorrupt`, as when the local copy is gone. The run took the torn copy for one that could
-/// repair it and failed a drain asked again with "ticks to drain" (fresh seed 0x4f46d9c82ff823b1,
-/// at an HTTP fault rate of 87 in 100). The drain now ends at that report
-/// (docs/decisions/D579.md).
+/// meta operation flips a byte of its staged copy and the WAL that could rebuild it is deleted.
+/// Neither copy verifies, so nothing the engine may do repairs the newest file: every boot reports
+/// `RemoteCorrupt`, as when the local copy is gone, and a drain asked again ends at that report
+/// (docs/decisions/D579.md). Before that excuse the drain waited for an end the engine never
+/// reaches and failed with "ticks to drain" (fresh seed 0x4f46d9c82ff823b1).
+///
+/// Two things put the run on the drain asked again, which is the only drain that consults the
+/// excuse. A drain that sees the engine degrade within its grace ends there; each failed try
+/// doubles the upload's wait, so after the ticks below the next try is further off than the
+/// drain's 10-second grace and the drain the run ends with is asked again. And a later commit is
+/// staged past the torn file: with nothing staged past the replica's newest file, the idle engine
+/// would end that drain whatever the judge thought of the torn copy.
 #[test]
 fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_torn() {
-    let ops = [
-        Op::Commit {
-            pages: 2,
-            grow: false,
-        },
-        Op::Commit {
-            pages: 1,
-            grow: false,
-        },
-        Op::Commit {
-            pages: 2,
-            grow: false,
-        },
-        Op::AppInTick {
-            at: AppAt::Before(SourceOp::BumpSeq),
-            op: AppOp::Commit {
-                pages: 2,
-                grow: false,
-            },
-        },
-        Op::StagingDamage(MetaOp::TruncateNewest),
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::CreateMultipart)),
-        Op::Shutdown,
-        Op::HttpFault(HttpFault::Internal(HttpShape::Complete)),
-        Op::Meta(MetaOp::DeleteAll),
-        Op::OtherProcessReader { begin: true },
-        Op::HttpFault(HttpFault::TruncateBody(HttpShape::Complete)),
-        Op::Commit {
-            pages: 2,
-            grow: false,
-        },
-        Op::Commit {
-            pages: 3,
-            grow: false,
-        },
-        Op::Crash(CrashKind::Process),
-        Op::StagingDamage(MetaOp::TruncateNewest),
+    let commit = || Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let mut ops = vec![
+        commit(),
+        Op::Settle,
+        // The store's second upload from here on is kept 1 byte short: the newest level-0 file,
+        // which the commit below and the checkpoint after it stage. The engine is told the size
+        // and reads the object back before it trusts it.
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
-            ahead: 2,
+            ahead: 1,
             shape: FaultShape::SizeMismatch,
         },
-        Op::StagingDamage(MetaOp::StripNewestOrigin),
-        Op::SecondWriter { ticks: 7 },
-        Op::Pause { read: 3, millis: 0 },
-        Op::SecondWriter { ticks: 7 },
-        Op::Commit {
-            pages: 1,
-            grow: false,
-        },
+        commit(),
+        Op::Tick,
+        Op::Tick,
         Op::Meta(MetaOp::FlipNewestByte),
-        Op::AppInTick {
-            at: AppAt::Call(0),
-            op: AppOp::DeleteWal,
-        },
-        Op::AppInTick {
-            at: AppAt::Call(0),
-            op: AppOp::Spill { pages: 0 },
-        },
-        Op::Tick,
-        Op::Tick,
+        commit(),
+        Op::EnvFault(EnvFault::DeleteWal),
     ];
+    ops.extend(vec![Op::Tick; 12]);
     let opts = Opts {
-        drawn: true,
-        block_crash_law: true,
-        error_domain: true,
-        staging_fs: true,
-        remote_s3: true,
-        after_restart: AfterRestart::Redo,
-        clock_law: ClockLaw::EachRead,
-        remote_parts: lsr_sim::remote::Parts::new(256, 1),
-        permanent: vec![Condition::CredentialsRevoked],
-        restore_polls: 3,
         record: true,
         ..Opts::default()
     };
-    // The history the simulator shrank to; the seed draws the HTTP faults' turns. Shorter
-    // explicit histories (a short upload, a flipped byte, the WAL deleted, then a drain) end in
-    // the first drain, which sees the engine degraded; only a drain whose grace runs out before
-    // the engine's next try is asked again, which is where the judge was wrong.
-    let report = run_ops(Seed::new(0x4f46_d9c8_2ff8_23b1), &ops, &opts)
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert!(
         report.reach.get("drain.damaged_tip_torn_copy") > 0,
         "no drain waited behind the short file with its torn local copy"
