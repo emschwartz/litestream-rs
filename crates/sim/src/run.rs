@@ -703,8 +703,8 @@ struct Runner {
     /// held conditions left it, so only it is spared the WAL bound.
     after_permanent: bool,
     /// The retry waits the sync and the upload tasks announced (`Event::Retrying`,
-    /// `Event::Degraded`) in a tick a fault fired in, each kept until that task next succeeds
-    /// or the process boots: a tail's first commit that begins inside one waits it out before
+    /// `Event::Degraded`) in a tick a fault fired in, each kept until that task next succeeds,
+    /// the engine boots or the process ends: a tail's first commit that begins inside one waits it out before
     /// its file can go up (`docs/decisions/D461.md`).
     announced: Announced,
     /// The waits announced in the tick under way, kept in [`Self::announced`] only if a fault
@@ -925,6 +925,15 @@ impl Runner {
             self.report.reach.bump("http_fault.denial_lost_at_restart");
         }
         self.denial_in_flight.clear();
+        // Nor does it serve the old one's retry waits: a wait announced before the restart holds
+        // no commit of the new process, which announces its own if its boot fails
+        // (docs/decisions/D584.md). The new process's boot would clear them too, but the healthy
+        // tail reads them when it begins, which can be before that boot.
+        if self.announced.until().is_some() {
+            self.report.reach.bump("restart.dropped_waits");
+        }
+        self.announced = Announced::default();
+        self.announcing = Announced::default();
         self.engine_known.forget();
         self.level_zero_begun_at_boot = self.w.remote_recorder.level_zero_begun();
         self.create_only_refused_at_boot = self.w.remote_recorder.counts().create_only_refused;

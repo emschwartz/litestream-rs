@@ -357,6 +357,49 @@ fn a_tail_commit_waits_out_a_failed_boot_listings_wait() {
     assert!(report.reach.get("liveness.judged") > 0);
 }
 
+/// A process that dies while a retry wait it announced still runs takes the wait with it: the
+/// next process knows none of its failures and waits on none of them. Here the replica's
+/// listings fail now and then (the sync task's wait is announced in a failing tick), a second
+/// writer and a page-size change follow, and a shutdown restarts the engine. The idle check
+/// starts one more process, whose boot meets the page-size change and degrades, ending the
+/// check before that process announced anything. The judge kept the dead process's wait and
+/// started the healthy tail's first commit window at its end (docs/decisions/D584.md).
+#[test]
+fn a_dead_process_wait_holds_no_commit_of_the_next_process() {
+    use lsr_core::StoreError;
+    use std::io::ErrorKind;
+    let ops = [
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Vacuum {
+            page_size: lsr_ltx::PageSize::new(2048),
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::List,
+            ahead: 0,
+            shape: FaultShape::Rate {
+                per_mille: 91,
+                err: StoreError::Transient {
+                    op: StoreOp::List,
+                    kind: ErrorKind::ConnectionReset,
+                },
+            },
+        },
+        Op::SecondWriter { ticks: 6 },
+        Op::Shutdown,
+    ];
+    let opts = Opts {
+        drawn: true,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(7), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.shutdowns, 1);
+    assert!(report.reach.get("restart.dropped_waits") > 0);
+    assert_eq!(report.reach.get("tail.first_commit_waits_announced"), 0);
+}
+
 /// The upload task reads the replica's level-0 file back to judge an upload whose answer it
 /// could not trust (a checksum the store reported wrong). In the final drain that read is
 /// denied, and the task degrades with an 8 s wait that runs into the tail. The judge took a
