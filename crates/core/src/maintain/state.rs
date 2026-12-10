@@ -257,11 +257,12 @@ impl MaintainState {
     /// Counts a failure at `level` and waits the later of its doubling
     /// backoff and the store's `retry_after`: never shorter than either. The
     /// count, not the last wait, drives the doubling.
+    /// A hold over a damaged input stays: a failure of another kind before the merge reached the
+    /// input says nothing of it, and the next merge reads it again (`docs/decisions/D458.md`).
     fn fail(&mut self, level: Level, now: Timestamp, retry_after: Option<Duration>) {
-        let failures = self
-            .retries
-            .get(&level)
-            .map_or(NonZeroU32::MIN, |retry| retry.failures.saturating_add(1));
+        let last = self.retries.get(&level);
+        let failures = last.map_or(NonZeroU32::MIN, |retry| retry.failures.saturating_add(1));
+        let damaged = last.and_then(|retry| retry.damaged);
         let wait = backoff_wait(
             retry_after.map_or(Backoff::Doubling, Backoff::After),
             failures,
@@ -273,7 +274,7 @@ impl MaintainState {
             Retry {
                 failures,
                 until,
-                damaged: None,
+                damaged,
             },
         );
     }
