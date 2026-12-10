@@ -7,4 +7,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["remote_corrupt::a_mixed_chain_with_no_shrink_excuses_no_refusal"]
-unaided_miss = "Only merges from the first transaction with three inputs refuse, and only a run with the other writer's files at the bridge's ids makes the old excuse apply; the named scenario holds both."
+unaided = 50

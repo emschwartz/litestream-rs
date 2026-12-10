@@ -1,6 +1,6 @@
 # The boot accepts the newest staged file as its position whenever the WAL holds a commit frame
 # at its end in the same generation, without comparing its last page or the range it covers.
-# Once killed only by the swarm (seed 44); the direct recovery tests below catch it.
+# Once killed only by the swarm; the direct recovery tests below catch it.
 # Their files carry node id 0 (as Go writes), so they test the fallback comparison the plant
 # removes; with a recorded chain checksum the chain-tip check (chain-tip-ignored) catches the
 # same rewinds on its own.
@@ -14,4 +14,4 @@ tests = [
     "recover::tests::a_rewound_tail_rewritten_with_the_same_last_page_is_not_continued",
     "recover::tests::the_loader_calls_a_page_with_other_bytes_a_mismatch_and_a_missing_one_not_in_newest_staged_file",
 ]
-unaided = 84
+unaided_miss = "Every level-0 file the engine writes records the WAL chain checksum, and the chain-tip check refuses the same rewinds before the comparison the plant removes; only files with node id 0, as Go writes them, reach it. Found at seed 21 before the checksum was recorded, in none of 300 seeds after."

@@ -1,0 +1,10 @@
+# Maintenance reports a recovery on any job's success while a level is still held over the
+# damaged input its merge failed on. Levels are planned lowest first, so when the hold ends a
+# lower level's merge succeeds first, health reports recovered, and the held level's merge then
+# degrades again (docs/decisions/D458.md).
+name = "recovered-over-held-damage"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["remote_corrupt::maintenance_does_not_recover_while_a_level_waits_over_a_damaged_input"]
+unaided_miss = "It needs a body damaged behind a sound header and tail at level 1 or above, a level-2 merge held over it, and commits enough that a level-1 merge lands as the hold ends; 100 swarm seeds build none of that."

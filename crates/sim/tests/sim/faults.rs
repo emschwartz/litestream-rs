@@ -310,6 +310,11 @@ fn go_puts_over_an_uploaded_file() {
 }
 
 #[test]
+fn go_writes_inside_an_unsent_bridge() {
+    run(scenario::go_writes_inside_an_unsent_bridge);
+}
+
+#[test]
 fn go_puts_another_state_under_an_id_this_engine_wrote() {
     run(scenario::go_puts_another_state_under_an_id_this_engine_wrote);
 }
