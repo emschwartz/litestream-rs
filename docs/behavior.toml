@@ -1034,7 +1034,7 @@ in_review = "#96"
 [[row]]
 table = "Upload"
 id = "UP-11"
-circumstance = "The replica's newest file is gone (a bucket rolled back, files deleted under the engine). Seen two ways, by one comparison with nothing remembered: an uploader listing, or a maintenance listing, ends below the transaction this process confirmed (`upload.rs`, `actor.rs` `listing_regressed`). The uploader lists only at boot and after an ambiguous commit; maintenance lists after uploads go idle. A store that lags is unsupported"
+circumstance = "The replica's newest file is gone (a bucket rolled back, files deleted under the engine). Seen two ways, by one comparison with nothing remembered: an uploader listing, or a maintenance listing, ends below the transaction this process confirmed (`upload.rs`, `actor/maintain.rs` `listing_regressed`). The uploader lists only at boot and after an ambiguous commit; maintenance lists after uploads go idle. A store that lags is unsupported"
 response = "degraded, `RemoteRegressed`: list again and continue from what the replica holds now. The staged files above it are sent again, and a snapshot takes any id the rollback freed (D173). The cause stays until a maintenance listing, once everything staged is confirmed, shows the replica whole; each regression seen before that waits twice the last, up to 5 minutes, and uploads wait with it. Something that keeps deleting each new file (a lifecycle rule, a cleanup job) is a regression every round and gets that wait and signal, not a re-send with no wait (D317, [#540](https://github.com/emschwartz/litestream-rs/issues/540))"
 signal = "`remote_regressed`"
 at_risk = "Files that no staged copy can send again. Until the next snapshot, restores of the latest state refuse with `Gap`, as with Go. A hole below the newest file (a lost middle file, an expiry rule shorter than the snapshot interval) is not repaired: a maintenance listing reports it as `replica_hole` (MAINT-11, D423), and a restore of the latest state refuses with `Gap` until the next snapshot. An upload above the hole that lands before a listing is not seen until the next one: restore reports it and the scheduled verify degrades"
@@ -1093,7 +1093,7 @@ notes = "Seen on the LazyFS rig (#97). The sim scenario kills the process with f
 [[row]]
 table = "Upload"
 id = "UP-16"
-circumstance = "Prune: a staged file the replica confirmed, that level 1 covers, and that is not the newest staged file, is deleted from staging (`actor.rs`)"
+circumstance = "Prune: a staged file the replica confirmed, that level 1 covers, and that is not the newest staged file, is deleted from staging (`actor/maintain.rs`)"
 response = "continue. A failed prune waits on its own task"
 signal = "none"
 at_risk = "None"
@@ -1170,7 +1170,7 @@ notes = "Go hands its SDK the staged file and each part is read from it when sen
 [[row]]
 table = "Upload"
 id = "UP-24"
-circumstance = "A maintenance listing while running shows a level 0 to 8 file this process put, under the same key, at another length than its put was acknowledged at: another writer put over it. Go's puts carry no condition, so the bucket cannot refuse Go writing an id this engine already wrote (GO-9, issue #346) (`actor.rs` `listing_replaced`, `created_at.rs` `Known::replaced`)"
+circumstance = "A maintenance listing while running shows a level 0 to 8 file this process put, under the same key, at another length than its put was acknowledged at: another writer put over it. Go's puts carry no condition, so the bucket cannot refuse Go writing an id this engine already wrote (GO-9, issue #346) (`actor/maintain.rs` `listing_replaced`, `created_at.rs` `Known::replaced`)"
 response = "**stop**, `OtherWriter` (default), before anything is planned from that listing, and the replicator logs \"another replicator overwrote a file this one uploaded; stop the other\" with the key and both lengths (`Event::Replaced`). A compaction whose level-0 input this process put is listed at another length fails the same way and never takes the replica's object into level 1 (`CompactError::InputReplaced`, MAINT-17). A restart stops again while the staged copy stands (BOOT-13). The lengths come from the put's answer, remembered in memory for up to 16,384 level-0 files and 64 files at each level above, and forgotten when the file is deleted; snapshots are not judged, since this engine replaces its own (`docs/decisions/D321.md`)"
 signal = "`other_writer`; the log line; `/healthz` 503"
 at_risk = "Three things go unseen. A file put over with the same length and other bytes: a listing carries nothing more, and incompressible pages make a file's length a page count, so this is real. A file this process no longer remembers: put by an earlier process, or past the cap. A Go that writes nothing while this engine runs: nothing is listed, and no start-up probe could see a quiet Go (`docs/decisions/D321.md`). Whatever is seen, restores of points inside the ids both writers wrote can exit 0 with the wrong database until retention drops those files, after the stop and after `lsr trust-local` too: the bucket holds two contents for one id and nothing in an LTX file names its writer. The latest state is sound once the snapshot after `lsr trust-local` is written. The detection follows the other writer's put by up to one compaction window while uploads are idle, as UP-10"
@@ -1227,7 +1227,7 @@ notes = "core `a_flipped_byte_in_any_input_names_that_input_and_publishes_nothin
 [[row]]
 table = "Maintenance and retention"
 id = "MAINT-4"
-circumstance = "First maintenance listing after a boot: the header and tail (index terminator, index size, trailer) of the newest file of each level above 0 are read back, two ranged reads a file and never the body (`docs/decisions/D272.md`). One that fails on two reads and that the replica restores without is deleted; one nothing else covers stays (`maintain/audit.rs`, `actor.rs`). A body the store damaged behind a sound header and tail is found by its first whole read instead (MAINT-3, or a restore that refuses it). An older file of a level below the top one is not read, and is no cover for a level-0 delete until the next level has merged it (`docs/decisions/D385.md`)"
+circumstance = "First maintenance listing after a boot: the header and tail (index terminator, index size, trailer) of the newest file of each level above 0 are read back, two ranged reads a file and never the body (`docs/decisions/D272.md`). One that fails on two reads and that the replica restores without is deleted; one nothing else covers stays (`maintain/audit.rs`, `actor/maintain.rs`). A body the store damaged behind a sound header and tail is found by its first whole read instead (MAINT-3, or a restore that refuses it). An older file of a level below the top one is not read, and is no cover for a level-0 delete until the next level has merged it (`docs/decisions/D385.md`)"
 response = "Event `Repaired`, or degraded `RemoteCorrupt`, which stays across retries, each wait twice the last: a retry's first failed read proves nothing and ends nothing"
 signal = "`remote_corrupt`"
 at_risk = "None when repaired: the level is built again from the same inputs. The rebuilt file can be taken by the old delete landing late (D388)"
@@ -1359,7 +1359,7 @@ notes = "Holes in the top level, and holes below the next level's newest file, a
 [[row]]
 table = "Maintenance and retention"
 id = "MAINT-16"
-circumstance = "A maintenance listing shows a file above what the uploader confirmed, at an id this engine staged and has not put: another writer's file at the id of a file waiting or in flight, or this engine's own put whose answer was lost (`actor.rs` `listing_untrusted`). Maintenance takes turns while uploads are busy, so it can list before the uploader has looked at that id"
+circumstance = "A maintenance listing shows a file above what the uploader confirmed, at an id this engine staged and has not put: another writer's file at the id of a file waiting or in flight, or this engine's own put whose answer was lost (`actor/maintain.rs` `listing_untrusted`). Maintenance takes turns while uploads are busy, so it can list before the uploader has looked at that id"
 response = "Nothing is planned from that listing (no compaction, snapshot or delete takes the file as input), and maintenance lists again after the retry interval. The uploader judges the file by its bytes at its next put or listing of that id: its own is confirmed and maintenance goes on, another writer's stops the engine (UP-10). Maintenance makes no stop of its own here (D230). The put-off listing is no success: a degraded state on maintenance, its failure count and the kept restore point stay until a later pass succeeds"
 signal = "`Waiting { held: None }`; `other_writer` once the uploader finds the file is another writer's"
 at_risk = "None on the replica. Maintenance is late by one retry interval for each listing made before the uploader has judged the file"

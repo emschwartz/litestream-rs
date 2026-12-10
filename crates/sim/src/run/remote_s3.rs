@@ -429,7 +429,7 @@ impl Runner {
         });
         let others = self.other_failures();
         // A job that ends before its step met a part's answer aborts the part's upload: a drain,
-        // which runs no maintenance (`end_sliced` in `crates/core/src/actor.rs`), a failure of
+        // which runs no maintenance (`end_sliced` in `crates/core/src/actor/maintain.rs`), a failure of
         // the job on something else, or a replan. The S3 store sends no abort for an upload whose
         // failure the engine already collected, so an abort is never a refusal met and dropped.
         let aborted: Vec<String> = match self.w.remote_raw.wire() {

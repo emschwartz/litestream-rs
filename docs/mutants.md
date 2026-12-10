@@ -199,7 +199,7 @@ No survivor revealed a bug.
 
 | Where | Mutation | Why |
 | --- | --- | --- |
-| `actor.rs:931:54` | `Actor::prune_unit`: `keys.len() == listing.files.len() && listing.next.is_some()` becomes `\|\|` | The two differ only when the page holds a key past the bound and another page follows. `through` is then the last prunable key's end instead of the bound, which costs one more staging listing on the next tick (it finds nothing left at or below the bound and records the bound); no file is deleted or kept differently. They cannot differ at all while each prune bound is the end of a staged level-0 file (the confirmed transaction, the level-1 end compacted from those files) or one below the newest staged file (the newest staged file is then the page's last key and no page follows). A bound that is not a staged end needs staging and the replica to disagree on key boundaries, a state no test builds; the cost if wrong is one listing. |
+| `actor/maintain.rs:931:54` | `Actor::prune_unit`: `keys.len() == listing.files.len() && listing.next.is_some()` becomes `\|\|` | The two differ only when the page holds a key past the bound and another page follows. `through` is then the last prunable key's end instead of the bound, which costs one more staging listing on the next tick (it finds nothing left at or below the bound and records the bound); no file is deleted or kept differently. They cannot differ at all while each prune bound is the end of a staged level-0 file (the confirmed transaction, the level-1 end compacted from those files) or one below the newest staged file (the newest staged file is then the page's last key and no page follows). A bound that is not a staged end needs staging and the replica to disagree on key boundaries, a state no test builds; the cost if wrong is one listing. |
 
 #### Harness (7)
 
@@ -368,7 +368,7 @@ The classes are the same:
 | `verify/against.rs:202:17` | `compare`: guard `commit == live.commit.get()` becomes `true` | Both sides hold every page up to their own commit (`read_live` reads the whole plan, the restore sink holds what the chain wrote), so pages that all agree mean the commits agree. Kept as a runtime check. |
 | `verify/dry_run.rs:37:9` | `DigestSink::reset` becomes `Ok(())` | As before: the chain applied after a reset rewrites or truncates every page an earlier attempt wrote. |
 | `verify/dry_run.rs:120:9` | the dry run's `Counting::delete` becomes `Ok(())` | As before: a restore never deletes. |
-| `actor.rs:1591:54` | `prune_unit`: `more`'s `&&` becomes `\|\|` | The newest staged file is listed and is above the bound, so a whole page taken implies a next page. The two differ only on a listing past one page (1000 files) whose bound stops mid-page, and then only by one extra listing on the next tick. |
+| `actor/maintain.rs:1591:54` | `prune_unit`: `more`'s `&&` becomes `\|\|` | The newest staged file is listed and is above the bound, so a whole page taken implies a next page. The two differ only on a listing past one page (1000 files) whose bound stops mid-page, and then only by one extra listing on the next tick. |
 
 ### Kept test helpers: `mem.rs` and `conformance.rs`
 
