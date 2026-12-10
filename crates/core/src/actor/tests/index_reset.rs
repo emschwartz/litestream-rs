@@ -6,7 +6,7 @@
 use super::*;
 
 /// The index after a restart in the index only: the next generation, no frame.
-fn reset(wal: &FakeWal) -> CommittedRead {
+pub(super) fn reset(wal: &FakeWal) -> CommittedRead {
     let salts = wal.salts();
     let next = Salts {
         salt1: salts.salt1.wrapping_add(1),
