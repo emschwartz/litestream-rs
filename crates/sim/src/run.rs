@@ -2759,7 +2759,9 @@ impl Runner {
                         })
                 })
                 && self.engine_files_hold_from(key)
-        });
+        }) || self
+            .corrupt_input
+            .is_some_and(|key| self.foreign_compaction_refused(key));
         if judged && self.corrupt_input.is_some() {
             self.w.taint.corrupt_judged();
         }
@@ -2768,6 +2770,68 @@ impl Runner {
             self.w.taint.corrupt_excused();
         }
         excused
+    }
+
+    /// Whether the merge that named `key` refused a level-1 or higher file the other writer
+    /// compacted, for a page its own chain dropped (`docs/decisions/D530.md`). The other writer
+    /// compacts level-0 files into level 1 with its own copies where it has them, so its level-1
+    /// file can hold a commit the engine's files at the same ids never shrank to; a merge of it
+    /// with a later input that regrew past a page and never rewrote it refuses
+    /// `PageNotRewritten` naming the shrunk file: a true report of a chain no database was.
+    /// Proved from the store's bytes, never the engine's word: `key` holds the object the other
+    /// writer last put there, byte for byte, and some page above its commit and within the
+    /// merge's newest input's commit is held by no input of the merge at `key`'s level. Each
+    /// input of the engine's own, above `key` or below it, must owe no copy of that page
+    /// (`Self::owes_no_copy`): one that left out a page its own commits changed is the engine's
+    /// defect, not the other writer's, and one below that dropped it turns the refusal the
+    /// engine's file would have drawn into one naming the other writer's.
+    fn foreign_compaction_refused(&self, key: FileKey) -> bool {
+        if key.level() == lsr_core::Level::ZERO {
+            return false;
+        }
+        let read = |key: &FileKey| crate::world::read_all(&self.w.remote_raw, key).ok();
+        let Some(named) =
+            read(&key).filter(|bytes| self.w.go.holds(&key, crate::store::content_digest(bytes)))
+        else {
+            return false;
+        };
+        let Some(named) = crate::world::decoded(&named) else {
+            return false;
+        };
+        let mut inputs = Vec::new();
+        for input in self
+            .corrupt_reads
+            .iter()
+            .filter(|read| read.level() == key.level())
+        {
+            match read(input).as_deref().and_then(crate::world::decoded) {
+                Some(file) => inputs.push((*input, file)),
+                // An input that does not decode whole proves nothing of what the merge saw.
+                None => return false,
+            }
+        }
+        let Some((_, newest)) = inputs.iter().max_by_key(|(input, _)| input.range().max()) else {
+            return false;
+        };
+        // The engine's own inputs, told by their bytes: a length the other writer also put is not
+        // enough to let a file skip the check below.
+        let engines: Vec<FileKey> = (inputs.iter())
+            .map(|(input, _)| *input)
+            .filter(|input| {
+                read(input).is_none_or(|bytes| {
+                    !self.w.go.holds(input, crate::store::content_digest(&bytes))
+                })
+            })
+            .collect();
+        let page_size = named.fields.page_size;
+        (named.fields.commit.saturating_add(1)..=newest.fields.commit).any(|page| {
+            // A page no file can hold (the lock page) is no page the chain dropped.
+            lsr_ltx::PageNo::new(page, page_size).is_some()
+                && !inputs
+                    .iter()
+                    .any(|(_, file)| file.pages.iter().any(|(pgno, _)| pgno.get() == page))
+                && engines.iter().all(|input| self.owes_no_copy(page, *input))
+        })
     }
 
     /// Whether the merge's `newest` input, a file of the engine's, owed no copy of `page`: the
@@ -2783,17 +2847,22 @@ impl Runner {
         else {
             return false;
         };
-        if self.w.go.stands(&newest, info.size) {
-            return false;
-        }
-        let Ok(bytes) = crate::world::read_all(&self.w.remote_raw, &newest) else {
+        !self.w.go.stands(&newest, info.size) && self.owes_no_copy(page, newest)
+    }
+
+    /// Whether the engine's file `key` owed no copy of `page`: the model's database holds it
+    /// alike at the commit staged as that file and at the one staged under the id just below it,
+    /// the engine's own even where the other writer's file took the id. A page the file's own
+    /// commits changed belongs in it, and its absence is the engine's defect.
+    fn owes_no_copy(&self, page: u32, key: FileKey) -> bool {
+        let Ok(bytes) = crate::world::read_all(&self.w.remote_raw, &key) else {
             return false;
         };
-        let before = (newest.range().min().get().checked_sub(1))
+        let before = (key.range().min().get().checked_sub(1))
             .and_then(|id| self.w.model.staged_as(Txid::new(id)?, usize::MAX))
             .and_then(|commit| self.w.model.rec(commit))
             .map(|rec| std::rc::Rc::clone(&rec.image));
-        match (before, self.staged_image(newest, &bytes)) {
+        match (before, self.staged_image(key, &bytes)) {
             (Some(before), Some(after)) => before.page(page) == after.page(page),
             (None, _) | (_, None) => false,
         }

@@ -424,6 +424,36 @@ fn a_trip_reached_on_held_engine_time_after_a_step_back_is_on_time() {
     assert!(age_trips(&report) > 0, "{:?}", report.trips);
 }
 
+/// A multipart upload past the bound whose CompleteMultipartUpload answer comes back cut short
+/// publishes the object, and the engine, which cannot read the answer, counts the upload as
+/// failed with its file still off the replica and trips. The replica holds every commit, but the
+/// engine cannot know it, so the trip is correct (fresh swarm seed 0x4ace75b20a4a30a5, shrunk).
+#[test]
+fn a_trip_on_a_complete_whose_answer_was_cut_short_is_correct() {
+    use lsr_sim::generate::{Hold, HttpFault, HttpShape, WalOp};
+    let ops = [
+        Op::Hold {
+            hold: Hold::Wal(WalOp::RegrowSameSalts(9_192_818_894_832_524_636)),
+            ticks: 38,
+        },
+        Op::Pause {
+            read: 4,
+            millis: 766_517,
+        },
+        Op::HttpFault(HttpFault::TruncateBody(HttpShape::Complete)),
+        Op::Shutdown,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        remote_parts: lsr_sim::remote::Parts::new(64, 1),
+        ..Opts::default()
+    };
+    match run_ops(Seed::new(0x4ace_75b2_0a4a_30a5), &ops, &opts) {
+        Ok(report) => assert!(age_trips(&report) > 0, "{:?}", report.trips),
+        Err(failure) => panic!("{failure}"),
+    }
+}
+
 /// The store refuses conditional writes, so nothing uploads, and the application writes
 /// nothing after its first transaction. A boot with its staging directory lost finds the
 /// database equal to the replica and stages a snapshot that holds no commit. A day-long clock
@@ -1069,5 +1099,77 @@ fn a_trip_on_the_first_of_an_earlier_lifes_two_bump_frames_is_excused() {
         report.reach.get("failstop.excused.earlier_bump") > 0,
         "excused as an earlier life's bump frame: {:?}",
         report.trips
+    );
+}
+
+/// The history of issue #366: the replica holds every commit, the store then refuses uploads,
+/// and the WAL file and the staging directory are both deleted (the wipe kills the process). The
+/// next boot finds no staged file and nothing past the replica, so it takes over at the replica's
+/// newest transaction and stages nothing it would date as a commit. A day's clock step with the
+/// store still down must not trip the age bound.
+#[test]
+fn deleting_the_wal_and_staging_over_a_whole_replica_never_trips_after_a_day_long_step() {
+    use lsr_sim::generate::EnvFault;
+    let mut ops = vec![
+        Op::Tick,
+        commit(),
+        Op::Settle,
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        Op::EnvFault(EnvFault::DeleteWal),
+        Op::EnvFault(EnvFault::WipeStaging),
+    ];
+    ops.extend(ticks(4));
+    ops.push(Op::Restart);
+    ops.extend(ticks(2));
+    ops.push(Op::ClockJump(93_600_000));
+    ops.extend(ticks(6));
+    let report = run(&ops);
+    assert_eq!(age_trips(&report), 0, "{:?}", report.trips);
+}
+
+/// The same history with staging kept: after the WAL is deleted the checkpoint stages a file
+/// that holds no commit (the engine's own frame that restarts the new WAL), the replica's newest
+/// file is pruned from staging, and the process restarts. With no staged file before the pending one and its WAL in another generation than
+/// the replica's newest file, the boot has nothing to compare it with and dates it by its stamp,
+/// so a day's clock step trips the age bound with nothing unreplicated. That cost is accepted
+/// (docs/decisions/D227.md): the trip is dated at that file's stamp, and the judge excuses it as
+/// a staged file the boot cannot place (docs/decisions/D282.md), so the run passes. The file
+/// is also an earlier life's bump frame (docs/decisions/D462.md); the judge names the unplaced
+/// file first, and with both exemptions removed it calls the trip false.
+#[test]
+fn a_no_commit_file_after_the_wal_is_deleted_trips_after_a_restart_only_as_unplaced() {
+    use lsr_sim::generate::EnvFault;
+    let mut ops = vec![
+        Op::Tick,
+        commit(),
+        Op::Settle,
+        down(StoreOp::Upload, timeout(StoreOp::Upload)),
+        Op::EnvFault(EnvFault::DeleteWal),
+    ];
+    ops.extend(ticks(4));
+    ops.push(Op::Restart);
+    ops.extend(ticks(2));
+    ops.push(Op::ClockJump(93_600_000));
+    ops.extend(ticks(6));
+    let report = run(&ops);
+    let since: Vec<Timestamp> = report
+        .trips
+        .iter()
+        .filter_map(|(_, trip)| match trip {
+            Some(Trip::UnreplicatedTooLong { since }) => Some(*since),
+            Some(_) | None => None,
+        })
+        .collect();
+    // The pending file was staged at the first tick past the commit's settle, a minute in.
+    assert_eq!(
+        since,
+        vec![Timestamp::from_unix_millis(EPOCH + 60_000)],
+        "{:?}",
+        report.trips
+    );
+    assert_eq!(
+        report.reach.get("failstop.excused.unplaced_file"),
+        1,
+        "the trip was not judged as the unplaced file's"
     );
 }

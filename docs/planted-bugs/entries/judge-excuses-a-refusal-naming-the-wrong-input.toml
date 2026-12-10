@@ -1,0 +1,11 @@
+# The merge that finds a page regrown over without being rewritten names its newest input instead
+# of the one that shrank below the page, so the operator is pointed at the wrong file. The degraded
+# judge excuses a refusal of the other writer's level-1 compaction only when the named file's own
+# commit is below a page no input holds (docs/decisions/D530.md); the newest input's commit holds
+# every page, so the excuse must not cover the wrong name.
+name = "judge-excuses-a-refusal-naming-the-wrong-input"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["remote_corrupt::a_merge_refusing_the_other_writers_level_one_compaction_is_excused"]
+unaided_miss = "A refusal that names the other writer's level-1 compaction needs a store without conditional writes, the other writer compacting across a shrink and a regrow that skips a page, a history the swarm drew once in the nightly mix (fresh seed 0x4365b319afbbd330) and not in 300 seeds from the base; only the named scenario reaches it."

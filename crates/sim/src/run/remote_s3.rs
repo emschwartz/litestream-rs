@@ -201,8 +201,10 @@ impl Runner {
 
     /// The replica's fault fires for the fail-stop judge (`crate::failstop::fired`): the
     /// object-level layer's, and the provider faults the S3 store's requests met. A provider
-    /// fault is doubtful when the bucket took the write before the answer went wrong, and a
-    /// refusal when it denied the request (or a policy refused a key inside a delete).
+    /// fault is doubtful when the bucket took the write before the answer went wrong: a lost
+    /// acknowledgement, or an answer the engine rejects on a request that publishes the object
+    /// (a single PUT, or the CompleteMultipartUpload of an upload in parts). It is a refusal when the bucket
+    /// denied the request (or a policy refused a key inside a delete).
     pub(super) fn remote_fired(&self) -> Fired {
         let object = fired(&self.w.remote_faults);
         let provider = self
@@ -218,10 +220,24 @@ impl Runner {
         };
         provider.iter().fold(object, |was, fault| {
             let refused = crate::remote::denial_of(fault).is_some();
-            let doubtful = matches!(
-                fault,
-                Fault::AfterPublish { .. } | Fault::TruncateBody { on: Shape::Put, .. }
-            );
+            // Every variant named, so a new one must be classified here.
+            let doubtful = match fault {
+                Fault::AfterPublish { .. } => true,
+                // The engine reads a failure: a body cut short, or an ETag naming another part
+                // count (`lsr_store_s3`'s complete check).
+                Fault::TruncateBody { on, .. } | Fault::WrongPartCount { on } => {
+                    matches!(on, Shape::Put | Shape::Complete)
+                }
+                // The engine takes this answer as it comes, or settles it with a HEAD.
+                Fault::WrongEtag { .. } | Fault::SpentAfterPublish { .. } => false,
+                // Never reached the bucket, or a timeout, which says nothing of whether the
+                // request landed.
+                Fault::Status { .. }
+                | Fault::ErrorInOkBody { .. }
+                | Fault::Pass { .. }
+                | Fault::Transport { .. }
+                | Fault::LandsLate { .. } => false,
+            };
             Fired {
                 all: was.all.saturating_add(1),
                 refused: was.refused.saturating_add(u64::from(refused)),
