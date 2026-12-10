@@ -831,6 +831,105 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
     assert!(!report.remote_damaged.is_empty(), "no damage on record");
 }
 
+/// The store keeps the newest level-0 file 1 byte short, and before the engine sends it again a
+/// flipped byte tears its local copy and the WAL that could rebuild it is deleted. Both copies
+/// now fail to verify, so nothing the engine may do repairs the newest file: every boot reports
+/// `RemoteCorrupt`, as when the local copy is gone. The run took the torn copy for one that could
+/// repair it and failed a drain asked again with "ticks to drain" (fresh seed 0x4f46d9c82ff823b1,
+/// at an HTTP fault rate of 87 in 100). The drain now ends at that report
+/// (docs/decisions/D579.md).
+#[test]
+fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_torn() {
+    let ops = [
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::AppInTick {
+            at: AppAt::Before(SourceOp::BumpSeq),
+            op: AppOp::Commit {
+                pages: 2,
+                grow: false,
+            },
+        },
+        Op::StagingDamage(MetaOp::TruncateNewest),
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::CreateMultipart)),
+        Op::Shutdown,
+        Op::HttpFault(HttpFault::Internal(HttpShape::Complete)),
+        Op::Meta(MetaOp::DeleteAll),
+        Op::OtherProcessReader { begin: true },
+        Op::HttpFault(HttpFault::TruncateBody(HttpShape::Complete)),
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::Commit {
+            pages: 3,
+            grow: false,
+        },
+        Op::Crash(CrashKind::Process),
+        Op::StagingDamage(MetaOp::TruncateNewest),
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 2,
+            shape: FaultShape::SizeMismatch,
+        },
+        Op::StagingDamage(MetaOp::StripNewestOrigin),
+        Op::SecondWriter { ticks: 7 },
+        Op::Pause { read: 3, millis: 0 },
+        Op::SecondWriter { ticks: 7 },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::DeleteWal,
+        },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Spill { pages: 0 },
+        },
+        Op::Tick,
+        Op::Tick,
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        error_domain: true,
+        staging_fs: true,
+        remote_s3: true,
+        after_restart: AfterRestart::Redo,
+        clock_law: ClockLaw::EachRead,
+        remote_parts: lsr_sim::remote::Parts::new(256, 1),
+        permanent: vec![Condition::CredentialsRevoked],
+        restore_polls: 3,
+        record: true,
+        ..Opts::default()
+    };
+    // The history the simulator shrank to; the seed draws the HTTP faults' turns. Shorter
+    // explicit histories (a short upload, a flipped byte, the WAL deleted, then a drain) end in
+    // the first drain, which sees the engine degraded; only a drain whose grace runs out before
+    // the engine's next try is asked again, which is where the judge was wrong.
+    let report = run_ops(Seed::new(0x4f46_d9c8_2ff8_23b1), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        report.reach.get("drain.damaged_tip_torn_copy") > 0,
+        "no drain waited behind the short file with its torn local copy"
+    );
+    assert!(!report.remote_damaged.is_empty(), "no damage on record");
+}
+
 /// The same short file with its local copy still there is sent again, and the drain ends with
 /// everything on the replica: an upload that stays degraded then is stuck.
 #[test]
