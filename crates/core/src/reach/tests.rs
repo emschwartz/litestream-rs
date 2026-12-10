@@ -24,9 +24,12 @@
 //! - no single-id key is sent while a put of it with other content may still land, and every
 //!   level-0 key of more than one id is exactly `(T+1)-(T+2)` over the tip `T` it follows (the
 //!   bridge, `docs/decisions/D425.md`). A bridge may be sent again with other content while an
-//!   earlier put of it may still land: the fixed key is what keeps a lost put from outranking a
-//!   later process's files, and the two ids it takes are not promised restore points while that
-//!   put may land (`docs/decisions/D431.md`).
+//!   earlier create-only put of it may still land: the fixed key is what keeps a lost put from
+//!   outranking a later process's files, and the two ids it takes are not promised restore points
+//!   while that put may land (`docs/decisions/D431.md`). No key, a bridge included, is sent
+//!   while a replace of it with other content may still land: a replace lands over whatever the
+//!   key then holds, so it would take the place of the file the engine sent and built on
+//!   (`docs/decisions/D535.md`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -42,6 +45,9 @@ const MAX_ID: u64 = 5;
 
 /// Events per history.
 const DEPTH: usize = 10;
+
+/// Events per history after a bridge's replace put is lost, seven events in.
+const REPLACED_DEPTH: usize = 8;
 
 fn txid(n: u64) -> Option<Txid> {
     Txid::new(n)
@@ -69,6 +75,16 @@ struct Content {
 
 /// A level-0 key: its first and last id.
 type Key = (u64, u64);
+
+/// How a put whose answer was lost lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Put {
+    /// Create-only: it lands only on a key that holds nothing.
+    Create,
+    /// The staged copy put over a refused key's torn object (`WriteMode::Replace`): it lands
+    /// over whatever the key then holds, a bridge staged and sent again since included.
+    Replace,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Answer {
@@ -99,7 +115,7 @@ enum TakenRead {
 enum Replaced {
     /// Committed, and the answer read.
     Ok,
-    /// The answer lost, and the put never lands (a replace that lands late is not modelled).
+    /// The answer lost; the put lands later, over whatever the key then holds, or never.
     Lost,
     /// The answer lost; the put landed.
     LostLanded,
@@ -133,7 +149,8 @@ enum Event {
 enum Law {
     OwnPutForeign(Key),
     OtherFileMine(Key),
-    /// A single-id key sent while a put of it with other content may still land.
+    /// A single-id key sent while a put of it with other content may still land, or any key
+    /// while a replace of it with other content may still land.
     TwoContents(Key),
     /// A level-0 key of more than one id that is not the two ids after the tip it follows.
     BridgeShape(Key),
@@ -161,7 +178,7 @@ struct Engine {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct World {
     replica: BTreeMap<Key, Content>,
-    late: Vec<(Key, Content)>,
+    late: Vec<(Key, Content, Put)>,
     staged: Vec<(Key, Content)>,
     wal: BTreeMap<Key, Content>,
     record: Option<u64>,
@@ -419,14 +436,21 @@ impl World {
             }
             Event::Land(at) => {
                 (at < self.late.len()).then_some(())?;
-                let (key, content) = self.late.remove(at);
-                self.replica.entry(key).or_insert(content);
+                let (key, content, put) = self.late.remove(at);
+                match put {
+                    Put::Create => {
+                        self.replica.entry(key).or_insert(content);
+                    }
+                    Put::Replace => {
+                        self.replica.insert(key, content);
+                    }
+                }
                 Some(Ok(()))
             }
             Event::Crash { wipe, torn, lose } => {
-                // The next boot's sweep aborts a bridge still in flight: it goes in parts
-                // whatever its size. Nothing revokes a single put already sent.
-                self.late.retain(|(key, _)| key.0 == key.1);
+                // The next boot's sweep aborts a bridge still in flight, a replace of one too: it
+                // goes in parts whatever its size. Nothing revokes a single put already sent.
+                self.late.retain(|(key, _, _)| key.0 == key.1);
                 if wipe {
                     self.staged.clear();
                     self.record = None;
@@ -514,12 +538,9 @@ impl World {
             let engine = self.engine();
             engine.sent = engine.sent.max(key.1);
         }
-        if key.0 == key.1
-            && self
-                .late
-                .iter()
-                .any(|(late, was)| *late == key && *was != content)
-        {
+        if self.late.iter().any(|(late, was, put)| {
+            *late == key && *was != content && (key.0 == key.1 || *put == Put::Replace)
+        }) {
             return Some(Err(Law::TwoContents(key)));
         }
         let list_first = UploadState::ListFirst {
@@ -543,6 +564,9 @@ impl World {
                         Ok(())
                     }
                     TakenRead::ReadBack(Replaced::Lost) => {
+                        self.late.push((key, content, Put::Replace));
+                        self.late.sort();
+                        self.late.dedup();
                         self.engine().reach.answered(list_first);
                         Ok(())
                     }
@@ -550,7 +574,7 @@ impl World {
                 }
             }
             Answer::Lost => {
-                self.late.push((key, content));
+                self.late.push((key, content, Put::Create));
                 self.late.sort();
                 self.late.dedup();
                 self.engine().reach.answered(list_first);
@@ -749,7 +773,19 @@ impl World {
         let content = content?;
         self.late
             .iter()
-            .any(|(late, was)| *late == key && *was != content)
+            .any(|(late, was, _)| *late == key && *was != content)
+            .then_some(key)
+    }
+
+    /// The key `event` lands a lost replace put at over other content, the key staged again
+    /// with other content since the put was sent.
+    fn late_replace_over_restaged(&self, event: Event) -> Option<Key> {
+        let Event::Land(at) = event else {
+            return None;
+        };
+        let (key, content, put) = *self.late.get(at)?;
+        let held = self.replica.get(&key)?;
+        (put == Put::Replace && *held != content && self.wal.get(&key) != Some(&content))
             .then_some(key)
     }
 
@@ -800,31 +836,44 @@ impl World {
     }
 }
 
-#[test]
-fn every_short_history_keeps_the_three_laws() {
+/// What an exploration of every short history from one world reached.
+struct Explored {
+    histories: u64,
+    /// The keys a bridge was sent again at with other content while a lost put of it may land.
+    resent: BTreeSet<Key>,
+    /// The keys a lost replace landed at over a key staged again with other content since.
+    replaced: BTreeSet<Key>,
+}
+
+/// Takes every history of up to `depth` events from `start`, judging the three laws after each
+/// step, and panics with the first history that breaks one.
+fn explore(start: World, depth: usize) -> Explored {
     let mut seen = HashSet::new();
-    let mut frontier = vec![(World::new(), Vec::new())];
-    let mut histories = 0_u64;
-    // The two edge histories the model judges rather than ends: a bridge sent again over the
-    // empty replica (`1-2`) and over a non-empty one, each while a lost put of it may land.
-    let mut resent = BTreeSet::new();
-    for _ in 0..DEPTH {
+    let mut frontier = vec![(start, Vec::new())];
+    let mut explored = Explored {
+        histories: 0,
+        resent: BTreeSet::new(),
+        replaced: BTreeSet::new(),
+    };
+    for _ in 0..depth {
         let mut next = Vec::new();
         for (world, path) in frontier {
             for event in world.events() {
                 let mut after = world.clone();
                 let again = world.resent_in_doubt(event);
+                let replaced = world.late_replace_over_restaged(event);
                 let Some(judged) = after.step(event) else {
                     continue;
                 };
                 let judged = judged.and_then(|()| after.maintenance_misses());
                 let mut path: Vec<Event> = path.clone();
                 path.push(event);
-                histories += 1;
+                explored.histories = explored.histories.saturating_add(1);
                 if let Err(law) = judged {
                     panic!("{law:?} after {path:?}");
                 }
-                resent.extend(again);
+                explored.resent.extend(again);
+                explored.replaced.extend(replaced);
                 if (after.engine.is_some() || after.refused) && seen.insert(after.clone()) {
                     next.push((after, path));
                 }
@@ -832,10 +881,24 @@ fn every_short_history_keeps_the_three_laws() {
         }
         frontier = next;
     }
-    assert!(histories > 10_000, "only {histories} histories");
+    explored
+}
+
+#[test]
+fn every_short_history_keeps_the_three_laws() {
+    let explored = explore(World::new(), DEPTH);
+    assert!(
+        explored.histories > 10_000,
+        "only {} histories",
+        explored.histories
+    );
+    // The two edge histories the model judges rather than ends: a bridge sent again over the
+    // empty replica (`1-2`) and over a non-empty one, each while a lost put of it may land.
+    let resent = explored.resent;
     assert!(resent.contains(&(1, 2)), "{resent:?}");
     assert!(resent.iter().any(|key| key.0 > 1), "{resent:?}");
 }
+
 /// Runs `events` from a fresh world, each of which must be possible where it falls.
 fn replay(events: &[Event]) -> Result<(), Law> {
     let mut world = World::new();
@@ -1005,6 +1068,47 @@ fn a_relist_after_a_refused_bridge_takes_its_own_lost_put_as_its_own() {
         Event::Send(Answer::Ok),
     ];
     assert_eq!(replay(&history), Ok(()));
+}
+
+/// Every short history after a bridge's replace put is lost (docs/decisions/D535.md). The bridge
+/// `1-2` landed and confirmed, a boot read it torn and the staged copy was lost twice, the
+/// bridge was staged again with other content, a second boot read the replica's `1-2` torn, and
+/// the put of the new bridge was refused as taken: the read-back read the replica's object torn
+/// and put the staged copy over it, its answer lost. The replace may land at any later step,
+/// over the bridge staged a third time too, which the history from a fresh world reaches only
+/// past [`DEPTH`]. No history may send that third bridge while the replace may land.
+#[test]
+fn every_short_history_after_a_lost_replace_of_a_bridge_keeps_the_three_laws() {
+    let torn = Event::Crash {
+        wipe: false,
+        torn: true,
+        lose: false,
+    };
+    let lost_replace = [
+        Event::Stage,
+        Event::Send(Answer::Ok),
+        torn,
+        Event::Drop,
+        Event::Stage,
+        torn,
+        Event::Send(Answer::Taken(TakenRead::ReadBack(Replaced::Lost))),
+    ];
+    let mut world = World::new();
+    for event in lost_replace {
+        assert_eq!(world.step(event), Some(Ok(())), "{event:?}");
+    }
+    assert_eq!(world.late.len(), 1);
+    let explored = explore(world, REPLACED_DEPTH);
+    assert!(
+        explored.histories > 10_000,
+        "only {} histories",
+        explored.histories
+    );
+    assert!(
+        explored.replaced.contains(&(1, 2)),
+        "{:?}",
+        explored.replaced
+    );
 }
 
 /// A drop above the id in doubt leaves its staged file, which still shows the doubt at the next
