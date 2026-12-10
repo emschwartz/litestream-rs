@@ -1,0 +1,8 @@
+# An application commit restarts the WAL while a boot reads it: the frames after the header are
+# overwritten under the old generation's header, and the engine snapshots for a rewound WAL
+# although a checkpoint had copied every frame and nothing was lost.
+name = "boot-calls-a-restarted-wal-rewound"
+fix = "claude/seed-60e7"
+package = "lsr-core"
+tests = ["actor::tests::boot_truncated::a_wal_restarted_during_the_boot_is_not_a_rewound_wal"]
+unaided_miss = "Needs an application commit between the boot's header read and its frame reads over a fully copied WAL; the swarm found it once, in a fresh nightly-mix seed, never in the fixed base."

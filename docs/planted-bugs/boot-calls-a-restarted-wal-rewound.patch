@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 47b8b5de5..ff3ae7903 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -558,7 +558,7 @@ fn wal_moved<W: WalSource>(
+     let Some(judged) = judged else {
+         return Ok(false);
+     };
+-    Ok(open_reader(wal)?.is_none_or(|reader| reader.header().salts() != judged))
++    Ok(open_reader(wal)?.is_none())
+ }
+ 
+ /// A WAL reader, or `None` when there is no file or its header is torn

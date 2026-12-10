@@ -601,3 +601,58 @@ fn a_fresh_wal_header_over_the_empty_generation_a_restart_left_justifies_a_snaps
         report.trace
     );
 }
+
+/// The application restarts the WAL while a boot reads it: the engine reads the WAL header and
+/// the wal-index of the old generation, and the commit that restarts the WAL overwrites the
+/// frames it reads after. The staged range no longer reads back, which is what a power loss
+/// leaves, but the checkpoint before had copied every frame into the database and nothing left
+/// the disk. The boot runs again over the WAL as it is and snapshots for the new generation,
+/// not for a rewound WAL (simulator seed 0x49714f4b443060e7, shrunk).
+#[test]
+fn a_wal_restart_during_the_boot_is_not_a_rewound_wal() {
+    use lsr_sim::OtherProcessMode;
+    let one = Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let ops = [
+        Op::OtherConnectionCommit { pages: 1 },
+        Op::Shutdown,
+        Op::OtherConnectionCommit { pages: 1 },
+        Op::Shutdown,
+        one,
+        Op::Crash(CrashKind::Process),
+        // A boot that stops short of the commit it never staged.
+        Op::Tick,
+        // Every frame copied into the database, so the next commit restarts the WAL.
+        Op::OtherProcessCheckpoint(OtherProcessMode::Passive),
+        Op::Crash(CrashKind::Process),
+        // The boot has read the header and the wal-index, not yet the frames.
+        Op::AppInTick {
+            at: AppAt::Call(4),
+            op: AppOp::Commit {
+                pages: 1,
+                grow: false,
+            },
+        },
+        Op::Tick,
+        Op::Restore,
+    ];
+    let opts = Opts {
+        trace: true,
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(1), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!(
+            "step {}: {}\n{:#?}",
+            failure.step, failure.violation, failure.trace
+        ),
+    };
+    assert_eq!(
+        report.reach.get("snapshot.LocalRewound"),
+        0,
+        "{:#?}",
+        report.trace
+    );
+}

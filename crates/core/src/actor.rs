@@ -108,7 +108,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use lsr_ltx::{PageSize, Timestamp, Txid};
-use lsr_wal::{CommittedEnd, OpenError, WalReader};
+use lsr_wal::{CommittedEnd, OpenError, Salts, WalReader};
 
 use clock::EngineClock;
 pub use once::{FinalSnapshot, FinalSnapshotFailure};
@@ -538,17 +538,27 @@ const fn mode_of(decision: Decision) -> Option<CheckpointMode> {
     }
 }
 
-/// Whether the WAL file is now shorter than `was`, the length statted before its frames were
-/// read: a file that shrank under a read was truncated by a checkpoint, not damaged.
-fn wal_shrank<W: WalSource>(wal: &mut W, was: Option<WalFileLen>) -> Result<bool, Fault> {
+/// Whether the WAL moved under reads that found it rewound, so the reads are no sign of a power
+/// loss: the file is now shorter than `was`, the length statted before its frames were read (a
+/// checkpoint truncated it), or its header no longer names `judged`, the generation the reads
+/// went by (a writer restarted it, and its commit overwrote frames the reads came to after the
+/// header).
+fn wal_moved<W: WalSource>(
+    wal: &mut W,
+    was: Option<WalFileLen>,
+    judged: Option<Salts>,
+) -> Result<bool, Fault> {
     let Some(was) = was else {
         return Ok(false);
     };
-    Ok(wal
-        .len()
-        .map_err(Fault::from_source)?
-        .map_or(0, WalFileLen::bytes)
-        < was.bytes())
+    let len = wal.len().map_err(Fault::from_source)?;
+    if len.map_or(0, WalFileLen::bytes) < was.bytes() {
+        return Ok(true);
+    }
+    let Some(judged) = judged else {
+        return Ok(false);
+    };
+    Ok(open_reader(wal)?.is_none_or(|reader| reader.header().salts() != judged))
 }
 
 /// A WAL reader, or `None` when there is no file or its header is torn
@@ -2130,14 +2140,16 @@ impl Actor {
         let step = match self.plan_step(len, &mut reader, committed)? {
             Ok(step) => step,
             Err(verdict) => {
-                // The frames are read after the length: a TRUNCATE checkpoint that lands
-                // between shows as frames gone from a file now shorter than the one first
-                // statted, what a power loss leaves with no power loss. The step runs again
-                // over the file as it is.
+                // The frames are read after the length and the header: a TRUNCATE checkpoint
+                // that lands between shows as frames gone from a file now shorter than the one
+                // first statted, and a restart as frames overwritten under the old header, what
+                // a power loss leaves with no power loss. The step runs again over the file as
+                // it is.
+                let judged = Some(reader.header().salts());
                 if matches!(
                     verdict,
                     Stepped::Resnapshot(SnapshotCause::LocalRewound { .. })
-                ) && wal_shrank(&mut *env.wal, len)?
+                ) && wal_moved(&mut *env.wal, len, judged)?
                 {
                     return Err(Fault::WalMoved);
                 }
@@ -4109,6 +4121,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
         (false, _) => staged.or(tip_file),
     };
     let now = view.header.map(|header| header.page_size());
+    let judged = view.header.map(|header| header.salts());
     let refused = unvouched.filter(|tip| gate.refuses(*tip));
     let resized = page_size.zip(now).filter(|(was, now)| was != now);
     let (refused_through, ahead) = match refused {
@@ -4193,15 +4206,16 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     }
     // The reader reads the file as the boot goes, so a TRUNCATE checkpoint that lands during
     // the boot shows as frames gone from a file that is now shorter than the one the boot
-    // statted first: what a power loss leaves, with no power loss. The boot judges the WAL
-    // again, and finds the file empty or in a new generation.
+    // statted first, and a commit that restarts the WAL after the boot read its header shows as
+    // frames overwritten under that header: what a power loss leaves, with no power loss. The
+    // boot judges the WAL again, and finds the file empty or in a new generation.
     if matches!(
         recovered,
         Recovered::Snapshot {
             cause: SnapshotCause::LocalRewound { .. },
             ..
         }
-    ) && wal_shrank(&mut *env.wal, len)?
+    ) && wal_moved(&mut *env.wal, len, judged)?
     {
         return Err(Fault::WalMoved.into());
     }
