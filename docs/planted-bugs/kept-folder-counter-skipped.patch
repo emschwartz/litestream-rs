@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index 9e2a09e8c..d231fd723 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -3877,6 +3877,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
          && refused_through.is_none()
          && gate.local.is_some()

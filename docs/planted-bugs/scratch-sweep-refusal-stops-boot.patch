@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index 0000000..0000000 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -2698,17 +2698,11 @@ async fn remove_scratch<L: Role, R: Role>(
      if *denied {
          return Ok(());

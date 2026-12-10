@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index 24fc0c13d..75532d74e 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -3965,7 +3965,6 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
                  .map_or(FileKey::staged(tip), |info| info.key);
              match NewestStagedFile::load_remote_in(remote, wal, key).await {

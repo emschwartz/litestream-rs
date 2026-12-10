@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index 7df938684..50576c4d7 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -3637,7 +3637,6 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
                          // Said in the tick that lists the replica: a tick of its own to announce
                          // it would list the replica again, and a crash between the two would

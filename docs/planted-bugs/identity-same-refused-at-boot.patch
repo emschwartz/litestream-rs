@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index 9e2a09e8c..faa8830eb 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -3835,7 +3835,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
                  let wal = reader.as_deref_mut();
                  let local = identity::local_against_replica(env.wal, wal, read, env.db, check)?;

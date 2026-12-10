@@ -11,6 +11,10 @@ index 7ab3bbf98..e4ef08866 100644
              return None;
          }
          let through = self
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 7ab3bbf98..e4ef08866 100644
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -3546,6 +3546,9 @@ impl BootGate {
          let Takeover::Vouch(record) = self.takeover else {
              return Ok(());

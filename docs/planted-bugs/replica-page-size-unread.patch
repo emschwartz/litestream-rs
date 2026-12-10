@@ -1,6 +1,6 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -2956,6 +2956,7 @@
          if let Some(header) = read_header(remote, &file.key, R::fault).await? {
              return Ok(Some(header.page_size()));

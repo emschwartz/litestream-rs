@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index a2729ef33..37b6fd79d 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -4034,7 +4034,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
          verdict,
          Some(Recovered::Continue(_) | Recovered::WalRestarted(_))
