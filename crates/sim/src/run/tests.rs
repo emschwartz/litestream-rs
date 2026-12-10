@@ -187,6 +187,8 @@ fn two_clock_set_backs_add_up_in_the_retry_allowance() {
     assert_eq!(slew_after(Some(once), at(1_010_000), 30_000).1, 25_000);
     // A lead that closed long ago adds nothing.
     assert_eq!(slew_after(Some(once), at(2_000_000), 30_000).1, 15_000);
+    // A second set-back before the wall is back where it was keeps the first's held time.
+    assert_eq!(slew_after(Some(once), at(980_000), 30_000), (held, 30_000));
 }
 
 /// The bytes of an LTX file of `pages` pages of `page` bytes that LZ4 cannot compress.

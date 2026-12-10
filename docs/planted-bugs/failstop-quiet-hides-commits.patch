@@ -1,16 +1,16 @@
 diff --git a/crates/core/src/sync.rs b/crates/core/src/sync.rs
-index 2ce1095..4a74fdb 100644
+index c0595f560..4fe63cf86 100644
 --- a/crates/core/src/sync.rs
 +++ b/crates/core/src/sync.rs
-@@ -745,8 +745,9 @@ fn changes_pages(
-     prev_commit: Option<u32>,
+@@ -1105,8 +1105,9 @@ fn changes_pages(
      commit: NonZeroU32,
  ) -> bool {
--    prev_commit != Some(commit.get())
+     let ended_on = held.map(Position::last_page);
+-    held.map(|held| held.commit().get()) != Some(commit.get())
 -        || plan.iter().any(|page| match page {
-+    let _ = (prev_commit, commit, plan);
++    let _ = commit;
 +    false
 +        && plan.iter().any(|page| match page {
-             PageFrom::Wal(frame) => pages.get(frame.pgno()) != Some(frame.digest()),
-             PageFrom::Db(_) => true,
-         })
+             PageFrom::Wal(frame) => {
+                 pages.get(frame.pgno()) != Some(frame.digest())
+                     && ended_on != Some(LastPage::of_frame(&frame))
