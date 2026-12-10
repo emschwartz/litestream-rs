@@ -493,3 +493,27 @@ mod other_copies {
         assert_eq!(reads, 2 * pages + schema_reads + cap_reads);
     }
 }
+
+/// A restart whose newest staged file is a bridge (a first start's snapshot, `1-2`) owes the
+/// cap that follows it though nothing was committed since: the boot continues from the bridge
+/// and the next sync stages the cap (`3-3`) as the first start would have
+/// (`docs/decisions/D431.md`).
+#[test]
+fn a_restart_over_a_staged_bridge_stages_its_cap() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(cfg());
+    rig.remote
+        .inner
+        .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
+    rig.commit(1);
+    for at in 0..2 {
+        rig.tick(&mut actor, T0 + at);
+    }
+    assert_eq!(staged(&rig), vec![2], "the bridge alone");
+    let mut actor = Actor::new(cfg());
+    let boot = rig.tick(&mut actor, T0 + 2);
+    assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
+    let sync = rig.tick(&mut actor, T0 + 3);
+    assert_eq!(event(&sync), Some(&Event::Synced { files: 1 }));
+    assert_eq!(staged(&rig), vec![2, 3], "the bridge and its cap");
+}

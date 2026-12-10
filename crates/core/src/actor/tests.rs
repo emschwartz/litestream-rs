@@ -2142,6 +2142,9 @@ proptest::proptest! {
 fn job_match_is_exhaustive() {
     for (name, source) in [
         ("actor.rs", include_str!("../actor.rs")),
+        ("actor/boot.rs", include_str!("boot.rs")),
+        ("actor/checkpoint.rs", include_str!("checkpoint.rs")),
+        ("actor/drive.rs", include_str!("drive.rs")),
         ("actor/state.rs", include_str!("state.rs")),
     ] {
         for (line, text) in source.lines().enumerate() {

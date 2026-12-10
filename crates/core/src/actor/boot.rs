@@ -1,7 +1,7 @@
 //! The boot's pure steps: what the replica and the staging directory hold at start, what each
-//! says about the other, and which course the engine begins on. They are apart from `Actor`
-//! because they decide over typed inputs and touch no engine field; the `Actor` methods that
-//! run a boot call them and own the retries.
+//! says about the other, and which course the engine begins on. The free functions are apart from
+//! `Actor` because they decide over typed inputs and touch no engine field; the `Actor` methods
+//! after them run a boot, call them and own the retries.
 
 use super::*;
 
@@ -795,5 +795,213 @@ pub(super) fn notice_refused_input(notice: &mut dyn FnMut(&Event), outcome: &Out
     }
     if let Outcome::Failed(MaintainError::Compact(CompactError::Input { key, .. })) = outcome {
         notice(&Event::CorruptInput { key: *key });
+    }
+}
+
+impl Actor {
+    /// A boot that could not finish: a fault, or a takeover it needs durable
+    /// before it drops staged files.
+    fn boot_step(&mut self, step: BootStep, took: Duration, now: Timestamp) -> Tick {
+        match step {
+            BootStep::Fault(fault) => self.boot_failed(fault, took, now),
+            BootStep::Vouch(record) => self.want_takeover(self.boot_task(), record, now),
+            BootStep::Refused(through) => {
+                self.kept.refused_through = Some(through);
+                self.verdict(self.boot_task(), StopCause::OtherWriter, now)
+            }
+            BootStep::Checking(tip) => self.ran(Event::CheckingIdentity { tip }, now),
+        }
+    }
+
+    /// A boot about to snapshot because one read of the newest staged file disagreed with
+    /// what the file is (it did not verify, or its last page is not the WAL's) reads it once
+    /// more first: one failed read says nothing, as for the sweep (`boot_listing`). The file
+    /// becomes the suspect and the boot fails with `StagedLost`; the next boot that reads the
+    /// same answer snapshots. `doubted` is the suspect this boot began with.
+    fn doubt_newest_read(
+        &mut self,
+        doubted: Option<FileKey>,
+        newest: Option<&NewestStagedFile>,
+        recovered: &Recovered,
+        took: Duration,
+        now: Timestamp,
+    ) -> Option<Tick> {
+        let read_disagreed = matches!(
+            recovered,
+            Recovered::Snapshot {
+                cause: SnapshotCause::NewestStagedFileUnreadable | SnapshotCause::LastPageMismatch,
+                ..
+            }
+        );
+        let key = FileKey::staged(newest?.txid());
+        if !read_disagreed || doubted == Some(key) {
+            return None;
+        }
+        self.kept.suspect_staged = Some(key);
+        Some(self.boot_failed(Fault::StagedLost, took, now))
+    }
+
+    /// A boot step failed: the boot ends and is retried. The attempt is a sync step that
+    /// failed, as Go counts the `init` its sync runs first (`db.go:1360-1376`, `db.go:1210`),
+    /// which is where a store that refuses the credentials or cannot be reached shows in
+    /// `litestream_sync_error_count`; Go's later upload failures are only logged. `took` is the
+    /// attempt's time on the engine's clock.
+    fn boot_failed(&mut self, fault: Fault, took: Duration, now: Timestamp) -> Tick {
+        self.kept.work.sync_step(Some(fault), took, None, None);
+        self.fault(self.boot_task(), fault, now)
+    }
+
+    /// One unit of an engine that has not booted. A local course's own work (`local`) comes
+    /// first, as the WAL step does in `run`, and a boot attempt whose task may run goes ahead
+    /// of it once [`state::FAIR_SHARE`] ticks in a row ended in that work, as an upload does
+    /// (`owed_upload`): an application that never stops writing does not keep the engine from
+    /// seeing the store answer.
+    pub(super) async fn boot<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+        &mut self,
+        env: &mut Env<'_, W, P, C, L, R>,
+        now: Timestamp,
+    ) -> Tick {
+        let ready = self.kept.tasks.ready(self.boot_task(), now);
+        let owed = ready && self.engine.syncs_ahead >= state::FAIR_SHARE;
+        if !owed && let Some(tick) = self.local_unit(env, now).await {
+            return self.passed_over_uploads(tick);
+        }
+        if !ready {
+            return self.ran(Event::Idle, now);
+        }
+        // The identity check's restore reads on a tick's bytes at a time, and the boot runs
+        // again once it is whole (`docs/decisions/D267.md`).
+        if let Some(check) = self.engine.identity.take_if(|check| check.going()) {
+            let (tip, began) = (check.tip(), env.clock.now());
+            let budget = self.kept.cfg.upload.bytes_per_tick.get();
+            return match check.step(env.remote, budget).await {
+                Ok(check) => {
+                    self.engine.identity = Some(check);
+                    self.ran(Event::CheckingIdentity { tip }, now)
+                }
+                Err(fault) => {
+                    let took = env.clock.now().saturating_duration_since(began);
+                    self.boot_failed(fault, took, now)
+                }
+            };
+        }
+        let tick = self.boot_attempt(env, now).await;
+        self.keep_local(env, tick, now).await
+    }
+
+    /// Lists the replica, checks the pending staged files
+    /// (`crate::witness`), reads the newest staged file left and
+    /// recovers (in that order). A failure anywhere boots again from the start.
+    async fn boot_attempt<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+        &mut self,
+        env: &mut Env<'_, W, P, C, L, R>,
+        now: Timestamp,
+    ) -> Tick {
+        let clock = env.clock;
+        let began = clock.now();
+        let took = || clock.now().saturating_duration_since(began);
+        let takeover = self.boot_takeover();
+        let doubted = self.kept.suspect_staged;
+        // Nothing is in flight before a boot; the boot's drops of staged files ask all the same.
+        self.end_sliced().await;
+        let mut in_flight = std::mem::take(&mut self.engine.in_flight);
+        let unsent = in_flight.stop().await;
+        let mut listed = match self.boot_listed(env, takeover, &unsent).await {
+            Ok(listed) => listed,
+            Err(step) => {
+                let tick = self.boot_step(step, took(), now);
+                return self.or_local(env, tick, now).await;
+            }
+        };
+        // After the listing: it may have ended a local course, whose attempts wait elsewhere.
+        let task = self.boot_task();
+        let empty = std::mem::take(&mut listed.empty);
+        let (gate, bridge) = (listed.gate, listed.bridge);
+        let suspect = &mut self.kept.suspect_staged;
+        let checks = (
+            &mut self.engine.identity,
+            self.kept.cfg.upload.bytes_per_tick.get(),
+        );
+        let Judged {
+            staged:
+                BootStaged {
+                    upload,
+                    dropped,
+                    refused,
+                    tokens,
+                    seeding,
+                    scanned: _,
+                },
+            booted:
+                Booted {
+                    newest_staged,
+                    recovered,
+                    page_size,
+                    refused_through,
+                },
+        } = match boot_judge(env, listed, (suspect, checks), &unsent).await {
+            Ok(found) => found,
+            Err(step) => return self.boot_step(step, took(), now),
+        };
+        // A refusal or a drop the sweep and the staged-file check already proved explains the
+        // snapshot; only a verdict resting on the newest staged file's one read is doubted.
+        let proven = refused.is_some() || !matches!(dropped, Dropped::Nothing);
+        if let Some(tick) = (!proven)
+            .then(|| {
+                self.doubt_newest_read(doubted, newest_staged.as_ref(), &recovered, took(), now)
+            })
+            .flatten()
+        {
+            return tick;
+        }
+        let from = match recovered {
+            Recovered::Continue(at) | Recovered::WalRestarted(at) => boot_continues(at),
+            Recovered::Snapshot { cause, .. } => Err(cause),
+            Recovered::Stop(cause) => {
+                self.kept.refused_through = refused_through;
+                return self.verdict(task, cause, now);
+            }
+        };
+        let cause = boot_cause(dropped, refused, from.err());
+        let staged = newest_staged.map(|newest_staged| newest_staged.txid());
+        let course = boot_course(from, cause, self.kept.asked(), staged);
+        let (pages, quiet) = match boot_seed(env.remote, &course, upload.confirmed(), seeding).await
+        {
+            Ok(seeded) => seeded,
+            Err(fault) => return self.boot_failed(fault, took(), now),
+        };
+        self.quiet_at_boot(quiet);
+        // A bridge the boot continues from is owed its cap; a boot that snapshots stages its
+        // own course (`absorb`).
+        let cap_owed = bridge
+            && refused.is_none()
+            && matches!(dropped, Dropped::Nothing)
+            && matches!(course, Course::At { snapshot: None, .. });
+        let doubt = gate.doubt(upload.confirmed());
+        // Every step succeeded: the engine is assigned whole.
+        self.engine = Engine {
+            reach: ReplicaReach::booted(upload, doubt, gate.held()),
+            cap_owed,
+            course,
+            page_size,
+            pages,
+            checkpoint: CheckpointState::boot(now),
+            witnesses: tokens.into_iter().collect(),
+            maintain: state::Maintain {
+                empty,
+                ..state::Maintain::default()
+            },
+            ..Engine::fresh()
+        };
+        // The suspect, the pass's or the newest file's, stood until a boot judged it: a boot cut
+        // short (an identity check over several ticks, a takeover to record) reads it again.
+        self.kept.suspect_staged = None;
+        // The boot listing found nothing to confirm: maintenance plans its first job from what
+        // this engine puts, not from listing again what the boot just listed.
+        if self.engine.reach.confirmed().is_none() {
+            self.engine.maintain.remembered.begin_first_start();
+        }
+        self.kept.tasks.get_mut(task).succeed();
+        self.ran(Event::Booted { cause }, now)
     }
 }

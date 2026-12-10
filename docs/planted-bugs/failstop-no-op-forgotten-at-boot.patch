@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 24fc0c13d..4d1e02358 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1563,7 +1563,8 @@ impl Actor {
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 98a604577..a5c636351 100644
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
+@@ -970,7 +970,8 @@ impl Actor {
              Ok(seeded) => seeded,
              Err(fault) => return self.boot_failed(fault, took(), now),
          };
