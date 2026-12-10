@@ -557,10 +557,12 @@ fn maintenance_before_the_snapshot_takes_an_id_a_running_drop_vouched_for_as_its
 }
 
 /// The replica refuses every begin, so the engine stages 4, 5 and 6 but sends no put past 3.
-/// Then staging is wiped, and another writer puts its own file at 5. The drop vouches only for
-/// ids the engine sent a put's commit for, as its takeover record does, so the file at 5 is
-/// another writer's: the engine stops before any listing confirms it or any compaction takes it
-/// as input.
+/// Then staging is wiped, and another writer puts its own file at 4, the first staged id the
+/// engine never sent. The drop vouches only for ids the engine sent a put's commit for, so its
+/// takeover record ends at 3 and the file at 4 is another writer's: the engine stops before any
+/// listing confirms it or any compaction takes it as input. The file sits at 4 and not higher
+/// because the snapshot after the drop may be a bridge, whose own check stops for a foreign file
+/// at its second id whatever the drop vouched for.
 #[test]
 fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
     let mut rig = Rig::new();
@@ -596,8 +598,9 @@ fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
         .map(|f| f.key)
         .collect();
     block_on(rig.staging.inner.delete(&staged)).unwrap();
-    super::second_writer::put_foreign(&rig, 7);
+    super::second_writer::put_foreign(&rig, 6);
     let seen = rig.follow(&mut actor, now, 400);
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(5)));
     let stop = seen
         .iter()
         .position(|tick| *tick == Tick::Stopped(StopCause::OtherWriter));
