@@ -253,6 +253,11 @@ impl NewestStagedFile {
     /// before its end and the whole range it covers ([`Compare`]). `first`, when
     /// given, is the file's first [`NEWEST_STAGED_READ`] bytes, already read. `None` when
     /// the file does not decode and verify whole.
+    ///
+    /// `header` (and `at`, taken from it) may come from a read of its own that no checksum
+    /// covered. The verdict rests on it, so it must be the header this read verified: one
+    /// that differs means one of the two reads returned other bytes than the file holds, and
+    /// the step fails as a local read fault and is tried again, never judged.
     async fn checked<S: ObjectStore, R: Read + Seek>(
         store: &S,
         key: FileKey,
@@ -276,6 +281,7 @@ impl NewestStagedFile {
             })
             .await;
         match verified {
+            Ok(_) if read.header() != Some(header) => Err(Fault::LocalIo),
             Ok(_) => compare.end(header).map(Some),
             Err(ReadFault::Store(err)) => Err(fault(&err)),
             Err(ReadFault::Decode(_)) => Ok(None),
