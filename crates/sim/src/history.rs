@@ -436,21 +436,39 @@ impl History {
         (self.judge.counts(), self.unjudged)
     }
 
-    /// Holds an `AsOf(instant)` answer whose content is `digest` to the as-of bound alone (G3
-    /// in `docs/BEHAVIOR.md`): a state of the history whose commit began before the instant. The
-    /// bound is an upper one, so a restore that saw finer files than another may answer newer and
-    /// still meet it.
+    /// Holds an `AsOf(instant)` answer that reached `reached` with content `digest` to the as-of
+    /// bound alone (G3 in `docs/BEHAVIOR.md`): a state of the history whose commit began before
+    /// the instant. The bound is an upper one, so a restore that saw finer files than another may
+    /// answer newer and still meet it. `older` is [`Self::older_held`]'s list as of now, used for
+    /// this judgment alone: a restore that lived across ticks can read a key after the older of its
+    /// two contents landed over the newer, which the list taken at the last oracle check does not
+    /// show, and such an answer is judged with the newer content put back, as every other judgment
+    /// is (`docs/decisions/D463.md`).
     ///
     /// # Errors
-    /// The judge's [`lsr_history::Anomaly`] when the answer breaks the bound.
+    /// [`Violation::History`] when the answer breaks the bound; a bug fault when the repair's
+    /// restore cannot run.
     pub fn judge_as_of(
         &mut self,
+        remote: &crate::remote::Bucket,
+        older: Vec<crate::oracle::OlderHeld>,
         instant: i64,
         digest: Digest,
-    ) -> Result<(), lsr_history::Anomaly> {
+        reached: Txid,
+    ) -> Result<(), Violation> {
+        // The list the last oracle check set stays in place for the judgments that follow it.
+        let kept = std::mem::replace(&mut self.older, older);
+        let target = RestoreTarget::AsOf(Timestamp::from_unix_millis(instant));
+        let repaired = self.repaired(remote, target, Restored::Content(digest, reached));
+        self.older = kept;
+        let mut digest = digest;
+        if let Restored::Content(built, _) = repaired? {
+            digest = built;
+        }
         self.judge
             .as_of(&self.log, instant, digest, None)
             .map(|_| ())
+            .map_err(Violation::History)
     }
 
     /// Adds what the judge counted to `reach`.
