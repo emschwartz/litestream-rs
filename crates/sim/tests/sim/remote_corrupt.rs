@@ -565,9 +565,94 @@ fn a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused() 
     );
 }
 
+/// The other writer's level-1 compaction named by a merge into level 2 (fresh seed
+/// 0x4365b319afbbd330, shrunk; `docs/decisions/D530.md`). The store has no conditional writes:
+/// the Go-shaped other writer puts level-0 files at ids the engine holds (`3-3`, `6-6`) and
+/// compacts each run of level-0 files into level 1 with its own copies, `0001/1-3` (commit 7)
+/// and `0001/4-7` (commit 10, pages 1 to 7, 9 and 10). The engine's own `1-2` holds page 8 at
+/// commit 8. Merging the two level-1 files, page 8 is held by neither while the output's commit
+/// holds it, so the merge refuses `PageNotRewritten { pgno: 8 }` naming `0001/1-3`: a true
+/// report of a chain the other writer built and no database was. The plant
+/// `judge-excuses-a-refusal-naming-the-wrong-input` has the merge name its newest input, `0001/4-7`
+/// (commit 10), which shrank nothing, and the run must fail.
+fn level_one_refusal_ops() -> Vec<Op> {
+    vec![
+        Op::CommitInTick { pages: 4 },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Commit {
+            pages: 3,
+            grow: false,
+        },
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::CommitInTick { pages: 1 },
+        Op::CommitInTick { pages: 1 },
+        Op::SecondWriter { ticks: 7 },
+        Op::Commit {
+            pages: 1,
+            grow: true,
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::Pause { read: 4, millis: 0 },
+        Op::Vacuum { page_size: None },
+        Op::OtherConnectionCommit { pages: 2 },
+        Op::Tick,
+        Op::CommitInTick { pages: 4 },
+        Op::Shrink { pages: 3 },
+        Op::SecondWriter { ticks: 5 },
+        Op::SecondWriter { ticks: 3 },
+    ]
+}
+
+fn level_one_refusal_opts() -> Opts {
+    Opts {
+        drawn: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        no_create_only: true,
+        clock_law: ClockLaw::EachRead,
+        truncate_pages: std::num::NonZeroU32::new(4),
+        remote_parts: lsr_sim::remote::Parts::new(256, 1),
+        permanent: vec![Condition::DiskFull],
+        restore_polls: 1,
+        record: true,
+        ..Opts::default()
+    }
+}
+
+#[test]
+fn a_merge_refusing_the_other_writers_level_one_compaction_is_excused() {
+    let report = run_ops(
+        Seed::new(0x4365_b319_afbb_d330),
+        &level_one_refusal_ops(),
+        &level_one_refusal_opts(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        report.remote_damaged.is_empty(),
+        "the store damaged an object"
+    );
+    assert_eq!(
+        (
+            report.reach.get("second_writer.remote_corrupt_judged"),
+            report.reach.get("second_writer.remote_corrupt_excused"),
+        ),
+        (2, 2),
+        "{:?}",
+        report.reach
+    );
+}
+
 /// The engine's own level-1 files, merged into level 2: a refusal there names a file the
 /// engine wrote, never the other writer's, and the excuse of `docs/decisions/D439.md` is for
-/// level 0 alone (`docs/decisions/D459.md`). A clean engine merges them and degrades nothing; the
+/// level 0 alone (`docs/decisions/D459.md`); above level 0 only a file the other writer put is
+/// excused (`docs/decisions/D530.md`). A clean engine merges them and degrades nothing; the
 /// plant `judge-excuses-a-refused-level-one-merge` writes level-1 file `5-5` one page short, the
 /// merge into level 2 refuses it, and the run must fail. Only the degraded judge runs, so the
 /// failure is that judge's and not a restore's.
