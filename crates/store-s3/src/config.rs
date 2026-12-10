@@ -1,6 +1,6 @@
 //! What identifies a replica on an S3-compatible service: endpoint, bucket,
-//! prefix, region, addressing style, provider, part size and multipart
-//! concurrency, each a type that holds only a usable value.
+//! prefix, region, addressing style, provider, part size, multipart
+//! concurrency and a CA file, each a type that holds only a usable value.
 //!
 //! Reading an `s3://` URL is not here: `lsr-config`'s `S3Url` is the one parser,
 //! Go's grammar, for the daemon's config and the command line alike. No error
@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use thiserror::Error;
 use url::{Host, Url};
+
+use crate::CaFile;
 
 /// The region used when none is given (Go: `DefaultRegion`).
 pub const DEFAULT_REGION: &str = "us-east-1";
@@ -55,6 +57,25 @@ pub enum ConfigError {
         "no TLS crypto provider: install one with rustls::crypto::CryptoProvider::install_default, or enable exactly one of rustls's `ring` and `aws-lc-rs` features"
     )]
     NoTlsProvider,
+    /// The CA file (Go's `ca-file`) cannot be read.
+    #[error("cannot read the CA file: {0}")]
+    CaFileUnreadable(std::io::ErrorKind),
+    /// The CA file is over 4 MiB, far more than a full system bundle.
+    #[error("the CA file is larger than 4 MiB")]
+    CaFileTooLarge,
+    /// A CA file on macOS or Windows under the ureq client, which can use the operating system's
+    /// verifier or a list of roots but not the verifier with extra roots. Refused rather than
+    /// trusting a list in the verifier's place, which would drop its own checks.
+    #[error(
+        "a CA file cannot be added to the operating system's certificate verifier that the ureq HTTP client uses on macOS and Windows; add the CA to the system's certificate store instead, or build the store over ReqwestTransport"
+    )]
+    CaFileWithPlatformVerifier,
+    /// A block of the CA file is not well-formed PEM: no end line, or bad base64.
+    #[error("the CA file holds a malformed PEM block")]
+    CaFileMalformed,
+    /// The CA file holds no PEM certificate the TLS stack can trust.
+    #[error("no valid PEM certificates found in the CA file")]
+    CaFileNoCertificates,
 }
 
 /// How the bucket is addressed in the URL.
@@ -365,6 +386,7 @@ pub struct S3Config {
     concurrency: Option<NonZeroUsize>,
     cell: u64,
     deadline: Duration,
+    ca_file: Option<CaFile>,
 }
 
 /// How long one request may go without progress unless told otherwise, and how long one with
@@ -450,6 +472,7 @@ impl S3Config {
             concurrency: None,
             cell: crate::again::CELL,
             deadline: DEFAULT_DEADLINE,
+            ca_file: None,
         }
     }
 
@@ -505,6 +528,21 @@ impl S3Config {
     pub fn with_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.concurrency = Some(concurrency);
         self
+    }
+
+    /// Trusts the CA file's certificates besides the system's roots, in the clients the store
+    /// builds for this configuration (Go's `ca-file`). A transport the application built and
+    /// passed in keeps its own roots.
+    #[must_use]
+    pub fn with_ca_file(mut self, ca_file: CaFile) -> Self {
+        self.ca_file = Some(ca_file);
+        self
+    }
+
+    /// The CA file the store's own clients trust besides the system's roots, if any.
+    #[must_use]
+    pub fn ca_file(&self) -> Option<&CaFile> {
+        self.ca_file.as_ref()
     }
 
     /// The endpoint.

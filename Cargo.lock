@@ -1212,6 +1212,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-native-certs",
+ "rustls-pki-types",
  "rustls-platform-verifier",
  "rusty-s3",
  "serde_json",

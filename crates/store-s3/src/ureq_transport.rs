@@ -34,7 +34,6 @@ use ureq::http;
 use ureq::tls::Certificate;
 use ureq::tls::RootCerts;
 
-use crate::ConfigError;
 use crate::lanes::{Lanes, Sender};
 use crate::request::{HttpRequest, Method};
 use crate::transport::{BodyCap, Bounds, Declared, Opened};
@@ -42,6 +41,7 @@ use crate::transport::{
     HttpResponse, MAX_BODY, StreamedRequest, Transport, TransportError, map_io, send_on_threads,
 };
 use crate::trust::{self, Roots};
+use crate::{CaFile, ConfigError, S3Config};
 
 /// Idle connections the pool keeps: the widest batch the store sends at once.
 const POOL_IDLE: usize = crate::CREATION_TIME_CONCURRENCY.get();
@@ -82,8 +82,22 @@ impl UreqTransport {
     /// [`ConfigError::NoTlsProvider`] when no provider is installed and the features enable none
     /// .
     pub fn new(deadline: Duration) -> Result<Self, ConfigError> {
+        Self::trusting(deadline, None)
+    }
+
+    /// The client the store builds for `config`: [`Self::new`] with the configuration's deadline,
+    /// trusting its CA file besides the system's roots (the `trust` module).
+    ///
+    /// # Errors
+    /// As [`Self::new`], and [`ConfigError::CaFileWithPlatformVerifier`] for a CA file on macOS
+    /// and Windows (the `trust` module).
+    pub fn for_config(config: &S3Config) -> Result<Self, ConfigError> {
+        Self::trusting(config.deadline(), config.ca_file())
+    }
+
+    fn trusting(deadline: Duration, ca_file: Option<&CaFile>) -> Result<Self, ConfigError> {
         let tls = ureq::tls::TlsConfig::builder()
-            .root_certs(root_certs(trust::system()))
+            .root_certs(root_certs(trust::roots(ca_file))?)
             .unversioned_rustls_crypto_provider(trust::crypto_provider()?)
             .build();
         let bounds = Bounds::new(deadline);
@@ -164,8 +178,15 @@ fn head(request: &HttpRequest, keep_length: bool) -> http::request::Builder {
         )
 }
 
-fn root_certs(roots: Roots) -> RootCerts {
-    match roots {
+/// What ureq verifies against.
+///
+/// # Errors
+/// [`ConfigError::CaFileWithPlatformVerifier`] for a CA file on macOS and Windows: ureq takes
+/// the operating system's verifier or a list of roots, never the verifier with extra roots, and
+/// trusting a list in its place would drop the verifier's own checks (revocation, distrusted
+/// roots; `docs/decisions/D545.md`).
+fn root_certs(roots: Roots) -> Result<RootCerts, ConfigError> {
+    Ok(match roots {
         #[cfg(all(unix, not(target_vendor = "apple")))]
         Roots::Certs(certs) => RootCerts::Specific(Arc::new(
             certs
@@ -177,7 +198,9 @@ fn root_certs(roots: Roots) -> RootCerts {
         Roots::Mozilla => RootCerts::WebPki,
         #[cfg(not(all(unix, not(target_vendor = "apple"))))]
         Roots::Platform => RootCerts::PlatformVerifier,
-    }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        Roots::PlatformAnd(_) => return Err(ConfigError::CaFileWithPlatformVerifier),
+    })
 }
 
 fn head_of(response: &http::Response<ureq::Body>) -> Vec<(String, String)> {

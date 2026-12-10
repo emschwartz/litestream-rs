@@ -13,9 +13,11 @@
 //! `default-features = false, features = ["reqwest"]`, so ureq and its copy of
 //! the TLS stack stay out of its build. Either client, when the store builds
 //! it, trusts the system's certificate authorities (the operating system's verifier on macOS and
-//! Windows), or Mozilla's when a Linux or BSD system has none (the `trust` module).
+//! Windows), or Mozilla's when a Linux or BSD system has none, and the replica's own CA file
+//! ([`CaFile`], Go's `ca-file`) besides (the `trust` module).
 
 mod again;
+mod ca;
 mod chain;
 mod classify;
 mod config;
@@ -46,6 +48,7 @@ mod upload;
 #[cfg(feature = "ureq")]
 mod ureq_transport;
 
+pub use ca::CaFile;
 pub use chain::{
     CredentialChain, CredentialError, EnvGap, FileOutcome, MetadataLook, Resolved, Source,
     SourceError, Tried,
