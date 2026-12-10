@@ -148,6 +148,45 @@ fn a_staged_file_written_again_after_a_tail_commit_counts_as_after_it() {
     assert_eq!(before.newest(|_| Vec::new(), None), one);
 }
 
+/// A maintenance job that fails on a retried fault ends as surely as one that degrades: fresh
+/// simulator seed 0x414f3612da52925a had a level-1 merge read its level-0 inputs whole (one of
+/// them damaged by the store) and fail on a throttled upload, then a level-2 merge over a
+/// damaged level-1 file degrade `RemoteCorrupt`. The first attempt's reads were still counted
+/// as the second's, so the judge took the failing merge for level 1's and held the level-2 wait
+/// to level 1's interval ("retry wait in milliseconds: 15491 is over the limit 3881").
+#[test]
+fn a_maintenance_retry_ends_the_attempt_its_reads_belong_to() {
+    let until = Timestamp::from_unix_millis(1_000);
+    let retrying = |waits| Event::Retrying {
+        waits,
+        fault: Fault::StoreThrottled { retry_after: None },
+        until,
+    };
+    for waits in [
+        lsr_core::Waits::Level,
+        lsr_core::Waits::Task(Task::Maintenance),
+        lsr_core::Waits::AtOnce(Task::Maintenance),
+    ] {
+        assert!(ends_attempt(&retrying(waits)), "{waits:?}");
+    }
+    assert!(ends_attempt(&Event::Degraded {
+        task: Task::Maintenance,
+        cause: DegradedCause::RemoteCorrupt,
+        since: until,
+        until,
+    }));
+    // Another task's failure ends no maintenance job.
+    assert!(!ends_attempt(&retrying(lsr_core::Waits::Task(
+        Task::Upload
+    ))));
+    assert!(!ends_attempt(&Event::Degraded {
+        task: Task::Sync,
+        cause: DegradedCause::RemoteCorrupt,
+        since: until,
+        until,
+    }));
+}
+
 /// After a step back of 36 s, engine time leads the wall by half the step as the wall passes the
 /// reading from before the step, and rejoins it only a full step later: the judge's allowance
 /// for the lead must outlast the first moment.
