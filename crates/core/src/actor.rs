@@ -548,11 +548,8 @@ fn wal_moved<W: WalSource>(
     was: Option<WalFileLen>,
     judged: Option<Salts>,
 ) -> Result<bool, Fault> {
-    let Some(was) = was else {
-        return Ok(false);
-    };
     let len = wal.len().map_err(Fault::from_source)?;
-    if len.map_or(0, WalFileLen::bytes) < was.bytes() {
+    if was.is_some_and(|was| len.map_or(0, WalFileLen::bytes) < was.bytes()) {
         return Ok(true);
     }
     let Some(judged) = judged else {
