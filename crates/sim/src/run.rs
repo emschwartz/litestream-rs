@@ -2043,6 +2043,7 @@ impl Runner {
             let spins = self.report.spins;
             let faults0 = self.faults_fired();
             let damaged = self.staged_damage_stands();
+            let booting = !self.actor.booted();
             self.pacing = pace.is_some();
             let tick = pace.as_mut().map(|pace| pace.tick(self));
             let stepped = self.step(None);
@@ -2059,11 +2060,37 @@ impl Runner {
                 _ => ticks = ticks.saturating_add(1),
             }
             if let Some((timed, tick)) = pace.take().zip(tick) {
-                let faulted = self.faults_fired() != faults0 || damaged;
+                // A boot that finds staging's newest file unlike the WAL reads it again on its
+                // next attempt before it snapshots (docs/decisions/D168.md), after the sync
+                // task's backoff. When a power loss cut the file's commit, the world made that
+                // disagreement, and the wait is backed as a fault's is (docs/decisions/D586.md).
+                // Only a boot doubts; a booted engine's StagedLost is judged as before. Staging is
+                // read after the tick: the boot may have moved a local course's files up to level
+                // 0 first, the doubted one among them, and it leaves that file staged.
+                let doubted = booting
+                    && matches!(
+                        stats.event,
+                        Some(
+                            Event::Retrying {
+                                fault: lsr_core::Fault::StagedLost,
+                                ..
+                            } | Event::Degraded {
+                                cause: DegradedCause::Stalled(lsr_core::Stall::StagedLost),
+                                ..
+                            }
+                        )
+                    )
+                    && self.w.newest_staged_cut();
+                let faulted = self.faults_fired() != faults0 || damaged || doubted;
                 if damaged {
                     self.report
                         .reach
                         .bump("drain.backlog.excused_by_staged_damage");
+                }
+                if doubted {
+                    self.report
+                        .reach
+                        .bump("drain.backlog.excused_by_cut_staged");
                 }
                 pace = self.judge_backlog(timed, &tick, faulted, (&step, &stats))?;
             }

@@ -946,6 +946,9 @@ impl<B: Backend> Rig<B> {
             if retake {
                 self.app.open(READER)?;
                 self.app.exec(READER, "BEGIN; SELECT count(*) FROM t;")?;
+                // While it is open, a wait inside the engine's call can only be for it, and it
+                // ends only between calls: the wait is skipped, not slept out.
+                self.vfs.skip_sleeps(true);
                 reader = Some(self.ticks.len());
                 released = None;
             }
@@ -953,6 +956,7 @@ impl<B: Backend> Rig<B> {
             settle(self)?;
             if self.checkpointed_since(begin, CheckpointMode::Truncate, false) {
                 self.app.close(READER)?;
+                self.vfs.skip_sleeps(false);
                 self.insert(3000)?;
                 return settle(self);
             }
@@ -963,6 +967,7 @@ impl<B: Backend> Rig<B> {
             });
             if blocked {
                 self.app.close(READER)?;
+                self.vfs.skip_sleeps(false);
                 reader = None;
                 released = Some(self.ticks.len());
             }

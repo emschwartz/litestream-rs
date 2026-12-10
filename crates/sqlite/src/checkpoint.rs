@@ -32,7 +32,7 @@
 use std::ffi::c_int;
 use std::io;
 
-use crate::capi::{Handle, default_delay, sleep};
+use crate::capi::{Handle, default_delay};
 use crate::conn::Inner;
 use crate::error::{rc_error, source_error};
 use crate::shm::Header;
@@ -83,6 +83,7 @@ impl TruncateWait {
 /// end, the hold carries the rest of the wait to the TRUNCATE.
 fn passive_waiting(inner: &mut Inner) -> Result<(c_int, c_int, c_int), SourceError> {
     inner.end_read()?;
+    let sleep = inner.reader.handle().sleeper();
     let (mut count, mut slept): (c_int, c_int) = (0, 0);
     let (rc, log, checkpointed) = loop {
         let run = wal_checkpoint(inner.reader.handle(), CheckpointMode::Passive);
@@ -198,6 +199,7 @@ impl Checkpointer for Sqlite {
             let (rc, log, checkpointed) = match wait {
                 Some(wait) => {
                     let inner = &*inner;
+                    let sleep = inner.writer.handle().sleeper();
                     inner
                         .writer
                         .handle()

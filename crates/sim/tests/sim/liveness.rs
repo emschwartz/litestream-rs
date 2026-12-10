@@ -589,3 +589,48 @@ fn an_identity_check_after_the_last_boot_reads_as_slices() {
         report.reach
     );
 }
+
+/// A power loss inside a hold, under a disk that lies about the engine's own sync of the WAL,
+/// takes frames a level-0 file was already staged from. The final drain runs out of grace and
+/// the next process boots: it finds staging's newest file unlike the WAL, and as one read
+/// decides no snapshot (docs/decisions/D168.md) it fails the boot with `StagedLost` and waits
+/// out its sync task's backoff, which the earlier failed attempts had doubled to 6.9 s, before
+/// reading again. No injected fault fired in that tick, so the backlog's window ran on from
+/// before the wait: "milliseconds from a commit to the replica: 7802 is over the limit 7630"
+/// (fresh seed 0x4ec100e288993233, shrunk; docs/decisions/D586.md).
+#[test]
+fn a_backlog_waits_out_a_boot_doubt_of_a_staged_file_a_power_loss_cut() {
+    use lsr_sim::Hold;
+    let ops = [
+        Op::Hold {
+            hold: Hold::StoreDown(StoreOp::Read),
+            ticks: 172,
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+    ];
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        lying_wal_sync: true,
+        overlap: true,
+        remote_s3: true,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        slice_bytes: NonZeroU64::new(256),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![3234], 12936, 24234, Some(5294), 2695)
+                .expect("a drawn ladder"),
+        ),
+        restore_polls: 3,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4ec1_00e2_8899_3233), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    // The circumstance, so the test cannot pass on a history that drifted off it.
+    assert!(report.reach.get("hold.overlap.power_loss") > 0);
+    assert!(report.reach.get("drain.backlog.excused_by_cut_staged") > 0);
+}
