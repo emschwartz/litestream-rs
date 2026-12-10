@@ -363,17 +363,31 @@ fn nothing_is_uploaded_before_a_boot_lists_the_replica() {
     assert!(!actor.booted() && !actor.listed());
 }
 
-/// A staged file that does not read whole: staging does not agree with itself, so the
-/// engine stays as it was, with no position, and the try is not made again.
-#[test]
-fn staging_that_does_not_read_whole_begins_no_course() {
+/// Transactions 4 to 6 staged in one WAL generation and 7 in the next (the WAL restarted
+/// while uploads failed), so the newest staged file starts at the new generation's first
+/// frame. The newest file's own check of the files below it walks back only through its
+/// generation and stops at that break, so a bad file under it is seen by the pass over
+/// staging alone.
+fn staged_across_a_wal_restart() -> (Rig, Actor) {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3, 4], T0 + 1);
+    rig.wal.force_restart();
+    stage_held(&mut rig, &mut actor, &[5], T0 + 2);
+    assert_eq!(all_staged(&rig), vec![4, 5, 6, 7]);
+    (rig, actor)
+}
+
+/// A staged file that does not read whole: staging does not agree with itself, so the
+/// engine stays as it was, with no position, and the try is not made again. The torn file
+/// sits under a WAL restart, where only the pass over staging reads it.
+#[test]
+fn staging_that_does_not_read_whole_begins_no_course() {
+    let (mut rig, _) = staged_across_a_wal_restart();
     tear(&rig, 5, truncated);
     down(&rig);
     let mut actor = Actor::new(go_like());
     let start = T0 + 1_000;
-    rig.commit(5);
+    rig.commit(6);
     run(&mut rig, &mut actor, start, start + bound());
     assert!(!is_local(&actor));
     assert_eq!(actor.kept.local, LocalTry::Spent);
@@ -388,30 +402,32 @@ fn staging_that_does_not_read_whole_begins_no_course() {
     assert_eq!(rig.staging.calls(), reads);
     assert_eq!(
         all_staged(&rig),
-        vec![4, 5, 6],
+        vec![4, 5, 6, 7],
         "nothing was staged or deleted"
     );
 }
 
-/// A staged file that does not start where the one before it ended is no agreement either.
+/// A staged file that does not start where the one before it ended is no agreement either,
+/// though it reads whole and the newest file, above a WAL restart, matches the WAL.
 #[test]
 fn staged_files_that_do_not_chain_begin_no_course() {
-    let (mut rig, mut actor) = caught_up();
-    stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
+    let (mut rig, _) = staged_across_a_wal_restart();
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(6).unwrap()));
-    let two = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
-    let two = block_on(rig.staging.inner.read(&two, 0, all)).unwrap();
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
+    let base = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    let base = block_on(rig.staging.inner.read(&base, 0, all)).unwrap();
+    block_on(rig.staging.inner.delete(&[key])).unwrap();
     super::second_writer::put_whole(
         &rig.staging.inner,
         &key,
-        &super::witness::relabelled(&two, 4),
+        &super::witness::relabelled(&base, 5),
     );
     down(&rig);
     let mut actor = Actor::new(go_like());
     run(&mut rig, &mut actor, T0 + 1_000, T0 + 1_000 + bound());
     assert!(!is_local(&actor));
     assert_eq!(actor.kept.local, LocalTry::Spent);
+    assert_eq!(all_staged(&rig), vec![4, 5, 6, 7]);
 }
 
 /// A WAL that does not continue from the newest staged file (it was restarted while the
