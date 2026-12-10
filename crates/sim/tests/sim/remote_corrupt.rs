@@ -493,7 +493,10 @@ fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
 /// 7's newest copy in `4-4`, below the other writer's shrink in `5-5`, and refuses the chain
 /// naming `4-4`. Page 8, the named file's highest, was rewritten by `6-6` above the shrink, so
 /// an excuse that looked at the highest page alone called this true report a bug; the page that
-/// survives is a lower one (`docs/decisions/D500.md`).
+/// survives is a lower one (`docs/decisions/D500.md`). The other writer's files stand at the
+/// ids of a bridge the engine staged and had not sent, where the default responses now stop
+/// (`docs/decisions/D497.md`), so the run continues past another writer to build the chain
+/// (`docs/decisions/D520.md`); there the merge is refused, and excused, twice.
 #[test]
 fn a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused() {
     let ops = [
@@ -541,10 +544,12 @@ fn a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused() 
         ),
         permanent: vec![Condition::ReadersHeld],
         record: true,
+        responses: interleave(),
         ..Opts::default()
     };
     let report = run_ops(Seed::new(0x4b77_4a0a_ac38_a2d6), &ops, &opts)
         .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_built_on_the_other_writer(&report);
     assert!(
         report.remote_damaged.is_empty(),
         "the store damaged an object"
@@ -554,7 +559,7 @@ fn a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused() 
             report.reach.get("second_writer.remote_corrupt_judged"),
             report.reach.get("second_writer.remote_corrupt_excused"),
         ),
-        (1, 1),
+        (2, 2),
         "{:?}",
         report.reach
     );

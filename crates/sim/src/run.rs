@@ -2977,7 +2977,10 @@ impl Runner {
     /// owes only that it merged and deleted nothing (it may have seen part of the whole), and a tick that found files this engine confirmed gone relists before it plans
     /// anything. A staging fault may fail the tick's step before it judged what it listed: that
     /// tick owes only that it put nothing on the replica, and the next whole listing owes the
-    /// stop.
+    /// stop. Responses that continue past another writer owe no stop at all: the engine
+    /// checks nothing there by configuration and takes that writer's files at its own ids as its
+    /// own (`docs/decisions/D497.md`), and a bridge it burns there asks for no takeover record, so the ids this deadline counts as the engine's would miss them
+    /// (`docs/decisions/D520.md`).
     fn judge_go_owed(
         &mut self,
         step: &Step,
@@ -2990,7 +2993,12 @@ impl Runner {
             step,
             Step::Stopped(_) | Step::Crashed | Step::Degraded(DegradedCause::RemoteRegressed)
         );
-        if !self.go_watch || booting || skipped || self.remote_read_faults() != read_faults {
+        if !self.go_watch
+            || booting
+            || skipped
+            || self.remote_read_faults() != read_faults
+            || !crate::scenario::stops(&self.responses, StopCause::OtherWriter)
+        {
             return Ok(());
         }
         let failed_locally = staging_fired
