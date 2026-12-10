@@ -23,13 +23,43 @@ pub fn weights(seed: Seed) -> Weights {
     }
 }
 
-/// The variables of the nightly sets' mixes, as this run had them, to print before its replay line.
+/// The variables the mix is built from ([`crate::unaided::MIX_VARS`]), as this run had them, to
+/// print before its replay line: a line without one (`LSR_SIM_REMOTE_S3`, `LSR_SIM_HTTP_FAULT`)
+/// replays another mix.
 fn mix() -> String {
-    ["LSR_SIM_LARGE", "LSR_SIM_SWARM", "LSR_SIM_NIGHTLY_LAWS"]
+    mix_with(&|name| std::env::var(name))
+}
+
+fn mix_with(var: &dyn Fn(&str) -> Result<String, std::env::VarError>) -> String {
+    crate::unaided::MIX_VARS
         .iter()
-        .filter(|name| std::env::var(name).is_ok())
-        .map(|name| format!("{name}=1 "))
+        .filter_map(|name| Some(format!("{name}={} ", var(name).ok()?)))
         .collect()
+}
+
+/// Every variable the mix reads is printed on the failure line when set, so the line rebuilds
+/// the same mix.
+#[test]
+fn a_failure_line_names_every_variable_the_mix_reads() {
+    let read = std::cell::RefCell::new(Vec::new());
+    let set = |name: &str| {
+        read.borrow_mut().push(name.to_owned());
+        Ok(match name {
+            "LSR_SIM_HOLD" | "LSR_SIM_APP_IN_TICK" | "LSR_SIM_HTTP_FAULT" => "7".to_owned(),
+            "LSR_SIM_AFTER_RESTART" => "busy".to_owned(),
+            _ => "1".to_owned(),
+        })
+    };
+    drop(crate::unaided::weights_with(Seed::new(1), &set));
+    let line = mix_with(&set);
+    let read = read.into_inner();
+    assert!(!read.is_empty());
+    for name in read {
+        assert!(
+            line.contains(&format!("{name}=")),
+            "{name} is not on {line}"
+        );
+    }
 }
 
 #[test]

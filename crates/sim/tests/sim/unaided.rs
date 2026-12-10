@@ -86,6 +86,24 @@ pub fn weights(seed: Seed) -> Weights {
     weights_with(seed, &|name| std::env::var(name))
 }
 
+/// Every variable [`weights_with`] reads: a replay's failure line prints those set, so the line
+/// rebuilds the mix that ran.
+pub const MIX_VARS: [&str; 13] = [
+    "LSR_SIM_SWARM",
+    "LSR_SIM_DEFAULT",
+    "LSR_SIM_HOLD",
+    "LSR_SIM_BLOCK_LAW",
+    "LSR_SIM_NIGHTLY_LAWS",
+    "LSR_SIM_LARGE",
+    "LSR_SIM_LYING_SYNC",
+    "LSR_SIM_APP_IN_TICK",
+    "LSR_SIM_REMOTE_S3",
+    "LSR_SIM_REMOTE_MEM",
+    "LSR_SIM_HTTP_FAULT",
+    "LSR_SIM_NO_WAL_DAMAGE",
+    "LSR_SIM_AFTER_RESTART",
+];
+
 /// [`weights`] reading its settings through `var`, so a test can hand it a replay line's.
 pub fn weights_with(
     seed: Seed,
