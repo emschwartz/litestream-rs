@@ -9,4 +9,4 @@ test_bin = "sim"
 tests = [
     "write_barrier::a_commit_between_the_sync_and_the_checkpoints_count_is_moved_with_the_backlog",
 ]
-unaided = 50
+unaided_miss = "Needs a backlog within one commit of the barrier's bound at the sync and a commit inside the same tick after the sync's staging write and before the checkpoint's count; the swarm draws each but has not met both together in 300 seeds, and the write_barrier scenarios place the commit there."

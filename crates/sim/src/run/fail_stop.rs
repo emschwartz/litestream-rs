@@ -56,10 +56,18 @@ impl Runner {
         };
         // A failure in the tick came at the end of the call that failed, which a hang puts a
         // timeout after the tick began: the tick is dated where its reads ended.
+        // After a step back the engine's time holds and slews ahead of the wall clock by at
+        // most the slew's lead past the time it held (`super::slew_after`).
+        let engine_at = self.slew.map_or(settled, |(held, slack)| {
+            settled
+                .max(held)
+                .saturating_add(std::time::Duration::from_millis(slack))
+        });
         let tick = TickSeen {
             began,
             at: settled,
             true_at: settled.unix_millis().saturating_sub(self.jumped),
+            engine_at,
             fault_fired: remote.all > fired0.0.all || staging.all > fired0.1.all,
             reported_failure,
             refusal_fired: remote.refused > fired0.0.refused,

@@ -448,9 +448,14 @@ impl Runner {
     /// a policy refused, the object-level faults on the replica and on staging, and create-only
     /// commits the bucket refused.
     fn other_failures(&self) -> OtherFailures {
+        let seen = usize::try_from(self.create_only_seen).unwrap_or(usize::MAX);
         let mut others = OtherFailures {
-            create_only: self.w.remote_recorder.counts().create_only_refused
-                > self.create_only_seen,
+            create_only_of: (self.w.remote_recorder.create_only_refusals())
+                .get(seen..)
+                .unwrap_or_default()
+                .iter()
+                .map(|refusal| refusal.key)
+                .collect(),
             ..OtherFailures::default()
         };
         if let Some(wire) = self.w.remote_raw.wire() {
@@ -761,8 +766,13 @@ struct OtherFailures {
     /// a body refused against its checksum (UP-8), a commit taken at another size, a staging
     /// failure.
     transient: bool,
-    /// The bucket refused a create-only commit (UP-18).
+    /// A create-only commit was refused by an injected fault (UP-18).
     create_only: bool,
+    /// The files whose create-only commit the bucket refused (UP-18). Each explains the
+    /// unsupported-write cause except at a carried part's own file: that commit is sent only
+    /// once every part of the send was answered, so the refused part was retried over or
+    /// dropped unpolled, as a publish over it would show (`published_over`).
+    create_only_of: Vec<lsr_core::FileKey>,
     /// The persistent causes faults in the tick name: a new refusal (UP-4), a refused or
     /// corrupt object.
     persistent: Vec<DegradedCause>,
@@ -824,9 +834,11 @@ impl OtherFailures {
 
     /// Whether one of these failures explains `failure`: a retry of a transient fault, or a
     /// stall that retries reached, for a transient; the unsupported-write cause, for a refused
-    /// create-only commit; the persistent cause a fault names. Exhaustive, so a new cause or
-    /// fault is placed here before it builds.
-    fn excuse(&self, failure: &UploadFailure) -> bool {
+    /// create-only commit of a file other than `part`'s; the persistent cause a fault names.
+    /// Exhaustive, so a new cause or fault is placed here before it builds.
+    fn excuse(&self, failure: &UploadFailure, part: &CarriedPart) -> bool {
+        let create_only =
+            self.create_only || self.create_only_of.iter().any(|key| !part.names(key));
         match failure {
             UploadFailure::Retry(fault) => match fault {
                 EngineFault::StoreTransient
@@ -838,12 +850,13 @@ impl OtherFailures {
                 | EngineFault::LocalDiskFull
                 | EngineFault::LocalIo
                 | EngineFault::LocalFsyncFailed => self.transient,
-                EngineFault::CreateOnlyUnsupported => self.create_only,
+                EngineFault::CreateOnlyUnsupported => create_only,
                 EngineFault::StoreDenied(_)
                 | EngineFault::StoreRefused
                 | EngineFault::RemoteCorrupt
                 | EngineFault::RootRefused(_)
                 | EngineFault::RemoteAheadOfLocal
+                | EngineFault::BridgeIdTaken
                 | EngineFault::OwnFileReplaced
                 | EngineFault::RemoteRegressed
                 | EngineFault::WalSyncFailed
@@ -864,7 +877,7 @@ impl OtherFailures {
                 | EngineFault::Bug(_) => false,
             },
             UploadFailure::Degraded(cause) => match cause {
-                DegradedCause::ConditionalWritesUnsupported => self.create_only,
+                DegradedCause::ConditionalWritesUnsupported => create_only,
                 DegradedCause::Stalled(stall) => {
                     self.transient
                         && match stall {
@@ -943,7 +956,7 @@ fn carried_end(
     match part.owner() {
         Task::Upload => {
             if let Some(failure) = upload_failure(ended) {
-                return if others.excuse(&failure) {
+                return if others.excuse(&failure, part) {
                     CarriedEnd::Excused
                 } else {
                     CarriedEnd::Wrong(format!("{failure} at the upload's next poll"))
@@ -982,7 +995,7 @@ fn published_over(event: &Event, part: &CarriedPart) -> bool {
         ..
     } = event
     {
-        return part.owner() == Task::Maintenance && part.path.ends_with(&info.key.to_string());
+        return part.owner() == Task::Maintenance && part.names(&info.key);
     }
     false
 }
@@ -1031,6 +1044,11 @@ impl CarriedPart {
         } else {
             Task::Maintenance
         }
+    }
+
+    /// Whether this part belongs to the send of `key`.
+    fn names(&self, key: &lsr_core::FileKey) -> bool {
+        self.path.ends_with(&key.to_string())
     }
 }
 
@@ -1256,6 +1274,42 @@ mod tests {
             carried_end(&idle, &upload_part, false, false, &transient),
             CarriedEnd::Owed
         );
+    }
+
+    /// The checker can fail: a create-only commit refused at the carried part's own file is no
+    /// excuse for the unsupported-write cause, since that commit follows the part's answer: the
+    /// engine retried the refused part, or dropped it unpolled. Another file's refused commit
+    /// still excuses it.
+    #[test]
+    fn a_refused_commit_of_the_carried_parts_own_file_excuses_nothing() {
+        let upload_part = part("/sim/db/0000/0000000000000004-0000000000000004.ltx");
+        let key = |n: u64| {
+            let txid = lsr_ltx::Txid::new(n).expect("a txid");
+            let range = lsr_ltx::TxidRange::new(txid, txid).expect("a range");
+            lsr_core::FileKey::new(lsr_core::Level::ZERO, range)
+        };
+        assert!(upload_part.names(&key(4)) && !upload_part.names(&key(5)));
+        let own = OtherFailures {
+            create_only_of: vec![key(4)],
+            ..OtherFailures::default()
+        };
+        let other = OtherFailures {
+            create_only_of: vec![key(5)],
+            ..OtherFailures::default()
+        };
+        for answer in [
+            upload_degraded(DegradedCause::ConditionalWritesUnsupported),
+            upload_retry(lsr_core::Fault::CreateOnlyUnsupported),
+        ] {
+            assert!(matches!(
+                carried_end(&answer, &upload_part, false, false, &own),
+                CarriedEnd::Wrong(_)
+            ));
+            assert_eq!(
+                carried_end(&answer, &upload_part, false, false, &other),
+                CarriedEnd::Excused
+            );
+        }
     }
 
     /// A store without conditional writes stands degraded for the whole process; a refused

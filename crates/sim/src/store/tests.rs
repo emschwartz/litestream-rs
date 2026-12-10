@@ -317,6 +317,60 @@ fn a_short_object_whose_delete_a_crash_cut_off_is_damage_the_store_keeps() {
     assert!(faults.handle().damaged().is_empty());
 }
 
+/// The store held the short bytes of an object whose delete a crash cut off until a later
+/// delete removed them: the object stays among those the store damaged, so a repair that read
+/// it rotten on the boot between is judged on the bytes the store really held.
+#[test]
+fn a_short_object_a_crash_kept_stays_dealt_after_a_later_delete() {
+    let raw = MemStore::new();
+    let faults = Faults::new(
+        YieldEachCall::new(raw.clone()),
+        vec![(StoreOp::Upload, 0, FaultShape::SizeMismatch)],
+        1,
+    )
+    .corrupting_through(crate::remote::Bucket::Mem(raw.clone()));
+    let info = block_on(async {
+        let mut up = faults
+            .begin_upload(
+                &fkey(9, 1, 3),
+                Timestamp::from_unix_millis(5),
+                WriteMode::New,
+            )
+            .await?;
+        up.write(&ltx(1, 3, 1, 1, None)).await?;
+        up.commit().await
+    })
+    .unwrap();
+    assert!(faults.handle().dealt().is_empty());
+    assert!(matches!(
+        run_until(faults.delete(&[info.key]), Polls::new(0)),
+        RunEnd::Crashed { polls: 0 }
+    ));
+    assert_eq!(faults.handle().dealt(), vec![info.key]);
+    assert!(matches!(
+        run_until(faults.delete(&[info.key]), Polls::new(0)),
+        RunEnd::Crashed { polls: 0 }
+    ));
+    assert_eq!(faults.handle().dealt(), vec![info.key]);
+    block_on(faults.delete(&[info.key])).unwrap();
+    assert_eq!(faults.handle().dealt(), vec![info.key]);
+}
+
+/// A short object the engine deleted at once never stood in the store as damage.
+#[test]
+fn a_short_object_deleted_at_once_is_not_dealt() {
+    let raw = MemStore::new();
+    let faults = Faults::new(
+        raw.clone(),
+        vec![(StoreOp::Upload, 0, FaultShape::SizeMismatch)],
+        1,
+    )
+    .corrupting_through(crate::remote::Bucket::Mem(raw.clone()));
+    let (_, info) = short_write_at(&faults, 1, WriteMode::New);
+    block_on(faults.delete(&[info.key])).unwrap();
+    assert!(faults.handle().dealt().is_empty());
+}
+
 #[test]
 fn a_size_mismatch_without_the_raw_store_only_understates_the_size() {
     let raw = MemStore::new();
@@ -802,4 +856,52 @@ fn a_failed_put_holds_its_key_only_while_the_bucket_may_still_take_it() {
         let noted = !log.sent_other_pages().is_empty();
         assert_eq!(noted, kept, "kept to land late: {kept}");
     }
+}
+
+/// Only a read of every byte from offset 0 counts as reading an object whole (the read budget's
+/// sign of a merge, `docs/decisions/D458.md`): a header, a tail, an end probe and a whole read
+/// that skipped its start do not, a read in chunks that reaches the end does, across takes too.
+#[test]
+fn only_every_byte_from_the_start_is_a_whole_read() {
+    let recorder = Recorder::new(MemStore::new());
+    let log = recorder.log();
+    let bytes = ltx(1, 1, 1, 1, None);
+    let size = u64::try_from(bytes.len()).unwrap();
+    let (whole, ranged, chunked) = (fkey(0, 1, 1), fkey(0, 2, 2), fkey(0, 3, 3));
+    for key in [whole, ranged, chunked] {
+        block_on(put_bytes(&recorder, key, &bytes)).unwrap();
+    }
+    let len = |n: u64| ReadLen::new(u32::try_from(n).unwrap()).unwrap();
+    let read = |key: FileKey, offset: u64, n: u64| {
+        block_on(recorder.read(&key, offset, len(n))).unwrap();
+    };
+    // A read-back's header and tail, an end probe, and a read to the end that skipped bytes
+    // 100 to 199.
+    read(ranged, 0, 100);
+    read(ranged, size - 25, 25);
+    read(ranged, size - 1, 2);
+    read(ranged, 200, size);
+    // One read past the end, and one in chunks after a header read.
+    read(whole, 0, size + 1_000);
+    read(chunked, 0, 100);
+    read(chunked, 0, 64);
+    read(chunked, 64, size);
+    let reads = log.take_whole_reads();
+    assert_eq!(
+        reads.whole.into_iter().collect::<Vec<_>>(),
+        vec![whole, chunked]
+    );
+    assert_eq!(
+        reads.opened.into_iter().collect::<Vec<_>>(),
+        vec![whole, ranged, chunked]
+    );
+    assert_eq!(log.take_whole_reads(), Reads::default());
+    // A run split across two takes, as a merge sliced across ticks reads, is one whole read.
+    read(chunked, 0, 64);
+    assert!(log.take_whole_reads().whole.is_empty());
+    read(chunked, 64, size);
+    assert_eq!(
+        log.take_whole_reads().whole.into_iter().collect::<Vec<_>>(),
+        vec![chunked]
+    );
 }

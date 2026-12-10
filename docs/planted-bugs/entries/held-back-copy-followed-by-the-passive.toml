@@ -9,4 +9,4 @@ tests = [
     "checkpoint::tests::a_backlog_copy_a_reader_held_back_ends_the_checkpoint",
     "actor::tests::blocked_truncate::a_reader_holding_the_backlog_copy_back_is_a_stall",
 ]
-unaided = 50
+unaided_miss = "Needs another process's reader to hold the backlog copy back and then end inside the same tick, between the copy and the PASSIVE's barrier; the swarm draws an in-tick reader end at a random call and has not met that place in 300 seeds, and the barrier scenario places it at each call."

@@ -14,6 +14,13 @@
 //! Age is measured two ways and the larger is taken: on the clock the engine reads (a forward
 //! step counts as time passing, which the engine cannot tell from a long pause), and on the
 //! simulator's own time with every step taken out (a step back does not make a commit younger).
+//! The clock the engine reads is its own time, not the wall clock: after a step back it holds
+//! and then runs at half the wall's rate until the wall catches up (`lsr_core`'s engine clock),
+//! so it can stand past the bound while the wall clock is still under it. The judge reads it as
+//! the latest it can be ([`TickSeen::engine_at`]: the wall clock, or after a step back the time
+//! held plus half the step). While the slew lasts that is lenient by up to the whole step: half
+//! from the lead it allows, half from dating the clock's start on the wall clock, where the
+//! engine's own dates may stand up to the lead later.
 //!
 //! A trip it accepted stands on the later ticks while its clock's start has not moved later and the
 //! replica still lacks commits: the engine clears a trip when the start moves on, never when the
@@ -179,6 +186,11 @@ pub struct TickSeen {
     pub at: Timestamp,
     /// The same instant with every clock step taken out.
     pub true_at: i64,
+    /// The latest the engine's own time can be at that instant: `at`, or after a clock step
+    /// back, while the engine's time has not rejoined the wall clock, the time it held plus the
+    /// slew's lead. The engine dates its age and its failures on this time, so the judge reads
+    /// both on it; never earlier than `at`.
+    pub engine_at: Timestamp,
     /// A store or staging fault fired in it.
     pub fault_fired: bool,
     /// The engine reported a retry, or a data-path task degraded.
@@ -355,7 +367,7 @@ impl FailStopJudge {
         self.lied_last = tick.reads_lying;
         self.cleared = self.cleared.map(|ticks| ticks.saturating_add(1));
         if tick.fault_fired || tick.reported_failure {
-            self.failed = Some((tick.at, tick.true_at));
+            self.failed = Some((tick.engine_at, tick.true_at));
         }
         self.refused |= tick.refusal_fired;
         // The engine dates WAL frames by the observation that first saw them, and after a clock
@@ -407,7 +419,7 @@ impl FailStopJudge {
     /// The age of the first unreplicated commit at `tick`: the larger of the two clocks.
     fn age(&self, tick: TickSeen) -> Option<Duration> {
         let (wall, true_since) = self.since?;
-        let on_wall = tick.at.saturating_duration_since(wall);
+        let on_wall = tick.engine_at.saturating_duration_since(wall);
         let elapsed = u64::try_from(tick.true_at.saturating_sub(true_since)).unwrap_or(0);
         Some(on_wall.max(Duration::from_millis(elapsed)))
     }
@@ -680,6 +692,7 @@ mod tests {
             began: ts(at),
             at: ts(at),
             true_at: at,
+            engine_at: ts(at),
             fault_fired: true,
             reported_failure: true,
             refusal_fired: false,
@@ -733,6 +746,32 @@ mod tests {
         unseen.committed(ts(40_100), 100_200, image, image);
         unseen.saw(failing);
         let early = unseen.judge(age_trip(40_000), failing, BOUND, true, false);
+        assert!(
+            matches!(early, Err(Violation::FalseTrip { .. })),
+            "{early:?}"
+        );
+    }
+
+    /// After a clock step back the engine's own time holds and slews, so it can pass the bound
+    /// while the wall clock is still under it: the age and the failure are read on the engine's
+    /// time, and a trip reached there is on time; the same tick read on the wall alone is early.
+    #[test]
+    fn age_and_failures_are_read_on_the_engine_time_after_a_step_back() {
+        let held = TickSeen {
+            engine_at: ts(610_000),
+            true_at: 300_000,
+            ..tick(580_000, true)
+        };
+        let mut judge = FailStopJudge::starting(ts(0), lsr_history::Digest::genesis());
+        judge.saw(held);
+        judge.judge(age_trip(0), held, BOUND, true, false).unwrap();
+        let wall_only = TickSeen {
+            engine_at: ts(580_000),
+            ..held
+        };
+        let mut judge = FailStopJudge::starting(ts(0), lsr_history::Digest::genesis());
+        judge.saw(wall_only);
+        let early = judge.judge(age_trip(0), wall_only, BOUND, true, false);
         assert!(
             matches!(early, Err(Violation::FalseTrip { .. })),
             "{early:?}"

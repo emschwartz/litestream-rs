@@ -1,0 +1,15 @@
+# The relist after a refused create-only put judges the replica against the newest staged id
+# alone and with no vouched ids, not the ledger's own reach as the uploader's listing does. A lost put that landed at an
+# id in doubt staging held when the boot began reads as another writer's, and a bridge staged
+# again over the engine's own landed bridge stops it; a torn tail at an id a drop vouched for is written
+# over and the replica's other file below it confirmed (docs/decisions/D495.md). The ledger model in
+# crates/core/src/reach/tests.rs mirrors this relist in its own code, so only the unit test runs
+# the engine's.
+name = "refused-put-relist-ignores-the-ledger-reach"
+fix = "claude/double-fault-key"
+package = "lsr-core"
+tests = [
+    "upload::tests::a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own",
+    "upload::tests::a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id",
+]
+unaided_miss = "The history needs two faults on one key across a restart: a boot that reads the engine's own landed bridge torn, its staged copy then lost twice, and a lost put past it that lands before the bridge's put is refused; the simulator's swarm did not line these up, and one directed attempt bridged past the lost put instead."

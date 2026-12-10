@@ -1,0 +1,10 @@
+# A level held over a damaged input keeps planning nothing 270 s past the retry it announced:
+# health says the merge runs again at the level's interval, but it runs minutes later. The
+# announced wait is right, so only a judge of when the merge really ran again sees it
+# (docs/decisions/D458.md).
+name = "damaged-merge-retried-late"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["remote_corrupt::a_merge_over_a_damaged_input_waits_its_level_interval_before_running_again"]
+unaided_miss = "The swarm judges only the announced wait, which this plant leaves right; when the merge really runs again is judged in the scenario alone, since a swarm pass past the until may rightly plan nothing (docs/decisions/D458.md)."
