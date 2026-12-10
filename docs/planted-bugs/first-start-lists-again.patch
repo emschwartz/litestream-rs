@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index f25789abb..b1ad3526b 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1561,7 +1561,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 98a604577..004665a88 100644
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
+@@ -999,7 +999,7 @@ impl Actor {
          // The boot listing found nothing to confirm: maintenance plans its first job from what
          // this engine puts, not from listing again what the boot just listed.
          if self.engine.reach.confirmed().is_none() {

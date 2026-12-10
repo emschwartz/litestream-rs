@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 00285ef2f..81dce35d1 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1749,7 +1749,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/drive.rs b/crates/core/src/actor/drive.rs
+index da739e87f..349f6172c 100644
+--- a/crates/core/src/actor/drive.rs
++++ b/crates/core/src/actor/drive.rs
+@@ -174,7 +174,7 @@ impl Actor {
              wal_synced: wal
                  .committed()
                  .is_ok_and(|committed| !self.wal_moved(committed)),

@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 143825550..ecdd7dee4 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1294,7 +1294,8 @@ impl Actor {
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 98a604577..978f5f3d4 100644
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
+@@ -962,7 +962,8 @@ impl Actor {
                  return self.verdict(task, cause, now);
              }
          };
