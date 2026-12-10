@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 52b44fd02..e09773f95 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2585,11 +2585,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..d58e208ed 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -103,11 +103,7 @@ impl Actor {
                  Err(tick) => *tick,
              });
          }

@@ -1,7 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2843,11 +2843,6 @@ impl Actor {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..44e443d74 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -293,11 +293,6 @@ impl Actor {
              // Nothing was published. The fault degrades the task (or stops), and from here
              // on outputs and level-0 uploads replace, as after a refused upload (D79), so the
              // upload task says so now, not after its first replacing write.

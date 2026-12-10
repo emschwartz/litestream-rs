@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index f25789abb..347c1f9fb 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2850,7 +2850,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..6be01ab71 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -189,7 +189,7 @@ impl Actor {
      /// comparison the uploader's own listing makes, with nothing remembered: a hole below
      /// the newest file is not seen here, and restore reports it.
      fn listing_regressed(&mut self, inventory: &Inventory, now: Timestamp) -> Option<Tick> {

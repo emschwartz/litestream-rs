@@ -1,7 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -3059,7 +3059,7 @@
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..3cc9fd276 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -575,7 +575,7 @@ impl Actor {
          let sliced = match *sliced {
              Sliced::Snapshot(mut snapshot) => {
                  let sources = (&mut *env.wal, &mut *env.db, &mut self.engine.pages);

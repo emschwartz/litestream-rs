@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 3f3b0e96b..7d3e2ba2b 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -3289,7 +3289,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..9ab6e331e 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -600,7 +600,7 @@ impl Actor {
                  let guard = self.guard();
                  // Boxed: on the heap, the merge's state is not part of every poll frame below
                  // `block_on`, which the half-stack headroom gate measures (`lsr_replica::stack`).

@@ -1,6 +1,8 @@
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2908,6 +2908,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..40b691a3e 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -408,6 +408,7 @@ impl Actor {
          let again = now.saturating_add(self.kept.cfg.retry_interval);
          self.engine.maintain.stale = false;
          self.engine.maintain.until = Some(again);

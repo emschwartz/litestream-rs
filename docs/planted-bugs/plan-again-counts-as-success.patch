@@ -1,6 +1,8 @@
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2841,10 +2841,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..6f587c5f1 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -314,10 +314,7 @@ impl Actor {
                  }
                  MaintainedEvent::Deleted(count)
              }
@@ -12,7 +14,7 @@
              Outcome::Failed(err) => {
                  let fault = Fault::from_maintain(&err);
                  self.owe_read_back(fault);
-@@ -2965,6 +2962,7 @@ impl Actor {
+@@ -473,6 +470,7 @@ impl Actor {
              // The listing changed under the job; the next listing is what to plan from.
              Outcome::Replan { .. } | Outcome::Deleted { .. } => {
                  self.engine.maintain.remembered.owe_full();
@@ -20,4 +22,3 @@
                  let event = MaintainedEvent::Replan;
                  self.ran_maintained(event, created_at_read, now)
              }
- 
