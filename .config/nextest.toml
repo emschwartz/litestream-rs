@@ -10,7 +10,11 @@
 # under load. Most of it was fsync: the harness's stores now use plain fsync
 # (crates/sqlite/src/testing/host_fs.rs) and the fault VFS turns the engine's FULL sync of the WAL
 # into a NORMAL one (without_drive_flush in crates/sqlite/src/testing/vfs.rs), where macOS paid
-# F_FULLFSYNC at 8 ms a call. Both tests now take 23 s alone there. It is also above the 60 s `PATIENCE` of the cli and replica
+# F_FULLFSYNC at 8 ms a call. Both tests now take 23 s alone there. Later the TRUNCATE's wait for
+# readers (docs/decisions/D565.md) slept out a second in every case of the fault matrices, for the
+# rig's own long reader, which ends only between the engine's calls; the sync-error test reached
+# 100 s alone and timed out on macOS CI. The fault VFS now skips sleeps while that reader is open
+# (FaultVfs::skip_sleeps), and the test takes 14 s in a parallel run of the matrices. It is also above the 60 s `PATIENCE` of the cli and replica
 # tests (their own bounded wait fails first, with its own message) and far below every CI job's
 # `timeout-minutes`. The overrides below are for the tests that only run from a recipe, each
 # below the timeout of the job that runs it.

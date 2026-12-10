@@ -518,6 +518,19 @@ impl<'a> Handle<'a> {
         owned(unsafe { (*vfs).zName })
     }
 
+    /// What sleeps `ms` through the VFS this connection opened its database with, as SQLite's own
+    /// busy handler does (`sqliteDefaultBusyCallback` calls `sqlite3OsSleep` on the connection's
+    /// VFS; [`sleep`] takes the default one), or through the default VFS when SQLite names none.
+    /// The VFS is looked up now, so the sleep makes no call on the connection, which may be inside
+    /// a checkpoint's busy handler then.
+    pub(crate) fn sleeper(self) -> impl Fn(c_int) + Copy + use<> {
+        let vfs = self
+            .pointer_control::<ffi::sqlite3_vfs>(MAIN, ffi::SQLITE_FCNTL_VFS_POINTER)
+            .ok()
+            .and_then(NonNull::new);
+        move |ms| vfs_sleep(vfs, ms)
+    }
+
     /// `SQLITE_FCNTL_PERSIST_WAL` on: the connection's close, when it is the last, keeps the WAL.
     #[expect(unsafe_code, reason = "sqlite3_file_control is a C call")]
     pub(crate) fn persist_wal(self) -> Result<(), SqliteError> {
@@ -675,7 +688,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// Sleeps `ms` through SQLite's default VFS, as SQLite's own busy handler does.
+/// Sleeps `ms` through SQLite's default VFS (`sqlite3_sleep`).
 #[expect(
     unsafe_code,
     reason = "sqlite3_sleep is reached only through the C API"
@@ -683,6 +696,19 @@ unsafe extern "C" {
 pub(crate) fn sleep(ms: c_int) {
     // SAFETY: a plain sleep; it returns the time slept.
     let _slept = unsafe { ffi::sqlite3_sleep(ms) };
+}
+
+/// Sleeps `ms` through `vfs`'s `xSleep`, or through the default VFS when there is none.
+#[expect(unsafe_code, reason = "a call through a registered VFS's xSleep")]
+fn vfs_sleep(vfs: Option<NonNull<ffi::sqlite3_vfs>>, ms: c_int) {
+    // SAFETY: SQLite handed out the pointer for an open connection's VFS; a registered VFS is
+    // never freed while registered, and `xSleep` is a first-version field.
+    let call = vfs.and_then(|vfs| unsafe { vfs.as_ref() }.xSleep.map(|x_sleep| (vfs, x_sleep)));
+    match call {
+        // SAFETY: the VFS's own method on itself, with microseconds as `xSleep` takes them.
+        Some((vfs, x_sleep)) => drop(unsafe { x_sleep(vfs.as_ptr(), ms.saturating_mul(1000)) }),
+        None => sleep(ms),
+    }
 }
 
 /// SQLite's default busy handler's waits (`sqliteDefaultBusyCallback`), in milliseconds: the

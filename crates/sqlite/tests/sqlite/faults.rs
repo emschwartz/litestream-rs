@@ -236,6 +236,27 @@ fn a_sync_error_at_each_step_of_a_cycle_is_retried_and_loses_nothing() {
     }
 }
 
+/// The engine's checkpoint waits sleep through the VFS its connection opened the database with,
+/// as SQLite's own busy handler does (`sqliteDefaultBusyCallback` calls `sqlite3OsSleep` on the
+/// connection's VFS, where `sqlite3_sleep` takes the default one). A cycle's long reader keeps the
+/// waiting PASSIVE ahead of a TRUNCATE short of the WAL's end for its whole second
+/// (docs/decisions/D565.md), and the fault VFS sees that second asked of it. The rig skips it: the
+/// reader ends only when the rig closes it, between calls, so sleeping it out cost every case of
+/// the fault matrices a second of wall time, and the sync matrix over three minutes on macOS.
+#[test]
+fn the_engines_checkpoint_waits_sleep_through_its_connections_vfs() {
+    both(|placement| {
+        let dir = TempDir::new().unwrap();
+        let mut rig = rig::<Sqlite>(&dir, placement);
+        rig.cycle().unwrap();
+        assert!(
+            rig.vfs().slept_micros() >= 1_000_000,
+            "{placement:?}: {} µs asked of the VFS",
+            rig.vfs().slept_micros()
+        );
+    });
+}
+
 /// A failed truncate: the database file's after a checkpoint, the WAL's in a TRUNCATE (after
 /// SQLite has already reset the wal-index, so the file keeps the old generation's header).
 #[test]
