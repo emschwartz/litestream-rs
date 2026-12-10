@@ -293,6 +293,135 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
     assert!(report.reach.get("liveness.judged") > 0);
 }
 
+/// The upload task reads the replica's level-0 file back to judge an upload whose answer it
+/// could not trust (a checksum the store reported wrong). In the final drain that read is
+/// denied, and the task degrades with an 8 s wait that runs into the tail. The judge took a
+/// failed replica read of a level-0 file as maintenance's, so it dropped that wait and counted
+/// the tail's first commit from the commit: "milliseconds from a commit to the replica: 6282 is
+/// over the limit 5448" (fresh seed 0x456fad57af322013, shrunk; docs/decisions/D580.md).
+#[test]
+fn a_tail_commit_waits_out_a_wait_announced_after_a_failed_read_back() {
+    use lsr_core::{Denied, SourceError, SourceOp, StoreError};
+    use lsr_sim::generate::WalOp;
+    use std::time::Duration;
+    let page = lsr_ltx::PageNo::new(2, lsr_ltx::PageSize::new(4096).expect("a page size"))
+        .expect("a page number");
+    let ops = [
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 3,
+            shape: FaultShape::SizeMismatch,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Read,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Throttled {
+                op: StoreOp::Read,
+                retry_after: Some(Duration::from_millis(2000)),
+            }),
+        },
+        Op::EnvFault(EnvFault::Source(
+            SourceOp::Committed,
+            SourceError::Io(std::io::ErrorKind::InvalidData),
+        )),
+        Op::EnvFault(EnvFault::Source(
+            SourceOp::ReadPage,
+            SourceError::Short { pgno: page },
+        )),
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 7,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::ChecksumMismatch,
+        },
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 1,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Read,
+            ahead: 1,
+            shape: FaultShape::Error(StoreError::Denied {
+                op: StoreOp::Read,
+                why: Denied::Credentials,
+            }),
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Denied {
+                op: StoreOp::Upload,
+                why: Denied::Permission,
+            }),
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::List,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::List,
+                kind: std::io::ErrorKind::QuotaExceeded,
+            }),
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::List,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Denied {
+                op: StoreOp::List,
+                why: Denied::BucketMissing,
+            }),
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Read,
+            ahead: 1,
+            shape: FaultShape::Error(StoreError::Denied {
+                op: StoreOp::Read,
+                why: Denied::Permission,
+            }),
+        },
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 1,
+            shape: FaultShape::CorruptPublish,
+        },
+        Op::EnvFault(EnvFault::WipeStaging),
+    ];
+    let opts = Opts {
+        drawn: true,
+        overlap: true,
+        error_domain: true,
+        remote_s3: true,
+        after_restart: lsr_sim::AfterRestart::Busy,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        slice_bytes: NonZeroU64::new(1024),
+        remote_parts: lsr_sim::remote::Parts::new(256, 2),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![3395], 13580, 20805, Some(8352), 4643)
+                .expect("a ladder"),
+        ),
+        restore_polls: 1,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x456f_ad57_af32_2013), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("tail.first_commit_waits_announced"), 1);
+    assert!(report.reach.get("liveness.judged") > 0);
+}
+
 /// The last boot runs the identity check (staging wiped with the process, the WAL emptied
 /// since) and reads the replica 256 bytes a tick, so the check takes about 200 ticks. Each
 /// reads on; the check then refuses, the operator trusts the local database, and the engine

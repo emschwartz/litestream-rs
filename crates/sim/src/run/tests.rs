@@ -394,7 +394,12 @@ fn a_failed_request_is_its_tasks_by_key() {
             );
         }
     }
-    assert_eq!(task_of_failure(Target::Remote, StoreOp::Read, l0), None);
+    // The upload task reads its own level-0 upload back from the replica (D580).
+    assert_eq!(
+        task_of_failure(Target::Remote, StoreOp::Read, l0),
+        Some(Task::Upload)
+    );
+    assert_eq!(task_of_failure(Target::Remote, StoreOp::Read, l1), None);
 }
 
 /// The key a drain's excuse for a damaged newest file rests on (`torn_tip`): the level-0 file a
