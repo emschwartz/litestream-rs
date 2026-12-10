@@ -1,6 +1,6 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -3455,6 +3455,12 @@
              inventory,
          )) => (state, Some(from), empty, inventory),

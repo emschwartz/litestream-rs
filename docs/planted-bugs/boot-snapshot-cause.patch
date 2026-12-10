@@ -1,6 +1,6 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -2934,7 +2934,7 @@
      // it: every cause a boot finds clears the table of page checksums
      // (`snapshot_clears`), which a requested snapshot alone would trust.

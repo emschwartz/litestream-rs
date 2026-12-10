@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index 5db24739c..67e8ec93d 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -2792,7 +2792,7 @@ async fn remove_scratch<L: Role, R: Role>(
              why: Denied::Permission,
              ..

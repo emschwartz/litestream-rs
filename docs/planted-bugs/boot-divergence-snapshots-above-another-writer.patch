@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index 24fc0c13d..fc4d46061 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -3788,7 +3788,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
      // the replica's object is another writer's, they go, and recovery
      // snapshots above what the replica holds.

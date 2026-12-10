@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index 143825550..439b0d971 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -2931,7 +2931,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
      .await?;
      let (lost, refused) = match bad {
