@@ -5,4 +5,4 @@ fix = "claude/sim-lived-time"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["ladder::a_compressed_ladder_lives_its_retention_in_seven_minutes"]
-unaided_miss = "Only the reach marks, which the fixed seeds and the soak require, notice an engine on Go defaults under a drawn ladder; the swarm passes it."
+unaided = 160
