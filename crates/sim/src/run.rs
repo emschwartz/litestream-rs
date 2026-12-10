@@ -1720,15 +1720,7 @@ impl Runner {
         {
             self.charge_corrupt_retry(began);
         }
-        // A maintenance job ended: the next attempt's reads start from nothing.
-        if matches!(
-            event,
-            Event::Maintained { .. }
-                | Event::Degraded {
-                    task: Task::Maintenance,
-                    ..
-                }
-        ) {
+        if ends_attempt(event) {
             self.attempt_reads = crate::store::Reads::default();
         }
         self.note_wait(event);
@@ -4557,6 +4549,28 @@ fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
         .unix_millis()
         .saturating_add(i64::try_from(slack.saturating_mul(2)).unwrap_or(i64::MAX));
     now.unix_millis() > rejoins
+}
+
+/// Whether `event` ends a maintenance job, so the next attempt's reads start from nothing: a
+/// pass that maintained, or one that failed before or during its job, degraded or retried. A
+/// failed slice aborts its merge
+/// and the retry starts over (`docs/decisions/D259.md`), so the reads of a merge that failed on
+/// a throttle are no part of the next attempt (`docs/decisions/D570.md`).
+fn ends_attempt(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Maintained { .. }
+            | Event::Degraded {
+                task: Task::Maintenance,
+                ..
+            }
+            | Event::Retrying {
+                waits: lsr_core::Waits::Level
+                    | lsr_core::Waits::Task(Task::Maintenance)
+                    | lsr_core::Waits::AtOnce(Task::Maintenance),
+                ..
+            }
+    )
 }
 
 /// Every retry wait is capped: a persistent fault's at [`MAX_BACKOFF`], a
