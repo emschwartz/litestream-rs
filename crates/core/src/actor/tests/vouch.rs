@@ -1421,3 +1421,28 @@ fn a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_los
     assert!(puts.contains(&FileKey::staged(tx(7))), "{seen:?}");
     assert_eq!(super::restored(&rig), 4);
 }
+
+/// What the gate calls its own is the newer of the newest staged id and the takeover record's,
+/// whichever the boot began with: the boot's reach keeps the id in doubt as the engine's own only
+/// when this holds it (`ReplicaReach::booted`).
+#[test]
+fn the_gate_holds_the_newer_of_staging_and_the_takeover_record() {
+    let record = Some(TakeoverRecord::through(tx(6)));
+    let cases = [
+        (Takeover::Off, None, None),
+        (Takeover::Off, Some(4), Some(4)),
+        (Takeover::Vouch(None), None, None),
+        (Takeover::Vouch(None), Some(4), Some(4)),
+        (Takeover::Vouch(record), None, Some(6)),
+        (Takeover::Vouch(record), Some(4), Some(6)),
+        (Takeover::Vouch(record), Some(9), Some(9)),
+    ];
+    for (takeover, local, want) in cases {
+        let gate = BootGate {
+            takeover,
+            local: local.map(tx),
+            listed: None,
+        };
+        assert_eq!(gate.held(), want.map(tx), "{gate:?}");
+    }
+}
