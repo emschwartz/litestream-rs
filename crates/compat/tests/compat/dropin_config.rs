@@ -7,7 +7,8 @@
 //! The generator writes the keys litestream-rs implements, each value in the spellings
 //! yaml.v2 reads differently from YAML 1.2 or from a human: durations bare, fractional,
 //! negative, compound and malformed; YAML 1.1 booleans (`yes`, `on`, `y`); octal, hex,
-//! underscored and signed integers; byte sizes in SI and IEC units; strings plain, quoted
+//! underscored and signed integers; byte sizes in SI and IEC units; CA file paths, as keys and
+//! in the URL's query (the path each side expands is compared too); strings plain, quoted
 //! and looking like other types; `~` and empty values; values through `$VAR` and `${VAR}`,
 //! set and unset; anchors, aliases and merge keys; flow style; duplicate keys; and a
 //! misspelled key now and then. A misspelled key is the one known departure: Go ignores
@@ -19,10 +20,24 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lsr_compat::{
-    Differential, Dump, DumpEnv, Parsed, go_dump, go_dump_binary, go_parse, rust_dump, rust_parse,
+    Differential, Dump, DumpDb, DumpEnv, Parsed, go_dump, go_dump_binary, go_parse, rust_dump,
+    rust_parse,
 };
 use lsr_core::needs::{Resource, must};
 use proptest::prelude::*;
+
+/// A self-signed CA certificate (P-256, valid to 2126), the contents of every CA file drawn.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBYjCCAQigAwIBAgIUfEvwUWEZRGpqqIZgIvKuosiQqHwwCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLbHNyIHRlc3QgY2EwIBcNMjYxMjEwMDEyMzAwWhgPMjEyNjEx
+MTYwMTIzMDBaMBYxFDASBgNVBAMMC2xzciB0ZXN0IGNhMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEo1fCBExHHjEnpVKOrHod9Alev8aW0Qou08smQlJGat3q5HDw
+F7VYwA8hGrgdKs5zxz9tM+TJEdC+vnFXX/NAYqMyMDAwHQYDVR0OBBYEFMeavid4
+zDw2D/kqkl/LADwYWLgAMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAw
+RQIgQkWbXgCSmG0LEqu+H3HlgXDfXdfZ9wL+2B9hUxoxz7sCIQCZTY+qjLSZ8K2L
+1xHUeg7wuIrZGH5eq0nm2171Bw090w==
+-----END CERTIFICATE-----
+";
 
 /// Each kind's spellings: ones Go accepts for that type (drawn most of the time, so most
 /// files parse and their values are compared), then odd ones (types yaml.v2 reads
@@ -82,6 +97,28 @@ const REGIONS: (&[&str], &[&str]) = (
     &["us-east-1", "auto", "fr_par", "eu.west", "us-west-2"],
     &["a b", "''", "~", "yes", "\"tab\\there\""],
 );
+/// CA files: paths to a PEM file `answers` writes, absolute (`@BASE@` is the case's directory)
+/// and relative to the current directory, which is not the config file's; a file that does not
+/// exist, which Go reads only when the replica starts (D545). A `~/` path is not drawn: the Go
+/// build takes the home directory from the password database, not from `HOME`, so it would name
+/// a file outside the case's directory.
+const CA_FILES: (&[&str], &[&str]) = (
+    &[
+        "ca.pem",
+        "certs/ca.pem",
+        "./certs/../ca.pem",
+        "@BASE@/run/certs/ca.pem",
+    ],
+    &["absent.pem", "\"\"", "~"],
+);
+/// Queries on a replica's `url`: Go's two spellings of the CA file, both at once (`caFile`
+/// wins), and a file that does not exist.
+const URL_QUERIES: &[&str] = &[
+    "?ca-file=ca.pem",
+    "?caFile=certs/ca.pem",
+    "?ca-file=ca.pem&caFile=certs/ca.pem",
+    "?ca-file=absent.pem",
+];
 const STRINGS: (&[&str], &[&str]) = (
     &[
         "plain",
@@ -113,6 +150,7 @@ enum Kind {
     Str,
     Region,
     Endpoint,
+    CaFile,
 }
 
 fn spelling(kind: Kind) -> impl Strategy<Value = Spelling> {
@@ -124,6 +162,7 @@ fn spelling(kind: Kind) -> impl Strategy<Value = Spelling> {
         Kind::Str => STRINGS,
         Kind::Region => REGIONS,
         Kind::Endpoint => ENDPOINTS,
+        Kind::CaFile => CA_FILES,
     };
     let (valid, odd) = pool;
     prop_oneof![
@@ -148,6 +187,7 @@ const GLOBAL_KEYS: &[(&str, Kind)] = &[
     ("concurrency", Kind::Int),
     ("access-key-id", Kind::Str),
     ("secret-access-key", Kind::Str),
+    ("ca-file", Kind::CaFile),
 ];
 
 const DB_KEYS: &[(&str, Kind)] = &[
@@ -168,6 +208,7 @@ const REPLICA_KEYS: &[(&str, Kind)] = &[
     ("force-path-style", Kind::Bool),
     ("part-size", Kind::Size),
     ("concurrency", Kind::Int),
+    ("ca-file", Kind::CaFile),
 ];
 
 /// Snapshot settings core accepts (interval above the top level, retention at least the
@@ -248,6 +289,8 @@ struct Db {
     replica: ReplicaShape,
     replica_entries: Entries,
     flow: bool,
+    /// A query on the replica's `url`, when it has one.
+    query: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -280,14 +323,18 @@ fn db() -> impl Strategy<Value = Db> {
         ],
         entries(REPLICA_KEYS, 4),
         prop::bool::weighted(0.1),
+        prop::option::weighted(0.15, proptest::sample::select(URL_QUERIES)),
     )
-        .prop_map(|(entries, snapshot, replica, replica_entries, flow)| Db {
-            entries,
-            snapshot,
-            replica,
-            replica_entries,
-            flow,
-        })
+        .prop_map(
+            |(entries, snapshot, replica, replica_entries, flow, query)| Db {
+                entries,
+                snapshot,
+                replica,
+                replica_entries,
+                flow,
+                query,
+            },
+        )
 }
 
 fn case() -> impl Strategy<Value = Case> {
@@ -458,7 +505,8 @@ fn render_db(w: &mut Writer, db: &Db, index: usize, base: &Path, anchored: bool)
     };
     match db.replica {
         ReplicaShape::Url | ReplicaShape::List => {
-            writeln!(w.text, "url: s3://bucket{index}/prefix").unwrap();
+            let query = db.query.unwrap_or_default();
+            writeln!(w.text, "url: s3://bucket{index}/prefix{query}").unwrap();
         }
         ReplicaShape::TypeAndBucket => {
             writeln!(
@@ -492,13 +540,25 @@ fn render_db(w: &mut Writer, db: &Db, index: usize, base: &Path, anchored: bool)
 fn answers(go: &Path, case: &Case) -> (Parsed, Parsed, Dump, Dump, String) {
     let base = tempfile::tempdir().unwrap();
     let base = base.path().canonicalize().unwrap();
-    let w = render(case, &base);
+    let mut w = render(case, &base);
+    let at = base.display().to_string();
+    w.text = w.text.replace("@BASE@", &at);
+    for value in w.vars.values_mut() {
+        *value = value.replace("@BASE@", &at);
+    }
     let config = base.join("litestream.yml");
+    // The current directory is not the config file's, so a relative CA file resolved against
+    // the wrong one names a file that is not there.
+    let run = base.join("run");
+    std::fs::create_dir_all(run.join("certs")).unwrap();
+    for ca_file in ["ca.pem", "certs/ca.pem"] {
+        std::fs::write(run.join(ca_file), CA_PEM).unwrap();
+    }
     std::fs::write(&config, &w.text).unwrap();
     let env = DumpEnv {
         vars: w.vars.clone(),
         home: base.join("home"),
-        cwd: base.clone(),
+        cwd: run,
         credentials: false,
     };
     let go_parsed = go_parse(go, &config, &env).unwrap();
@@ -603,6 +663,13 @@ const DEPARTURES: &[(&str, &str)] = &[
     ("is already replicated by", "D46"),
     // One of the two config keys (D42).
     ("must be given together", "D42"),
+    // The CA file that does not exist, refused at load; Go fails the replica when it starts
+    // (D545). Only that file: a drawn file that is there, resolved against the wrong
+    // directory, is not excused.
+    (
+        "/absent.pem: cannot read the CA file: entity not found",
+        "D545",
+    ),
 ];
 
 /// How often each departure excused a case, by its index in [`DEPARTURES`].
@@ -619,6 +686,9 @@ fn departure(text: &str) -> Option<&'static str> {
     }
     Some(decision)
 }
+
+/// Cases where both sides built a replica with a CA file and named the same one.
+static CA_FILES_COMPARED: AtomicUsize = AtomicUsize::new(0);
 
 /// How the cases were judged: values compared, both refused, a recorded departure, an
 /// unknown key, a refusal at one stage matched at the other.
@@ -675,6 +745,22 @@ fn compare(go: &Path, case: &Case) -> Result<(), TestCaseError> {
                 "one side builds, the other refuses\n{}",
                 show()
             );
+            if let (Dump::Runs(go), Dump::Runs(rust)) = (&go_built, &rust_built) {
+                let ca_files = |dbs: &[DumpDb]| {
+                    dbs.iter()
+                        .map(|db| db.replica.ca_file.clone())
+                        .collect::<Vec<_>>()
+                };
+                prop_assert_eq!(
+                    ca_files(go),
+                    ca_files(rust),
+                    "the replicas trust different CA files\n{}",
+                    show()
+                );
+                if ca_files(rust).iter().any(|path| !path.is_empty()) {
+                    CA_FILES_COMPARED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         (Parsed::Refused(_), Parsed::Refused(_)) => count(BOTH_REFUSED),
         // A refusal at load where the other side refuses at build is the same outcome.
@@ -721,6 +807,9 @@ fn go_and_rust_parse_the_same_config() {
     for ((needle, _), excused) in DEPARTURES.iter().zip(&EXCUSED) {
         println!("  {needle}: {}", excused.load(Ordering::Relaxed));
     }
+    let ca_files = CA_FILES_COMPARED.load(Ordering::Relaxed);
+    println!("  replicas with a CA file compared: {ca_files}");
+    assert!(ca_files > 0, "no case compared a CA file");
     // A run that mostly exits early has compared nothing: the generator, not Go, decided it.
     assert!(
         compared * 2 >= compared + both + departed + unknown + staged,

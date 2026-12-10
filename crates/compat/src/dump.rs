@@ -51,6 +51,9 @@ pub struct DumpReplica {
     /// What an S3 replica would sign with, when asked for.
     #[serde(default)]
     pub credentials: Option<DumpCredentials>,
+    /// The CA file an S3 replica trusts besides the system's roots, expanded; empty for none.
+    #[serde(default)]
+    pub ca_file: String,
 }
 
 /// The credentials a replica would sign with, or a refusal.
@@ -101,6 +104,7 @@ impl DumpReplica {
             && self.kind == other.kind
             && self.path == other.path
             && self.bucket == other.bucket
+            && self.ca_file == other.ca_file
     }
 }
 
@@ -220,6 +224,8 @@ pub struct DumpReplicaConfig {
     pub force_path_style: Option<bool>,
     pub part_size: Option<i64>,
     pub concurrency: Option<i64>,
+    #[serde(default)]
+    pub ca_file: String,
 }
 
 /// What the parse of a config gives each side: the parsed config or a refusal.
@@ -373,6 +379,7 @@ fn dump_replica_config(replica: &ReplicaConfig) -> DumpReplicaConfig {
         force_path_style: s3.force_path_style(),
         part_size: s3.part_size().and_then(|n| i64::try_from(n).ok()),
         concurrency: s3.concurrency().and_then(|n| i64::try_from(n).ok()),
+        ca_file: text(s3.ca_file()),
     }
 }
 
@@ -472,6 +479,7 @@ pub fn rust_dump(config: &Path, env: &DumpEnv) -> Dump {
                         path: path.display().to_string(),
                         bucket: String::new(),
                         credentials: None,
+                        ca_file: String::new(),
                     },
                     ReplicaPlan::S3 {
                         config,
@@ -483,6 +491,10 @@ pub fn rust_dump(config: &Path, env: &DumpEnv) -> Dump {
                         credentials: env
                             .credentials
                             .then(|| resolve(credentials, config.region().as_str(), env)),
+                        ca_file: config
+                            .ca_file()
+                            .map(|ca| ca.path().display().to_string())
+                            .unwrap_or_default(),
                     },
                 },
             })
