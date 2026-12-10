@@ -4914,8 +4914,9 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
 /// any other key (a compaction's or a snapshot's output, a scratch snapshot) and a call with no
 /// key are another task's, which no commit waits on (`docs/decisions/D461.md`). A replica read
 /// of a level-0 key is the upload task's: it reads its own upload back when the answer could not
-/// be trusted (`lsr_core`'s tail verdict), and a compaction that reads the same file as an input
-/// fails as maintenance, announcing no wait of the upload task (`docs/decisions/D580.md`).
+/// be trusted (`lsr_core`'s tail verdict), and a boot on a local course, which fails as the
+/// upload task, reads the replica's level-0 files; a compaction that reads one as an input fails
+/// as maintenance, announcing no wait of the upload task (`docs/decisions/D580.md`).
 fn task_of_failure(
     store: crate::generate::Target,
     op: lsr_core::StoreOp,
