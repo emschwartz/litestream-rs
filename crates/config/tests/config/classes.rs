@@ -156,12 +156,6 @@ const OUT_OF_SCOPE: &[(Place, &str, &str, &str)] = &[
         "age:\n        identities: [k]",
     ),
     (in_db, "dbs[0].watch", "watch: false", "watch: true"),
-    (
-        in_replica,
-        "dbs[0].replica.ca-file",
-        "ca-file:",
-        "ca-file: /etc/ssl/private-ca.pem",
-    ),
 ];
 
 #[test]
@@ -176,42 +170,6 @@ fn every_out_of_scope_feature_is_accepted_off_and_refused_on() {
             matches!(problem_at(&problems, path), ProblemKind::NotInV1 { .. }),
             "{path}: {problems:#?}"
         );
-    }
-}
-
-/// Go's `ca-file` is not built (#595): the refusal, at the top level or on a replica, names
-/// the key and the ways to trust a private CA that work today.
-#[test]
-fn a_ca_file_is_refused_with_the_ways_to_trust_a_private_ca() {
-    for (text, path) in [
-        (
-            "ca-file: /ca.pem
-dbs:
-  - path: /db
-    replica:
-      url: s3://b/p
-",
-            "ca-file",
-        ),
-        (
-            "dbs:
-  - path: /db
-    replica:
-      url: s3://b/p
-      ca-file: /ca.pem
-",
-            "dbs[0].replica.ca-file",
-        ),
-    ] {
-        let problems = refused(text);
-        let problem = problems
-            .iter()
-            .find(|p| p.path.to_string() == path)
-            .unwrap_or_else(|| panic!("{path}: {problems:#?}"));
-        let shown = problem.to_string();
-        for words in [path, "SSL_CERT_FILE", "SSL_CERT_DIR", "certificate store"] {
-            assert!(shown.contains(words), "{words} in {shown}");
-        }
     }
 }
 

@@ -50,7 +50,6 @@ go-ltx-encode = "Go-only: the `ltx encode-db` debugging command (a database file
 go-encoder = "Go-only: the encoder's runtime state machine. Rust's Encoder takes the header in Encoder::new and finish(self) consumes it (crates/ltx/src/encoder.rs), so a page before the header or a call after close does not compile."
 event-sink = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and a database's series exist exactly while it is in the daemon (the lsr-sidecar metrics module doc lists every Go series and why)."
 go-ltx-pos = "Go-only: ltx.Pos (a TXID and a post-apply checksum) and its text form, used by Go's status output and its v0.3-era position files. Rust keeps positions as typed values (lsr-core position) with no text form."
-ca-file = "Go's `ca-file` key and `caFile` (`ca-file`) URL parameter, a CA file for the S3 replica's TLS, are not built until someone asks for them (#595). Both are refused at load, naming the ways to trust a private CA today (lsr-config::config::classes::a_ca_file_is_refused_with_the_ways_to_trust_a_private_ca, lsr-config::config::map::s3_refusals)."
 go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, used by Go's JSON and CLI. Rust never reads a checksum from text; the binary forms are covered by lsr-ltx header and trailer tests."
 go-cache = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs."
 go-warn-once = "Go-only: a log warning Go repeats at most once per process when compaction or position calculation passes a gap that a snapshot covers. The Rust library has no logger; it reports through EventSink events (docs/PLAN.md section 3), and verify reports a hole behind the newest snapshot as older history, not a finding (lsr-core::verify::tests::a_hole_behind_the_newest_snapshot_is_older_history_and_the_newest_staged_file_is_fine)."
@@ -403,7 +402,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestStripSQLitePrefix" = { counterpart = "lsr-config::expand::tests::go_strip_sqlite_prefix_table" }
 "TestX509FallbackRoots" = { counterpart = "lsr-store-s3::trust::tests::variables_naming_nothing_fall_back_to_mozilla_roots_and_refuse_the_private_ca" }
 "TestConfig_SnapshotRetentionCompactionWarnings" = { missing = "a snapshot retention shorter than a compaction level's interval is warned about or refused at load, as Go now warns (upstream #1664)" }
-"TestNewS3ReplicaFromConfig_CAFile" = { reason = "@ca-file" }
+"TestNewS3ReplicaFromConfig_CAFile" = { counterpart = "lsr-config::config::map::a_ca_file_comes_from_the_replica_the_top_level_or_the_url" }
 
 ["litestream/cmd/litestream/register_test.go"]
 "TestRegisterCommand_Run" = { reason = "@control-socket-cli" }
@@ -1349,22 +1348,22 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestTransportRetryer_RetriesProviderThrottleResponses" = { counterpart = ["lsr-store-s3::store-s3::faults::cases::status_408_is_transient", "lsr-store-s3::classify::tests::classify_success_retry_and_throttle"] }
 "TestTransportRetryer_SurvivesSustainedFailures" = { counterpart = ["lsr-core::retry::tests::bounds_double_then_stop_at_the_cap", "lsr-core::actor::tests::retry_backs_off_per_task"] }
 "TestTransportRetryer_Throttling" = { counterpart = "lsr-store-s3::store-s3::faults::cases::throttle_then_success" }
-"TestNewReplicaClientFromURL_CAFile" = { reason = "@ca-file" }
+"TestNewReplicaClientFromURL_CAFile" = { counterpart = "lsr-config::config::map::a_ca_file_comes_from_the_replica_the_top_level_or_the_url" }
 "TestReplicaClient_BareBucketRootPrefix" = { missing = "a bare bucket's listing, reads and writes follow the layout it holds (#592, upstream #1655)" }
 "TestReplicaClient_BareBucketRootPrefix/AmbiguousLayoutsReturnError" = { missing = "a bare bucket holding both `0000/` and `/0000/` keys is refused (#592, upstream #1655)" }
 "TestReplicaClient_BareBucketRootPrefix/ChangedPathScopesDeleteAll" = { reason = "Go-only: a replica client whose bucket or path changes after first use. A Rust store's prefix is fixed when the store is built (lsr-store-s3 Prefix)." }
 "TestReplicaClient_BareBucketRootPrefix/LTXFilesIgnoresNestedSubdirectoryLTX" = { missing = "a bare bucket's listing ignores LTX files nested under another folder (#592, upstream #1655)" }
 "TestReplicaClient_BareBucketRootPrefix/SlashOnlyListPermission" = { missing = "a bare bucket whose policy allows listing only under `/` still opens on its `/0000/` layout (#592, upstream #1655)" }
-"TestReplicaClient_TLSConfigAndCAFile" = { reason = "@ca-file" }
-"TestReplicaClient_TLSConfigAndCAFile/AcceptedWithCAFile" = { reason = "@ca-file" }
-"TestReplicaClient_TLSConfigAndCAFile/AcceptedWithTLSConfig" = { reason = "@ca-file" }
-"TestReplicaClient_TLSConfigAndCAFile/CAFileMergedWithTLSConfigWithoutMutatingCallerPool" = { reason = "@ca-file" }
-"TestReplicaClient_TLSConfigAndCAFile/EmptyCAFileReturnsError" = { reason = "@ca-file" }
-"TestReplicaClient_TLSConfigAndCAFile/InvalidPEMCAFileReturnsError" = { reason = "@ca-file" }
-"TestReplicaClient_TLSConfigAndCAFile/MissingCAFileReturnsError" = { reason = "@ca-file" }
-"TestReplicaClient_TLSConfigAndCAFile/RejectedWithoutCAOrTLSConfig" = { reason = "@ca-file" }
-"TestReplicaClient_TLSConfigAndCAFile/SkipVerifyOverlaysClonedTLSConfigWithoutMutation" = { reason = "@ca-file" }
-"TestReplicaClient_TLSConfigDoesNotLeakToSTS" = { reason = "@ca-file" }
+"TestReplicaClient_TLSConfigAndCAFile" = { counterpart = "lsr-store-s3::trust::tests::the_clients_built_for_a_configuration_trust_its_ca_file" }
+"TestReplicaClient_TLSConfigAndCAFile/AcceptedWithCAFile" = { counterpart = "lsr-store-s3::trust::tests::the_clients_built_for_a_configuration_trust_its_ca_file" }
+"TestReplicaClient_TLSConfigAndCAFile/AcceptedWithTLSConfig" = { reason = "Go-only: the library's TLSConfig field. A Rust application that wants its own TLS settings passes its own reqwest::Client (ReqwestTransport::with_client), which keeps its own roots." }
+"TestReplicaClient_TLSConfigAndCAFile/CAFileMergedWithTLSConfigWithoutMutatingCallerPool" = { reason = "Go-only: merging a CA file into the library's TLSConfig pool. A Rust application's own reqwest::Client keeps its own roots and no CA file is added to it (ReqwestTransport::with_client, docs/decisions/D545.md)." }
+"TestReplicaClient_TLSConfigAndCAFile/EmptyCAFileReturnsError" = { counterpart = ["lsr-store-s3::ca::tests::a_file_with_no_certificate_is_refused", "lsr-config::config::map::a_ca_file_that_cannot_be_used_refuses_the_replica"] }
+"TestReplicaClient_TLSConfigAndCAFile/InvalidPEMCAFileReturnsError" = { counterpart = ["lsr-store-s3::ca::tests::a_file_with_no_certificate_is_refused", "lsr-config::config::map::a_ca_file_that_cannot_be_used_refuses_the_replica"] }
+"TestReplicaClient_TLSConfigAndCAFile/MissingCAFileReturnsError" = { counterpart = ["lsr-store-s3::ca::tests::a_missing_file_is_unreadable", "lsr-config::config::map::a_ca_file_that_cannot_be_used_refuses_the_replica"] }
+"TestReplicaClient_TLSConfigAndCAFile/RejectedWithoutCAOrTLSConfig" = { counterpart = "lsr-store-s3::trust::tests::the_clients_built_for_a_configuration_trust_its_ca_file" }
+"TestReplicaClient_TLSConfigAndCAFile/SkipVerifyOverlaysClonedTLSConfigWithoutMutation" = { reason = "A skip-TLS-verify option is a Go store option v1 does not offer: lsr-store-s3 always verifies TLS through rustls (crates/store-s3/src/transport.rs)." }
+"TestReplicaClient_TLSConfigDoesNotLeakToSTS" = { counterpart = "lsr-store-s3::trust::tests::the_clients_built_for_a_configuration_trust_its_ca_file" }
 
 ["litestream/server_internal_test.go"]
 "TestServer_HandleSync_QueuedCancellation" = { reason = "@control-socket-server" }

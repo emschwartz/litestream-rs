@@ -12,8 +12,8 @@
 //! URL (Go ignores it, which would quietly use other credentials).
 //!
 //! **Query.** `endpoint`, `region`, `forcePathStyle` (and `force-path-style`),
-//! `partSize` (`part-size`) and `concurrency` are honoured; `skipVerify=true`,
-//! a `storageClass` and a `caFile` (`ca-file`) are refused; the signing and MD5 keys are accepted with a
+//! `partSize` (`part-size`), `caFile` (`ca-file`) and `concurrency` are honoured;
+//! `skipVerify=true` and a `storageClass` are refused; the signing and MD5 keys are accepted with a
 //! note, since they change nothing in litestream-rs. `concurrency` is Go's multipart-parts
 //! setting: the parts of one upload in flight. Zero leaves the default (5,
 //! R2 2). Reads, listings and creation-time HEADs have fixed limits and no key. A key Go does not read is refused.
@@ -22,16 +22,22 @@
 //! flags) win over the URL's parts and query. Path style follows Go: on when an
 //! endpoint is given, unless set; otherwise as the provider needs.
 //!
-//! No problem holds the URL, its userinfo or a query value.
+//! **CA file.** Go's `ca-file` (v0.5.19 and later): the key's value, else the query's (`caFile`
+//! over `ca-file`, as Go reads them), with `~` expanded as Go's `expand` does. The file is read
+//! here, so a missing or unusable one refuses the configuration at load; Go refuses it when the
+//! replica starts (`docs/decisions/D545.md`).
+//!
+//! No problem holds the URL, its userinfo or a query value, but a CA file's path, which names
+//! the file that cannot be used.
 
 use std::num::NonZeroUsize;
 
-use lsr_store_s3::{BucketName, Endpoint, PartSize, Prefix, Region, S3Config, UrlStyle};
+use lsr_store_s3::{BucketName, CaFile, Endpoint, PartSize, Prefix, Region, S3Config, UrlStyle};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
 use super::ReplicaProblem;
-use crate::expand::clean;
+use crate::expand::{Env, clean, expand_path};
 
 /// What an `s3://` URL says, before anything overrides it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +50,10 @@ pub struct S3Url {
     path_style_set: bool,
     part_size: Option<u64>,
     concurrency: Option<u64>,
+    /// `caFile`, the first one given: Go reads it before `ca-file`.
+    ca_file_camel: Option<String>,
+    /// `ca-file`, the first one given.
+    ca_file: Option<String>,
     notes: Vec<&'static str>,
 }
 
@@ -111,17 +121,33 @@ pub struct S3Overrides<'a> {
     pub part_size: Option<u64>,
     /// `concurrency`: multipart parts in flight (Go's setting); zero is unset.
     pub concurrency: Option<u64>,
+    /// `ca-file`, before `~` is expanded.
+    pub ca_file: Option<&'a str>,
 }
 
-/// The store's configuration from a URL (if any) and the settings that override it.
+/// The store's configuration from a URL (if any) and the settings that override it; `env` gives
+/// the home and current directories a CA file's path is expanded against.
 ///
 /// # Errors
-/// [`ReplicaProblem::BucketRequired`] when neither names a bucket, or
-/// [`ReplicaProblem::S3`] when the store refuses the result.
-pub fn s3_config(url: Option<S3Url>, over: &S3Overrides<'_>) -> Result<S3Config, ReplicaProblem> {
+/// [`ReplicaProblem::BucketRequired`] when neither names a bucket,
+/// [`ReplicaProblem::CaFilePath`] or [`ReplicaProblem::CaFile`] when the CA file cannot be
+/// found or used, or [`ReplicaProblem::S3`] when the store refuses the result.
+pub fn s3_config(
+    url: Option<S3Url>,
+    over: &S3Overrides<'_>,
+    env: &dyn Env,
+) -> Result<S3Config, ReplicaProblem> {
     let url = url.unwrap_or_default();
     let text = |own: Option<&str>, url: Option<String>| {
         own.map(str::to_owned).filter(|s| !s.is_empty()).or(url)
+    };
+    let ca_file = match text(over.ca_file, url.ca_file_camel.or(url.ca_file)) {
+        None => None,
+        Some(given) => {
+            let path = expand_path(&given, env).map_err(ReplicaProblem::CaFilePath)?;
+            let read = CaFile::read(&path);
+            Some(read.map_err(|error| ReplicaProblem::CaFile { path, error })?)
+        }
     };
     let bucket = text(over.bucket, url.bucket).ok_or(ReplicaProblem::BucketRequired)?;
     let path = text(over.path, url.path).unwrap_or_default();
@@ -146,8 +172,12 @@ pub fn s3_config(url: Option<S3Url>, over: &S3Overrides<'_>) -> Result<S3Config,
         .or(url.concurrency)
         .and_then(|n| usize::try_from(n).ok())
         .and_then(NonZeroUsize::new);
-    Ok(match concurrency {
+    let config = match concurrency {
         Some(n) => config.with_concurrency(n),
+        None => config,
+    };
+    Ok(match ca_file {
+        Some(ca_file) => config.with_ca_file(ca_file),
         None => config,
     })
 }
@@ -228,10 +258,11 @@ fn read_query(
         "storageClass" | "storage-class" if !value.is_empty() => {
             return Err(not_in_litestream_rs("an S3 storage class"));
         }
-        "caFile" | "ca-file" if !value.is_empty() => {
-            return Err(not_in_litestream_rs(
-                "add the CA to the system's certificate store instead; on Linux, SSL_CERT_FILE or SSL_CERT_DIR, when set, is read in place of that store",
-            ));
+        "caFile" if !value.is_empty() => {
+            out.ca_file_camel.get_or_insert_with(|| value.to_owned());
+        }
+        "ca-file" if !value.is_empty() => {
+            out.ca_file.get_or_insert_with(|| value.to_owned());
         }
         "partSize" | "part-size" => match value.parse::<u64>() {
             Ok(bytes) if bytes > 0 => out.part_size = Some(bytes),

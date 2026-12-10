@@ -730,7 +730,7 @@ fn s3_replica(
     };
     let bad = |reason| UsageError::BadReplicaUrl { reason };
     let parsed = S3Url::parse(url).map_err(bad)?;
-    let config = s3_config(Some(parsed), &over).map_err(bad)?;
+    let config = s3_config(Some(parsed), &over, &lsr_config::ProcessEnv).map_err(bad)?;
     Ok(Replica::S3(Box::new(config)))
 }
 

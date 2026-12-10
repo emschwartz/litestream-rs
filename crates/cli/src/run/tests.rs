@@ -26,6 +26,7 @@ fn config() -> S3Config {
     lsr_config::s3_config(
         Some(lsr_config::S3Url::parse(url).unwrap()),
         &lsr_config::S3Overrides::default(),
+        &lsr_config::ProcessEnv,
     )
     .unwrap()
 }
@@ -260,6 +261,7 @@ fn a_replica_under_0000_on_a_server_that_drops_the_slash_restores() {
     let bare = lsr_config::s3_config(
         Some(lsr_config::S3Url::parse(url).unwrap()),
         &lsr_config::S3Overrides::default(),
+        &lsr_config::ProcessEnv,
     )
     .unwrap();
     let store = remote(S3Store::with_transport(bare, creds(), fake, clock()).unwrap());

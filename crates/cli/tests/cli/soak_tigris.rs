@@ -93,6 +93,7 @@ mod soak {
             let config = lsr_config::s3_config(
                 Some(lsr_config::S3Url::parse(&url).expect("url")),
                 &lsr_config::S3Overrides::default(),
+                &lsr_config::ProcessEnv,
             )
             .expect("config");
             let transport = UreqTransport::new(config.deadline()).expect("a TLS provider");
