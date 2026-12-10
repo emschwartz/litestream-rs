@@ -292,3 +292,64 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
     assert_eq!(report.reach.get("tail.first_commit_waits_announced"), 1);
     assert!(report.reach.get("liveness.judged") > 0);
 }
+
+/// The last boot runs the identity check (staging wiped with the process, the WAL emptied
+/// since) and reads the replica 256 bytes a tick, so the check takes about 200 ticks. Each
+/// reads on; the check then refuses, the operator trusts the local database, and the engine
+/// settles a few ticks later. Counted as settle ticks, the check's reads left the engine no
+/// budget to settle in and failed the run with "ticks to drain: 1 is over the limit 0" (fresh
+/// seed 0x46a53fc5947c216e, shrunk; docs/decisions/D510.md).
+#[test]
+fn an_identity_check_after_the_last_boot_reads_as_slices() {
+    use lsr_sim::Hold;
+    let ops = [
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 86,
+        },
+        Op::Hold {
+            hold: Hold::LyingDisk,
+            ticks: 11,
+        },
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 184,
+        },
+        Op::Hold {
+            hold: Hold::DiskFull,
+            ticks: 145,
+        },
+        Op::Hold {
+            hold: Hold::ReadersHeld,
+            ticks: 173,
+        },
+        Op::Hold {
+            hold: Hold::Hang(StoreOp::Upload),
+            ticks: 58,
+        },
+        Op::Hold {
+            hold: Hold::ReadersHeld,
+            ticks: 21,
+        },
+        Op::EnvFault(EnvFault::WipeStaging),
+    ];
+    let opts = Opts {
+        drawn: true,
+        overlap: true,
+        error_domain: true,
+        remote_s3: true,
+        no_create_only: true,
+        latency_tail: true,
+        after_restart: lsr_sim::AfterRestart::Retry,
+        truncate_pages: NonZeroU32::new(4),
+        slice_bytes: NonZeroU64::new(256),
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x46a5_3fc5_947c_216e), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        report.reach.get("idle.identity_slices") > 0,
+        "{:?}",
+        report.reach
+    );
+}

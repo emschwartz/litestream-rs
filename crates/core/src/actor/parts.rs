@@ -22,6 +22,7 @@ use lsr_wal::CommittedEnd;
 
 use super::ActorConfig;
 use super::clock::EngineClock;
+use super::lag::OwnFrame;
 use super::local::{LocalAt, LocalTry};
 use super::once::FinalSnapshot;
 use super::once_retention::FinalRetention;
@@ -215,10 +216,10 @@ pub(super) struct Kept {
     /// Where the WAL ended when a snapshot owed for a doubt alone was first observed, with
     /// every staged file on the replica: frames up to it are not lag (`actor::lag`).
     pub(super) doubt_baseline: Option<WalMark>,
-    /// Where the WAL ended just after a PASSIVE checkpoint of the engine's own that restarted
-    /// nothing: the one frame past the synced position is the engine's bump frame, no commit
-    /// of the application's, so it is not lag (`actor::lag`).
-    pub(super) own_frame: Option<WalMark>,
+    /// Where the synced position and the WAL ended just after a PASSIVE checkpoint of the
+    /// engine's own that restarted nothing: the frames between are the engine's bump frame, no
+    /// commit of the application's, so they are not lag (`actor::lag`).
+    pub(super) own_frame: Option<OwnFrame>,
     /// Recoveries that found a commit abandoned after the read lock was taken: a report,
     /// kept across rebuilds, since the snapshot that follows names only the generation change.
     pub(super) read_lock_violations: u64,
@@ -299,7 +300,7 @@ impl Kept {
             boot_overdue,
             quiet: _,
             doubt_baseline: _,
-            own_frame: _,
+            own_frame,
             read_lock_violations,
             scratch_sweep_denied,
             staging_short,
@@ -333,7 +334,9 @@ impl Kept {
             // Beliefs about staged files: the rebuilt engine's boot judges them again.
             quiet: QuietFiles::new(),
             doubt_baseline: None,
-            own_frame: None,
+            // A fact about the WAL, not a belief about staged files: it holds while the
+            // rebuilt engine's synced position is where it was noted (`actor::lag`).
+            own_frame: *own_frame,
             read_lock_violations: *read_lock_violations,
             scratch_sweep_denied: *scratch_sweep_denied,
             staging_short: *staging_short,

@@ -14,6 +14,13 @@
 //! Age is measured two ways and the larger is taken: on the clock the engine reads (a forward
 //! step counts as time passing, which the engine cannot tell from a long pause), and on the
 //! simulator's own time with every step taken out (a step back does not make a commit younger).
+//! The clock the engine reads is its own time, not the wall clock: after a step back it holds
+//! and then runs at half the wall's rate until the wall catches up (`lsr_core`'s engine clock),
+//! so it can stand past the bound while the wall clock is still under it. The judge reads it as
+//! the latest it can be ([`TickSeen::engine_at`]: the wall clock, or after a step back the time
+//! held plus half the step). While the slew lasts that is lenient by up to the whole step: half
+//! from the lead it allows, half from dating the clock's start on the wall clock, where the
+//! engine's own dates may stand up to the lead later.
 //!
 //! A trip it accepted stands on the later ticks while its clock's start has not moved later and the
 //! replica still lacks commits: the engine clears a trip when the start moves on, never when the
@@ -29,7 +36,7 @@
 //!   degraded data-path task on that tick);
 //! - refused at boot: a store refusal fired in this life, and this life has not booted.
 //!
-//! Four exemptions, each excused and counted on its own ([`Excused`]), so a generator change that
+//! Five exemptions, each excused and counted on its own ([`Excused`]), so a generator change that
 //! makes any of them common shows.
 //!
 //! **Committed WAL frames the engine never read.** The engine is judged on
@@ -64,12 +71,22 @@
 //! replica holds (the lost frames changed nothing) (`docs/decisions/D366.md`). Only an age trip
 //! dated at that snapshot's header stamp, and only until the engine confirms the snapshot's
 //! transaction on the replica.
+//!
+//! **An earlier life's bump frame met at boot.** A new process cannot tell the frame an earlier
+//! process's own PASSIVE wrote (`bump_seq`) from a commit without staging it, so it dates the
+//! frame from its first look, or from the stamp of the staged file that holds it, and trips when
+//! the frame stays off the replica past the bound. The owner accepted that cost
+//! (`docs/decisions/D462.md`, D483). Only an age trip dated no earlier than the tick that wrote
+//! the oldest such frame no replica file holds yet (a file holding the frame's commit or a later
+//! one holds the frame) and no later than this life's boot, and only while every commit the judge
+//! knows off the replica is younger than the bound: one at or over it is judged as ever.
 
 use std::time::Duration;
 
 use lsr_core::{Task, Trip};
 use lsr_ltx::Timestamp;
 
+use crate::model::CommitId;
 use crate::oracle::Violation;
 
 /// The simulator's view of what is off the replica.
@@ -123,6 +140,16 @@ pub struct FailStopJudge {
     doubt: bool,
     /// Where the engine stands with a snapshot owed for a rewind of the local database.
     rewind: Rewind,
+    /// The newest commit the engine made itself, as last seen.
+    engine_seen: Option<CommitId>,
+    /// This life's bump frames the replica may still lack. A frame leaves once a replica file
+    /// holds it, which bounds the list by the frames an outage keeps off the replica.
+    bumped: Vec<Bump>,
+    /// The bump frames earlier lives wrote that may still be off the replica: the frames a boot
+    /// may meet and cannot place. The engine dates such a trip from the oldest one it meets.
+    earlier_bumps: Vec<Bump>,
+    /// When this life's boot tick ended its reads.
+    booted_at: Option<Timestamp>,
 }
 
 /// A snapshot owed for a rewind of the local database (`LocalRewound`), as far as the judge
@@ -138,6 +165,15 @@ enum Rewind {
     Staged { txid: u64, stamp: Timestamp },
 }
 
+/// A bump frame the engine wrote itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bump {
+    /// When the tick that wrote it began.
+    at: Timestamp,
+    /// The model's commit for it: a replica file that holds it or a later commit holds the frame.
+    commit: CommitId,
+}
+
 /// Ticks an accepted age trip may take to clear once the replica is whole again: the engine
 /// learns of the catch-up at its next upload or sync (P3, clearing, allows the same slack).
 pub const CLEAR_TICKS: u32 = 4;
@@ -151,6 +187,11 @@ pub struct TickSeen {
     pub at: Timestamp,
     /// The same instant with every clock step taken out.
     pub true_at: i64,
+    /// The latest the engine's own time can be at that instant: `at`, or after a clock step
+    /// back, while the engine's time has not rejoined the wall clock, the time it held plus the
+    /// slew's lead. The engine dates its age and its failures on this time, so the judge reads
+    /// both on it; never earlier than `at`.
+    pub engine_at: Timestamp,
     /// A store or staging fault fired in it.
     pub fault_fired: bool,
     /// The engine reported a retry, or a data-path task degraded.
@@ -177,6 +218,8 @@ pub struct Excused {
     pub unplaced_file: u64,
     /// On a snapshot staged for a rewind of the local database, not yet confirmed.
     pub rewind_snapshot: u64,
+    /// On an earlier life's bump frame that this life met at boot.
+    pub earlier_bump: u64,
 }
 
 impl FailStopJudge {
@@ -268,8 +311,66 @@ impl FailStopJudge {
     }
 
     /// A process start: refusals seen before it are the last life's.
-    pub const fn started(&mut self) {
+    pub fn started(&mut self) {
         self.refused = false;
+        self.earlier_bumps.append(&mut self.bumped);
+        self.booted_at = None;
+    }
+
+    /// After a tick that began at `began`: the newest commit the engine made itself (`engine`,
+    /// the model's), and when the reads of the tick that booted this life ended, if it did.
+    pub fn bumps_and_boot(
+        &mut self,
+        engine: Option<CommitId>,
+        began: Timestamp,
+        booted: Option<Timestamp>,
+    ) {
+        if engine != self.engine_seen {
+            self.engine_seen = engine;
+            self.bumped
+                .extend(engine.map(|commit| Bump { at: began, commit }));
+        }
+        self.booted_at = self.booted_at.or(booted);
+    }
+
+    /// Whether a bump frame, of this life or an earlier one, may still be off the replica: the
+    /// runner then reads the replica's newest commit for [`Self::replica_holds`].
+    #[must_use]
+    pub fn awaits_bump(&self) -> bool {
+        !self.bumped.is_empty() || !self.earlier_bumps.is_empty()
+    }
+
+    /// The newest commit a replica file holds (`newest`, the model's): each bump frame whose
+    /// commit it is or precedes is on the replica, and there is nothing to excuse on it.
+    pub fn replica_holds(&mut self, newest: Option<CommitId>) {
+        let off = |bump: &Bump| newest.is_none_or(|newest| newest < bump.commit);
+        self.earlier_bumps.retain(off);
+        self.bumped.retain(off);
+    }
+
+    /// After a power loss, which may take the earlier lives' bump frames out of the WAL: keeps
+    /// only those the newest staged file that survived it holds (`staged`, its commit), so the
+    /// excuse never opens at a frame the new process cannot meet.
+    pub fn power_lost(&mut self, staged: Option<CommitId>) {
+        // The restart before it moved this life's frames to the earlier ones.
+        debug_assert!(self.bumped.is_empty());
+        self.earlier_bumps
+            .retain(|bump| staged.is_some_and(|staged| staged >= bump.commit));
+    }
+
+    /// Whether `trip` is an age trip dated by an earlier life's bump frame that this life met at
+    /// boot, with every commit the judge knows off the replica younger than the bound: dated no
+    /// earlier than the tick that wrote the oldest such frame and no later than the boot. The
+    /// least tick time, not the first pushed, since the clock may step back.
+    fn dated_by_earlier_bump(&self, trip: Option<Trip>, tick: TickSeen, bound: Duration) -> bool {
+        let Some(Trip::UnreplicatedTooLong { since }) = trip else {
+            return false;
+        };
+        let oldest = self.earlier_bumps.iter().map(|bump| bump.at).min();
+        let (Some(oldest), Some(booted)) = (oldest, self.booted_at) else {
+            return false;
+        };
+        oldest <= since && since <= booted && self.age(tick).is_none_or(|age| age < bound)
     }
 
     /// Takes in what a tick showed.
@@ -277,7 +378,7 @@ impl FailStopJudge {
         self.lied_last = tick.reads_lying;
         self.cleared = self.cleared.map(|ticks| ticks.saturating_add(1));
         if tick.fault_fired || tick.reported_failure {
-            self.failed = Some((tick.at, tick.true_at));
+            self.failed = Some((tick.engine_at, tick.true_at));
         }
         self.refused |= tick.refusal_fired;
         // The engine dates WAL frames by the observation that first saw them, and after a clock
@@ -329,7 +430,7 @@ impl FailStopJudge {
     /// The age of the first unreplicated commit at `tick`: the larger of the two clocks.
     fn age(&self, tick: TickSeen) -> Option<Duration> {
         let (wall, true_since) = self.since?;
-        let on_wall = tick.at.saturating_duration_since(wall);
+        let on_wall = tick.engine_at.saturating_duration_since(wall);
         let elapsed = u64::try_from(tick.true_at.saturating_sub(true_since)).unwrap_or(0);
         Some(on_wall.max(Duration::from_millis(elapsed)))
     }
@@ -374,6 +475,10 @@ impl FailStopJudge {
                 }
                 Err(_) if self.dated_by_rewind_snapshot(trip) => {
                     self.excused.rewind_snapshot = self.excused.rewind_snapshot.saturating_add(1);
+                    Ok(())
+                }
+                Err(_) if self.dated_by_earlier_bump(trip, tick, bound) => {
+                    self.excused.earlier_bump = self.excused.earlier_bump.saturating_add(1);
                     Ok(())
                 }
                 verdict => verdict,
@@ -598,6 +703,7 @@ mod tests {
             began: ts(at),
             at: ts(at),
             true_at: at,
+            engine_at: ts(at),
             fault_fired: true,
             reported_failure: true,
             refusal_fired: false,
@@ -651,6 +757,32 @@ mod tests {
         unseen.committed(ts(40_100), 100_200, image, image);
         unseen.saw(failing);
         let early = unseen.judge(age_trip(40_000), failing, BOUND, true, false);
+        assert!(
+            matches!(early, Err(Violation::FalseTrip { .. })),
+            "{early:?}"
+        );
+    }
+
+    /// After a clock step back the engine's own time holds and slews, so it can pass the bound
+    /// while the wall clock is still under it: the age and the failure are read on the engine's
+    /// time, and a trip reached there is on time; the same tick read on the wall alone is early.
+    #[test]
+    fn age_and_failures_are_read_on_the_engine_time_after_a_step_back() {
+        let held = TickSeen {
+            engine_at: ts(610_000),
+            true_at: 300_000,
+            ..tick(580_000, true)
+        };
+        let mut judge = FailStopJudge::starting(ts(0), lsr_history::Digest::genesis());
+        judge.saw(held);
+        judge.judge(age_trip(0), held, BOUND, true, false).unwrap();
+        let wall_only = TickSeen {
+            engine_at: ts(580_000),
+            ..held
+        };
+        let mut judge = FailStopJudge::starting(ts(0), lsr_history::Digest::genesis());
+        judge.saw(wall_only);
+        let early = judge.judge(age_trip(0), wall_only, BOUND, true, false);
         assert!(
             matches!(early, Err(Violation::FalseTrip { .. })),
             "{early:?}"
@@ -978,5 +1110,226 @@ mod tests {
             "{behind:?}"
         );
         assert_eq!(judge.excused(), Excused::default());
+    }
+
+    /// The model's commit `n`.
+    fn commit_id(n: u32) -> CommitId {
+        CommitId::for_test(n)
+    }
+
+    /// A judge whose earlier life wrote a bump frame, commit 5, in the tick that began at 1 s,
+    /// and whose current life booted at 2 s with the replica's newest file holding commit 4.
+    fn after_an_earlier_bump() -> FailStopJudge {
+        let mut judge = caught_up();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(1_000), None);
+        judge.started();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(2_000), Some(ts(2_000)));
+        judge.replica_holds(Some(commit_id(4)));
+        judge
+    }
+
+    /// One tick stages commits 3 and 4, then writes the bump frame, commit 5. The replica holds
+    /// the commits but not the bump when the next life boots: the frame is still off the replica,
+    /// so a trip on it is excused. A judge that took the frame to land just past what was staged
+    /// before that tick would read the replicated commit 4 as holding it.
+    #[test]
+    fn a_bump_after_commits_in_one_tick_stays_off_the_replica_until_a_file_holds_it() {
+        let mut judge = after_an_earlier_bump();
+        assert!(judge.awaits_bump());
+        judge
+            .judge(age_trip(2_000), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().earlier_bump, 1);
+    }
+
+    /// One life bumps; a later one uploads past the frame; the next misdates a trip from that
+    /// life's staged stamp with nothing off the replica. A replica file holding the frame's
+    /// commit or a later one ends the excuse, at a boot or within a life.
+    #[test]
+    fn a_bump_frame_a_replica_file_holds_excuses_nothing() {
+        let mut judge = caught_up();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(1_000), None);
+        judge.started();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(2_000), Some(ts(2_000)));
+        judge.replica_holds(Some(commit_id(7)));
+        assert!(!judge.awaits_bump());
+        judge.started();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(4_000), Some(ts(4_000)));
+        let trip = judge.judge(age_trip(3_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        let mut judge = after_an_earlier_bump();
+        judge.replica_holds(Some(commit_id(5)));
+        let trip = judge.judge(age_trip(2_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        assert_eq!(judge.excused(), Excused::default());
+    }
+
+    /// A trip dated by an earlier life's bump frame, met at this life's boot, with every commit
+    /// off the replica younger than the bound: excused and counted.
+    #[test]
+    fn a_trip_on_an_earlier_lifes_bump_frame_met_at_boot_is_excused_and_counted() {
+        let image = lsr_history::Digest::genesis();
+        let mut judge = after_an_earlier_bump();
+        judge
+            .judge(age_trip(2_000), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().earlier_bump, 1);
+        let mut judge = after_an_earlier_bump();
+        judge.committed(ts(690_000), 690_000, image, image);
+        judge
+            .judge(age_trip(2_000), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().earlier_bump, 1);
+    }
+
+    /// The excuse holds only for a date between the bump's tick and the boot, and only for a
+    /// bump an earlier life wrote.
+    #[test]
+    fn a_trip_dated_outside_an_earlier_bump_and_its_boot_is_not_excused() {
+        for since in [500, 3_000] {
+            let mut judge = after_an_earlier_bump();
+            let trip = judge.judge(age_trip(since), tick(700_000, false), BOUND, true, false);
+            assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        }
+        let mut judge = caught_up();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(1_000), Some(ts(2_000)));
+        let trip = judge.judge(age_trip(2_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        assert_eq!(judge.excused(), Excused::default());
+    }
+
+    /// A commit of the application's at or over the bound behind the bump frame is judged as
+    /// ever: with no attempt failing after the bound, the trip is a false one.
+    #[test]
+    fn an_old_commit_behind_an_earlier_lifes_bump_frame_is_not_excused() {
+        let image = lsr_history::Digest::genesis();
+        let mut judge = after_an_earlier_bump();
+        judge.committed(ts(3_000), 3_000, image, image);
+        let trip = judge.judge(age_trip(2_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        assert_eq!(judge.excused(), Excused::default());
+    }
+    /// An earlier life wrote two bump frames, both off the replica at this life's boot: a trip
+    /// dated at the first is excused, since the engine dates from the oldest frame it meets.
+    #[test]
+    fn a_trip_on_the_first_of_two_earlier_bump_frames_is_excused() {
+        let mut judge = caught_up();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(1_000), None);
+        judge.bumps_and_boot(Some(commit_id(6)), ts(1_500), None);
+        judge.started();
+        judge.bumps_and_boot(Some(commit_id(6)), ts(2_000), Some(ts(2_000)));
+        judge.replica_holds(Some(commit_id(4)));
+        judge
+            .judge(age_trip(1_000), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().earlier_bump, 1);
+    }
+
+    /// Once the replica holds the first of two bump frames, the excuse starts at the second: a
+    /// trip dated before it is judged as ever.
+    #[test]
+    fn a_replicated_first_bump_frame_excuses_nothing_before_the_second() {
+        let mut judge = caught_up();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(1_000), None);
+        judge.bumps_and_boot(Some(commit_id(6)), ts(1_500), None);
+        judge.started();
+        judge.bumps_and_boot(Some(commit_id(6)), ts(2_000), Some(ts(2_000)));
+        judge.replica_holds(Some(commit_id(5)));
+        let trip = judge.judge(age_trip(1_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        judge
+            .judge(age_trip(1_500), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().earlier_bump, 1);
+    }
+
+    /// A bump frame the replica held before its life ended excuses nothing in the next: the
+    /// judge stops reading the replica for it once a file holds it.
+    #[test]
+    fn a_bump_frame_replicated_within_its_life_excuses_nothing_after() {
+        let mut judge = caught_up();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(1_000), None);
+        assert!(judge.awaits_bump());
+        judge.replica_holds(Some(commit_id(5)));
+        assert!(!judge.awaits_bump());
+        judge.started();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(2_000), Some(ts(2_000)));
+        assert!(!judge.awaits_bump());
+        let trip = judge.judge(age_trip(1_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+    }
+
+    /// A power loss may take the earlier life's bump frames out of the WAL: one no surviving
+    /// staged file holds excuses nothing after it.
+    #[test]
+    fn a_power_loss_drops_the_bump_frames_no_staged_file_holds() {
+        for (staged, excused) in [(None, false), (Some(4), false), (Some(5), true)] {
+            let mut judge = caught_up();
+            judge.bumps_and_boot(Some(commit_id(5)), ts(1_000), None);
+            judge.started();
+            judge.power_lost(staged.map(commit_id));
+            judge.bumps_and_boot(Some(commit_id(5)), ts(2_000), Some(ts(2_000)));
+            judge.replica_holds(Some(commit_id(3)));
+            let trip = judge.judge(age_trip(1_000), tick(700_000, false), BOUND, true, false);
+            assert_eq!(trip.is_ok(), excused, "staged {staged:?}: {trip:?}");
+        }
+    }
+    /// The excuse opens at the least tick time among the frames left, not the first written: a
+    /// clock that stepped back between two bumps dates the second earlier.
+    #[test]
+    fn a_trip_on_a_bump_frame_written_after_the_clock_stepped_back_is_excused() {
+        let mut judge = caught_up();
+        judge.bumps_and_boot(Some(commit_id(5)), ts(1_500), None);
+        judge.bumps_and_boot(Some(commit_id(6)), ts(1_000), None);
+        judge.started();
+        judge.bumps_and_boot(Some(commit_id(6)), ts(2_000), Some(ts(2_000)));
+        judge.replica_holds(Some(commit_id(4)));
+        judge
+            .judge(age_trip(1_000), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().earlier_bump, 1);
+    }
+
+    /// A replica the judge cannot read a commit from proves nothing held: the frames stay.
+    #[test]
+    fn an_unread_replica_keeps_the_bump_frames() {
+        let mut judge = after_an_earlier_bump();
+        judge.replica_holds(None);
+        assert!(judge.awaits_bump());
+        judge
+            .judge(age_trip(1_000), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().earlier_bump, 1);
+    }
+
+    /// Frames of two earlier lives both count: the oldest still off the replica opens the
+    /// excuse, and once the replica holds it, the next one does.
+    #[test]
+    fn bump_frames_of_two_earlier_lives_open_the_excuse_at_the_oldest_left() {
+        let third_life = || {
+            let mut judge = caught_up();
+            judge.bumps_and_boot(Some(commit_id(5)), ts(1_000), None);
+            judge.started();
+            judge.bumps_and_boot(Some(commit_id(5)), ts(1_200), Some(ts(1_200)));
+            judge.replica_holds(Some(commit_id(4)));
+            judge.bumps_and_boot(Some(commit_id(6)), ts(1_500), None);
+            judge.started();
+            judge.bumps_and_boot(Some(commit_id(6)), ts(2_000), Some(ts(2_000)));
+            judge.replica_holds(Some(commit_id(4)));
+            judge
+        };
+        let mut judge = third_life();
+        judge
+            .judge(age_trip(1_000), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().earlier_bump, 1);
+        let mut judge = third_life();
+        judge.replica_holds(Some(commit_id(5)));
+        let trip = judge.judge(age_trip(1_000), tick(700_000, false), BOUND, true, false);
+        assert!(matches!(trip, Err(Violation::FalseTrip { .. })), "{trip:?}");
+        judge
+            .judge(age_trip(1_500), tick(700_000, false), BOUND, true, false)
+            .unwrap();
+        assert_eq!(judge.excused().earlier_bump, 1);
     }
 }

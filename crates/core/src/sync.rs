@@ -975,7 +975,7 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
         wal,
         db,
         pages,
-        start.prev_commit(),
+        start.held.as_ref(),
     )
     .await?;
     let last_page = match (scanned.last_frame, last_written) {
@@ -1030,9 +1030,8 @@ async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
     let fields = header_fields(txids, commit, page_size, origin, timestamp, tip);
     let header = Header::new(fields).map_err(|_err| BugSite::Encode.hit())?;
     let key = FileKey::new(Level::ZERO, txids);
-    let prev = Some(commit.get());
     let (file, last, witness, changes) =
-        stage_recorded(staging, &key, header, &plan, wal, db, pages, prev).await?;
+        stage_recorded(staging, &key, header, &plan, wal, db, pages, Some(&held)).await?;
     // Its one page, byte for byte the page `held` ended on, changes nothing whatever the table
     // holds: a boot leaves the table cold, and a bridge counted as a change dates a commit the
     // replica never lacked for the fail-stop clock.
@@ -1078,10 +1077,11 @@ fn forget(pages: &mut PageChecksumTable, step: &Step, page_size: PageSize) {
 }
 
 /// [`stage`] from the staging store, then [`record`]: also whether the file may change the
-/// database, judged against the table before it records the file's pages.
+/// database after `held`, the position it continues, judged against the table before it records
+/// the file's pages.
 #[expect(
     clippy::too_many_arguments,
-    reason = "stage's arguments, and the size the file commits"
+    reason = "stage's arguments, and the position the file continues"
 )]
 async fn stage_recorded<R: Read + Seek, P: PageSource, L: Role>(
     staging: &L,
@@ -1091,27 +1091,34 @@ async fn stage_recorded<R: Read + Seek, P: PageSource, L: Role>(
     wal: &mut WalReader<R>,
     db: &mut P,
     pages: &mut PageChecksumTable,
-    prev_commit: Option<u32>,
+    held: Option<&Position>,
 ) -> Result<(FileInfo, Option<LastPage>, Witnessed, bool), Fault> {
     let commit = NonZeroU32::new(header.fields().commit).ok_or_else(|| BugSite::Encode.hit())?;
-    let changes = changes_pages(pages, plan, prev_commit, commit);
+    let changes = changes_pages(pages, plan, held, commit);
     let (file, last, witness) = stage(staging, key, header, plan, wal, db, pages).await?;
     record(pages, plan, commit);
     Ok((file, last, witness, changes))
 }
 
-/// Whether a file of `plan` may change the database whose page checksum table is `pages`: a
-/// page the table does not hold, holds with another digest, or read from the database file,
-/// or a size other than `prev_commit`, all may.
+/// Whether a file of `plan` that continues `held` may change the database whose page checksum
+/// table is `pages`: a page read from the database file, a page that is neither in the table
+/// with its digest nor the page `held` ended on byte for byte, or a size other than `held`'s,
+/// all may. The page a position ended on is the newest copy of that page there, so it is known
+/// when a boot or a snapshot has left the table cold: without it the engine's own frame that
+/// rewrites that page unchanged counted as a commit the replica lacked.
 fn changes_pages(
     pages: &PageChecksumTable,
     plan: &Plan<'_>,
-    prev_commit: Option<u32>,
+    held: Option<&Position>,
     commit: NonZeroU32,
 ) -> bool {
-    prev_commit != Some(commit.get())
+    let ended_on = held.map(Position::last_page);
+    held.map(|held| held.commit().get()) != Some(commit.get())
         || plan.iter().any(|page| match page {
-            PageFrom::Wal(frame) => pages.get(frame.pgno()) != Some(frame.digest()),
+            PageFrom::Wal(frame) => {
+                pages.get(frame.pgno()) != Some(frame.digest())
+                    && ended_on != Some(LastPage::of_frame(&frame))
+            }
             PageFrom::Db(_) => true,
         })
 }

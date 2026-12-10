@@ -1,0 +1,13 @@
+diff --git a/crates/sim/src/failstop.rs b/crates/sim/src/failstop.rs
+index 6ef9d5d90..a42a60a48 100644
+--- a/crates/sim/src/failstop.rs
++++ b/crates/sim/src/failstop.rs
+@@ -355,7 +355,7 @@ impl FailStopJudge {
+         let (Some(oldest), Some(booted)) = (oldest, self.booted_at) else {
+             return false;
+         };
+-        oldest <= since && since <= booted && self.age(tick).is_none_or(|age| age < bound)
++        oldest <= since && since <= booted
+     }
+ 
+     /// Takes in what a tick showed.

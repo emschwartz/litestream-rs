@@ -2329,7 +2329,7 @@ impl Actor {
                 self.engine.cap_owed = key.range().min() != key.range().max();
                 self.engine.witnesses.insert(witness);
                 // With a cause pending, the step that wrote was the snapshot.
-                if !changes {
+                if !changes || self.pending().is_none() && self.staged_only_own_frame(txs, &end) {
                     self.note_quiet_file(key);
                 }
                 if let Some(cause) = self.pending() {
