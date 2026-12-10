@@ -185,6 +185,22 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the read budget's charge for retries of a compaction over a file the store damaged behind a sound header and tail (docs/decisions/D458.md): needs a corrupt publish at level 0 or above that no boot's read-back finds; the scenario `remote_corrupt::each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs` holds it",
     ),
     (
+        "check.txid.past_older",
+        "restores past a key an outside deletion of staging let hold its older content: only histories with that deletion and a late put reach it (docs/decisions/D463.md)",
+    ),
+    (
+        "check.txid.through_older",
+        "those of them judged with the newer content put back, as rare; a floor of past over through is asserted in late::a_restore_past_a_key_holding_its_older_content_is_judged_with_the_newer_content (docs/decisions/D463.md)",
+    ),
+    (
+        "history.past_older",
+        "the history judge's count of the same restores past such a key (docs/decisions/D463.md)",
+    ),
+    (
+        "history.through_older",
+        "the history judge's count of those judged with the newer content put back (docs/decisions/D463.md)",
+    ),
+    (
         "recovery_over_damage.judged",
         "a maintenance recovery after the store's record showed a level's merge failing over a damaged input, judged against that level's inputs (docs/decisions/D458.md): needs a corrupt publish no boot's read-back finds and then a recovery; the scenario `remote_corrupt::an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered` floors it",
     ),

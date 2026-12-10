@@ -1,8 +1,10 @@
 //! Requests that reach the bucket after the client gave up on them
 //! (`HttpFault::LandsLate`, `Op::LandLate`).
 
-use lsr_core::StoreOp;
-use lsr_sim::generate::{Hold, HttpFault, HttpShape, MetaOp, Op, WalOp};
+use std::io::ErrorKind;
+
+use lsr_core::{StoreError, StoreOp};
+use lsr_sim::generate::{AppAt, AppOp, Hold, HttpFault, HttpShape, MetaOp, Op, WalOp};
 use lsr_sim::ladder::Ladder;
 use lsr_sim::run::run_ops;
 use lsr_sim::{AfterRestart, FaultShape, Opts, Seed, Target};
@@ -916,6 +918,161 @@ fn a_late_delete_of_a_snapshot_written_again_loses_it_and_restores_refuse() {
         report.reach.get("check.lost") > 0,
         "no refusal was judged over the loss"
     );
+}
+
+/// A lying disk and a power loss rewind the database; a put of the snapshot staged after the
+/// rewind (id 3) times out and lands late; an outside hand deletes the staged file, so a later
+/// start stages id 3 again from a newer commit and builds 4 and 5 on it; then the old put lands
+/// over 3. A restore to 4 or 5 passes through the older content of 3 and builds a database no
+/// commit had: the cost docs/decisions/D435.md accepts for restores through the key, which the
+/// judges excused only at the key's own id (nightly seed 0x4bf6a67b5b7b1018, shrunk; "restoring
+/// Txid(4) differs from commit 10 first at page 1" on the old judges).
+fn older_content_ops(outside_delete: bool) -> Vec<Op> {
+    let mut ops = vec![
+        Op::Hold {
+            hold: Hold::LyingDisk,
+            ticks: 7,
+        },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Read,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::Read,
+                kind: ErrorKind::ConnectionReset,
+            }),
+        },
+        Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 6,
+        },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 6,
+        },
+        Op::LandLate(0),
+        Op::StagingDamage(MetaOp::FlipNewestByte),
+    ];
+    if !outside_delete {
+        ops.retain(|op| *op != Op::StagingDamage(MetaOp::DeleteNewest));
+    }
+    ops
+}
+
+fn older_content_opts() -> Opts {
+    Opts {
+        kill_after_fault: true,
+        no_create_only: true,
+        ..s3()
+    }
+}
+
+/// Both judges hold a restore past id 3 that built no commit's database to the same restore with
+/// the newer content of 3 put back, and judge the restores past it that need no such help
+/// (docs/decisions/D463.md).
+#[test]
+fn a_restore_past_a_key_holding_its_older_content_is_judged_with_the_newer_content() {
+    let report = run_ops(
+        Seed::new(0x4bf6a67b5b7b1018),
+        &older_content_ops(true),
+        &older_content_opts(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
+    for judge in ["check.txid", "history"] {
+        let (past, through) = (
+            report.reach.get(&format!("{judge}.past_older")),
+            report.reach.get(&format!("{judge}.through_older")),
+        );
+        assert!(through > 0, "{judge}: no restore needed the newer content");
+        assert!(past > through, "{judge}: {past} past, {through} repaired");
+    }
+}
+
+/// Without the outside deletion the engine never stages id 3 twice, and nothing is excused.
+#[test]
+fn without_the_outside_delete_no_restore_passes_older_content() {
+    let report = run_ops(
+        Seed::new(0x4bf6a67b5b7b1018),
+        &older_content_ops(false),
+        &older_content_opts(),
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("check.txid.past_older"), 0);
+    assert_eq!(report.reach.get("history.past_older"), 0);
+    assert_eq!(report.reach.get("check.txid.through_older"), 0);
+    assert_eq!(report.reach.get("history.through_older"), 0);
+}
+
+/// On a bucket without create-only writes, a replacing put is held and its process crashes;
+/// staging then loses the file it sent and the app commits on. The put lands after the next
+/// process booted from the WAL: that engine meets a whole file at the id it staged its own
+/// different file under, cannot tell it from another writer's, and stops. The operator starts
+/// it again and it replicates on (docs/decisions/D491.md).
+fn own_late_ops(damage: bool) -> Vec<Op> {
+    let mut ops = vec![
+        commit(),
+        Op::Settle,
+        Op::Restart,
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Tick,
+        Op::Restart,
+    ];
+    if damage {
+        ops.push(Op::StagingDamage(MetaOp::DeleteNewest));
+    }
+    ops.extend([
+        commit(),
+        Op::Tick,
+        Op::LandLate(0),
+        Op::Settle,
+        commit(),
+        Op::Settle,
+        Op::Restore,
+    ]);
+    ops
+}
+
+/// How many stops the run excused as over an earlier process's late put, and how many boot
+/// refusals the operator answered with `lsr trust-local`.
+fn own_late_stops(damage: bool) -> (u64, u64) {
+    let opts = Opts {
+        no_create_only: true,
+        ..s3()
+    };
+    let report = run_ops(Seed::new(1), &own_late_ops(damage), &opts)
+        .unwrap_or_else(|failure| panic!("damage {damage}: {failure}"));
+    (
+        report.reach.get("stop.other_writer.own_late"),
+        report.reach.get("refusal.trust_local"),
+    )
+}
+
+#[test]
+fn an_earlier_process_put_landing_over_a_lost_staged_file_is_a_stop_then_a_restart() {
+    // The restart's boot refuses the object as recovery does, and the operator trusts local.
+    assert_eq!(own_late_stops(true), (1, 1));
+}
+
+/// With staging intact the next process sends the same file the late put carries: nothing to stop
+/// for, and nothing excused.
+#[test]
+fn the_same_late_put_over_an_intact_staged_file_uses_no_excuse() {
+    assert_eq!(own_late_stops(false), (0, 0));
 }
 
 /// Another writer's file at transaction 3 stands when a boot refuses replica files through 3, so

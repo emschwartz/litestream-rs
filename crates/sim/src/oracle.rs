@@ -749,6 +749,10 @@ pub struct Checked {
     /// Chains left unjudged because a file on them holds the older of two contents an outside
     /// deletion of staging let be sent ([`Ground::sent_twice`]).
     pub chains_excused: u32,
+    /// Restores that reached past such a key holding its older content.
+    pub restores_past_older: u32,
+    /// Those of them judged as the same restore with the newer content put back.
+    pub restores_through_older: u32,
     /// Files those chains held, counted once each.
     pub chain_files: u32,
     /// Replicas that offered more than one chain: the planner had a choice to force.
@@ -781,6 +785,11 @@ impl Checked {
         reach.add("check.damaged", u64::from(self.damaged));
         reach.add("check.paths.chains", u64::from(self.chains));
         reach.add("check.paths.excused", u64::from(self.chains_excused));
+        reach.add("check.txid.past_older", u64::from(self.restores_past_older));
+        reach.add(
+            "check.txid.through_older",
+            u64::from(self.restores_through_older),
+        );
         reach.add("check.paths.files", u64::from(self.chain_files));
         reach.add("check.paths.choice", u64::from(self.chain_choice));
     }
@@ -1002,9 +1011,29 @@ pub(crate) fn sent_twice_of(
             }
         }
         if contents.len() > 1 {
+            let newer = contents
+                .iter()
+                .filter_map(|(digest, commit)| commit.map(|commit| (commit, *digest)))
+                .max_by_key(|(commit, _)| *commit)
+                .and_then(|(_, digest)| recorder.body(key, digest));
+            // Every level-9 snapshot the bucket ever took, whatever retention deleted since: once
+            // one ends at or past the key, a restore that far has had a chain that skips the key.
+            let id = key.range().max();
+            let snapshot = events
+                .iter()
+                .filter_map(|event| match event {
+                    RecorderEvent::Put { key, .. } if key.level().is_snapshot() => {
+                        Some(key.range().max())
+                    }
+                    RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
+                })
+                .filter(|end| *end >= id)
+                .min();
             out.push(SentTwice {
                 key: *key,
                 contents,
+                newer,
+                snapshot,
             });
         }
     }
@@ -1021,6 +1050,13 @@ pub struct SentTwice {
     /// Each distinct content put under it ([`crate::store::content_digest`]), with the commit
     /// its WAL origin names, when it names one.
     pub contents: Vec<(u64, Option<CommitId>)>,
+    /// The bytes of the content that names the newest commit, the one later files were built
+    /// on, when the recorder kept them.
+    pub newer: Option<std::sync::Arc<Vec<u8>>>,
+    /// The end of the first level-9 snapshot the bucket took that ends at or past the key, as
+    /// the recorder saw it put: kept after retention deletes it, so the window it closed never
+    /// opens again.
+    pub snapshot: Option<Txid>,
 }
 
 /// Whether `txid` may cover a commit other than `first` from recorder position `at`: only when
@@ -1184,6 +1220,8 @@ pub fn check_with(
             .taint
             .and_then(|taint| taint.span(recorder).map(|span| (taint, span))),
         nodes: std::cell::OnceCell::new(),
+        past_older: std::cell::Cell::new(0),
+        through_older: std::cell::Cell::new(0),
         restores: ground.restores.unwrap_or(&unshared),
     };
     let oldest = files
@@ -1225,6 +1263,8 @@ pub fn check_with(
     }
     judge.all(latest, &mut out)?;
     judge.paths(latest, &mut out)?;
+    out.restores_past_older = judge.past_older.get();
+    out.restores_through_older = judge.through_older.get();
     Ok(out)
 }
 
@@ -1246,6 +1286,8 @@ mod as_of;
 mod levels;
 pub mod lost_restore_points;
 mod paths;
+pub use paths::OlderHeld;
+pub(crate) use paths::older_held;
 mod reread;
 mod retention;
 mod witness;

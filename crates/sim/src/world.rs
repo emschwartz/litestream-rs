@@ -1362,7 +1362,9 @@ impl World {
     /// The store's error when it cannot delete.
     pub fn remote_delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
         use lsr_core::ObjectStore;
-        block_on(self.remote_raw.delete(keys))
+        block_on(self.remote_raw.delete(keys))?;
+        self.remote_recorder.forget(keys);
+        Ok(())
     }
 
     /// Puts a level-0 file named one transaction past the replica's newest,

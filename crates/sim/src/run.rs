@@ -545,6 +545,9 @@ struct Runner {
     late_landed: Vec<(std::ops::Range<usize>, create_only::LateSent)>,
     /// How many processes the run has started; names the process that sent a late request.
     processes: u32,
+    /// Each level-0 key a request an earlier process sent put when it landed late, with the
+    /// digest it put there ([`Self::own_late_stop`]).
+    own_late: Vec<(FileKey, u64)>,
     responses: Responses,
     /// Whether retention deletes, for the running engine and the next boot.
     retention: RetentionMode,
@@ -834,6 +837,7 @@ impl Runner {
             late_sent: Vec::new(),
             late_landed: Vec::new(),
             processes: 0,
+            own_late: Vec::new(),
             responses: Responses::GO_LIKE,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -1456,6 +1460,7 @@ impl Runner {
         )?;
         self.keep_announced(task_faults0);
         let step = self.after_refusal(step)?;
+        let step = self.own_late_stop(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
         self.verify_ready()?;
@@ -3431,6 +3436,12 @@ impl Runner {
             .taint
             .span(&self.w.remote_recorder)
             .map(|span| (&self.w.taint, span));
+        let older = crate::oracle::older_held(
+            &self.w.remote_raw,
+            &crate::oracle::replica_files(&self.w.remote_raw),
+            &self.w.sent_twice_outside(),
+        )?;
+        self.w.history.older_held(older);
         self.w.history.judge(
             &self.w.restores,
             &self.w.remote_raw,
