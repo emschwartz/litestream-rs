@@ -2781,9 +2781,10 @@ impl Runner {
     /// Proved from the store's bytes, never the engine's word: `key` holds the object the other
     /// writer last put there, byte for byte, and some page above its commit and within the
     /// merge's newest input's commit is held by no input of the merge at `key`'s level. Each
-    /// input of the engine's own above `key` must owe no copy of that page
+    /// input of the engine's own, above `key` or below it, must owe no copy of that page
     /// (`Self::owes_no_copy`): one that left out a page its own commits changed is the engine's
-    /// defect, not the other writer's.
+    /// defect, not the other writer's, and one below that dropped it turns the refusal the
+    /// engine's file would have drawn into one naming the other writer's.
     fn foreign_compaction_refused(&self, key: FileKey) -> bool {
         if key.level() == lsr_core::Level::ZERO {
             return false;
@@ -2812,14 +2813,14 @@ impl Runner {
         let Some((_, newest)) = inputs.iter().max_by_key(|(input, _)| input.range().max()) else {
             return false;
         };
-        let stored = self.w.remote_raw.stored();
-        let engines_above: Vec<FileKey> = (inputs.iter())
+        // The engine's own inputs, told by their bytes: a length the other writer also put is not
+        // enough to let a file skip the check below.
+        let engines: Vec<FileKey> = (inputs.iter())
             .map(|(input, _)| *input)
-            .filter(|input| input.range().min() > key.range().max())
             .filter(|input| {
-                !stored
-                    .iter()
-                    .any(|info| info.key == *input && self.w.go.stands(input, info.size))
+                read(input).is_none_or(|bytes| {
+                    !self.w.go.holds(input, crate::store::content_digest(&bytes))
+                })
             })
             .collect();
         let page_size = named.fields.page_size;
@@ -2829,9 +2830,7 @@ impl Runner {
                 && !inputs
                     .iter()
                     .any(|(_, file)| file.pages.iter().any(|(pgno, _)| pgno.get() == page))
-                && engines_above
-                    .iter()
-                    .all(|input| self.owes_no_copy(page, *input))
+                && engines.iter().all(|input| self.owes_no_copy(page, *input))
         })
     }
 
