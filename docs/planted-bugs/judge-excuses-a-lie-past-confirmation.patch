@@ -1,8 +1,8 @@
 diff --git a/crates/sim/src/failstop.rs b/crates/sim/src/failstop.rs
-index 891bca20e..6f3ca2fca 100644
+index eee51bd1c..a9016cf20 100644
 --- a/crates/sim/src/failstop.rs
 +++ b/crates/sim/src/failstop.rs
-@@ -390,7 +390,8 @@ impl FailStopJudge {
+@@ -535,7 +535,8 @@ impl FailStopJudge {
          } else {
              self.lie_hid
          };

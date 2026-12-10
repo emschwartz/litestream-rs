@@ -86,6 +86,23 @@ impl Runner {
             reads_lying: self.reads_lying,
         };
         self.fail_stop.saw(tick);
+        let booted_now = matches!(
+            ended,
+            TickEnd::Done(Tick::Ran {
+                event: Event::Booted { .. },
+                ..
+            })
+        );
+        let engine = self.w.model.commits().iter().rev().find(|rec| rec.engine);
+        self.fail_stop.bumps_and_boot(
+            engine.map(|rec| rec.id),
+            began,
+            booted_now.then_some(settled),
+        );
+        if self.fail_stop.awaits_earlier_bump() {
+            let held = self.w.replica_newest_commit();
+            self.fail_stop.replica_holds(held);
+        }
         let believed = matches!(
             ended,
             TickEnd::Done(Tick::Ran {
@@ -154,6 +171,9 @@ impl Runner {
         }
         if now.rewind_snapshot > was.rewind_snapshot {
             self.report.reach.bump("failstop.excused.rewind_snapshot");
+        }
+        if now.earlier_bump > was.earlier_bump {
+            self.report.reach.bump("failstop.excused.earlier_bump");
         }
     }
 

@@ -1005,6 +1005,37 @@ fn the_engines_own_bump_frame_is_not_lag_across_a_long_pause() {
     assert_eq!(first_trip(&seen), None, "{seen:?}");
 }
 
+/// The frame stays the engine's own across a rebuild: the rebuilt engine boots at the same
+/// synced position, and the frame past it is the one the checkpoint wrote, not a commit first
+/// seen at the boot. Neither a staging disk that refuses it nor a replica that refuses the file
+/// it becomes may trip.
+#[test]
+fn the_engines_own_bump_frame_is_not_lag_after_a_rebuild() {
+    for staging in [true, false] {
+        let (mut rig, mut actor) = after_its_own_bump();
+        actor.rebuild();
+        if staging {
+            staging_down(&rig);
+        } else {
+            remote_down(&rig, 10_000);
+        }
+        let seen = drive(&mut rig, &mut actor, T0 + 62_000, T0 + 62_000 + 2 * BOUND);
+        assert_eq!(first_trip(&seen), None, "staging down {staging}: {seen:?}");
+    }
+}
+
+/// An operator's snapshot taken while only the engine's own bump frame is past the synced
+/// position holds no commit the replica lacks: a replica that refuses it past the bound must not
+/// trip (fresh swarm seed 0x42598fefb0c5d1ee).
+#[test]
+fn an_operator_snapshot_of_the_engines_own_bump_frame_is_not_lag() {
+    let (mut rig, mut actor) = after_its_own_bump();
+    actor.request_snapshot();
+    remote_down(&rig, 10_000);
+    let seen = drive(&mut rig, &mut actor, T0 + 62_000, T0 + 62_000 + 2 * BOUND);
+    assert_eq!(first_trip(&seen), None, "{seen:?}");
+}
+
 /// Only a PASSIVE that restarted nothing proves the frame at the WAL's end is the engine's own.
 /// A PASSIVE overtaken at its bump by another writer does not: a commit of the application's
 /// that lands while it runs, at whichever wal-index read of the tick, is dated at once.
@@ -1044,6 +1075,23 @@ fn a_commit_after_the_engines_own_bump_frame_is_lag() {
     rig.commit(3);
     staging_down(&rig);
     let seen = drive(&mut rig, &mut actor, T0 + 62_000, T0 + 62_000 + 2 * BOUND);
+    assert!(first_trip(&seen).is_some(), "{seen:?}");
+}
+
+/// An operator's snapshot that takes in a commit made after the engine's own bump frame is lag:
+/// the snapshot starts from the position the bump was written over, but ends past the bump, so
+/// it holds the commit, which is in no other file.
+#[test]
+fn an_operator_snapshot_of_a_commit_after_the_engines_own_bump_frame_is_lag() {
+    let (mut rig, mut actor) = after_its_own_bump();
+    rig.commit(3);
+    actor.request_snapshot();
+    remote_down(&rig, 10_000);
+    let seen = drive(&mut rig, &mut actor, T0 + 62_000, T0 + 62_000 + 2 * BOUND);
+    assert!(
+        actor.staged() > actor.replicated(),
+        "the snapshot is staged"
+    );
     assert!(first_trip(&seen).is_some(), "{seen:?}");
 }
 

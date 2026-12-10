@@ -1214,6 +1214,16 @@ impl World {
         Ok(peaks)
     }
 
+    /// The commit the replica's newest level-0 file holds, as the oracle maps it: `None` when
+    /// there is none or it cannot be read.
+    #[must_use]
+    pub fn replica_newest_commit(&self) -> Option<CommitId> {
+        let newest = self.remote_level_zero().ok()?.last()?.key;
+        let bytes = read_all(&self.remote_raw, &newest).ok()?;
+        self.model
+            .staged_commit(newest.range().max(), crate::store::wal_end(&bytes))
+    }
+
     /// Every level-0 file on the replica, oldest first, read around the
     /// wrappers.
     ///

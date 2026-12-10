@@ -1,13 +1,14 @@
 diff --git a/crates/core/src/actor/lag.rs b/crates/core/src/actor/lag.rs
+index 419d859bf..43e7dc5f4 100644
 --- a/crates/core/src/actor/lag.rs
 +++ b/crates/core/src/actor/lag.rs
-@@ -226,8 +226,7 @@
+@@ -246,6 +246,9 @@ impl Actor {
+     /// generation: at the same header and offset as the position it is just as quiet, since
+     /// the first commit after a reset writes a new header.
      fn ended_where_synced(&self, end: &StepEnd) -> bool {
-         let reached = match end {
-             StepEnd::Through(reached) => reached.position(),
--            StepEnd::Unproven(position) => position,
--            StepEnd::Limited(_) => return false,
-+            StepEnd::Unproven(_) | StepEnd::Limited(_) => return false,
++        if matches!(end, StepEnd::Unproven(_)) {
++            return false;
++        }
+         let Some(reached) = reached(end) else {
+             return false;
          };
-         let at = |position: &crate::position::Position| {
-             (position.cursor().salts(), position.synced().offset())

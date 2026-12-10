@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor/parts.rs b/crates/core/src/actor/parts.rs
+index b7e20bfcf..240ec0644 100644
+--- a/crates/core/src/actor/parts.rs
++++ b/crates/core/src/actor/parts.rs
+@@ -336,7 +336,7 @@ impl Kept {
+             doubt_baseline: None,
+             // A fact about the WAL, not a belief about staged files: it holds while the
+             // rebuilt engine's synced position is where it was noted (`actor::lag`).
+-            own_frame: *own_frame,
++            own_frame: own_frame.and(None),
+             read_lock_violations: *read_lock_violations,
+             scratch_sweep_denied: *scratch_sweep_denied,
+             staging_short: *staging_short,

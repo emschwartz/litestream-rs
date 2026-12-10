@@ -17,6 +17,7 @@ use super::{Actor, Task, Tick, Waiter};
 use crate::failstop::{Observed, QuietFiles, Trip, WalMark, trip};
 use crate::fault::{Fault, Next, SnapshotCause};
 use crate::layout::FileKey;
+use crate::position::Position;
 use crate::source::WalSource;
 use crate::sync::StepEnd;
 
@@ -50,6 +51,34 @@ const fn doubt_only(cause: SnapshotCause) -> bool {
 /// The clock's mark of a committed WAL end.
 const fn mark_of(end: CommittedEnd) -> WalMark {
     WalMark::new(end.salts(), end.offset().frame_index())
+}
+
+/// The clock's mark of where a position's synced frames end.
+fn synced_mark(position: &Position) -> WalMark {
+    WalMark::new(
+        position.cursor().salts(),
+        position.synced().offset().frame_index(),
+    )
+}
+
+/// The engine's own bump frame: just after a PASSIVE of the engine's own that restarted
+/// nothing, the synced position ended at `from` and the WAL at `to`, so the frames between
+/// are that bump and no commit of the application's. A fact about the WAL, so it outlives a
+/// rebuild, and it holds only while the synced position is still `from` and the WAL still
+/// ends at `to`: the same generation and frame count are the same frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OwnFrame {
+    from: WalMark,
+    to: WalMark,
+}
+
+/// The position a step reached, unless the cap stopped it short.
+const fn reached(end: &StepEnd) -> Option<&Position> {
+    match end {
+        StepEnd::Through(reached) => Some(reached.position()),
+        StepEnd::Unproven(position) => Some(position),
+        StepEnd::Limited(_) => None,
+    }
 }
 
 /// Whether a failure of the task can keep a commit off the replica: the tasks a commit passes
@@ -127,7 +156,7 @@ impl Actor {
         }
         let end = wal.committed().ok().map(|read| read.end());
         // The bump frame is gone from the picture once the WAL ends anywhere else.
-        if end.is_some_and(|end| self.kept.own_frame != Some(mark_of(end))) {
+        if end.is_some_and(|end| self.kept.own_frame.map(|own| own.to) != Some(mark_of(end))) {
             self.kept.own_frame = None;
         }
         self.note_doubt_baseline(end);
@@ -165,15 +194,10 @@ impl Actor {
                 .filter(|mark| self.wal_ahead(end) && self.kept.doubt_baseline != Some(*mark)),
             None => self.kept.lag.unstaged_mark(),
         };
-        let synced = self.position().map(|position| {
-            WalMark::new(
-                position.cursor().salts(),
-                position.synced().offset().frame_index(),
-            )
-        });
+        let synced = self.position().map(|position| synced_mark(&position));
         Observed {
             // The engine's own bump frame is no commit; marks past it are.
-            ahead: ahead.filter(|mark| self.kept.own_frame != Some(*mark)),
+            ahead: ahead.filter(|mark| !self.only_own_frame_to(*mark)),
             synced,
             staged: self.staged(),
             pending: self.newest_pending_with_commits(),
@@ -214,22 +238,38 @@ impl Actor {
         }
     }
 
-    /// Whether a snapshot step ended where the WAL held nothing past the synced position: the
-    /// same generation and offset. A commit made since the last tick is in the snapshot, and
-    /// then the snapshot is lag; so is one over a new generation, which the engine sees only
-    /// once it holds a commit. A step under a wal-index reset ahead of the WAL header ends
-    /// unproven, in the header's generation: at the same header and offset as the position
-    /// it is just as quiet, since the first commit after a reset writes a new header.
+    /// Whether a snapshot step ended where the WAL held nothing past the synced position but
+    /// the engine's own bump frame: the same generation and offset, or the bump's end. A
+    /// commit made since the last tick is in the snapshot, and then the snapshot is lag; so is
+    /// one over a new generation, which the engine sees only once it holds a commit. A step
+    /// under a wal-index reset ahead of the WAL header ends unproven, in the header's
+    /// generation: at the same header and offset as the position it is just as quiet, since
+    /// the first commit after a reset writes a new header.
     fn ended_where_synced(&self, end: &StepEnd) -> bool {
-        let reached = match end {
-            StepEnd::Through(reached) => reached.position(),
-            StepEnd::Unproven(position) => position,
-            StepEnd::Limited(_) => return false,
+        let Some(reached) = reached(end) else {
+            return false;
         };
-        let at = |position: &crate::position::Position| {
-            (position.cursor().salts(), position.synced().offset())
-        };
+        let at = |position: &Position| (position.cursor().salts(), position.synced().offset());
         self.position().is_some_and(|was| at(&was) == at(reached))
+            || self.only_own_frame_to(synced_mark(reached))
+    }
+
+    /// Whether a sync step that staged `txs` transactions and ended at `end` staged the
+    /// engine's own bump frame and nothing else: one transaction, from the synced position the
+    /// bump was written over to the WAL end it left. Its page checksum table may not know the
+    /// page the frame rewrites (a boot or a snapshot leaves the table cold), so the file's pages
+    /// alone cannot say it is quiet.
+    pub(super) fn staged_only_own_frame(&self, txs: u32, end: &StepEnd) -> bool {
+        txs == 1 && reached(end).is_some_and(|reached| self.only_own_frame_to(synced_mark(reached)))
+    }
+
+    /// Whether the frames from the synced position to `mark` are the engine's own bump frame
+    /// alone.
+    fn only_own_frame_to(&self, mark: WalMark) -> bool {
+        self.kept.own_frame.is_some_and(|own| {
+            own.to == mark
+                && self.position().map(|position| synced_mark(&position)) == Some(own.from)
+        })
     }
 
     /// Whether a snapshot step with no synced position before it ended where the WAL ended when
@@ -238,12 +278,7 @@ impl Actor {
         let StepEnd::Through(reached) = end else {
             return false;
         };
-        let position = reached.position();
-        let mark = WalMark::new(
-            position.cursor().salts(),
-            position.synced().offset().frame_index(),
-        );
-        self.kept.doubt_baseline == Some(mark)
+        self.kept.doubt_baseline == Some(synced_mark(reached.position()))
     }
 
     /// Notes a file a sync step just staged as `key` as quiet: it changes no page of the state
@@ -255,15 +290,22 @@ impl Actor {
     }
 
     /// Notes where the WAL ended just after a PASSIVE checkpoint of the engine's own that
-    /// restarted nothing: the checkpoint ran on a proof that every frame was synced, so the one
-    /// frame past the synced position is its bump frame, which holds no commit of the
-    /// application's (D81: a commit that changes no page is not lag). Without this the clock
-    /// dates that frame at the checkpoint and a pause past the bound before the tick that syncs
-    /// it, with that sync failing, trips over a replica that holds every commit. A commit
-    /// that landed between the bump and this read would be missed until a sync stages it: a
-    /// late trip, never a false one.
+    /// restarted nothing, and where the synced position ended: the checkpoint ran on a proof
+    /// that every frame was synced, so the frame past the synced position is its bump frame,
+    /// which holds no commit of the application's (D81: a commit that changes no page is not
+    /// lag). Without this the clock dates that frame at the checkpoint and a pause past the
+    /// bound before the tick that syncs it, with that sync failing, trips over a replica that
+    /// holds every commit; so does the file that stages it, a snapshot's included, when the
+    /// replica refuses it (`docs/decisions/D356.md`). A commit that landed between the bump and
+    /// this read would be missed until a commit after it is staged: a late trip, never a false
+    /// one.
     pub(super) fn note_own_frame(&mut self, after: Option<CommittedEnd>) {
-        self.kept.own_frame = after.map(mark_of);
+        self.kept.own_frame = after
+            .zip(self.position())
+            .map(|(after, position)| OwnFrame {
+                from: synced_mark(&position),
+                to: mark_of(after),
+            });
     }
 
     /// Takes the quiet files a boot found among the pending ones.
