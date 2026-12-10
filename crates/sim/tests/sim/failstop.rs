@@ -424,6 +424,36 @@ fn a_trip_reached_on_held_engine_time_after_a_step_back_is_on_time() {
     assert!(age_trips(&report) > 0, "{:?}", report.trips);
 }
 
+/// A multipart upload past the bound whose CompleteMultipartUpload answer comes back cut short
+/// publishes the object, and the engine, which cannot read the answer, counts the upload as
+/// failed with its file still off the replica and trips. The replica holds every commit, but the
+/// engine cannot know it, so the trip is correct (fresh swarm seed 0x4ace75b20a4a30a5, shrunk).
+#[test]
+fn a_trip_on_a_complete_whose_answer_was_cut_short_is_correct() {
+    use lsr_sim::generate::{Hold, HttpFault, HttpShape, WalOp};
+    let ops = [
+        Op::Hold {
+            hold: Hold::Wal(WalOp::RegrowSameSalts(9_192_818_894_832_524_636)),
+            ticks: 38,
+        },
+        Op::Pause {
+            read: 4,
+            millis: 766_517,
+        },
+        Op::HttpFault(HttpFault::TruncateBody(HttpShape::Complete)),
+        Op::Shutdown,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        remote_parts: lsr_sim::remote::Parts::new(64, 1),
+        ..Opts::default()
+    };
+    match run_ops(Seed::new(0x4ace_75b2_0a4a_30a5), &ops, &opts) {
+        Ok(report) => assert!(age_trips(&report) > 0, "{:?}", report.trips),
+        Err(failure) => panic!("{failure}"),
+    }
+}
+
 /// The store refuses conditional writes, so nothing uploads, and the application writes
 /// nothing after its first transaction. A boot with its staging directory lost finds the
 /// database equal to the replica and stages a snapshot that holds no commit. A day-long clock
