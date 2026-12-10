@@ -375,7 +375,7 @@ While any task is degraded, retention pins the newest transaction the replica he
 
 ### Boot
 
-A boot runs on the first tick of every process, and again after a rebuild. In order: list the replica and read back its newest level-0 file; sweep the staged files; read and check the pending staged files (each whole, chained to the one before); read the newest staged file; decide (`core/src/actor.rs`). A failure at any step starts the boot again from the top after the sync task's wait. Nothing is uploaded before the boot finishes.
+A boot runs on the first tick of every process, and again after a rebuild. In order: list the replica and read back its newest level-0 file; sweep the staged files; read and check the pending staged files (each whole, chained to the one before); read the newest staged file; decide (`core/src/actor/boot.rs`). A failure at any step starts the boot again from the top after the sync task's wait. Nothing is uploaded before the boot finishes.
 
 <!-- rows: Boot -->
 
