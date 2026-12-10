@@ -65,6 +65,36 @@ pub(crate) fn ltx(min: u64, max: u64, commit: u32, fill: u8, wal: Option<WalOrig
     encoder.finish(None).unwrap().0
 }
 
+/// A file holding `pages` (page number and fill), of as many pages as its highest.
+pub(crate) fn ltx_pages(
+    min: u64,
+    max: u64,
+    pages: &[(u32, u8)],
+    wal: Option<WalOrigin>,
+) -> Vec<u8> {
+    let commit = pages.iter().map(|(p, _)| *p).max().unwrap();
+    let header = Header::new(HeaderFields {
+        tracked: false,
+        page_size: ps(),
+        commit: commit.max(2),
+        txids: TxidRange::new(txid(min), txid(max)).unwrap(),
+        timestamp: Timestamp::from_unix_millis(
+            1_000_i64.saturating_add(i64::try_from(max).unwrap()),
+        ),
+        pre_apply: None,
+        wal,
+        node_id: 0,
+    })
+    .unwrap();
+    let mut encoder = Encoder::new(Vec::new(), header).unwrap();
+    for (p, fill) in pages {
+        encoder
+            .write_page(pgno(*p), &vec![*fill; ps().bytes()])
+            .unwrap();
+    }
+    encoder.finish(None).unwrap().0
+}
+
 pub(crate) fn put<S: ObjectStore>(store: &S, level: u8, min: u64, max: u64, bytes: &[u8]) {
     block_on(async {
         let created =
