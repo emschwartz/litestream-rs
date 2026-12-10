@@ -49,7 +49,7 @@ pub const fn forced_by(cause: SnapshotCauseKind, at_boot: bool) -> Option<&'stat
     use Forcing::{
         LyingDisk, PositionUnproven, PowerLoss, ReadLockLapsed, RemoteEdited, RemoteFault,
         RunStart, SnapshotRequested, StagedGivenUp, StagedLost, StagingEdited, StagingFault,
-        WalDamaged, WalEmptied, WalRestarted,
+        WalChangedTwice, WalDamaged, WalEmptied, WalRestarted,
     };
     Some(match cause {
         // Nothing staged and nothing on the replica to continue from. Staging may hold nothing
@@ -98,9 +98,10 @@ pub const fn forced_by(cause: SnapshotCauseKind, at_boot: bool) -> Option<&'stat
         ],
         // A running engine holds its read lock and pins the restarts it sees
         // follow it: a restart alone is no reason, one after the lock lapsed,
-        // a fault or damage is.
+        // a second change with no tick between, a fault or damage is.
         SnapshotCauseKind::GenerationChanged => &[
             ReadLockLapsed,
+            WalChangedTwice,
             WalEmptied,
             WalDamaged,
             StagingEdited,
@@ -294,6 +295,16 @@ mod tests {
                 SnapshotCauseKind::GenerationChanged,
                 false,
                 &lapsed,
+                &mut reach,
+            )
+            .unwrap();
+        check.owed = false;
+        let twice = window(&[Forcing::WalRestarted, Forcing::WalChangedTwice]);
+        check
+            .judge(
+                SnapshotCauseKind::GenerationChanged,
+                false,
+                &twice,
                 &mut reach,
             )
             .unwrap();

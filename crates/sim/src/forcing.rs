@@ -75,6 +75,13 @@ pub enum Forcing {
     WalDamaged,
     /// The WAL's header names a new generation.
     WalRestarted,
+    /// The WAL's header changed twice with no tick beginning between the two changes. A
+    /// pinned position follows one change (a restart, `salt1 + 1`, or a new header over a
+    /// generation with no frame), never two: a restart, a write that spilled into the new
+    /// generation and rolled back, and a commit from a connection that never restarted, which
+    /// writes a fresh header with random salts, lose nothing, but look to the position the same
+    /// as a WAL replaced outside SQLite with its unbackfilled commits gone (docs/decisions/D578.md).
+    WalChangedTwice,
     /// The WAL file is gone or holds no whole header.
     WalEmptied,
     /// The WAL changed generation while our read transaction was not held.
@@ -123,6 +130,7 @@ impl Forcing {
             | Self::StagedGivenUp
             | Self::WalDamaged
             | Self::WalRestarted
+            | Self::WalChangedTwice
             | Self::WalEmptied
             | Self::ReadLockLapsed => ForgottenAt::Staging,
             Self::PositionUnproven => ForgottenAt::StagedThrough,
@@ -292,6 +300,13 @@ pub struct Forcings {
     wal: Option<(u32, u32)>,
     /// Whether our read transaction pinned the WAL when last looked at.
     pinned: bool,
+    /// Changes of the WAL's header since the last tick began. A tick follows what changed
+    /// before it began; a second change before the next tick is one the engine never saw on its
+    /// own ([`Forcing::WalChangedTwice`]).
+    changes: u8,
+    /// The application's operation inside the tick under way restarted the WAL, and no look at
+    /// the header has counted that change yet.
+    restarted_in_tick: bool,
     /// The efficiency check.
     snapshots: NeedlessSnapshot,
     /// The safety check.
@@ -317,6 +332,8 @@ impl Forcings {
             bridged: None,
             wal: None,
             pinned: false,
+            changes: 0,
+            restarted_in_tick: false,
             snapshots: NeedlessSnapshot::default(),
             restore_points: LostRestorePoints::default(),
         }
@@ -370,9 +387,37 @@ impl Forcings {
     pub fn note_wal(&mut self, before: Option<(u32, u32)>, after: Option<(u32, u32)>) {
         match (before, after) {
             (Some(_), None) => self.note(Forcing::WalEmptied),
-            (was, Some(now)) if was != Some(now) => self.note(Forcing::WalRestarted),
+            (was, Some(now)) if was != Some(now) => {
+                // The application's restart inside the tick, seen now: counted when it was noted.
+                if !std::mem::take(&mut self.restarted_in_tick) {
+                    self.count_change(Self::note);
+                }
+                self.note(Forcing::WalRestarted);
+            }
             (None | Some(_), Some(_)) | (None, None) => {}
         }
+    }
+
+    /// Notes that the application's operation inside the tick under way restarted the WAL.
+    pub fn note_restart_in_tick(&mut self) {
+        self.count_change(Self::note_in_tick);
+        self.restarted_in_tick = true;
+        self.note_in_tick(Forcing::WalRestarted);
+    }
+
+    /// Counts a change of the WAL's header, noting the second since the last tick began through
+    /// `note`.
+    fn count_change(&mut self, note: fn(&mut Self, Forcing)) {
+        self.changes = self.changes.saturating_add(1);
+        if self.changes > 1 {
+            note(self, Forcing::WalChangedTwice);
+        }
+    }
+
+    /// A tick begins, after the look at the WAL before it: it follows every change so far.
+    pub fn tick_begins(&mut self) {
+        self.changes = 0;
+        self.restarted_in_tick = false;
     }
 
     /// A new engine: its counter starts again from zero.
@@ -1077,5 +1122,29 @@ mod tests {
             forcings.window,
             BTreeSet::from([Forcing::WalRestarted, Forcing::WalEmptied])
         );
+    }
+
+    #[test]
+    fn a_second_wal_header_change_before_a_tick_is_noted() {
+        let twice = |forcings: &Forcings| forcings.window.contains(&Forcing::WalChangedTwice);
+        let mut forcings = Forcings::new();
+        forcings.window.clear();
+        forcings.note_wal(Some((1, 2)), Some((2, 7)));
+        assert!(!twice(&forcings));
+        // A tick between the two changes followed the first.
+        forcings.tick_begins();
+        forcings.note_wal(Some((2, 7)), Some((9, 3)));
+        assert!(!twice(&forcings));
+        forcings.note_wal(Some((9, 3)), Some((4, 4)));
+        assert!(twice(&forcings));
+        // A restart inside a tick, then seen by the look after it, is one change; a second
+        // before the next tick is the second.
+        forcings.window.clear();
+        forcings.tick_begins();
+        forcings.note_restart_in_tick();
+        forcings.see_wal_after_tick(Some((5, 1)), true);
+        assert!(!twice(&forcings));
+        forcings.see_wal(Some((8, 8)), true);
+        assert!(twice(&forcings));
     }
 }
