@@ -105,6 +105,10 @@ const SETS: &[(&str, &str)] = &[
         "The store: path-style or virtual-host-style addressing.",
     ),
     (
+        "settings.ca-file",
+        "The store: `S3Config::ca_file`, a PEM file whose certificates the replica's S3 client trusts besides the system's roots (the credential sources' client does not). `~` is expanded; a file that cannot be read or holds no certificate refuses the config at load.",
+    ),
+    (
         "settings.part-size",
         "The store: the `S3Config` multipart part size.",
     ),

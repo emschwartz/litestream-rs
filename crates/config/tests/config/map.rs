@@ -621,17 +621,6 @@ fn s3_refusals() {
         s3_refusal("      url: s3://b/p?storageClass=GLACIER\n"),
         ReplicaProblem::QueryNotInV1 { .. }
     ));
-    for name in ["caFile", "ca-file"] {
-        let refusal = s3_refusal(&format!("      url: s3://b/p?{name}=/ca.pem\n"));
-        assert!(
-            matches!(&refusal, ReplicaProblem::QueryNotInV1 { name: n, .. } if n == name),
-            "{refusal:?}"
-        );
-        let shown = refusal.to_string();
-        for words in [name, "SSL_CERT_FILE", "SSL_CERT_DIR", "certificate store"] {
-            assert!(shown.contains(words), "{words} in {shown}");
-        }
-    }
     planned("dbs:\n  - path: /data/app.db\n    replica:\n      url: s3://b/p?caFile=\n");
     assert!(matches!(
         s3_refusal("      url: s3://b/p?forcePathstyle=true\n"),
@@ -1151,4 +1140,199 @@ fn an_empty_meta_path_is_the_current_directory_as_go() {
     assert_eq!(db.meta_dir(), Path::new("/work"));
     let db = one(&db_with("    meta-path: ~\n"));
     assert_eq!(db.meta_dir(), Path::new("/data/.app.db-litestream"));
+}
+
+/// A self-signed CA certificate (P-256, valid to 2126), as a `ca-file` holds.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBYjCCAQigAwIBAgIUfEvwUWEZRGpqqIZgIvKuosiQqHwwCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLbHNyIHRlc3QgY2EwIBcNMjYxMjEwMDEyMzAwWhgPMjEyNjEx
+MTYwMTIzMDBaMBYxFDASBgNVBAMMC2xzciB0ZXN0IGNhMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEo1fCBExHHjEnpVKOrHod9Alev8aW0Qou08smQlJGat3q5HDw
+F7VYwA8hGrgdKs5zxz9tM+TJEdC+vnFXX/NAYqMyMDAwHQYDVR0OBBYEFMeavid4
+zDw2D/kqkl/LADwYWLgAMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAw
+RQIgQkWbXgCSmG0LEqu+H3HlgXDfXdfZ9wL+2B9hUxoxz7sCIQCZTY+qjLSZ8K2L
+1xHUeg7wuIrZGH5eq0nm2171Bw090w==
+-----END CERTIFICATE-----
+";
+
+/// The home and current directory both at `dir`, for a `ca-file` on disk.
+struct At(PathBuf);
+
+impl Env for At {
+    fn var(&self, _name: &str) -> Option<String> {
+        None
+    }
+    fn pid(&self) -> u32 {
+        4242
+    }
+    fn home_dir(&self) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+    fn current_dir(&self) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+}
+
+/// The CA file the store would trust for the one database of `text`, mapped in `dir`.
+fn ca_file_of(text: &str, dir: &Path) -> Option<PathBuf> {
+    let plan = planned_with(text, &At(dir.to_owned()));
+    let [db] = plan.dbs() else {
+        panic!("one database: {plan:#?}");
+    };
+    s3_config(db).ca_file().map(|ca| ca.path().to_owned())
+}
+
+/// Go's `TestNewS3ReplicaFromConfig_CAFile` (`cmd/litestream/main_test.go`) and
+/// `TestNewReplicaClientFromURL_CAFile`: where the file comes from, and which wins.
+#[test]
+fn a_ca_file_comes_from_the_replica_the_top_level_or_the_url() {
+    let dir = TempDir::new().unwrap();
+    let base = dir.path();
+    for name in ["global", "replica", "query", "config", "camel"] {
+        std::fs::write(base.join(format!("{name}.pem")), CA_PEM).unwrap();
+    }
+    std::fs::create_dir(base.join("certs")).unwrap();
+    std::fs::write(base.join("certs/ca.pem"), CA_PEM).unwrap();
+    let db = |global: &str, replica: &str| {
+        format!("{global}\ndbs:\n  - path: /tmp/ca.db\n    replica:\n      {replica}\n")
+    };
+    let at = |name: &str| Some(base.join(name));
+    let cases = [
+        ("Default", db("", "url: s3://bucket/db"), None),
+        (
+            "ReplicaYAML",
+            db(
+                "",
+                &format!(
+                    "type: s3\n      bucket: bucket\n      ca-file: {}/replica.pem",
+                    base.display()
+                ),
+            ),
+            at("replica.pem"),
+        ),
+        (
+            "GlobalInherited",
+            db(
+                &format!("ca-file: {}/global.pem", base.display()),
+                "url: s3://bucket/db",
+            ),
+            at("global.pem"),
+        ),
+        (
+            "ReplicaOverridesGlobal",
+            db(
+                &format!("ca-file: {}/global.pem", base.display()),
+                &format!(
+                    "url: s3://bucket/db\n      ca-file: {}/replica.pem",
+                    base.display()
+                ),
+            ),
+            at("replica.pem"),
+        ),
+        (
+            "EmptyReplicaValueInheritsGlobal",
+            db(
+                &format!("ca-file: {}/global.pem", base.display()),
+                "url: s3://bucket/db\n      ca-file: \"\"",
+            ),
+            at("global.pem"),
+        ),
+        (
+            "QueryHyphenated",
+            db(
+                "",
+                &format!("url: s3://bucket/db?ca-file={}/query.pem", base.display()),
+            ),
+            at("query.pem"),
+        ),
+        (
+            "QueryCamelCase",
+            db(
+                "",
+                &format!("url: s3://bucket/db?caFile={}/query.pem", base.display()),
+            ),
+            at("query.pem"),
+        ),
+        (
+            "QueryCamelCaseOverHyphenated",
+            db(
+                "",
+                &format!(
+                    "url: s3://bucket/db?ca-file={0}/query.pem&caFile={0}/camel.pem",
+                    base.display()
+                ),
+            ),
+            at("camel.pem"),
+        ),
+        (
+            "ConfigOverridesQuery",
+            db(
+                "",
+                &format!(
+                    "url: s3://bucket/db?ca-file={0}/query.pem\n      ca-file: {0}/config.pem",
+                    base.display()
+                ),
+            ),
+            at("config.pem"),
+        ),
+        (
+            "HomeDirExpansion",
+            db(
+                "",
+                "type: s3\n      bucket: bucket\n      ca-file: ~/certs/ca.pem",
+            ),
+            at("certs/ca.pem"),
+        ),
+        (
+            "RelativeToTheCurrentDirectory",
+            db(
+                "",
+                "type: s3\n      bucket: bucket\n      ca-file: certs/ca.pem",
+            ),
+            at("certs/ca.pem"),
+        ),
+    ];
+    for (name, text, want) in cases {
+        assert_eq!(ca_file_of(&text, base), want, "{name}:\n{text}");
+    }
+}
+
+/// Go's `MissingCAFileReturnsError`, `InvalidPEMCAFileReturnsError` and
+/// `EmptyCAFileReturnsError`: refused here at load, where Go refuses when the replica starts.
+#[test]
+fn a_ca_file_that_cannot_be_used_refuses_the_replica() {
+    let dir = TempDir::new().unwrap();
+    let base = dir.path();
+    std::fs::write(base.join("invalid.pem"), "not a valid pem file").unwrap();
+    std::fs::write(base.join("empty.pem"), "").unwrap();
+    for (file, error) in [
+        (
+            "absent.pem",
+            lsr_store_s3::ConfigError::CaFileUnreadable(std::io::ErrorKind::NotFound),
+        ),
+        (
+            "invalid.pem",
+            lsr_store_s3::ConfigError::CaFileNoCertificates,
+        ),
+        ("empty.pem", lsr_store_s3::ConfigError::CaFileNoCertificates),
+    ] {
+        let text = format!(
+            "dbs:\n  - path: /data/app.db\n    replica:\n      url: s3://b/p\n      ca-file: {file}\n"
+        );
+        let loaded = GoConfig::parse(&text, Expand::Off, &At(base.to_owned())).unwrap();
+        let problems = match plan(&loaded.config, &At(base.to_owned())) {
+            Ok(plan) => panic!("mapped: {plan:#?}"),
+            Err(error) => error.problems().to_vec(),
+        };
+        let want = ReplicaProblem::CaFile {
+            path: base.join(file),
+            error,
+        };
+        assert!(
+            matches!(problems.as_slice(), [p] if p.kind == MapProblemKind::Replica(want.clone())),
+            "{file}: {problems:#?}"
+        );
+        let shown = problems.first().unwrap().to_string();
+        assert!(shown.contains("ca-file") && shown.contains(file), "{shown}");
+    }
 }

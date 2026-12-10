@@ -3,11 +3,15 @@
 //! The daemon's mapping of a `url:` key (`map`) and the command line's `--replica`
 //! (`lsr-cli`'s args tests) both run through it.
 
-use lsr_config::{ReplicaProblem, S3Overrides, S3Url, s3_config};
+use lsr_config::{ProcessEnv, ReplicaProblem, S3Overrides, S3Url, s3_config};
 use lsr_store_s3::{ConfigError, PartSize, Provider, S3Config, UrlStyle};
 
 fn read(text: &str) -> Result<S3Config, ReplicaProblem> {
-    s3_config(Some(S3Url::parse(text)?), &S3Overrides::default())
+    s3_config(
+        Some(S3Url::parse(text)?),
+        &S3Overrides::default(),
+        &ProcessEnv,
+    )
 }
 
 #[test]
@@ -55,7 +59,10 @@ fn a_bucket_with_no_path_is_a_replica_at_the_root_of_the_bucket() {
         ..S3Overrides::default()
     };
     assert_eq!(
-        s3_config(Some(url), &over).unwrap().prefix().as_str(),
+        s3_config(Some(url), &over, &ProcessEnv)
+            .unwrap()
+            .prefix()
+            .as_str(),
         "p",
         "an empty override counts as unset"
     );
@@ -63,7 +70,13 @@ fn a_bucket_with_no_path_is_a_replica_at_the_root_of_the_bucket() {
         bucket: Some("b"),
         ..S3Overrides::default()
     };
-    assert_eq!(s3_config(None, &bucket_only).unwrap().prefix().as_str(), "");
+    assert_eq!(
+        s3_config(None, &bucket_only, &ProcessEnv)
+            .unwrap()
+            .prefix()
+            .as_str(),
+        ""
+    );
 }
 
 #[test]
@@ -130,7 +143,7 @@ fn overrides_win_over_the_url() {
         path: Some(""),
         ..S3Overrides::default()
     };
-    let config = s3_config(Some(url), &over).unwrap();
+    let config = s3_config(Some(url), &over, &ProcessEnv).unwrap();
     assert_eq!(config.region().as_str(), "eu-west-1");
     assert_eq!(
         config.endpoint().url().as_str(),
@@ -143,9 +156,9 @@ fn overrides_win_over_the_url() {
         ..over
     };
     let url = S3Url::parse("s3://b/p?endpoint=http://a:1").unwrap();
-    let config = s3_config(Some(url), &set).unwrap();
+    let config = s3_config(Some(url), &set, &ProcessEnv).unwrap();
     assert_eq!(config.style(), UrlStyle::VirtualHost);
-    let none = s3_config(None, &S3Overrides::default());
+    let none = s3_config(None, &S3Overrides::default(), &ProcessEnv);
     assert_eq!(none, Err(ReplicaProblem::BucketRequired));
 }
 

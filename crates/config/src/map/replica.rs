@@ -112,6 +112,17 @@ pub enum ReplicaProblem {
     /// The S3 store refuses the result.
     #[error("{0}")]
     S3(S3Error),
+    /// The CA file's path cannot be expanded.
+    #[error("ca-file: {0}")]
+    CaFilePath(crate::expand::PathError),
+    /// The CA file cannot be read, or holds no certificate.
+    #[error("ca-file {}: {error}", .path.display())]
+    CaFile {
+        /// The file, expanded.
+        path: PathBuf,
+        /// Why it cannot be used.
+        error: S3Error,
+    },
 }
 
 fn refuse(at: &KeyPath, found: &mut Found, problem: ReplicaProblem) {
@@ -127,7 +138,7 @@ pub(super) fn map(
 ) -> Option<ReplicaPlan> {
     match replica.kind() {
         ReplicaKind::File => file(at, replica, env, found).map(ReplicaPlan::File),
-        ReplicaKind::S3 => s3(at, replica, found),
+        ReplicaKind::S3 => s3(at, replica, env, found),
     }
 }
 
@@ -217,7 +228,12 @@ fn legacy_or(
     Some(legacy)
 }
 
-fn s3(at: &KeyPath, replica: &ReplicaConfig, found: &mut Found) -> Option<ReplicaPlan> {
+fn s3(
+    at: &KeyPath,
+    replica: &ReplicaConfig,
+    env: &dyn Env,
+    found: &mut Found,
+) -> Option<ReplicaPlan> {
     let s3 = replica.s3();
     if replica.url().is_some() && replica.path().is_some() {
         refuse(at, found, ReplicaProblem::S3UrlAndPath);
@@ -247,8 +263,9 @@ fn s3(at: &KeyPath, replica: &ReplicaConfig, found: &mut Found) -> Option<Replic
         force_path_style: s3.force_path_style(),
         part_size: s3.part_size(),
         concurrency: s3.concurrency(),
+        ca_file: s3.ca_file(),
     };
-    let config = match s3_config(url, &over) {
+    let config = match s3_config(url, &over, env) {
         Ok(config) => config,
         Err(problem) => {
             refuse(at, found, problem);

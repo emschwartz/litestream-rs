@@ -1,9 +1,9 @@
 diff --git a/crates/store-s3/src/ureq_transport.rs b/crates/store-s3/src/ureq_transport.rs
-index 32d67f9bc..fd92a6fcb 100644
+index dd18887c6..a5c79a4d1 100644
 --- a/crates/store-s3/src/ureq_transport.rs
 +++ b/crates/store-s3/src/ureq_transport.rs
-@@ -35,7 +35,7 @@ use crate::transport::{
- use crate::trust::{self, Roots};
+@@ -44,7 +44,7 @@ use crate::trust::{self, Roots};
+ use crate::{CaFile, ConfigError, S3Config};
  
  /// Idle connections the pool keeps: the widest batch the store sends at once.
 -const POOL_IDLE: usize = crate::CREATION_TIME_CONCURRENCY.get();

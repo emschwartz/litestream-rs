@@ -27,6 +27,9 @@ type lsrDumpReplica struct {
 	Type   string `json:"type"`
 	Path   string `json:"path"`
 	Bucket string `json:"bucket,omitempty"`
+	// CAFile is the S3 client's ca-file as NewS3ReplicaClientFromConfig expanded it. Go reads
+	// the file only when the replica starts, so a file that cannot be used still builds here.
+	CAFile string `json:"ca_file,omitempty"`
 	// Credentials, only when LSR_DUMP_CREDENTIALS is set: they are resolved as the S3
 	// client's Init resolves them, which reads the shared files and may reach for IMDS.
 	Credentials *lsrDumpCredentials `json:"credentials,omitempty"`
@@ -103,6 +106,7 @@ type lsrDumpReplicaConfig struct {
 	ForcePathStyle  *bool  `json:"force_path_style"`
 	PartSize        *int64 `json:"part_size"`
 	Concurrency     *int64 `json:"concurrency"`
+	CAFile          string `json:"ca_file"`
 }
 
 func init() {
@@ -170,7 +174,7 @@ func lsrDumpReplicaOf(r *litestream.Replica) lsrDumpReplica {
 	case *file.ReplicaClient:
 		return lsrDumpReplica{Type: "file", Path: client.Path()}
 	case *s3.ReplicaClient:
-		out := lsrDumpReplica{Type: "s3", Path: client.Path, Bucket: client.Bucket}
+		out := lsrDumpReplica{Type: "s3", Path: client.Path, Bucket: client.Bucket, CAFile: client.CAFile}
 		if os.Getenv("LSR_DUMP_CREDENTIALS") != "" {
 			out.Credentials = lsrDumpResolve(client)
 		}
@@ -273,6 +277,7 @@ func lsrDumpConfigOf(c *Config) *lsrDumpConfig {
 				Endpoint:        r.Endpoint,
 				ForcePathStyle:  r.ForcePathStyle,
 				Concurrency:     lsrInt(r.Concurrency),
+				CAFile:          r.CAFile,
 			}
 			if r.PartSize != nil {
 				v := int64(*r.PartSize)

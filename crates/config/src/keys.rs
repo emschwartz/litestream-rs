@@ -6,9 +6,6 @@
 //! each replica, as Go inlines it.
 //!
 //! Classification calls beyond the plan's list, each with its reason:
-//! - `ca-file` is off-only, not no-effect: ignoring it would refuse the very endpoint it was
-//!   set for, and Go's other TLS key, `skip-verify`, has no effect only because verifying is
-//!   the safe side. The refusal names the ways to trust a private CA today.
 //! - `sse-*` and `storage-class` are off-only (refused when set), not no-effect:
 //!   ignoring them would write unencrypted objects, or objects in another
 //!   storage class, where the operator asked otherwise (Go itself refuses
@@ -120,11 +117,6 @@ const fn key(name: &'static str, read: Read, rule: Rule) -> Key {
 use Read::{Any, Bool, Bytes, Duration, Int, List, Map, Maps, Secret, Str, StrPtr, Uint32};
 use Rule::{Implemented, NoEffect};
 
-/// Go's `ca-file` (v0.5.19 and later): not built until someone asks for it (#595,
-/// docs/decisions/D373.md). The refusal says how to trust a private CA today, through the roots
-/// the store already reads (`lsr_store_s3`'s trust module doc).
-const CA_FILE: &str = "a CA file in the config (add the CA to the system's certificate store instead; on Linux, SSL_CERT_FILE or SSL_CERT_DIR, when set, is read in place of that store)";
-
 const fn off_only(name: &'static str, read: Read, at: OffValue, feature: &'static str) -> Key {
     key(name, read, Rule::OffOnly(at, feature))
 }
@@ -169,7 +161,7 @@ const SETTINGS: &[Key] = &[
         Bool,
         NoEffect("litestream-rs always verifies TLS certificates"),
     ),
-    off_only("ca-file", Str, OffValue::Empty, CA_FILE),
+    key("ca-file", Str, Implemented),
     off_only("storage-class", Str, OffValue::Empty, "an S3 storage class"),
     key("part-size", Bytes, Implemented),
     key("concurrency", Int, Implemented),

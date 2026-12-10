@@ -199,6 +199,96 @@ fn get(transport: &dyn Transport, url: &Url) -> Result<u16, TransportError> {
         .map(|response| response.status())
 }
 
+/// A configuration whose endpoint is `url`'s server, trusting `ca_file` when given.
+fn config_for(url: &Url, ca_file: Option<crate::CaFile>) -> crate::S3Config {
+    let endpoint = crate::Endpoint::new(&url[..url::Position::BeforePath]).expect("endpoint");
+    let config = crate::S3Config::new(
+        endpoint,
+        crate::BucketName::new("b").expect("bucket"),
+        crate::Prefix::new("").expect("prefix"),
+    );
+    match ca_file {
+        Some(ca_file) => config.with_ca_file(ca_file),
+        None => config,
+    }
+}
+
+/// Go's `ca-file`: the clients built for a configuration with a CA file trust its CA; the
+/// clients built for one without it, and the credential sources' client, which never reads one
+/// (`UreqTransport::new`), refuse it. On macOS and Windows the ureq client refuses to be built
+/// with a CA file rather than trade the operating system's verifier for a list of roots.
+#[test]
+fn the_clients_built_for_a_configuration_trust_its_ca_file() {
+    let pki = Pki::new();
+    let url = pki.serve();
+    let ca_file = crate::CaFile::read(&pki.ca()).expect("the CA file");
+    let with = config_for(&url, Some(ca_file));
+    let without = config_for(&url, None);
+    #[cfg(feature = "ureq")]
+    {
+        let client = |config| crate::UreqTransport::for_config(config).expect("a TLS provider");
+        if cfg!(all(unix, not(target_vendor = "apple"))) {
+            assert_eq!(get(&client(&with), &url), Ok(200), "ureq");
+        } else {
+            assert_eq!(
+                crate::UreqTransport::for_config(&with).map(|_built| ()),
+                Err(crate::ConfigError::CaFileWithPlatformVerifier),
+                "ureq"
+            );
+        }
+        assert_eq!(
+            get(&client(&without), &url),
+            Err(TransportError::Tls),
+            "ureq"
+        );
+        let credentials = crate::UreqTransport::new(DEADLINE).expect("a TLS provider");
+        assert_eq!(
+            get(&credentials, &url),
+            Err(TransportError::Tls),
+            "credentials"
+        );
+    }
+    #[cfg(feature = "reqwest")]
+    {
+        let client = |config| crate::ReqwestTransport::for_config(config).expect("transport");
+        assert_eq!(get(&client(&with), &url), Ok(200), "reqwest");
+        assert_eq!(
+            get(&client(&without), &url),
+            Err(TransportError::Tls),
+            "reqwest"
+        );
+    }
+}
+
+/// A CA file adds to the system's roots, as Go appends it to its system pool: every system
+/// root is still there (Linux and the BSDs), or the operating system's verifier still runs
+/// (macOS and Windows).
+#[test]
+fn a_ca_file_adds_to_the_system_roots_rather_than_replacing_them() {
+    let pki = Pki::new();
+    let ca_file = crate::CaFile::read(&pki.ca()).expect("the CA file");
+    let added = ca_file.certs().to_vec();
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    {
+        let system = match super::roots(None) {
+            super::Roots::Certs(certs) => certs,
+            super::Roots::Mozilla => Vec::new(),
+        };
+        let super::Roots::Certs(both) = super::roots(Some(&ca_file)) else {
+            panic!("a CA file gives certificates");
+        };
+        assert_eq!(both, [system, added].concat());
+    }
+    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+    {
+        assert!(matches!(super::roots(None), super::Roots::Platform));
+        assert!(matches!(
+            super::roots(Some(&ca_file)),
+            super::Roots::PlatformAnd(extra) if extra == added
+        ));
+    }
+}
+
 /// Child half of `the_default_clients_read_the_process_environment`: run by
 /// that test in a process of its own, with the variables it sets. Run alone,
 /// without them, it has nothing to check.

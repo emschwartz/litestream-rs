@@ -55,6 +55,7 @@ use crate::transport::{
 };
 use crate::transport::{MAX_BODY, PANICKED, map_io};
 use crate::trust;
+use crate::{CaFile, S3Config};
 
 /// Why a [`ReqwestTransport`] could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -125,9 +126,22 @@ impl ReqwestTransport {
     /// # Errors
     /// [`ReqwestSetupError`] when the client or the runtime cannot be built.
     pub fn new(deadline: Duration) -> Result<Self, ReqwestSetupError> {
+        Self::trusting(deadline, None)
+    }
+
+    /// The store's own client and runtime for `config`: [`Self::new`] with the configuration's
+    /// deadline, trusting its CA file besides the system's roots (the `trust` module).
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn for_config(config: &S3Config) -> Result<Self, ReqwestSetupError> {
+        Self::trusting(config.deadline(), config.ca_file())
+    }
+
+    fn trusting(deadline: Duration, ca_file: Option<&CaFile>) -> Result<Self, ReqwestSetupError> {
         let provider =
             trust::crypto_provider().map_err(|_none| ReqwestSetupError::NoTlsProvider)?;
-        let tls = trust::rustls_config(trust::system(), provider)
+        let tls = trust::rustls_config(trust::roots(ca_file), provider)
             .map_err(|_tls| ReqwestSetupError::Client)?;
         let bounds = Bounds::new(deadline);
         let client = reqwest::Client::builder()
@@ -146,7 +160,8 @@ impl ReqwestTransport {
         })
     }
 
-    /// The application's client, on the store's own runtime.
+    /// The application's client, on the store's own runtime. It keeps its own roots: a
+    /// configuration's CA file is not added to them.
     ///
     /// # Errors
     /// [`ReqwestSetupError::Runtime`] when the runtime cannot be started.
@@ -540,7 +555,7 @@ mod tests {
     /// a rustls config (or a process default provider) to build one.
     fn app_client() -> reqwest::Client {
         let provider = trust::crypto_provider().expect("a TLS provider");
-        let tls = trust::rustls_config(trust::system(), provider).expect("tls config");
+        let tls = trust::rustls_config(trust::roots(None), provider).expect("tls config");
         reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .build()

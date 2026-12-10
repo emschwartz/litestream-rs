@@ -9,6 +9,20 @@
 //!   `rustls-platform-verifier`, as Go asks it there: its revocation checks and
 //!   system trust policy apply, and neither variable is read.
 //!
+//! A replica's CA file (Go's `ca-file`, [`CaFile`]) adds its certificates to those roots in the
+//! clients built for that replica's configuration, as Go adds them to its system pool:
+//!
+//! - **Linux and the BSDs.** The system's roots and the file's. With no system roots, the
+//!   file's alone, as Go's empty system pool plus the file; Mozilla's are the fallback only
+//!   when there is no file.
+//! - **macOS and Windows.** The reqwest client asks the operating system's verifier with the
+//!   file's certificates as extra roots, as Go does there. ureq takes that verifier or a list of
+//!   roots, never both, so its client refuses a CA file
+//!   (`ConfigError::CaFileWithPlatformVerifier`) rather than drop the verifier's own checks,
+//!   such as revocation (`docs/decisions/D545.md`).
+//!
+//! The credential sources' client (`chain.rs`) never reads a CA file, as Go's does not.
+//!
 //! The roots are loaded each time a client is built, which is once per store.
 //! An application that passes its own `reqwest::Client` keeps whatever that
 //! client trusts.
@@ -17,10 +31,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
-#[cfg(all(unix, not(target_vendor = "apple")))]
 use rustls::pki_types::CertificateDer;
 
-use crate::ConfigError;
+use crate::{CaFile, ConfigError};
 
 /// What a client the store builds verifies server certificates against.
 #[derive(Debug, Clone)]
@@ -34,24 +47,44 @@ pub(crate) enum Roots {
     /// The operating system's verifier.
     #[cfg(not(all(unix, not(target_vendor = "apple"))))]
     Platform,
+    /// The operating system's verifier, and a CA file's certificates besides: at least one.
+    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+    #[cfg_attr(
+        not(any(feature = "reqwest", test)),
+        expect(
+            dead_code,
+            reason = "only the reqwest client hands the certificates to the verifier; ureq refuses a CA file here"
+        )
+    )]
+    PlatformAnd(Vec<CertificateDer<'static>>),
 }
 
-/// The system's roots, or Mozilla's when it has none. A certificate that cannot be read
-/// is skipped.
+/// The system's roots and the CA file's, or Mozilla's when there are neither. A
+/// certificate that cannot be read is skipped.
 #[cfg(all(unix, not(target_vendor = "apple")))]
-pub(crate) fn system() -> Roots {
-    let loaded = rustls_native_certs::load_native_certs();
-    if loaded.certs.is_empty() {
+pub(crate) fn roots(ca_file: Option<&CaFile>) -> Roots {
+    let mut certs = rustls_native_certs::load_native_certs().certs;
+    certs.extend(
+        ca_file
+            .map(CaFile::certs)
+            .unwrap_or_default()
+            .iter()
+            .cloned(),
+    );
+    if certs.is_empty() {
         Roots::Mozilla
     } else {
-        Roots::Certs(loaded.certs)
+        Roots::Certs(certs)
     }
 }
 
-/// The operating system's verifier.
+/// The operating system's verifier, with the CA file's certificates besides.
 #[cfg(not(all(unix, not(target_vendor = "apple"))))]
-pub(crate) fn system() -> Roots {
-    Roots::Platform
+pub(crate) fn roots(ca_file: Option<&CaFile>) -> Roots {
+    match ca_file {
+        None => Roots::Platform,
+        Some(ca_file) => Roots::PlatformAnd(ca_file.certs().to_vec()),
+    }
 }
 
 /// The crypto provider of the clients the store builds, by rustls's own rule: the one the
@@ -103,6 +136,14 @@ pub(crate) fn rustls_config(
             .with_custom_certificate_verifier(Arc::new(rustls_platform_verifier::Verifier::new(
                 provider,
             )?)),
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        Roots::PlatformAnd(extra) => {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(
+                    rustls_platform_verifier::Verifier::new_with_extra_roots(extra, provider)?,
+                ))
+        }
     };
     Ok(builder.with_no_client_auth())
 }

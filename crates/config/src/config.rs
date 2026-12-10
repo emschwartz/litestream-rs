@@ -448,6 +448,7 @@ pub struct S3Settings {
     pub(crate) force_path_style: Option<bool>,
     pub(crate) part_size: Option<u64>,
     pub(crate) concurrency: Option<u64>,
+    pub(crate) ca_file: Option<String>,
 }
 
 impl S3Settings {
@@ -491,6 +492,12 @@ impl S3Settings {
     #[must_use]
     pub fn concurrency(&self) -> Option<u64> {
         self.concurrency
+    }
+    /// `ca-file`, the replica's or else the top level's, as written: `~` is expanded when the
+    /// store's configuration is built.
+    #[must_use]
+    pub fn ca_file(&self) -> Option<&str> {
+        self.ca_file.as_deref()
     }
 }
 

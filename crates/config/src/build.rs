@@ -434,6 +434,11 @@ fn build_replica(fields: &Fields, top: &Fields, walk: &mut Walk) -> Option<Repli
                 .int("concurrency", walk)
                 .and_then(|n| u64::try_from(n).ok())
                 .filter(|n| *n > 0),
+            // Go copies the top level's in when the replica's is empty, not only when unset.
+            ca_file: fields
+                .string("ca-file", walk)
+                .filter(|path| !path.is_empty())
+                .or_else(|| top.string("ca-file", walk)),
         },
     })
 }
