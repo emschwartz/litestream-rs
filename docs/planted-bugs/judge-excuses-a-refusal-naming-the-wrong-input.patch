@@ -1,0 +1,19 @@
+diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
+index 9f13730e6..efa673e60 100644
+--- a/crates/core/src/compact.rs
++++ b/crates/core/src/compact.rs
+@@ -746,7 +746,13 @@ impl Merge {
+         };
+         let size = self.first.header.page_size();
+         match first_unrewritten(lo, hi, shortest.header.pages(), size) {
+-            Some(pgno) => Err(shortest.reader.fault(InputFault::PageNotRewritten { pgno })),
++            // Planted: the refusal names the newest input, not the one that shrank.
++            Some(pgno) => Err(self
++                .all()
++                .last()
++                .unwrap_or(shortest)
++                .reader
++                .fault(InputFault::PageNotRewritten { pgno })),
+             None => Ok(()),
+         }
+     }
