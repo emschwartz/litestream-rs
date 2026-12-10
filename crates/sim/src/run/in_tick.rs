@@ -99,7 +99,7 @@ impl Runner {
             return;
         };
         if ran.restarted {
-            self.forcings.note_in_tick(Forcing::WalRestarted);
+            self.forcings.note_restart_in_tick();
         }
         if ran.emptied {
             self.forcings.note_in_tick(Forcing::WalEmptied);

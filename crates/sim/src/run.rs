@@ -1658,6 +1658,7 @@ impl Runner {
             self.w.sqlite.wal_header_salts(),
             self.w.sqlite.our_reader_pins_wal(),
         );
+        self.forcings.tick_begins();
     }
 
     /// Keeps a task's wait announced in the tick only when a request of that task failed in it,

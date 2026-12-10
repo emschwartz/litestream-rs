@@ -549,3 +549,55 @@ fn a_damaged_staged_file_the_replica_no_longer_holds_forces_the_snapshot() {
         2
     );
 }
+
+/// The engine's PASSIVE ends with its read transaction retaken on mark 0 over a WAL whose every
+/// frame is in the database. Before its sequence bump, the application starts a transaction that
+/// restarts the WAL (`salt1 + 1`) and spills a page into the new generation, then rolls it back:
+/// that generation holds no frame. Another connection, one that never restarted the WAL, commits
+/// next and writes a fresh header with random salts. Nothing committed was lost, but the pinned
+/// position at the end of the old generation sees two changes it cannot tell from a WAL replaced
+/// outside SQLite, and the engine snapshots for `GenerationChanged`. The judge takes the second
+/// change as forcing it (simulator seed 0x467047be241e8091, shrunk; docs/decisions/D578.md).
+#[test]
+fn a_fresh_wal_header_over_the_empty_generation_a_restart_left_justifies_a_snapshot() {
+    let ops = [
+        Op::Shutdown,
+        Op::Tick,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::OtherConnectionCommit { pages: 4 },
+        Op::Shrink { pages: 1 },
+        // The tick checkpoints; the application spills between the PASSIVE and the bump.
+        Op::AppInTick {
+            at: AppAt::Before(SourceOp::BumpSeq),
+            op: AppOp::Spill { pages: 1 },
+        },
+        Op::Rollback,
+        Op::OtherConnectionCommit { pages: 1 },
+        Op::Tick,
+        Op::Restore,
+    ];
+    let opts = Opts {
+        trace: true,
+        // A low TRUNCATE threshold makes the tick with the spill run a checkpoint.
+        truncate_pages: std::num::NonZeroU32::new(7),
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(1), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!(
+            "step {}: {}\n{:#?}",
+            failure.step, failure.violation, failure.trace
+        ),
+    };
+    assert!(
+        report
+            .reach
+            .get("needless_snapshot.forced.GenerationChanged")
+            > 0,
+        "{:#?}",
+        report.trace
+    );
+}
