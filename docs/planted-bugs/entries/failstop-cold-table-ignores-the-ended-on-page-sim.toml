@@ -1,0 +1,9 @@
+name = "failstop-cold-table-ignores-the-ended-on-page-sim"
+patch = "failstop-cold-table-ignores-the-ended-on-page"
+fix = "claude/failstop-unrepl"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "failstop::a_bridge_over_an_earlier_processs_bump_frame_does_not_trip",
+]
+unaided_miss = "Needs a restart with the engine's own bump frame unsynced, staging wiped so the next process bridges from the replica, and the bridge's upload refused past the age bound: fresh swarm seed 0x4c6cf30fc49c70b2 shrunk to it once."

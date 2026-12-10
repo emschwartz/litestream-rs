@@ -8,7 +8,8 @@ use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreError, StoreOp,
 use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{
-    AfterRestart, ClockLaw, CrashKind, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target,
+    AfterRestart, AppAt, AppOp, ClockLaw, CrashKind, EnvFault, FaultShape, Hold, Op, Opts, Seed,
+    Target,
 };
 
 /// A replace (the store has no conditional writes) of level-0 file 4 stores 659 bytes of its
@@ -481,6 +482,79 @@ fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
     assert_eq!(
         report.reach.get("second_writer.remote_corrupt_judged"),
         0,
+        "{:?}",
+        report.reach
+    );
+}
+
+/// Fresh seed 0x4b774a0aac38a2d6, shrunk. The engine puts `1-2` (8 pages) and `3-3`; the
+/// Go-shaped other writer puts `4-4` (8 pages, all of them) and `5-5` (6 pages) at ids the
+/// engine took as its own; the engine puts `6-6` (commit 8, page 8 alone). The merge finds page
+/// 7's newest copy in `4-4`, below the other writer's shrink in `5-5`, and refuses the chain
+/// naming `4-4`. Page 8, the named file's highest, was rewritten by `6-6` above the shrink, so
+/// an excuse that looked at the highest page alone called this true report a bug; the page that
+/// survives is a lower one (`docs/decisions/D500.md`).
+#[test]
+fn a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused() {
+    let ops = [
+        Op::EnvFault(EnvFault::Source(
+            SourceOp::Checkpoint,
+            SourceError::Io(ErrorKind::Other),
+        )),
+        Op::Shutdown,
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::Commit {
+                pages: 0,
+                grow: false,
+            },
+        },
+        Op::EnvFault(EnvFault::Source(
+            SourceOp::Open,
+            SourceError::Io(ErrorKind::Other),
+        )),
+        Op::SecondWriter { ticks: 6 },
+        Op::Shrink { pages: 2 },
+        Op::EnvFault(EnvFault::Source(
+            SourceOp::Len,
+            SourceError::Io(ErrorKind::Other),
+        )),
+        Op::SecondWriter { ticks: 4 },
+    ];
+    let opts = Opts {
+        drawn: true,
+        staging_fs: true,
+        no_create_only: true,
+        after_restart: AfterRestart::Busy,
+        truncate_pages: std::num::NonZeroU32::new(6),
+        remote_parts: lsr_sim::remote::Parts::new(64, 1),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(
+                vec![2149, 8596, 25788],
+                51576,
+                100_379,
+                Some(27179),
+                3755,
+            )
+            .expect("a ladder"),
+        ),
+        permanent: vec![Condition::ReadersHeld],
+        record: true,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4b77_4a0a_ac38_a2d6), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        report.remote_damaged.is_empty(),
+        "the store damaged an object"
+    );
+    assert_eq!(
+        (
+            report.reach.get("second_writer.remote_corrupt_judged"),
+            report.reach.get("second_writer.remote_corrupt_excused"),
+        ),
+        (1, 1),
         "{:?}",
         report.reach
     );

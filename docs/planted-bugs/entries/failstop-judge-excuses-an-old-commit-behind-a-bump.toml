@@ -1,0 +1,8 @@
+# The fail-stop judge excuses an age trip dated by an earlier process's bump frame met at boot even
+# when a commit of the application's at or over the bound sits behind it: an engine that let a
+# real commit go unreplicated too long, then tripped late, would pass (docs/decisions/D462.md).
+name = "failstop-judge-excuses-an-old-commit-behind-a-bump"
+fix = "plant"
+package = "lsr-sim"
+tests = ["failstop::tests::an_old_commit_behind_an_earlier_lifes_bump_frame_is_not_excused"]
+unaided_miss = "A checker plant: it makes the judge more lenient, so no engine history fails under it; only the judge's own unit test, which puts an old commit behind the bump frame, sees the exemption cover it."

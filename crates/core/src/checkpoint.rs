@@ -807,7 +807,19 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
         if truncated && self.position().continuity() == Continuity::Broken {
             return Ok(CheckpointOutcome::Truncated);
         }
-        self.step(Step::NewGeneration(self.position())).await?;
+        let txs = self.step(Step::NewGeneration(self.position())).await?;
+        // Our bump restarted the WAL, so a new generation of one transaction is that frame alone,
+        // the engine's own write: quiet for fail-stop even when the page checksum table does not
+        // hold the page it rewrites (a boot leaves the table cold). A commit after it makes two
+        // transactions. Only another connection's checkpoint copying our frame and a commit
+        // restarting the WAL again, both before the step's read, could put a lone commit here
+        // (docs/decisions/D462.md).
+        if txs == 1
+            && let Some(file) = self.staged.files.last()
+            && !self.staged.quiet.contains(&file.key)
+        {
+            self.staged.quiet.push(file.key);
+        }
         Ok(if truncated {
             CheckpointOutcome::Truncated
         } else {

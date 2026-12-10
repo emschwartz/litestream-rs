@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/sync.rs b/crates/core/src/sync.rs
+index c0595f560..b57e39dbc 100644
+--- a/crates/core/src/sync.rs
++++ b/crates/core/src/sync.rs
+@@ -1109,7 +1109,7 @@ fn changes_pages(
+         || plan.iter().any(|page| match page {
+             PageFrom::Wal(frame) => {
+                 pages.get(frame.pgno()) != Some(frame.digest())
+-                    && ended_on != Some(LastPage::of_frame(&frame))
++                    && (ended_on.is_none() || ended_on.is_some())
+             }
+             PageFrom::Db(_) => true,
+         })
