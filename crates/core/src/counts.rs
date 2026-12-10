@@ -83,8 +83,11 @@ impl CheckpointTotals {
 
     const fn get(&self, mode: CheckpointMode) -> CallTotals {
         match mode {
-            // A backlog copy is a PASSIVE to SQLite, from the other connection.
-            CheckpointMode::Passive | CheckpointMode::Backlog => self.passive,
+            // A backlog copy is a PASSIVE to SQLite, from the other connection, and a waiting one
+            // is PASSIVEs asked again.
+            CheckpointMode::Passive | CheckpointMode::PassiveWaiting | CheckpointMode::Backlog => {
+                self.passive
+            }
             CheckpointMode::Full => self.full,
             CheckpointMode::Truncate => self.truncate,
         }
@@ -92,7 +95,9 @@ impl CheckpointTotals {
 
     const fn get_mut(&mut self, mode: CheckpointMode) -> &mut CallTotals {
         match mode {
-            CheckpointMode::Passive | CheckpointMode::Backlog => &mut self.passive,
+            CheckpointMode::Passive | CheckpointMode::PassiveWaiting | CheckpointMode::Backlog => {
+                &mut self.passive
+            }
             CheckpointMode::Full => &mut self.full,
             CheckpointMode::Truncate => &mut self.truncate,
         }

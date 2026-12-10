@@ -60,6 +60,8 @@ mod sim_real;
 #[cfg(test)]
 mod truncate_proof;
 #[cfg(test)]
+mod truncate_waits;
+#[cfg(test)]
 mod wal_index;
 #[cfg(test)]
 mod wal_size;

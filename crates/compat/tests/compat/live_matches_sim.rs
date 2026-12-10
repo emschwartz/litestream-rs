@@ -158,6 +158,7 @@ enum Call {
     Barrier,
     EndBarrier,
     Passive,
+    PassiveWaiting,
     Truncate,
     Full,
     Backlog,
@@ -226,6 +227,7 @@ impl Checkpointer for RealCk {
         let run = self.live.checkpoint(mode)?;
         let call = match mode {
             CheckpointMode::Passive => Call::Passive,
+            CheckpointMode::PassiveWaiting => Call::PassiveWaiting,
             CheckpointMode::Truncate => Call::Truncate,
             CheckpointMode::Full => Call::Full,
             CheckpointMode::Backlog => Call::Backlog,
@@ -292,6 +294,7 @@ impl Checkpointer for ModelCk {
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
         let call = match mode {
             CheckpointMode::Passive => Call::Passive,
+            CheckpointMode::PassiveWaiting => Call::PassiveWaiting,
             CheckpointMode::Truncate => Call::Truncate,
             CheckpointMode::Full => Call::Full,
             CheckpointMode::Backlog => Call::Backlog,

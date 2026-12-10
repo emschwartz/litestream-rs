@@ -101,6 +101,9 @@ pub(crate) struct Inner {
     pub(crate) epoch: ReadLockHold,
     /// The page read-ahead of this hold (`pages.rs`).
     pub(crate) ahead: crate::pages::ReadAhead,
+    /// What the waiting PASSIVE that took this hold left the TRUNCATE after it: set only when
+    /// that PASSIVE copied every frame, and cleared by any other retake (`checkpoint.rs`).
+    pub(crate) truncate_wait: Option<crate::checkpoint::TruncateWait>,
     /// The id of the last barrier or write lock handed out, and of the last one handed back:
     /// a lock is outstanding while they differ. Whether the reader is pinned or the writer is in
     /// its transaction is not stored but read from SQLite (`is_autocommit`), so a failed
@@ -246,6 +249,7 @@ impl Sqlite {
             page_size,
             epoch: ReadLockHold::first(),
             ahead: crate::pages::ReadAhead::default(),
+            truncate_wait: None,
             issued: 0,
             returned: 0,
         };
@@ -307,6 +311,11 @@ impl Inner {
         self.page_size
     }
 
+    /// The wal-index header as SQLite's readers read it (`shm.rs`).
+    pub(crate) fn wal_index_header(&self) -> Result<crate::shm::Header, crate::shm::NotReady> {
+        crate::shm::read_header(self.raw.region.words())
+    }
+
     /// `Unlinked` unless `found` (the file at the WAL path now, if any) is the WAL SQLite holds.
     fn same_wal(&self, found: Option<&Metadata>) -> Result<(), SourceError> {
         let Some(id) = &self.wal_id else {
@@ -347,6 +356,7 @@ impl Inner {
 
     /// Takes the read transaction again, in a new epoch.
     pub(crate) fn begin_read(&mut self) -> Result<(), SqliteError> {
+        self.truncate_wait = None;
         begin_read(self.reader.handle())?;
         self.epoch = self.epoch.next();
         Ok(())

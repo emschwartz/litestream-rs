@@ -272,10 +272,12 @@ fn render() -> Result<String, String> {
          restore-if-missing setting. The tables say what each key sets in it. \"Daemon only\" keys \
          are read by `lsr replicate` and are not in a plan.\n\n\
          `busy-timeout` has no effect, for a reason worth stating. In Go it is how long Go's own \
-         SQLite connections wait on a lock. litestream-rs's connections never wait (a busy timeout \
-         of zero). A checkpoint that finds the write lock busy is skipped and asked for again \
-         within a second (`docs/decisions/D225.md`). A TRUNCATE that a reader blocks reports busy \
-         at once and leaves the WAL as it was, where Go waited.\n",
+         SQLite connections wait on a lock. litestream-rs's connections run with a busy timeout \
+         of zero. A checkpoint that finds the write lock busy is skipped and asked for again \
+         within a second (`docs/decisions/D225.md`). A TRUNCATE waits for readers up to one \
+         second, as Go's does with the default `busy-timeout`, whatever this key says; one that a \
+         reader still blocks reports busy and leaves the WAL as it was \
+         (`docs/decisions/D565.md`).\n",
     );
     for (heading, tag, keys) in GROUPS {
         out.push_str("\n## ");

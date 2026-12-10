@@ -127,7 +127,10 @@ pub enum OtherProcessMode {
 impl From<CheckpointMode> for OtherProcessMode {
     fn from(mode: CheckpointMode) -> Self {
         match mode {
-            CheckpointMode::Passive | CheckpointMode::Backlog => Self::Passive,
+            // The model's readers cannot end inside a call, so waiting for them gains nothing.
+            CheckpointMode::Passive | CheckpointMode::PassiveWaiting | CheckpointMode::Backlog => {
+                Self::Passive
+            }
             CheckpointMode::Truncate => Self::Truncate,
             CheckpointMode::Full => Self::Full,
         }

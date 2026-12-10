@@ -68,7 +68,7 @@ impl CheckpointTally {
     #[must_use]
     pub fn count(&self, mode: CheckpointMode) -> u32 {
         match mode {
-            CheckpointMode::Passive => self.passive.get(),
+            CheckpointMode::Passive | CheckpointMode::PassiveWaiting => self.passive.get(),
             CheckpointMode::Truncate => self.truncate.get(),
             CheckpointMode::Full => self.full.get(),
             CheckpointMode::Backlog => self.backlog.get(),
@@ -112,7 +112,8 @@ impl<C: Checkpointer> Checkpointer for CountingCheckpointer<C> {
 
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
         let cell = match mode {
-            CheckpointMode::Passive => &self.tally.passive,
+            // The PASSIVE ahead of a TRUNCATE, under the same barrier and per-tick bound.
+            CheckpointMode::Passive | CheckpointMode::PassiveWaiting => &self.tally.passive,
             CheckpointMode::Truncate => &self.tally.truncate,
             CheckpointMode::Full => &self.tally.full,
             // Not a PASSIVE under the barrier, which the per-tick bound counts: the copy before it.

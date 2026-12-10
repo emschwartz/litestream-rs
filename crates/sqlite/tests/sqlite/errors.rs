@@ -221,9 +221,16 @@ fn a_read_transaction_that_cannot_be_retaken_is_lost_until_it_can() {
 
 /// A checkpoint on a backend whose one armed call fails, with the table the read transaction
 /// selects from there to retake it or gone.
-fn failed_checkpoint(name: &str, kind: FileKind, op: Op, code: i32, retakes: bool) -> SourceError {
+fn failed_checkpoint(
+    name: &str,
+    kind: FileKind,
+    op: Op,
+    code: i32,
+    mode: CheckpointMode,
+    retakes: bool,
+) -> SourceError {
     let (_dir, path, app) = fresh();
-    let vfs = FaultVfs::register(&format!("lsr-errors-{name}-{retakes}")).unwrap();
+    let vfs = FaultVfs::register(&format!("lsr-errors-{name}-{mode:?}-{retakes}")).unwrap();
     let config = SqliteConfig {
         vfs: Some(vfs.name().to_owned()),
         ..SqliteConfig::default()
@@ -240,7 +247,7 @@ fn failed_checkpoint(name: &str, kind: FileKind, op: Op, code: i32, retakes: boo
         effect: Effect::Error(code),
     });
     vfs.set_window(true);
-    let failed = live.checkpoint(CheckpointMode::Passive).unwrap_err();
+    let failed = live.checkpoint(mode).unwrap_err();
     vfs.set_window(false);
     assert_eq!(vfs.fired().len(), 1, "the checkpoint met the fault");
     if retakes {
@@ -254,7 +261,8 @@ fn failed_checkpoint(name: &str, kind: FileKind, op: Op, code: i32, retakes: boo
 
 /// A checkpoint that fails gives its own error only while the read transaction is held again:
 /// a read that could not be retaken is `ReadTxLost` whatever SQLite answered, so the caller
-/// never takes the hold for one still open.
+/// never takes the hold for one still open. The PASSIVE that waits ahead of a TRUNCATE gives up
+/// its read the same way and answers the same.
 #[test]
 fn a_failed_checkpoint_whose_read_cannot_be_retaken_is_a_lost_read() {
     let cases = [
@@ -281,11 +289,18 @@ fn a_failed_checkpoint_whose_read_cannot_be_retaken_is_a_lost_read() {
             SourceError::Io(std::io::ErrorKind::Other),
         ),
     ];
+    let modes = [CheckpointMode::Passive, CheckpointMode::PassiveWaiting];
     let got = cases.map(|(name, kind, op, code, _own)| {
-        [true, false].map(|retakes| failed_checkpoint(name, kind, op, code, retakes))
+        modes.map(|mode| {
+            [true, false].map(|retakes| failed_checkpoint(name, kind, op, code, mode, retakes))
+        })
     });
-    let want = cases.map(|(_name, _kind, _op, _code, own)| [own, SourceError::ReadTxLost]);
-    assert_eq!(got, want, "[read retaken, read lost] for each failure");
+    let want = cases
+        .map(|(_name, _kind, _op, _code, own)| modes.map(|_mode| [own, SourceError::ReadTxLost]));
+    assert_eq!(
+        got, want,
+        "[read retaken, read lost] for each failure, plain and waiting"
+    );
 }
 
 /// A reopen's first hold of the read transaction is not the closed one's first hold: a position

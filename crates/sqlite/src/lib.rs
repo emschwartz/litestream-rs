@@ -7,7 +7,9 @@
 //! checkpoint past what has been replicated; it ends only inside `Checkpointer::checkpoint`,
 //! which is what moves the `ReadLockHold`. The writer takes the write barrier, the write lock and
 //! the sequence bump. Both connections have a zero busy timeout: a contended lock is
-//! `SourceError::Busy` at once, and the caller's policy decides what waits.
+//! `SourceError::Busy` at once, and the caller's policy decides what waits. The one exception is
+//! a TRUNCATE checkpoint, which waits up to a second for short readers, as Go's does
+//! (`checkpoint` module, `docs/decisions/D565.md`).
 //!
 //! The writer also carries `PRAGMA journal_size_limit` ([`SqliteConfig::journal_size_limit`],
 //! 64 MiB by default). SQLite cuts the WAL file back to that size only on the connection whose
