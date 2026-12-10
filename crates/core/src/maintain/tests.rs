@@ -3270,6 +3270,26 @@ fn a_hold_over_a_damaged_input_ends_only_on_what_a_listing_shows() {
     assert!(!state.held_over_damage());
 }
 
+/// A held level whose next merge fails on a transient fault before it reaches the damaged input
+/// is still held over it: the failure says nothing of the damage, and the merge after it reads
+/// the same input again (`docs/decisions/D458.md`). Forgotten, the next success elsewhere
+/// reported maintenance recovered while the damaged input still stood.
+#[test]
+fn a_transient_failure_of_a_held_level_keeps_its_hold() {
+    let mut state = MaintainState::default();
+    fail_a_compaction_at(&mut state, 2, vec![file(1, 5, 5, T0)]);
+    state.hold_over_damage(level(2), at(T0 + 300_000), Some(key(1, 5, 5)));
+    let job = CompactJob::new(inputs(&[file(1, 5, 5, T0)]), level(2)).unwrap();
+    let failed = Outcome::Failed(MaintainError::Compact(CompactError::Dest(delete_fails())));
+    state.record(at(T0 + 300_000), &Job::Compact(job), &failed);
+    assert!(
+        state.held_over_damage(),
+        "a transient failure does not show the damaged input gone"
+    );
+    state.settle_damage(&inv(vec![file(1, 5, 5, T0), file(2, 1, 4, T0)]), true);
+    assert!(state.held_over_damage(), "the input still stands");
+}
+
 /// A damaged input that a level-2 file reaches into, from its first transaction on, is no input
 /// of any level-2 merge: the planner takes only files that start past the level's newest
 /// (`plan_level`). The hold over it ends there, or maintenance would stay degraded over a file
