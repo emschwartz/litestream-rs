@@ -236,18 +236,19 @@ fn a_power_loss_tick_drops_unsynced_staged_files() {
     assert!(w.volatile.volatile().is_empty());
 }
 
+fn put<S: ObjectStore>(store: &S, key: &FileKey, bytes: &[u8]) {
+    use lsr_core::Upload;
+    let at = lsr_ltx::Timestamp::from_unix_millis(1);
+    let mut up = block_on(store.begin_upload(key, at, WriteMode::Replace)).unwrap();
+    block_on(up.write(bytes)).unwrap();
+    block_on(up.commit()).unwrap();
+}
+
 /// The refusal judge's question (`Runner::after_refusal`): a replica file whose staged copy is
 /// gone departs from staging, as one whose staged copy holds other bytes does; one staging
 /// holds byte for byte does not.
 #[test]
 fn a_replica_file_staging_does_not_hold_departs_from_staging() {
-    fn put<S: ObjectStore>(store: &S, key: &FileKey, bytes: &[u8]) {
-        use lsr_core::Upload;
-        let at = lsr_ltx::Timestamp::from_unix_millis(1);
-        let mut up = block_on(store.begin_upload(key, at, WriteMode::Replace)).unwrap();
-        block_on(up.write(bytes)).unwrap();
-        block_on(up.commit()).unwrap();
-    }
     let w = world();
     let same = crate::testkit::fkey(0, 1, 1);
     let gone = crate::testkit::fkey(0, 2, 2);
@@ -269,6 +270,26 @@ fn a_replica_file_staging_does_not_hold_departs_from_staging() {
         !w.staging_departs_from_remote(crate::testkit::fkey(0, 4, 4))
             .unwrap()
     );
+}
+
+/// The forcing window's question for a staged file the replica holds no copy of: one that does
+/// not verify whole is damage a boot will find; a whole one, or none, is not.
+#[test]
+fn a_staged_file_that_does_not_verify_is_unverified() {
+    let w = world();
+    let whole = crate::testkit::fkey(0, 1, 1);
+    let flipped = crate::testkit::fkey(0, 2, 2);
+    let mut bytes = crate::testkit::ltx(2, 2, 1, 1, None);
+    flip_byte_from(&mut bytes, 0);
+    put(
+        &w.staging_raw,
+        &whole,
+        &crate::testkit::ltx(1, 1, 1, 1, None),
+    );
+    put(&w.staging_raw, &flipped, &bytes);
+    assert!(!w.staged_unverified(whole).unwrap());
+    assert!(w.staged_unverified(flipped).unwrap());
+    assert!(!w.staged_unverified(crate::testkit::fkey(0, 3, 3)).unwrap());
 }
 
 #[test]

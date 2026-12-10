@@ -20,8 +20,9 @@
 //! divergence, and an upload that only repairs an older file proves nothing
 //! about the rest, nor does one whose bytes were read before the damage (a
 //! file read on one tick and published on a later one, damaged in between):
-//! while a staged file is one the replica never took, or has other bytes than
-//! the replica's copy, the fault that left it stays; a request once its
+//! while a staged file is one the replica never took, has other bytes than
+//! the replica's copy, or does not verify (damaged after the replica's copy is
+//! gone, leaving nothing to compare), the fault that left it stays; a request once its
 //! snapshot is staged. What a tick noted itself
 //! (a fault that hit in it, staged files it gave up) outlives that tick's
 //! own staging and uploads, whose order inside the tick is not known.
@@ -580,7 +581,9 @@ pub trait TickWorld {
     fn replica_ends_at(&self, txid: u64) -> bool;
     /// The level-0 files in staging.
     fn staged_level_zero(&self) -> Vec<FileKey>;
-    /// Whether a staged level-0 file has other bytes than the replica's object under its key.
+    /// Whether a staged level-0 file has other bytes than the replica's object under its key,
+    /// or does not verify whole: a file damaged in place after the replica's copy of it is gone
+    /// leaves nothing to compare, and a boot that reads it still finds the damage.
     fn staged_differs_from_replica(&self) -> bool;
     /// Whether the local database holds a commit past the newest staged file's.
     fn staging_behind_commit(&self) -> bool;
@@ -622,6 +625,7 @@ impl TickWorld for crate::World {
             .any(|key| {
                 self.staging_departs_from_remote(key)
                     .is_ok_and(|departs| departs)
+                    || self.staged_unverified(key).is_ok_and(|bad| bad)
             })
     }
 

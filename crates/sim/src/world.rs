@@ -1499,6 +1499,19 @@ impl World {
         })
     }
 
+    /// Whether staging holds `key` with bytes that do not decode and verify as one whole LTX
+    /// file, as the engine's own verified read would find them.
+    ///
+    /// # Errors
+    /// The staging store's error other than a missing key.
+    pub fn staged_unverified(&self, key: FileKey) -> Result<bool, StoreError> {
+        match read_all(&self.staging_raw, &key) {
+            Ok(bytes) => Ok(decoded(&bytes).is_none()),
+            Err(StoreError::NotFound { .. }) => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
     /// Deletes replica `key` if it still holds exactly `bytes`; whether it did.
     ///
     /// # Errors
