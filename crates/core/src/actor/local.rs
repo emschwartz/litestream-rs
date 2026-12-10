@@ -52,8 +52,8 @@ use lsr_ltx::{Timestamp, Txid};
 use super::apart::{Apart, raise_course};
 use super::parts::{Course, Engine, Stop, Tail};
 use super::{
-    Actor, BootStep, Env, Listed, Takeover, Task, Tick, boot_listing, boot_wal_of, open_reader,
-    wal_view,
+    Actor, BootStep, Env, Event, Listed, Takeover, Task, Tick, Waits, boot_listing, boot_wal_of,
+    open_reader, wal_view,
 };
 use crate::checkpoint::CheckpointState;
 use crate::fault::role::Role;
@@ -193,6 +193,23 @@ async fn agree<W: WalSource, L: Role, R: Role>(
     })
 }
 
+/// `event`, the end of a boot attempt whose wait and degraded state were just handed from
+/// `from` to `to`, naming `to` where it named `from`: an event names the task that holds
+/// the wait it announces, and a caller that tracks waits by task must not see the other
+/// task's next success end it.
+fn handed(mut event: Event, from: Task, to: Task) -> Event {
+    if let Event::Degraded { task, .. }
+    | Event::Retrying {
+        waits: Waits::Task(task) | Waits::AtOnce(task),
+        ..
+    } = &mut event
+        && *task == from
+    {
+        *task = to;
+    }
+    event
+}
+
 impl Actor {
     /// The task whose wait paces boot attempts and whose state reports their failures: the
     /// sync task, or the upload task while a local course keeps the sync task for its steps.
@@ -286,7 +303,7 @@ impl Actor {
         self.kept.tasks.hand(Task::Sync, Task::Upload);
         // The WAL may already hold frames past the position.
         Tick::Ran {
-            event,
+            event: handed(event, Task::Sync, Task::Upload),
             next: Next::Now,
         }
     }
@@ -388,7 +405,7 @@ impl Actor {
         }
         self.leave_local();
         match tick {
-            Tick::Ran { event, .. } => self.ran(event, now),
+            Tick::Ran { event, .. } => self.ran(handed(event, Task::Upload, Task::Sync), now),
             other @ (Tick::Stopped(_) | Tick::Drained { .. } | Tick::DeadlineReached(_)) => other,
         }
     }

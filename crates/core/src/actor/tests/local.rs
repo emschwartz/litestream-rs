@@ -268,6 +268,29 @@ fn the_course_begins_at_the_bound_and_not_before() {
     assert_eq!(actor.phase(), Phase::Boot);
 }
 
+/// The tick that begins the course hands the failed attempt's wait to the upload task, and the
+/// event it returns names the upload task with that wait. A caller that keeps each task's
+/// announced wait by the task the event names (the simulator's tail judge does) would else
+/// take the course's first sync success for the end of a wait the upload task still serves.
+#[test]
+fn the_tick_that_begins_the_course_names_the_upload_task_as_waiting() {
+    let (mut rig, mut actor) = caught_up();
+    stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
+    down(&rig);
+    let mut actor = Actor::new(go_like());
+    let start = T0 + 1_000;
+    run(&mut rig, &mut actor, start, start + bound() - 1);
+    let tick = rig.tick(&mut actor, start + bound());
+    assert!(is_local(&actor), "{tick:?}");
+    let upload = actor.kept.tasks.get(Task::Upload).until();
+    assert!(upload.is_some());
+    assert_eq!(actor.kept.tasks.get(Task::Sync).until(), None);
+    let Some(Event::Retrying { waits, until, .. }) = event(&tick) else {
+        panic!("{tick:?}");
+    };
+    assert_eq!((*waits, Some(*until)), (Waits::Task(Task::Upload), upload));
+}
+
 /// Boot attempts move to the upload task with their run of failures, so the store's fault
 /// is reported there and the next attempt waits its doubled backoff; the sync task is clean
 /// and is the local steps'.
@@ -672,6 +695,17 @@ fn a_failed_attempt_that_left_the_newest_staged_file_gone_ends_the_course() {
     assert_eq!(
         actor.kept.tasks.get(Task::Sync).failures(),
         upload.failures() + 2
+    );
+    // The attempt's event names the sync task, which holds its wait now.
+    assert!(
+        matches!(
+            event(&tick),
+            Some(Event::Retrying {
+                waits: Waits::Task(Task::Sync),
+                ..
+            })
+        ),
+        "{tick:?}"
     );
     assert_eq!(actor.kept.tasks.get(Task::Upload).failures(), 0);
     // The wake is the sync task's, where the boot now waits.
