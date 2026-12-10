@@ -293,6 +293,70 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
     assert!(report.reach.get("liveness.judged") > 0);
 }
 
+/// The final drain's restart boots while staging's listings fail (a full disk, a permission
+/// denial, other I/O errors) and then the replica's listing is refused: boot attempts back off
+/// and degrade with a wait that runs into the tail, and nothing goes up until a boot lists. The
+/// judge took a failed listing, which names no key, as no commit's, so it dropped the boot's
+/// wait and counted the tail's first commit from the commit: "milliseconds from a commit to the
+/// replica: 5272 is over the limit 4939" (fresh seed 0x4dd04be98c403309, shrunk;
+/// docs/decisions/D583.md).
+#[test]
+fn a_tail_commit_waits_out_a_failed_boot_listings_wait() {
+    use lsr_core::{Denied, StoreError};
+    use std::io::ErrorKind;
+    let list_fault = |target, ahead, error| Op::StoreFault {
+        target,
+        op: StoreOp::List,
+        ahead,
+        shape: FaultShape::Error(error),
+    };
+    let transient = |kind| StoreError::Transient {
+        op: StoreOp::List,
+        kind,
+    };
+    let ops = [
+        Op::Tick,
+        list_fault(Target::Staging, 1, transient(ErrorKind::StorageFull)),
+        list_fault(
+            Target::Staging,
+            3,
+            StoreError::Denied {
+                op: StoreOp::List,
+                why: Denied::Permission,
+            },
+        ),
+        list_fault(Target::Staging, 0, transient(ErrorKind::Other)),
+        list_fault(Target::Staging, 2, transient(ErrorKind::QuotaExceeded)),
+        list_fault(
+            Target::Remote,
+            0,
+            StoreError::Refused {
+                op: StoreOp::List,
+                status: 400,
+            },
+        ),
+    ];
+    let opts = Opts {
+        drawn: true,
+        error_domain: true,
+        latency_tail: true,
+        after_restart: lsr_sim::AfterRestart::Redo,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        truncate_pages: NonZeroU32::new(5),
+        slice_bytes: NonZeroU64::new(1024),
+        remote_parts: lsr_sim::remote::Parts::new(256, 2),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![2324, 9296], 18592, 23606, Some(10434), 3079)
+                .expect("a ladder"),
+        ),
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0x4dd0_4be9_8c40_3309), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("tail.first_commit_waits_announced"), 1);
+    assert!(report.reach.get("liveness.judged") > 0);
+}
+
 /// The upload task reads the replica's level-0 file back to judge an upload whose answer it
 /// could not trust (a checksum the store reported wrong). In the final drain that read is
 /// denied, and the task degrades with an 8 s wait that runs into the tail. The judge took a

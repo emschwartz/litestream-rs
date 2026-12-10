@@ -160,8 +160,10 @@ impl Runner {
     /// SQLite failed; the upload task's are its reads of level-0 files, staged or on the replica
     /// (it reads its own upload back when an answer could not be trusted), and its puts of
     /// level-0 files to the replica, by the object store's faults and the wire's. A wait a task
-    /// announces is kept only past one of its own (`docs/decisions/D461.md`).
-    pub(super) fn task_faults(&self) -> (u64, u64) {
+    /// announces is kept only past one of its own (`docs/decisions/D461.md`). The third count is
+    /// the failed listings of either store, which name no key: a boot attempt's, while the engine
+    /// has not booted, back the wait it announces (`docs/decisions/D583.md`).
+    pub(super) fn task_faults(&self) -> (u64, u64, u64) {
         use crate::generate::Target;
         use lsr_core::StoreOp;
         let failed = (self.w.staging_faults.failed().into_iter())
@@ -181,7 +183,8 @@ impl Runner {
                         | Shape::UploadPart
                         | Shape::Complete => StoreOp::Upload,
                         Shape::Get | Shape::Head => StoreOp::Read,
-                        Shape::List | Shape::Abort | Shape::DeleteObjects | Shape::ListUploads => {
+                        Shape::List => StoreOp::List,
+                        Shape::Abort | Shape::DeleteObjects | Shape::ListUploads => {
                             return None;
                         }
                     };
@@ -191,14 +194,18 @@ impl Runner {
         });
         let taken = self.w.sqlite.taken_injections().len();
         let (mut sync, mut upload) = (u64::try_from(taken).unwrap_or(u64::MAX), 0_u64);
+        let mut lists = 0_u64;
         for (store, op, key) in failed.chain(wire) {
+            if op == StoreOp::List {
+                lists = lists.saturating_add(1);
+            }
             match super::task_of_failure(store, op, key) {
                 Some(Task::Sync) => sync = sync.saturating_add(1),
                 Some(Task::Upload) => upload = upload.saturating_add(1),
                 Some(Task::Checkpoint | Task::Prune | Task::Maintenance) | None => {}
             }
         }
-        (sync, upload)
+        (sync, upload, lists)
     }
 
     /// The replica's fault fires for the fail-stop judge (`crate::failstop::fired`): the

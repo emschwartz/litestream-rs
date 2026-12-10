@@ -1463,7 +1463,7 @@ impl Runner {
             read_faults0,
             (booting, staging_fired),
         )?;
-        self.keep_announced(task_faults0);
+        self.keep_announced(task_faults0, booting);
         let step = self.after_refusal(step)?;
         let step = self.own_late_stop(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
@@ -1664,13 +1664,19 @@ impl Runner {
     /// Keeps a task's wait announced in the tick only when a request of that task failed in it,
     /// as the fault layers logged it: a wait with no failure of its own behind it is the engine's
     /// doing and excuses nothing (docs/decisions/D461.md). `before` is [`Self::task_faults`] at
-    /// the tick's start.
-    fn keep_announced(&mut self, before: (u64, u64)) {
+    /// the tick's start. In a tick that began with the engine not booted (`booting`), a failed
+    /// listing of either store is the boot attempt's and backs either task's wait: nothing goes
+    /// up until a boot lists, and the boot waits on the sync task, or on the upload task while a
+    /// local course holds the sync task for its steps (docs/decisions/D583.md).
+    fn keep_announced(&mut self, before: (u64, u64, u64), booting: bool) {
         let announcing = std::mem::take(&mut self.announcing);
-        let ((sync0, upload0), (sync, upload)) = (before, self.task_faults());
+        let ((sync0, upload0, lists0), (sync, upload, lists)) = (before, self.task_faults());
+        let boot_failed = booting && lists > lists0;
         self.announced.keep(Announced {
-            sync: announcing.sync.filter(|_| sync > sync0),
-            upload: announcing.upload.filter(|_| upload > upload0),
+            sync: announcing.sync.filter(|_| boot_failed || sync > sync0),
+            upload: announcing
+                .upload
+                .filter(|_| boot_failed || upload > upload0),
         });
     }
 
