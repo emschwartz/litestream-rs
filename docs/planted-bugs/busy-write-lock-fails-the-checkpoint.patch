@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/checkpoint.rs b/crates/core/src/checkpoint.rs
-index 625a05363..edcb1c2fd 100644
+index 4259a99da..2beae63b5 100644
 --- a/crates/core/src/checkpoint.rs
 +++ b/crates/core/src/checkpoint.rs
-@@ -673,9 +673,6 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
+@@ -762,9 +762,6 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
              }
          }
          let barrier = self.ck.begin_barrier();
@@ -10,5 +10,5 @@ index 625a05363..edcb1c2fd 100644
 -            return Ok(CheckpointOutcome::LockBusy);
 -        }
          let barrier = barrier.map_err(Fault::from_source)?;
-         let sealed = self.seal_and_checkpoint().await;
+         let sealed = self.seal_and_checkpoint(truncate).await;
          let released = self.ck.end_barrier(barrier);

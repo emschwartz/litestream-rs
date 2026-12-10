@@ -1,7 +1,23 @@
 diff --git a/crates/sqlite/src/checkpoint.rs b/crates/sqlite/src/checkpoint.rs
+index 48c79927a..3355e34c7 100644
 --- a/crates/sqlite/src/checkpoint.rs
 +++ b/crates/sqlite/src/checkpoint.rs
-@@ -99,12 +99,12 @@ impl Checkpointer for Sqlite {
+@@ -99,9 +99,11 @@ fn passive_waiting(inner: &mut Inner) -> Result<(c_int, c_int, c_int), SourceErr
+         slept = slept.saturating_add(ms);
+         count = count.saturating_add(1);
+     };
+-    inner
+-        .begin_read()
+-        .map_err(|_lost| SourceError::ReadTxLost)?;
++    let lost = inner.begin_read().is_err();
++    let _ = sort_run(rc, log, checkpointed)?;
++    if lost {
++        return Err(SourceError::ReadTxLost);
++    }
+     if rc & 0xff == ffi::SQLITE_OK
+         && checkpointed >= log
+         && let Ok(held) = inner.wal_index_header()
+@@ -184,12 +186,12 @@ impl Checkpointer for Sqlite {
  
      fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
          let mut inner = self.lock();
@@ -16,12 +32,16 @@ diff --git a/crates/sqlite/src/checkpoint.rs b/crates/sqlite/src/checkpoint.rs
          } else if mode == CheckpointMode::Truncate {
              let shm = inner.shm_path();
              let alone = descriptors_on(&shm) == Some(1);
-@@ -114,19 +114,18 @@ impl Checkpointer for Sqlite {
+@@ -215,22 +217,21 @@ impl Checkpointer for Sqlite {
              if rc & 0xff == ffi::SQLITE_LOCKED {
                  return Err(SourceError::Busy);
              }
 -            (rc, log, checkpointed, one_sqlite)
 +            (rc, log, checkpointed, one_sqlite, false)
+         } else if mode == CheckpointMode::PassiveWaiting {
+             let (rc, log, checkpointed) = passive_waiting(&mut inner)?;
+-            (rc, log, checkpointed, true)
++            (rc, log, checkpointed, true, false)
          } else {
              inner.end_read()?;
              let (rc, log, checkpointed) = wal_checkpoint(inner.reader.handle(), mode);

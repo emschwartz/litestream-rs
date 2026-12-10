@@ -1,8 +1,8 @@
 diff --git a/crates/sqlite/src/checkpoint.rs b/crates/sqlite/src/checkpoint.rs
-index 179de9347..bb53a4654 100644
+index 48c79927a..72484e1dd 100644
 --- a/crates/sqlite/src/checkpoint.rs
 +++ b/crates/sqlite/src/checkpoint.rs
-@@ -106,7 +106,7 @@ impl Checkpointer for Sqlite {
+@@ -190,7 +190,7 @@ impl Checkpointer for Sqlite {
                  return Err(SourceError::Busy);
              }
              (rc, log, checkpointed, true)
@@ -10,4 +10,4 @@ index 179de9347..bb53a4654 100644
 +        } else if mode == CheckpointMode::Truncate && false {
              let shm = inner.shm_path();
              let alone = descriptors_on(&shm) == Some(1);
-             let (rc, log, checkpointed) = wal_checkpoint(inner.free_writer()?, mode);
+             let wait = inner.truncate_wait.take();
