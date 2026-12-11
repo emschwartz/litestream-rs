@@ -1,12 +1,12 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index 826e15f56..79404cd70 100644
+index 3ce5447b2..fd3153f5f 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1177,6 +1177,7 @@ impl Merging {
+@@ -1176,6 +1176,7 @@ impl Merging {
          patient: bool,
          mode: WriteMode,
      ) -> Result<Self, Outcome> {
 +        let mode = WriteMode::Replace;
          let output = FileKey::new(self.level, self.inputs.range());
-         self.job.unbegun_writes_as(mode);
          if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
+             // The store said it cannot make create-only writes after this output began as one,

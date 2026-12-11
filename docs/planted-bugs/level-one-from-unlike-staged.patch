@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index 3410c6797..37d4935ad 100644
+index 3ce5447b2..e94e97b88 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1125,7 +1125,7 @@ impl Merging {
+@@ -1146,7 +1146,7 @@ impl Merging {
          let checked = files.saturating_mul(TAIL.get());
          let staged = zero
              && match local_is_replica(local, replica, inputs, sent).await {
@@ -10,4 +10,4 @@ index 3410c6797..37d4935ad 100644
 +                Ok(_) => true,
                  Err(err) => return Err(judge(Err(err), output, replica).await),
              };
-         match open(staged, inputs, level, (local, replica), mode).await {
+         match open(staged, inputs, level, (local, replica)).await {
