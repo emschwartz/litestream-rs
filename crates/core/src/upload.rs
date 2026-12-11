@@ -76,7 +76,10 @@
 //! ([`SLICE`] a tick), so a file as long as the database does not hold the engine for its
 //! length (`docs/decisions/D217.md`). What is left of a file is a [`Sending`]: the decoder
 //! part-way through it, the bytes tallied so far and the upload begun for it, kept by the
-//! caller between steps in an [`InFlight`]. The next step reads on from where the last
+//! caller between steps in an [`InFlight`]. A send is in one of three phases ([`Phase`]): its
+//! header not whole yet (nothing is begun, so it holds no write mode and begins under the guard
+//! of the step that finds the header whole), begun (the upload's writer holds the mode the
+//! store fixed), or read to its last byte and waiting for its parts (`docs/decisions/D587.md`). The next step reads on from where the last
 //! stopped, so every byte sent is still verified on the read that produced it, and the
 //! upload is committed only when the whole file verified against its token. Nothing of a
 //! send is on disk: a fault, a restart or a rebuild starts the file again from its first
@@ -313,7 +316,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
         UploadPlan::Upload(key) => witnesses.get(&key),
         UploadPlan::Idle | UploadPlan::List => None,
     };
-    let sending = in_flight.take_for(token, mode).await;
+    let sending = in_flight.take_for(token).await;
     match (plan, sending) {
         (UploadPlan::Idle, _) => Ok(Some(Uploaded {
             state,
@@ -333,7 +336,8 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             };
             let stores = (staging, remote);
             let flight = (in_flight, budget);
-            put_step(reach, stores, sending, newest_staged, flight, other_writer).await
+            let how = (mode, other_writer);
+            put_step(reach, stores, sending, newest_staged, flight, how).await
         }
         // No witness: the file is refused unread, as a lost one is.
         (UploadPlan::Upload(_), None) => Err(fail(state, Fault::StagedLost)),
@@ -971,13 +975,76 @@ enum PutError {
     Rejected(Fault),
 }
 
+/// How a send's upload is begun.
+#[derive(Clone, Copy, Debug)]
+enum Begin {
+    /// Under the guard of the step that finds the header whole: the store fixes the write
+    /// mode there, so a send that has not begun yet follows the guard however long it waited.
+    Guarded,
+    /// As a replace whatever the guard says: the key holds a torn object, and only a replace
+    /// writes over it.
+    Replacing,
+}
+
+/// Why the step that left a begun send in flight ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopped {
+    /// Its budget ran out.
+    Budget,
+    /// The upload has a whole part waiting for one in flight to end: nothing to do on this
+    /// send until one of them ends.
+    Parts,
+}
+
+/// How far a send got, and what it holds only there.
+#[derive(Debug)]
+enum Phase {
+    /// The header is not whole: what was read waits for it, since the upload is begun from it.
+    Header { held: Vec<u8>, begin: Begin },
+    /// The upload is begun, in the mode its writer holds ([`Open::mode`]), and the file is
+    /// read on.
+    Body { open: Open, stopped: Stopped },
+    /// The file's last byte was read and the whole verified: only the upload's parts and its
+    /// commit are left, so a send left in this phase waits for its parts.
+    Whole { open: Open },
+}
+
+impl Default for Phase {
+    /// A send's first phase, to take a phase out of a send that moves to the next.
+    fn default() -> Self {
+        Self::Header {
+            held: Vec::new(),
+            begin: Begin::Guarded,
+        }
+    }
+}
+
+impl Phase {
+    /// The begun upload, if the send has one.
+    fn open_mut(&mut self) -> Option<&mut Open> {
+        match self {
+            Self::Header { .. } => None,
+            Self::Body { open, .. } | Self::Whole { open } => Some(open),
+        }
+    }
+
+    /// Whether the send stopped for parts its upload has started.
+    const fn waits(&self) -> bool {
+        match self {
+            Self::Header { .. } => false,
+            Self::Body { stopped, .. } => matches!(stopped, Stopped::Parts),
+            Self::Whole { .. } => true,
+        }
+    }
+}
+
 /// One staged file part-way to the replica: what the verified copy of it holds between two
 /// slices. It is in memory only.
 #[derive(Debug)]
 pub(crate) struct Sending {
     /// The file, and the bytes a whole read of it must turn out to be.
     token: Witnessed,
-    mode: WriteMode,
+    phase: Phase,
     /// Fed every byte read so far, in order.
     decoder: Decoder,
     /// How many bytes were read: where the next read starts.
@@ -986,27 +1053,14 @@ pub(crate) struct Sending {
     /// (a file store, which would otherwise open the file again for every chunk).
     source: Option<Box<dyn Opened>>,
     tally: Seeing,
-    /// What was read before the header was whole; empty once the upload is begun.
-    held: Vec<u8>,
-    /// Begun as soon as the header is known.
-    open: Option<Open>,
     /// Second reads that gave nothing, noted by the readers the upload's parts hold.
     notes: Notes,
-    /// The file's last byte was read and the whole verified: only the upload's parts and
-    /// its commit are left.
-    ended: bool,
-    /// The last step stopped for the upload's parts: nothing to do on this send until one
-    /// of them ends.
-    waits: bool,
 }
 
 /// The upload task's file part-way sent, if any: at most one, kept between steps.
 #[derive(Debug, Default)]
 pub(crate) struct InFlight {
     sending: Option<Box<Sending>>,
-    /// How many sends have started: a step that started one again from its first byte read
-    /// it, whatever the offset it reached says.
-    starts: u64,
 }
 
 /// The upload task's word that no send in flight is reading the staged files a caller is
@@ -1020,29 +1074,19 @@ impl InFlight {
         self.sending.as_ref().map(|sending| sending.offset)
     }
 
-    /// Where the send in flight stands: how many sends have started, and [`Self::sent`]. A
-    /// step that leaves it unchanged read nothing.
-    pub(crate) fn progress(&self) -> (u64, Option<u64>) {
-        (self.starts, self.sent())
-    }
-
-    /// A send of `token`'s file from its first byte, written as `mode` says.
-    fn start(&mut self, token: Witnessed, mode: WriteMode) -> Box<Sending> {
-        self.starts = self.starts.wrapping_add(1);
-        Sending::start(token, mode)
-    }
-
     /// Whether the send in flight stopped for parts its upload has started: a tick has
     /// nothing to do on it until one ends (the upload wakes the task that asked).
     pub(crate) fn waits(&self) -> bool {
-        self.sending.as_ref().is_some_and(|sending| sending.waits)
+        self.sending
+            .as_ref()
+            .is_some_and(|sending| sending.phase.waits())
     }
 
     /// Ends the send in flight and aborts the upload it had begun, so that any staged file
     /// may be deleted.
     pub(crate) async fn stop(&mut self) -> Unsent<'_> {
         if let Some(sending) = self.sending.take() {
-            abort(sending.open).await;
+            sending.abort().await;
         }
         Unsent(PhantomData)
     }
@@ -1058,69 +1102,64 @@ impl InFlight {
 
     /// The send in flight when it is of `token`'s file, as witnessed; any other is ended, and
     /// a new send of `token`'s file, when there is one, starts at its first byte.
-    async fn take_for(
-        &mut self,
-        token: Option<&Witnessed>,
-        mode: WriteMode,
-    ) -> Option<Box<Sending>> {
+    async fn take_for(&mut self, token: Option<&Witnessed>) -> Option<Box<Sending>> {
         match (self.sending.take(), token) {
             (Some(sending), Some(token)) if sending.token == *token => Some(sending),
             (stale, token) => {
                 if let Some(stale) = stale {
-                    abort(stale.open).await;
+                    stale.abort().await;
                 }
-                token.map(|token| self.start(*token, mode))
+                token.map(|token| Sending::start(*token, Begin::Guarded))
             }
         }
     }
 
-    /// `sending` as the guard `mode` allows: `None` when it waits, kept in flight. A send
-    /// begun create-only while `mode` now replaces is one the store said, meanwhile, it
+    /// `sending` as the guard `guard` allows: `None` when it waits, kept in flight. A send
+    /// begun create-only while `guard` now replaces is one the store said, meanwhile, it
     /// cannot make (a merge's output refused): it would refuse this one too once whole. Once
     /// its parts are answered it starts again from its first byte as a replace
     /// (`docs/decisions/D479.md`); until then it reads nothing more and waits for them (asking
-    /// may start the one part already waiting, on S3). The
-    /// restart costs one abort and the staged bytes read again, local reads; it saves the rest
-    /// of the file, its parts, and the commit the store would refuse.
+    /// may start the one part already waiting, on S3). The restart costs one abort and the
+    /// staged bytes read again, local reads; it saves the rest of the file, its parts, and the
+    /// commit the store would refuse. A send not begun yet has no mode to turn: it begins under
+    /// the guard of the step that finds its header whole.
     ///
     /// # Errors
     /// A part that failed, as the send's own poll reports it; its upload is aborted.
     async fn under<L: Role, S: Role>(
         &mut self,
         mut sending: Box<Sending>,
-        mode: WriteMode,
+        guard: WriteMode,
     ) -> Result<Option<Box<Sending>>, PutError> {
-        if !(sending.mode == WriteMode::New && mode == WriteMode::Replace) {
-            return Ok(Some(sending));
-        }
-        let parts = match sending.open.as_mut() {
-            Some(open) => open.parts().await,
-            None => Ok(Parts::Settled),
+        let parts = match &mut sending.phase {
+            Phase::Body { open, .. } | Phase::Whole { open }
+                if open.mode() == WriteMode::New && guard == WriteMode::Replace =>
+            {
+                open.parts().await
+            }
+            Phase::Header { .. } | Phase::Body { .. } | Phase::Whole { .. } => {
+                return Ok(Some(sending));
+            }
         };
         match parts {
             Ok(Parts::Settled) => {
-                abort(sending.open.take()).await;
-                Ok(Some(self.start(sending.token, mode)))
+                let token = sending.token;
+                sending.abort().await;
+                Ok(Some(Sending::start(token, Begin::Guarded)))
             }
             Ok(Parts::Busy) => {
-                sending.waits = true;
+                if let Phase::Body { stopped, .. } = &mut sending.phase {
+                    *stopped = Stopped::Parts;
+                }
                 self.sending = Some(sending);
                 Ok(None)
             }
             Err(err) => {
                 let fault = sending.notes.fault::<L, S>(&err);
-                abort(sending.open.take()).await;
+                sending.abort().await;
                 Err(PutError::Before(fault))
             }
         }
-    }
-}
-
-/// Ends an upload begun and not committed. Abort only releases scratch; a failure leaves
-/// nothing visible either way.
-async fn abort(open: Option<Open>) {
-    if let Some(open) = open {
-        drop(open.abort().await);
     }
 }
 
@@ -1131,28 +1170,18 @@ async fn put_step<L: Role, S: Role>(
     mut sending: Box<Sending>,
     newest_staged: Option<Txid>,
     (in_flight, budget): (&mut InFlight, &mut u64),
-    other_writer: OtherWriter,
+    (guard, other_writer): (WriteMode, OtherWriter),
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
     let token = sending.token;
-    let outcome = match sending.advance(staging, remote, budget).await {
-        Ok(stopped @ (Reached::Budget | Reached::Full)) => {
-            sending.waits = matches!(stopped, Reached::Full);
+    let outcome = match sending.advance(staging, remote, (budget, guard)).await {
+        Ok(Reached::Kept) => {
             in_flight.sending = Some(sending);
             return Ok(None);
         }
-        Ok(Reached::End) => {
-            let committed = sending.commit::<L, S>().await;
-            // A commit refused before it published nothing does not reach the replica, and a
-            // drop's record must not vouch for its id. Any other answer may stand beside a
-            // published object (a rejection can come after the object went up).
-            if !matches!(committed, Err(PutError::Before(_))) {
-                reach.asked(token.key());
-            }
-            committed
-        }
+        Ok(Reached::End) => sending.commit::<L, S>(reach).await,
         Err(err) => {
-            abort(sending.open.take()).await;
+            sending.abort().await;
             Err(err)
         }
     };
@@ -1241,7 +1270,7 @@ async fn taken<L: Role, S: Role>(
     }
     if remote_torn(remote, &key).await.map_err(relist)? {
         // The staged file replaces it, sent a slice a step from its first byte as any file is.
-        in_flight.sending = Some(in_flight.start(*token, WriteMode::Replace));
+        in_flight.sending = Some(Sending::start(*token, Begin::Replacing));
         return Ok(None);
     }
     // Both verify: a second compare decides, as the listing's read-back does.
@@ -1417,40 +1446,46 @@ fn feed_all(decoder: &mut Decoder, chunk: &[u8]) -> Result<bool, Fault> {
     Ok(true)
 }
 
-/// Where a slice stopped.
+/// Where a step on a send stopped.
 enum Reached {
-    /// The budget ran out before the staged file ended.
-    Budget,
-    /// The upload has a whole part waiting for one in flight to end: reading on would wait
-    /// with it.
-    Full,
+    /// The send goes on next step: its budget ran out, or the upload has a whole part waiting
+    /// for one in flight to end, and reading on would wait with it.
+    Kept,
     /// The staged file ended, verified whole, and every part of its upload was answered.
     End,
 }
 
 impl Sending {
-    /// A send of `token`'s file from its first byte, written as `mode` says.
-    fn start(token: Witnessed, mode: WriteMode) -> Box<Self> {
+    /// A send of `token`'s file from its first byte.
+    fn start(token: Witnessed, begin: Begin) -> Box<Self> {
         Box::new(Self {
             token,
-            mode,
+            phase: Phase::Header {
+                held: Vec::new(),
+                begin,
+            },
             decoder: Decoder::new(),
             offset: 0,
             source: None,
             tally: Seeing::new(),
-            held: Vec::new(),
-            open: None,
             notes: Notes::default(),
-            ended: false,
-            waits: false,
         })
     }
 
+    /// Ends the send and aborts the upload it had begun. Abort only releases scratch; a
+    /// failure leaves nothing visible either way.
+    async fn abort(self) {
+        match self.phase {
+            Phase::Header { .. } => {}
+            Phase::Body { open, .. } | Phase::Whole { open } => drop(open.abort().await),
+        }
+    }
+
     /// Reads the staged file on from where the last slice stopped, in chunks, decodes each
-    /// and forwards it to an upload begun as soon as the header is known, until the file
-    /// ends, `budget` bytes were read, or the upload's parts are in the way
-    /// ([`Flight::Full`]: the step never waits for one). The upload counts the bytes it
-    /// writes; its commit checks the store holds them ([`Writer`]).
+    /// and forwards it to an upload begun as soon as the header is known (under `guard`, unless
+    /// the send must replace), until the file ends, `budget` bytes were read, or the upload's parts
+    /// are in the way ([`Flight::Full`]: the step never waits for one). The upload counts the
+    /// bytes it writes; its commit checks the store holds them ([`Writer`]).
     ///
     /// The file's end is verified here, on the read that reached it: the decoder's verdict
     /// on the whole file, and its length and trailer checksum against the token. A file
@@ -1462,7 +1497,7 @@ impl Sending {
         &mut self,
         staging: &L,
         remote: &S,
-        budget: &mut u64,
+        (budget, guard): (&mut u64, WriteMode),
     ) -> Result<Reached, PutError> {
         let key = &self.token.key();
         let again = Staged {
@@ -1470,14 +1505,32 @@ impl Sending {
             key: *key,
             notes: &self.notes,
         };
-        while *budget > 0 && !self.ended {
-            if let Some(open) = self.open.as_mut() {
+        loop {
+            // The file ended: tell the upload no byte follows, so it starts its last part,
+            // and say whether every part it started has been answered. The commit waits for
+            // that across ticks, never inside one.
+            if let Phase::Whole { open } = &mut self.phase {
+                let flight = open
+                    .flight(Rest::None)
+                    .await
+                    .map_err(|err| PutError::Before(self.notes.fault::<L, S>(&err)))?;
+                return Ok(if flight == Flight::Idle {
+                    Reached::End
+                } else {
+                    Reached::Kept
+                });
+            }
+            if *budget == 0 {
+                break;
+            }
+            if let Phase::Body { open, stopped } = &mut self.phase {
                 let flight = open
                     .flight(Rest::More)
                     .await
                     .map_err(|err| PutError::Before(self.notes.fault::<L, S>(&err)))?;
                 if flight == Flight::Full {
-                    return Ok(Reached::Full);
+                    *stopped = Stopped::Parts;
+                    return Ok(Reached::Kept);
                 }
             }
             // Never past the budget: a tick hands the replica no more than it may.
@@ -1508,24 +1561,38 @@ impl Sending {
             // A store that held the file open can open it again for each part; any other
             // is handed the bytes to keep.
             let again = self.source.is_some().then_some(&again);
-            match (self.open.as_mut(), header) {
-                (Some(open), _) => write_chunk::<L, S>(open, &chunk, again, &self.notes).await?,
-                (None, Some(header)) => {
-                    if header.txids() != key.range() {
-                        return Err(PutError::Before(Fault::StagedLost));
+            let handed = match &mut self.phase {
+                Phase::Header { held, begin } => {
+                    held.extend_from_slice(&chunk);
+                    match header {
+                        None => None,
+                        Some(header) => {
+                            if header.txids() != key.range() {
+                                return Err(PutError::Before(Fault::StagedLost));
+                            }
+                            let mode = match begin {
+                                Begin::Guarded => guard,
+                                Begin::Replacing => WriteMode::Replace,
+                            };
+                            let len = Some(self.token.len());
+                            let begun =
+                                Writer::begin(remote, key, header.fields().timestamp, mode, len)
+                                    .await
+                                    .map_err(|err| PutError::Before(S::fault(&err)))?;
+                            let held = std::mem::take(held);
+                            // Stored before the first write so a failed write still aborts it.
+                            self.phase = Phase::Body {
+                                open: begun.boxed(),
+                                stopped: Stopped::Budget,
+                            };
+                            Some(held)
+                        }
                     }
-                    // Stored before the first write so a failed write still aborts it.
-                    let len = Some(self.token.len());
-                    let begun =
-                        Writer::begin(remote, key, header.fields().timestamp, self.mode, len)
-                            .await
-                            .map_err(|err| PutError::Before(S::fault(&err)))?;
-                    let open = self.open.insert(begun.boxed());
-                    self.held.extend_from_slice(&chunk);
-                    let held = std::mem::take(&mut self.held);
-                    write_chunk::<L, S>(open, &held, again, &self.notes).await?;
                 }
-                (None, None) => self.held.extend_from_slice(&chunk),
+                Phase::Body { .. } | Phase::Whole { .. } => Some(chunk),
+            };
+            if let (Some(bytes), Some(open)) = (handed, self.phase.open_mut()) {
+                write_chunk::<L, S>(open, &bytes, again, &self.notes).await?;
             }
             if read < len.get() {
                 let decoder = std::mem::replace(&mut self.decoder, Decoder::new());
@@ -1538,57 +1605,77 @@ impl Sending {
                 if !sound {
                     return Err(PutError::Before(Fault::StagedLost));
                 }
-                self.ended = true;
+                self.phase = match std::mem::take(&mut self.phase) {
+                    Phase::Body { open, .. } | Phase::Whole { open } => Phase::Whole { open },
+                    Phase::Header { .. } => {
+                        return Err(PutError::Before(BugSite::UploadNeverOpened.hit()));
+                    }
+                };
             }
         }
-        if self.ended {
-            return self.landed::<L, S>().await;
+        if let Phase::Body { stopped, .. } = &mut self.phase {
+            *stopped = Stopped::Budget;
         }
-        Ok(Reached::Budget)
+        Ok(Reached::Kept)
     }
 
-    /// The staged file ended and verified: tells the upload no byte follows, so it starts
-    /// its last part, and says whether every part it started has been answered
-    /// ([`Reached::End`]) or not ([`Reached::Full`]). The commit waits for that across
-    /// ticks, never inside one.
-    async fn landed<L: Role, S: Role>(&mut self) -> Result<Reached, PutError> {
-        let Some(open) = self.open.as_mut() else {
-            return Err(PutError::Before(BugSite::UploadNeverOpened.hit()));
-        };
-        let flight = open
-            .flight(Rest::None)
-            .await
-            .map_err(|err| PutError::Before(self.notes.fault::<L, S>(&err)))?;
-        Ok(if flight == Flight::Idle {
-            Reached::End
-        } else {
-            Reached::Full
-        })
-    }
-
-    /// Commits the upload of a file that ended, verified, with every part answered.
+    /// Commits the upload of a file that ended, verified, with every part answered, and tells
+    /// `reach` of it unless the commit failed before it published anything.
     ///
     /// A second read that gave nothing fails the commit before anything is published, so
     /// the state stands and nothing is deleted, whatever the store's error would mean
-    /// coming from the replica.
-    async fn commit<L: Role, S: Role>(self: Box<Self>) -> Result<FileInfo, PutError> {
+    /// coming from the replica, and a drop's record must not vouch for the id. Any other
+    /// answer may stand beside a published object (a rejection can come after the object went
+    /// up).
+    async fn commit<L: Role, S: Role>(
+        self: Box<Self>,
+        reach: &mut ReplicaReach,
+    ) -> Result<FileInfo, PutError> {
         let Self {
-            token, open, notes, ..
+            token,
+            phase,
+            notes,
+            ..
         } = *self;
         let key = token.key();
-        let Some(open) = open else {
+        let Phase::Whole { open } = phase else {
             return Err(PutError::Before(BugSite::UploadNeverOpened.hit()));
         };
-        match open.commit().await {
+        let answer = open.commit().await;
+        if let Err(unpublished) = &answer
+            && notes.gave(unpublished.error())
+        {
+            return Err(PutError::Before(notes.fault::<L, S>(unpublished.error())));
+        }
+        reach.asked(MayHaveLanded(key));
+        match answer {
             Ok(published) if published.key() == key => Ok(published.info()),
             Ok(_) => Err(PutError::Commit(Fault::UploadAmbiguous)),
-            Err(unpublished) if notes.gave(unpublished.error()) => {
-                Err(PutError::Before(notes.fault::<L, S>(unpublished.error())))
-            }
             Err(Unpublished::Taken(_)) => Err(PutError::Taken),
             Err(Unpublished::Rejected(err)) => Err(PutError::Rejected(S::fault(&err))),
             Err(Unpublished::Failed(err)) => Err(PutError::Commit(S::fault(&err))),
         }
+    }
+}
+
+/// A key this engine asked the store to commit, whatever the answer: the replica may now hold
+/// it. Only a commit the store answered with something other than a second read that gave
+/// nothing makes one, so a refusal before anything was published never reaches the ledger
+/// ([`ReplicaReach::asked`]). It is neither `Clone` nor `Copy`: the commit makes one and
+/// `asked` consumes it, so a commit is told to the ledger once.
+#[derive(Debug)]
+pub(crate) struct MayHaveLanded(FileKey);
+
+impl MayHaveLanded {
+    /// A commit's key as a model of the ledger has it, with no store to ask.
+    #[cfg(test)]
+    pub(crate) const fn of(key: FileKey) -> Self {
+        Self(key)
+    }
+
+    /// The key.
+    pub(crate) const fn key(&self) -> FileKey {
+        self.0
     }
 }
 
