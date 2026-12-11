@@ -377,12 +377,12 @@ impl Actor {
     ///
     /// - Past everything this engine staged or confirmed, past the ids one of its own
     ///   running drops vouched for (UP-10: the replica may hold its unconfirmed upload there
-    ///   while staging, emptied by the drop, stands lower), and past the held takeover record,
-    ///   the file is another writer's (`RemoteAheadOfLocal`). In steady state this listing is
+    ///   while staging, emptied by the drop, stands lower), and past the bridge the boot's held
+    ///   ids reached, the file is another writer's (`RemoteAheadOfLocal`). In steady state this listing is
     ///   the first to see one.
     /// - Above what the uploader confirmed, at an id this engine staged and has not put yet,
-    ///   or at one only the held takeover record covers (an earlier process's bridge or drop,
-    ///   `docs/decisions/D587.md`), it is unjudged: another writer's, or this engine's own put
+    ///   or at the bridge's second id when what the boot held reached it (an earlier process's
+    ///   bridge, `docs/decisions/D587.md`), it is unjudged: another writer's, or this engine's own put
     ///   whose answer was lost.
     ///   Maintenance has its turn while uploads are busy (`run`), between the slices of a
     ///   file in flight too, so it can list before the uploader has looked. Only the uploader
@@ -395,8 +395,7 @@ impl Actor {
         listed: Option<Txid>,
         now: Timestamp,
     ) -> Option<Tick> {
-        let takeovers = &self.kept.takeovers;
-        match self.engine.reach.owner(listed, self.staged(), takeovers) {
+        match self.engine.reach.owner(listed, self.staged()) {
             Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
             Owner::Unjudged => Some(self.list_again_later(now)),
             Owner::Confirmed => None,

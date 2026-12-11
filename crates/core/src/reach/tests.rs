@@ -491,9 +491,7 @@ impl World {
         let Some((key, content)) = self.listed_tail(newest) else {
             return Ok(());
         };
-        let owner = engine
-            .reach
-            .owner(txid(newest), txid(engine.pos), &engine.takeovers);
+        let owner = engine.reach.owner(txid(newest), txid(engine.pos));
         let stops = owner == Owner::Foreign;
         let ours = self.judged_ours().max(num(engine.reach.confirmed()));
         if content.writer == Writer::Other && newest > ours && !stops {
@@ -518,9 +516,7 @@ impl World {
         // takes as the engine's own. Within that bound the model's engine re-stages after a
         // drop without an event of its own, so what it owes there is not modelled.
         let past_ledger = txid(newest) > engine.reach.own_through(txid(engine.pos));
-        let owner = engine
-            .reach
-            .owner(txid(newest), txid(engine.pos), &engine.takeovers);
+        let owner = engine.reach.owner(txid(newest), txid(engine.pos));
         if owner != Owner::Unjudged || !past_ledger {
             return Ok(());
         }
@@ -543,9 +539,7 @@ impl World {
     fn maintain(&mut self) -> Option<Result<(), Law>> {
         let engine = self.engine.as_ref()?;
         let newest = self.replica_newest();
-        let owner = engine
-            .reach
-            .owner(txid(newest), txid(engine.pos), &engine.takeovers);
+        let owner = engine.reach.owner(txid(newest), txid(engine.pos));
         if owner != Owner::Foreign {
             return Some(Ok(()));
         }
@@ -831,6 +825,7 @@ impl World {
                 upload,
                 doubt,
                 txid(local).max(held.map(TakeoverRecord::txid)),
+                held.map(TakeoverRecord::txid),
             ),
             takeovers,
             pos,
@@ -1030,7 +1025,7 @@ fn a_put_in_doubt_survives_a_drop_and_two_restarts() {
 fn a_drop_of_the_file_in_doubt_keeps_the_doubt_across_a_restart() {
     let doubt = boot_doubt(txid(1), txid(1), txid(2), None);
     assert_eq!(doubt, txid(2));
-    let reach = ReplicaReach::booted(UploadState::At(txid(1)), doubt, txid(2));
+    let reach = ReplicaReach::booted(UploadState::At(txid(1)), doubt, txid(2), txid(2));
     let through = reach.drop_through(txid(2), txid(2).unwrap(), None);
     assert_eq!(through, txid(3));
     let record = through.map(TakeoverRecord::through);
@@ -1199,7 +1194,7 @@ fn every_short_history_after_a_lost_replace_of_a_bridge_keeps_the_three_laws() {
 /// boot: the record reaches no further than the engine's own reach.
 #[test]
 fn a_drop_above_the_file_in_doubt_burns_nothing() {
-    let reach = ReplicaReach::booted(UploadState::At(txid(1)), txid(2), txid(3));
+    let reach = ReplicaReach::booted(UploadState::At(txid(1)), txid(2), txid(3), txid(3));
     assert_eq!(reach.drop_through(txid(3), txid(3).unwrap(), None), txid(1));
 }
 
@@ -1222,18 +1217,23 @@ fn a_late_bridge_at_ids_the_held_record_covers_is_not_another_writers() {
     assert_eq!(replay(&history), Ok(()));
 }
 
-/// The held takeover record makes its ids, and none past them, this engine's own to maintenance's
-/// listing: an id it covers past everything the ledger holds is unjudged, the next one foreign.
+/// The takeover record the boot held makes the bridge over the doubt, and nothing past it, this
+/// engine's own to maintenance's listing: its second id is unjudged, the next one foreign. A
+/// record that held only the id in doubt, or staging alone, leaves the second id foreign.
 #[test]
 fn the_held_record_reaches_its_own_ids_and_no_further() {
-    let reach = ReplicaReach::booted(UploadState::At(txid(3)), txid(4), txid(5));
-    let mut takeovers = Takeovers::default();
-    assert_eq!(reach.owner(txid(5), txid(3), &takeovers), Owner::Foreign);
-    takeovers.remember(record(5));
-    assert_eq!(reach.owner(txid(4), txid(3), &takeovers), Owner::Unjudged);
-    assert_eq!(reach.owner(txid(5), txid(3), &takeovers), Owner::Unjudged);
-    assert_eq!(reach.owner(txid(6), txid(3), &takeovers), Owner::Foreign);
-    assert_eq!(reach.owner(txid(3), txid(3), &takeovers), Owner::Confirmed);
+    let short = ReplicaReach::booted(UploadState::At(txid(3)), txid(4), txid(4), txid(4));
+    assert_eq!(short.owner(txid(4), txid(3)), Owner::Unjudged);
+    assert_eq!(short.owner(txid(5), txid(3)), Owner::Foreign);
+    let staging_only = ReplicaReach::booted(UploadState::At(txid(3)), txid(4), txid(5), None);
+    assert_eq!(staging_only.owner(txid(5), txid(3)), Owner::Foreign);
+    for held in [5, 7] {
+        let reach = ReplicaReach::booted(UploadState::At(txid(3)), txid(4), txid(held), txid(held));
+        assert_eq!(reach.owner(txid(4), txid(3)), Owner::Unjudged);
+        assert_eq!(reach.owner(txid(5), txid(3)), Owner::Unjudged);
+        assert_eq!(reach.owner(txid(6), txid(3)), Owner::Foreign);
+        assert_eq!(reach.owner(txid(3), txid(3)), Owner::Confirmed);
+    }
 }
 
 /// Another writer's `1-1` lands before this engine's first file, a restart whose boot may not

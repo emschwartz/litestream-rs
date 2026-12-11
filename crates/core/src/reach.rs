@@ -74,6 +74,14 @@ pub(crate) struct ReplicaReach {
     /// before it bridges). An id in doubt neither reached stays another writer's until the bridge
     /// takes it.
     staged_doubt: Option<Txid>,
+    /// The bridge's second id over the doubt, when the takeover record the boot honoured reached
+    /// it: an earlier process of this engine took the bridge's two ids as its own before a
+    /// restart (`docs/decisions/D425.md`), so a listing that shows one shows the engine's own
+    /// file, unjudged until the uploader reads it (`docs/decisions/D587.md`). Only maintenance's
+    /// answer takes it, and only while the doubt is open: the bridge is owed then, and the step
+    /// that puts it has the uploader judge the file. Staging that reached it is no such memory:
+    /// a file staged there was never put as the bridge.
+    held_bridge: Option<Txid>,
 }
 
 impl ReplicaReach {
@@ -91,19 +99,29 @@ impl ReplicaReach {
             vouched: None,
             doubt: None,
             staged_doubt: None,
+            held_bridge: None,
         }
     }
 
     /// What a boot leaves: it ended at `upload`, and `doubt` is the id a put of an earlier
     /// process may still land at ([`boot_doubt`]), a tail its listing judged torn included;
-    /// `held` is the newest id staging or the takeover record held when the boot began.
-    pub(crate) fn booted(upload: UploadState, doubt: Option<Txid>, held: Option<Txid>) -> Self {
+    /// `held` is the newest id staging or the takeover record held when the boot began, and
+    /// `record` the newest the record alone reached.
+    pub(crate) fn booted(
+        upload: UploadState,
+        doubt: Option<Txid>,
+        held: Option<Txid>,
+        record: Option<Txid>,
+    ) -> Self {
         Self {
             upload,
             sent: None,
             vouched: None,
             doubt,
             staged_doubt: doubt.filter(|doubt| Some(*doubt) <= held),
+            held_bridge: doubt
+                .and_then(Txid::next)
+                .filter(|end| Some(*end) <= record),
         }
     }
 
@@ -135,19 +153,14 @@ impl ReplicaReach {
             .max(self.staged_doubt)
     }
 
-    /// Whose a listing's newest id `listed` is, given the newest id this engine staged and the
-    /// takeover records it holds. The held record reaches ids an earlier process of this engine
-    /// took as its own (a bridge's two ids, `docs/decisions/D425.md`, or what a drop kept), which
-    /// a restart leaves out of the ledger: a file there is never another writer's, as
-    /// `Actor::diverged` and the boot take it (`docs/decisions/D495.md`).
-    pub(crate) fn owner(
-        &self,
-        listed: Option<Txid>,
-        staged: Option<Txid>,
-        takeovers: &Takeovers,
-    ) -> Owner {
-        let held = listed.is_some_and(|listed| takeovers.covers(listed));
-        if listed > self.own_through(staged) && !held {
+    /// Whose a listing's newest id `listed` is, given the newest id this engine staged. Past what
+    /// the ledger holds, the bridge the boot found the takeover record reaching is the engine's
+    /// own too while it is owed (`Self::held_bridge`), as `Actor::diverged` takes it
+    /// (`docs/decisions/D495.md`); an id the record covers past that is another writer's here,
+    /// since no step the engine owes would have the uploader judge it.
+    pub(crate) fn owner(&self, listed: Option<Txid>, staged: Option<Txid>) -> Owner {
+        let held_bridge = self.held_bridge.filter(|_| self.doubt_open());
+        if listed > self.own_through(staged).max(held_bridge) {
             Owner::Foreign
         } else if listed > self.confirmed() {
             Owner::Unjudged

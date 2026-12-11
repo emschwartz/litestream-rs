@@ -1960,7 +1960,7 @@ fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
     put_bytes(&remote, key(3), &encode(3));
     let witnesses = Witnesses::trust_all(&staging);
     let doubt = Some(txid(3));
-    let mut reach = ReplicaReach::booted(UploadState::At(None), doubt, Some(txid(4)));
+    let mut reach = ReplicaReach::booted(UploadState::At(None), doubt, Some(txid(4)), None);
     assert_eq!(reach.own_through(Some(txid(2))), doubt);
     let mut budget = SLICE.get();
     let step = block_on(upload_step(

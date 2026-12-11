@@ -64,11 +64,15 @@ pub(super) struct BootGate {
 impl BootGate {
     /// The newest id staging or the takeover record held when the boot began: this engine's own.
     pub(super) fn held(self) -> Option<Txid> {
-        let record = match self.takeover {
+        self.local.max(self.record())
+    }
+
+    /// The newest id the takeover record reaches, when the boot honours it.
+    fn record(self) -> Option<Txid> {
+        match self.takeover {
             Takeover::Vouch(record) => record.map(TakeoverRecord::txid),
             Takeover::Off => None,
-        };
-        self.local.max(record)
+        }
     }
 
     /// Whether the replica's newest transaction `tip` is above the local
@@ -980,7 +984,7 @@ impl Actor {
         let doubt = gate.doubt(upload.confirmed());
         // Every step succeeded: the engine is assigned whole.
         self.engine = Engine {
-            reach: ReplicaReach::booted(upload, doubt, gate.held()),
+            reach: ReplicaReach::booted(upload, doubt, gate.held(), gate.record()),
             cap_owed,
             course,
             page_size,
