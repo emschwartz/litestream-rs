@@ -16,11 +16,15 @@ fn a_record_needs_a_slot_beside_the_merge_outputs() {
 }
 
 #[test]
-fn a_level_zero_version_waits_for_a_slot_and_an_output_never_does() {
+fn a_version_waits_for_a_slot_and_an_output_for_the_one_before_it() {
     let mut record = Record::new(2).unwrap();
     record.append(version(0, 1, 1, 1)).unwrap();
     assert_eq!(record.append(version(0, 2, 2, 2)), Err(Full));
-    record.append(version(1, 1, 1, 3)).unwrap();
+    let output = record.append(version(1, 1, 1, 3)).unwrap();
+    // The first output's put may still land: the next waits until it is proven.
+    assert_eq!(record.append(version(1, 1, 1, 4)), Err(Full));
+    record.acknowledged(output);
+    record.append(version(1, 1, 1, 4)).unwrap();
 }
 
 #[test]
@@ -49,7 +53,6 @@ fn retention_cites_only_a_pinned_cover_that_holds_the_key() {
     let mut record = Record::new(2).unwrap();
     let durable = record.append(version(1, 1, 2, 9)).unwrap();
     let cover = record.acknowledged(durable);
-    record.pinned(cover);
     assert_eq!(record.cover_for(version(0, 2, 2, 2).key()), Some(cover));
     assert_eq!(record.cover_for(version(0, 3, 3, 3).key()), None);
 }

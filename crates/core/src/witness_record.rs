@@ -10,7 +10,9 @@
 //!
 //! What the record keeps:
 //! - **pending:** level-0 versions appended and not yet proven, at most one fewer than the
-//!   record's slots; the last slot is the merge output's, so a full record never waits on itself;
+//!   record's slots;
+//! - **output:** the last slot, the one output above level 0 a merge or snapshot is publishing,
+//!   kept until it is proven, so a full record of level-0 versions never waits on itself;
 //! - **tip:** the newest proven level-0 version, so a boot after the staging directory is lost
 //!   still proves the replica's newest file;
 //! - **covers:** the newest proven output of each level above 0, pinned by version, which
@@ -61,6 +63,14 @@ impl Verified {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Durable(Version);
 
+#[cfg(test)]
+impl Durable {
+    /// The durable value of `version`, for the model to find the one a put was given.
+    pub(crate) const fn of(version: Version) -> Self {
+        Self(version)
+    }
+}
+
 /// Proof that a replica object is this engine's own: only a compare with a witness makes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Own(Version);
@@ -91,6 +101,8 @@ pub(crate) enum Unproven {
 pub(crate) struct Record {
     slots: NonZeroUsize,
     pending: Vec<Version>,
+    /// The output above level 0 a merge or snapshot is publishing, until it is proven.
+    output: Option<Version>,
     tip: Option<Version>,
     covers: Vec<Version>,
 }
@@ -103,16 +115,24 @@ impl Record {
         Some(Self {
             slots,
             pending: Vec::new(),
+            output: None,
             tip: None,
             covers: Vec::new(),
         })
     }
 
     /// Appends `version` before its put. A level-0 version takes a pending slot, and fails with
-    /// [`Full`] when none is left; an output above level 0 always has the last slot, since only one
-    /// merge or snapshot is published at a time.
+    /// [`Full`] when none is left. An output above level 0 takes the last slot, and fails while
+    /// another output there is unproven: its put may still land, so its witness must stay.
     pub(crate) fn append(&mut self, version: Version) -> Result<Durable, Full> {
-        if self.pending.contains(&version) || version.key.level() != Level::ZERO {
+        if self.pending.contains(&version) || self.output == Some(version) {
+            return Ok(Durable(version));
+        }
+        if version.key.level() != Level::ZERO {
+            if self.output.is_some() {
+                return Err(Full);
+            }
+            self.output = Some(version);
             return Ok(Durable(version));
         }
         if self.pending.len().saturating_add(1) >= self.slots.get() {
@@ -133,6 +153,7 @@ impl Record {
         let held = self
             .pending
             .iter()
+            .chain(self.output.iter())
             .chain(self.tip.iter())
             .chain(self.covers.iter());
         let mut same_key = false;
@@ -149,11 +170,12 @@ impl Record {
         })
     }
 
-    /// A merge or snapshot published `cover`: it is pinned for its level, replacing the one before.
-    pub(crate) fn pinned(&mut self, cover: Own) {
-        let level = cover.0.key.level();
+    /// A proven output above level 0 is pinned for its level, replacing the one before: retention
+    /// cites it and a boot proves it when no level-0 file is left above it.
+    fn pin(&mut self, cover: Version) {
+        let level = cover.key.level();
         self.covers.retain(|held| held.key.level() != level);
-        self.covers.push(cover.0);
+        self.covers.push(cover);
     }
 
     /// The pinned cover retention cites before it deletes `key`: one above its level whose range
@@ -170,8 +192,23 @@ impl Record {
             .map(Own)
     }
 
+    /// Whether the record holds `version`, for the model's law that nothing is published unwitnessed.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, version: Version) -> bool {
+        self.pending
+            .iter()
+            .chain(self.output.iter())
+            .chain(self.tip.iter())
+            .chain(self.covers.iter())
+            .any(|held| *held == version)
+    }
+
     fn proven(&mut self, version: Version) -> Own {
         self.pending.retain(|held| *held != version);
+        if self.output == Some(version) {
+            self.output = None;
+            self.pin(version);
+        }
         if version.key.level() == Level::ZERO
             && self
                 .tip
