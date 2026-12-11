@@ -18,7 +18,7 @@
 use std::num::NonZeroU32;
 
 use lsr_ltx::{PageSize, Timestamp, Txid};
-use lsr_wal::CommittedEnd;
+use lsr_wal::{CommittedEnd, Salts};
 
 use super::ActorConfig;
 use super::clock::EngineClock;
@@ -37,10 +37,11 @@ use crate::identity::Check;
 use crate::layout::FileKey;
 use crate::maintain::{Job, Merging};
 use crate::pages::PageChecksumTable;
-use crate::position::Position;
+use crate::position::{Position, WalFileLen};
 use crate::publish::Handoff;
 use crate::reach::{ReplicaReach, Takeovers};
 use crate::snapshot::Snapshotting;
+use crate::source::CommittedRead;
 use crate::store::Denied;
 use crate::upload::InFlight;
 use crate::witness::{Sent, Witnesses};
@@ -360,6 +361,32 @@ impl Kept {
     }
 }
 
+/// The reads of a step that found the wal-index reset ahead of the WAL header: the index, the
+/// header's salts and the file's length. Recovery finding the same again after a snapshot taken
+/// under them (the old generation's frames still in the file) is a verdict that snapshot acted
+/// on. Built only from such a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResetRead {
+    committed: CommittedRead,
+    header: Salts,
+    len: Option<WalFileLen>,
+}
+
+impl ResetRead {
+    /// The reads, if the index read is reset ahead of a header with these salts.
+    pub(super) fn of(
+        committed: CommittedRead,
+        header: Salts,
+        len: Option<WalFileLen>,
+    ) -> Option<Self> {
+        committed.reset_ahead_of(header).then_some(Self {
+            committed,
+            header,
+            len,
+        })
+    }
+}
+
 /// What is known of the WAL past the synced position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tail {
@@ -512,6 +539,9 @@ pub(super) struct Engine {
     /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
     /// holds nothing new (the cap, [`crate::sync::Step::Cap`]).
     pub(super) cap_owed: bool,
+    /// What the last snapshot step read, when the wal-index was reset ahead of the WAL header
+    /// then; `None` after a snapshot under any other read.
+    pub(super) snapshot_read: Option<ResetRead>,
     /// The uploader's tokens for the pending staged files (`crate::witness`):
     /// held in memory only, so a new engine witnesses again at boot.
     pub(super) witnesses: Witnesses,
@@ -614,6 +644,7 @@ impl Engine {
             maintain: Maintain::default(),
             pruned: None,
             cap_owed: false,
+            snapshot_read: None,
             witnesses: Witnesses::new(),
             held_at_cap: None,
             sent: Sent::default(),
