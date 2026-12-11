@@ -1,6 +1,6 @@
-# Maintenance judges a listing against the in-memory ledger only, not against the held takeover
-# record: after a restart, a stale bridge of an earlier process that lands at ids the record covers
-# reads as another writer's file, and the engine stops over its own bridge.
+# Maintenance judges a listing without the bridge the held takeover record reaches: after a
+# restart, a stale bridge of an earlier process that lands at ids the record covers reads as
+# another writer's file, and the engine stops over its own bridge.
 name = "maintenance-ignores-the-held-record"
 fix = "claude/held-record-owner"
 package = "lsr-core"

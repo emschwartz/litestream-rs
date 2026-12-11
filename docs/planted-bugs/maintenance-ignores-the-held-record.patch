@@ -1,13 +1,13 @@
-diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 4ba687fb9..8cc9e9d6a 100644
---- a/crates/core/src/actor/maintain.rs
-+++ b/crates/core/src/actor/maintain.rs
-@@ -395,7 +395,7 @@ impl Actor {
-         listed: Option<Txid>,
-         now: Timestamp,
-     ) -> Option<Tick> {
--        let takeovers = &self.kept.takeovers;
-+        let takeovers = &crate::reach::Takeovers::default();
-         match self.engine.reach.owner(listed, self.staged(), takeovers) {
-             Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
-             Owner::Unjudged => Some(self.list_again_later(now)),
+diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
+index da1c3e8bc..58af7c728 100644
+--- a/crates/core/src/reach.rs
++++ b/crates/core/src/reach.rs
+@@ -159,7 +159,7 @@ impl ReplicaReach {
+     /// (`docs/decisions/D495.md`); an id the record covers past that is another writer's here,
+     /// since no step the engine owes would have the uploader judge it.
+     pub(crate) fn owner(&self, listed: Option<Txid>, staged: Option<Txid>) -> Owner {
+-        let held_bridge = self.held_bridge.filter(|_| self.doubt_open());
++        let held_bridge = self.held_bridge.filter(|_| false);
+         if listed > self.own_through(staged).max(held_bridge) {
+             Owner::Foreign
+         } else if listed > self.confirmed() {

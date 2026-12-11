@@ -1,15 +1,13 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 4ba687fb9..47554e4dc 100644
+index 68171ec74..78917cf75 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -395,8 +395,8 @@ impl Actor {
+@@ -395,7 +395,7 @@ impl Actor {
          listed: Option<Txid>,
          now: Timestamp,
      ) -> Option<Tick> {
--        let takeovers = &self.kept.takeovers;
--        match self.engine.reach.owner(listed, self.staged(), takeovers) {
-+        let takeovers = &crate::reach::Takeovers::default();
-+        match ReplicaReach::at(self.engine.reach.state()).owner(listed, self.staged(), takeovers) {
+-        match self.engine.reach.owner(listed, self.staged()) {
++        match ReplicaReach::at(self.engine.reach.state()).owner(listed, self.staged()) {
              Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
              Owner::Unjudged => Some(self.list_again_later(now)),
              Owner::Confirmed => None,
