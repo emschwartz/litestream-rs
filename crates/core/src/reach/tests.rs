@@ -11,7 +11,11 @@
 //! and a boot lists, drops what diverged and recovers. Any listed tail may read torn, whoever put
 //! it and whatever staging holds under its key, so two faults may meet on one key: a staged copy
 //! lost or other while the replica's object under it reads torn (`docs/decisions/D495.md`).
-//! Three laws are judged at every step:
+//! Four laws are judged at every step:
+//! - another writer's file is never confirmed, built on by a boot, or dropped for as this
+//!   engine's own, whatever a takeover record or the ledger's ids cover: an id range says nothing
+//!   about which object is there. Only the operator's `lsr trust-local` over the objects the
+//!   replica then held (`Event::Resolve`) may make another writer's file the base;
 //! - an own put is never judged another writer's (a stop for another writer names a file only
 //!   another writer put);
 //! - another writer's file is never taken as this engine's past what the simulator's judge takes
@@ -158,6 +162,11 @@ enum Law {
     /// sent or holds a takeover record through, and the engine went on (the simulator's
     /// `Violation::OtherWriterMissed`, `Runner::go_owed`).
     OtherWriterMissed(Key),
+    /// Another writer's file confirmed, built on by a boot, or dropped for as this engine's own,
+    /// whatever a takeover record or the ledger covers: only the operator's word (`Event::Resolve`,
+    /// `lsr trust-local`) over the very object the replica held when it was given may make
+    /// another writer's file the engine's base.
+    ForeignTakenAsOwn(Key),
 }
 
 /// The engine's memory: lost at a crash.
@@ -187,6 +196,9 @@ struct World {
     engine: Option<Engine>,
     /// Stopped for another writer, which an operator may resolve (`Event::Resolve`).
     refused: bool,
+    /// The objects the replica held when an operator ran `lsr trust-local` (`Event::Resolve`):
+    /// the operator's word is about those objects, by content, and no other.
+    trusted: BTreeSet<(Key, Content)>,
 }
 
 /// What a listing found.
@@ -210,6 +222,7 @@ impl World {
             versions: 0,
             engine: None,
             refused: false,
+            trusted: BTreeSet::new(),
         };
         world.boot(false, false).unwrap();
         world
@@ -257,6 +270,14 @@ impl World {
     /// The engine now takes `id` as its own on the replica: never another writer's file past
     /// what the simulator's judge takes as this process's own ([`Self::judged_ours`]).
     fn mine(&self, id: u64) -> Result<(), Law> {
+        // No id range makes another writer's object the engine's own: neither a takeover record
+        // nor a drop's vouched ids say what object the engine put there.
+        if let Some((key, content)) = self.listed_tail(id)
+            && content.writer == Writer::Other
+            && !self.trusted.contains(&(key, content))
+        {
+            return Err(Law::ForeignTakenAsOwn(key));
+        }
         match self.listed_tail(id) {
             Some((key, content)) if content.writer == Writer::Other && id > self.judged_ours() => {
                 Err(Law::OtherFileMine(key))
@@ -411,6 +432,8 @@ impl World {
             self.refused.then_some(())?;
             self.refused = false;
             self.record = self.record.max(Some(self.replica_newest()));
+            let held: Vec<(Key, Content)> = self.replica.iter().map(|(k, c)| (*k, *c)).collect();
+            self.trusted.extend(held);
             return Some(self.boot(false, false));
         }
         self.engine.as_ref()?;
@@ -1117,4 +1140,19 @@ fn every_short_history_after_a_lost_replace_of_a_bridge_keeps_the_three_laws() {
 fn a_drop_above_the_file_in_doubt_burns_nothing() {
     let reach = ReplicaReach::booted(UploadState::At(txid(1)), txid(2), txid(3));
     assert_eq!(reach.drop_through(txid(3), txid(3).unwrap(), None), txid(1));
+}
+
+/// The bridge `1-2` is staged over the empty replica, its ids taken into the ledger and the
+/// record before any put, and lost from staging before it is sent. Another writer then puts
+/// `1-1`. No put of this engine's can be on the replica, yet the ledger's ids cover 1: the
+/// uploader's listing must not confirm another writer's file as the engine's own.
+#[test]
+fn another_writers_file_at_ids_only_the_ledger_took_is_never_confirmed() {
+    let history = [
+        Event::Stage,
+        Event::Drop,
+        Event::OtherPut,
+        Event::List { torn: false },
+    ];
+    assert_eq!(replay(&history), Ok(()));
 }
