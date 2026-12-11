@@ -791,17 +791,21 @@ fn caught_up() -> (Rig, Actor) {
 
 /// Whether the cap a bridge is owed is still to be staged: the one place the tests read it.
 const fn cap_owed(actor: &Actor) -> bool {
-    actor.engine.cap_owed
+    matches!(actor.engine.course.cap(), Cap::Owed)
 }
 
-/// Marks the cap owed, as a bridge staged just now would leave it.
-const fn owe_cap(actor: &mut Actor) {
-    actor.engine.cap_owed = true;
+/// Marks the cap owed on a course that follows a position, as a bridge staged just now would
+/// leave it.
+fn owe_cap(actor: &mut Actor) {
+    let Course::At { cap, .. } = &mut actor.engine.course else {
+        panic!("no cap is owed on this course");
+    };
+    *cap = Cap::Owed;
 }
 
 /// Whether the job part-way sent the last slice: the one place the tests read the flag.
-const fn went_last(actor: &Actor) -> bool {
-    actor.job_went_last()
+fn went_last(actor: &Actor) -> bool {
+    actor.engine.job_went_last()
 }
 
 /// A restart whose staged copy of the replica's newest file matches it reads

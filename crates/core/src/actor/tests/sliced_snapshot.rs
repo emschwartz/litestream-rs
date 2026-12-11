@@ -220,7 +220,7 @@ fn a_failed_slice_ends_the_snapshot_and_lets_the_pin_go() {
 fn a_snapshot_whose_upload_waits_for_its_parts_is_no_slice() {
     let (mut rig, mut actor) = before_a_long_snapshot();
     part_way(&mut rig, &mut actor);
-    let sent = actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    let sent = actor.engine.slicing().map(|s| s.handoff().sent);
     rig.remote.flights.lock().unwrap().extend([Flight::Full; 3]);
     let tick = rig.tick(&mut actor, T0);
     assert!(actor.awaits_parts(), "{tick:?}");
@@ -229,10 +229,7 @@ fn a_snapshot_whose_upload_waits_for_its_parts_is_no_slice() {
         "{tick:?}"
     );
     assert_ne!(next_of(&tick), Some(Next::Now), "{tick:?}");
-    assert_eq!(
-        actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent),
-        sent
-    );
+    assert_eq!(actor.engine.slicing().map(|s| s.handoff().sent), sent);
     for _ in 0..200 {
         if newest(&rig, Level::SNAPSHOT).is_some() {
             break;
@@ -404,7 +401,7 @@ fn a_file_in_flight_and_a_snapshot_part_way_take_turns() {
     let (mut rig, mut actor) = before_a_long_snapshot();
     part_way(&mut rig, &mut actor);
     file_in_flight_beside_the_snapshot(&mut rig, &mut actor);
-    let job_sent = |actor: &Actor| actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    let job_sent = |actor: &Actor| actor.engine.slicing().map(|s| s.handoff().sent);
     let mut turns = Vec::new();
     for _ in 0..12 {
         let (file, job) = (actor.engine.in_flight.sent(), job_sent(&actor));
@@ -431,7 +428,7 @@ fn a_jobs_slice_sets_the_turn_flag_a_files_slice_clears_it_and_the_jobs_end_drop
     part_way(&mut rig, &mut actor);
     assert!(went_last(&actor), "the slice that began it went last");
     file_in_flight_beside_the_snapshot(&mut rig, &mut actor);
-    let job_sent = |actor: &Actor| actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    let job_sent = |actor: &Actor| actor.engine.slicing().map(|s| s.handoff().sent);
     for _ in 0..12 {
         let (file, job) = (actor.engine.in_flight.sent(), job_sent(&actor));
         rig.tick(&mut actor, T0);

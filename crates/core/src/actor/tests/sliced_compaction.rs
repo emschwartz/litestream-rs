@@ -63,7 +63,13 @@ fn before_a_long_compaction() -> (Rig, Actor) {
 }
 
 fn compacting(actor: &Actor) -> bool {
-    matches!(&actor.engine.sliced, Some((Job::Compact(_), _)))
+    matches!(
+        &actor.engine.sliced,
+        Some(SlicedJob {
+            job: Job::Compact(_),
+            ..
+        })
+    )
 }
 
 /// The compaction is part-way when a tick ends with its upload open: a commit made then is
@@ -191,15 +197,12 @@ fn a_compaction_whose_upload_waits_for_its_parts_is_no_slice() {
     let (mut rig, mut actor) = before_a_long_compaction();
     let now = T0 + 60_000;
     part_way(&mut rig, &mut actor, now);
-    let sent = actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    let sent = actor.engine.slicing().map(|s| s.handoff().sent);
     rig.remote.flights.lock().unwrap().extend([Flight::Full; 3]);
     let tick = rig.tick(&mut actor, now);
     assert!(actor.awaits_parts(), "{tick:?}");
     assert_ne!(next_of(&tick), Some(Next::Now), "{tick:?}");
-    assert_eq!(
-        actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent),
-        sent
-    );
+    assert_eq!(actor.engine.slicing().map(|s| s.handoff().sent), sent);
     assert!(
         until_compacted(&mut rig, &mut actor, now, 2_000).is_some(),
         "a compaction that waited for its parts was never written"
@@ -245,7 +248,7 @@ fn a_slice_that_hands_bytes_over_before_it_waits_is_the_ticks_unit() {
         if newest(&rig, Level::ONE).is_some() {
             break;
         }
-        let before = actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+        let before = actor.engine.slicing().map(|s| s.handoff().sent);
         // The slice's first question about its parts finds room; any after it, a part.
         rig.remote
             .flights
@@ -254,7 +257,7 @@ fn a_slice_that_hands_bytes_over_before_it_waits_is_the_ticks_unit() {
             .extend([Flight::Idle, Flight::Full]);
         let tick = rig.tick(&mut actor, now);
         rig.remote.flights.lock().unwrap().clear();
-        let Some((_, sliced)) = actor.engine.sliced.as_ref() else {
+        let Some(sliced) = actor.engine.slicing() else {
             continue;
         };
         if sliced.handoff().waits && Some(sliced.handoff().sent) != before {
@@ -281,7 +284,7 @@ fn the_staging_prune_waits_for_a_merge_reading_staged_copies() {
     let (mut rig, mut actor) = before_a_long_compaction();
     let now = T0 + 60_000;
     part_way(&mut rig, &mut actor, now);
-    let reads_staging = |actor: &Actor| matches!(&actor.engine.sliced, Some((_, s)) if matches!(&**s, Sliced::Merge(m) if m.reads_staging()));
+    let reads_staging = |actor: &Actor| matches!(actor.engine.slicing(), Some(Sliced::Merge(m)) if m.reads_staging());
     assert!(reads_staging(&actor));
     // As if level 1 already held the newest staged file and no prune had run since: the files
     // below it may go, but for the merge reading them.
@@ -300,9 +303,9 @@ fn a_staged_copy_lost_part_way_starts_the_merge_again_from_the_replica() {
     let now = T0 + 60_000;
     part_way(&mut rig, &mut actor, now);
     rig.tick(&mut actor, now);
-    let reads_staging = |actor: &Actor| matches!(&actor.engine.sliced, Some((_, s)) if matches!(&**s, Sliced::Merge(m) if m.reads_staging()));
+    let reads_staging = |actor: &Actor| matches!(actor.engine.slicing(), Some(Sliced::Merge(m)) if m.reads_staging());
     assert!(reads_staging(&actor));
-    let sent = actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    let sent = actor.engine.slicing().map(|s| s.handoff().sent);
     assert!(sent > Some(0));
     let key = Rig::files(&rig.remote, Level::ZERO)
         .iter()
@@ -321,7 +324,7 @@ fn a_staged_copy_lost_part_way_starts_the_merge_again_from_the_replica() {
     }
     assert!(compacting(&actor), "the merge ended");
     assert!(!reads_staging(&actor));
-    assert!(actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent) < sent);
+    assert!(actor.engine.slicing().map(|s| s.handoff().sent) < sent);
     assert!(until_compacted(&mut rig, &mut actor, now, 2_000).is_some());
     assert_eq!(
         rig.remote.inner.scratch(),

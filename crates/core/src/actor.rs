@@ -118,7 +118,7 @@ use boot::{BootStep, Listed, Takeover, boot_listing, boot_wal_of, notice_refused
 use clock::EngineClock;
 pub use once::{FinalSnapshot, FinalSnapshotFailure};
 pub use once_retention::FinalRetention;
-use parts::{Course, Engine, Kept, Sliced, Stop, Tail, TaskRestorePoint};
+use parts::{Cap, Course, Engine, Kept, Sliced, SlicedJob, Stop, Tail, TaskRestorePoint};
 use state::Live;
 pub use state::{Degraded, Phase, Task};
 
@@ -1479,7 +1479,7 @@ impl Actor {
     /// wal-index reads reset ahead of the WAL header, when no step reads the WAL until the index
     /// changes, and the step that follows stages the commit that changed it in the cap's place.
     fn cap_due(&self) -> bool {
-        self.engine.cap_owed
+        self.engine.course.cap() == Cap::Owed
             && match self.engine.course.tail() {
                 Tail::Synced | Tail::More => true,
                 Tail::Reset(_) => false,
@@ -1531,7 +1531,9 @@ impl Actor {
             Step::NewGeneration(position) if self.burns(Some(position.txid())) => {
                 Err(Stepped::Resnapshot(SnapshotCause::GenerationChanged))
             }
-            Step::Incremental(position) if self.engine.cap_owed => Ok(Step::Cap(position)),
+            Step::Incremental(position) if self.engine.course.cap() == Cap::Owed => {
+                Ok(Step::Cap(position))
+            }
             other @ (Step::Incremental(_)
             | Step::NewGeneration(_)
             | Step::Snapshot { .. }
@@ -1941,8 +1943,8 @@ impl Actor {
         committed: CommittedEnd,
         wal: &W,
     ) -> Stepped {
-        let (files, txs, end) = match synced {
-            Synced::Idle(through) => (0, 0, StepEnd::Through(through)),
+        let (files, txs, end, cap) = match synced {
+            Synced::Idle(through) => (0, 0, StepEnd::Through(through), None),
             Synced::IndexReset => {
                 self.engine.course.set_tail(Tail::Reset(committed));
                 return Stepped::Synced {
@@ -1958,7 +1960,7 @@ impl Actor {
                 ..
             } => {
                 let key = witness.key();
-                self.engine.cap_owed = key.range().min() != key.range().max();
+                let cap = Cap::after(&key);
                 self.engine.witnesses.insert(witness);
                 // With a cause pending, the step that wrote was the snapshot.
                 if !changes || self.pending().is_none() && self.staged_only_own_frame(txs, &end) {
@@ -1974,7 +1976,7 @@ impl Actor {
                 if self.engine.gate == Next::OnWalChange {
                     self.engine.gate = Next::Now;
                 }
-                (1, txs, end)
+                (1, txs, end, Some(cap))
             }
         };
         let (position, proof, tail) = match end {
@@ -1986,7 +1988,7 @@ impl Actor {
             StepEnd::Limited(position) => (position, None, Tail::More),
             StepEnd::Unproven(position) => (position, None, Tail::Reset(committed)),
         };
-        self.engine.course.moved(position, tail, files == 1);
+        self.engine.course.moved(position, tail, files == 1, cap);
         self.engine.checkpoint = after_sync(
             self.engine.checkpoint,
             txs,
@@ -2001,9 +2003,6 @@ impl Actor {
     /// newest of them, so a fault after the seal cannot leave one behind.
     fn took(&mut self, staged: Staged) -> Position {
         for token in staged.witnesses() {
-            // A checkpoint's steps stage only what the WAL holds, never a bridge: a file of
-            // theirs after one ends at an id of its own, as the cap would.
-            self.engine.cap_owed = false;
             self.engine.witnesses.insert(*token);
         }
         for key in staged.quiet() {
@@ -2011,7 +2010,10 @@ impl Actor {
         }
         let position = staged.position();
         let tail = self.engine.course.tail();
-        self.engine.course.moved(position, tail, false);
+        // A checkpoint's steps stage only what the WAL holds, never a bridge: a file of theirs
+        // after one ends at an id of its own, as the cap would.
+        let cap = (!staged.witnesses().is_empty()).then_some(Cap::Settled);
+        self.engine.course.moved(position, tail, false, cap);
         position
     }
 
@@ -2040,11 +2042,11 @@ impl Actor {
         let turns = (
             self.engine.syncs_ahead,
             self.engine.maintain.passed_over,
-            self.engine.job_went_last,
+            self.engine.job_went_last(),
         );
         let progress = self.engine.in_flight.progress();
         self.engine.syncs_ahead = 0;
-        self.engine.job_went_last = false;
+        self.engine.set_job_went_last(false);
         // Owed or in its own turn, an upload tick is one that passed prune and maintenance over.
         let maintain = &mut self.engine.maintain;
         maintain.passed_over = maintain.passed_over.saturating_add(1);
@@ -2085,11 +2087,9 @@ impl Actor {
                         && self.engine.in_flight.waits()
                         && self.engine.in_flight.progress() == progress =>
                 {
-                    (
-                        self.engine.syncs_ahead,
-                        self.engine.maintain.passed_over,
-                        self.engine.job_went_last,
-                    ) = turns;
+                    (self.engine.syncs_ahead, self.engine.maintain.passed_over) =
+                        (turns.0, turns.1);
+                    self.engine.set_job_went_last(turns.2);
                     return None;
                 }
                 Ok(None) if last == Did::Nothing => {
@@ -2361,14 +2361,9 @@ impl Actor {
     fn owed_upload(&self) -> bool {
         let turn = match self.engine.in_flight.sent() {
             Some(_) => true,
-            None => self.job_went_last() || self.engine.syncs_ahead >= state::FAIR_SHARE,
+            None => self.engine.job_went_last() || self.engine.syncs_ahead >= state::FAIR_SHARE,
         };
         turn && self.engine.slices_ahead < state::FAIR_SHARE
-    }
-
-    /// Whether the job part-way sent the last slice, so an upload with work has the next.
-    const fn job_went_last(&self) -> bool {
-        self.engine.job_went_last && self.engine.sliced.is_some()
     }
 
     /// `tick`, from the WAL step, counted: the upload step resets the count when it runs, and

@@ -399,7 +399,31 @@ pub(super) enum Course {
         tail: Tail,
         /// Set when the next sync is a snapshot all the same.
         snapshot: Option<SnapshotCause>,
+        /// The cap the newest staged file owes.
+        cap: Cap,
     },
+}
+
+/// The cap a bridge owes (`crate::sync::Step::Cap`). Only a course that follows a position can
+/// owe one: a snapshot to come stages its own file, and a course not yet booted has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cap {
+    /// The newest staged file names one id: nothing is owed.
+    Settled,
+    /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
+    /// holds nothing new.
+    Owed,
+}
+
+impl Cap {
+    /// What a staged file owes: the cap, when it takes more than one id.
+    pub(super) fn after(file: &FileKey) -> Self {
+        if file.range().min() == file.range().max() {
+            Self::Settled
+        } else {
+            Self::Owed
+        }
+    }
 }
 
 impl Course {
@@ -445,6 +469,15 @@ impl Course {
         }
     }
 
+    /// The cap owed. A local course stages from what it knows of the WAL and never a bridge,
+    /// which needs the replica's newest id.
+    pub(super) const fn cap(&self) -> Cap {
+        match self {
+            Self::At { cap, .. } => *cap,
+            Self::Unbooted | Self::Local(_) | Self::Snapshot { .. } => Cap::Settled,
+        }
+    }
+
     /// Makes the next sync a snapshot for `cause`; with `keep`, a cause
     /// already pending stays. An unbooted engine has no next sync yet, and a
     /// local course leaves its snapshots to the boot.
@@ -463,15 +496,24 @@ impl Course {
     }
 
     /// The position moved, by a sync step or a checkpoint's; a pending
-    /// snapshot goes when `wrote_pending` says the step staged it.
-    pub(super) fn moved(&mut self, position: Position, tail: Tail, wrote_pending: bool) {
+    /// snapshot goes when `wrote_pending` says the step staged it. The cap stands as it was
+    /// unless the move staged a file, and `staged` says what that file owes.
+    pub(super) fn moved(
+        &mut self,
+        position: Position,
+        tail: Tail,
+        wrote_pending: bool,
+        staged: Option<Cap>,
+    ) {
         let snapshot = self.pending().filter(|_| !wrote_pending);
+        let cap = staged.unwrap_or_else(|| self.cap());
         *self = match self {
             Self::Local(at) => Self::Local(at.moved(position, tail)),
             Self::Unbooted | Self::Snapshot { .. } | Self::At { .. } => Self::At {
                 position,
                 tail,
                 snapshot,
+                cap,
             },
         };
     }
@@ -509,9 +551,6 @@ pub(super) struct Engine {
     pub(super) maintain: Maintain,
     /// Staged level-0 files through this transaction were pruned (W3).
     pub(super) pruned: Option<Txid>,
-    /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
-    /// holds nothing new (the cap, [`crate::sync::Step::Cap`]).
-    pub(super) cap_owed: bool,
     /// The uploader's tokens for the pending staged files (`crate::witness`):
     /// held in memory only, so a new engine witnesses again at boot.
     pub(super) witnesses: Witnesses,
@@ -539,13 +578,8 @@ pub(super) struct Engine {
     /// WAL until it is whole, and one counted apart from the other would take the turn the
     /// other left.
     pub(super) slices_ahead: u32,
-    /// The maintenance job part-way to the replica, if any, and the job it is. In memory
-    /// only, as a send is.
-    pub(super) sliced: Option<(Job, Box<Sliced>)>,
-    /// The job's slice was the upload step's last turn: an upload with work goes before the
-    /// job's next slice, so the two take turns inside a share and neither waits for the
-    /// other to end.
-    pub(super) job_went_last: bool,
+    /// The maintenance job part-way to the replica, if any. In memory only, as a send is.
+    pub(super) sliced: Option<SlicedJob>,
     /// The boot's identity check across its ticks (`crate::identity`). In memory only.
     pub(super) identity: Option<Check>,
 }
@@ -594,9 +628,44 @@ impl Sliced {
     }
 }
 
+/// A maintenance job part-way to the replica: the job, what it has sent, and whose turn it
+/// left. One value, so nothing of the job outlives it.
+#[derive(Debug)]
+pub(super) struct SlicedJob {
+    pub(super) job: Job,
+    pub(super) sliced: Box<Sliced>,
+    /// The job's slice was the upload step's last turn: an upload with work goes before the
+    /// job's next slice, so the two take turns inside a share and neither waits for the
+    /// other to end.
+    pub(super) went_last: bool,
+}
+
+impl SlicedJob {
+    /// A job just begun: no slice has gone yet.
+    pub(super) fn begun(job: Job, sliced: Sliced) -> Self {
+        Self {
+            job,
+            sliced: Box::new(sliced),
+            went_last: false,
+        }
+    }
+}
+
 impl Engine {
     pub(super) fn slicing(&self) -> Option<&Sliced> {
-        self.sliced.as_ref().map(|(_, sliced)| &**sliced)
+        self.sliced.as_ref().map(|job| &*job.sliced)
+    }
+
+    /// Whether a job part-way sent the last slice.
+    pub(super) fn job_went_last(&self) -> bool {
+        self.sliced.as_ref().is_some_and(|job| job.went_last)
+    }
+
+    /// Records whose turn the last was, when a job is part-way.
+    pub(super) fn set_job_went_last(&mut self, went_last: bool) {
+        if let Some(job) = &mut self.sliced {
+            job.went_last = went_last;
+        }
     }
 
     /// An engine that knows nothing and boots on its first tick.
@@ -613,7 +682,6 @@ impl Engine {
             in_flight: InFlight::default(),
             maintain: Maintain::default(),
             pruned: None,
-            cap_owed: false,
             witnesses: Witnesses::new(),
             held_at_cap: None,
             sent: Sent::default(),
@@ -623,7 +691,6 @@ impl Engine {
             syncs_ahead: 0,
             slices_ahead: 0,
             sliced: None,
-            job_went_last: false,
             identity: None,
         }
     }
