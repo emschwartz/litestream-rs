@@ -2936,6 +2936,7 @@ mod create_only;
 mod degraded;
 mod fence_after_retention;
 mod first_start;
+mod held_record_review;
 mod hidden_newest;
 mod index_reset;
 mod lag;
