@@ -1069,7 +1069,7 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
     sent: &Sent,
     mode: WriteMode,
 ) -> Outcome {
-    let mut merging = match Merging::begin(inputs, level, (local, replica), sent, mode).await {
+    let mut merging = match Merging::begin(inputs, level, (local, replica), sent).await {
         Ok(merging) => merging,
         Err(outcome) => return outcome,
     };
@@ -1136,7 +1136,6 @@ impl Merging {
         level: Level,
         (local, replica): (&L, &R),
         sent: &Sent,
-        mode: WriteMode,
     ) -> Result<Self, Outcome> {
         let output = FileKey::new(level, inputs.range());
         let zero = inputs
@@ -1150,7 +1149,7 @@ impl Merging {
                 Ok(staged) => staged,
                 Err(err) => return Err(judge(Err(err), output, replica).await),
             };
-        match open(staged, inputs, level, (local, replica), mode).await {
+        match open(staged, inputs, level, (local, replica)).await {
             Ok((job, staged)) => Ok(Self {
                 job,
                 checked: if zero { checked } else { 0 },
@@ -1166,7 +1165,7 @@ impl Merging {
     /// inputs that turn out missing or unreadable start it again from the replica's copies, from
     /// its first page. An output not begun yet is written under `mode`, the engine's guard
     /// now: a store can say it cannot make create-only writes after the merge was planned
-    /// ([`Compacting::unbegun_writes_as`]).
+    /// ([`Compacting::slice`]).
     ///
     /// # Errors
     /// How the merge ended.
@@ -1178,7 +1177,6 @@ impl Merging {
         mode: WriteMode,
     ) -> Result<Self, Outcome> {
         let output = FileKey::new(self.level, self.inputs.range());
-        self.job.unbegun_writes_as(mode);
         if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
             // The store said it cannot make create-only writes after this output began as one,
             // so it would refuse the output once every byte of it was sent. Once its parts are
@@ -1199,13 +1197,7 @@ impl Merging {
                     return Err(judge(Err(err), output, replica).await);
                 }
                 Ok(Parts::Settled) => {
-                    let reopened = open(
-                        self.staged,
-                        &self.inputs,
-                        self.level,
-                        (local, replica),
-                        mode,
-                    );
+                    let reopened = open(self.staged, &self.inputs, self.level, (local, replica));
                     let refused = match reopened.await {
                         Ok((job, staged)) => {
                             self.staged = staged;
@@ -1222,9 +1214,11 @@ impl Merging {
         }
         let budget = budget.saturating_sub(std::mem::take(&mut self.checked));
         let sliced = if self.staged {
-            self.job.slice(local, replica, budget, patient).await
+            self.job.slice(local, replica, budget, patient, mode).await
         } else {
-            self.job.slice(replica, replica, budget, patient).await
+            self.job
+                .slice(replica, replica, budget, patient, mode)
+                .await
         };
         let ended = match sliced {
             Ok(None) => return Ok(self),
@@ -1237,7 +1231,7 @@ impl Merging {
                         CompactError::InputVanished { .. } | CompactError::Input { .. }
                     );
                 if again {
-                    let reopened = open(false, &self.inputs, self.level, (local, replica), mode);
+                    let reopened = open(false, &self.inputs, self.level, (local, replica));
                     match reopened.await {
                         Ok((job, staged)) => {
                             return Ok(Self {
@@ -1280,17 +1274,16 @@ async fn open<L: Role, R: Role>(
     inputs: &CompactionInputs,
     level: Level,
     (local, replica): (&L, &R),
-    mode: WriteMode,
 ) -> Result<(Compacting, bool), CompactError> {
     if staged {
         // The source is staging here, so a failed read is staging's error
         // (`CompactError::Local`), by its role.
-        match Compacting::begin(local, inputs, level, mode).await {
+        match Compacting::begin(local, inputs, level).await {
             Err(CompactError::InputVanished { .. } | CompactError::Input { .. }) => {}
             begun => return begun.map(|job| (job, true)),
         }
     }
-    let begun = Compacting::begin(replica, inputs, level, mode).await;
+    let begun = Compacting::begin(replica, inputs, level).await;
     begun.map(|job| (job, false))
 }
 

@@ -247,7 +247,7 @@ impl Actor {
         created_at_read: u64,
     ) -> Tick {
         let outcome = if let Some((inputs, level)) = job.merge() {
-            let (sent, guard) = (&self.engine.sent, self.guard());
+            let sent = &self.engine.sent;
             // Boxed, as the merge's slices are below: a merge's futures are the deepest the
             // replicator thread polls (`lsr_replica::stack`).
             let begun = Box::pin(Merging::begin(
@@ -255,7 +255,6 @@ impl Actor {
                 level,
                 (env.staging, env.remote),
                 sent,
-                guard,
             ));
             match begun.await {
                 Ok(merging) => {

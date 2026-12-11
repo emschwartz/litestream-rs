@@ -2218,13 +2218,7 @@ fn a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing() {
     let job = l1_job(&replica);
     let (from, to) = (Staging(&local), Replica(&replica));
     let sent = Sent::default();
-    let begin = Merging::begin(
-        job.inputs(),
-        job.level(),
-        (&from, &to),
-        &sent,
-        WriteMode::New,
-    );
+    let begin = Merging::begin(job.inputs(), job.level(), (&from, &to), &sent);
     let mut merging = block_on(begin).unwrap();
     while merging.job.begun_as().is_none() {
         merging = block_on(merging.slice((&from, &to), 1, true, WriteMode::New)).unwrap();
