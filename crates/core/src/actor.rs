@@ -1757,6 +1757,16 @@ impl Actor {
             return Err(Fault::PageSizeChanged { was, now: size });
         }
         self.engine.page_size = Some(size);
+        // The index read the last step found reset, unchanged: nothing is committed since, and
+        // the old generation's frames still in the file are what the reset abandoned, which
+        // recovery would take for a commit past a position it cannot pin (rule 9a). Only a
+        // snapshot already pending reads the database again.
+        if self.pending().is_none() && self.reset() == Some(committed.end()) {
+            return Ok(Stepped::Synced {
+                files: 0,
+                proof: None,
+            });
+        }
         let step = match self.plan_step(len, &mut reader, committed)? {
             Ok(step) => step,
             Err(verdict) => {
