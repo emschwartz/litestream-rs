@@ -359,3 +359,28 @@ fn a_file_put_whole_beside_a_compaction_counts_ahead_of_the_wal_step() {
     }
     assert!(uploads > 1, "no file went up beside the compaction");
 }
+/// A compaction's slice leaves the turn flag set for as long as the compaction is part-way, and
+/// the flag is false once it has ended.
+#[test]
+fn a_compactions_slice_sets_the_turn_flag_and_its_end_drops_it() {
+    let (mut rig, mut actor) = before_a_long_compaction();
+    let mut slices = 0;
+    for _ in 0..2_000 {
+        let tick = rig.tick(&mut actor, T0 + 60_000);
+        if !compacting(&actor) {
+            assert!(!went_last(&actor), "{tick:?}");
+            if newest(&rig, Level::ONE).is_some() {
+                assert!(slices > 8, "{slices} slices");
+                return;
+            }
+            continue;
+        }
+        slices += 1;
+        assert!(
+            matches!(event(&tick), Some(Event::Sending { .. })),
+            "{tick:?}"
+        );
+        assert!(went_last(&actor), "{tick:?}");
+    }
+    panic!("the compaction never ended");
+}

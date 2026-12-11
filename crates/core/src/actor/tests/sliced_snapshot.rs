@@ -422,3 +422,54 @@ fn a_file_in_flight_and_a_snapshot_part_way_take_turns() {
     let expected: Vec<_> = (0..12).map(|n| (n % 2 == 1, n % 2 == 0)).collect();
     assert_eq!(turns, expected);
 }
+/// The turn flag is the job's own: its slice leaves it set, a slice of the file in flight clears
+/// it, and it is false whenever no job is part-way, so a job that ended on its own slice leaves
+/// no turn for the next one.
+#[test]
+fn a_jobs_slice_sets_the_turn_flag_a_files_slice_clears_it_and_the_jobs_end_drops_it() {
+    let (mut rig, mut actor) = before_a_long_snapshot();
+    part_way(&mut rig, &mut actor);
+    assert!(went_last(&actor), "the slice that began it went last");
+    file_in_flight_beside_the_snapshot(&mut rig, &mut actor);
+    let job_sent = |actor: &Actor| actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    for _ in 0..12 {
+        let (file, job) = (actor.engine.in_flight.sent(), job_sent(&actor));
+        rig.tick(&mut actor, T0);
+        let job_went = job_sent(&actor) != job;
+        assert_ne!(actor.engine.in_flight.sent() != file, job_went);
+        assert_eq!(went_last(&actor), job_went);
+    }
+    for _ in 0..2_000 {
+        let job = job_sent(&actor);
+        let tick = rig.tick(&mut actor, T0);
+        if actor.engine.sliced.is_none() {
+            assert!(!went_last(&actor), "{tick:?}");
+            return;
+        }
+        if job_sent(&actor) != job {
+            assert!(went_last(&actor), "{tick:?}");
+        }
+    }
+    panic!("the snapshot never ended");
+}
+
+/// A job dropped part-way, by the abort the engine runs before a rebuild, a stop or a request
+/// that replaces it, leaves no job and no turn.
+#[test]
+fn a_job_dropped_part_way_leaves_no_turn() {
+    let part_way_job = || {
+        let (mut rig, mut actor) = before_a_long_snapshot();
+        part_way(&mut rig, &mut actor);
+        assert!(went_last(&actor));
+        (rig, actor)
+    };
+    let (_rig, mut actor) = part_way_job();
+    block_on(actor.end_sliced());
+    assert!(actor.engine.sliced.is_none() && !went_last(&actor));
+    let (_rig, mut actor) = part_way_job();
+    actor.rebuild();
+    assert!(actor.engine.sliced.is_none() && !went_last(&actor));
+    let (_rig, mut actor) = part_way_job();
+    actor.stop(StopCause::StoreRefused);
+    assert!(actor.engine.sliced.is_none() && !went_last(&actor));
+}
