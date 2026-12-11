@@ -447,3 +447,47 @@ fn a_tick_hands_the_replica_eight_mebibytes_unless_the_configuration_says_otherw
         QUARTER_MIB.saturating_mul(32)
     );
 }
+/// A send that has read less than a header when the guard turns to replace has nothing at the
+/// store to turn: it begins under the new guard where it stands, with no abort and no byte read
+/// twice.
+#[test]
+fn a_send_not_begun_when_the_guard_turns_begins_as_a_replace_where_it_stands() {
+    let (staging, witnesses, bytes) = staged_big();
+    let remote = Probe::default();
+    let state = UploadState::At(None);
+    let mut in_flight = InFlight::default();
+    let (first, _) = step(state, (&staging, &remote), &witnesses, &mut in_flight, 10);
+    assert_eq!(first, Ok(None));
+    assert_eq!(in_flight.sent(), Some(10));
+    assert!(remote.log().begins.is_empty(), "less than a header is read");
+    let guard = (&witnesses, WriteMode::Replace);
+    let (second, _) = step_as(
+        state,
+        (&staging, &remote),
+        guard,
+        &mut in_flight,
+        QUARTER_MIB,
+    );
+    assert_eq!(second, Ok(None));
+    assert_eq!(
+        in_flight.sent(),
+        Some(10 + QUARTER_MIB),
+        "a send that began again would read from its first byte"
+    );
+    let put = loop {
+        let (stepped, _) = step_as(
+            state,
+            (&staging, &remote),
+            guard,
+            &mut in_flight,
+            QUARTER_MIB,
+        );
+        if let Some(uploaded) = stepped.unwrap() {
+            break uploaded;
+        }
+    };
+    assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
+    assert_eq!(remote.log().modes, [WriteMode::Replace]);
+    assert_eq!(remote.log().aborts, 0);
+    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+}
