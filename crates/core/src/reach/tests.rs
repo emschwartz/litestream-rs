@@ -1118,3 +1118,5 @@ fn a_drop_above_the_file_in_doubt_burns_nothing() {
     let reach = ReplicaReach::booted(UploadState::At(txid(1)), txid(2), txid(3));
     assert_eq!(reach.drop_through(txid(3), txid(3).unwrap(), None), txid(1));
 }
+
+mod witness_model;

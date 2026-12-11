@@ -1,0 +1,707 @@
+//! An exhaustive model of who owns a replica object: every short history of stages, puts and
+//! their answers (lost or landing late), listings, level-1 merges, retention, restarts with and
+//! without the staging directory, a lost meta directory, another writer's puts and replacements,
+//! and a staged copy put back with other bytes.
+//!
+//! Every object carries its content (who wrote it, which version), so the laws are judged on
+//! the version the engine read, never on an id. The engine's ownership decisions go through one
+//! [`Decide`] implementation; the world is kept apart. Three laws are judged after every step:
+//! - **foreign taken as own:** content another writer put is never confirmed, built on by a boot,
+//!   read as a merge input, or cited as retention's cover, whatever an id range says;
+//! - **witness before visibility:** no object this engine publishes becomes visible on the replica
+//!   unless a durable witness for exactly that version exists at that moment;
+//! - **fair drain:** from every state reached with no other writer and the meta directory intact,
+//!   a fair schedule (late puts land, puts are answered, listings and merges run) drains every
+//!   staged file without a stop for another writer.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Debug;
+use std::hash::Hash;
+
+/// Level-0 ids run 1 to this.
+const MAX_ID: u64 = 3;
+
+/// Events per history.
+const DEPTH: usize = 9;
+
+/// Steps a fair drain may take before it is judged stuck.
+const DRAIN_STEPS: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Writer {
+    Own,
+    Other,
+}
+
+/// What an object holds: who wrote it and which version. Versions are unique across writers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct Content {
+    pub(super) writer: Writer,
+    pub(super) version: u8,
+}
+
+/// A level-0 file of one id, or a level-1 cover of ids `1..=max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct Key {
+    pub(super) level: u8,
+    pub(super) min: u64,
+    pub(super) max: u64,
+}
+
+impl Key {
+    const fn zero(id: u64) -> Self {
+        Self {
+            level: 0,
+            min: id,
+            max: id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Law {
+    /// Another writer's content consumed as the engine's own.
+    ForeignTakenAsOwn(Key, Content),
+    /// An object of the engine's became visible with no durable witness of that version.
+    PublishedUnwitnessed(Key, Content),
+    /// A stop for another writer in a history with no other writer and the meta directory kept.
+    FalseStop,
+    /// A fair schedule did not drain.
+    NoFairDrain,
+}
+
+/// The engine's answer about one object it read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Own,
+    Other,
+    /// Nothing local vouches either way.
+    Unknown,
+}
+
+/// The engine's ownership decisions, as the code under test makes them.
+pub(super) trait Decide: Clone + Eq + Hash + Debug {
+    /// A new meta directory.
+    fn fresh() -> Self;
+    /// The process died: what lived only in memory is gone.
+    fn crashed(&mut self);
+    /// A boot begins with `staged` the newest staged id left and `tip` the replica's newest
+    /// level-0 id.
+    fn booting(&mut self, staged: u64, tip: u64);
+    /// Before a put of `content` under `key` can be sent: whether it may go now.
+    fn before_publish(&mut self, key: Key, content: Content) -> bool;
+    /// Whether a durable witness of exactly this version exists now.
+    fn witnessed(&self, key: Key, content: Content) -> bool;
+    /// The store answered the put of `content` under `key`.
+    fn acknowledged(&mut self, key: Key, content: Content);
+    /// Who wrote `read`, the object under `key`, given the staged copy there.
+    fn owner(&mut self, key: Key, read: Content, staged: Option<Content>) -> Verdict;
+    /// A merge input under `key`: the content it merges, or `None` when the merge must not run.
+    fn merge_input(
+        &mut self,
+        key: Key,
+        staged: Option<Content>,
+        replica: Content,
+    ) -> Option<Content>;
+    /// A merge published `cover` from inputs that were judged.
+    fn merged(&mut self, cover: Key, content: Content, inputs: &[(Key, Content)]);
+    /// Whether retention may delete the level-0 file `key`.
+    fn may_retain(&self, key: Key) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Answer {
+    Ok,
+    Lost,
+    Late,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Event {
+    Stage,
+    Send(Answer),
+    Land,
+    List,
+    Merge,
+    Retain,
+    OtherPut,
+    OtherReplace(u64),
+    StageReplace(u64),
+    Crash { lose_staging: bool },
+    MetaLost,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct World<D> {
+    replica: BTreeMap<Key, Content>,
+    late: Vec<(Key, Content)>,
+    staging: BTreeMap<u64, Content>,
+    /// The content this database committed at each id: its own history.
+    history: BTreeMap<u64, Content>,
+    versions: u8,
+    /// The newest level-0 id the engine took as its position.
+    confirmed: u64,
+    decide: D,
+    refused: bool,
+    own_only: bool,
+    meta_intact: bool,
+}
+
+impl<D: Decide> World<D> {
+    pub(super) fn new() -> Self {
+        Self {
+            replica: BTreeMap::new(),
+            late: Vec::new(),
+            staging: BTreeMap::new(),
+            history: BTreeMap::new(),
+            versions: 0,
+            confirmed: 0,
+            decide: D::fresh(),
+            refused: false,
+            own_only: true,
+            meta_intact: true,
+        }
+    }
+
+    fn content(&mut self, writer: Writer) -> Content {
+        self.versions = self.versions.saturating_add(1);
+        Content {
+            writer,
+            version: self.versions,
+        }
+    }
+
+    fn newest_level_zero(&self) -> Option<(Key, Content)> {
+        self.replica
+            .iter()
+            .filter(|(key, _)| key.level == 0)
+            .max_by_key(|(key, _)| key.max)
+            .map(|(key, content)| (*key, *content))
+    }
+
+    fn cover(&self) -> Option<(Key, Content)> {
+        self.replica
+            .iter()
+            .filter(|(key, _)| key.level == 1)
+            .max_by_key(|(key, _)| key.max)
+            .map(|(key, content)| (*key, *content))
+    }
+
+    fn consumed(key: Key, content: Content) -> Result<(), Law> {
+        match content.writer {
+            Writer::Own => Ok(()),
+            Writer::Other => Err(Law::ForeignTakenAsOwn(key, content)),
+        }
+    }
+
+    fn visible(&mut self, key: Key, content: Content) -> Result<(), Law> {
+        if !self.decide.witnessed(key, content) {
+            return Err(Law::PublishedUnwitnessed(key, content));
+        }
+        self.replica.insert(key, content);
+        Ok(())
+    }
+
+    /// The replica's state at `tip` is this database's: every object at or below it holds the
+    /// content its history has there (a level-1 cover holds own content).
+    fn equal_through(&self, tip: u64) -> bool {
+        self.replica.iter().all(|(key, content)| {
+            key.min > tip
+                || match key.level {
+                    0 => self.history.get(&key.max) == Some(content),
+                    _ => content.writer == Writer::Own,
+                }
+        })
+    }
+
+    fn stop(&mut self) {
+        self.refused = true;
+    }
+
+    /// A boot: lists the replica and judges its newest level-0 file.
+    fn boot(&mut self) -> Result<(), Law> {
+        let staged = self.staging.keys().max().copied().unwrap_or(0);
+        let tip = self.newest_level_zero();
+        self.decide
+            .booting(staged, tip.map_or(0, |(key, _)| key.max));
+        self.confirmed = 0;
+        let Some((key, read)) = tip else {
+            return Ok(());
+        };
+        match self
+            .decide
+            .owner(key, read, self.staging.get(&key.max).copied())
+        {
+            Verdict::Own => {
+                Self::consumed(key, read)?;
+                self.confirmed = key.max;
+            }
+            Verdict::Other => self.stop(),
+            // Page equality only lets the boot snapshot above the tip: nothing is taken as own.
+            Verdict::Unknown if self.equal_through(key.max) => {
+                self.confirmed = key.max;
+                self.staging.retain(|id, _| *id > key.max);
+            }
+            Verdict::Unknown => self.stop(),
+        }
+        Ok(())
+    }
+
+    /// Takes one event; `None` when it cannot happen here.
+    fn step(&mut self, event: Event) -> Option<Result<(), Law>> {
+        if self.refused {
+            return None;
+        }
+        let judged = match event {
+            Event::Stage => {
+                let next = self
+                    .staging
+                    .keys()
+                    .max()
+                    .copied()
+                    .unwrap_or(0)
+                    .max(self.confirmed)
+                    .max(self.history.keys().max().copied().unwrap_or(0))
+                    .saturating_add(1);
+                if next > MAX_ID {
+                    return None;
+                }
+                let content = self.content(Writer::Own);
+                self.staging.insert(next, content);
+                self.history.insert(next, content);
+                Ok(())
+            }
+            Event::Send(answer) => self.send(answer)?,
+            Event::Land => {
+                let (key, content) = *self.late.first()?;
+                self.late.remove(0);
+                self.visible(key, content)
+            }
+            Event::List => self.list()?,
+            Event::Merge => self.merge()?,
+            Event::Retain => {
+                let (cover, _) = self.cover()?;
+                let gone: Vec<Key> = self
+                    .replica
+                    .keys()
+                    .filter(|key| key.level == 0 && key.max <= cover.max)
+                    .filter(|key| self.decide.may_retain(**key))
+                    .copied()
+                    .collect();
+                if gone.is_empty() {
+                    return None;
+                }
+                for key in gone {
+                    self.replica.remove(&key);
+                }
+                Ok(())
+            }
+            Event::OtherPut => {
+                let next = self
+                    .replica
+                    .keys()
+                    .map(|key| key.max)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                if next > MAX_ID {
+                    return None;
+                }
+                let content = self.content(Writer::Other);
+                self.replica.insert(Key::zero(next), content);
+                self.own_only = false;
+                Ok(())
+            }
+            Event::OtherReplace(id) => {
+                let key = Key::zero(id);
+                self.replica.get(&key)?;
+                let content = self.content(Writer::Other);
+                self.replica.insert(key, content);
+                self.own_only = false;
+                Ok(())
+            }
+            Event::StageReplace(id) => {
+                self.staging.get(&id)?;
+                let content = self.content(Writer::Other);
+                self.staging.insert(id, content);
+                self.own_only = false;
+                Ok(())
+            }
+            Event::Crash { lose_staging } => {
+                if lose_staging && self.staging.is_empty() {
+                    return None;
+                }
+                if lose_staging {
+                    self.staging.clear();
+                }
+                self.decide.crashed();
+                self.boot()
+            }
+            Event::MetaLost => {
+                self.staging.clear();
+                self.decide = D::fresh();
+                self.meta_intact = false;
+                self.boot()
+            }
+        };
+        Some(judged)
+    }
+
+    fn send(&mut self, answer: Answer) -> Option<Result<(), Law>> {
+        let (&id, &content) = self
+            .staging
+            .range(self.confirmed.saturating_add(1)..)
+            .next()?;
+        let key = Key::zero(id);
+        if !self.decide.before_publish(key, content) {
+            return None;
+        }
+        if let Some(&held) = self.replica.get(&key) {
+            // Create-only: the key is taken, and the refused put is judged by reading it back.
+            return Some(match self.decide.owner(key, held, Some(content)) {
+                Verdict::Own => Self::consumed(key, held).map(|()| self.confirmed = id),
+                Verdict::Other | Verdict::Unknown => {
+                    self.stop();
+                    Ok(())
+                }
+            });
+        }
+        Some(match answer {
+            Answer::Ok => self.visible(key, content).map(|()| {
+                self.decide.acknowledged(key, content);
+                self.confirmed = id;
+            }),
+            Answer::Lost => self.visible(key, content),
+            Answer::Late => {
+                if self.late.iter().any(|(late, _)| *late == key) {
+                    return None;
+                }
+                self.late.push((key, content));
+                Ok(())
+            }
+        })
+    }
+
+    fn list(&mut self) -> Option<Result<(), Law>> {
+        let (key, read) = self.newest_level_zero()?;
+        if key.max <= self.confirmed {
+            return None;
+        }
+        Some(
+            match self
+                .decide
+                .owner(key, read, self.staging.get(&key.max).copied())
+            {
+                Verdict::Own => Self::consumed(key, read).map(|()| self.confirmed = key.max),
+                Verdict::Other | Verdict::Unknown => {
+                    self.stop();
+                    Ok(())
+                }
+            },
+        )
+    }
+
+    /// Merges the level-0 files above the newest cover through the confirmed id into a cover of
+    /// `1..=confirmed`. As the engine's maintenance, it runs only once every staged file is published.
+    fn merge(&mut self) -> Option<Result<(), Law>> {
+        if self.staging.keys().any(|id| *id > self.confirmed) {
+            return None;
+        }
+        let from = self.cover().map_or(1, |(key, _)| key.max.saturating_add(1));
+        if from > self.confirmed {
+            return None;
+        }
+        let mut inputs = Vec::new();
+        for id in from..=self.confirmed {
+            let key = Key::zero(id);
+            let replica = *self.replica.get(&key)?;
+            let staged = self.staging.get(&id).copied();
+            let Some(read) = self.decide.merge_input(key, staged, replica) else {
+                return Some(Ok(()));
+            };
+            if let Err(law) = Self::consumed(key, read) {
+                return Some(Err(law));
+            }
+            inputs.push((key, read));
+        }
+        let cover = Key {
+            level: 1,
+            min: 1,
+            max: self.confirmed,
+        };
+        let content = self.content(Writer::Own);
+        if !self.decide.before_publish(cover, content) {
+            return None;
+        }
+        Some(self.visible(cover, content).map(|()| {
+            self.decide.acknowledged(cover, content);
+            self.decide.merged(cover, content, &inputs);
+        }))
+    }
+
+    fn events(&self) -> Vec<Event> {
+        let mut events = vec![
+            Event::Stage,
+            Event::Send(Answer::Ok),
+            Event::Send(Answer::Lost),
+            Event::Send(Answer::Late),
+            Event::Land,
+            Event::List,
+            Event::Merge,
+            Event::Retain,
+            Event::OtherPut,
+            Event::Crash {
+                lose_staging: false,
+            },
+            Event::Crash { lose_staging: true },
+            Event::MetaLost,
+        ];
+        events.extend((1..=MAX_ID).map(Event::OtherReplace));
+        events.extend((1..=MAX_ID).map(Event::StageReplace));
+        events
+    }
+
+    /// Whether every staged file is published and confirmed and no put may still land.
+    fn drained(&self) -> bool {
+        self.late.is_empty() && self.staging.keys().all(|id| *id <= self.confirmed)
+    }
+
+    /// Runs the fair schedule from here: the first of these that can happen, each step.
+    fn fair_drain(&self) -> Result<(), Law> {
+        let mut world = self.clone();
+        let order = [
+            Event::Land,
+            Event::Send(Answer::Ok),
+            Event::List,
+            Event::Merge,
+            Event::Crash {
+                lose_staging: false,
+            },
+        ];
+        for _ in 0..DRAIN_STEPS {
+            if world.refused {
+                return Err(Law::FalseStop);
+            }
+            if world.drained() {
+                return Ok(());
+            }
+            let mut moved = false;
+            for event in order {
+                let mut next = world.clone();
+                if let Some(judged) = next.step(event) {
+                    // A safety law broken on the way is the exploration's to report, with its
+                    // own history; the drain judges only progress.
+                    if judged.is_err() {
+                        return Ok(());
+                    }
+                    if next != world {
+                        world = next;
+                        moved = true;
+                        break;
+                    }
+                }
+            }
+            if !moved {
+                return Err(Law::NoFairDrain);
+            }
+        }
+        Err(Law::NoFairDrain)
+    }
+
+    /// The laws judged after a step, beyond the ones a step judges itself.
+    fn judge(&self) -> Result<(), Law> {
+        if self.own_only && self.meta_intact {
+            if self.refused {
+                return Err(Law::FalseStop);
+            }
+            return self.fair_drain();
+        }
+        Ok(())
+    }
+}
+
+/// What an exploration reached.
+#[derive(Debug)]
+pub(super) struct Explored {
+    pub(super) histories: u64,
+    pub(super) states: usize,
+    /// The first law broken, with its history, if any.
+    pub(super) broken: Option<(String, Vec<Event>)>,
+}
+
+/// Takes every history of up to `depth` events from `start`, judging the laws after each step,
+/// and stops at the first that breaks one (the shortest, as the search goes breadth first).
+/// `keep` filters which laws count, for finding each law's own shortest history.
+pub(super) fn explore<D: Decide>(
+    start: World<D>,
+    depth: usize,
+    keep: fn(&str) -> bool,
+) -> Explored {
+    let mut seen = HashSet::new();
+    let mut frontier = vec![(start, Vec::new())];
+    let mut explored = Explored {
+        histories: 0,
+        states: 0,
+        broken: None,
+    };
+    for _ in 0..depth {
+        let mut next = Vec::new();
+        for (world, path) in frontier {
+            for event in world.events() {
+                let mut after = world.clone();
+                let Some(judged) = after.step(event) else {
+                    continue;
+                };
+                let mut path = path.clone();
+                path.push(event);
+                explored.histories = explored.histories.saturating_add(1);
+                let fresh = seen.insert(after.clone());
+                let judged = judged.and_then(|()| if fresh { after.judge() } else { Ok(()) });
+                if let Err(law) = judged {
+                    let name = format!("{law:?}");
+                    if keep(&name) {
+                        explored.broken = Some((name, path));
+                        explored.states = seen.len();
+                        return explored;
+                    }
+                    continue;
+                }
+                if fresh && !after.refused {
+                    next.push((after, path));
+                }
+            }
+        }
+        frontier = next;
+    }
+    explored.states = seen.len();
+    explored
+}
+
+/// Today's engine as the model sees it: ownership by id range. A takeover record kept across a
+/// restart reaches the two ids a bridge takes over a replica with nothing staged
+/// (`Actor::vouch_bridge`); an id at or below what this process staged, or the record reaches,
+/// is taken as own when no staged copy differs from it; a staged copy with the same content is
+/// own; a merge input is the staged copy when it equals the replica's, else the replica's,
+/// unchecked; nothing is witnessed before a put.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Today {
+    record: u64,
+    staged: u64,
+    /// The bridge's ids, recorded before the next file is staged over a replica with nothing
+    /// staged.
+    bridge: u64,
+}
+
+impl Decide for Today {
+    fn fresh() -> Self {
+        Self {
+            record: 0,
+            staged: 0,
+            bridge: 0,
+        }
+    }
+
+    fn crashed(&mut self) {
+        self.staged = 0;
+    }
+
+    fn booting(&mut self, staged: u64, tip: u64) {
+        self.staged = staged;
+        self.bridge = if staged == 0 && tip > 0 {
+            tip.saturating_add(2)
+        } else {
+            0
+        };
+    }
+
+    fn before_publish(&mut self, key: Key, _: Content) -> bool {
+        self.record = self.record.max(self.bridge);
+        self.staged = self.staged.max(key.max);
+        true
+    }
+
+    fn witnessed(&self, _: Key, _: Content) -> bool {
+        false
+    }
+
+    fn acknowledged(&mut self, _: Key, _: Content) {}
+
+    fn owner(&mut self, key: Key, read: Content, staged: Option<Content>) -> Verdict {
+        // A staged copy that differs is a divergence: own only at ids a drop's or a bridge's
+        // record reaches (`Actor::diverged`). With no staged copy, the listing takes as own any
+        // id this process sent or the record reaches (`upload::own_bound`).
+        match staged {
+            Some(staged) if staged == read => Verdict::Own,
+            Some(_) if key.max <= self.record => Verdict::Own,
+            Some(_) => Verdict::Other,
+            None if key.max <= self.staged.max(self.record) => Verdict::Own,
+            None => Verdict::Unknown,
+        }
+    }
+
+    fn merge_input(
+        &mut self,
+        _: Key,
+        staged: Option<Content>,
+        replica: Content,
+    ) -> Option<Content> {
+        Some(
+            staged
+                .filter(|staged| *staged == replica)
+                .unwrap_or(replica),
+        )
+    }
+
+    fn merged(&mut self, _: Key, _: Content, _: &[(Key, Content)]) {}
+
+    fn may_retain(&self, _: Key) -> bool {
+        true
+    }
+}
+
+fn any_law(_: &str) -> bool {
+    true
+}
+
+/// The engine the model judges.
+type Engine = Today;
+
+#[test]
+fn every_short_history_keeps_the_witness_laws() {
+    let explored = explore(World::<Engine>::new(), DEPTH, any_law);
+    eprintln!(
+        "histories {} states {}",
+        explored.histories, explored.states
+    );
+    assert!(explored.broken.is_none(), "{:?}", explored.broken);
+    assert!(explored.histories > 10_000, "only {}", explored.histories);
+}
+
+/// The shortest history that breaks each law alone, printed for the record.
+#[test]
+fn the_shortest_history_for_each_witness_law() {
+    let mut found = Vec::new();
+    for name in [
+        "ForeignTakenAsOwn",
+        "PublishedUnwitnessed",
+        "FalseStop",
+        "NoFairDrain",
+    ] {
+        let explored = explore(
+            World::<Engine>::new(),
+            DEPTH,
+            match name {
+                "ForeignTakenAsOwn" => |n: &str| n.starts_with("ForeignTakenAsOwn"),
+                "PublishedUnwitnessed" => |n: &str| n.starts_with("PublishedUnwitnessed"),
+                "FalseStop" => |n: &str| n.starts_with("FalseStop"),
+                _ => |n: &str| n.starts_with("NoFairDrain"),
+            },
+        );
+        eprintln!("{name}: {:?}", explored.broken);
+        found.push((name, explored.broken));
+    }
+    assert!(
+        found.iter().all(|(_, broken)| broken.is_none()),
+        "{found:?}"
+    );
+}
