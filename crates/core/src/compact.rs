@@ -559,7 +559,6 @@ impl Input {
 /// slices as their first windows take.
 struct Opening {
     level: Level,
-    mode: WriteMode,
     range: TxidRange,
     budget: Budget,
     waiting: std::vec::IntoIter<Reader>,
@@ -600,8 +599,13 @@ impl Opening {
         Ok(self.waiting.len() == 0)
     }
 
-    /// Begins the output in `dest`, every input being open. The inputs go to the answer.
-    async fn write_to<D: ObjectStore>(&mut self, dest: &D) -> Result<Writing, CompactError> {
+    /// Begins the output in `dest` as `mode` says, every input being open. The inputs go to the
+    /// answer.
+    async fn write_to<D: ObjectStore>(
+        &mut self,
+        dest: &D,
+        mode: WriteMode,
+    ) -> Result<Writing, CompactError> {
         let mut opened = std::mem::take(&mut self.opened).into_iter();
         let merge = Merge {
             budget: self.budget,
@@ -620,13 +624,12 @@ impl Opening {
         let encoder = Encoder::new(out, header).map_err(CompactError::Encode)?;
         let key = FileKey::new(self.level, self.range);
         let created_at = header.fields().timestamp;
-        let upload = Writer::begin(dest, &key, created_at, self.mode, None)
+        let upload = Writer::begin(dest, &key, created_at, mode, None)
             .await
             .map_err(CompactError::Dest)?
             .boxed();
         Ok(Writing {
             merge,
-            mode: self.mode,
             header,
             buf: Outbound::new(encoder),
             trailer: None,
@@ -822,7 +825,6 @@ enum Stage {
 /// A compaction with every input open and its output begun.
 struct Writing {
     merge: Merge,
-    mode: WriteMode,
     header: Header,
     buf: Outbound,
     trailer: Option<Trailer>,
@@ -847,8 +849,8 @@ impl std::fmt::Debug for Compacting {
 }
 
 impl Compacting {
-    /// Holds every input of `inputs`, in `source` as its role, for an output at `level` under
-    /// `mode`. Nothing is read and nothing begun: the slices do both.
+    /// Holds every input of `inputs`, in `source` as its role, for an output at `level`. Nothing
+    /// is read and nothing begun: the slices do both.
     ///
     /// # Errors
     /// [`CompactError`]; nothing was written.
@@ -856,17 +858,15 @@ impl Compacting {
         source: &S,
         inputs: &CompactionInputs,
         level: Level,
-        mode: WriteMode,
     ) -> Result<Self, CompactError> {
         let budget = Budget::reading::<S>(inputs.files.len());
-        Self::begin_with(source, inputs, level, mode, budget).await
+        Self::begin_with(source, inputs, level, budget).await
     }
 
     async fn begin_with<S: Role>(
         source: &S,
         inputs: &CompactionInputs,
         level: Level,
-        mode: WriteMode,
         budget: Budget,
     ) -> Result<Self, CompactError> {
         if let Some(input) = inputs.level_not_below(level) {
@@ -883,7 +883,6 @@ impl Compacting {
         Ok(Self {
             stage: Stage::Opening(Opening {
                 level,
-                mode,
                 range: inputs.range(),
                 budget,
                 opened: Vec::with_capacity(waiting.len()),
@@ -893,16 +892,6 @@ impl Compacting {
             }),
             handoff: Handoff::default(),
         })
-    }
-
-    /// Writes the output under `mode` when it is not begun yet. The mode a merge was planned
-    /// under can go stale while its inputs open over several slices: a store that answers
-    /// meanwhile that it cannot make create-only writes would refuse the output once every
-    /// byte of it was sent (`docs/decisions.md` D79).
-    pub(crate) fn unbegun_writes_as(&mut self, mode: WriteMode) {
-        if let Stage::Opening(opening) = &mut self.stage {
-            opening.mode = mode;
-        }
     }
 
     /// Where its output's parts stand; an output not begun has none.
@@ -920,7 +909,7 @@ impl Compacting {
     pub(crate) fn begun_as(&self) -> Option<WriteMode> {
         match &self.stage {
             Stage::Opening(_) => None,
-            Stage::Writing(writing) => Some(writing.mode),
+            Stage::Writing(writing) => Some(writing.upload.mode()),
         }
     }
 
@@ -932,6 +921,11 @@ impl Compacting {
     /// whole-file write does; otherwise a slice that finds them in the way stops, and
     /// `waits` says so.
     ///
+    /// The output is begun as `mode` says, the engine's guard of this slice: the inputs open
+    /// over several slices, in which a store can answer that it cannot make create-only writes,
+    /// and it would refuse an output that began create-only once every byte of it was sent
+    /// (`docs/decisions.md` D79). An output already begun keeps the mode it began under.
+    ///
     /// # Errors
     /// [`CompactError`]; the caller aborts ([`Self::abort`]).
     pub(crate) async fn slice<S: ObjectStore, D: ObjectStore>(
@@ -940,6 +934,7 @@ impl Compacting {
         dest: &D,
         budget: u64,
         patient: bool,
+        mode: WriteMode,
     ) -> Result<Option<Trailer>, CompactError> {
         // A store that holds no stream is read through one for each input here.
         let mut slots = Slots::new();
@@ -951,7 +946,7 @@ impl Compacting {
                 if !opening.read((source, &mut slots), read_until).await? {
                     return Ok(None);
                 }
-                self.stage = Stage::Writing(Box::new(opening.write_to(dest).await?));
+                self.stage = Stage::Writing(Box::new(opening.write_to(dest, mode).await?));
                 read_until
             }
             Stage::Writing(writing) => writing.merge.bytes_read.saturating_add(budget),
@@ -1167,10 +1162,10 @@ async fn compact_with<S: Role, D: ObjectStore>(
     mode: WriteMode,
     budget: Budget,
 ) -> Result<Compacted, CompactError> {
-    let mut job = Compacting::begin_with(source, inputs, level, mode, budget).await?;
+    let mut job = Compacting::begin_with(source, inputs, level, budget).await?;
     // A patient slice with no limit on its bytes hands over the whole output, so one is all
     // it takes; one that stops short is a bug, never a loop that waits on it.
-    let ended = job.slice(source, dest, u64::MAX, true).await;
+    let ended = job.slice(source, dest, u64::MAX, true, mode).await;
     match ended {
         Ok(Some(trailer)) => job.commit(trailer).await,
         Ok(None) => {

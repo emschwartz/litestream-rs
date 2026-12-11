@@ -147,6 +147,13 @@ impl Handoff {
     }
 }
 
+impl<U> Writer<U> {
+    /// The mode the store fixed when the upload began.
+    pub(crate) const fn mode(&self) -> WriteMode {
+        self.mode
+    }
+}
+
 impl<U> std::fmt::Debug for Writer<U> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Writer")

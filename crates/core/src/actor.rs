@@ -2063,7 +2063,6 @@ impl Actor {
             self.engine.maintain.passed_over,
             self.engine.job_went_last,
         );
-        let progress = self.engine.in_flight.progress();
         self.engine.syncs_ahead = 0;
         self.engine.job_went_last = false;
         // Owed or in its own turn, an upload tick is one that passed prune and maintenance over.
@@ -2077,6 +2076,7 @@ impl Actor {
             .map_or(u32::MAX, NonZeroU32::get);
         let mut last = Did::Nothing;
         let mut budget = self.kept.cfg.upload.bytes_per_tick.get();
+        let tick_budget = budget;
         for _ in 0..limit {
             let plan = plan_upload(
                 &self.engine.reach.state(),
@@ -2098,13 +2098,14 @@ impl Actor {
             )
             .await;
             match uploaded {
-                // The send stopped for parts its upload has in flight and read nothing: not a
-                // slice, and no turn taken. The tick goes on to its other work; the upload
+                // The send stopped for parts its upload has in flight and read nothing (the
+                // tick's budget is whole, which a send begun again cannot fake by reaching the
+                // offset it had): not a slice, and no turn taken. The tick goes on to its other work; the upload
                 // wakes this task when a part ends (`docs/decisions/D233.md`).
                 Ok(None)
                     if last == Did::Nothing
                         && self.engine.in_flight.waits()
-                        && self.engine.in_flight.progress() == progress =>
+                        && budget == tick_budget =>
                 {
                     (
                         self.engine.syncs_ahead,
