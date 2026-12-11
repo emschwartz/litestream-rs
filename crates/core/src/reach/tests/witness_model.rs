@@ -1418,6 +1418,23 @@ fn a_snapshot_retaken_after_a_rejection_settles() {
     });
 }
 
+/// A put with no answer, and a restart while it is unsettled: the load restamps it, and a staged
+/// copy lost with the restart is staged again with other bytes.
+#[test]
+fn a_put_with_no_answer_across_a_restart_settles() {
+    settles(|event| {
+        !matches!(
+            event,
+            Event::OtherReplace(_)
+                | Event::StageReplace(_)
+                | Event::MergeTaken
+                | Event::Snapshot(Snap::Rejected)
+                | Event::MetaLost
+                | Event::Retain
+        )
+    });
+}
+
 /// A put with no answer that lands late, never, is aborted or ages out.
 #[test]
 fn a_put_with_no_answer_settles() {
