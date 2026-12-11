@@ -192,6 +192,12 @@ impl Record {
             .map(Own)
     }
 
+    /// Whether the record pins exactly `cover`, for the model.
+    #[cfg(test)]
+    pub(crate) fn pins(&self, cover: Version) -> bool {
+        self.covers.contains(&cover)
+    }
+
     /// Whether the record holds `version`, for the model's law that nothing is published unwitnessed.
     #[cfg(test)]
     pub(crate) fn holds(&self, version: Version) -> bool {
