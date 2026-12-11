@@ -11,13 +11,14 @@ fn version(level: u8, min: u64, max: u64, sum: u64) -> Version {
 
 #[test]
 fn a_record_needs_a_slot_beside_the_merge_outputs() {
-    assert!(Record::new(1).is_none());
-    assert!(Record::new(2).is_some());
+    assert!(Record::new(1, 10).is_none());
+    assert!(Record::new(2, 0).is_none());
+    assert!(Record::new(2, 10).is_some());
 }
 
 #[test]
 fn a_version_waits_for_a_slot_and_an_output_for_the_one_before_it() {
-    let mut record = Record::new(2).unwrap();
+    let mut record = Record::new(2, 10).unwrap();
     record.append(version(0, 1, 1, 1)).unwrap();
     assert_eq!(record.append(version(0, 2, 2, 2)), Err(Full));
     let output = record.append(version(1, 1, 1, 3)).unwrap();
@@ -29,7 +30,7 @@ fn a_version_waits_for_a_slot_and_an_output_for_the_one_before_it() {
 
 #[test]
 fn only_the_version_witnessed_is_proven() {
-    let mut record = Record::new(3).unwrap();
+    let mut record = Record::new(3, 10).unwrap();
     let durable = record.append(version(0, 1, 1, 1)).unwrap();
     assert_eq!(
         record.prove(Verified::decoded(version(0, 1, 1, 2))),
@@ -50,7 +51,7 @@ fn only_the_version_witnessed_is_proven() {
 
 #[test]
 fn retention_cites_only_a_pinned_cover_that_holds_the_key() {
-    let mut record = Record::new(2).unwrap();
+    let mut record = Record::new(2, 10).unwrap();
     let durable = record.append(version(1, 1, 2, 9)).unwrap();
     let cover = record.acknowledged(durable);
     assert_eq!(record.cover_for(version(0, 2, 2, 2).key()), Some(cover));
@@ -59,7 +60,7 @@ fn retention_cites_only_a_pinned_cover_that_holds_the_key() {
 
 #[test]
 fn a_later_disjoint_cover_keeps_the_one_before_pinned() {
-    let mut record = Record::new(2).unwrap();
+    let mut record = Record::new(2, 10).unwrap();
     let first = record.append(version(1, 1, 1, 7)).unwrap();
     record.acknowledged(first);
     let second = record.append(version(1, 2, 2, 8)).unwrap();
@@ -74,7 +75,7 @@ fn a_later_disjoint_cover_keeps_the_one_before_pinned() {
 
 #[test]
 fn a_full_chain_takes_only_an_output_that_replaces_a_cover() {
-    let mut record = Record::new(2).unwrap();
+    let mut record = Record::new(2, 10).unwrap();
     for id in 1..=10 {
         let durable = record.append(version(1, id, id, id)).unwrap();
         record.acknowledged(durable);

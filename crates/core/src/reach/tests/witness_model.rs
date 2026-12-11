@@ -905,7 +905,7 @@ impl<const SLOTS: usize> Decide for Witnessed<SLOTS> {
 
     fn fresh() -> Self {
         Self {
-            record: Record::new(SLOTS).unwrap(),
+            record: Record::new(SLOTS, 10).unwrap(),
             appended: 0,
             durable: Vec::new(),
             sent: Vec::new(),

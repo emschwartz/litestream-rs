@@ -15,7 +15,7 @@
 //!   kept until it is proven, so a full record of level-0 versions never waits on itself;
 //! - **tip:** the newest proven level-0 version, so a boot after the staging directory is lost
 //!   still proves the replica's newest file;
-//! - **covers:** the proven outputs above level 0, pinned by version, at most ten: a cover stays
+//! - **covers:** the proven outputs above level 0, pinned by version, a bounded chain: a cover stays
 //!   pinned until one at its level or above holds its range, so a later disjoint cover never
 //!   unpins it. Retention cites them before it deletes a file, and a boot proves them.
 //!
@@ -27,10 +27,6 @@ use std::num::NonZeroUsize;
 use lsr_ltx::FileChecksum;
 
 use crate::layout::{FileKey, Level};
-
-/// Pinned covers at most: the newest of each level's chain, disjoint ranges until a cover above
-/// replaces them.
-const CHAIN: usize = 10;
 
 /// Whether pinning `cover` unpins `held`: a cover at its level or above that holds its range.
 fn replaces(cover: FileKey, held: FileKey) -> bool {
@@ -111,6 +107,8 @@ pub(crate) enum Unproven {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Record {
     slots: NonZeroUsize,
+    /// Pinned covers at most.
+    chain: NonZeroUsize,
     pending: Vec<Version>,
     /// The output above level 0 a merge or snapshot is publishing, until it is proven.
     output: Option<Version>,
@@ -119,12 +117,17 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    /// An empty record of `slots` versions; `None` below two, which leaves no level-0 slot beside
-    /// the merge output's.
-    pub(crate) fn new(slots: usize) -> Option<Self> {
+    /// An empty record of `slots` versions and at most `chain` pinned covers; `None` below two
+    /// slots, which leaves no level-0 slot beside the merge output's, or with no room for a cover.
+    /// The chain must hold every level's covers between two compactions of the level above
+    /// (with Go's intervals, 10 level-1, 12 level-2 and 24 level-3 covers and the snapshot), or
+    /// merges wait for the level above.
+    pub(crate) fn new(slots: usize, chain: usize) -> Option<Self> {
         let slots = NonZeroUsize::new(slots).filter(|slots| slots.get() >= 2)?;
+        let chain = NonZeroUsize::new(chain)?;
         Some(Self {
             slots,
+            chain,
             pending: Vec::new(),
             output: None,
             tip: None,
@@ -144,7 +147,7 @@ impl Record {
                 .covers
                 .iter()
                 .any(|held| replaces(version.key, held.key));
-            if self.output.is_some() || (self.covers.len() >= CHAIN && !replaces_one) {
+            if self.output.is_some() || (self.covers.len() >= self.chain.get() && !replaces_one) {
                 return Err(Full);
             }
             self.output = Some(version);
