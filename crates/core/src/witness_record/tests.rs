@@ -1,0 +1,55 @@
+use lsr_ltx::{FileChecksum, Txid, TxidRange};
+
+use super::{Full, Record, Unproven, Verified, Version};
+use crate::layout::{FileKey, Level};
+
+fn version(level: u8, min: u64, max: u64, sum: u64) -> Version {
+    let range = TxidRange::new(Txid::new(min).unwrap(), Txid::new(max).unwrap()).unwrap();
+    let key = FileKey::new(Level::new(level).unwrap(), range);
+    Version::new(key, 100, FileChecksum::from_raw((1 << 63) | sum).unwrap())
+}
+
+#[test]
+fn a_record_needs_a_slot_beside_the_merge_outputs() {
+    assert!(Record::new(1).is_none());
+    assert!(Record::new(2).is_some());
+}
+
+#[test]
+fn a_level_zero_version_waits_for_a_slot_and_an_output_never_does() {
+    let mut record = Record::new(2).unwrap();
+    record.append(version(0, 1, 1, 1)).unwrap();
+    assert_eq!(record.append(version(0, 2, 2, 2)), Err(Full));
+    record.append(version(1, 1, 1, 3)).unwrap();
+}
+
+#[test]
+fn only_the_version_witnessed_is_proven() {
+    let mut record = Record::new(3).unwrap();
+    let durable = record.append(version(0, 1, 1, 1)).unwrap();
+    assert_eq!(
+        record.prove(Verified::decoded(version(0, 1, 1, 2))),
+        Err(Unproven::Other)
+    );
+    assert_eq!(
+        record.prove(Verified::decoded(version(0, 2, 2, 2))),
+        Err(Unproven::Unwitnessed)
+    );
+    let own = record.acknowledged(durable);
+    assert_eq!(own.version(), version(0, 1, 1, 1));
+    // The proven version stays provable as the tip, and its pending slot is free.
+    record
+        .prove(Verified::decoded(version(0, 1, 1, 1)))
+        .unwrap();
+    record.append(version(0, 2, 2, 2)).unwrap();
+}
+
+#[test]
+fn retention_cites_only_a_pinned_cover_that_holds_the_key() {
+    let mut record = Record::new(2).unwrap();
+    let durable = record.append(version(1, 1, 2, 9)).unwrap();
+    let cover = record.acknowledged(durable);
+    record.pinned(cover);
+    assert_eq!(record.cover_for(version(0, 2, 2, 2).key()), Some(cover));
+    assert_eq!(record.cover_for(version(0, 3, 3, 3).key()), None);
+}

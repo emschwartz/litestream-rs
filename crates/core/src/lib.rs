@@ -62,6 +62,14 @@ mod takeover;
 mod upload;
 mod verify;
 mod witness;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the witness record's rules are judged by the model; the engine calls them once publishing, boot and upload are wired to it"
+    )
+)]
+mod witness_record;
 
 pub use actor::{
     Actor, ActorConfig, Degraded, Env, Event, FinalRetention, FinalSnapshot, FinalSnapshotFailure,
