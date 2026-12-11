@@ -1,21 +1,21 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index 3ce5447b2..27262af96 100644
+index 45fe264bd..ba882bec1 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1177,7 +1177,7 @@ impl Merging {
-         mode: WriteMode,
+@@ -1178,7 +1178,7 @@ impl Merging {
      ) -> Result<Self, Outcome> {
          let output = FileKey::new(self.level, self.inputs.range());
+         self.job.handoff.begin_slice();
 -        if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
 +        if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::Replace) {
              // The store said it cannot make create-only writes after this output began as one,
              // so it would refuse the output once every byte of it was sent. Once its parts are
              // answered it begins again under the replace mode (`docs/decisions/D479.md`); until
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 2fb16a382..d830f3509 100644
+index d08ed132d..4abe14e22 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1130,7 +1130,7 @@ impl InFlight {
+@@ -1133,7 +1133,7 @@ impl InFlight {
      ) -> Result<Option<Box<Sending>>, PutError> {
          let parts = match &mut sending.phase {
              Phase::Body { open, .. } | Phase::Whole { open }
