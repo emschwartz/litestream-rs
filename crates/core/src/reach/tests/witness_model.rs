@@ -1285,7 +1285,8 @@ type Only = fn(&Event) -> bool;
 
 /// Explores the events `only` lets through, from a new world, and asserts every law holds. The
 /// record must settle each flow below without waiting forever; each runs alone, as its own test,
-/// so that each stays well under the test runner's time limit.
+/// so that each stays well under the test runner's time limit. Each leaves out another writer
+/// replacing a file and a staged file replaced, which the default exploration takes.
 fn settles(only: Only) {
     let explored = explore_only(World::<Engine>::new(), DEPTH, |_| true, only);
     eprintln!("{} histories", explored.histories);
@@ -1298,7 +1299,13 @@ fn an_acknowledgment_lost_across_a_restart_settles() {
     settles(|event| {
         !matches!(
             event,
-            Event::MergeTaken | Event::Snapshot(_) | Event::Dropped | Event::Abort | Event::Age
+            Event::OtherReplace(_)
+                | Event::StageReplace(_)
+                | Event::MergeTaken
+                | Event::Snapshot(_)
+                | Event::Dropped
+                | Event::Abort
+                | Event::Age
         )
     });
 }
@@ -1309,7 +1316,9 @@ fn a_refusal_at_a_taken_output_key_settles() {
     settles(|event| {
         !matches!(
             event,
-            Event::Crash { .. }
+            Event::OtherReplace(_)
+                | Event::StageReplace(_)
+                | Event::Crash { .. }
                 | Event::Snapshot(_)
                 | Event::Dropped
                 | Event::Abort
@@ -1325,7 +1334,13 @@ fn a_snapshot_retaken_after_a_rejection_settles() {
     settles(|event| {
         !matches!(
             event,
-            Event::Crash { .. } | Event::MergeTaken | Event::Dropped | Event::Abort | Event::Age
+            Event::OtherReplace(_)
+                | Event::StageReplace(_)
+                | Event::Crash { .. }
+                | Event::MergeTaken
+                | Event::Dropped
+                | Event::Abort
+                | Event::Age
         )
     });
 }
@@ -1336,7 +1351,11 @@ fn a_put_with_no_answer_settles() {
     settles(|event| {
         !matches!(
             event,
-            Event::Crash { .. } | Event::MergeTaken | Event::Snapshot(Snap::Rejected)
+            Event::OtherReplace(_)
+                | Event::StageReplace(_)
+                | Event::Crash { .. }
+                | Event::MergeTaken
+                | Event::Snapshot(Snap::Rejected)
         )
     });
 }
