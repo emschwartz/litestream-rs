@@ -38,7 +38,7 @@ use lsr_ltx::{Txid, TxidRange};
 use super::{Remember, ReplicaReach, Takeovers, boot_doubt, boot_drop_through};
 use crate::layout::{FileKey, Level};
 use crate::takeover::TakeoverRecord;
-use crate::upload::UploadState;
+use crate::upload::{MayHaveLanded, UploadState};
 
 /// Ids run 1 to this: room for a file, a lost put, a bridge and its cap.
 const MAX_ID: u64 = 5;
@@ -534,7 +534,8 @@ impl World {
         let state = self.engine().reach.state();
         let range = TxidRange::new(txid(key.0)?, txid(key.1)?)?;
         if answer != Answer::Refused {
-            self.engine().reach.asked(FileKey::new(Level::ZERO, range));
+            let landed = MayHaveLanded::of(FileKey::new(Level::ZERO, range));
+            self.engine().reach.asked(landed);
             let engine = self.engine();
             engine.sent = engine.sent.max(key.1);
         }
