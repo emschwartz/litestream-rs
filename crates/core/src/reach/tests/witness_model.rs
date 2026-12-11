@@ -230,7 +230,10 @@ pub(super) struct World<D> {
     landed: BTreeSet<(Key, Content)>,
     /// Own objects that became visible again after their witness was freed.
     ghosts: BTreeSet<(Key, Content)>,
-    /// Output puts still in flight when the engine's clock passed the age bound.
+    /// Puts in flight when the engine's clock last passed the age bound, since the last restart:
+    /// the only ones whose witness a listing may clear while they can still land.
+    timed_out: BTreeSet<(Key, Content)>,
+    /// Puts in flight whose witness was cleared after the age bound passed for them.
     aged: BTreeSet<(Key, Content)>,
     /// Aged puts that landed with no witness: own bytes the engine must judge another writer's.
     strays: BTreeSet<(Key, Content)>,
@@ -255,6 +258,7 @@ impl<D: Decide> World<D> {
             sound: BTreeSet::new(),
             landed: BTreeSet::new(),
             ghosts: BTreeSet::new(),
+            timed_out: BTreeSet::new(),
             aged: BTreeSet::new(),
             strays: BTreeSet::new(),
             versions: 0,
@@ -476,6 +480,7 @@ impl<D: Decide> World<D> {
                 if self.decide == before {
                     return None;
                 }
+                self.timed_out.extend(self.late.iter());
                 Ok(())
             }
             Event::MergeTaken => self.merge_as(Answer::Ok, true)?,
@@ -538,6 +543,8 @@ impl<D: Decide> World<D> {
                 if lose_staging {
                     self.staging.clear();
                 }
+                // A load restamps every unsettled witness: the bound must pass again.
+                self.timed_out.clear();
                 self.decide.crashed();
                 self.boot()
             }
@@ -549,7 +556,10 @@ impl<D: Decide> World<D> {
             }
         };
         for (key, content) in witnessed {
-            if self.late.contains(&(key, content)) && !self.decide.witnessed(key, content) {
+            if self.late.contains(&(key, content))
+                && !self.decide.witnessed(key, content)
+                && self.timed_out.contains(&(key, content))
+            {
                 self.aged.insert((key, content));
             }
         }
