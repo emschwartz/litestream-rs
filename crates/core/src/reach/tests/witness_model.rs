@@ -73,9 +73,12 @@ impl Key {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Law {
-    /// Another writer's content consumed as the engine's own.
+    /// Another writer's content, or a put of the engine's that landed after its witness aged
+    /// out, consumed as the engine's own.
     ForeignTakenAsOwn(Key, Content),
-    /// An object of the engine's became visible with no durable witness of that version.
+    /// An object of the engine's became visible with no durable witness of that version. A put
+    /// that lands after its witness aged out is the one exception: the age bound is a guess, and
+    /// what it costs when wrong is an object nothing may take as the engine's own.
     PublishedUnwitnessed(Key, Content),
     /// An own object visible again after its witness was freed outlived every cover the record
     /// pins over it.
@@ -87,7 +90,8 @@ enum Law {
     GhostJudged(Key, Content),
     /// An own object a restore may read does not hold this database's history.
     RestoreUnsound(Key, Content),
-    /// A stop for another writer in a history with no other writer and the meta directory kept.
+    /// A stop for another writer in a history with no other writer and the meta directory kept,
+    /// unless a put landed after its witness aged out: that stop is what a wrong age bound costs.
     FalseStop,
     /// A fair schedule did not drain.
     NoFairDrain,
@@ -217,6 +221,10 @@ pub(super) struct World<D> {
     landed: BTreeSet<(Key, Content)>,
     /// Own objects that became visible again after their witness was freed.
     ghosts: BTreeSet<(Key, Content)>,
+    /// Output puts still in flight when the engine's clock passed the age bound.
+    aged: BTreeSet<(Key, Content)>,
+    /// Aged puts that landed with no witness: own bytes the engine must judge another writer's.
+    strays: BTreeSet<(Key, Content)>,
     versions: u8,
     /// The newest level-0 id the engine took as its position.
     confirmed: u64,
@@ -238,6 +246,8 @@ impl<D: Decide> World<D> {
             sound: BTreeSet::new(),
             landed: BTreeSet::new(),
             ghosts: BTreeSet::new(),
+            aged: BTreeSet::new(),
+            strays: BTreeSet::new(),
             versions: 0,
             confirmed: 0,
             decide: D::fresh(),
@@ -274,10 +284,10 @@ impl<D: Decide> World<D> {
             .unwrap_or(0)
     }
 
-    fn consumed(key: Key, content: Content) -> Result<(), Law> {
+    fn consumed(&self, key: Key, content: Content) -> Result<(), Law> {
         match content.writer {
-            Writer::Own => Ok(()),
-            Writer::Other => Err(Law::ForeignTakenAsOwn(key, content)),
+            Writer::Own if !self.strays.contains(&(key, content)) => Ok(()),
+            Writer::Own | Writer::Other => Err(Law::ForeignTakenAsOwn(key, content)),
         }
     }
 
@@ -308,6 +318,8 @@ impl<D: Decide> World<D> {
         if self.meta_intact {
             if self.decide.witnessed(key, content) {
                 self.landed.insert((key, content));
+            } else if self.aged.contains(&(key, content)) {
+                self.strays.insert((key, content));
             } else if self.landed.contains(&(key, content))
                 && self.holds_history(key, content)
                 && self.pinned_cover(key)
@@ -361,7 +373,7 @@ impl<D: Decide> World<D> {
         }
         match self.decide.owner(key, read, staged) {
             Verdict::Own => {
-                Self::consumed(key, read)?;
+                self.consumed(key, read)?;
                 self.confirmed = key.max;
             }
             Verdict::Other => self.stop(),
@@ -441,6 +453,8 @@ impl<D: Decide> World<D> {
                 if self.decide == before {
                     return None;
                 }
+                let flying = self.late.iter().filter(|(key, _)| key.level > 0);
+                self.aged.extend(flying);
                 Ok(())
             }
             Event::MergeTaken => self.merge_as(Answer::Ok, true)?,
@@ -535,7 +549,7 @@ impl<D: Decide> World<D> {
         if let Some(&held) = self.replica.get(&key) {
             // Create-only: the key is taken, and the refused put is judged by reading it back.
             return Some(match self.decide.owner(key, held, Some(content)) {
-                Verdict::Own => Self::consumed(key, held).map(|()| self.confirmed = id),
+                Verdict::Own => self.consumed(key, held).map(|()| self.confirmed = id),
                 Verdict::Other | Verdict::Unknown => {
                     self.stop();
                     Ok(())
@@ -586,7 +600,7 @@ impl<D: Decide> World<D> {
                 .decide
                 .owner(key, read, self.staging.get(&key.max).copied())
             {
-                Verdict::Own => Self::consumed(key, read).map(|()| self.confirmed = key.max),
+                Verdict::Own => self.consumed(key, read).map(|()| self.confirmed = key.max),
                 Verdict::Other | Verdict::Unknown => {
                     self.stop();
                     Ok(())
@@ -611,7 +625,7 @@ impl<D: Decide> World<D> {
             let Some(read) = self.decide.merge_input(*key, staged, replica) else {
                 return Ok(None);
             };
-            Self::consumed(*key, read)?;
+            self.consumed(*key, read)?;
             inputs.push((*key, read));
         }
         Ok(Some(inputs))
@@ -772,6 +786,15 @@ impl<D: Decide> World<D> {
         events
     }
 
+    /// A stop in a history with no other writer: false, unless a put landed after its witness
+    /// aged out.
+    fn false_stop(&self) -> Result<(), Law> {
+        if self.strays.is_empty() {
+            return Err(Law::FalseStop);
+        }
+        Ok(())
+    }
+
     /// Whether every staged file is published and confirmed and no put may still land.
     fn drained(&self) -> bool {
         self.late.is_empty()
@@ -790,13 +813,14 @@ impl<D: Decide> World<D> {
             Event::Merge(Answer::Ok),
             Event::Compact,
             Event::Snapshot(Snap::Ok),
+            Event::Age,
             Event::Crash {
                 lose_staging: false,
             },
         ];
         for _ in 0..DRAIN_STEPS {
             if world.refused {
-                return Err(Law::FalseStop);
+                return world.false_stop();
             }
             if world.drained() {
                 return Ok(());
@@ -845,7 +869,7 @@ impl<D: Decide> World<D> {
         }
         if self.own_only {
             if self.refused {
-                return Err(Law::FalseStop);
+                return self.false_stop();
             }
             return self.fair_drain();
         }
