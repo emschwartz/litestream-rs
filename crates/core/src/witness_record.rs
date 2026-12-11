@@ -15,9 +15,9 @@
 //!   kept until it is proven, so a full record of level-0 versions never waits on itself;
 //! - **tip:** the newest proven level-0 version, so a boot after the staging directory is lost
 //!   still proves the replica's newest file;
-//! - **covers:** the newest proven output of each level above 0, pinned by version, which
-//!   retention cites before it deletes a level-0 file and a boot proves when no level-0 file is
-//!   left above it.
+//! - **covers:** the proven outputs above level 0, pinned by version, at most ten: a cover stays
+//!   pinned until one at its level or above holds its range, so a later disjoint cover never
+//!   unpins it. Retention cites them before it deletes a file, and a boot proves them.
 //!
 //! A proven version leaves pending at once: while the engine runs it holds the proof, and the
 //! staged copy (synced before its put) is the evidence a merge reads until a cover takes it in.
@@ -27,6 +27,17 @@ use std::num::NonZeroUsize;
 use lsr_ltx::FileChecksum;
 
 use crate::layout::{FileKey, Level};
+
+/// Pinned covers at most: the newest of each level's chain, disjoint ranges until a cover above
+/// replaces them.
+const CHAIN: usize = 10;
+
+/// Whether pinning `cover` unpins `held`: a cover at its level or above that holds its range.
+fn replaces(cover: FileKey, held: FileKey) -> bool {
+    cover.level() >= held.level()
+        && cover.range().min() <= held.range().min()
+        && cover.range().max() >= held.range().max()
+}
 
 /// One version of a replica object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,7 +140,11 @@ impl Record {
             return Ok(Durable(version));
         }
         if version.key.level() != Level::ZERO {
-            if self.output.is_some() {
+            let replaces_one = self
+                .covers
+                .iter()
+                .any(|held| replaces(version.key, held.key));
+            if self.output.is_some() || (self.covers.len() >= CHAIN && !replaces_one) {
                 return Err(Full);
             }
             self.output = Some(version);
@@ -170,11 +185,11 @@ impl Record {
         })
     }
 
-    /// A proven output above level 0 is pinned for its level, replacing the one before: retention
-    /// cites it and a boot proves it when no level-0 file is left above it.
+    /// A proven output above level 0 is pinned beside the covers whose ranges it does not hold:
+    /// retention cites it, a boot proves it, and an earlier put of a file under it that lands late
+    /// is still under a pinned cover.
     fn pin(&mut self, cover: Version) {
-        let level = cover.key.level();
-        self.covers.retain(|held| held.key.level() != level);
+        self.covers.retain(|held| !replaces(cover.key, held.key));
         self.covers.push(cover);
     }
 

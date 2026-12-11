@@ -56,3 +56,29 @@ fn retention_cites_only_a_pinned_cover_that_holds_the_key() {
     assert_eq!(record.cover_for(version(0, 2, 2, 2).key()), Some(cover));
     assert_eq!(record.cover_for(version(0, 3, 3, 3).key()), None);
 }
+
+#[test]
+fn a_later_disjoint_cover_keeps_the_one_before_pinned() {
+    let mut record = Record::new(2).unwrap();
+    let first = record.append(version(1, 1, 1, 7)).unwrap();
+    record.acknowledged(first);
+    let second = record.append(version(1, 2, 2, 8)).unwrap();
+    record.acknowledged(second);
+    assert!(record.cover_for(version(0, 1, 1, 1).key()).is_some());
+    // A cover above that holds both replaces them.
+    let above = record.append(version(2, 1, 2, 9)).unwrap();
+    record.acknowledged(above);
+    assert!(record.pins(version(2, 1, 2, 9)));
+    assert!(!record.pins(version(1, 1, 1, 7)));
+}
+
+#[test]
+fn a_full_chain_takes_only_an_output_that_replaces_a_cover() {
+    let mut record = Record::new(2).unwrap();
+    for id in 1..=10 {
+        let durable = record.append(version(1, id, id, id)).unwrap();
+        record.acknowledged(durable);
+    }
+    assert_eq!(record.append(version(1, 11, 11, 11)), Err(Full));
+    record.append(version(2, 1, 10, 12)).unwrap();
+}
