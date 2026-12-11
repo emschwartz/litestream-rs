@@ -1805,7 +1805,7 @@ impl Actor {
         )
         .await
         .map_err(|failed| failed.fault)?;
-        if snapshotting && committed.reset_ahead_of(read.1) {
+        if snapshotting {
             self.engine.snapshot_read = Some(read);
         }
         Ok(self.absorb(synced, committed.end(), &*env.wal))
