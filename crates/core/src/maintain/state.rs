@@ -244,7 +244,17 @@ impl MaintainState {
             match outcome {
                 Outcome::Deleted { .. } => {
                     self.distrusted.remove(&level);
-                    self.retries.remove(&level);
+                    // The level may merge again at once, but the delete says nothing of a
+                    // damaged input it is held over (`docs/decisions/D458.md`).
+                    let held = self.retries.remove(&level).and_then(|retry| retry.damaged);
+                    if let Some(input) = held {
+                        let retry = Retry {
+                            failures: NonZeroU32::MIN,
+                            until: now,
+                            damaged: Some(input),
+                        };
+                        self.retries.insert(level, retry);
+                    }
                 }
                 Outcome::Failed(err) => self.fail(level, now, retry_after(err)),
                 Outcome::Compacted { .. } | Outcome::Replan { .. } => {

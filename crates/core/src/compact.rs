@@ -486,6 +486,11 @@ impl Reader {
     fn held(&self) -> usize {
         self.read.held()
     }
+
+    /// Chunks asked of the store so far, whether or not bytes came back.
+    const fn asks(&self) -> u64 {
+        self.read.asks()
+    }
 }
 
 /// One input with its header read and its next page, if any, waiting.
@@ -646,6 +651,12 @@ struct Merge {
 impl Merge {
     fn all(&self) -> impl Iterator<Item = &Input> {
         std::iter::once(&self.first).chain(self.rest.iter())
+    }
+
+    /// Chunks asked of the store for the inputs so far.
+    fn asks(&self) -> u64 {
+        self.all()
+            .fold(0, |sum, input| sum.saturating_add(input.reader.asks()))
     }
 
     fn all_mut(&mut self) -> impl Iterator<Item = &mut Input> {
@@ -930,13 +941,13 @@ impl Compacting {
         budget: u64,
         patient: bool,
     ) -> Result<Option<Trailer>, CompactError> {
-        self.handoff.waits = false;
         // A store that holds no stream is read through one for each input here.
         let mut slots = Slots::new();
         slots.resize_with(self.inputs(), || None);
         let read_until = match &mut self.stage {
             Stage::Opening(opening) => {
                 let read_until = opening.bytes_read.saturating_add(budget);
+                self.handoff.work();
                 if !opening.read((source, &mut slots), read_until).await? {
                     return Ok(None);
                 }
@@ -1008,7 +1019,13 @@ impl Writing {
         // Zero once the budget is spent, as a snapshot's slice counts it (`crate::snapshot`).
         let mut left = NonZeroU64::new(budget);
         while let Some(room) = left {
+            // A read that returns no bytes (at the end of an input) is a request too, so the
+            // reads are counted, not the bytes they brought.
+            let asked = self.merge.asks();
             self.fill((source, &mut *slots), read_until).await?;
+            if self.merge.asks() != asked {
+                handoff.work();
+            }
             let len = self.buf.out().len();
             // Short of a flush, the slice read its share of the inputs: the trailer is written
             // once the encoder is gone.
