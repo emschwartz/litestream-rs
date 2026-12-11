@@ -74,7 +74,7 @@ impl Key {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Law {
     /// Another writer's content, or a put of the engine's that landed after its witness aged
-    /// out, consumed as the engine's own.
+    /// out and that the record does not witness again, consumed as the engine's own.
     ForeignTakenAsOwn(Key, Content),
     /// An object of the engine's became visible with no durable witness of that version. A put
     /// that lands after its witness aged out is the one exception: the age bound is a guess, and
@@ -285,8 +285,11 @@ impl<D: Decide> World<D> {
     }
 
     fn consumed(&self, key: Key, content: Content) -> Result<(), Law> {
+        // A stray is the engine's own again once the record witnesses that version anew: a retry
+        // of the same bytes.
+        let stray = self.strays.contains(&(key, content)) && !self.decide.witnessed(key, content);
         match content.writer {
-            Writer::Own if !self.strays.contains(&(key, content)) => Ok(()),
+            Writer::Own if !stray => Ok(()),
             Writer::Own | Writer::Other => Err(Law::ForeignTakenAsOwn(key, content)),
         }
     }
