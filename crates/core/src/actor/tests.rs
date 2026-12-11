@@ -216,6 +216,16 @@ type ListCall = (Level, Option<TxidRange>);
 /// The clock a hanging call moves on, and by how much.
 type Hang = (Arc<FakeClock>, Duration);
 
+/// Store calls made so far, on staging and on the replica.
+fn store_calls(rig: &Rig) -> u32 {
+    rig.staging.calls().saturating_add(rig.remote.calls())
+}
+
+/// Bytes the job part-way has handed to the replica.
+fn handed(actor: &Actor) -> Option<u64> {
+    actor.engine.slicing().map(|sliced| sliced.handoff().sent)
+}
+
 impl Counting {
     fn calls(&self) -> u32 {
         self.calls.load(Ordering::SeqCst)

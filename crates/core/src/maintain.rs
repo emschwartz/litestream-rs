@@ -1177,6 +1177,7 @@ impl Merging {
         mode: WriteMode,
     ) -> Result<Self, Outcome> {
         let output = FileKey::new(self.level, self.inputs.range());
+        self.job.handoff.begin_slice();
         if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
             // The store said it cannot make create-only writes after this output began as one,
             // so it would refuse the output once every byte of it was sent. Once its parts are
@@ -1201,7 +1202,9 @@ impl Merging {
                     let refused = match reopened.await {
                         Ok((job, staged)) => {
                             self.staged = staged;
-                            std::mem::replace(&mut self.job, job)
+                            let refused = std::mem::replace(&mut self.job, job);
+                            self.job.handoff.work();
+                            refused
                         }
                         Err(err) => {
                             self.job.abort().await;

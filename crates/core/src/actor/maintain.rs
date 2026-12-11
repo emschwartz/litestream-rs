@@ -554,8 +554,7 @@ impl Actor {
     }
 
     /// The next slice of the job part-way (`docs/decisions/D217.md` for a staged file's):
-    /// `None` when there is none, or when it waits for its upload's parts and handed nothing
-    /// over.
+    /// `None` when there is none, or when it only found its upload's parts in the way.
     pub(super) async fn sliced_unit<
         W: WalSource,
         P: PageSource,
@@ -570,7 +569,6 @@ impl Actor {
     ) -> Option<Tick> {
         let (job, sliced) = self.engine.sliced.take()?;
         let budget = self.kept.cfg.upload.bytes_per_tick.get();
-        let before = sliced.handoff().sent;
         let sliced = match *sliced {
             Sliced::Snapshot(mut snapshot) => {
                 let sources = (&mut *env.wal, &mut *env.db, &mut self.engine.pages);
@@ -611,16 +609,14 @@ impl Actor {
                 }
             }
         };
-        let Handoff {
-            sent: bytes,
-            waits: waited,
-        } = sliced.handoff();
+        let handoff = sliced.handoff();
         self.engine.sliced = Some((job, Box::new(sliced)));
-        // A slice that handed bytes over before its parts were in the way is the tick's unit
-        // all the same: the tick has spent its bytes.
-        if waited && bytes == before {
+        // A slice that asked the store for anything but where its parts stand is the tick's unit,
+        // however it ended: the tick has spent its requests.
+        if handoff.idle() {
             return None;
         }
+        let bytes = handoff.sent;
         self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
         self.engine.job_went_last = true;
         Some(self.ran(Event::Sending { bytes }, now))
