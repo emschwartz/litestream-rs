@@ -149,7 +149,7 @@ use crate::maintain::{
 };
 use crate::pages::{PageChecksumTable, Seeding, snapshot_clears};
 use crate::position::{Position, SyncedThrough, WalFileLen};
-use crate::publish::{Handoff, Why};
+use crate::publish::Why;
 use crate::reach::{Owner, Remember, ReplicaReach, boot_doubt, boot_drop_through};
 use crate::recover::{
     BootWal, FrameCheck, Miss, NewestStagedFile, PositionSource, Probes, RecoverEvent, Recovered,

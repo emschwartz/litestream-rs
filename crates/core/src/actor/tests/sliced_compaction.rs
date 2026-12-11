@@ -321,8 +321,7 @@ fn a_staged_copy_lost_part_way_starts_the_merge_again_from_the_replica() {
     }
     assert!(compacting(&actor), "the merge ended");
     assert!(!reads_staging(&actor));
-    // The count of bytes handed to the replica does not fall when the output begins again.
-    assert!(actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent) >= sent);
+    assert!(actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent) < sent);
     assert!(until_compacted(&mut rig, &mut actor, now, 2_000).is_some());
     assert_eq!(
         rig.remote.inner.scratch(),
@@ -375,6 +374,7 @@ fn a_tick_that_asked_the_store_for_a_compaction_is_not_idle() {
         if !compacting(&actor) {
             break;
         }
+        // After a send the parts are in the way once more; a tick after one that waited finds
         // them in the way, then clear.
         let script: &[Flight] = if !actor.awaits_parts() && n % 4 < 2 {
             &[Flight::Idle, Flight::Full, Flight::Full, Flight::Full]

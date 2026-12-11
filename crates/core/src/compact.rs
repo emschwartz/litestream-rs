@@ -930,13 +930,13 @@ impl Compacting {
         budget: u64,
         patient: bool,
     ) -> Result<Option<Trailer>, CompactError> {
-        self.handoff.waits = false;
         // A store that holds no stream is read through one for each input here.
         let mut slots = Slots::new();
         slots.resize_with(self.inputs(), || None);
         let read_until = match &mut self.stage {
             Stage::Opening(opening) => {
                 let read_until = opening.bytes_read.saturating_add(budget);
+                self.handoff.work();
                 if !opening.read((source, &mut slots), read_until).await? {
                     return Ok(None);
                 }
@@ -1008,7 +1008,11 @@ impl Writing {
         // Zero once the budget is spent, as a snapshot's slice counts it (`crate::snapshot`).
         let mut left = NonZeroU64::new(budget);
         while let Some(room) = left {
+            let read = self.merge.bytes_read;
             self.fill((source, &mut *slots), read_until).await?;
+            if self.merge.bytes_read != read {
+                handoff.work();
+            }
             let len = self.buf.out().len();
             // Short of a flush, the slice read its share of the inputs: the trailer is written
             // once the encoder is gone.

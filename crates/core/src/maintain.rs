@@ -1178,6 +1178,7 @@ impl Merging {
         mode: WriteMode,
     ) -> Result<Self, Outcome> {
         let output = FileKey::new(self.level, self.inputs.range());
+        self.job.handoff.begin_slice();
         self.job.unbegun_writes_as(mode);
         if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
             // The store said it cannot make create-only writes after this output began as one,
@@ -1210,7 +1211,7 @@ impl Merging {
                         Ok((job, staged)) => {
                             self.staged = staged;
                             let refused = std::mem::replace(&mut self.job, job);
-                            self.job.handoff.sent = refused.handoff.sent;
+                            self.job.handoff.work();
                             refused
                         }
                         Err(err) => {
@@ -1232,7 +1233,6 @@ impl Merging {
             Ok(None) => return Ok(self),
             Ok(Some(trailer)) => self.job.commit(trailer).await,
             Err(err) => {
-                let handed = self.job.handoff.sent;
                 self.job.abort().await;
                 let again = self.staged
                     && matches!(
@@ -1242,8 +1242,7 @@ impl Merging {
                 if again {
                     let reopened = open(false, &self.inputs, self.level, (local, replica), mode);
                     match reopened.await {
-                        Ok((mut job, staged)) => {
-                            job.handoff.sent = handed;
+                        Ok((job, staged)) => {
                             return Ok(Self {
                                 job,
                                 staged,

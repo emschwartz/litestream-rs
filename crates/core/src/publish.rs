@@ -73,9 +73,31 @@ pub(crate) struct Handoff {
     pub(crate) sent: u64,
     /// The last slice stopped for the upload's parts.
     pub(crate) waits: bool,
+    /// The last slice asked the store for more than where its upload's parts stand: it read
+    /// inputs, began or began again an upload, handed bytes over or asked about the last part,
+    /// which may start it. Only a slice that did none of this is idle ([`Self::idle`]), so a
+    /// step that asks the store sets it before it asks.
+    worked: bool,
 }
 
 impl Handoff {
+    /// A slice begins: it has stopped for nothing and asked for nothing yet.
+    pub(crate) const fn begin_slice(&mut self) {
+        self.waits = false;
+        self.worked = false;
+    }
+
+    /// The slice is about to ask the store for something other than where the parts stand.
+    pub(crate) const fn work(&mut self) {
+        self.worked = true;
+    }
+
+    /// Whether the last slice only found the parts in the way: its tick asked the store
+    /// nothing and is no unit of work, whatever the count of bytes handed over says.
+    pub(crate) const fn idle(&self) -> bool {
+        self.waits && !self.worked
+    }
+
     /// Whether a slice may go on handing over bytes (`rest`: [`Upload::flight`]). `patient`
     /// waits for the parts inside the write instead, so it never asks. When the parts are in
     /// the way, `waits` says the slice stopped for them.
@@ -91,6 +113,8 @@ impl Handoff {
         if patient {
             return Ok(true);
         }
+        // The question about the last part starts it, as an S3 upload does.
+        self.worked |= rest == Rest::None;
         let flight = open.flight(rest).await?;
         let clear = match rest {
             Rest::More => flight != Flight::Full,
@@ -111,6 +135,7 @@ impl Handoff {
         out: &mut Vec<u8>,
         room: NonZeroU64,
     ) -> Result<Option<NonZeroU64>, StoreError> {
+        self.worked = true;
         let n = out
             .len()
             .min(usize::try_from(room.get()).unwrap_or(usize::MAX));
