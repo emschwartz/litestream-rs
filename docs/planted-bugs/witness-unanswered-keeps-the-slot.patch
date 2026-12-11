@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index 7cea271f8..444538bdb 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -281,8 +281,7 @@ impl Record {
+     /// its staged file is sent again.
+     pub(crate) fn unanswered(&mut self, durable: Durable, now: Timestamp) {
+         if self.output == Some(durable.0) {
+-            self.output = None;
+-            self.outstand(durable.0, now);
++            let _ = now;
+         }
+     }
+ 

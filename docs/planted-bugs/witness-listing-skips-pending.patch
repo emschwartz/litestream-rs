@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index 7cea271f8..d4137ac5f 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -300,7 +300,7 @@ impl Record {
+         let pending = self
+             .pending
+             .iter()
+-            .filter(|held| held.unanswered.is_some())
++            .filter(|held| held.unanswered.is_some() && held.version.key.level() != Level::ZERO)
+             .map(|held| held.version.key);
+         let mut keys: Vec<FileKey> = Vec::new();
+         for key in self

@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index 7cea271f8..cb1e8cfa7 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -271,9 +271,6 @@ impl Record {
+     /// rejection that left nothing under the key. That attempt's witness goes; an earlier attempt
+     /// still outstanding keeps its own.
+     pub(crate) fn not_landed(&mut self, durable: Durable) {
+-        if self.output == Some(durable.0) {
+-            self.output = None;
+-        }
+     }
+ 
+     /// The put of `durable` got no answer that settles it, heard at `now`: an output's witness
