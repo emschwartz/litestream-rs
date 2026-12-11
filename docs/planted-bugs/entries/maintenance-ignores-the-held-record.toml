@@ -1,0 +1,10 @@
+# Maintenance judges a listing against the in-memory ledger only, not against the held takeover
+# record: after a restart, a stale bridge of an earlier process that lands at ids the record covers
+# reads as another writer's file, and the engine stops over its own bridge.
+name = "maintenance-ignores-the-held-record"
+fix = "claude/held-record-owner"
+package = "lsr-core"
+tests = [
+    "held_record::a_late_landing_at_ids_the_held_record_covers_is_not_another_writers",
+]
+unaided_miss = "Needs a boot whose sweep of open uploads the bucket refuses, an earlier process's bridge landing after it, and a maintenance listing before the engine stages the bridge again, all in one history."
