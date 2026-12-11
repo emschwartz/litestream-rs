@@ -142,12 +142,13 @@ pub(super) trait Decide: Clone + Eq + Hash + Debug {
     fn refused(&mut self, _key: Key, _content: Content) {}
     /// The store answered that the put of `content` under `key` failed, and nothing of it stays.
     fn rejected(&mut self, _key: Key, _content: Content) {}
-    /// The key of an output whose write the engine cannot settle and would read back whole.
-    fn unresolved(&self) -> Option<Key> {
-        None
-    }
-    /// What the whole verified read of `key` found.
-    fn resolve(&mut self, _key: Key, _read: Option<Content>) {}
+    /// The put of an output got no answer that settles it (a timeout, a lost connection, a 5xx):
+    /// it may land later, or never.
+    fn unanswered(&mut self, _key: Key, _content: Content) {}
+    /// The abort of the output put of `content` under `key` was answered: it never lands.
+    fn aborted(&mut self, _key: Key, _content: Content) {}
+    /// The engine's clock passed the bound for output puts with no answer.
+    fn aged(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -183,8 +184,12 @@ pub(super) enum Event {
     Snapshot(Snap),
     /// A put whose answer never came never lands either: nothing tells the engine so.
     Dropped,
-    /// The engine reads the key of an output whose write it cannot settle, whole and verified.
-    ReadBack,
+    /// The store answered the abort of the oldest output put that may still land (a multipart
+    /// upload): it never lands.
+    Abort,
+    /// The engine's clock passes the bound past which an output put with no answer is taken
+    /// as never landing. A put may still land after it: the bound is a guess.
+    Age,
     /// A level-1 merge planned from a listing, whose output key another writer takes before the
     /// put: the create-only put is refused, and the other writer's object stays.
     MergeTaken,
@@ -424,11 +429,15 @@ impl<D: Decide> World<D> {
                 self.late.remove(0);
                 Ok(())
             }
-            Event::ReadBack => {
-                let key = self.decide.unresolved()?;
-                let read = self.replica.get(&key).copied();
+            Event::Abort => {
+                let at = self.late.iter().position(|(key, _)| key.level > 0)?;
+                let (key, content) = self.late.remove(at);
+                self.decide.aborted(key, content);
+                Ok(())
+            }
+            Event::Age => {
                 let before = self.decide.clone();
-                self.decide.resolve(key, read);
+                self.decide.aged();
                 if self.decide == before {
                     return None;
                 }
@@ -548,10 +557,19 @@ impl<D: Decide> World<D> {
                 self.decide.acknowledged(key, content);
                 Ok(true)
             }
-            Answer::Lost => self.visible(key, content).map(|()| false),
+            Answer::Lost => {
+                self.visible(key, content)?;
+                if key.level > 0 {
+                    self.decide.unanswered(key, content);
+                }
+                Ok(false)
+            }
             Answer::Late => {
                 if !self.late.iter().any(|(late, _)| *late == key) {
                     self.late.push((key, content));
+                }
+                if key.level > 0 {
+                    self.decide.unanswered(key, content);
                 }
                 Ok(false)
             }
@@ -738,7 +756,8 @@ impl<D: Decide> World<D> {
             Event::Snapshot(Snap::Rejected),
             Event::Snapshot(Snap::Late),
             Event::Dropped,
-            Event::ReadBack,
+            Event::Abort,
+            Event::Age,
             Event::MergeTaken,
             Event::Retain,
             Event::OtherPut,
@@ -770,7 +789,6 @@ impl<D: Decide> World<D> {
             Event::List,
             Event::Merge(Answer::Ok),
             Event::Compact,
-            Event::ReadBack,
             Event::Snapshot(Snap::Ok),
             Event::Crash {
                 lose_staging: false,
@@ -1157,56 +1175,37 @@ fn every_short_history_keeps_the_witness_laws() {
     assert!(explored.histories > 10_000, "only {}", explored.histories);
 }
 
-/// The shortest history that breaks each law alone under `D`, for each law.
+/// The first law an exploration found broken, with its history.
 type Broken = Option<(String, Vec<Event>)>;
-
-type Keep = fn(&str) -> bool;
-
-fn shortest<D: Decide>() -> Vec<(&'static str, Broken)> {
-    let laws: [(&'static str, Keep); 7] = [
-        ("ForeignTakenAsOwn", |n| n.starts_with("ForeignTakenAsOwn")),
-        ("PublishedUnwitnessed", |n| {
-            n.starts_with("PublishedUnwitnessed")
-        }),
-        ("GhostUncovered", |n| n.starts_with("GhostUncovered")),
-        ("RestoreUnsound", |n| n.starts_with("RestoreUnsound")),
-        ("GhostJudged", |n| n.starts_with("GhostJudged")),
-        ("FalseStop", |n| n.starts_with("FalseStop")),
-        ("NoFairDrain", |n| n.starts_with("NoFairDrain")),
-    ];
-    laws.into_iter()
-        .map(|(name, keep)| (name, explore(World::<D>::new(), DEPTH, keep).broken))
-        .collect()
-}
 
 /// Ownership by id range, as origin/main decides it, breaks both safety laws: the model can tell
 /// the witness record from what it replaces.
+///
+/// It searches for those two laws only: each breaks within a few events, and a search for a law
+/// that holds would walk every history, minutes the test does not need.
 #[test]
 fn ownership_by_id_range_breaks_the_safety_laws() {
-    let found = shortest::<Today>();
-    for (name, broken) in &found {
-        eprintln!("{name}: {broken:?}");
-    }
-    let [foreign, unwitnessed, ..] = found.as_slice() else {
-        panic!("{found:?}");
-    };
-    assert!(foreign.1.is_some(), "{found:?}");
-    assert!(unwitnessed.1.is_some(), "{found:?}");
+    let world = || World::<Today>::new();
+    let foreign = explore(world(), DEPTH, |n| n.starts_with("ForeignTakenAsOwn")).broken;
+    let unwitnessed = explore(world(), DEPTH, |n| n.starts_with("PublishedUnwitnessed")).broken;
+    eprintln!("ForeignTakenAsOwn: {foreign:?}\nPublishedUnwitnessed: {unwitnessed:?}");
+    assert!(foreign.is_some() && unwitnessed.is_some());
 }
 
 /// The events an exploration takes.
 type Only = fn(&Event) -> bool;
 
-/// The three flows the record must settle without waiting forever, each alone: an
-/// acknowledgment lost across a restart, a create-only refusal at an output's key that another
-/// writer holds, and a snapshot retaken after the store rejected it. Each keeps every law.
+/// The flows the record must settle without waiting forever, each alone: an acknowledgment lost
+/// across a restart, a create-only refusal at an output's key that another writer holds, a
+/// snapshot retaken after the store rejected it, and an output put with no answer. Each keeps
+/// every law.
 #[test]
 fn each_settling_flow_keeps_the_witness_laws() {
-    let flows: [(&str, Only); 3] = [
+    let flows: [(&str, Only); 4] = [
         ("an acknowledgment lost across a restart", |event| {
             !matches!(
                 event,
-                Event::MergeTaken | Event::Snapshot(_) | Event::Dropped
+                Event::MergeTaken | Event::Snapshot(_) | Event::Dropped | Event::Abort | Event::Age
             )
         }),
         ("a refusal at a taken output key", |event| {
@@ -1215,15 +1214,30 @@ fn each_settling_flow_keeps_the_witness_laws() {
                 Event::Crash { .. }
                     | Event::Snapshot(_)
                     | Event::Dropped
+                    | Event::Abort
+                    | Event::Age
                     | Event::Merge(Answer::Lost | Answer::Late)
             )
         }),
         ("a snapshot retaken after a rejection", |event| {
             !matches!(
                 event,
-                Event::Crash { .. } | Event::MergeTaken | Event::Dropped
+                Event::Crash { .. }
+                    | Event::MergeTaken
+                    | Event::Dropped
+                    | Event::Abort
+                    | Event::Age
             )
         }),
+        (
+            "an output put with no answer, landing late, never, aborted or aged out",
+            |event| {
+                !matches!(
+                    event,
+                    Event::Crash { .. } | Event::MergeTaken | Event::Snapshot(Snap::Rejected)
+                )
+            },
+        ),
     ];
     let mut broken = Vec::new();
     for (flow, only) in flows {
