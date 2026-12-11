@@ -5,6 +5,7 @@
 //! one runs, and everything here concerns what a listing or a job's outcome means.
 
 use super::*;
+use crate::fault::role::{Local, Remote};
 
 impl Actor {
     /// Deletes staged level-0 files the replica no longer needs from staging,
@@ -14,8 +15,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     >(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
@@ -81,8 +82,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     >(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
@@ -108,14 +109,22 @@ impl Actor {
             .maintain
             .empty
             .whole(self.kept.cfg.maintenance.top());
-        let loaded = match self.engine.maintain.remembered.first_start() {
-            Some(own) => Ok(own),
-            None => Inventory::load_from(env.remote, &levels).await,
+        let (loaded, listed) = match self.engine.maintain.remembered.first_start() {
+            Some(own) => (Ok(own), false),
+            None => (Inventory::load_from(env.remote, &levels).await, true),
         };
         let inventory = match loaded.map_err(|err| inventory_fault::<R>(&err)) {
             Ok(inventory) => inventory,
             Err(fault) => return Some(self.fault(Task::Maintenance, fault, now)),
         };
+        // Only a listing the store answered settles a put: a remembered one is no evidence.
+        if listed {
+            let witness = &mut Witness::new(&mut self.engine.record, &mut *env.record, now);
+            if let Err(fault) = crate::upload::settle_listed(env.remote, &inventory, witness).await
+            {
+                return Some(self.fault(Task::Maintenance, fault, now));
+            }
+        }
         self.engine.maintain.empty.learn(&inventory, &levels);
         if let Some(tick) = self.listing_replaced(env.notice, inventory.files(), now) {
             return Some(tick);
@@ -205,7 +214,7 @@ impl Actor {
 
     /// The read-back a boot owes (see `maintain::audit`). `None` when every
     /// newest file is sound: the same listing then plans the next job.
-    async fn read_back_unit<R: Role>(
+    async fn read_back_unit<R: Remote>(
         &mut self,
         remote: &R,
         inventory: &Inventory,
@@ -239,7 +248,13 @@ impl Actor {
         Some(self.ran_maintained(MaintainedEvent::Repaired(key), 0, now))
     }
 
-    pub(super) async fn run_job<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    pub(super) async fn run_job<
+        W: WalSource,
+        P: PageSource,
+        C: Checkpointer,
+        L: Local,
+        R: Remote,
+    >(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         job: &Job,
@@ -491,7 +506,7 @@ impl Actor {
 
     /// A level-9 snapshot of a fresh proof. A sync that staged a file first
     /// ends the tick: the upload runs before the snapshot is due again.
-    async fn snapshot_job<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    async fn snapshot_job<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         job: &Job,
@@ -559,8 +574,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     >(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
@@ -576,7 +591,10 @@ impl Actor {
         let sliced = match *sliced {
             Sliced::Snapshot(mut snapshot) => {
                 let sources = (&mut *env.wal, &mut *env.db, &mut self.engine.pages);
-                let sliced = snapshot.slice::<_, _, R>(sources, budget, false).await;
+                let witness = &mut Witness::new(&mut self.engine.record, &mut *env.record, now);
+                let sliced = snapshot
+                    .slice::<_, _, R>(sources, witness, budget, false)
+                    .await;
                 let state = &mut self.engine.maintain.state;
                 match sliced {
                     Ok(None) => Sliced::Snapshot(snapshot),
@@ -601,7 +619,9 @@ impl Actor {
                 let guard = self.guard();
                 // Boxed: on the heap, the merge's state is not part of every poll frame below
                 // `block_on`, which the half-stack headroom gate measures (`lsr_replica::stack`).
-                let sliced = merging.slice((env.staging, env.remote), budget, false, guard);
+                let witness = &mut Witness::new(&mut self.engine.record, &mut *env.record, now);
+                let sliced =
+                    merging.slice((env.staging, env.remote), witness, budget, false, guard);
                 match Box::pin(sliced).await {
                     Ok(merging) => Sliced::Merge(merging),
                     Err(outcome) => {
@@ -658,7 +678,7 @@ impl Actor {
     /// A snapshot that did not publish. When the store took the commit at another size, the
     /// object is this attempt's and listed, so it goes, as such a compaction output does. The
     /// same for another number of parts, which Go leaves listed (`docs/decisions/D377.md`).
-    async fn snapshot_failed<R: Role>(
+    async fn snapshot_failed<R: Remote>(
         &mut self,
         remote: &R,
         job: &Job,

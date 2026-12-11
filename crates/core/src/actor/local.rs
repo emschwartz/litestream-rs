@@ -56,7 +56,7 @@ use super::{
     open_reader, wal_view,
 };
 use crate::checkpoint::CheckpointState;
-use crate::fault::role::Role;
+use crate::fault::role::{Local, Remote};
 use crate::fault::{Fault, Next};
 use crate::layout::{FileKey, Level};
 use crate::position::Position;
@@ -90,6 +90,7 @@ fn lend<'e, W, P, C, L, R>(
         remote: env.remote,
         clock: env.clock,
         notice: &mut *env.notice,
+        record: &mut *env.record,
     }
 }
 
@@ -158,7 +159,7 @@ impl Course {
 ///
 /// # Errors
 /// A read of staging or of the WAL that failed, which judges nothing.
-async fn agree<W: WalSource, L: Role, R: Role>(
+async fn agree<W: WalSource, L: Local, R: Remote>(
     wal: &mut W,
     staging: &L,
 ) -> Result<Option<Agreed>, Fault> {
@@ -241,8 +242,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     {
         match self.engine.course {
             Course::Local(at) => {
@@ -266,8 +267,8 @@ impl Actor {
     ) -> Tick
     where
         W: WalSource,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     {
         let due = matches!(self.engine.course, Course::Unbooted)
             && self.kept.local == LocalTry::Open
@@ -321,8 +322,8 @@ impl Actor {
         unsent: &Unsent<'_>,
     ) -> Result<Listed, BootStep>
     where
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     {
         let denied = &mut self.kept.scratch_sweep_denied;
         let listed = boot_listing(env.staging, env.remote, denied, takeover).await?;
@@ -345,7 +346,7 @@ impl Actor {
     ///
     /// Called once the boot's own listing answered, so a boot that cannot reach the replica
     /// leaves staging as it found it.
-    pub(super) async fn settle_course<L: Role>(
+    pub(super) async fn settle_course<L: Local>(
         &mut self,
         staging: &L,
         held: Option<Txid>,
@@ -391,7 +392,7 @@ impl Actor {
         now: Timestamp,
     ) -> Tick
     where
-        L: Role,
+        L: Local,
     {
         let Course::Local(at) = self.engine.course else {
             return tick;

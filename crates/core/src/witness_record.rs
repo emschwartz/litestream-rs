@@ -54,7 +54,7 @@ use std::time::Duration;
 use lsr_ltx::Timestamp;
 
 use crate::layout::{FileKey, Level};
-use image::Capacity;
+pub(crate) use image::Capacity;
 
 /// Whether pinning `cover` unpins `held`: a cover at its level or above that holds its range.
 fn replaces(cover: FileKey, held: FileKey) -> bool {
@@ -106,6 +106,7 @@ pub(crate) struct Durable(Version);
 
 impl Durable {
     /// The version the record holds.
+    #[cfg(test)]
     pub(crate) const fn version(&self) -> Version {
         self.0
     }
@@ -130,6 +131,7 @@ pub(crate) struct Own(Version);
 
 impl Own {
     /// The version proven.
+    #[cfg(test)]
     pub(crate) const fn version(&self) -> Version {
         self.0
     }
@@ -187,6 +189,7 @@ impl Record {
     /// The chain must hold every level's covers between two compactions of the level above
     /// (with Go's intervals, 10 level-1, 12 level-2 and 24 level-3 covers and the snapshot), or
     /// merges wait for the level above.
+    #[cfg(test)]
     pub(crate) fn new(slots: usize, chain: usize, unsettled: usize) -> Option<Self> {
         Self::with(Capacity {
             slots: NonZeroUsize::new(slots)?,
@@ -287,6 +290,7 @@ impl Record {
     }
 
     /// The store answered the abort of the multipart upload of `version`: it never lands.
+    #[cfg(test)]
     pub(crate) fn aborted(&mut self, version: Version) {
         self.outstanding.retain(|held| held.version != version);
         if self.output == Some(version) {
@@ -324,9 +328,9 @@ impl Record {
     }
 
     /// A listing that began at `listed_at` shows `seen`'s key present under an unsettled
-    /// witness, and a whole verified read of it found `seen`: proven as any read is. A snapshot's
-    /// key holding another own version also clears the attempts there heard of `bound` or longer
-    /// before the listing, as an absent key does.
+    /// witness, and a whole verified read of it found `seen`: proven as any read is. Whatever it
+    /// proves, the other attempts at the key heard of `bound` or longer before the listing clear,
+    /// as at an absent key: the key holds `seen`, and a put that old is no longer in flight.
     ///
     /// # Errors
     /// [`Unproven`]: the object is not a version the record holds.
@@ -336,9 +340,9 @@ impl Record {
         listed_at: Timestamp,
         bound: Duration,
     ) -> Result<Own, Unproven> {
-        let own = self.prove(seen)?;
+        let own = self.prove(seen);
         self.clear_due(seen.0.key, Some(seen.0), listed_at, bound);
-        Ok(own)
+        own
     }
 
     fn clear_due(&mut self, key: FileKey, but: Option<Version>, at: Timestamp, bound: Duration) {
@@ -420,6 +424,7 @@ impl Record {
 
     /// The pinned cover retention cites before it deletes `key`: one above its level whose range
     /// holds key's.
+    #[cfg(test)]
     pub(crate) fn cover_for(&self, key: FileKey) -> Option<Own> {
         self.covers
             .iter()
@@ -449,11 +454,6 @@ impl Record {
         if self.pending.iter().any(|held| held.version == input) {
             self.proven(input);
         }
-    }
-
-    /// Whether a level-0 version not yet held would find no slot.
-    pub(crate) fn level_zero_full(&self) -> bool {
-        self.pending.len().saturating_add(1) >= self.slots.get()
     }
 
     /// The capacity the record is sized for.

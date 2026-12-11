@@ -19,6 +19,7 @@ use crate::store::Flight;
 use crate::store::ObjectStore;
 use crate::store::{PageLimit, ReadLen, StoreError, StoreOp};
 use crate::sync::{Step, StepEnd, SyncConfig, Synced, sync_step};
+use crate::witness_record::log::Scratch;
 
 const PS: PageSize = PageSize::MIN;
 const GARBAGE: u8 = 0xEE;
@@ -166,10 +167,8 @@ impl Rig {
         let proof = self.through.as_ref().unwrap();
         block_on(write_snapshot(
             proof,
-            &mut self.wal,
-            db,
-            &mut PageChecksumTable::new(),
-            &Replica(&self.remote),
+            (&mut self.wal, db, &mut PageChecksumTable::new()),
+            (&Replica(&self.remote), &mut Scratch::new().witness()),
             ts(now),
         ))
     }
@@ -544,7 +543,12 @@ fn slice(
     budget: u64,
 ) -> Result<Option<FileInfo>, Fault> {
     let sources = (&mut rig.wal, &mut rig.db, pages);
-    block_on(snapshot.slice::<_, _, Replica<'_, MemStore>>(sources, budget, false))
+    block_on(snapshot.slice::<_, _, Replica<'_, MemStore>>(
+        sources,
+        &mut Scratch::new().witness(),
+        budget,
+        false,
+    ))
 }
 
 /// Pages of noise in the WAL, so the file is many slices long.
@@ -630,8 +634,13 @@ fn the_last_slice_publishes_only_once_no_part_is_in_flight() {
     ))
     .unwrap();
     let sources = (&mut rig.wal, &mut rig.db, &mut pages);
-    let sliced =
-        block_on(snapshot.slice::<_, _, Replica<'_, Rereads>>(sources, u64::MAX, false)).unwrap();
+    let sliced = block_on(snapshot.slice::<_, _, Replica<'_, Rereads>>(
+        sources,
+        &mut Scratch::new().witness(),
+        u64::MAX,
+        false,
+    ))
+    .unwrap();
     assert_eq!(sliced, None);
     assert!(snapshot.filling.whole() && snapshot.handoff.waits);
     assert_eq!(
@@ -641,8 +650,13 @@ fn the_last_slice_publishes_only_once_no_part_is_in_flight() {
     );
     store.asked().flights.clear();
     let sources = (&mut rig.wal, &mut rig.db, &mut pages);
-    let sliced =
-        block_on(snapshot.slice::<_, _, Replica<'_, Rereads>>(sources, u64::MAX, false)).unwrap();
+    let sliced = block_on(snapshot.slice::<_, _, Replica<'_, Rereads>>(
+        sources,
+        &mut Scratch::new().witness(),
+        u64::MAX,
+        false,
+    ))
+    .unwrap();
     assert!(sliced.is_some());
     assert_eq!(rig.remote_files(), 1);
 }
@@ -754,7 +768,12 @@ fn a_read_that_moved_before_the_commit_publishes_nothing() {
         wal: rig.wal.clone(),
     };
     let sources = (&mut rig.wal, &mut db, &mut pages);
-    let sliced = block_on(snapshot.slice::<_, _, Replica<'_, MemStore>>(sources, u64::MAX, false));
+    let sliced = block_on(snapshot.slice::<_, _, Replica<'_, MemStore>>(
+        sources,
+        &mut Scratch::new().witness(),
+        u64::MAX,
+        false,
+    ));
     assert_eq!(sliced, Err(Fault::ReadTxLost));
     assert_eq!(rig.remote_files(), 0);
 }

@@ -62,13 +62,6 @@ mod takeover;
 mod upload;
 mod verify;
 mod witness;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the witness record's rules are judged by the model; the engine calls them once publishing, boot and upload are wired to it"
-    )
-)]
 mod witness_record;
 
 pub use actor::{
@@ -165,7 +158,9 @@ pub use sync::{PageFrom, Step, StepEnd, StepFailed, SyncConfig, Synced, clamp, s
 pub use takeover::{TakeoverRecord, TakeoverRecordError};
 #[doc(hidden)]
 pub use upload::staged_past;
-pub use upload::{Did, UploadConfig, UploadFailed, UploadPlan, UploadState, Uploaded, upload_next};
+#[cfg(any(test, feature = "testing"))]
+pub use upload::upload_next;
+pub use upload::{Did, UploadConfig, UploadFailed, UploadPlan, UploadState, Uploaded};
 pub use verify::{
     Compared, Depth, Finding, LevelSummary, LivePages, MAX_FINDINGS, Report, Severity, Verified,
     VerifyError, verify, verify_against,

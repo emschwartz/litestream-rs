@@ -12,13 +12,14 @@ use super::*;
 use crate::conformance::block_on;
 use crate::created_at::{Resolve, ResolvedCreatedAt};
 use crate::fault::Fault;
-use crate::fault::role::{Replica, Staging};
+use crate::fault::role::{Local, Remote, Replica, Staging};
 use crate::layout::{CreatedAt, ListedTime};
 use crate::mem::MemStore;
 use crate::plan::{KeyTarget, PlanOutcome, plan};
 use crate::store::WriteMode;
 use crate::store::{PageLimit, StoreOp, Upload};
 use crate::witness::{Sent, Witnessed};
+use crate::witness_record::log::Scratch;
 
 /// A day-aligned instant (2023-11-15), so every default window starts on it.
 pub(super) const T0: i64 = 1_700_006_400_000;
@@ -105,7 +106,7 @@ pub(super) fn due_state(
 }
 
 /// `run_compaction` for a compaction job.
-pub(super) async fn run_compact<L: Role, R: Role>(
+pub(super) async fn run_compact<L: Local, R: Remote>(
     job: &CompactJob,
     local: &L,
     replica: &R,
@@ -114,14 +115,23 @@ pub(super) async fn run_compact<L: Role, R: Role>(
 }
 
 /// [`run_compact`] writing its output as `guard` says.
-async fn run_compact_as<L: Role, R: Role>(
+async fn run_compact_as<L: Local, R: Remote>(
     job: &CompactJob,
     local: &L,
     replica: &R,
     guard: WriteMode,
 ) -> Outcome {
     let sent = Sent::default();
-    run_compaction(job.inputs(), job.level(), local, replica, &sent, guard).await
+    run_compaction(
+        job.inputs(),
+        job.level(),
+        local,
+        replica,
+        &sent,
+        guard,
+        &mut Scratch::new().witness(),
+    )
+    .await
 }
 
 /// `due` for a replica whose first snapshot is backing off, so the levels are planned as they
@@ -1928,6 +1938,7 @@ fn a_file_this_process_sent_is_compacted_from_staging_with_no_read_of_the_replic
         &Replica(&replica),
         &sent,
         WriteMode::New,
+        &mut Scratch::new().witness(),
     ));
     assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
     assert_eq!(whole(&replica, &job.output_key()), level_one_of_three());
@@ -1951,6 +1962,7 @@ fn a_file_this_process_sent_is_compacted_from_staging_with_no_read_of_the_replic
         &Replica(&fresh),
         &sent_of(&local, &[1, 2]),
         WriteMode::New,
+        &mut Scratch::new().witness(),
     ));
     assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
     assert_ne!(whole(&fresh, &job.output_key()), level_one_of_three());
@@ -1980,6 +1992,7 @@ fn a_staged_copy_that_changed_since_it_was_sent_is_not_compacted_from() {
         &Replica(&replica),
         &sent,
         WriteMode::New,
+        &mut Scratch::new().witness(),
     ));
     assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
     assert_eq!(whole(&replica, &job.output_key()), level_one_of_three());
@@ -2016,6 +2029,7 @@ fn a_replica_object_of_another_size_than_was_sent_is_another_writers() {
         &Replica(&replica),
         &sent,
         WriteMode::New,
+        &mut Scratch::new().witness(),
     ));
     let replaced = |err: &MaintainError| {
         matches!(
@@ -2221,13 +2235,26 @@ fn a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing() {
     let begin = Merging::begin(job.inputs(), job.level(), (&from, &to), &sent);
     let mut merging = block_on(begin).unwrap();
     while merging.job.begun_as().is_none() {
-        merging = block_on(merging.slice((&from, &to), 1, true, WriteMode::New)).unwrap();
+        merging = block_on(merging.slice(
+            (&from, &to),
+            &mut Scratch::new().witness(),
+            1,
+            true,
+            WriteMode::New,
+        ))
+        .unwrap();
     }
     assert_eq!(merging.job.begun_as(), Some(WriteMode::New));
     replica.refuse_create_only();
     let mut out = None;
     for _ in 0..1_000 {
-        match block_on(merging.slice((&from, &to), 1, true, WriteMode::Replace)) {
+        match block_on(merging.slice(
+            (&from, &to),
+            &mut Scratch::new().witness(),
+            1,
+            true,
+            WriteMode::Replace,
+        )) {
             Ok(next) => {
                 assert_ne!(
                     next.job.begun_as(),
@@ -2767,6 +2794,7 @@ fn compact_level_one(
         &Replica(replica),
         &Sent::default(),
         WriteMode::New,
+        &mut Scratch::new().witness(),
     ));
     assert!(matches!(ran, Outcome::Compacted { .. }), "{ran:?}");
     state.record(at(now), &job, &ran);

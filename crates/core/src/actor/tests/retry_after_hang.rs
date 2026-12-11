@@ -8,6 +8,7 @@ const DEADLINE: Duration = Duration::from_secs(60);
 /// One tick on `clock`, which the stores may move on while the tick runs.
 fn tick_on(rig: &mut Rig, actor: &mut Actor, clock: &FakeClock) -> Tick {
     let env = Env {
+        record: &mut rig.record,
         wal: &mut rig.wal,
         db: &mut rig.db,
         ck: &mut rig.ck,

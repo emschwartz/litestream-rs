@@ -45,6 +45,7 @@ use crate::source::CommittedRead;
 use crate::store::Denied;
 use crate::upload::InFlight;
 use crate::witness::{Sent, Witnesses};
+use crate::witness_record::log::RecordLog;
 
 /// Whether the actor was asked to stop, which no rebuild forgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -559,6 +560,9 @@ impl Course {
 /// the replica. A rebuild and a boot replace it whole.
 #[derive(Debug)]
 pub(super) struct Engine {
+    /// The witness record, loaded at boot (`crate::witness_record`): no publish is witnessed
+    /// before it, and a rebuilt engine reads it again from its file.
+    pub(super) record: Option<RecordLog>,
     pub(super) course: Course,
     /// The replica's page size, one per prefix; `None` while the replica and
     /// staging are both empty.
@@ -718,6 +722,7 @@ impl Engine {
             sent: Sent::default(),
             known: Known::default(),
             synced_at: None,
+            record: None,
             sync_due: None,
             syncs_ahead: 0,
             slices_ahead: 0,

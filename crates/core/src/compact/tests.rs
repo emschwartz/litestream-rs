@@ -218,6 +218,7 @@ fn input_fault(err: CompactError) -> (FileKey, InputFault) {
         | CompactError::Dest(_)
         | CompactError::Encode(_)
         | CompactError::SnapshotLevel { .. }
+        | CompactError::Unwitnessed(_)
         | CompactError::Bug(_)
         | CompactError::Inputs(_) => panic!("expected an input fault, got {err:?}"),
     }
@@ -1056,7 +1057,7 @@ fn thirty_two_inputs_of_two_thousand_pages_stay_under_the_stated_bound() {
     let dest = MemStore::new();
     let done = block_on(compact_with(
         &Replica(&source),
-        &dest,
+        &Staging(&dest),
         &inputs(&infos),
         level(9),
         WriteMode::Replace,
@@ -1340,7 +1341,7 @@ fn each_replica_input_is_one_stream_however_many_windows_it_spans() {
     assert!(infos.iter().all(|info| info.size > budget.chunk.get()));
     block_on(compact_with(
         &Replica(&source),
-        &MemStore::new(),
+        &Staging(&MemStore::new()),
         &inputs(&infos),
         level(2),
         WriteMode::Replace,
@@ -1424,7 +1425,7 @@ fn staged_inputs_are_read_in_the_staging_window() {
     let staged_dest = MemStore::new();
     let done = block_on(compact_in(
         &Staging(&source),
-        &staged_dest,
+        &Staging(&staged_dest),
         &inputs(&infos),
         level(1),
         WriteMode::Replace,
@@ -1483,7 +1484,7 @@ fn a_full_staged_merge_holds_the_staging_budget() {
         let dest = MemStore::new();
         let done = block_on(compact_in(
             &Staging(&source),
-            &dest,
+            &Staging(&dest),
             &inputs(&infos),
             level(1),
             WriteMode::Replace,
@@ -1565,7 +1566,7 @@ fn the_output_reaches_the_upload_in_writes_of_the_flush_size() {
     let dest = Spy::default();
     block_on(compact_in(
         &Staging(&source),
-        &dest,
+        &Staging(&dest),
         &inputs(&infos),
         level(1),
         WriteMode::Replace,
@@ -1603,7 +1604,7 @@ fn one_input(source: &MemStore, pages: u32, noise: bool) -> Vec<FileInfo> {
     vec![put(source, 0, &spec)]
 }
 
-fn begun(source: &impl ObjectStore, infos: &[FileInfo], budget: Budget) -> Compacting {
+fn begun(source: &impl ObjectStore, infos: &[FileInfo], budget: Budget) -> Compacting<ToLocal> {
     block_on(Compacting::begin_with(
         &Staging(source),
         &inputs(infos),
@@ -1628,7 +1629,7 @@ fn a_slice_reads_exactly_its_budget_of_input() {
     let mut job = begun(&source, &infos, budget);
     let sliced = block_on(job.slice(
         &Staging(&source),
-        &dest,
+        &Staging(&dest),
         4 * chunk,
         true,
         WriteMode::Replace,
@@ -1653,10 +1654,15 @@ fn a_buffer_that_holds_exactly_a_flush_is_handed_over() {
             flush,
         };
         let mut job = begun(&source, &infos, budget);
-        let trailer =
-            block_on(job.slice(&Staging(&source), &dest, u64::MAX, true, WriteMode::Replace))
-                .unwrap()
-                .unwrap();
+        let trailer = block_on(job.slice(
+            &Staging(&source),
+            &Staging(&dest),
+            u64::MAX,
+            true,
+            WriteMode::Replace,
+        ))
+        .unwrap()
+        .unwrap();
         block_on(job.commit(trailer)).unwrap();
         dest.script().write_lens.clone()
     };
@@ -1678,7 +1684,7 @@ fn a_compaction_part_way_shows_its_header_and_bytes_sent() {
     assert!(opening.contains("header: None"), "{opening}");
     let ended = block_on(job.slice(
         &Staging(&source),
-        &Spy::default(),
+        &Staging(&Spy::default()),
         1,
         true,
         WriteMode::Replace,
@@ -1737,7 +1743,8 @@ fn bytes_a_tick_in<S: Role>(
     ))
     .unwrap();
     loop {
-        let ended = block_on(job.slice(source, &dest, slice, true, WriteMode::Replace)).unwrap();
+        let ended =
+            block_on(job.slice(source, &Staging(&dest), slice, true, WriteMode::Replace)).unwrap();
         let now = spy.script().read_bytes;
         read.push(now - before);
         before = now;
@@ -1838,7 +1845,7 @@ fn a_merge_that_ends_part_way_through_its_opening_leaves_nothing() {
         let mut job = block_on(begin).unwrap();
         for _ in 0..n {
             assert!(
-                block_on(job.slice(&source, &dest, 1, true, WriteMode::Replace))
+                block_on(job.slice(&source, &Staging(&dest), 1, true, WriteMode::Replace))
                     .unwrap()
                     .is_none()
             );
@@ -1851,11 +1858,12 @@ fn a_merge_that_ends_part_way_through_its_opening_leaves_nothing() {
         );
         if let Some(err) = fails {
             spy.script().fail_read = Some((n, err));
-            let ended = block_on(job.slice(&source, &dest, 1, true, WriteMode::Replace));
+            let ended = block_on(job.slice(&source, &Staging(&dest), 1, true, WriteMode::Replace));
             assert!(matches!(ended, Err(CompactError::Source(_))), "{ended:?}");
         } else {
             block_on(spy.delete(&[infos[2].key])).unwrap();
-            let ended = block_on(job.slice(&source, &dest, u64::MAX, true, WriteMode::Replace));
+            let ended =
+                block_on(job.slice(&source, &Staging(&dest), u64::MAX, true, WriteMode::Replace));
             assert!(
                 matches!(ended, Err(CompactError::InputVanished { key }) if key == infos[2].key),
                 "{ended:?}"
@@ -1890,8 +1898,8 @@ fn an_output_not_begun_yet_writes_under_the_mode_it_is_told() {
         .unwrap()
     };
     let mut job = begin();
-    let slice = |job: &mut Compacting, mode| {
-        block_on(job.slice(&Staging(&source), &dest, u64::MAX, true, mode))
+    let slice = |job: &mut Compacting<ToLocal>, mode| {
+        block_on(job.slice(&Staging(&source), &Staging(&dest), u64::MAX, true, mode))
             .unwrap()
             .unwrap()
     };

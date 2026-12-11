@@ -52,6 +52,7 @@ fn a_wal_truncated_during_the_boot_is_not_a_rewound_wal() {
     let mut wal = TruncatedAfterOpen(rig.wal.clone());
     let mut booted = Actor::new(cfg());
     let env = Env {
+        record: &mut crate::MemRecordFile::new(),
         wal: &mut wal,
         db: &mut rig.db,
         ck: &mut rig.ck,
@@ -140,6 +141,7 @@ fn a_wal_restarted_during_the_boot_is_not_a_rewound_wal() {
     };
     let mut booted = Actor::new(cfg());
     let env = Env {
+        record: &mut crate::MemRecordFile::new(),
         wal: &mut wal,
         db: &mut rig.db,
         ck: &mut rig.ck,

@@ -18,6 +18,7 @@
 use super::*;
 use crate::mem::reread::{Rereads, RereadsUpload};
 use crate::store::{Flight, Reread, Rest};
+use crate::witness_record::log::Scratch;
 
 /// What the replica saw of each upload, in the order they began.
 #[derive(Default)]
@@ -314,6 +315,7 @@ fn run(scenario: &Scenario) {
             Some(txid(1)),
             with,
             (&mut in_flight, &mut left),
+            &mut Scratch::new().witness(),
         ));
         let seen = spy.seen();
         // A commit that failed on a second read of the staged file published nothing; any

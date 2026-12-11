@@ -349,6 +349,7 @@ fn the_hole_report_ends_when_a_snapshot_passes_the_hole() {
 fn act_on_short(rig: &mut Rig, actor: &mut Actor, due: Due, now: i64) -> Tick {
     let (staging, remote) = (Staging(&rig.staging), Replica(&rig.remote));
     let mut env = Env {
+        record: &mut rig.record,
         wal: &mut rig.wal,
         db: &mut rig.db,
         ck: &mut rig.ck,

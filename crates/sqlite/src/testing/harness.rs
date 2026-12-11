@@ -449,6 +449,9 @@ pub struct Rig<B: Backend> {
     /// The takeover record a restore left, handed to every new actor as the replica's driver
     /// does.
     takeover: Option<lsr_core::TakeoverRecord>,
+    /// The witness record's file: kept across restarts, cut back to its last sync by a power
+    /// loss.
+    record: lsr_core::MemRecordFile,
 }
 
 impl<B: Backend> Rig<B> {
@@ -487,6 +490,7 @@ impl<B: Backend> Rig<B> {
                 seen: None,
             },
             db,
+            record: lsr_core::MemRecordFile::new(),
             actor: Actor::new(cfg.actor.clone()),
             cfg,
             wal_syncs: vfs.syncs(FileKind::Wal),
@@ -742,6 +746,7 @@ impl<B: Backend> Rig<B> {
             staging: &self.staging,
             remote: &self.remote,
             clock: &self.clock,
+            record: &mut self.record,
             notice: &mut |_| {},
         };
         let tick = block_on(self.actor.tick(env, now));
@@ -1130,6 +1135,7 @@ impl<B: Backend> Rig<B> {
         self.backend = None;
         self.app.discard_all()?;
         self.vfs.restore_power()?;
+        self.record.power_loss(false);
         // Every connection is closed: what the loss left, for SQLite to recover on its own.
         let left = (read_file(&self.db)?, read_file(&self.wal())?);
         self.app.open(APP)?;

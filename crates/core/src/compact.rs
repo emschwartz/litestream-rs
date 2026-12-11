@@ -62,13 +62,15 @@ use lsr_ltx::{
 };
 use thiserror::Error;
 
-use crate::fault::role::{Replica, Role, SMALLEST_WINDOW};
+use crate::fault::role::{Replica, Role, SMALLEST_WINDOW, Staging};
 use crate::fault::{BugSite, Fault};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, Next, ReadFault, check_link};
-use crate::publish::{Handoff, Open, Parts, Writer};
+use crate::publish::{Handoff, NotPublished, Open, Parts, Target, ToLocal, ToReplica, Writer};
 use crate::store::{ObjectStore, ReadLen, ReadStream, Rest, StoreError, Upload, WriteMode};
 use crate::sync::Outbound;
+use crate::witness_record::log::Witness;
+use crate::witness_record::{self, Version};
 
 #[cfg(test)]
 #[expect(
@@ -300,6 +302,10 @@ pub enum CompactError {
         /// The first input.
         first: FileKey,
     },
+    /// No witness of the output could be made durable in the witness record, so nothing was
+    /// sent.
+    #[error("the output's witness was not written: {0:?}")]
+    Unwitnessed(Fault),
     /// A condition the compactor rules out was met: the fault [`BugSite::hit`] made.
     #[error("a compactor invariant failed: {0:?}")]
     Bug(Fault),
@@ -317,6 +323,21 @@ pub struct Compacted {
 }
 
 impl Compacted {
+    const fn of(
+        (header, pages, merge): (Header, u32, &Merge),
+        info: FileInfo,
+        trailer: Trailer,
+    ) -> Self {
+        Self {
+            info,
+            header,
+            trailer,
+            pages,
+            bytes_read: merge.bytes_read,
+            peak_buffered: merge.peak,
+        }
+    }
+
     /// The file the store now holds.
     #[must_use]
     pub const fn info(&self) -> FileInfo {
@@ -601,11 +622,11 @@ impl Opening {
 
     /// Begins the output in `dest` as `mode` says, every input being open. The inputs go to the
     /// answer.
-    async fn write_to<D: ObjectStore>(
+    async fn write_to<T: Target, D: Role<Target = T>>(
         &mut self,
         dest: &D,
         mode: WriteMode,
-    ) -> Result<Writing, CompactError> {
+    ) -> Result<Writing<T>, CompactError> {
         let mut opened = std::mem::take(&mut self.opened).into_iter();
         let merge = Merge {
             budget: self.budget,
@@ -765,6 +786,20 @@ impl Merge {
         }
     }
 
+    /// Each input as the version its read verified to the last byte: its key, the bytes read
+    /// and the file checksum its trailer held.
+    fn versions(&self) -> impl Iterator<Item = Version> + '_ {
+        self.all().filter_map(|input| {
+            let verified = input.verified.as_ref()?;
+            let len = input.reader.read.bytes_read();
+            Some(Version::new(
+                input.key(),
+                len,
+                verified.trailer().file_checksum(),
+            ))
+        })
+    }
+
     /// Checks that every neighbouring pair of tracked inputs chains, once all are verified;
     /// returns the last input's verified summary.
     fn verified_chain(&self) -> Result<Verified, CompactError> {
@@ -812,30 +847,30 @@ fn check_range(input: &Input) -> Result<(), CompactError> {
 /// objects held when it began, whatever the replica took meanwhile. Nothing of it is visible
 /// until [`Self::commit`], and that only after every input verified: a failure, a stop or a
 /// crash starts it again from its first page, and the next start clears the upload's scratch.
-pub(crate) struct Compacting {
-    stage: Stage,
+pub(crate) struct Compacting<T> {
+    stage: Stage<T>,
     pub(crate) handoff: Handoff,
 }
 
-enum Stage {
+enum Stage<T> {
     Opening(Opening),
-    Writing(Box<Writing>),
+    Writing(Box<Writing<T>>),
 }
 
 /// A compaction with every input open and its output begun.
-struct Writing {
+struct Writing<T> {
     merge: Merge,
     header: Header,
     buf: Outbound,
     trailer: Option<Trailer>,
-    upload: Open,
+    upload: Open<T>,
     pages: u32,
     /// The first page the regrow check has not looked at.
     unchecked_from: u32,
     paged: bool,
 }
 
-impl std::fmt::Debug for Compacting {
+impl<T> std::fmt::Debug for Compacting<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let header = match &self.stage {
             Stage::Opening(_) => None,
@@ -848,7 +883,7 @@ impl std::fmt::Debug for Compacting {
     }
 }
 
-impl Compacting {
+impl<T: Target> Compacting<T> {
     /// Holds every input of `inputs`, in `source` as its role, for an output at `level`. Nothing
     /// is read and nothing begun: the slices do both.
     ///
@@ -928,7 +963,7 @@ impl Compacting {
     ///
     /// # Errors
     /// [`CompactError`]; the caller aborts ([`Self::abort`]).
-    pub(crate) async fn slice<S: ObjectStore, D: ObjectStore>(
+    pub(crate) async fn slice<S: ObjectStore, D: Role<Target = T>>(
         &mut self,
         source: &S,
         dest: &D,
@@ -970,30 +1005,6 @@ impl Compacting {
         }
     }
 
-    /// Publishes the output, `trailer` being what [`Self::slice`] answered.
-    ///
-    /// # Errors
-    /// [`CompactError::Dest`]: settled by listing, as for a whole compaction.
-    pub(crate) async fn commit(self, trailer: Trailer) -> Result<Compacted, CompactError> {
-        let Stage::Writing(writing) = self.stage else {
-            return Err(CompactError::Bug(BugSite::Encode.hit()));
-        };
-        let info = writing
-            .upload
-            .commit()
-            .await
-            .map_err(|err| CompactError::Dest(err.into_error()))?
-            .info();
-        Ok(Compacted {
-            info,
-            header: writing.header,
-            trailer,
-            pages: writing.pages,
-            bytes_read: writing.merge.bytes_read,
-            peak_buffered: writing.merge.peak,
-        })
-    }
-
     /// Aborts the upload, so nothing stays as scratch.
     pub(crate) async fn abort(self) {
         match self.stage {
@@ -1003,7 +1014,75 @@ impl Compacting {
     }
 }
 
-impl Writing {
+impl Compacting<ToLocal> {
+    /// Commits the output of a tool's compaction, run outside any engine, `trailer` being
+    /// what [`Self::slice`] answered.
+    ///
+    /// # Errors
+    /// [`CompactError::Dest`].
+    async fn commit(self, trailer: Trailer) -> Result<Compacted, CompactError> {
+        let Stage::Writing(writing) = self.stage else {
+            return Err(CompactError::Bug(BugSite::Encode.hit()));
+        };
+        let Writing {
+            upload,
+            header,
+            pages,
+            merge,
+            ..
+        } = *writing;
+        let published = upload.commit().await;
+        let info = published
+            .map_err(|err| CompactError::Dest(err.into_error()))?
+            .info();
+        Ok(Compacted::of((header, pages, &merge), info, trailer))
+    }
+}
+
+impl Compacting<ToReplica> {
+    /// Publishes the output to the replica once a witness of it is durable, `trailer` being
+    /// what [`Self::slice`] answered. Inputs read from the replica (`from_replica`) were read
+    /// whole and verified, which proves each one the record holds before the output's witness
+    /// is appended; once the store acknowledges the output, every pending level-0 input is
+    /// proven through it.
+    ///
+    /// # Errors
+    /// [`CompactError::Dest`]: settled by listing, as for a whole compaction;
+    /// [`CompactError::Unwitnessed`]: no witness could be made durable, and nothing was sent.
+    pub(crate) async fn publish(
+        self,
+        trailer: Trailer,
+        witness: &mut Witness<'_>,
+        from_replica: bool,
+    ) -> Result<Compacted, CompactError> {
+        let Stage::Writing(writing) = self.stage else {
+            return Err(CompactError::Bug(BugSite::Encode.hit()));
+        };
+        let Writing {
+            upload,
+            header,
+            pages,
+            merge,
+            ..
+        } = *writing;
+        if from_replica {
+            for version in merge.versions() {
+                witness.prove(witness_record::Verified::decoded(version));
+            }
+        }
+        let info = match upload.publish(witness).await {
+            Ok(published) => published.info(),
+            Err(NotPublished::Store(err)) => return Err(CompactError::Dest(err.into_error())),
+            Err(NotPublished::Unwritten(why)) => {
+                return Err(CompactError::Unwitnessed(why.fault()));
+            }
+        };
+        witness.merged(merge.versions());
+        Ok(Compacted::of((header, pages, &merge), info, trailer))
+    }
+}
+
+impl<T: Target> Writing<T> {
     async fn slice<'s, S: ObjectStore>(
         &mut self,
         (source, slots): (&'s S, &mut Slots<'s>),
@@ -1119,7 +1198,14 @@ pub async fn compact<S: ObjectStore, D: ObjectStore>(
     inputs: &CompactionInputs,
     level: Level,
 ) -> Result<Compacted, CompactError> {
-    compact_in(&Replica(source), dest, inputs, level, WriteMode::Replace).await
+    compact_in(
+        &Replica(source),
+        &Staging(dest),
+        inputs,
+        level,
+        WriteMode::Replace,
+    )
+    .await
 }
 
 /// [`compact`] reading its inputs as the staged copies the engine's level-1 compaction
@@ -1135,15 +1221,21 @@ pub async fn compact_staged<S: ObjectStore, D: ObjectStore>(
     inputs: &CompactionInputs,
     level: Level,
 ) -> Result<Compacted, CompactError> {
-    let staged = crate::fault::role::Staging(source);
-    compact_in(&staged, dest, inputs, level, WriteMode::Replace).await
+    compact_in(
+        &Staging(source),
+        &Staging(dest),
+        inputs,
+        level,
+        WriteMode::Replace,
+    )
+    .await
 }
 
 /// [`compact`] reading its inputs from `source` as its role: an input read
 /// that fails is that store's error ([`Role::compact_input`]). The output is
 /// written under `mode`: create-only, a key that is taken fails the commit with
 /// [`StoreError::AlreadyExists`] and what it holds stands.
-pub(crate) async fn compact_in<S: Role, D: ObjectStore>(
+async fn compact_in<S: Role, D: Role<Target = ToLocal>>(
     source: &S,
     dest: &D,
     inputs: &CompactionInputs,
@@ -1154,7 +1246,7 @@ pub(crate) async fn compact_in<S: Role, D: ObjectStore>(
     compact_with(source, dest, inputs, level, mode, budget).await
 }
 
-async fn compact_with<S: Role, D: ObjectStore>(
+async fn compact_with<S: Role, D: Role<Target = ToLocal>>(
     source: &S,
     dest: &D,
     inputs: &CompactionInputs,
@@ -1198,7 +1290,7 @@ fn read_fault(err: StoreError, store_fault: fn(StoreError) -> CompactError) -> C
 
 /// An abort that fails leaves scratch the store cleans up; the error that made
 /// us abort is the one worth reporting.
-async fn abort_quietly<U: Upload>(upload: Writer<U>) {
+async fn abort_quietly<U: Upload, T: Target>(upload: Writer<U, T>) {
     match upload.abort().await {
         Ok(()) | Err(_) => {}
     }

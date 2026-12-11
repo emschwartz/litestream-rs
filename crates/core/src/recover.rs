@@ -46,7 +46,7 @@ use lsr_wal::{
     WalError, WalHeader, WalOffset, WalReader,
 };
 
-use crate::fault::role::{Role, Staging};
+use crate::fault::role::{Local, Remote, Staging};
 use crate::fault::{Fault, SnapshotCause, StopCause};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::ltx_read::{LtxRead, ReadFault};
@@ -182,7 +182,7 @@ impl NewestStagedFile {
 
     /// [`Self::load`] with each store as its role. A file the boot's pass already read
     /// (`scanned`, `crate::witness::scan`) is judged from that read and not read again.
-    pub(crate) async fn load_in<L: Role, R: Read + Seek>(
+    pub(crate) async fn load_in<L: Local, R: Read + Seek>(
         staging: &L,
         wal: Option<BootWal<'_, R>>,
         scanned: &Scanned,
@@ -452,7 +452,7 @@ enum Below {
 /// with its header taken from the same verified read. A file that does not read whole and
 /// verified is [`Below::Unverified`], never skipped: one bad read must not pass for a range that
 /// matches.
-async fn rewritten_below<L: Role, R: Read + Seek>(
+async fn rewritten_below<L: Local, R: Read + Seek>(
     staging: &L,
     wal: &mut BootWal<'_, R>,
     newest: Txid,
@@ -739,13 +739,13 @@ fn match_last_page<R: Read + Seek>(
     }
 }
 
-pub(crate) async fn newest_level_zero<L: Role>(staging: &L) -> Result<Option<FileInfo>, Fault> {
+pub(crate) async fn newest_level_zero<L: Local>(staging: &L) -> Result<Option<FileInfo>, Fault> {
     newest_listed(staging, L::fault, Fault::from_staging_listing).await
 }
 
 /// The replica's newest level-0 file as listed, whatever its bytes: a tail a
 /// listing judged torn is still on the replica.
-pub(crate) async fn newest_replica_level_zero<R: Role>(
+pub(crate) async fn newest_replica_level_zero<R: Remote>(
     remote: &R,
 ) -> Result<Option<FileInfo>, Fault> {
     newest_listed(remote, R::fault, |_stalled| Fault::RemoteCorrupt).await

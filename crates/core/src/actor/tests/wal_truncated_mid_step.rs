@@ -57,6 +57,7 @@ fn a_wal_truncated_during_a_step_is_not_a_rewound_wal() {
         shrunk: false,
     };
     let env = Env {
+        record: &mut crate::MemRecordFile::new(),
         wal: &mut wal,
         db: &mut rig.db,
         ck: &mut rig.ck,
@@ -145,6 +146,7 @@ fn a_wal_shrinking_between_the_length_and_the_frames_is_retried() {
         cut: synced_end.saturating_sub(1),
     };
     let env = Env {
+        record: &mut crate::MemRecordFile::new(),
         wal: &mut wal,
         db: &mut rig.db,
         ck: &mut rig.ck,

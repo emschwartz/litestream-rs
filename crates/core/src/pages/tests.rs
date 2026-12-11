@@ -2,14 +2,14 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::fault::Fault;
-use crate::fault::role::{Replica, Role, Staging};
+use crate::fault::role::{Local, Replica, Staging};
 use crate::layout::Level;
 use crate::store::{ObjectStore, ReadLen};
 
 /// What a boot's pass seeds from the staged files of `staging` from `from` on, truncated to
 /// `commit`: each file decoded here and handed to [`Seeding`] oldest first, as
 /// `crate::witness::scan` hands over the files it read.
-async fn seeded<L: Role>(
+async fn seeded<L: Local>(
     staging: &L,
     from: Option<Txid>,
     commit: NonZeroU32,

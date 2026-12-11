@@ -77,6 +77,7 @@ const fn blames_replica(fault: &Fault) -> bool {
         | Fault::CreateOnlyUnsupported => true,
         Fault::StagedLost
         | Fault::LocalDiskFull
+        | Fault::WitnessRecordFull
         | Fault::LocalIo
         | Fault::LocalFsyncFailed
         | Fault::WalSyncFailed

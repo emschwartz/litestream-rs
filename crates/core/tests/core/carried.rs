@@ -231,6 +231,7 @@ struct Rig {
     remote: Disk,
     clock: FakeClock,
     actor: Actor,
+    record: lsr_core::MemRecordFile,
 }
 
 impl Rig {
@@ -269,6 +270,7 @@ impl Rig {
         };
         let reads = Arc::new(AtomicU64::new(0));
         Self {
+            record: lsr_core::MemRecordFile::new(),
             ck: FakeCheckpointer::new(wal.clone()),
             wal,
             db: Counted {
@@ -285,6 +287,7 @@ impl Rig {
 
     fn tick(&mut self, now: i64) -> Tick {
         let env = Env {
+            record: &mut self.record,
             wal: &mut self.wal,
             db: &mut self.db,
             ck: &mut self.ck,

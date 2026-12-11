@@ -585,6 +585,8 @@ struct Rig {
     wal: FakeWal,
     db: FakeDb,
     ck: FakeCheckpointer,
+    /// The witness record's file, kept across the engine's restarts as the meta directory is.
+    record: crate::MemRecordFile,
     staging: Counting,
     remote: Counting,
     /// The takeover record a driver would keep in the meta directory: what an
@@ -626,6 +628,7 @@ impl Rig {
             wal,
             db,
             ck,
+            record: crate::MemRecordFile::new(),
             staging: Counting::default(),
             remote: Counting::default(),
             takeover: None,
@@ -648,6 +651,7 @@ impl Rig {
         let replaced = &mut self.replaced;
         let uncompared = &mut self.uncompared;
         let env = Env {
+            record: &mut self.record,
             wal: &mut self.wal,
             db: &mut self.db,
             ck: &mut self.ck,
@@ -3156,6 +3160,7 @@ fn an_env_prints_its_parts() {
     let mut rig = Rig::new();
     let clock = FakeClock::new(ts(T0));
     let env = Env {
+        record: &mut rig.record,
         wal: &mut rig.wal,
         db: &mut rig.db,
         ck: &mut rig.ck,

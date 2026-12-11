@@ -34,7 +34,7 @@ use lsr_wal::{
 };
 use std::io::{Read, Seek};
 
-use crate::fault::role::{Role, Staging};
+use crate::fault::role::{Local, Staging};
 use crate::fault::{BugSite, Clamped, Fault, SnapshotCause};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::pages::{PageChecksumTable, snapshot_clears};
@@ -596,7 +596,7 @@ trait FileSink {
     fn write(&mut self, chunk: &[u8]) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
-impl<U: Upload> FileSink for Writer<U> {
+impl<U: Upload, T> FileSink for Writer<U, T> {
     fn write(&mut self, chunk: &[u8]) -> impl Future<Output = Result<(), StoreError>> + Send {
         Writer::write(self, chunk)
     }
@@ -810,7 +810,7 @@ impl Filling {
 /// and the replica read the same error differently ([`Role`]). The
 /// [`Witnessed`] token is minted from the bytes written and the encoder's own
 /// trailer: this process made the file.
-pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Role>(
+pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Local>(
     store: &L,
     key: &FileKey,
     header: Header,
@@ -919,7 +919,7 @@ pub async fn sync_step<R: Read + Seek, P: PageSource, L: ObjectStore>(
     clippy::too_many_arguments,
     reason = "the plan fixes this signature; each argument is a distinct source of the step"
 )]
-async fn run<R: Read + Seek, P: PageSource, L: Role>(
+async fn run<R: Read + Seek, P: PageSource, L: Local>(
     step: &Step,
     wal: &mut WalReader<R>,
     committed: CommittedRead,
@@ -1009,7 +1009,7 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
 /// from the database file), at `held`'s WAL end and covering no WAL bytes. Its page and
 /// commit size are the database's already, so it changes nothing, and a boot that checks it
 /// against the WAL finds its one page as the frame before its end, as for any file.
-async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
+async fn stage_cap<R: Read + Seek, P: PageSource, L: Local>(
     start: &Start,
     held: Position,
     cursor: FrameCursor,
@@ -1083,7 +1083,7 @@ fn forget(pages: &mut PageChecksumTable, step: &Step, page_size: PageSize) {
     clippy::too_many_arguments,
     reason = "stage's arguments, and the position the file continues"
 )]
-async fn stage_recorded<R: Read + Seek, P: PageSource, L: Role>(
+async fn stage_recorded<R: Read + Seek, P: PageSource, L: Local>(
     staging: &L,
     key: &FileKey,
     header: Header,

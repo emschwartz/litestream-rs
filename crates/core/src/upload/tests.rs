@@ -18,6 +18,7 @@ use crate::layout::CreatedAt;
 use crate::mem::{MemStore, MemUpload};
 use crate::store::Upload;
 use crate::store::{CorruptCause, Listing, StoreError, StoreOp};
+use crate::witness_record::log::Scratch;
 
 // The whole-tick loop the actor runs (`Actor::upload_unit`), as these tests
 // drive it: the uploader itself only steps.
@@ -1888,6 +1889,7 @@ fn a_tail_that_fails_two_reads_beside_a_vouched_id_is_not_written_over() {
             Some(txid(2)),
             (vouched, Some(Txid::MAX)),
             OtherWriter::Stop,
+            None,
         ))
         .unwrap()
         .0
@@ -1970,6 +1972,7 @@ fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
         Some(txid(2)),
         (&witnesses, WriteMode::New, OtherWriter::Stop),
         (&mut InFlight::default(), &mut budget),
+        &mut Scratch::new().witness(),
     ));
     let uploaded = step
         .expect("the engine's own landed put read as another writer's")
@@ -2000,6 +2003,7 @@ fn a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id() {
         Some(txid(2)),
         (&witnesses, WriteMode::New, OtherWriter::Stop),
         (&mut InFlight::default(), &mut budget),
+        &mut Scratch::new().witness(),
     ));
     let uploaded = step.expect("the relist ended").expect("the step ended");
     assert_eq!(uploaded.did, Did::Diverged { confirmed: txid(2) });
@@ -2047,6 +2051,7 @@ fn a_foreign_file_at_a_staged_bridge_second_id_is_another_writer() {
             Some(txid(3)),
             (Some(txid(3)), Some(Txid::MAX)),
             other_writer,
+            None,
         ))
         .map(|(listed, _, _)| listed.state)
         .map_err(|failed| failed.fault)
@@ -2099,6 +2104,7 @@ fn a_staged_bridge_whose_header_does_not_read_is_not_compared() {
         Some(txid(3)),
         (Some(txid(3)), Some(Txid::MAX)),
         OtherWriter::Stop,
+        None,
     ))
     .map(|(listed, _, _)| listed.state)
     .map_err(|failed| failed.fault);
@@ -2177,10 +2183,89 @@ fn a_torn_staged_copy_at_the_own_bound_does_not_stop_the_listing() {
             Some(txid(3)),
             (None, Some(txid(own))),
             OtherWriter::Stop,
+            None,
         ))
         .map(|(listed, _, _)| listed.state)
         .map_err(|failed| failed.fault)
     };
     assert_eq!(listed(3), Ok(UploadState::At(Some(txid(3)))));
     assert_eq!(listed(2), Err(Fault::RemoteAheadOfLocal));
+}
+
+/// The version of the object `bytes` at `at`, as the witness record names it.
+fn version_of(at: FileKey, bytes: &[u8]) -> crate::witness_record::Version {
+    let tail: [u8; 8] = bytes[bytes.len().checked_sub(8).unwrap()..]
+        .try_into()
+        .unwrap();
+    let checksum = lsr_ltx::FileChecksum::from_raw(u64::from_be_bytes(tail)).unwrap();
+    crate::witness_record::Version::new(at, u64::try_from(bytes.len()).unwrap(), checksum)
+}
+
+/// The key of a level-1 output holding transaction `n`.
+fn output(n: u64) -> FileKey {
+    FileKey::new(Level::ONE, TxidRange::single(txid(n)))
+}
+
+/// An output put whose answer was lost, witnessed in `scratch` at the engine's time zero.
+fn lost_answer(scratch: &mut crate::witness_record::log::Scratch, at: FileKey, bytes: &[u8]) {
+    let mut witness = scratch.witness();
+    let durable = witness.durable(version_of(at, bytes)).unwrap();
+    witness.unanswered(durable);
+}
+
+/// A listing that shows the key of a put whose answer was lost reads it whole: the engine's
+/// own bytes prove it, and nothing is left to settle.
+#[test]
+fn a_listed_put_with_no_answer_is_proven_by_a_whole_read() {
+    let remote = MemStore::new();
+    let bytes = encode(1);
+    put_bytes(&remote, output(1), &bytes);
+    let mut scratch = crate::witness_record::log::Scratch::new();
+    lost_answer(&mut scratch, output(1), &bytes);
+    let inventory = block_on(Inventory::load(&remote)).unwrap();
+    let mut witness = scratch.witness();
+    block_on(settle_listed(&Replica(&remote), &inventory, &mut witness)).unwrap();
+    assert!(witness.unsettled_keys().is_empty());
+}
+
+/// Other bytes under the key of an output put whose answer was lost prove nothing: the witness waits
+/// until the age bound passed, then clears, since the key holds another object and a put that
+/// old is no longer in flight. The listing itself goes on as before.
+#[test]
+fn a_listed_put_with_no_answer_holding_other_bytes_waits_out_the_age_bound() {
+    let remote = MemStore::new();
+    put_bytes(&remote, output(1), &encode_pages(1, 9));
+    let mut scratch = crate::witness_record::log::Scratch::new();
+    lost_answer(&mut scratch, output(1), &encode(1));
+    let inventory = block_on(Inventory::load(&remote)).unwrap();
+    let mut witness = scratch.witness();
+    block_on(settle_listed(&Replica(&remote), &inventory, &mut witness)).unwrap();
+    assert_eq!(witness.unsettled_keys(), vec![output(1)]);
+    let due = Timestamp::from_unix_millis(0).saturating_add(crate::witness_record::log::AGE_BOUND);
+    let mut witness = scratch.witness_at(due);
+    block_on(settle_listed(&Replica(&remote), &inventory, &mut witness)).unwrap();
+    assert!(witness.unsettled_keys().is_empty());
+}
+
+/// An output key the listing does not show clears its witness only once the age bound passed since the
+/// put went unanswered; before that the witness waits, and no read is made.
+#[test]
+fn an_unlisted_put_with_no_answer_clears_only_after_the_age_bound() {
+    let remote = MemStore::new();
+    let mut scratch = crate::witness_record::log::Scratch::new();
+    lost_answer(&mut scratch, output(1), &encode(1));
+    let inventory = block_on(Inventory::load(&remote)).unwrap();
+    let bound = crate::witness_record::log::AGE_BOUND;
+    let early = Timestamp::from_unix_millis(0).saturating_add(
+        bound
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap(),
+    );
+    let mut witness = scratch.witness_at(early);
+    block_on(settle_listed(&Replica(&remote), &inventory, &mut witness)).unwrap();
+    assert_eq!(witness.unsettled_keys(), vec![output(1)]);
+    let due = Timestamp::from_unix_millis(0).saturating_add(bound);
+    let mut witness = scratch.witness_at(due);
+    block_on(settle_listed(&Replica(&remote), &inventory, &mut witness)).unwrap();
+    assert!(witness.unsettled_keys().is_empty());
 }

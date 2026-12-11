@@ -134,7 +134,7 @@ use crate::counts::{Counted, WorkCounts};
 use crate::created_at::{ResolvedCreatedAt, resolve_knowing};
 use crate::env::Clock;
 use crate::failstop::MaxUnreplicatedAge;
-use crate::fault::role::{Replica, Role, Staging};
+use crate::fault::role::{Local, Remote, Replica, Staging};
 use crate::fault::{
     Action, Backoff, Clamped, DegradedCause, Fault, Next, OtherWriter, Policy, Responses,
     STALLED_AFTER, SnapshotCause, SnapshotCounts, Stall, StopCause, backoff_wait, policy,
@@ -169,6 +169,7 @@ use crate::upload::{
 };
 use crate::verify::LivePages;
 use crate::witness::{Bad, Base, Scan, Witnessed, scan, still_holds};
+use crate::witness_record::log::{RecordFile, Witness};
 
 /// What one tick may touch, lent for that tick only.
 pub struct Env<'a, W, P, C, L, R> {
@@ -195,6 +196,9 @@ pub struct Env<'a, W, P, C, L, R> {
     /// start while the tick runs ([`Event::CheckingIdentity`]); the tick goes on whatever it
     /// does. A notice changes nothing the engine decides or reads.
     pub notice: &'a mut dyn FnMut(&Event),
+    /// The witness record's file in the meta directory: a version is written there, synced,
+    /// before any put of it is sent to the replica (`crate::witness_record`).
+    pub record: &'a mut dyn RecordFile,
 }
 
 impl<
@@ -978,6 +982,7 @@ impl Actor {
             remote: &remote,
             clock: env.clock,
             notice: &mut *env.notice,
+            record: &mut *env.record,
         };
         // Boxed: the tick's state machine is the largest future the replicator thread polls,
         // and on the heap it is not part of every poll frame below `block_on`, which in a
@@ -1052,8 +1057,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     {
         self.expire(now);
         self.probe_at_bound(now);
@@ -1590,7 +1595,7 @@ impl Actor {
     }
 
     /// Sync, then the checkpoint that sync's proof allows.
-    async fn wal_unit<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    async fn wal_unit<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
@@ -1737,7 +1742,7 @@ impl Actor {
             .sync_step(fault, took, from.as_ref(), to.as_ref());
     }
 
-    async fn step<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    async fn step<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
@@ -1824,7 +1829,7 @@ impl Actor {
     /// the staging disk has less free space than the copy can take. It only reports; the copy
     /// runs either way, as Go's does, and a disk that cannot say, or a database that cannot be
     /// sized yet (the step meets that itself), reports nothing.
-    fn check_staging_space<W, P: PageSource, C, L: Role, R>(
+    fn check_staging_space<W, P: PageSource, C, L: Local, R>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         size: PageSize,
@@ -1901,7 +1906,7 @@ impl Actor {
         clippy::type_complexity,
         reason = "a private step's two exits: the opened WAL, or the verdict that ends it"
     )]
-    fn open_wal<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    fn open_wal<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
     ) -> Result<Result<(WalReader<W::Wal>, CommittedRead, Option<WalFileLen>), Stepped>, Fault>
@@ -2054,7 +2059,7 @@ impl Actor {
 
     /// Staged files to the replica, up to the per-tick limits: so many files, and so many
     /// bytes of them. A file the bytes run out in is left in flight, and the tick says so.
-    async fn upload_unit<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    async fn upload_unit<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
@@ -2099,6 +2104,7 @@ impl Actor {
                 bound,
                 with,
                 (&mut self.engine.in_flight, &mut budget),
+                &mut Witness::new(&mut self.engine.record, &mut *env.record, now),
             )
             .await;
             match uploaded {
@@ -2199,7 +2205,7 @@ impl Actor {
     /// An upload step that failed: a staged file read wrong twice is dropped, a store that
     /// cannot make create-only writes switches the uploads to replacing ones, and the fault is
     /// routed.
-    async fn upload_failed<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    async fn upload_failed<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         failed: UploadFailed,
@@ -2241,7 +2247,7 @@ impl Actor {
     /// nothing about writers, and the divergence goes as before
     /// ([`Self::lose_staged`]). A boot's divergence is recovery's: it cannot
     /// tell an earlier run's upload from another writer's.
-    async fn diverged<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    async fn diverged<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         state: UploadState,
@@ -2287,7 +2293,7 @@ impl Actor {
     /// before `from` (the upload task only uploads the confirmed transaction
     /// plus one), so the chain has no hole, and when it holds `from` itself
     /// (a divergence confirms it) the snapshot goes above it.
-    async fn lose_staged<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    async fn lose_staged<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         from: Txid,

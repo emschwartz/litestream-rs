@@ -49,7 +49,7 @@ use lsr_ltx::{
 };
 use lsr_wal::{Salts, WalOffset};
 
-use crate::fault::role::Role;
+use crate::fault::role::{Local, Role};
 use crate::fault::{BugSite, Fault};
 use crate::layout::{FileKey, Level};
 use crate::pages::Seeding;
@@ -407,7 +407,7 @@ pub(crate) enum Base<'a, S> {
 ///
 /// # Errors
 /// A store read or a WAL read that failed; that says nothing about the bytes.
-pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
+pub(crate) async fn scan<L: Local, S: Role, R: Read + Seek>(
     staging: &L,
     base: Base<'_, S>,
     mut wal: Option<BootWal<'_, R>>,
@@ -507,7 +507,7 @@ async fn replica_tip<S: Role>(remote: &S, tip: Txid) -> Result<Option<Decoded>, 
 
 /// Reads the staged file `key` whole, once: verified, with its pages and what it is as a
 /// position against `wal`. `None` when it does not verify and name exactly `key`.
-async fn read_staged<L: Role, R: Read + Seek>(
+async fn read_staged<L: Local, R: Read + Seek>(
     staging: &L,
     key: FileKey,
     wal: Option<BootWal<'_, R>>,
@@ -537,7 +537,7 @@ async fn read_staged<L: Role, R: Read + Seek>(
 /// accepts: its header and that view, `None` for the view when it names no origin or one
 /// `follows` refuses. `None` when the file does not verify and name exactly `key`. Every
 /// verdict rests on bytes this one read verified (`crate::recover::rewritten_below`).
-pub(crate) async fn read_judged<L: Role, R: Read + Seek>(
+pub(crate) async fn read_judged<L: Local, R: Read + Seek>(
     staging: &L,
     key: FileKey,
     wal: Option<BootWal<'_, R>>,
@@ -547,7 +547,7 @@ pub(crate) async fn read_judged<L: Role, R: Read + Seek>(
     Ok(judged.map(|(file, view)| (file.header, view)))
 }
 
-async fn judge_read<L: Role, R: Read + Seek>(
+async fn judge_read<L: Local, R: Read + Seek>(
     staging: &L,
     key: FileKey,
     mut wal: Option<BootWal<'_, R>>,
@@ -613,7 +613,7 @@ fn link_of(header: &Header) -> Option<Link> {
 ///
 /// # Errors
 /// The staging store's fault when a read fails.
-pub(crate) async fn still_holds<L: Role>(staging: &L, token: &Witnessed) -> Result<bool, Fault> {
+pub(crate) async fn still_holds<L: Local>(staging: &L, token: &Witnessed) -> Result<bool, Fault> {
     let decoded = walk(staging, token.key(), L::fault, |_| Ok(())).await?;
     Ok(decoded.is_some_and(|file| token.matches(file.bytes, file.checksum)))
 }

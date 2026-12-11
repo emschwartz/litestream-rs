@@ -252,3 +252,19 @@ fn an_output_left_in_its_slot_by_a_crash_is_outstanding_after_the_load() {
     again.durable(&mut file, version(1, 2, 10)).unwrap();
     again.prove(Verified::decoded(version(1, 1, 9))).unwrap();
 }
+
+/// A record file deleted under a running engine (its meta directory gone) is created again by
+/// the next write, holding the record in memory, which the next boot loads.
+#[test]
+fn a_record_file_deleted_under_the_engine_is_created_again_by_the_next_write() {
+    let mut file = MemRecordFile::new();
+    let (mut log, _) = open(&mut file);
+    log.durable(&mut file, version(0, 1, 1)).unwrap();
+    file.lose();
+    log.durable(&mut file, version(0, 2, 2)).unwrap();
+    assert_eq!(log.syncs(), file.syncs());
+    let (mut again, opened) = open(&mut file);
+    assert_eq!(opened, Opened::Loaded);
+    again.prove(Verified::decoded(version(0, 1, 1))).unwrap();
+    again.prove(Verified::decoded(version(0, 2, 2))).unwrap();
+}

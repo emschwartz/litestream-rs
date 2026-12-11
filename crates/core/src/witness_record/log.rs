@@ -27,13 +27,14 @@
 //! frees it again, and nothing is published unwitnessed.
 
 use std::io;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use lsr_ltx::Timestamp;
 
 use super::image::{self, Capacity, ImageError};
 use super::{Durable, Full, Own, Record, Unproven, Verified, Version};
-use crate::fault::Fault;
+use crate::fault::{BugSite, Fault};
 use crate::layout::Level;
 
 /// The record's file in the meta directory, outside staging. Implemented over the host's
@@ -246,8 +247,19 @@ impl RecordLog {
         self.synced = false;
         let wrote = file.write_at(offset, &bytes);
         self.syncs = self.syncs.saturating_add(1);
-        wrote.map_err(RecordIoError::fault)?;
-        (self.seq, self.newest, self.synced) = (seq, target, true);
+        let written = match wrote {
+            // The file is gone (its meta directory was deleted under the engine): it is created
+            // again, holding this record, as a first boot creates it.
+            Err(RecordIoError::Write(io::ErrorKind::NotFound)) => {
+                let mut whole = bytes;
+                whole.resize(self.half.saturating_mul(2), 0);
+                self.syncs = self.syncs.saturating_add(1);
+                file.create(&whole).map(|()| Half::First)
+            }
+            other => other.map(|()| target),
+        };
+        let newest = written.map_err(RecordIoError::fault)?;
+        (self.seq, self.newest, self.synced) = (seq, newest, true);
         Ok(())
     }
 
@@ -292,6 +304,7 @@ impl RecordLog {
     }
 
     /// The abort of `version`'s multipart upload was answered; the next write carries it.
+    #[cfg(test)]
     pub(crate) fn aborted(&mut self, version: Version) {
         self.record.aborted(version);
     }
@@ -338,13 +351,190 @@ impl RecordLog {
     }
 
     /// Whether a level-0 version not yet held would find no slot.
+    #[cfg(test)]
     pub(crate) fn full(&self) -> bool {
-        self.record.level_zero_full()
+        self.record.pending.len().saturating_add(1) >= self.record.slots.get()
     }
 
     /// Syncs of the record file since it was opened, its create included.
+    #[cfg(test)]
     pub(crate) const fn syncs(&self) -> u64 {
         self.syncs
+    }
+}
+
+impl Unwritten {
+    /// The fault a publish that could not write its witness reports: a full record waits, as a
+    /// retried fault, until a proof frees a slot.
+    pub(crate) const fn fault(self) -> Fault {
+        match self {
+            Self::Full => Fault::WitnessRecordFull,
+            Self::Fault(fault) => fault,
+        }
+    }
+}
+
+/// Level-0 versions the record holds at once, the merge output's slot among them: puts whose
+/// answer was lost wait here until a proof frees them, so this many may be in doubt at once.
+pub(crate) const SLOTS: NonZeroUsize = match NonZeroUsize::new(64) {
+    Some(slots) => slots,
+    None => NonZeroUsize::MIN,
+};
+
+/// Outputs whose put got no settling answer that the record keeps witnesses for at once. A put
+/// leaves the set when a listing settles its key, so this many may be unsettled at once before a
+/// new output waits.
+pub(crate) const UNSETTLED: NonZeroUsize = match NonZeroUsize::new(8) {
+    Some(unsettled) => unsettled,
+    None => NonZeroUsize::MIN,
+};
+
+/// How long after the record hears a put go unanswered a listing that finds its key absent may
+/// clear its witness. Far past the store's own deadline for any request, so a put still in
+/// flight when it passes is one the store is no longer working on.
+pub(crate) const AGE_BOUND: Duration = Duration::from_secs(15 * 60);
+
+/// An empty record kept in memory, for a test that publishes outside an engine.
+#[cfg(test)]
+pub(crate) struct Scratch {
+    log: Option<RecordLog>,
+    file: crate::MemRecordFile,
+}
+
+#[cfg(test)]
+impl Scratch {
+    /// An empty record, as a first boot makes.
+    pub(crate) fn new() -> Self {
+        let mut file = crate::MemRecordFile::new();
+        let capacity = crate::Maintenance::go_default().witness_capacity();
+        let now = Timestamp::from_unix_millis(0);
+        let log = RecordLog::open(&mut file, capacity, now)
+            .ok()
+            .map(|(log, _)| log);
+        Self { log, file }
+    }
+
+    /// The record and its file, for one publish or more.
+    pub(crate) fn witness(&mut self) -> Witness<'_> {
+        self.witness_at(Timestamp::from_unix_millis(0))
+    }
+
+    /// The record and its file at `now` on the engine's clock.
+    pub(crate) fn witness_at(&mut self, now: Timestamp) -> Witness<'_> {
+        Witness::new(&mut self.log, &mut self.file, now)
+    }
+}
+
+/// The engine's record and its file, borrowed together for the publishes of one tick. The record
+/// is loaded at boot; before that there is none, and no publish can be witnessed.
+pub(crate) struct Witness<'a> {
+    log: &'a mut Option<RecordLog>,
+    file: &'a mut dyn RecordFile,
+    /// The tick's time on the engine's clock: when a put heard no settling answer.
+    now: Timestamp,
+}
+
+impl<'a> Witness<'a> {
+    /// The record `log` kept in `file`, at `now`.
+    pub(crate) fn new(
+        log: &'a mut Option<RecordLog>,
+        file: &'a mut dyn RecordFile,
+        now: Timestamp,
+    ) -> Self {
+        Self { log, file, now }
+    }
+
+    fn log(&mut self) -> Result<&mut RecordLog, Fault> {
+        self.log
+            .as_mut()
+            .ok_or_else(|| BugSite::WitnessRecordUnloaded.hit())
+    }
+
+    /// As [`RecordLog::durable`].
+    ///
+    /// # Errors
+    /// As [`RecordLog::durable`]; a bug when no record was loaded.
+    pub(crate) fn durable(&mut self, version: Version) -> Result<Durable, Unwritten> {
+        let file = &mut *self.file;
+        let log = self.log.as_mut();
+        let log = log.ok_or_else(|| Unwritten::Fault(BugSite::WitnessRecordUnloaded.hit()))?;
+        log.durable(file, version)
+    }
+
+    /// As [`RecordLog::acknowledged`].
+    ///
+    /// # Errors
+    /// The record file's fault writing an answered output, or a bug when no record was loaded.
+    pub(crate) fn acknowledged(&mut self, durable: Durable) -> Result<(), Fault> {
+        let file = &mut *self.file;
+        let log = self.log.as_mut();
+        let log = log.ok_or_else(|| BugSite::WitnessRecordUnloaded.hit())?;
+        log.acknowledged(file, durable).1
+    }
+
+    /// As [`RecordLog::not_landed`].
+    ///
+    /// # Errors
+    /// The record file's fault, or a bug when no record was loaded.
+    pub(crate) fn not_landed(&mut self, durable: Durable) -> Result<(), Fault> {
+        let file = &mut *self.file;
+        let log = self.log.as_mut();
+        let log = log.ok_or_else(|| BugSite::WitnessRecordUnloaded.hit())?;
+        log.not_landed(file, durable)
+    }
+
+    /// As [`RecordLog::unanswered`], heard now.
+    pub(crate) fn unanswered(&mut self, durable: Durable) {
+        let now = self.now;
+        if let Ok(log) = self.log() {
+            log.unanswered(durable, now);
+        }
+    }
+
+    /// As [`RecordLog::unsettled_keys`]: none before a record is loaded.
+    pub(crate) fn unsettled_keys(&self) -> Vec<crate::layout::FileKey> {
+        self.log
+            .as_ref()
+            .map_or_else(Vec::new, RecordLog::unsettled_keys)
+    }
+
+    /// As [`RecordLog::absent`], for a listing made now, with the engine's age bound.
+    pub(crate) fn absent(&mut self, key: crate::layout::FileKey) {
+        let now = self.now;
+        if let Ok(log) = self.log() {
+            log.absent(key, now, AGE_BOUND);
+        }
+    }
+
+    /// As [`RecordLog::read_back`], for a listing made now, with the engine's age bound: whether
+    /// the record proved `seen` its own.
+    pub(crate) fn read_back(&mut self, seen: Verified) -> bool {
+        let now = self.now;
+        self.log()
+            .is_ok_and(|log| log.read_back(seen, now, AGE_BOUND).is_ok())
+    }
+
+    /// As [`RecordLog::prove`], for a read whose answer the caller does not act on yet.
+    pub(crate) fn prove(&mut self, seen: Verified) {
+        if let Ok(log) = self.log() {
+            // An object no witness names is not this engine's, and proves nothing.
+            let _judged = log.prove(seen);
+        }
+    }
+
+    /// As [`RecordLog::merged`].
+    pub(crate) fn merged(&mut self, inputs: impl IntoIterator<Item = Version>) {
+        if let Ok(log) = self.log() {
+            log.merged(inputs);
+        }
+    }
+}
+
+impl std::fmt::Debug for Witness<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Witness")
+            .field("log", &self.log)
+            .finish_non_exhaustive()
     }
 }
 

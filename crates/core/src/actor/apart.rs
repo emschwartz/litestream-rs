@@ -6,7 +6,7 @@ use lsr_ltx::{Timestamp, Txid, TxidRange};
 
 use crate::compact::CompactError;
 use crate::fault::Fault;
-use crate::fault::role::Role;
+use crate::fault::role::{Local, Role};
 use crate::layout::{CreatedAt, FileInfo, FileKey, Level};
 use crate::publish::{Unpublished, Writer, remove_staged};
 use crate::store::{
@@ -160,7 +160,9 @@ impl<L: ObjectStore> ObjectStore for Apart<'_, L> {
     }
 }
 
-impl<L: Role> Role for Apart<'_, L> {
+impl<L: Local> Role for Apart<'_, L> {
+    type Target = L::Target;
+
     fn fault(err: &StoreError) -> Fault {
         L::fault(err)
     }
@@ -175,7 +177,7 @@ impl<L: Role> Role for Apart<'_, L> {
 
 /// Moves every file in the course's slot up to level 0, oldest first. `unsent` is the upload
 /// task's word that it is sending none of them.
-pub(super) async fn raise_course<L: Role>(staging: &L, unsent: &Unsent<'_>) -> Result<(), Fault> {
+pub(super) async fn raise_course<L: Local>(staging: &L, unsent: &Unsent<'_>) -> Result<(), Fault> {
     let course = Apart::over(staging, None);
     let mut pages = StagedPages::from(None);
     while let Some(page) = pages.next(&course).await? {
@@ -190,7 +192,7 @@ pub(super) async fn raise_course<L: Role>(staging: &L, unsent: &Unsent<'_>) -> R
 /// on a second read of both, and only then deleted from the slot. A crash anywhere leaves a
 /// state this runs over again, and a copy that differs is deleted, so one read that lied
 /// costs a boot attempt and no file.
-async fn raise<L: Role>(
+async fn raise<L: Local>(
     course: &Apart<'_, L>,
     staging: &L,
     file: &FileInfo,
@@ -212,7 +214,7 @@ async fn raise<L: Role>(
 }
 
 /// Writes `file` at its level-0 key, keeping the created-at time it was staged under.
-async fn copy<L: Role>(course: &Apart<'_, L>, staging: &L, file: &FileInfo) -> Result<(), Fault> {
+async fn copy<L: Local>(course: &Apart<'_, L>, staging: &L, file: &FileInfo) -> Result<(), Fault> {
     let key = &file.key;
     let stamp = course
         .created_at(file)

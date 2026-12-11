@@ -200,6 +200,7 @@ pub(crate) const fn stall_name(stall: Stall) -> &'static str {
         Stall::LocalDiskFull => "local_disk_full",
         Stall::LocalIo => "local_io",
         Stall::LocalFsyncFailed => "local_fsync_failed",
+        Stall::WitnessRecordFull => "witness_record_full",
         Stall::SqliteBusy => "sqlite_busy",
         Stall::ReadersHeld => "readers_held",
         Stall::WalMoved => "wal_moved",

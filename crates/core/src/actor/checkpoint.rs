@@ -3,6 +3,7 @@
 //! and the page checksum table, and share nothing else with the rest of the tick.
 
 use super::*;
+use crate::fault::role::{Local, Remote};
 
 impl Actor {
     /// The checkpoint `decision` asked for, on the proof this tick's sync left.
@@ -10,8 +11,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     >(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,

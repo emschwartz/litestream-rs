@@ -186,10 +186,16 @@ fn a_listing_that_finds_the_key_present_settles_it_by_the_read() {
     record.unanswered(Durable::assumed(lost), at(0));
     let foreign = Verified::decoded(version(1, 2, 2, 9));
     assert_eq!(
-        record.read_back(foreign, at(5_000), Duration::from_secs(1)),
+        record.read_back(foreign, at(500), Duration::from_secs(1)),
         Err(Unproven::Other)
     );
     assert!(record.holds(version(1, 2, 2, 4)));
+    // Past the bound the key holding another object clears the attempt, as an absent key does.
+    assert_eq!(
+        record.read_back(foreign, at(5_000), Duration::from_secs(1)),
+        Err(Unproven::Other)
+    );
+    assert!(!record.holds(version(1, 2, 2, 4)));
 }
 
 #[test]

@@ -135,6 +135,7 @@ fn a_commit_after_the_tick_began_is_not_stamped_before_it_landed() {
     late.arm(2);
     let mut wal = BeforeCommittedRead(late.clone());
     let env = Env {
+        record: &mut crate::MemRecordFile::new(),
         wal: &mut wal,
         db: &mut rig.db,
         ck: &mut rig.ck,
@@ -174,6 +175,7 @@ fn a_commit_before_the_checkpoint_barrier_is_not_stamped_before_it_landed() {
         late: late.clone(),
     };
     let env = Env {
+        record: &mut rig.record,
         wal: &mut rig.wal,
         db: &mut rig.db,
         ck: &mut ck,

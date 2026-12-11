@@ -37,6 +37,7 @@ fn step_as<L: ObjectStore, S: ObjectStore>(
         Some(txid(2)),
         (witnesses, mode, OtherWriter::Stop),
         (in_flight, &mut left),
+        &mut Scratch::new().witness(),
     ));
     (stepped, left)
 }

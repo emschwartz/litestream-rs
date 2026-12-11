@@ -56,7 +56,7 @@ use std::num::NonZeroU32;
 use lsr_ltx::{Header, PageChecksum, PageNo, PageSize, Txid, TxidRange};
 
 use crate::failstop::QuietFiles;
-use crate::fault::role::Role;
+use crate::fault::role::Remote;
 use crate::fault::{Fault, SnapshotCause};
 use crate::layout::FileKey;
 use crate::recover::read_header;
@@ -492,7 +492,7 @@ impl Seeded {
     /// # Errors
     /// The replica's fault when the newest file's header cannot be read, other than that it is
     /// missing.
-    pub(crate) async fn place<R: Role>(
+    pub(crate) async fn place<R: Remote>(
         &mut self,
         remote: &R,
         tip: Option<Txid>,
