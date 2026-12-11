@@ -1,0 +1,10 @@
+# Maintenance takes the bridge the held takeover record reaches as the engine's own even after
+# the doubt closes: no step the engine owes has the uploader judge a file there, so another
+# writer's file at that id leaves maintenance listing again every retry interval, forever.
+name = "maintenance-waits-past-the-owed-bridge"
+fix = "claude/held-record-owner"
+package = "lsr-core"
+tests = [
+    "reach::tests::a_record_past_any_owed_bridge_leaves_another_writers_file_foreign",
+]
+unaided_miss = "Needs two restarts with another writer between them, the engine's own put landing over the closed doubt, and another writer's file at the id the record still covers, with the WAL idle so nothing else has the uploader list."

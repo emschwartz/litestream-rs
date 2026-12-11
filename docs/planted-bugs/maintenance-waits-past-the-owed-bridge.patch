@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
+index da1c3e8bc..57fa2c491 100644
+--- a/crates/core/src/reach.rs
++++ b/crates/core/src/reach.rs
+@@ -159,7 +159,7 @@ impl ReplicaReach {
+     /// (`docs/decisions/D495.md`); an id the record covers past that is another writer's here,
+     /// since no step the engine owes would have the uploader judge it.
+     pub(crate) fn owner(&self, listed: Option<Txid>, staged: Option<Txid>) -> Owner {
+-        let held_bridge = self.held_bridge.filter(|_| self.doubt_open());
++        let held_bridge = self.held_bridge;
+         if listed > self.own_through(staged).max(held_bridge) {
+             Owner::Foreign
+         } else if listed > self.confirmed() {
