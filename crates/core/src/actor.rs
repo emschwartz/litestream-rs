@@ -1758,8 +1758,12 @@ impl Actor {
         }
         self.engine.page_size = Some(size);
         let read = (committed, reader.header().salts(), len);
+        let snapshotting;
         let step = match self.plan_step(len, &mut reader, committed)? {
-            Ok(step) => step,
+            Ok(step) => {
+                snapshotting = matches!(step, Step::Snapshot { .. });
+                step
+            }
             // The same verdict over the same reads the snapshot taken under this reset already
             // acted on: it holds everything the stale frames could, and a second would read the
             // whole database again, on every wake, until a commit changes the index.
@@ -1788,8 +1792,7 @@ impl Actor {
                 return Ok(verdict);
             }
         };
-        let snapshotting = matches!(step, Step::Snapshot { .. });
-        if snapshotting {
+        if matches!(step, Step::Snapshot { .. }) {
             self.check_staging_space(env, size, now);
         }
         wal_barrier(&mut *env.wal)?;
