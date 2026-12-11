@@ -501,7 +501,9 @@ impl World {
         let engine = self.engine.as_ref()?;
         let newest = self.replica_newest();
         let owner = engine.reach.owner(txid(newest), txid(engine.pos));
-        (owner == Owner::Foreign).then_some(())?;
+        if owner != Owner::Foreign {
+            return Some(Ok(()));
+        }
         let (key, content) = self.listed_tail(newest)?;
         let reached = newest <= self.judged_ours();
         if content.writer == Writer::Own && !reached {

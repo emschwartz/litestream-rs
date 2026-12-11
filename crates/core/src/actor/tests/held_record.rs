@@ -80,7 +80,8 @@ fn booted_over_a_bridge_in_flight(rig: &mut Rig) -> (Actor, Vec<u8>) {
 /// step, so maintenance lists before the engine takes 4-5 again. The record covers 5: the file is
 /// the engine's own, so maintenance waits for the uploader to judge it and never stops for
 /// another writer. The bridge staged next is refused as taken, the replica's bridge stands as the
-/// engine's own, and the replica restores the database.
+/// engine's own (the staged one goes and a snapshot follows above it), and the replica restores
+/// the database.
 #[test]
 fn a_late_landing_at_ids_the_held_record_covers_is_not_another_writers() {
     let (mut rig, actor) = caught_up();
@@ -91,6 +92,10 @@ fn a_late_landing_at_ids_the_held_record_covers_is_not_another_writers() {
     rig.wal.inject(SourceOp::Committed, SourceError::Busy);
     let seen = rig.follow(&mut actor, T0 + 2, 40);
     no_stop(&seen);
-    assert_eq!(bytes_of(&rig.remote.inner, key(4, 5)), bridge);
+    assert!(
+        seen.iter()
+            .any(|tick| matches!(event(tick), Some(Event::Resnapshot(_)))),
+        "the staged bridge goes and the snapshot goes above the replica's: {seen:?}"
+    );
     assert_eq!(restored(&rig), 1);
 }
