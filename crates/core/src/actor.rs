@@ -1757,18 +1757,20 @@ impl Actor {
             return Err(Fault::PageSizeChanged { was, now: size });
         }
         self.engine.page_size = Some(size);
-        // The index read the last step found reset, unchanged: nothing is committed since, and
-        // the old generation's frames still in the file are what the reset abandoned, which
-        // recovery would take for a commit past a position it cannot pin (rule 9a). Only a
-        // snapshot already pending reads the database again.
-        if self.pending().is_none() && self.reset() == Some(committed.end()) {
-            return Ok(Stepped::Synced {
-                files: 0,
-                proof: None,
-            });
-        }
+        let read = (committed, reader.header().salts(), len);
         let step = match self.plan_step(len, &mut reader, committed)? {
             Ok(step) => step,
+            // The same verdict over the same reads the snapshot taken under this reset already
+            // acted on: it holds everything the stale frames could, and a second would read the
+            // whole database again, on every wake, until a commit changes the index.
+            Err(Stepped::Resnapshot(SnapshotCause::GenerationChanged))
+                if self.pending().is_none() && self.engine.snapshot_read == Some(read) =>
+            {
+                return Ok(Stepped::Synced {
+                    files: 0,
+                    proof: None,
+                });
+            }
             Err(verdict) => {
                 // The frames are read after the length and the header: a TRUNCATE checkpoint
                 // that lands between shows as frames gone from a file now shorter than the one
@@ -1786,7 +1788,8 @@ impl Actor {
                 return Ok(verdict);
             }
         };
-        if matches!(step, Step::Snapshot { .. }) {
+        let snapshotting = matches!(step, Step::Snapshot { .. });
+        if snapshotting {
             self.check_staging_space(env, size, now);
         }
         wal_barrier(&mut *env.wal)?;
@@ -1802,6 +1805,9 @@ impl Actor {
         )
         .await
         .map_err(|failed| failed.fault)?;
+        if snapshotting && committed.reset_ahead_of(read.1) {
+            self.engine.snapshot_read = Some(read);
+        }
         Ok(self.absorb(synced, committed.end(), &*env.wal))
     }
 
