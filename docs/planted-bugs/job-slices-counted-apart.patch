@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 004dc290a..f229a7863 100644
+index 12f20ecfd..b623b9478 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -631,7 +631,6 @@ impl Actor {
-         if !unit {
+@@ -626,7 +626,6 @@ impl Actor {
              return None;
          }
+         let bytes = handoff.sent;
 -        self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
          Some(self.ran(Event::Sending { bytes }, now))
      }

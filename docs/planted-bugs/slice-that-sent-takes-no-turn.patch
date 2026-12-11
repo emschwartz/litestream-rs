@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 004dc290a..bfe7f3ebc 100644
+index 12f20ecfd..05954870b 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -622,7 +622,7 @@ impl Actor {
-         } = sliced.handoff();
-         // A slice that handed bytes over before its parts were in the way is the tick's unit
-         // all the same: the tick has spent its bytes.
--        let unit = !waited || bytes != before;
-+        let unit = !waited;
+@@ -616,7 +616,7 @@ impl Actor {
+         let handoff = sliced.handoff();
+         // A slice that asked the store for anything but where its parts stand is the tick's unit,
+         // however it ended: the tick has spent its requests.
+-        let unit = !handoff.idle();
++        let unit = !handoff.waits;
          self.engine.sliced = Some(SlicedJob {
              job,
              sliced: Box::new(sliced),

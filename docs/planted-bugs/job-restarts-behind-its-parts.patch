@@ -1,12 +1,12 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 004dc290a..44ccb00ea 100644
+index 12f20ecfd..e11edb7e5 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -629,6 +629,7 @@ impl Actor {
+@@ -623,6 +623,7 @@ impl Actor {
              went_last: went_last || unit,
          });
          if !unit {
 +            self.end_sliced().await;
              return None;
          }
-         self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
+         let bytes = handoff.sent;

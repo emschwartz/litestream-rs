@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 004dc290a..a3cd5a8a0 100644
+index 12f20ecfd..08a5c2fb0 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -569,6 +569,9 @@ impl Actor {
+@@ -567,6 +567,9 @@ impl Actor {
          now: Timestamp,
          created_at_read: u64,
      ) -> Option<Tick> {
