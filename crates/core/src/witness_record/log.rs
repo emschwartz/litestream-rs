@@ -1,6 +1,6 @@
 //! The record file: where the record is kept durably, and the one sync a publish waits on.
 //!
-//! The file is two halves of one size ([\`super::image\`]). The record is the valid half with the
+//! The file is two halves of one size ([`super::image`]). The record is the valid half with the
 //! newer sequence; each write goes to the other half, in place, and is synced before it counts, so
 //! a write torn by a power loss or cut short by a full disk leaves the half before it whole.
 //!
@@ -11,9 +11,9 @@
 //! | create (first boot, a capacity change, a record no half of which decodes) | new ancestors of the meta directory, each synced in its parent | no record: the next boot creates it again |
 //! | | the scratch file written and synced | no record, a scratch file the next create replaces |
 //! | | renamed over the record, and the directory synced | the old record or the new one, whole |
-//! | append before a publish | the other half written in place, then its data synced (one \`fdatasync\`, no size change) | the half before it, whole: the version is not durable, and no publish of it was sent |
+//! | append before a publish | the other half written in place, then its data synced (one `fdatasync`, no size change) | the half before it, whole: the version is not durable, and no publish of it was sent |
 //!
-//! A version is [\`Durable\`] only once its write returned: a failed write or sync is a fault the
+//! A version is [`Durable`] only once its write returned: a failed write or sync is a fault the
 //! caller retries, and the record in memory keeps the version, so the retry writes it again
 //! (a sync that failed once proves nothing about the pages it covered, so the whole half is
 //! written again, never only synced again). Proofs (an answered put, a verified read, a merge
@@ -31,13 +31,13 @@ use crate::fault::Fault;
 /// The record's file in the meta directory, outside staging. Implemented over the host's
 /// filesystem by the replicator, and in memory by the simulator and tests.
 pub trait RecordFile: Send {
-    /// The whole file, or \`None\` when there is none.
+    /// The whole file, or `None` when there is none.
     ///
     /// # Errors
-    /// [\`RecordIoError::Read\`] when the file exists and cannot be read.
+    /// [`RecordIoError::Read`] when the file exists and cannot be read.
     fn read(&mut self) -> Result<Option<Vec<u8>>, RecordIoError>;
 
-    /// Replaces the file with \`bytes\`: new ancestors of the meta directory created and synced
+    /// Replaces the file with `bytes`: new ancestors of the meta directory created and synced
     /// in their parents, a scratch file written and synced, renamed over the file, and the
     /// directory synced.
     ///
@@ -45,7 +45,7 @@ pub trait RecordFile: Send {
     /// The first step that failed.
     fn create(&mut self, bytes: &[u8]) -> Result<(), RecordIoError>;
 
-    /// Writes \`bytes\` at \`offset\` inside the file, which this never grows, and syncs its data.
+    /// Writes `bytes` at `offset` inside the file, which this never grows, and syncs its data.
     ///
     /// # Errors
     /// The write's or the sync's failure.
@@ -139,10 +139,10 @@ fn empty(slots: NonZeroUsize, chain: NonZeroUsize) -> Option<Record> {
 }
 
 impl RecordLog {
-    /// Opens the record in \`file\`, creating it when there is none or none of it decodes.
+    /// Opens the record in `file`, creating it when there is none or none of it decodes.
     ///
     /// # Errors
-    /// The record file's fault, or [\`Fault::Bug\`] when the capacity cannot size a file.
+    /// The record file's fault, or [`Fault::Bug`] when the capacity cannot size a file.
     pub(crate) fn open(
         file: &mut dyn RecordFile,
         slots: NonZeroUsize,
@@ -198,11 +198,11 @@ impl RecordLog {
         Ok((log, opened))
     }
 
-    /// Makes \`version\` durable before its publish: appended to the record and, unless the
+    /// Makes `version` durable before its publish: appended to the record and, unless the
     /// newest half written already holds it, written to the other half and synced.
     ///
     /// # Errors
-    /// [\`Unwritten::Full\`] when the record has no room for it; the file's fault when the write
+    /// [`Unwritten::Full`] when the record has no room for it; the file's fault when the write
     /// failed, after which nothing is durable and the next call writes again.
     pub(crate) fn durable(
         &mut self,
@@ -233,7 +233,7 @@ impl RecordLog {
         Ok(Durable(appended.0))
     }
 
-    /// The store answered the put of \`durable\`: it is the engine's own, and its slot is free.
+    /// The store answered the put of `durable`: it is the engine's own, and its slot is free.
     pub(crate) fn acknowledged(&mut self, durable: Durable) -> Own {
         self.record.acknowledged(durable)
     }
@@ -243,7 +243,7 @@ impl RecordLog {
         self.record.prove(seen)
     }
 
-    /// A cover the store answered holds \`inputs\`: the pending level-0 versions among them are
+    /// A cover the store answered holds `inputs`: the pending level-0 versions among them are
     /// proven through it.
     pub(crate) fn merged(&mut self, inputs: impl IntoIterator<Item = Version>) {
         for input in inputs {

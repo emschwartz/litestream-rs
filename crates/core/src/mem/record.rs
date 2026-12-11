@@ -42,13 +42,13 @@ impl MemRecordFile {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Plants \`fault\` on the next write or create that does not already carry one.
+    /// Plants `fault` on the next write or create that does not already carry one.
     pub fn plant(&self, fault: RecordFault) {
         self.state().planted.push_back(fault);
     }
 
     /// Loses power: the file is what its last successful sync made durable, unless
-    /// \`keep_unsynced\`, which keeps whatever later writes landed (a disk that wrote them anyway).
+    /// `keep_unsynced`, which keeps whatever later writes landed (a disk that wrote them anyway).
     pub fn power_loss(&self, keep_unsynced: bool) {
         let mut state = self.state();
         if !keep_unsynced {

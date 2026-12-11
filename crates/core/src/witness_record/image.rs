@@ -4,7 +4,7 @@
 //!
 //! | bytes | field |
 //! |---|---|
-//! | 8 | magic \`lsr-wit1\` |
+//! | 8 | magic `lsr-wit1` |
 //! | 8 | sequence: the newer of the file's two valid halves holds the record |
 //! | 4, 4 | slots and chain: the capacity the half is sized for |
 //! | 4 | pending entries |
@@ -53,7 +53,7 @@ pub(crate) enum ImageError {
     Entry,
 }
 
-/// The bytes of one half for a record of \`slots\` and \`chain\`; \`None\` when they overflow.
+/// The bytes of one half for a record of `slots` and `chain`; `None` when they overflow.
 pub(crate) fn half_len(slots: NonZeroUsize, chain: NonZeroUsize) -> Option<usize> {
     let entries = slots.get().checked_add(1)?.checked_add(chain.get())?;
     entries
@@ -80,7 +80,7 @@ fn crc(bytes: &[u8]) -> u64 {
     digest.finalize()
 }
 
-/// Encodes \`record\` as the half of sequence \`seq\`; \`None\` when its capacity overflows.
+/// Encodes `record` as the half of sequence `seq`; `None` when its capacity overflows.
 pub(crate) fn encode(record: &Record, seq: u64) -> Option<Vec<u8>> {
     let len = half_len(record.slots, record.chain)?;
     let mut out = Vec::with_capacity(len);
@@ -151,7 +151,7 @@ impl Reader<'_> {
 /// Decodes one half: the record it holds and its sequence.
 ///
 /// # Errors
-/// [\`ImageError\`]: the half is not one whole, current record.
+/// [`ImageError`]: the half is not one whole, current record.
 pub(crate) fn decode(half: &[u8]) -> Result<(Record, u64), ImageError> {
     let body_len = half
         .len()
