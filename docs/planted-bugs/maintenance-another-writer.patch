@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..5b81bf840 100644
+index 4ba687fb9..aef5b71a4 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -393,8 +393,7 @@ impl Actor {
-         now: Timestamp,
+@@ -397,8 +397,7 @@ impl Actor {
      ) -> Option<Tick> {
-         match self.engine.reach.owner(listed, self.staged()) {
+         let takeovers = &self.kept.takeovers;
+         match self.engine.reach.owner(listed, self.staged(), takeovers) {
 -            Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
 -            Owner::Unjudged => Some(self.list_again_later(now)),
 +            Owner::Foreign | Owner::Unjudged => Some(self.list_again_later(now)),
