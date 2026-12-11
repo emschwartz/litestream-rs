@@ -96,13 +96,49 @@ fn a_late_landing_at_ids_the_held_record_covers_is_not_another_writers() {
     let (mut actor, bridge) = booted_over_a_bridge_in_flight(&mut rig);
     put(&rig.remote.inner, key(4, 5), &bridge);
     rig.wal.inject(SourceOp::Committed, SourceError::Busy);
-    let seen = rig.follow(&mut actor, T0 + 2, 40);
-    no_stop(&seen);
+    let (mut now, mut seen) = (T0 + 2, Vec::new());
+    let mut waited = false;
+    for _ in 0..40 {
+        let tick = rig.tick(&mut actor, now);
+        // Until the uploader judges the file (its put refused, the bytes compared, the staged
+        // bridge dropped), every maintenance listing waits and no job or retention touches it.
+        let judged = matches!(event(&tick), Some(Event::Resnapshot(_)));
+        if !judged {
+            match event(&tick) {
+                Some(Event::Maintained {
+                    event: MaintainedEvent::Waiting { held: None },
+                    ..
+                }) => waited = true,
+                Some(Event::Maintained { .. }) => panic!("maintenance planned first: {tick:?}"),
+                Some(_) | None => {}
+            }
+        }
+        assert_eq!(
+            bytes_of(&rig.remote.inner, key(4, 5)),
+            bridge,
+            "touched before the uploader judged it: {tick:?}"
+        );
+        let next = next_of(&tick);
+        seen.push(tick);
+        if judged {
+            break;
+        }
+        match next {
+            Some(Next::At(at)) => now = now.max(at.unix_millis()),
+            Some(Next::Now) => {}
+            Some(Next::OnWalChange) | None => panic!("never judged: {seen:?}"),
+        }
+    }
     assert!(
-        seen.iter()
-            .any(|tick| matches!(event(tick), Some(Event::Resnapshot(_)))),
-        "the staged bridge goes and the snapshot goes above the replica's: {seen:?}"
+        waited,
+        "maintenance listed before the uploader judged: {seen:?}"
     );
+    assert!(
+        seen.last()
+            .is_some_and(|tick| matches!(event(tick), Some(Event::Resnapshot(_)))),
+        "{seen:?}"
+    );
+    no_stop(&rig.follow(&mut actor, now, 40));
     assert_eq!(restored(&rig), 1);
 }
 
