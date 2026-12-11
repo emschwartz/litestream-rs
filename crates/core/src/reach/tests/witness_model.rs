@@ -12,8 +12,15 @@
 //!   publishes becomes visible on the replica unless a durable witness for exactly that version
 //!   exists at that moment;
 //! - **fair drain:** from every state reached with no other writer and the meta directory intact,
-//!   a fair schedule (late puts land, puts are answered, listings and merges run) drains every
-//!   staged file without a stop for another writer.
+//!   a fair schedule (late puts land, puts are answered, listings, merges, compactions and
+//!   snapshots run) drains every staged file, covers every confirmed id and takes any snapshot
+//!   owed, without a stop for another writer. Another writer's object at the key a merge output
+//!   takes does not count as another writer here: the engine never reads it as its own and
+//!   never stops for it, so it must not wait on it either.
+//!
+//! The record the model keeps is two records: the one in memory, and the image its last durable
+//! write left in the meta directory. A crash goes back to the image, so an acknowledgment the
+//! engine took in memory and never wrote again is lost across a restart.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -130,12 +137,34 @@ pub(super) trait Decide: Clone + Eq + Hash + Debug {
     fn boot_tail(&self, at_end: &[Key]) -> Option<Key>;
     /// Whether the record pins exactly this cover.
     fn pins(&self, cover: Key, content: Content) -> bool;
+    /// The store refused the create-only put of `content` under `key`: that request published
+    /// nothing.
+    fn refused(&mut self, _key: Key, _content: Content) {}
+    /// The store answered that the put of `content` under `key` failed, and nothing of it stays.
+    fn rejected(&mut self, _key: Key, _content: Content) {}
+    /// The key of an output whose write the engine cannot settle and would read back whole.
+    fn unresolved(&self) -> Option<Key> {
+        None
+    }
+    /// What the whole verified read of `key` found.
+    fn resolve(&mut self, _key: Key, _read: Option<Content>) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Answer {
     Ok,
     Lost,
+    Late,
+}
+
+/// How the store answers a snapshot's put.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Snap {
+    Ok,
+    /// The store answered that the commit failed, and nothing of it stays under the key: the
+    /// attempt is over, and the snapshot is owed again, with other bytes.
+    Rejected,
+    /// No answer (a timeout): the put may land later, and the snapshot is owed again.
     Late,
 }
 
@@ -149,6 +178,16 @@ pub(super) enum Event {
     Merge(Answer),
     /// A level-2 compaction of every cover.
     Compact,
+    /// A snapshot of the local database at the confirmed id, under the one key for that id.
+    /// Snapshots replace what their key holds.
+    Snapshot(Snap),
+    /// A put whose answer never came never lands either: nothing tells the engine so.
+    Dropped,
+    /// The engine reads the key of an output whose write it cannot settle, whole and verified.
+    ReadBack,
+    /// A level-1 merge planned from a listing, whose output key another writer takes before the
+    /// put: the create-only put is refused, and the other writer's object stays.
+    MergeTaken,
     Retain,
     OtherPut,
     OtherReplace(u64),
@@ -180,6 +219,8 @@ pub(super) struct World<D> {
     refused: bool,
     own_only: bool,
     meta_intact: bool,
+    /// A snapshot was rejected and is due again.
+    snapshot_owed: bool,
 }
 
 impl<D: Decide> World<D> {
@@ -198,6 +239,7 @@ impl<D: Decide> World<D> {
             refused: false,
             own_only: true,
             meta_intact: true,
+            snapshot_owed: false,
         }
     }
 
@@ -367,15 +409,32 @@ impl<D: Decide> World<D> {
             Event::Land => {
                 let (key, content) = *self.late.first()?;
                 self.late.remove(0);
-                // Puts are create-only: a late one over a taken key is refused.
-                if self.replica.contains_key(&key) {
+                // Puts are create-only, but for snapshots: a late one over a taken key is refused.
+                if key.level != 9 && self.replica.contains_key(&key) {
                     return Some(Ok(()));
                 }
                 self.visible(key, content)
             }
             Event::List => self.list()?,
-            Event::Merge(answer) => self.merge(answer)?,
+            Event::Merge(answer) => self.merge_as(answer, false)?,
             Event::Compact => self.compact()?,
+            Event::Snapshot(answer) => self.snapshot(answer)?,
+            Event::Dropped => {
+                self.late.first()?;
+                self.late.remove(0);
+                Ok(())
+            }
+            Event::ReadBack => {
+                let key = self.decide.unresolved()?;
+                let read = self.replica.get(&key).copied();
+                let before = self.decide.clone();
+                self.decide.resolve(key, read);
+                if self.decide == before {
+                    return None;
+                }
+                Ok(())
+            }
+            Event::MergeTaken => self.merge_as(Answer::Ok, true)?,
             Event::Retain => {
                 let gone: Vec<Key> = self
                     .replica
@@ -547,12 +606,18 @@ impl<D: Decide> World<D> {
         inputs: Option<Vec<(Key, Content)>>,
         answer: Answer,
     ) -> Option<Result<(), Law>> {
-        if self.replica.contains_key(&cover) {
+        let taken = self.replica.get(&cover).copied();
+        if taken.is_some_and(|held| cover.level != 1 || held.writer == Writer::Own) {
             return None;
         }
         let content = self.content(Writer::Own);
         if !self.decide.before_publish(cover, content) {
             return None;
+        }
+        if taken.is_some() {
+            // Create-only: another writer's object holds the key, and the put is refused.
+            self.decide.refused(cover, content);
+            return Some(Ok(()));
         }
         let sound = inputs.is_none_or(|inputs| {
             inputs
@@ -568,7 +633,7 @@ impl<D: Decide> World<D> {
     /// Merges the level-0 files above every cover through the confirmed id into one level-1
     /// cover of just those ids. As the engine's maintenance, it runs only once every staged file
     /// is published.
-    fn merge(&mut self, answer: Answer) -> Option<Result<(), Law>> {
+    fn merge_as(&mut self, answer: Answer, taken: bool) -> Option<Result<(), Law>> {
         if self.staging.keys().any(|id| *id > self.confirmed) {
             return None;
         }
@@ -589,7 +654,46 @@ impl<D: Decide> World<D> {
             min: from,
             max: self.confirmed,
         };
+        if taken {
+            let content = self.content(Writer::Other);
+            self.replica.insert(cover, content);
+        }
         self.cover(cover, inputs, answer)
+    }
+
+    /// A snapshot at the confirmed id: due when none was taken yet or a rejected one is owed.
+    fn snapshot(&mut self, answer: Snap) -> Option<Result<(), Law>> {
+        if self.confirmed == 0
+            || (!self.snapshot_owed && self.replica.keys().any(|key| key.level == 9))
+            || self.staging.keys().any(|id| *id > self.confirmed)
+        {
+            return None;
+        }
+        let key = Key {
+            level: 9,
+            min: 1,
+            max: self.confirmed,
+        };
+        let content = self.content(Writer::Own);
+        if !self.decide.before_publish(key, content) {
+            return None;
+        }
+        self.sound.insert(content);
+        match answer {
+            Snap::Rejected => {
+                self.decide.rejected(key, content);
+                self.snapshot_owed = true;
+                Some(Ok(()))
+            }
+            Snap::Late => {
+                self.snapshot_owed = true;
+                Some(self.put(key, content, Answer::Late).map(|_| ()))
+            }
+            Snap::Ok => {
+                self.snapshot_owed = false;
+                Some(self.put(key, content, Answer::Ok).map(|_| ()))
+            }
+        }
     }
 
     /// Merges every level-1 cover, with the level-2 one before them, into one level-2 cover
@@ -630,6 +734,12 @@ impl<D: Decide> World<D> {
             Event::Merge(Answer::Lost),
             Event::Merge(Answer::Late),
             Event::Compact,
+            Event::Snapshot(Snap::Ok),
+            Event::Snapshot(Snap::Rejected),
+            Event::Snapshot(Snap::Late),
+            Event::Dropped,
+            Event::ReadBack,
+            Event::MergeTaken,
             Event::Retain,
             Event::OtherPut,
             Event::Crash {
@@ -645,7 +755,10 @@ impl<D: Decide> World<D> {
 
     /// Whether every staged file is published and confirmed and no put may still land.
     fn drained(&self) -> bool {
-        self.late.is_empty() && self.staging.keys().all(|id| *id <= self.confirmed)
+        self.late.is_empty()
+            && self.staging.keys().all(|id| *id <= self.confirmed)
+            && self.covered_through() >= self.confirmed
+            && !self.snapshot_owed
     }
 
     /// Runs the fair schedule from here: the first of these that can happen, each step.
@@ -656,6 +769,9 @@ impl<D: Decide> World<D> {
             Event::Send(Answer::Ok),
             Event::List,
             Event::Merge(Answer::Ok),
+            Event::Compact,
+            Event::ReadBack,
+            Event::Snapshot(Snap::Ok),
             Event::Crash {
                 lose_staging: false,
             },
@@ -736,6 +852,16 @@ pub(super) fn explore<D: Decide>(
     depth: usize,
     keep: fn(&str) -> bool,
 ) -> Explored {
+    explore_only(start, depth, keep, |_| true)
+}
+
+/// [`explore`] over the events `only` lets through.
+pub(super) fn explore_only<D: Decide>(
+    start: World<D>,
+    depth: usize,
+    keep: fn(&str) -> bool,
+    only: Only,
+) -> Explored {
     let mut seen = HashSet::new();
     let mut frontier = vec![(start, Vec::new())];
     let mut explored = Explored {
@@ -746,7 +872,7 @@ pub(super) fn explore<D: Decide>(
     for _ in 0..depth {
         let mut next = Vec::new();
         for (world, path) in frontier {
-            for event in world.events() {
+            for event in world.events().into_iter().filter(only) {
                 let mut after = world.clone();
                 let Some(judged) = after.step(event) else {
                     continue;
@@ -891,6 +1017,8 @@ impl Decide for Today {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Witnessed<const SLOTS: usize> {
     record: Record,
+    /// The record as its last durable write left it: what a crash comes back to.
+    disk: Record,
     /// The newest level-0 id appended, kept with the record.
     appended: u64,
     durable: Vec<(Key, Durable)>,
@@ -912,8 +1040,10 @@ impl<const SLOTS: usize> Decide for Witnessed<SLOTS> {
     }
 
     fn fresh() -> Self {
+        let record = Record::new(SLOTS, 10).unwrap();
         Self {
-            record: Record::new(SLOTS, 10).unwrap(),
+            disk: record.clone(),
+            record,
             appended: 0,
             durable: Vec::new(),
             sent: Vec::new(),
@@ -923,13 +1053,20 @@ impl<const SLOTS: usize> Decide for Witnessed<SLOTS> {
     fn crashed(&mut self) {
         self.durable.clear();
         self.sent.clear();
+        self.record = self.disk.clone();
     }
 
     fn booting(&mut self, _: u64, _: u64) {}
 
     fn before_publish(&mut self, key: Key, content: Content) -> bool {
+        let held = self.record.holds(version(key, content));
         match self.record.append(version(key, content)) {
             Ok(durable) => {
+                // A version the record already held needs no write; any other is written with
+                // everything the record holds in memory, proofs included.
+                if !held {
+                    self.disk = self.record.clone();
+                }
                 if key.level == 0 {
                     self.appended = self.appended.max(key.max);
                 }
@@ -1055,4 +1192,49 @@ fn ownership_by_id_range_breaks_the_safety_laws() {
     };
     assert!(foreign.1.is_some(), "{found:?}");
     assert!(unwitnessed.1.is_some(), "{found:?}");
+}
+
+/// The events an exploration takes.
+type Only = fn(&Event) -> bool;
+
+/// The three flows the record must settle without waiting forever, each alone: an
+/// acknowledgment lost across a restart, a create-only refusal at an output's key that another
+/// writer holds, and a snapshot retaken after the store rejected it. Each keeps every law.
+#[test]
+fn each_settling_flow_keeps_the_witness_laws() {
+    let flows: [(&str, Only); 3] = [
+        ("an acknowledgment lost across a restart", |event| {
+            !matches!(
+                event,
+                Event::MergeTaken | Event::Snapshot(_) | Event::Dropped
+            )
+        }),
+        ("a refusal at a taken output key", |event| {
+            !matches!(
+                event,
+                Event::Crash { .. }
+                    | Event::Snapshot(_)
+                    | Event::Dropped
+                    | Event::Merge(Answer::Lost | Answer::Late)
+            )
+        }),
+        ("a snapshot retaken after a rejection", |event| {
+            !matches!(
+                event,
+                Event::Crash { .. } | Event::MergeTaken | Event::Dropped
+            )
+        }),
+    ];
+    let mut broken = Vec::new();
+    for (flow, only) in flows {
+        let explored = explore_only(World::<Engine>::new(), DEPTH, |_| true, only);
+        eprintln!(
+            "{flow}: {} histories, {:?}",
+            explored.histories, explored.broken
+        );
+        if let Some(found) = explored.broken {
+            broken.push((flow, found));
+        }
+    }
+    assert!(broken.is_empty(), "{broken:?}");
 }
