@@ -31,9 +31,10 @@ fn put(store: &MemStore, key: FileKey, bytes: &[u8]) {
     });
 }
 
-/// A new process that holds the rig's takeover record, as a driver hands it in at start.
-fn restarted(rig: &Rig) -> Actor {
-    let mut actor = Actor::new(go_like());
+/// A new process run with `config` that holds the rig's takeover record, as a driver hands it in
+/// at start.
+fn restarted(rig: &Rig, config: ActorConfig) -> Actor {
+    let mut actor = Actor::new(config);
     actor.remember_takeover(rig.takeover.unwrap());
     actor
 }
@@ -44,6 +45,11 @@ fn restarted(rig: &Rig) -> Actor {
 /// put is not aborted (`docs/decisions/D206.md`). Returns the restarted engine, booted, and the
 /// bridge's bytes.
 fn booted_over_a_bridge_in_flight(rig: &mut Rig) -> (Actor, Vec<u8>) {
+    booted_as_over_a_bridge_in_flight(rig, go_like())
+}
+
+/// [`booted_over_a_bridge_in_flight`], the restarted engine run with `config`.
+fn booted_as_over_a_bridge_in_flight(rig: &mut Rig, config: ActorConfig) -> (Actor, Vec<u8>) {
     rig.staging = Counting::default();
     rig.remote.refuse_uploads.store(true, Ordering::SeqCst);
     let mut earlier = Actor::new(go_like());
@@ -67,7 +73,7 @@ fn booted_over_a_bridge_in_flight(rig: &mut Rig) -> (Actor, Vec<u8>) {
         op: StoreOp::Upload,
         why: Denied::Permission,
     });
-    let mut actor = restarted(rig);
+    let mut actor = restarted(rig, config);
     let boot = rig.tick(&mut actor, T0 + 2);
     assert!(
         matches!(event(&boot), Some(Event::Booted { cause: None })),
@@ -117,4 +123,56 @@ fn another_writers_file_just_past_the_held_record_still_stops() {
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
+}
+
+fn checks_off() -> ActorConfig {
+    let mut config = go_like();
+    config.responses.other_writer = crate::OtherWriter::ContinueAndInterleaveHistories;
+    config
+}
+
+/// With the checks for another writer off (`OtherWriter::ContinueAndInterleaveHistories`), the
+/// boot takes no account of the held record, so nothing is owed above the replica's tip and the
+/// uploader has nothing to judge. A late file at ids the record covers is then judged as without
+/// the record (`docs/decisions/D587.md`): past everything the engine holds, which in this
+/// configuration rebuilds the engine, whose boot takes the replica as it is. Maintenance never
+/// waits on a judgement no one will make: the engine settles.
+#[test]
+fn with_checks_off_a_late_file_at_held_ids_is_judged_as_without_the_record() {
+    let (mut rig, actor) = caught_up();
+    drop(actor);
+    let (mut actor, bridge) = booted_as_over_a_bridge_in_flight(&mut rig, checks_off());
+    put(&rig.remote.inner, key(4, 5), &bridge);
+    let seen = rig.follow(&mut actor, T0 + 2, 40);
+    no_stop(&seen);
+    assert_eq!(
+        seen.last().and_then(next_of),
+        Some(Next::OnWalChange),
+        "maintenance keeps waiting: {seen:?}"
+    );
+    assert_eq!(restored(&rig), 1);
+}
+
+/// With the checks on and the WAL idle, the record through 5 leaves 4 in doubt at the boot, so
+/// the bridge 4-5 is owed: the engine stages it with no commit, its put meets the late bridge,
+/// the uploader judges it, and the engine settles.
+#[test]
+fn with_checks_on_an_idle_wal_still_has_the_late_file_judged() {
+    let (mut rig, actor) = caught_up();
+    drop(actor);
+    let (mut actor, bridge) = booted_over_a_bridge_in_flight(&mut rig);
+    put(&rig.remote.inner, key(4, 5), &bridge);
+    let seen = rig.follow(&mut actor, T0 + 2, 40);
+    no_stop(&seen);
+    assert!(
+        seen.iter()
+            .any(|tick| matches!(event(tick), Some(Event::Resnapshot(_)))),
+        "{seen:?}"
+    );
+    assert_eq!(
+        seen.last().and_then(next_of),
+        Some(Next::OnWalChange),
+        "{seen:?}"
+    );
+    assert_eq!(restored(&rig), 1);
 }
