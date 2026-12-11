@@ -167,6 +167,10 @@ enum Law {
     /// sent or holds a takeover record through, and the engine went on (the simulator's
     /// `Violation::OtherWriterMissed`, `Runner::go_owed`).
     OtherWriterMissed(Key),
+    /// Maintenance waits on a file it takes as unjudged while the engine owes no step that has
+    /// the uploader judge it: no file staged past the confirmed one, no listing owed, no snapshot
+    /// or bridge owed. Nothing ends the wait (AGENTS.md: never retry silently).
+    JudgementNeverCome(Key),
 }
 
 /// The engine's memory: lost at a crash.
@@ -496,6 +500,42 @@ impl World {
             return Err(Law::OtherWriterMissed(key));
         }
         Ok(())
+    }
+
+    /// A maintenance listing that waits on an unjudged newest file must have a step of the engine
+    /// coming that judges it: a staged file to put past the confirmed one, a listing owed, or a
+    /// snapshot or bridge owed (`Actor::pending`, `Actor::bridge_due`), which the engine stages
+    /// with no commit and puts.
+    fn judgement_owed(&self) -> Result<(), Law> {
+        let Some(engine) = self.engine.as_ref() else {
+            return Ok(());
+        };
+        let newest = self.replica_newest();
+        let Some((key, _)) = self.listed_tail(newest) else {
+            return Ok(());
+        };
+        // Only a wait the held record makes is judged here, an id past what the ledger alone
+        // takes as the engine's own. Within that bound the model's engine re-stages after a
+        // drop without an event of its own, so what it owes there is not modelled.
+        let past_ledger = txid(newest) > engine.reach.own_through(txid(engine.pos));
+        let owner = engine
+            .reach
+            .owner(txid(newest), txid(engine.pos), &engine.takeovers);
+        if owner != Owner::Unjudged || !past_ledger {
+            return Ok(());
+        }
+        let state = engine.reach.state();
+        let listing = state != UploadState::At(state.confirmed());
+        let after = if engine.snapshot {
+            engine.pos.max(num(engine.reach.confirmed()))
+        } else {
+            engine.pos
+        };
+        let bridge = engine.reach.bridge_through(txid(after)).is_some();
+        if listing || bridge || engine.snapshot || self.planned().is_some() {
+            return Ok(());
+        }
+        Err(Law::JudgementNeverCome(key))
     }
 
     /// A maintenance listing that stops for another writer (`Actor::listing_untrusted`): only
@@ -906,7 +946,9 @@ fn explore(start: World, depth: usize) -> Explored {
                 let Some(judged) = after.step(event) else {
                     continue;
                 };
-                let judged = judged.and_then(|()| after.maintenance_misses());
+                let judged = judged
+                    .and_then(|()| after.maintenance_misses())
+                    .and_then(|()| after.judgement_owed());
                 let mut path: Vec<Event> = path.clone();
                 path.push(event);
                 explored.histories = explored.histories.saturating_add(1);
@@ -948,6 +990,7 @@ fn replay(events: &[Event]) -> Result<(), Law> {
             .step(*event)
             .expect("an event the history cannot take")?;
         world.maintenance_misses()?;
+        world.judgement_owed()?;
     }
     Ok(())
 }
@@ -1191,4 +1234,26 @@ fn the_held_record_reaches_its_own_ids_and_no_further() {
     assert_eq!(reach.owner(txid(5), txid(3), &takeovers), Owner::Unjudged);
     assert_eq!(reach.owner(txid(6), txid(3), &takeovers), Owner::Foreign);
     assert_eq!(reach.owner(txid(3), txid(3), &takeovers), Owner::Confirmed);
+}
+
+/// Another writer's `1-1` lands before this engine's first file, a restart whose boot may not
+/// sweep drops the staged copy (its record reaching 3, past the bridge over the doubt), and the
+/// engine stages again. A second restart forgets the drop's vouch, the engine's put lands, and
+/// the replica's tip is 2 with nothing owed. Another writer then puts 3. The record covers 3, but
+/// no bridge the engine owes takes it and nothing will have the uploader judge it: maintenance
+/// must stop for another writer, not wait.
+#[test]
+fn a_record_past_any_owed_bridge_leaves_another_writers_file_foreign() {
+    let history = [
+        Event::Stage,
+        Event::OtherPut,
+        Event::CrashUnswept,
+        Event::Drop,
+        Event::Stage,
+        Event::CrashUnswept,
+        Event::Send(Answer::Ok),
+        Event::OtherPut,
+        Event::Maintain,
+    ];
+    assert_eq!(replay(&history), Ok(()));
 }
