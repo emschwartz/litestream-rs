@@ -387,3 +387,113 @@ fn a_compactions_slice_sets_the_turn_flag_and_its_end_drops_it() {
     }
     panic!("the compaction never ended");
 }
+
+/// An engine whose replica holds its first snapshot and a level-0 file of [`PAGES`] pages, with
+/// a tick's bytes of `budget`: a budget large enough that a job's first slice asks its upload
+/// about parts.
+fn before_a_compaction_with(budget: u64) -> (Rig, Actor) {
+    let mut config = cfg();
+    config.upload.bytes_per_tick = NonZeroU64::new(budget).unwrap();
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(config);
+    rig.settle(&mut actor, T0);
+    rig.follow(&mut actor, T0, 20);
+    let pages: Vec<_> = (1..=PAGES).map(|n| (pg(n), noise(n))).collect();
+    rig.wal.append_tx(&pages, nz(PAGES));
+    rig.settle(&mut actor, T0 + 1);
+    (rig, actor)
+}
+
+/// A second compaction begun just after another ended on a slice, whose first slice finds its
+/// upload full (the scripted store answers [`Flight::Full`] before a byte is handed over), with a
+/// small commit made while it waits. The ticks, by what they did.
+fn after_a_job_whose_next_first_slice_waits() -> Vec<String> {
+    let (mut rig, mut actor) = before_a_compaction_with(512 * 1024);
+    let now = T0 + 60_000;
+    let mut begun = false;
+    for _ in 0..60 {
+        rig.tick(&mut actor, now);
+        begun |= actor.engine.sliced.is_some();
+        if begun && actor.engine.sliced.is_none() {
+            break;
+        }
+    }
+    assert!(
+        begun && actor.engine.sliced.is_none(),
+        "no compaction ended"
+    );
+    rig.remote.flights.lock().unwrap().extend([Flight::Full; 4]);
+    let mut seen = Vec::new();
+    for n in 0..6 {
+        if n == 1 {
+            rig.wal
+                .append_tx(&[(pg(2), vec![9; PS.bytes()])], nz(PAGES));
+        }
+        let tick = rig.tick(&mut actor, now);
+        seen.push(match event(&tick) {
+            Some(Event::Sending { bytes }) => format!("Sending({bytes})"),
+            Some(Event::Uploaded(_)) => "Uploaded".to_owned(),
+            Some(Event::Synced { files }) => format!("Synced({files})"),
+            other => format!("{other:?}"),
+        });
+        if n == 0 {
+            assert!(
+                actor.engine.slicing().is_some_and(|s| s.handoff().waits) && !went_last(&actor),
+                "{seen:?}"
+            );
+        }
+    }
+    seen
+}
+
+/// A job just begun has had no turn: the turn flag is the job's own, so one that ended on a
+/// slice leaves nothing to the next job, whose first slice finds its upload full and sends
+/// nothing. The staged file a commit made meanwhile goes after the job's next slice, not before
+/// it: the job has not had its turn yet. (Before the flag moved into the job, a job whose own
+/// first slice sent nothing inherited the last job's flag and the upload went first;
+/// `docs/decisions/D589.md`.)
+#[test]
+fn a_job_just_begun_has_had_no_turn() {
+    let seen = after_a_job_whose_next_first_slice_waits();
+    assert_eq!(
+        seen[..5],
+        [
+            "Sending(0)",
+            "Synced(1)",
+            "Sending(157)",
+            "Sending(524288)",
+            "Uploaded"
+        ],
+        "{seen:?}"
+    );
+}
+
+/// A job dropped part-way leaves nothing to the job that follows it either: its first slice, one
+/// that sends nothing, does not read as having had a turn.
+#[test]
+fn a_job_begun_after_one_was_dropped_has_had_no_turn() {
+    let (mut rig, mut actor) = before_a_compaction_with(512 * 1024);
+    let now = T0 + 60_000;
+    for _ in 0..10 {
+        rig.tick(&mut actor, now);
+        if compacting(&actor) {
+            break;
+        }
+    }
+    assert!(went_last(&actor), "the job's slice went last");
+    block_on(actor.end_sliced());
+    assert!(actor.engine.sliced.is_none() && !went_last(&actor));
+    rig.remote.flights.lock().unwrap().extend([Flight::Full; 8]);
+    let mut waited = false;
+    for _ in 0..10 {
+        rig.tick(&mut actor, now);
+        if let Some(sliced) = actor.engine.slicing()
+            && sliced.handoff().sent == 0
+            && sliced.handoff().waits
+        {
+            waited = true;
+            assert!(!went_last(&actor), "a job that sent nothing had a turn");
+        }
+    }
+    assert!(waited, "no job began over the full upload");
+}
