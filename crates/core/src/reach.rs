@@ -40,6 +40,13 @@ pub(crate) enum Owner {
     Foreign,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Every id [`ReplicaReach::asked` ] was told on this thread, for a test that checks how
+    /// often and of what.
+    pub(crate) static TOLD: std::cell::RefCell<Vec<Txid>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// What this engine believes of its own files on the replica (module doc). A rebuild and a
 /// boot replace it whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -207,6 +214,8 @@ impl ReplicaReach {
     /// This engine asked the store to commit a file: whatever the answer, the replica may now
     /// hold it.
     pub(crate) fn asked(&mut self, landed: MayHaveLanded) {
+        #[cfg(test)]
+        TOLD.with_borrow_mut(|told| told.push(landed.key().range().max()));
         self.sent = self.sent.max(Some(landed.key().range().max()));
     }
 

@@ -1,9 +1,18 @@
 //! The send's phases against the real send state: whatever order the budget, the upload's
-//! parts, the guard and the commit's answer come in, no byte goes to a create-only upload
-//! once the guard has turned to replace, and the ledger is told a put was asked exactly when
-//! a commit that reached the store can have published it (the bugs of the commits that
-//! restarted a create-only send, took the guard at the begin, and kept a refused commit out
-//! of the ledger).
+//! parts, the guard and the commit's answer come in, three laws hold (the bugs of the commits
+//! that restarted a create-only send, took the guard at the begin, and kept a refused commit
+//! out of the ledger):
+//! - no byte goes to a create-only upload once the guard has turned to replace, and an upload
+//!   is begun as a replace only under a guard that says replace or after the read-back of a
+//!   torn object forced one (so another writer's object under the key is never written over
+//!   while the guard is create-only);
+//! - the ledger is told the file's id once for each commit that may have published it, and
+//!   never for a commit a second read of the staged file failed before it published anything.
+//!
+//! The fake store models a commit that fails before publishing (its own error, a second read
+//! that gave nothing) and a commit that publishes and then loses its answer. It cannot model
+//! a part that landed while its answer was lost, nor an object another writer puts after the
+//! send began.
 
 use super::*;
 use crate::mem::reread::{Rereads, RereadsUpload};
@@ -16,6 +25,8 @@ struct Seen {
     uploads: Vec<(WriteMode, u64)>,
     /// Commits asked of the store.
     commits: u32,
+    /// The next commit publishes and then fails with a lost answer.
+    lose_answer: bool,
     /// The error of the newest commit, if it failed.
     failed_commit: Option<StoreError>,
 }
@@ -66,8 +77,11 @@ impl Upload for SpyUpload {
 
     async fn commit(self) -> Result<FileInfo, StoreError> {
         let seen = Arc::clone(&self.seen);
-        let committed = self.inner.commit().await;
+        let mut committed = self.inner.commit().await;
         let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if std::mem::take(&mut seen.lose_answer) && committed.is_ok() {
+            committed = Err(transient());
+        }
         seen.commits = seen.commits.saturating_add(1);
         seen.failed_commit = committed.as_ref().err().cloned();
         committed
@@ -136,6 +150,11 @@ impl ObjectStore for Spy {
     }
 }
 
+/// The other writer's object under the key.
+fn other_bytes() -> Vec<u8> {
+    encode_pages(1, 0x5A)
+}
+
 /// What the replica holds under the key before the send.
 #[derive(Clone, Copy, Debug)]
 enum Held {
@@ -158,6 +177,8 @@ enum Commit {
     SecondReadRefused,
     /// A second read of the staged file comes back changed.
     SecondReadChanged,
+    /// The store publishes the object and the answer is lost.
+    AnswerLost,
 }
 
 /// One answer to a question about the upload's parts.
@@ -195,6 +216,7 @@ fn scenario() -> impl Strategy<Value = Scenario> {
         1 => Just(Commit::StoreFails),
         1 => Just(Commit::SecondReadRefused),
         1 => Just(Commit::SecondReadChanged),
+        1 => Just(Commit::AnswerLost),
     ];
     let part = prop_oneof![
         3 => Just(Part::Room),
@@ -239,7 +261,7 @@ fn run(scenario: &Scenario) {
             key(1),
             &bytes[..bytes.len() / 2],
         )),
-        Held::Other => drop(put_bytes(&spy.inner.inner, key(1), &encode_pages(1, 0x5A))),
+        Held::Other => drop(put_bytes(&spy.inner.inner, key(1), &other_bytes())),
     }
     let nth = scenario.nth_read;
     match scenario.commit {
@@ -249,7 +271,10 @@ fn run(scenario: &Scenario) {
             staging.log().fail_held_read = Some((nth, super::reread::refused_read()));
         }
         Commit::SecondReadChanged => staging.log().flip_held_read = Some(nth),
+        Commit::AnswerLost => spy.seen().lose_answer = true,
     }
+    let other = encode_pages(1, 0x5A);
+    crate::reach::TOLD.with_borrow_mut(Vec::clear);
     let seconds = [super::reread::refused_read(), crate::mem::reread::lost()];
     let stores = (&Staging(&staging), &Replica(&spy));
     let mut reach = ReplicaReach::at(UploadState::At(None));
@@ -257,7 +282,8 @@ fn run(scenario: &Scenario) {
     let mut guard = WriteMode::New;
     // What each create-only upload had been handed when the guard turned.
     let mut frozen: Vec<u64> = Vec::new();
-    let mut asked = false;
+    let mut told = 0_usize;
+    let mut begun = 0_usize;
     for (n, (budget, parts)) in scenario.steps.iter().enumerate() {
         if scenario.turns_at == Some(n) && guard == WriteMode::New {
             guard = WriteMode::Replace;
@@ -279,6 +305,7 @@ fn run(scenario: &Scenario) {
             }));
         }
         let commits = spy.seen().commits;
+        let before = commits;
         let mut left = *budget;
         let with = (&witnesses, guard, OtherWriter::Stop);
         let stepped = block_on(upload_step(
@@ -296,12 +323,41 @@ fn run(scenario: &Scenario) {
                 .failed_commit
                 .as_ref()
                 .is_some_and(|err| seconds.contains(err));
-        asked |= reached;
+        told = told.saturating_add(usize::from(reached));
         assert_eq!(
-            reach.own_reach().is_some(),
-            asked,
-            "step {n}: the ledger is told of a put exactly when its commit may have published"
+            reach.own_reach(),
+            (told > 0).then(|| txid(1)),
+            "step {n}: the ledger knows the id exactly when a commit may have published it"
         );
+        crate::reach::TOLD.with(|log| {
+            assert_eq!(
+                *log.borrow(),
+                vec![txid(1); told],
+                "step {n}: the ledger is told once for each commit that may have published"
+            );
+        });
+        for (at, (mode, _)) in seen.uploads.iter().enumerate().skip(begun) {
+            let forced = matches!(scenario.held, Held::Torn) && before >= 1;
+            match mode {
+                WriteMode::Replace => assert!(
+                    guard == WriteMode::Replace || forced,
+                    "step {n}: upload {at} was begun as a replace under a create-only guard"
+                ),
+                WriteMode::New => assert_eq!(
+                    guard,
+                    WriteMode::New,
+                    "step {n}: upload {at} was begun create-only under a replace guard"
+                ),
+            }
+        }
+        begun = seen.uploads.len();
+        if guard == WriteMode::New && matches!(scenario.held, Held::Other) {
+            assert_eq!(
+                read_all(&spy.inner.inner, &key(1)),
+                other,
+                "step {n}: another writer's object was written over under a create-only guard"
+            );
+        }
         if guard == WriteMode::Replace {
             for (at, (mode, handed)) in seen.uploads.iter().enumerate() {
                 if *mode == WriteMode::New {

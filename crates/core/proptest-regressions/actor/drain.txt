@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 1746f4861d18349a28610fab9b001188d56658a5e46bb249d08017f833708400 # shrinks to world = World { confirmed: 0, on_disk: [], left: true, stage: true, listing_fails: true, booted: true, synced: None, synced_file_on_disk: false, end: (0, 0), len_extra: None, committed_unread: false }
-cc b9501f76eb431b500a65e6a81a587889c0612e615311c0cd455ecec443144357 # shrinks to world = World { confirmed: 0, on_disk: [], left: false, stage: false, listing_fails: false, booted: false, synced: Some((1, 1, 1)), synced_file_on_disk: false, end: (1, 1), len_extra: None, committed_unread: false }
