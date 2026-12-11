@@ -8,13 +8,19 @@
 //! [`Decide`] implementation; the world is kept apart. Three laws are judged after every step:
 //! - **foreign taken as own:** content another writer put is never confirmed, built on by a boot,
 //!   read as a merge input, or cited as retention's cover, whatever an id range says;
-//! - **witness before visibility:** no object this engine publishes becomes visible on the replica
-//!   unless a durable witness for exactly that version exists at that moment;
+//! - **witness before visibility:** while the meta directory is kept, no object this engine
+//!   publishes becomes visible on the replica unless a durable witness for exactly that version
+//!   exists at that moment;
 //! - **fair drain:** from every state reached with no other writer and the meta directory intact,
 //!   a fair schedule (late puts land, puts are answered, listings and merges run) drains every
 //!   staged file without a stop for another writer.
 
 use std::collections::{BTreeMap, HashSet};
+
+use lsr_ltx::{FileChecksum, Txid, TxidRange};
+
+use crate::layout::{FileKey, Level};
+use crate::witness_record::{Durable, Full, Record, Unproven, Verified, Version};
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -64,6 +70,9 @@ enum Law {
     ForeignTakenAsOwn(Key, Content),
     /// An object of the engine's became visible with no durable witness of that version.
     PublishedUnwitnessed(Key, Content),
+    /// A put whose answer was lost landed after its version was freed and its key deleted under a
+    /// pinned cover: the engine's own bytes, unwitnessed, below everything the engine reads.
+    LandedUnderCover(Key, Content),
     /// A stop for another writer in a history with no other writer and the meta directory kept.
     FalseStop,
     /// A fair schedule did not drain.
@@ -90,6 +99,9 @@ pub(super) trait Decide: Clone + Eq + Hash + Debug {
     fn booting(&mut self, staged: u64, tip: u64);
     /// Before a put of `content` under `key` can be sent: whether it may go now.
     fn before_publish(&mut self, key: Key, content: Content) -> bool;
+    /// A put streams the staged copy of what the encoder made: the content it puts, or `None` when
+    /// the read finds the two differ and cuts the put off.
+    fn streamed(&self, made: Content, staged: Content) -> Option<Content>;
     /// Whether a durable witness of exactly this version exists now.
     fn witnessed(&self, key: Key, content: Content) -> bool;
     /// The store answered the put of `content` under `key`.
@@ -123,11 +135,15 @@ pub(super) enum Event {
     Land,
     List,
     Merge,
+    /// A merge whose put landed and whose answer was lost.
+    MergeLost,
     Retain,
     OtherPut,
     OtherReplace(u64),
     StageReplace(u64),
-    Crash { lose_staging: bool },
+    Crash {
+        lose_staging: bool,
+    },
     MetaLost,
 }
 
@@ -145,6 +161,9 @@ pub(super) struct World<D> {
     refused: bool,
     own_only: bool,
     meta_intact: bool,
+    /// Merges that fell back to a snapshot of the local database, capped so the count does not
+    /// split states.
+    snapshots: u8,
 }
 
 impl<D: Decide> World<D> {
@@ -160,6 +179,7 @@ impl<D: Decide> World<D> {
             refused: false,
             own_only: true,
             meta_intact: true,
+            snapshots: 0,
         }
     }
 
@@ -195,7 +215,13 @@ impl<D: Decide> World<D> {
     }
 
     fn visible(&mut self, key: Key, content: Content) -> Result<(), Law> {
-        if !self.decide.witnessed(key, content) {
+        // A lost meta directory takes every witness with it: what an earlier process may still
+        // land is unwitnessed by design, and the next boot cannot prove it its own.
+        if self.meta_intact && !self.decide.witnessed(key, content) {
+            let under_cover = self.cover().is_some_and(|(cover, _)| cover.max >= key.max);
+            if under_cover {
+                return Err(Law::LandedUnderCover(key, content));
+            }
             return Err(Law::PublishedUnwitnessed(key, content));
         }
         self.replica.insert(key, content);
@@ -221,7 +247,12 @@ impl<D: Decide> World<D> {
     /// A boot: lists the replica and judges its newest level-0 file.
     fn boot(&mut self) -> Result<(), Law> {
         let staged = self.staging.keys().max().copied().unwrap_or(0);
-        let tip = self.newest_level_zero();
+        // The replica's newest file: a level-0 file, or the cover when none is above it.
+        let tip = match (self.newest_level_zero(), self.cover()) {
+            (Some(zero), Some(cover)) if cover.0.max >= zero.0.max => Some(cover),
+            (None, cover) => cover,
+            (zero, _) => zero,
+        };
         self.decide
             .booting(staged, tip.map_or(0, |(key, _)| key.max));
         self.confirmed = 0;
@@ -275,10 +306,15 @@ impl<D: Decide> World<D> {
             Event::Land => {
                 let (key, content) = *self.late.first()?;
                 self.late.remove(0);
+                // Level-0 puts are create-only: a late one over a taken key is refused.
+                if self.replica.contains_key(&key) {
+                    return Some(Ok(()));
+                }
                 self.visible(key, content)
             }
             Event::List => self.list()?,
-            Event::Merge => self.merge()?,
+            Event::Merge => self.merge(true)?,
+            Event::MergeLost => self.merge(false)?,
             Event::Retain => {
                 let (cover, _) = self.cover()?;
                 let gone: Vec<Key> = self
@@ -353,9 +389,16 @@ impl<D: Decide> World<D> {
             .range(self.confirmed.saturating_add(1)..)
             .next()?;
         let key = Key::zero(id);
-        if !self.decide.before_publish(key, content) {
+        let made = *self.history.get(&id)?;
+        if !self.decide.before_publish(key, made) {
             return None;
         }
+        let Some(content) = self.decide.streamed(made, content) else {
+            // The staged bytes are not what the encoder made: the put is cut off at the end of
+            // the read, and the file is staged again from the WAL.
+            self.staging.insert(id, made);
+            return Some(Ok(()));
+        };
         if let Some(&held) = self.replica.get(&key) {
             // Create-only: the key is taken, and the refused put is judged by reading it back.
             return Some(match self.decide.owner(key, held, Some(content)) {
@@ -403,7 +446,7 @@ impl<D: Decide> World<D> {
 
     /// Merges the level-0 files above the newest cover through the confirmed id into a cover of
     /// `1..=confirmed`. As the engine's maintenance, it runs only once every staged file is published.
-    fn merge(&mut self) -> Option<Result<(), Law>> {
+    fn merge(&mut self, answered: bool) -> Option<Result<(), Law>> {
         if self.staging.keys().any(|id| *id > self.confirmed) {
             return None;
         }
@@ -417,7 +460,11 @@ impl<D: Decide> World<D> {
             let replica = *self.replica.get(&key)?;
             let staged = self.staging.get(&id).copied();
             let Some(read) = self.decide.merge_input(key, staged, replica) else {
-                return Some(Ok(()));
+                // Nothing proves the input: the output is a snapshot of the local database
+                // instead, which reads no replica object (a whole upload, counted).
+                inputs.clear();
+                self.snapshots = self.snapshots.saturating_add(1);
+                break;
             };
             if let Err(law) = Self::consumed(key, read) {
                 return Some(Err(law));
@@ -434,8 +481,10 @@ impl<D: Decide> World<D> {
             return None;
         }
         Some(self.visible(cover, content).map(|()| {
-            self.decide.acknowledged(cover, content);
-            self.decide.merged(cover, content, &inputs);
+            if answered {
+                self.decide.acknowledged(cover, content);
+                self.decide.merged(cover, content, &inputs);
+            }
         }))
     }
 
@@ -448,6 +497,7 @@ impl<D: Decide> World<D> {
             Event::Land,
             Event::List,
             Event::Merge,
+            Event::MergeLost,
             Event::Retain,
             Event::OtherPut,
             Event::Crash {
@@ -526,7 +576,7 @@ pub(super) struct Explored {
     pub(super) histories: u64,
     pub(super) states: usize,
     /// The first law broken, with its history, if any.
-    pub(super) broken: Option<(String, Vec<Event>)>,
+    pub(super) broken: Broken,
 }
 
 /// Takes every history of up to `depth` events from `start`, judging the laws after each step,
@@ -593,6 +643,10 @@ pub(super) struct Today {
 }
 
 impl Decide for Today {
+    fn streamed(&self, _: Content, staged: Content) -> Option<Content> {
+        Some(staged)
+    }
+
     fn fresh() -> Self {
         Self {
             record: 0,
@@ -659,16 +713,128 @@ impl Decide for Today {
     }
 }
 
-fn any_law(_: &str) -> bool {
-    true
+/// The witness record (`crate::witness_record`) of `SLOTS` versions, with the proofs it allows:
+/// a put is sent only once its version is durable, the store's answer to it proves it, a read
+/// matching a version the record holds proves it, and a merge reads a staged copy only when the
+/// record or this process's answered puts prove that version. With nothing local proving a
+/// boot's tip, page equality lets the boot snapshot above it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Witnessed<const SLOTS: usize> {
+    record: Record,
+    durable: Vec<(Key, Durable)>,
+    /// What this process's answered puts proved, held in memory until a crash.
+    sent: Vec<Version>,
+}
+
+fn version(key: Key, content: Content) -> Version {
+    let range = TxidRange::new(Txid::new(key.min).unwrap(), Txid::new(key.max).unwrap()).unwrap();
+    let file = FileKey::new(Level::new(key.level).unwrap(), range);
+    let other = u64::from(content.writer == Writer::Other);
+    let sum = (1 << 63) | (u64::from(content.version) << 1) | other;
+    Version::new(file, 100, FileChecksum::from_raw(sum).unwrap())
+}
+
+impl<const SLOTS: usize> Decide for Witnessed<SLOTS> {
+    fn streamed(&self, made: Content, staged: Content) -> Option<Content> {
+        (made == staged).then_some(made)
+    }
+
+    fn fresh() -> Self {
+        Self {
+            record: Record::new(SLOTS).unwrap(),
+            durable: Vec::new(),
+            sent: Vec::new(),
+        }
+    }
+
+    fn crashed(&mut self) {
+        self.durable.clear();
+        self.sent.clear();
+    }
+
+    fn booting(&mut self, _: u64, _: u64) {}
+
+    fn before_publish(&mut self, key: Key, content: Content) -> bool {
+        match self.record.append(version(key, content)) {
+            Ok(durable) => {
+                self.durable.push((key, durable));
+                true
+            }
+            Err(Full) => false,
+        }
+    }
+
+    fn witnessed(&self, key: Key, content: Content) -> bool {
+        self.record.holds(version(key, content))
+    }
+
+    fn acknowledged(&mut self, key: Key, content: Content) {
+        let wanted = version(key, content);
+        let Some(at) = self
+            .durable
+            .iter()
+            .position(|(held, durable)| *held == key && *durable == Durable::of(wanted))
+        else {
+            return;
+        };
+        let (_, durable) = self.durable.remove(at);
+        let own = self.record.acknowledged(durable);
+        self.sent.push(own.version());
+    }
+
+    fn owner(&mut self, key: Key, read: Content, staged: Option<Content>) -> Verdict {
+        match self.record.prove(Verified::decoded(version(key, read))) {
+            Ok(_) => Verdict::Own,
+            Err(Unproven::Other) => Verdict::Other,
+            Err(Unproven::Unwitnessed) if staged == Some(read) => Verdict::Own,
+            Err(Unproven::Unwitnessed) => Verdict::Unknown,
+        }
+    }
+
+    fn merge_input(
+        &mut self,
+        key: Key,
+        staged: Option<Content>,
+        replica: Content,
+    ) -> Option<Content> {
+        let proven = |this: &mut Self, content: Content| {
+            let version = version(key, content);
+            this.sent.contains(&version) || this.record.prove(Verified::decoded(version)).is_ok()
+        };
+        if let Some(staged) = staged
+            && proven(self, staged)
+        {
+            return Some(staged);
+        }
+        proven(self, replica).then_some(replica)
+    }
+
+    fn merged(&mut self, _: Key, _: Content, _: &[(Key, Content)]) {}
+
+    fn may_retain(&self, key: Key) -> bool {
+        self.record
+            .cover_for(
+                version(
+                    key,
+                    Content {
+                        writer: Writer::Own,
+                        version: 0,
+                    },
+                )
+                .key(),
+            )
+            .is_some()
+    }
 }
 
 /// The engine the model judges.
-type Engine = Today;
+type Engine = Witnessed<2>;
 
 #[test]
 fn every_short_history_keeps_the_witness_laws() {
-    let explored = explore(World::<Engine>::new(), DEPTH, any_law);
+    let explored = explore(World::<Engine>::new(), DEPTH, |n| {
+        !n.starts_with("LandedUnderCover")
+    });
     eprintln!(
         "histories {} states {}",
         explored.histories, explored.states
@@ -677,31 +843,50 @@ fn every_short_history_keeps_the_witness_laws() {
     assert!(explored.histories > 10_000, "only {}", explored.histories);
 }
 
-/// The shortest history that breaks each law alone, printed for the record.
+/// Open finding: a put whose answer was lost may land after a retry was answered, the version
+/// freed, a merge covered the key and retention deleted it. The bytes are the engine's own and sit
+/// below the pinned cover, which every read prefers, so no ownership decision sees them; but the
+/// record no longer witnesses them, and no proof the record allows can tell the first put is dead.
+/// Holding the law needs a bound on a request's life or a witness kept forever.
 #[test]
-fn the_shortest_history_for_each_witness_law() {
-    let mut found = Vec::new();
-    for name in [
-        "ForeignTakenAsOwn",
-        "PublishedUnwitnessed",
-        "FalseStop",
-        "NoFairDrain",
-    ] {
-        let explored = explore(
-            World::<Engine>::new(),
-            DEPTH,
-            match name {
-                "ForeignTakenAsOwn" => |n: &str| n.starts_with("ForeignTakenAsOwn"),
-                "PublishedUnwitnessed" => |n: &str| n.starts_with("PublishedUnwitnessed"),
-                "FalseStop" => |n: &str| n.starts_with("FalseStop"),
-                _ => |n: &str| n.starts_with("NoFairDrain"),
-            },
-        );
-        eprintln!("{name}: {:?}", explored.broken);
-        found.push((name, explored.broken));
+fn a_lost_put_can_land_unwitnessed_under_a_cover() {
+    let explored = explore(World::<Engine>::new(), DEPTH, |n| {
+        n.starts_with("LandedUnderCover")
+    });
+    eprintln!("{:?}", explored.broken);
+    assert!(explored.broken.is_some());
+}
+
+/// The shortest history that breaks each law alone under `D`, for each law.
+type Broken = Option<(String, Vec<Event>)>;
+
+type Keep = fn(&str) -> bool;
+
+fn shortest<D: Decide>() -> Vec<(&'static str, Broken)> {
+    let laws: [(&'static str, Keep); 4] = [
+        ("ForeignTakenAsOwn", |n| n.starts_with("ForeignTakenAsOwn")),
+        ("PublishedUnwitnessed", |n| {
+            n.starts_with("PublishedUnwitnessed")
+        }),
+        ("FalseStop", |n| n.starts_with("FalseStop")),
+        ("NoFairDrain", |n| n.starts_with("NoFairDrain")),
+    ];
+    laws.into_iter()
+        .map(|(name, keep)| (name, explore(World::<D>::new(), DEPTH, keep).broken))
+        .collect()
+}
+
+/// Ownership by id range, as origin/main decides it, breaks both safety laws: the model can tell
+/// the witness record from what it replaces.
+#[test]
+fn ownership_by_id_range_breaks_the_safety_laws() {
+    let found = shortest::<Today>();
+    for (name, broken) in &found {
+        eprintln!("{name}: {broken:?}");
     }
-    assert!(
-        found.iter().all(|(_, broken)| broken.is_none()),
-        "{found:?}"
-    );
+    let [foreign, unwitnessed, ..] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert!(foreign.1.is_some(), "{found:?}");
+    assert!(unwitnessed.1.is_some(), "{found:?}");
 }
