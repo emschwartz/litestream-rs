@@ -8,12 +8,15 @@
 //! actor's: a sync step stages the next file (a bridge where the ledger says the id is in doubt),
 //! the uploader puts the file after the confirmed one or lists first, a listing's newest file is
 //! judged by its bytes against staging, a staged file lost twice is dropped with what follows it,
-//! and a boot lists, drops what diverged and recovers. Any listed tail may read torn, whoever put
+//! and a boot lists, drops what diverged and recovers. A maintenance listing may come between any
+//! two steps, and a restart's boot may be refused the sweep of open uploads, so a bridge still in
+//! flight lands after it (`docs/decisions/D206.md`). Any listed tail may read torn, whoever put
 //! it and whatever staging holds under its key, so two faults may meet on one key: a staged copy
 //! lost or other while the replica's object under it reads torn (`docs/decisions/D495.md`).
 //! Three laws are judged at every step:
 //! - an own put is never judged another writer's (a stop for another writer names a file only
-//!   another writer put);
+//!   another writer put), but maintenance's stop over an earlier process's lost put at an id
+//!   nothing of this process reaches, which `docs/decisions/D495.md` accepts as fail-safe;
 //! - another writer's file is never taken as this engine's past what the simulator's judge takes
 //!   as this process's own (`Runner::go_owed`): what it staged, sent a put for, or holds a takeover
 //!   record through (a bridge's ids, `docs/decisions/D425.md`). It is never confirmed as this
@@ -35,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use lsr_ltx::{Txid, TxidRange};
 
-use super::{Remember, ReplicaReach, Takeovers, boot_doubt, boot_drop_through};
+use super::{Owner, Remember, ReplicaReach, Takeovers, boot_doubt, boot_drop_through};
 use crate::layout::{FileKey, Level};
 use crate::takeover::TakeoverRecord;
 use crate::upload::UploadState;
@@ -131,6 +134,9 @@ enum Event {
     Drop,
     OtherPut,
     Land(usize),
+    /// A maintenance listing (`Actor::listing_untrusted`): it stops for another writer over a
+    /// newest file the engine's ownership answer calls another writer's.
+    Maintain,
     /// A restart. `wipe`: the staging directory and the record are gone. `torn`: the boot's
     /// listing reads the replica's newest file torn. `lose`: the boot drops the newest staged
     /// file, which failed verification twice, with nothing after it.
@@ -139,6 +145,9 @@ enum Event {
         torn: bool,
         lose: bool,
     },
+    /// A restart whose boot may not sweep the replica's open uploads (a bucket that refuses to
+    /// list them, `docs/decisions/D206.md`): a bridge still in flight may land after it.
+    CrashUnswept,
     /// The operator answers a stop for another writer as the simulator does
     /// (`Runner::resolve_other_writer`): `lsr trust-local` writes a takeover record through the
     /// replica's newest id, and the engine starts again.
@@ -417,6 +426,7 @@ impl World {
         match event {
             Event::Resolve => None,
             Event::Stage => self.stage(),
+            Event::Maintain => self.maintain(),
             Event::Send(answer) => self.send(answer),
             Event::List { torn } => self.list_first(torn),
             Event::Drop => {
@@ -447,6 +457,10 @@ impl World {
                 }
                 Some(Ok(()))
             }
+            Event::CrashUnswept => {
+                self.boot_possible(false, false).then_some(())?;
+                Some(self.boot(false, false))
+            }
             Event::Crash { wipe, torn, lose } => {
                 // The next boot's sweep aborts a bridge still in flight, a replace of one too: it
                 // goes in parts whatever its size. Nothing revokes a single put already sent.
@@ -464,8 +478,7 @@ impl World {
     /// A maintenance listing may come at any tick (`Actor::listing_untrusted`): it stops for a
     /// newest file past the engine's own reach. One the simulator's judge calls another writer's
     /// (`Runner::go_owed`) it must stop for, judged after every step as the simulator judges
-    /// every tick. Its stop for an own file is not branched on here: a stop for another writer
-    /// is reached through the uploader's listings and the boot.
+    /// every tick. Its stop for an own file is the event `Event::Maintain` (`Self::maintain`).
     fn maintenance_misses(&self) -> Result<(), Law> {
         let Some(engine) = self.engine.as_ref() else {
             return Ok(());
@@ -480,6 +493,25 @@ impl World {
             return Err(Law::OtherWriterMissed(key));
         }
         Ok(())
+    }
+
+    /// A maintenance listing that stops for another writer (`Actor::listing_untrusted`): only
+    /// another writer's file may cause it. One that plans nothing changes nothing here.
+    fn maintain(&mut self) -> Option<Result<(), Law>> {
+        let engine = self.engine.as_ref()?;
+        let newest = self.replica_newest();
+        let owner = engine.reach.owner(txid(newest), txid(engine.pos));
+        (owner == Owner::Foreign).then_some(())?;
+        let (key, content) = self.listed_tail(newest)?;
+        let reached = newest <= self.judged_ours();
+        if content.writer == Writer::Own && !reached {
+            // An earlier process's lost put at an id nothing of this process reaches: the
+            // fail-safe stop docs/decisions/D495.md accepts.
+            self.engine = None;
+            self.refused = true;
+            return Some(Ok(()));
+        }
+        Some(self.foreign(key))
     }
 
     /// What the simulator's judge takes as this process's own (`Runner::go_owed`): what it
@@ -804,6 +836,8 @@ impl World {
             Event::List { torn: true },
             Event::Drop,
             Event::OtherPut,
+            Event::Maintain,
+            Event::CrashUnswept,
             Event::Crash {
                 wipe: false,
                 torn: false,
@@ -1117,4 +1151,23 @@ fn every_short_history_after_a_lost_replace_of_a_bridge_keeps_the_three_laws() {
 fn a_drop_above_the_file_in_doubt_burns_nothing() {
     let reach = ReplicaReach::booted(UploadState::At(txid(1)), txid(2), txid(3));
     assert_eq!(reach.drop_through(txid(3), txid(3).unwrap(), None), txid(1));
+}
+
+/// The bridge `1-2`'s put loses its answer, a listing finds nothing, and a drop takes the staged
+/// bridge (the record through 2 already covers it). A restart whose boot may not sweep open
+/// uploads leaves the bridge's put to land after it, and a maintenance listing comes before
+/// anything is staged. The held record covers 2: the file is the engine's own, and maintenance
+/// must not stop for another writer over it.
+#[test]
+fn a_late_bridge_at_ids_the_held_record_covers_is_not_another_writers() {
+    let history = [
+        Event::Stage,
+        Event::Send(Answer::Lost),
+        Event::List { torn: false },
+        Event::Drop,
+        Event::CrashUnswept,
+        Event::Land(0),
+        Event::Maintain,
+    ];
+    assert_eq!(replay(&history), Ok(()));
 }
