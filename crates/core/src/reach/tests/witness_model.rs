@@ -73,6 +73,11 @@ enum Law {
     /// An own object visible again after its witness was freed outlived every cover the record
     /// pins over it.
     GhostUncovered(Key, Content),
+    /// A boot judged an own object visible again after its witness was freed: the file at the
+    /// replica's newest id must always be one the record can prove or another writer's, so the
+    /// level-0 file a boot reads before a cover ending at the same id (`upload::listed_tail`) can
+    /// never send it to page equality or a stop.
+    GhostJudged(Key, Content),
     /// An own object a restore may read does not hold this database's history.
     RestoreUnsound(Key, Content),
     /// A stop for another writer in a history with no other writer and the meta directory kept.
@@ -304,6 +309,9 @@ impl<D: Decide> World<D> {
             .get(&key.max)
             .copied()
             .filter(|_| key.level == 0);
+        if self.meta_intact && self.ghosts.contains(&(key, read)) {
+            return Err(Law::GhostJudged(key, read));
+        }
         match self.decide.owner(key, read, staged) {
             Verdict::Own => {
                 Self::consumed(key, read)?;
@@ -1018,13 +1026,14 @@ type Broken = Option<(String, Vec<Event>)>;
 type Keep = fn(&str) -> bool;
 
 fn shortest<D: Decide>() -> Vec<(&'static str, Broken)> {
-    let laws: [(&'static str, Keep); 6] = [
+    let laws: [(&'static str, Keep); 7] = [
         ("ForeignTakenAsOwn", |n| n.starts_with("ForeignTakenAsOwn")),
         ("PublishedUnwitnessed", |n| {
             n.starts_with("PublishedUnwitnessed")
         }),
         ("GhostUncovered", |n| n.starts_with("GhostUncovered")),
         ("RestoreUnsound", |n| n.starts_with("RestoreUnsound")),
+        ("GhostJudged", |n| n.starts_with("GhostJudged")),
         ("FalseStop", |n| n.starts_with("FalseStop")),
         ("NoFairDrain", |n| n.starts_with("NoFairDrain")),
     ];
