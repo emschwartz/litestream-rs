@@ -25,9 +25,8 @@
 
 use lsr_ltx::{Txid, TxidRange};
 
-use crate::layout::FileKey;
 use crate::takeover::TakeoverRecord;
-use crate::upload::UploadState;
+use crate::upload::{MayHaveLanded, UploadState};
 
 /// Whose a listed id is, as far as this engine can tell without reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,10 +204,10 @@ impl ReplicaReach {
         self.upload = state;
     }
 
-    /// This engine asked the store to commit `key`: whatever the answer, the replica may now
+    /// This engine asked the store to commit a file: whatever the answer, the replica may now
     /// hold it.
-    pub(crate) fn asked(&mut self, key: FileKey) {
-        self.sent = self.sent.max(Some(key.range().max()));
+    pub(crate) fn asked(&mut self, landed: MayHaveLanded) {
+        self.sent = self.sent.max(Some(landed.key().range().max()));
     }
 
     /// What the replica was known to hold is gone from it: a listing first, from nothing.

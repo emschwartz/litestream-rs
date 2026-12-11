@@ -118,7 +118,9 @@ use boot::{BootStep, Listed, Takeover, boot_listing, boot_wal_of, notice_refused
 use clock::EngineClock;
 pub use once::{FinalSnapshot, FinalSnapshotFailure};
 pub use once_retention::FinalRetention;
-use parts::{Cap, Course, Engine, Kept, Sliced, SlicedJob, Stop, Tail, TaskRestorePoint};
+use parts::{
+    Cap, Course, Engine, Kept, ResetRead, Sliced, SlicedJob, Stop, Tail, TaskRestorePoint,
+};
 use state::Live;
 pub use state::{Degraded, Phase, Task};
 
@@ -149,7 +151,7 @@ use crate::maintain::{
 };
 use crate::pages::{PageChecksumTable, Seeding, snapshot_clears};
 use crate::position::{Position, SyncedThrough, WalFileLen};
-use crate::publish::{Handoff, Why};
+use crate::publish::Why;
 use crate::reach::{Owner, Remember, ReplicaReach, boot_doubt, boot_drop_through};
 use crate::recover::{
     BootWal, FrameCheck, Miss, NewestStagedFile, PositionSource, Probes, RecoverEvent, Recovered,
@@ -1759,8 +1761,26 @@ impl Actor {
             return Err(Fault::PageSizeChanged { was, now: size });
         }
         self.engine.page_size = Some(size);
+        let read = ResetRead::of(committed, reader.header().salts(), len);
+        let snapshotting;
         let step = match self.plan_step(len, &mut reader, committed)? {
-            Ok(step) => step,
+            Ok(step) => {
+                snapshotting = matches!(step, Step::Snapshot { .. });
+                step
+            }
+            // The same verdict over the same reads the snapshot taken under this reset already
+            // acted on: it holds everything the stale frames could, and a second would read the
+            // whole database again, on every wake, until a commit changes the index.
+            Err(Stepped::Resnapshot(SnapshotCause::GenerationChanged))
+                if self.pending().is_none()
+                    && read.is_some()
+                    && self.engine.snapshot_read == read =>
+            {
+                return Ok(Stepped::Synced {
+                    files: 0,
+                    proof: None,
+                });
+            }
             Err(verdict) => {
                 // The frames are read after the length and the header: a TRUNCATE checkpoint
                 // that lands between shows as frames gone from a file now shorter than the one
@@ -1794,6 +1814,9 @@ impl Actor {
         )
         .await
         .map_err(|failed| failed.fault)?;
+        if snapshotting {
+            self.engine.snapshot_read = read;
+        }
         Ok(self.absorb(synced, committed.end(), &*env.wal))
     }
 
@@ -2044,7 +2067,6 @@ impl Actor {
             self.engine.maintain.passed_over,
             self.engine.job_went_last(),
         );
-        let progress = self.engine.in_flight.progress();
         self.engine.syncs_ahead = 0;
         self.engine.set_job_went_last(false);
         // Owed or in its own turn, an upload tick is one that passed prune and maintenance over.
@@ -2058,6 +2080,7 @@ impl Actor {
             .map_or(u32::MAX, NonZeroU32::get);
         let mut last = Did::Nothing;
         let mut budget = self.kept.cfg.upload.bytes_per_tick.get();
+        let tick_budget = budget;
         for _ in 0..limit {
             let plan = plan_upload(
                 &self.engine.reach.state(),
@@ -2079,13 +2102,14 @@ impl Actor {
             )
             .await;
             match uploaded {
-                // The send stopped for parts its upload has in flight and read nothing: not a
-                // slice, and no turn taken. The tick goes on to its other work; the upload
+                // The send stopped for parts its upload has in flight and read nothing (the
+                // tick's budget is whole, which a send begun again cannot fake by reaching the
+                // offset it had): not a slice, and no turn taken. The tick goes on to its other work; the upload
                 // wakes this task when a part ends (`docs/decisions/D233.md`).
                 Ok(None)
                     if last == Did::Nothing
                         && self.engine.in_flight.waits()
-                        && self.engine.in_flight.progress() == progress =>
+                        && budget == tick_budget =>
                 {
                     (self.engine.syncs_ahead, self.engine.maintain.passed_over) =
                         (turns.0, turns.1);

@@ -1798,6 +1798,7 @@ fn a_refused_put_over_a_longer_object_is_not_confirmed_by_its_ends() {
 
 mod endless;
 mod parts;
+mod phases;
 mod reread;
 mod slices;
 

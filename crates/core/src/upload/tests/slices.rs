@@ -447,3 +447,73 @@ fn a_tick_hands_the_replica_eight_mebibytes_unless_the_configuration_says_otherw
         QUARTER_MIB.saturating_mul(32)
     );
 }
+/// A send that has read less than a header when the guard turns to replace has nothing at the
+/// store to turn: it begins under the new guard where it stands, with no abort and no byte read
+/// twice.
+#[test]
+fn a_send_not_begun_when_the_guard_turns_begins_as_a_replace_where_it_stands() {
+    let (staging, witnesses, bytes) = staged_big();
+    let remote = Probe::default();
+    let state = UploadState::At(None);
+    let mut in_flight = InFlight::default();
+    let (first, _) = step(state, (&staging, &remote), &witnesses, &mut in_flight, 10);
+    assert_eq!(first, Ok(None));
+    assert_eq!(in_flight.sent(), Some(10));
+    assert!(remote.log().begins.is_empty(), "less than a header is read");
+    let guard = (&witnesses, WriteMode::Replace);
+    let (second, _) = step_as(
+        state,
+        (&staging, &remote),
+        guard,
+        &mut in_flight,
+        QUARTER_MIB,
+    );
+    assert_eq!(second, Ok(None));
+    assert_eq!(
+        in_flight.sent(),
+        Some(10 + QUARTER_MIB),
+        "a send that began again would read from its first byte"
+    );
+    let put = loop {
+        let (stepped, _) = step_as(
+            state,
+            (&staging, &remote),
+            guard,
+            &mut in_flight,
+            QUARTER_MIB,
+        );
+        if let Some(uploaded) = stepped.unwrap() {
+            break uploaded;
+        }
+    };
+    assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
+    assert_eq!(remote.log().modes, [WriteMode::Replace]);
+    assert_eq!(remote.log().aborts, 0);
+    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+}
+/// A send that held its file open reads on from what it holds, whether or not its upload is
+/// begun, so a staged file removed between two steps does not stop it (`Opened` follows the
+/// file, not the name). A send not begun when the guard turns used to be opened again by name
+/// when it restarted, and would have failed here.
+#[test]
+fn a_send_not_begun_when_its_staged_file_is_removed_goes_on_from_the_file_it_holds() {
+    let (staging, witnesses, bytes) = staged_big_held_open();
+    let remote = Probe::default();
+    let stores = (&staging, &remote);
+    let state = UploadState::At(None);
+    let mut in_flight = InFlight::default();
+    let (first, _) = step(state, stores, &witnesses, &mut in_flight, 10);
+    assert_eq!(first, Ok(None));
+    assert!(remote.log().begins.is_empty(), "less than a header is read");
+    block_on(staging.inner.delete(&[key(1)])).unwrap();
+    let guard = (&witnesses, WriteMode::Replace);
+    let put = loop {
+        let (stepped, _) = step_as(state, stores, guard, &mut in_flight, QUARTER_MIB);
+        if let Some(uploaded) = stepped.unwrap() {
+            break uploaded;
+        }
+    };
+    assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
+    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(staging.log().opens, 1);
+}

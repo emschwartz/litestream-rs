@@ -247,7 +247,7 @@ impl Actor {
         created_at_read: u64,
     ) -> Tick {
         let outcome = if let Some((inputs, level)) = job.merge() {
-            let (sent, guard) = (&self.engine.sent, self.guard());
+            let sent = &self.engine.sent;
             // Boxed, as the merge's slices are below: a merge's futures are the deepest the
             // replicator thread polls (`lsr_replica::stack`).
             let begun = Box::pin(Merging::begin(
@@ -255,7 +255,6 @@ impl Actor {
                 level,
                 (env.staging, env.remote),
                 sent,
-                guard,
             ));
             match begun.await {
                 Ok(merging) => {
@@ -555,8 +554,7 @@ impl Actor {
     }
 
     /// The next slice of the job part-way (`docs/decisions/D217.md` for a staged file's):
-    /// `None` when there is none, or when it waits for its upload's parts and handed nothing
-    /// over.
+    /// `None` when there is none, or when it only found its upload's parts in the way.
     pub(super) async fn sliced_unit<
         W: WalSource,
         P: PageSource,
@@ -575,7 +573,6 @@ impl Actor {
             went_last,
         } = self.engine.sliced.take()?;
         let budget = self.kept.cfg.upload.bytes_per_tick.get();
-        let before = sliced.handoff().sent;
         let sliced = match *sliced {
             Sliced::Snapshot(mut snapshot) => {
                 let sources = (&mut *env.wal, &mut *env.db, &mut self.engine.pages);
@@ -616,13 +613,10 @@ impl Actor {
                 }
             }
         };
-        let Handoff {
-            sent: bytes,
-            waits: waited,
-        } = sliced.handoff();
-        // A slice that handed bytes over before its parts were in the way is the tick's unit
-        // all the same: the tick has spent its bytes.
-        let unit = !waited || bytes != before;
+        let handoff = sliced.handoff();
+        // A slice that asked the store for anything but where its parts stand is the tick's unit,
+        // however it ended: the tick has spent its requests.
+        let unit = !handoff.idle();
         self.engine.sliced = Some(SlicedJob {
             job,
             sliced: Box::new(sliced),
@@ -631,6 +625,7 @@ impl Actor {
         if !unit {
             return None;
         }
+        let bytes = handoff.sent;
         self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
         Some(self.ran(Event::Sending { bytes }, now))
     }

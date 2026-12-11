@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index e099f930b..2df88907e 100644
+index 2fb16a382..eaf0eaf52 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
 @@ -320,6 +320,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
@@ -10,22 +10,22 @@ index e099f930b..2df88907e 100644
              let ids = (reach.vouched(), own_bound(reach));
              let (listed, _, _) =
                  list_step(state, staging, remote, newest_staged, ids, other_writer).await?;
-@@ -1007,6 +1008,7 @@ pub(crate) struct InFlight {
-     /// How many sends have started: a step that started one again from its first byte read
-     /// it, whatever the offset it reached says.
-     starts: u64,
+@@ -1058,6 +1059,7 @@ pub(crate) struct Sending {
+ #[derive(Debug, Default)]
+ pub(crate) struct InFlight {
+     sending: Option<Box<Sending>>,
 +    listed: bool,
  }
  
  /// The upload task's word that no send in flight is reading the staged files a caller is
-@@ -1134,6 +1136,10 @@ async fn put_step<L: Role, S: Role>(
-     other_writer: OtherWriter,
+@@ -1170,6 +1172,10 @@ async fn put_step<L: Role, S: Role>(
+     (guard, other_writer): (WriteMode, OtherWriter),
  ) -> Result<Option<Uploaded>, UploadFailed> {
      let state = reach.state();
 +    if in_flight.listed && sending.offset > 0 {
-+        abort(sending.open.take()).await;
++        sending.abort().await;
 +        return Err(fail(list_first(state), Fault::StoreTransient));
 +    }
      let token = sending.token;
-     let outcome = match sending.advance(staging, remote, budget).await {
-         Ok(stopped @ (Reached::Budget | Reached::Full)) => {
+     let outcome = match sending.advance(staging, remote, (budget, guard)).await {
+         Ok(Reached::Kept) => {
