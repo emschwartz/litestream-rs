@@ -6,8 +6,9 @@
 //!   is begun as a replace only under a guard that says replace or after the read-back of a
 //!   torn object forced one (so another writer's object under the key is never written over
 //!   while the guard is create-only);
-//! - the ledger is told the file's id once for each commit that may have published it, and
-//!   never for a commit a second read of the staged file failed before it published anything.
+//! - the ledger is told the file's id exactly when a commit may have published it, and never
+//!   for a commit a second read of the staged file failed before it published anything. That
+//!   it is told once is the token's: `MayHaveLanded` cannot be copied and `asked` consumes it.
 //!
 //! The fake store models a commit that fails before publishing (its own error, a second read
 //! that gave nothing) and a commit that publishes and then loses its answer. It cannot model
@@ -274,7 +275,6 @@ fn run(scenario: &Scenario) {
         Commit::AnswerLost => spy.seen().lose_answer = true,
     }
     let other = encode_pages(1, 0x5A);
-    crate::reach::TOLD.with_borrow_mut(Vec::clear);
     let seconds = [super::reread::refused_read(), crate::mem::reread::lost()];
     let stores = (&Staging(&staging), &Replica(&spy));
     let mut reach = ReplicaReach::at(UploadState::At(None));
@@ -329,13 +329,6 @@ fn run(scenario: &Scenario) {
             (told > 0).then(|| txid(1)),
             "step {n}: the ledger knows the id exactly when a commit may have published it"
         );
-        crate::reach::TOLD.with(|log| {
-            assert_eq!(
-                *log.borrow(),
-                vec![txid(1); told],
-                "step {n}: the ledger is told once for each commit that may have published"
-            );
-        });
         for (at, (mode, _)) in seen.uploads.iter().enumerate().skip(begun) {
             let forced = matches!(scenario.held, Held::Torn) && before >= 1;
             match mode {

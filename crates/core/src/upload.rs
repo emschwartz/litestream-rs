@@ -1661,8 +1661,9 @@ impl Sending {
 /// A key this engine asked the store to commit, whatever the answer: the replica may now hold
 /// it. Only a commit the store answered with something other than a second read that gave
 /// nothing makes one, so a refusal before anything was published never reaches the ledger
-/// ([`ReplicaReach::asked`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// ([`ReplicaReach::asked`]). It is neither `Clone` nor `Copy`: the commit makes one and
+/// `asked` consumes it, so a commit is told to the ledger once.
+#[derive(Debug)]
 pub(crate) struct MayHaveLanded(FileKey);
 
 impl MayHaveLanded {
@@ -1673,7 +1674,7 @@ impl MayHaveLanded {
     }
 
     /// The key.
-    pub(crate) const fn key(self) -> FileKey {
+    pub(crate) const fn key(&self) -> FileKey {
         self.0
     }
 }
