@@ -487,7 +487,7 @@ impl World {
         let Some((key, content)) = self.listed_tail(newest) else {
             return Ok(());
         };
-        let stops = txid(newest) > engine.reach.own_through(txid(engine.pos));
+        let stops = engine.reach.owner(txid(newest), txid(engine.pos)) == Owner::Foreign;
         let ours = self.judged_ours().max(num(engine.reach.confirmed()));
         if content.writer == Writer::Other && newest > ours && !stops {
             return Err(Law::OtherWriterMissed(key));
