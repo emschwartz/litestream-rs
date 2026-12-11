@@ -1,8 +1,9 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index 2533a7555..158c0b9ee 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1158,7 +1158,7 @@
-             Ok(Some(trailer)) => self.job.commit(trailer).await,
+@@ -1234,7 +1234,7 @@ impl Merging {
+             Ok(Some(trailer)) => self.job.publish(trailer, witness, !self.staged).await,
              Err(err) => {
                  self.job.abort().await;
 -                let again = self.staged

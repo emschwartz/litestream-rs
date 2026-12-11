@@ -1,8 +1,10 @@
+diff --git a/crates/core/src/fault/role.rs b/crates/core/src/fault/role.rs
+index a566d7611..ffde3ccea 100644
 --- a/crates/core/src/fault/role.rs
 +++ b/crates/core/src/fault/role.rs
-@@ -59,7 +59,7 @@
+@@ -99,7 +99,7 @@ impl<S: ObjectStore> Role for Staging<'_, S> {
+     type Target = crate::publish::ToLocal;
  
- impl<S: ObjectStore> Role for Staging<'_, S> {
      fn fault(err: &StoreError) -> Fault {
 -        Fault::from_staging(err)
 +        Fault::from_remote(err)

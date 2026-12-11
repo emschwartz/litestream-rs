@@ -1,9 +1,9 @@
 diff --git a/crates/core/src/actor/local.rs b/crates/core/src/actor/local.rs
-index c6a45fcaf..b1c3292e7 100644
+index d579b0453..1f0ebbb58 100644
 --- a/crates/core/src/actor/local.rs
 +++ b/crates/core/src/actor/local.rs
-@@ -188,7 +188,7 @@ impl Actor {
-         R: Role,
+@@ -271,7 +271,7 @@ impl Actor {
+         R: Remote,
      {
          let due = matches!(self.engine.course, Course::Unbooted)
 -            && self.kept.local == LocalTry::Open

@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..d58e208ed 100644
+index e4bf8d05c..ce269d420 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -103,11 +103,7 @@ impl Actor {
+@@ -104,11 +104,7 @@ impl Actor {
                  Err(tick) => *tick,
              });
          }
@@ -12,6 +12,6 @@ index 2bf0f6a71..d58e208ed 100644
 -            .empty
 -            .whole(self.kept.cfg.maintenance.top());
 +        let levels = EmptyLevels::default().whole(self.kept.cfg.maintenance.top());
-         let loaded = match self.engine.maintain.remembered.first_start() {
-             Some(own) => Ok(own),
-             None => Inventory::load_from(env.remote, &levels).await,
+         let (loaded, listed) = match self.engine.maintain.remembered.first_start() {
+             Some(own) => (Ok(own), false),
+             None => (Inventory::load_from(env.remote, &levels).await, true),

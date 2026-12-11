@@ -1,16 +1,16 @@
 diff --git a/crates/core/src/snapshot.rs b/crates/core/src/snapshot.rs
-index 4cd15ed0a..7bf18a8f1 100644
+index 7daed48cc..9e149a5a4 100644
 --- a/crates/core/src/snapshot.rs
 +++ b/crates/core/src/snapshot.rs
-@@ -164,6 +164,7 @@ pub(crate) struct Snapshotting {
-     open: Option<Open>,
+@@ -163,6 +163,7 @@ pub(crate) struct Snapshotting {
+     open: Option<Open<ToReplica>>,
      pub(crate) handoff: Handoff,
      pinned: bool,
 +    kept: Vec<Vec<u8>>,
  }
  
  impl Snapshotting {
-@@ -219,6 +220,7 @@ impl Snapshotting {
+@@ -218,6 +219,7 @@ impl Snapshotting {
              open: Some(open),
              handoff: Handoff::default(),
              pinned,
@@ -18,7 +18,7 @@ index 4cd15ed0a..7bf18a8f1 100644
          })
      }
  
-@@ -263,6 +265,7 @@ impl Snapshotting {
+@@ -262,6 +264,7 @@ impl Snapshotting {
              }
              self.filling
                  .encode(&plan, &mut reader, db, pages, self.pinned)?;
