@@ -439,5 +439,63 @@ fn a_merge_begun_again_as_a_replace_that_sends_what_it_sent_is_not_idle() {
     let tick = rig.tick(&mut actor, now);
     assert!(compacting(&actor), "{tick:?}");
     assert!(store_calls(&rig) > calls, "{tick:?}");
+    // The output sent again what the refused one had sent: the counts are equal, which is
+    // what once made the tick read as one that handed nothing over.
+    assert_eq!(handed(&actor), sent, "{tick:?}");
     assert_ne!(event(&tick), Some(&Event::Idle), "{tick:?}");
+}
+
+/// An engine whose replica holds its first snapshot and a level-0 file of exactly one read
+/// window of staging (128 KiB): its merge reads it whole in one request, and learns that it
+/// ended only from a second that returns no bytes.
+fn before_a_compaction_whose_input_fills_its_window() -> (Rig, Actor) {
+    let mut config = cfg();
+    config.upload.bytes_per_tick = NonZeroU64::new(SLICE).unwrap();
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(config);
+    rig.settle(&mut actor, T0);
+    rig.follow(&mut actor, T0, 20);
+    // Found by search: 246 pages that do not compress and one that does, in part, make the
+    // file 131072 bytes.
+    let mut pages: Vec<_> = (1..=246).map(|n| (pg(n), noise(n))).collect();
+    let mut last = noise(247);
+    last.iter_mut().skip(195).for_each(|byte| *byte = 0);
+    pages.push((pg(247), last));
+    rig.wal.append_tx(&pages, nz(247));
+    rig.settle(&mut actor, T0 + 1);
+    let size = Rig::files(&rig.remote, Level::ZERO)
+        .iter()
+        .map(|f| f.size)
+        .max();
+    assert_eq!(size, Some(131_072), "the input is one window");
+    (rig, actor)
+}
+
+/// A merge whose input ends on its read window's edge reads once more, for no bytes, to learn
+/// it: a slice that does so and then finds its upload's parts in the way asked the store and is
+/// not idle, though it raised no count of bytes read.
+#[test]
+fn a_read_that_returns_no_bytes_is_a_request_that_ends_an_idle_tick() {
+    let (mut rig, mut actor) = before_a_compaction_whose_input_fills_its_window();
+    let now = T0 + 60_000;
+    let mut asked_and_sent_nothing = 0;
+    for n in 0..200 {
+        if newest(&rig, Level::ONE).is_some() {
+            break;
+        }
+        let script: &[Flight] = if n < 4 || n % 2 == 0 {
+            &[Flight::Full; 4]
+        } else {
+            &[]
+        };
+        rig.remote.flights.lock().unwrap().extend(script);
+        let (calls, sent) = (store_calls(&rig), handed(&actor));
+        let tick = rig.tick(&mut actor, now);
+        rig.remote.flights.lock().unwrap().clear();
+        if compacting(&actor) && store_calls(&rig) > calls {
+            assert_ne!(event(&tick), Some(&Event::Idle), "{tick:?}");
+            asked_and_sent_nothing += usize::from(handed(&actor) == sent);
+        }
+    }
+    assert!(asked_and_sent_nothing > 0, "no tick asked and sent nothing");
 }
