@@ -3323,6 +3323,104 @@ fn deleting_a_distrusted_output_keeps_the_hold_over_a_damaged_input() {
     assert!(!state.held_over_damage(), "a level-2 file now covers it");
 }
 
+/// What can happen to a level held over a damaged input without ending the hold.
+#[derive(Clone, Debug)]
+enum Keeps {
+    /// A transient failure of the held level's merge.
+    Fails,
+    /// A merge whose output the store kept at the wrong size, and the delete of that output.
+    DistrustedOutput,
+    /// A failure at level 1 and at the snapshot's slot, and a merge into level 1 that worked.
+    OtherLevels,
+    /// A merge that found its inputs gone, and a delete of other files that failed.
+    Nothing,
+    /// A listing that shows the input standing, or a short one that shows nothing of it.
+    ListingsThatSettleNothing,
+}
+
+fn keeps() -> impl Strategy<Value = Keeps> {
+    prop_oneof![
+        Just(Keeps::Fails),
+        Just(Keeps::DistrustedOutput),
+        Just(Keeps::OtherLevels),
+        Just(Keeps::Nothing),
+        Just(Keeps::ListingsThatSettleNothing),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// A held level stays held over the same input under any sequence of failures and waits,
+    /// until it merges, its input is deleted, or a listing shows the input gone or covered
+    /// (`docs/decisions/D458.md`): each of those ends it, and nothing else does.
+    #[test]
+    fn a_held_level_stays_held_until_a_fact_ends_it(
+        steps in prop::collection::vec((keeps(), 0i64..400_000), 0..24),
+        ends in 0..4usize,
+    ) {
+        let damaged = key(1, 5, 5);
+        let held = || {
+            let mut state = MaintainState::default();
+            fail_a_compaction_at(&mut state, 2, vec![file(1, 5, 5, T0)]);
+            state.hold_over_damage(level(2), at(T0 + 300_000), Some(damaged));
+            state
+        };
+        let merge = || Job::Compact(CompactJob::new(inputs(&[file(1, 5, 5, T0)]), level(2)).unwrap());
+        let failed = || Outcome::Failed(MaintainError::Compact(CompactError::Dest(delete_fails())));
+        let standing = inv(vec![file(1, 5, 5, T0), file(1, 6, 6, T0), file(2, 1, 4, T0)]);
+        let mut state = held();
+        let mut now = T0;
+        for (step, wait) in steps {
+            now += wait;
+            let output = key(2, 1, 5);
+            match step {
+                Keeps::Fails => state.record(at(now), &merge(), &failed()),
+                Keeps::DistrustedOutput => {
+                    let distrusted = Outcome::Failed(MaintainError::OutputDistrusted {
+                        key: output,
+                        source: CompactError::Dest(delete_fails()),
+                    });
+                    state.record(at(now), &merge(), &distrusted);
+                    let delete = Job::Delete(DeleteJob::new(vec![output]).unwrap());
+                    state.record(at(now), &delete, &Outcome::Deleted { count: 1 });
+                }
+                Keeps::OtherLevels => {
+                    let one = CompactJob::new(inputs(&[file(0, 6, 6, T0)]), level(1)).unwrap();
+                    state.record(at(now), &Job::Compact(one.clone()), &failed());
+                    state.record_snapshot(at(now), Some(&Fault::RemoteCorrupt));
+                    let done = Outcome::Compacted { info: file(1, 6, 6, T0), bytes_read: 0 };
+                    state.record(at(now), &Job::Compact(one), &done);
+                }
+                Keeps::Nothing => {
+                    state.record(at(now), &merge(), &Outcome::Replan { key: damaged });
+                    let delete = Job::Delete(DeleteJob::new(vec![key(1, 9, 9)]).unwrap());
+                    state.record(at(now), &delete, &Outcome::Failed(MaintainError::Delete(delete_fails())));
+                }
+                Keeps::ListingsThatSettleNothing => {
+                    state.settle_damage(&standing, true);
+                    state.settle_damage(&inv(vec![snap(9, T0)]), false);
+                }
+            }
+            prop_assert!(state.held_over_damage(), "{step:?} ended the hold");
+        }
+        // Each fact that ends it.
+        match ends {
+            0 => {
+                let done = Outcome::Compacted { info: file(2, 5, 5, T0), bytes_read: 0 };
+                state.record(at(now), &merge(), &done);
+            }
+            1 => {
+                let delete = Job::Delete(DeleteJob::new(vec![damaged]).unwrap());
+                state.record(at(now), &delete, &Outcome::Deleted { count: 1 });
+            }
+            2 => state.settle_damage(&inv(vec![file(2, 1, 5, T0)]), false),
+            _ => state.settle_damage(&inv(vec![snap(4, T0), file(1, 6, 6, T0), file(2, 1, 4, T0)]), true),
+        }
+        prop_assert!(!state.held_over_damage(), "fact {ends} left the hold");
+    }
+}
+
 /// A damaged input that a level-2 file reaches into, from its first transaction on, is no input
 /// of any level-2 merge: the planner takes only files that start past the level's newest
 /// (`plan_level`). The hold over it ends there, or maintenance would stay degraded over a file
