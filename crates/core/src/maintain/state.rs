@@ -80,13 +80,104 @@ const fn retry_after(err: &MaintainError) -> Option<Duration> {
 /// The first wait after a failure; each further failure doubles it.
 const RETRY_BASE: Duration = Duration::from_secs(10);
 
+/// What a level remembers of its failures. Each transition takes the old value, so a failure
+/// cannot drop a hold by leaving it out.
 #[derive(Clone, Copy, Debug)]
-struct Retry {
-    failures: NonZeroU32,
-    until: Timestamp,
-    /// The damaged input the level's merge failed on: it stands, whenever the wait ends, until
-    /// the level merges or a listing shows the input gone or covered ([`MaintainState::settle_damage`]).
-    damaged: Option<FileKey>,
+enum LevelRetry {
+    /// Waiting out a failure.
+    Backoff {
+        failures: NonZeroU32,
+        until: Timestamp,
+    },
+    /// The level's merge failed on a damaged `input`: it stands, whenever the wait ends, until
+    /// the level merges, this engine deletes it, or a listing shows it gone or covered
+    /// ([`MaintainState::settle_damage`]).
+    Held {
+        input: FileKey,
+        failures: NonZeroU32,
+        until: Timestamp,
+    },
+}
+
+impl LevelRetry {
+    const fn failures(self) -> NonZeroU32 {
+        match self {
+            Self::Backoff { failures, .. } | Self::Held { failures, .. } => failures,
+        }
+    }
+
+    const fn until(self) -> Timestamp {
+        match self {
+            Self::Backoff { until, .. } | Self::Held { until, .. } => until,
+        }
+    }
+
+    const fn damaged(self) -> Option<FileKey> {
+        match self {
+            Self::Backoff { .. } => None,
+            Self::Held { input, .. } => Some(input),
+        }
+    }
+
+    /// Another failure after `last` (none: the first), waiting until `until`: a held level
+    /// stays held over its input.
+    fn failed(last: Option<Self>, until: impl FnOnce(NonZeroU32) -> Timestamp) -> Self {
+        let failures = last.map_or(NonZeroU32::MIN, |last| last.failures().saturating_add(1));
+        let until = until(failures);
+        match last {
+            Some(Self::Held { input, .. }) => Self::Held {
+                input,
+                failures,
+                until,
+            },
+            Some(Self::Backoff { .. }) | None => Self::Backoff { failures, until },
+        }
+    }
+
+    /// A merge that failed on a damaged input (`Some`), or on a corrupt output that names none:
+    /// it waits until `until`, its count as it was.
+    fn held_over(self, until: Timestamp, input: Option<FileKey>) -> Self {
+        let failures = self.failures();
+        match input {
+            Some(input) => Self::Held {
+                input,
+                failures,
+                until,
+            },
+            None => Self::Backoff { failures, until },
+        }
+    }
+
+    /// The hold over a listed input ends: the wait stays.
+    fn released(self) -> Self {
+        match self {
+            Self::Held {
+                failures, until, ..
+            } => Self::Backoff { failures, until },
+            Self::Backoff { .. } => self,
+        }
+    }
+
+    /// This engine deleted `keys` (ascending): a hold over one of them ends.
+    fn deleted(self, keys: &[FileKey]) -> Self {
+        match self {
+            Self::Held { input, .. } if keys.binary_search(&input).is_ok() => self.released(),
+            Self::Held { .. } | Self::Backoff { .. } => self,
+        }
+    }
+
+    /// The level's distrusted output is deleted: the level may merge again at once, over the
+    /// damaged input it is held over, if any (`docs/decisions/D458.md`).
+    fn output_deleted(self, now: Timestamp) -> Option<Self> {
+        match self {
+            Self::Held { input, .. } => Some(Self::Held {
+                input,
+                failures: NonZeroU32::MIN,
+                until: now,
+            }),
+            Self::Backoff { .. } => None,
+        }
+    }
 }
 
 /// Maintenance memory. Start with [`Default`]; feed every job's outcome to
@@ -94,7 +185,7 @@ struct Retry {
 #[derive(Clone, Debug, Default)]
 pub struct MaintainState {
     /// By destination level; [`Level::SNAPSHOT`] is the snapshot's slot.
-    retries: BTreeMap<Level, Retry>,
+    retries: BTreeMap<Level, LevelRetry>,
     /// At most one per level above 0: a level's delete runs first.
     distrusted: BTreeMap<Level, FileKey>,
     /// The restore point retention keeps with its chain.
@@ -226,12 +317,7 @@ impl MaintainState {
         // A delete of a damaged input ends the hold over it: no merge reads it again.
         if let Outcome::Deleted { .. } = outcome {
             for retry in self.retries.values_mut() {
-                if retry
-                    .damaged
-                    .is_some_and(|input| job.keys().binary_search(&input).is_ok())
-                {
-                    retry.damaged = None;
-                }
+                *retry = retry.deleted(job.keys());
             }
         }
         let hit: Vec<Level> = self
@@ -244,15 +330,11 @@ impl MaintainState {
             match outcome {
                 Outcome::Deleted { .. } => {
                     self.distrusted.remove(&level);
-                    // The level may merge again at once, but the delete says nothing of a
-                    // damaged input it is held over (`docs/decisions/D458.md`).
-                    let held = self.retries.remove(&level).and_then(|retry| retry.damaged);
-                    if let Some(input) = held {
-                        let retry = Retry {
-                            failures: NonZeroU32::MIN,
-                            until: now,
-                            damaged: Some(input),
-                        };
+                    let kept = self
+                        .retries
+                        .remove(&level)
+                        .and_then(|retry| retry.output_deleted(now));
+                    if let Some(retry) = kept {
                         self.retries.insert(level, retry);
                     }
                 }
@@ -270,23 +352,16 @@ impl MaintainState {
     /// A hold over a damaged input stays: a failure of another kind before the merge reached the
     /// input says nothing of it, and the next merge reads it again (`docs/decisions/D458.md`).
     fn fail(&mut self, level: Level, now: Timestamp, retry_after: Option<Duration>) {
-        let last = self.retries.get(&level);
-        let failures = last.map_or(NonZeroU32::MIN, |retry| retry.failures.saturating_add(1));
-        let damaged = last.and_then(|retry| retry.damaged);
-        let wait = backoff_wait(
-            retry_after.map_or(Backoff::Doubling, Backoff::After),
-            failures,
-            RETRY_BASE,
-        );
-        let until = now.saturating_add(wait);
-        self.retries.insert(
-            level,
-            Retry {
+        let last = self.retries.get(&level).copied();
+        let retry = LevelRetry::failed(last, |failures| {
+            let wait = backoff_wait(
+                retry_after.map_or(Backoff::Doubling, Backoff::After),
                 failures,
-                until,
-                damaged,
-            },
-        );
+                RETRY_BASE,
+            );
+            now.saturating_add(wait)
+        });
+        self.retries.insert(level, retry);
     }
 
     /// Keeps a level whose merge failed on a damaged input from being planned again until
@@ -303,15 +378,14 @@ impl MaintainState {
         // The interval, not the doubling wait: Go runs the merge once an interval however often
         // it failed, so a longer wait is no closer to Go than a shorter one.
         if let Some(retry) = self.retries.get_mut(&level) {
-            retry.until = until;
-            retry.damaged = input;
+            *retry = retry.held_over(until, input);
         }
     }
 
     /// Whether a level's last merge failed on a damaged input that is still one: no other job's
     /// success is a recovery of maintenance meanwhile.
     pub(crate) fn held_over_damage(&self) -> bool {
-        self.retries.values().any(|retry| retry.damaged.is_some())
+        self.retries.values().any(|retry| retry.damaged().is_some())
     }
 
     /// Ends each hold over a damaged input that `inventory` shows is no longer an input of its
@@ -320,7 +394,7 @@ impl MaintainState {
     /// only some levels' newest files, so what it does not show proves nothing.
     pub(crate) fn settle_damage(&mut self, inventory: &Inventory, whole: bool) {
         for (level, retry) in &mut self.retries {
-            let Some(input) = retry.damaged else {
+            let Some(input) = retry.damaged() else {
                 continue;
             };
             let dst = inventory.level(*level);
@@ -337,7 +411,7 @@ impl MaintainState {
                     .iter()
                     .any(|f| f.key == input);
             if covered || gone {
-                retry.damaged = None;
+                *retry = retry.released();
             }
         }
     }
@@ -353,7 +427,7 @@ impl MaintainState {
     pub(super) fn backing_off_until(&self, level: Level, now: Timestamp) -> Option<Timestamp> {
         self.retries
             .get(&level)
-            .map(|retry| retry.until)
+            .map(|retry| retry.until())
             .filter(|until| *until > now)
     }
 
