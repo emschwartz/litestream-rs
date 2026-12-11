@@ -15,8 +15,7 @@
 //!   kept until its put is settled, so a full record of level-0 versions never waits on itself;
 //! - **outstanding:** outputs whose put got no answer that settles it (a timeout, a lost
 //!   connection, a 5xx, a crash): each may still land, so its witness stays, but it frees the
-//!   output slot for the next output. A bounded set; a new output waits while it is full. A
-//!   level-0 version with no answer settles the same ways, in its pending slot;
+//!   output slot for the next output. A bounded set; a new output waits while it is full;
 //! - **tip:** the newest proven level-0 version, so a boot after the staging directory is lost
 //!   still proves the replica's newest file;
 //! - **covers:** the proven outputs above level 0, pinned by version, a bounded chain: a cover stays
@@ -31,15 +30,20 @@
 //!   after cannot bring back an output slot that waits on a put already answered.
 //! - **refused or rejected** (a create-only refusal, or a rejection that left nothing under the
 //!   key): the witness of that attempt goes, and whatever holds the key stays unclaimed.
-//! - **no settling answer:** the witness moves to the outstanding set, and leaves it only on
-//!   proof that it landed (a whole verified read the engine makes anyway), on proof that it
-//!   cannot land (its multipart upload's abort was answered, or another proven version of the
-//!   engine's holds its create-only key), or once the engine's clock passes the age bound. The
-//!   bound is a guess: a put that lands after it is unwitnessed, so it is judged another
-//!   writer's and the engine stops. A wrong bound costs a stop, never wrong data.
+//! - **no settling answer:** the witness moves to the outstanding set. It leaves only when its
+//!   multipart upload's abort is answered, or when a listing settles its key: present, the key
+//!   is read whole and verified, and a match proves it (a mismatch is another writer's object,
+//!   and a stop); absent, on a listing begun once the age bound has passed since the record heard
+//!   of it, it is cleared. Age alone clears nothing. The bound is a guess: a put that lands
+//!   after such a listing is unwitnessed, so it is judged another writer's and the engine stops.
+//!   A wrong bound costs a stop, never wrong data.
 //!
-//! A process that dies with an output in its slot never heard that put's answer: loading the
-//! record moves it to the outstanding set ([`Record::booted`]).
+//! A process that dies never heard the answers its puts were waiting on: loading the record
+//! moves the output slot to the outstanding set and stamps every unproven version, the pending
+//! level-0 ones included, on the new process's clock ([`Record::booted`]). A pending version
+//! whose staged copy the crash lost is then settled by a listing as above, so its slot is not
+//! held for ever. Within one process a level-0 put with no answer needs none of this: the
+//! engine sends the same staged file again, and its answer or a listing proves it.
 
 use std::num::NonZeroUsize;
 
@@ -145,8 +149,8 @@ pub(crate) enum Unproven {
     Unwitnessed,
 }
 
-/// A level-0 version appended and not yet proven, and when the record heard its put go
-/// unanswered, if it did since the version was last appended.
+/// A level-0 version appended and not yet proven, and when a load found it so, unless it was
+/// appended again since.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Pending {
     version: Version,
@@ -273,17 +277,12 @@ impl Record {
     }
 
     /// The put of `durable` got no answer that settles it, heard at `now`: an output's witness
-    /// moves to the outstanding set, and the output slot is free. A level-0 version stays in its
-    /// pending slot, and ages there.
+    /// moves to the outstanding set, and the output slot is free. A level-0 version stays pending:
+    /// its staged file is sent again.
     pub(crate) fn unanswered(&mut self, durable: Durable, now: Timestamp) {
         if self.output == Some(durable.0) {
             self.output = None;
             self.outstand(durable.0, now);
-        }
-        for held in &mut self.pending {
-            if held.version == durable.0 && held.unanswered.is_none() {
-                held.unanswered = Some(now);
-            }
         }
     }
 
@@ -295,7 +294,7 @@ impl Record {
         }
     }
 
-    /// The keys under an unsettled witness (an output or level-0 version whose put got no answer
+    /// The keys under an unsettled witness (an output, or a level-0 version a load found, whose put got no answer
     /// that settles it): a listing settles each, by its absence or by a whole verified read.
     pub(crate) fn unsettled_keys(&self) -> Vec<FileKey> {
         let pending = self
@@ -492,13 +491,6 @@ impl Record {
                 self.output = None;
             }
             self.pin(version);
-        }
-        // Puts are create-only but for snapshots: another attempt at this key that may still land
-        // will be refused, so it never lands.
-        if !version.key.level().is_snapshot() {
-            self.outstanding
-                .retain(|held| held.version.key != version.key);
-            self.pending.retain(|held| held.version.key != version.key);
         }
         if version.key.level() == Level::ZERO
             && self

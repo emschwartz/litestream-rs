@@ -105,10 +105,10 @@ fn an_unanswered_output_frees_its_slot_and_keeps_its_witness() {
 }
 
 #[test]
-fn an_unanswered_level_zero_version_ages_out_of_its_pending_slot() {
+fn a_level_zero_version_a_load_found_unproven_is_settled_by_a_listing() {
     let mut record = Record::new(2, 10, 1).unwrap();
-    let lost = record.append(version(0, 1, 1, 1)).unwrap();
-    record.unanswered(Durable::assumed(lost), at(0));
+    record.append(version(0, 1, 1, 1)).unwrap();
+    record.booted(at(0));
     assert_eq!(record.append(version(0, 1, 1, 2)), Err(Full));
     record.absent(version(0, 1, 1, 1).key(), at(1_000), Duration::from_secs(1));
     record.append(version(0, 1, 1, 2)).unwrap();
@@ -117,8 +117,8 @@ fn an_unanswered_level_zero_version_ages_out_of_its_pending_slot() {
 #[test]
 fn a_retry_of_an_unanswered_version_starts_its_age_over() {
     let mut record = Record::new(2, 10, 1).unwrap();
-    let lost = record.append(version(0, 1, 1, 1)).unwrap();
-    record.unanswered(Durable::assumed(lost), at(0));
+    record.append(version(0, 1, 1, 1)).unwrap();
+    record.booted(at(0));
     record.append(version(0, 1, 1, 1)).unwrap();
     record.absent(version(0, 1, 1, 1).key(), at(1_000), Duration::from_secs(1));
     assert!(record.holds(version(0, 1, 1, 1)));
@@ -227,17 +227,6 @@ fn a_load_moves_the_output_slot_to_the_outstanding_set_and_restamps_it() {
 }
 
 #[test]
-fn a_proven_version_rules_out_other_attempts_at_its_create_only_key() {
-    let mut record = Record::new(2, 10, 2).unwrap();
-    let lost = record.append(version(1, 1, 1, 3)).unwrap();
-    record.unanswered(Durable::assumed(lost), at(0));
-    let retake = record.append(version(1, 1, 1, 4)).unwrap();
-    record.acknowledged(Durable::assumed(retake));
-    // The store refuses the first attempt should it arrive now.
-    assert!(!record.holds(version(1, 1, 1, 3)));
-}
-
-#[test]
 fn a_proven_snapshot_keeps_other_attempts_at_its_key_outstanding() {
     let mut record = Record::new(2, 10, 2).unwrap();
     let lost = record.append(version(9, 1, 5, 3)).unwrap();
@@ -246,4 +235,16 @@ fn a_proven_snapshot_keeps_other_attempts_at_its_key_outstanding() {
     record.acknowledged(Durable::assumed(retake));
     // A snapshot's put replaces what the key holds: the first may still land over it.
     assert!(record.holds(version(9, 1, 5, 3)));
+}
+
+#[test]
+fn a_retry_of_an_outstanding_output_takes_the_slot_back() {
+    let mut record = Record::new(2, 10, 1).unwrap();
+    let lost = record.append(version(1, 1, 1, 3)).unwrap();
+    record.unanswered(Durable::assumed(lost), at(0));
+    // The set is full, yet the same bytes sent again take the slot back from it.
+    let retry = record.append(version(1, 1, 1, 3)).unwrap();
+    record.unanswered(Durable::assumed(retry), at(5_000));
+    record.absent(version(1, 1, 1, 3).key(), at(5_999), Duration::from_secs(1));
+    assert!(record.holds(version(1, 1, 1, 3)));
 }
