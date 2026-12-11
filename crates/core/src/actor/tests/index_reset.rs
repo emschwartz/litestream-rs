@@ -133,3 +133,33 @@ fn the_next_commit_after_a_reset_under_the_same_read_transaction_continues() {
         "{seen:?}"
     );
 }
+
+/// A boot under a reset index whose WAL file still holds the old generation's frames (a
+/// RESTART checkpoint while the engine was down) snapshots once. The daily snapshot then has no
+/// proof to build on until the next commit and waits for it; it neither reads the database nor
+/// stages a file again.
+#[test]
+fn an_idle_database_under_a_reset_index_is_snapshotted_at_most_once() {
+    let (mut rig, actor) = caught_up();
+    drop(actor);
+    rig.wal.script_committed(Some(reset(&rig.wal)));
+    let mut actor = Actor::new(cfg());
+    let mut now = T0 + 2;
+    let mut seen = Vec::new();
+    // Past the snapshot interval (a day), at the pace the actor asks for.
+    while now < 3 * 86_400_000 && seen.len() < 400 {
+        let tick = rig.tick(&mut actor, now);
+        now = match next_of(&tick) {
+            Some(Next::At(at)) => now.max(at.unix_millis()),
+            Some(Next::OnWalChange) => now + 15_000,
+            Some(Next::Now) | None => now,
+        };
+        seen.push(tick);
+    }
+    let snapshots = seen
+        .iter()
+        .filter(|tick| matches!(event(tick), Some(Event::Resnapshot(_))))
+        .count();
+    assert_eq!(snapshots, 0, "{snapshots} snapshots after the boot's own");
+    assert_eq!(ranges(&rig.remote).last(), Some(&(4, 4)));
+}
