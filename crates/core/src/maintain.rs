@@ -1209,7 +1209,9 @@ impl Merging {
                     let refused = match reopened.await {
                         Ok((job, staged)) => {
                             self.staged = staged;
-                            std::mem::replace(&mut self.job, job)
+                            let refused = std::mem::replace(&mut self.job, job);
+                            self.job.handoff.sent = refused.handoff.sent;
+                            refused
                         }
                         Err(err) => {
                             self.job.abort().await;
@@ -1230,6 +1232,7 @@ impl Merging {
             Ok(None) => return Ok(self),
             Ok(Some(trailer)) => self.job.commit(trailer).await,
             Err(err) => {
+                let handed = self.job.handoff.sent;
                 self.job.abort().await;
                 let again = self.staged
                     && matches!(
@@ -1239,7 +1242,8 @@ impl Merging {
                 if again {
                     let reopened = open(false, &self.inputs, self.level, (local, replica), mode);
                     match reopened.await {
-                        Ok((job, staged)) => {
+                        Ok((mut job, staged)) => {
+                            job.handoff.sent = handed;
                             return Ok(Self {
                                 job,
                                 staged,
