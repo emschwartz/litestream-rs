@@ -120,6 +120,8 @@ pub use maintain::{
     Setting, SnapshotJob, due, run_delete,
 };
 #[cfg(any(test, feature = "testing"))]
+pub use mem::record::{MemRecordFile, RecordFault};
+#[cfg(any(test, feature = "testing"))]
 pub use mem::{MemStore, MemUpload};
 pub use pages::{Mismatch, PageChecksumTable};
 #[cfg(feature = "testing")]
@@ -169,3 +171,4 @@ pub use verify::{
     VerifyError, verify, verify_against,
 };
 pub use witness::{Witnessed, Witnesses};
+pub use witness_record::log::{RecordFile, RecordIoError};

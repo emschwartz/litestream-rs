@@ -66,15 +66,33 @@ impl Verified {
     }
 }
 
-/// A version the record holds durably: the one thing a publish of it may be given.
+/// A version the record holds in memory, not yet synced: what [`Record::append`] gives, which
+/// only the record file's sync ([`log::RecordLog::durable`]) turns into a [`Durable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Appended(Version);
+
+/// A version the record file holds durably: the one thing a publish of it may be given. Only a
+/// synced write of the record makes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Durable(Version);
+
+impl Durable {
+    /// The version the record holds.
+    pub(crate) const fn version(&self) -> Version {
+        self.0
+    }
+}
 
 #[cfg(test)]
 impl Durable {
     /// The durable value of `version`, for the model to find the one a put was given.
     pub(crate) const fn of(version: Version) -> Self {
         Self(version)
+    }
+
+    /// An append taken as synced, for the model, which has no file.
+    pub(crate) const fn assumed(appended: Appended) -> Self {
+        Self(appended.0)
     }
 }
 
@@ -138,9 +156,9 @@ impl Record {
     /// Appends `version` before its put. A level-0 version takes a pending slot, and fails with
     /// [`Full`] when none is left. An output above level 0 takes the last slot, and fails while
     /// another output there is unproven: its put may still land, so its witness must stay.
-    pub(crate) fn append(&mut self, version: Version) -> Result<Durable, Full> {
+    pub(crate) fn append(&mut self, version: Version) -> Result<Appended, Full> {
         if self.pending.contains(&version) || self.output == Some(version) {
-            return Ok(Durable(version));
+            return Ok(Appended(version));
         }
         if version.key.level() != Level::ZERO {
             let replaces_one = self
@@ -151,13 +169,13 @@ impl Record {
                 return Err(Full);
             }
             self.output = Some(version);
-            return Ok(Durable(version));
+            return Ok(Appended(version));
         }
         if self.pending.len().saturating_add(1) >= self.slots.get() {
             return Err(Full);
         }
         self.pending.push(version);
-        Ok(Durable(version))
+        Ok(Appended(version))
     }
 
     /// The store answered the put of `durable`: it is the engine's own.
@@ -216,8 +234,7 @@ impl Record {
         self.covers.contains(&cover)
     }
 
-    /// Whether the record holds `version`, for the model's law that nothing is published unwitnessed.
-    #[cfg(test)]
+    /// Whether the record holds `version` in any of its places.
     pub(crate) fn holds(&self, version: Version) -> bool {
         self.pending
             .iter()
@@ -225,6 +242,32 @@ impl Record {
             .chain(self.tip.iter())
             .chain(self.covers.iter())
             .any(|held| *held == version)
+    }
+
+    /// A cover holding `input` was proven: a pending level-0 version equal to it is proven
+    /// through the cover, and its slot is free.
+    pub(crate) fn merged_into_cover(&mut self, input: Version) {
+        if self.pending.contains(&input) {
+            self.proven(input);
+        }
+    }
+
+    /// Whether a level-0 version not yet held would find no slot.
+    pub(crate) fn level_zero_full(&self) -> bool {
+        self.pending.len().saturating_add(1) >= self.slots.get()
+    }
+
+    /// This record at another capacity, when its entries fit it.
+    pub(crate) fn resized(&self, slots: NonZeroUsize, chain: NonZeroUsize) -> Option<Self> {
+        let mut resized = Self::new(slots.get(), chain.get())?;
+        if self.pending.len() >= slots.get() || self.covers.len() > chain.get() {
+            return None;
+        }
+        resized.pending.clone_from(&self.pending);
+        resized.output = self.output;
+        resized.tip = self.tip;
+        resized.covers.clone_from(&self.covers);
+        Some(resized)
     }
 
     fn proven(&mut self, version: Version) -> Own {
@@ -243,6 +286,9 @@ impl Record {
         Own(version)
     }
 }
+
+mod image;
+pub(crate) mod log;
 
 #[cfg(test)]
 mod tests;

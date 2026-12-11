@@ -933,7 +933,7 @@ impl<const SLOTS: usize> Decide for Witnessed<SLOTS> {
                 if key.level == 0 {
                     self.appended = self.appended.max(key.max);
                 }
-                self.durable.push((key, durable));
+                self.durable.push((key, Durable::assumed(durable)));
                 true
             }
             Err(Full) => false,

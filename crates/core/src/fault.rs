@@ -217,6 +217,8 @@ pub enum BugSite {
     WalPageRead,
     /// The page map was fed out of the order one scan produces.
     PageMap,
+    /// The witness record's capacity sizes no file: its constructor rules that out.
+    WitnessRecordCapacity,
 }
 
 impl BugSite {

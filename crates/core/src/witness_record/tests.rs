@@ -1,6 +1,6 @@
 use lsr_ltx::{FileChecksum, Txid, TxidRange};
 
-use super::{Full, Record, Unproven, Verified, Version};
+use super::{Durable, Full, Record, Unproven, Verified, Version};
 use crate::layout::{FileKey, Level};
 
 fn version(level: u8, min: u64, max: u64, sum: u64) -> Version {
@@ -24,7 +24,7 @@ fn a_version_waits_for_a_slot_and_an_output_for_the_one_before_it() {
     let output = record.append(version(1, 1, 1, 3)).unwrap();
     // The first output's put may still land: the next waits until it is proven.
     assert_eq!(record.append(version(1, 1, 1, 4)), Err(Full));
-    record.acknowledged(output);
+    record.acknowledged(Durable::assumed(output));
     record.append(version(1, 1, 1, 4)).unwrap();
 }
 
@@ -40,7 +40,7 @@ fn only_the_version_witnessed_is_proven() {
         record.prove(Verified::decoded(version(0, 2, 2, 2))),
         Err(Unproven::Unwitnessed)
     );
-    let own = record.acknowledged(durable);
+    let own = record.acknowledged(Durable::assumed(durable));
     assert_eq!(own.version(), version(0, 1, 1, 1));
     // The proven version stays provable as the tip, and its pending slot is free.
     record
@@ -53,7 +53,7 @@ fn only_the_version_witnessed_is_proven() {
 fn retention_cites_only_a_pinned_cover_that_holds_the_key() {
     let mut record = Record::new(2, 10).unwrap();
     let durable = record.append(version(1, 1, 2, 9)).unwrap();
-    let cover = record.acknowledged(durable);
+    let cover = record.acknowledged(Durable::assumed(durable));
     assert_eq!(record.cover_for(version(0, 2, 2, 2).key()), Some(cover));
     assert_eq!(record.cover_for(version(0, 3, 3, 3).key()), None);
 }
@@ -62,13 +62,13 @@ fn retention_cites_only_a_pinned_cover_that_holds_the_key() {
 fn a_later_disjoint_cover_keeps_the_one_before_pinned() {
     let mut record = Record::new(2, 10).unwrap();
     let first = record.append(version(1, 1, 1, 7)).unwrap();
-    record.acknowledged(first);
+    record.acknowledged(Durable::assumed(first));
     let second = record.append(version(1, 2, 2, 8)).unwrap();
-    record.acknowledged(second);
+    record.acknowledged(Durable::assumed(second));
     assert!(record.cover_for(version(0, 1, 1, 1).key()).is_some());
     // A cover above that holds both replaces them.
     let above = record.append(version(2, 1, 2, 9)).unwrap();
-    record.acknowledged(above);
+    record.acknowledged(Durable::assumed(above));
     assert!(record.pins(version(2, 1, 2, 9)));
     assert!(!record.pins(version(1, 1, 1, 7)));
 }
@@ -78,7 +78,7 @@ fn a_full_chain_takes_only_an_output_that_replaces_a_cover() {
     let mut record = Record::new(2, 10).unwrap();
     for id in 1..=10 {
         let durable = record.append(version(1, id, id, id)).unwrap();
-        record.acknowledged(durable);
+        record.acknowledged(Durable::assumed(durable));
     }
     assert_eq!(record.append(version(1, 11, 11, 11)), Err(Full));
     record.append(version(2, 1, 10, 12)).unwrap();
