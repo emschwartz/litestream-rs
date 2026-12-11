@@ -147,13 +147,20 @@ pub(super) trait Decide: Clone + Eq + Hash + Debug {
     fn refused(&mut self, _key: Key, _content: Content) {}
     /// The store answered that the put of `content` under `key` failed, and nothing of it stays.
     fn rejected(&mut self, _key: Key, _content: Content) {}
-    /// The put of an output got no answer that settles it (a timeout, a lost connection, a 5xx):
-    /// it may land later, or never.
+    /// A put got no answer that settles it (a timeout, a lost connection, a 5xx): it may land
+    /// later, or never.
     fn unanswered(&mut self, _key: Key, _content: Content) {}
     /// The abort of the output put of `content` under `key` was answered: it never lands.
     fn aborted(&mut self, _key: Key, _content: Content) {}
-    /// The engine's clock passed the bound for output puts with no answer.
+    /// The engine's clock passed the age bound for every put heard unanswered so far. Nothing is
+    /// cleared by it: only a listing made after it, that finds the key absent, clears a witness.
     fn aged(&mut self) {}
+    /// A listing of `replica`: the whole verified reads it makes of keys present under an
+    /// unsettled witness, each with its verdict. It clears the witnesses the age bound let go
+    /// where the key is absent.
+    fn listed(&mut self, _replica: &BTreeMap<Key, Content>) -> Vec<(Key, Content, Verdict)> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -428,6 +435,13 @@ impl<D: Decide> World<D> {
         if self.refused {
             return None;
         }
+        // Late puts with a witness now: one whose witness goes before it lands lands unwitnessed.
+        let witnessed: Vec<(Key, Content)> = self
+            .late
+            .iter()
+            .filter(|(key, content)| self.decide.witnessed(*key, *content))
+            .copied()
+            .collect();
         let judged = match event {
             Event::Stage => self.stage()?,
             Event::Send(answer) => self.send(answer)?,
@@ -461,8 +475,6 @@ impl<D: Decide> World<D> {
                 if self.decide == before {
                     return None;
                 }
-                let flying = self.late.iter().filter(|(key, _)| key.level > 0);
-                self.aged.extend(flying);
                 Ok(())
             }
             Event::MergeTaken => self.merge_as(Answer::Ok, true)?,
@@ -535,6 +547,11 @@ impl<D: Decide> World<D> {
                 self.boot()
             }
         };
+        for (key, content) in witnessed {
+            if self.late.contains(&(key, content)) && !self.decide.witnessed(key, content) {
+                self.aged.insert((key, content));
+            }
+        }
         Some(judged)
     }
 
@@ -581,28 +598,41 @@ impl<D: Decide> World<D> {
             }
             Answer::Lost => {
                 self.visible(key, content)?;
-                if key.level > 0 {
-                    self.decide.unanswered(key, content);
-                }
+                self.decide.unanswered(key, content);
                 Ok(false)
             }
             Answer::Late => {
                 if !self.late.iter().any(|(late, _)| *late == key) {
                     self.late.push((key, content));
                 }
-                if key.level > 0 {
-                    self.decide.unanswered(key, content);
-                }
+                self.decide.unanswered(key, content);
                 Ok(false)
             }
         }
     }
 
     fn list(&mut self) -> Option<Result<(), Law>> {
-        let (key, read) = self.newest_level_zero()?;
-        if key.max <= self.confirmed {
-            return None;
+        let before = self.decide.clone();
+        for (key, read, verdict) in self.decide.listed(&self.replica) {
+            match verdict {
+                Verdict::Own => {
+                    if let Err(law) = self.consumed(key, read) {
+                        return Some(Err(law));
+                    }
+                }
+                Verdict::Other | Verdict::Unknown => {
+                    self.stop();
+                    return Some(Ok(()));
+                }
+            }
         }
+        let settled = self.decide != before;
+        let Some((key, read)) = self
+            .newest_level_zero()
+            .filter(|(key, _)| key.max > self.confirmed)
+        else {
+            return settled.then_some(Ok(()));
+        };
         Some(
             match self
                 .decide
@@ -1196,15 +1226,41 @@ impl<const SLOTS: usize> Decide for Witnessed<SLOTS> {
 /// The engine the model judges.
 type Engine = Witnessed<2>;
 
+/// Every short history but those with a put that never lands, an answered abort or the clock
+/// passing the age bound: the flow tests above take those, and
+/// `every_short_history_with_every_event_keeps_the_witness_laws` takes every event together.
 #[test]
 fn every_short_history_keeps_the_witness_laws() {
-    let explored = explore(World::<Engine>::new(), DEPTH, |_| true);
+    let settled = |event: &Event| {
+        !matches!(
+            event,
+            Event::Dropped
+                | Event::Abort
+                | Event::Age
+                | Event::MergeTaken
+                | Event::Snapshot(Snap::Late | Snap::Rejected)
+        )
+    };
+    let explored = explore_only(World::<Engine>::new(), DEPTH, |_| true, settled);
     eprintln!(
         "histories {} states {}",
         explored.histories, explored.states
     );
     assert!(explored.broken.is_none(), "{:?}", explored.broken);
     assert!(explored.histories > 10_000, "only {}", explored.histories);
+}
+
+/// Every short history, with every event: minutes in a release build, so it runs from
+/// `just witness-model-full`.
+#[test]
+#[ignore = "minutes even in release: just witness-model-full"]
+fn every_short_history_with_every_event_keeps_the_witness_laws() {
+    let explored = explore(World::<Engine>::new(), DEPTH, |_| true);
+    eprintln!(
+        "histories {} states {}",
+        explored.histories, explored.states
+    );
+    assert!(explored.broken.is_none(), "{:?}", explored.broken);
 }
 
 /// The first law an exploration found broken, with its history.
@@ -1227,60 +1283,60 @@ fn ownership_by_id_range_breaks_the_safety_laws() {
 /// The events an exploration takes.
 type Only = fn(&Event) -> bool;
 
-/// The flows the record must settle without waiting forever, each alone: an acknowledgment lost
-/// across a restart, a create-only refusal at an output's key that another writer holds, a
-/// snapshot retaken after the store rejected it, and an output put with no answer. Each keeps
-/// every law.
+/// Explores the events `only` lets through, from a new world, and asserts every law holds. The
+/// record must settle each flow below without waiting forever; each runs alone, as its own test,
+/// so that each stays well under the test runner's time limit.
+fn settles(only: Only) {
+    let explored = explore_only(World::<Engine>::new(), DEPTH, |_| true, only);
+    eprintln!("{} histories", explored.histories);
+    assert!(explored.broken.is_none(), "{:?}", explored.broken);
+}
+
+/// An acknowledgment lost across a restart.
 #[test]
-fn each_settling_flow_keeps_the_witness_laws() {
-    let flows: [(&str, Only); 4] = [
-        ("an acknowledgment lost across a restart", |event| {
-            !matches!(
-                event,
-                Event::MergeTaken | Event::Snapshot(_) | Event::Dropped | Event::Abort | Event::Age
-            )
-        }),
-        ("a refusal at a taken output key", |event| {
-            !matches!(
-                event,
-                Event::Crash { .. }
-                    | Event::Snapshot(_)
-                    | Event::Dropped
-                    | Event::Abort
-                    | Event::Age
-                    | Event::Merge(Answer::Lost | Answer::Late)
-            )
-        }),
-        ("a snapshot retaken after a rejection", |event| {
-            !matches!(
-                event,
-                Event::Crash { .. }
-                    | Event::MergeTaken
-                    | Event::Dropped
-                    | Event::Abort
-                    | Event::Age
-            )
-        }),
-        (
-            "an output put with no answer, landing late, never, aborted or aged out",
-            |event| {
-                !matches!(
-                    event,
-                    Event::Crash { .. } | Event::MergeTaken | Event::Snapshot(Snap::Rejected)
-                )
-            },
-        ),
-    ];
-    let mut broken = Vec::new();
-    for (flow, only) in flows {
-        let explored = explore_only(World::<Engine>::new(), DEPTH, |_| true, only);
-        eprintln!(
-            "{flow}: {} histories, {:?}",
-            explored.histories, explored.broken
-        );
-        if let Some(found) = explored.broken {
-            broken.push((flow, found));
-        }
-    }
-    assert!(broken.is_empty(), "{broken:?}");
+fn an_acknowledgment_lost_across_a_restart_settles() {
+    settles(|event| {
+        !matches!(
+            event,
+            Event::MergeTaken | Event::Snapshot(_) | Event::Dropped | Event::Abort | Event::Age
+        )
+    });
+}
+
+/// A create-only refusal at an output's key that another writer holds.
+#[test]
+fn a_refusal_at_a_taken_output_key_settles() {
+    settles(|event| {
+        !matches!(
+            event,
+            Event::Crash { .. }
+                | Event::Snapshot(_)
+                | Event::Dropped
+                | Event::Abort
+                | Event::Age
+                | Event::Merge(Answer::Lost | Answer::Late)
+        )
+    });
+}
+
+/// A snapshot retaken after the store rejected it.
+#[test]
+fn a_snapshot_retaken_after_a_rejection_settles() {
+    settles(|event| {
+        !matches!(
+            event,
+            Event::Crash { .. } | Event::MergeTaken | Event::Dropped | Event::Abort | Event::Age
+        )
+    });
+}
+
+/// A put with no answer that lands late, never, is aborted or ages out.
+#[test]
+fn a_put_with_no_answer_settles() {
+    settles(|event| {
+        !matches!(
+            event,
+            Event::Crash { .. } | Event::MergeTaken | Event::Snapshot(Snap::Rejected)
+        )
+    });
 }

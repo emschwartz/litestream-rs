@@ -619,6 +619,13 @@ upstream-test-map:
 plan-exhaustive:
     cargo nextest run -p lsr-core --test core --run-ignored only --no-capture --locked -E 'test(/^plan_exhaustive::/)'
 
+# The witness record's exhaustive model with every event together
+# (crates/core/src/reach/tests/witness_model.rs): every history of nine events, puts that never
+# land, answered aborts and the clock passing the age bound included. `check` runs the same laws
+# over a smaller event set and each settling flow alone. Minutes, in release.
+witness-model-full:
+    cargo nextest run --release -p lsr-core --lib --run-ignored only --no-capture --locked -E 'test(=reach::tests::witness_model::every_short_history_with_every_event_keeps_the_witness_laws)'
+
 # The memory gates at scale (crates/core/tests/core/mem_big.rs): restore from 1 to 4 GiB of
 # database and from a million-file inventory, in release. The same laws run at small sizes in
 # `check` (crates/core/tests/core/mem.rs). Needs 5 GiB of temporary disk, one database at a time.
