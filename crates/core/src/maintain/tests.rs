@@ -3290,6 +3290,39 @@ fn a_transient_failure_of_a_held_level_keeps_its_hold() {
     assert!(state.held_over_damage(), "the input still stands");
 }
 
+/// A held level whose merge wrote an output the store kept at the wrong size, and whose delete of
+/// that output then succeeds, is still held: the delete says nothing of the damaged input, which
+/// the level's next merge reads again (`docs/decisions/D458.md`). The level is free to merge at
+/// once, as it is after any such delete.
+#[test]
+fn deleting_a_distrusted_output_keeps_the_hold_over_a_damaged_input() {
+    let damaged = key(1, 5, 5);
+    let mut state = MaintainState::default();
+    fail_a_compaction_at(&mut state, 2, vec![file(1, 5, 5, T0)]);
+    state.hold_over_damage(level(2), at(T0 + 300_000), Some(damaged));
+    let job = CompactJob::new(inputs(&[file(1, 5, 5, T0)]), level(2)).unwrap();
+    let output = key(2, 1, 5);
+    let failed = Outcome::Failed(MaintainError::OutputDistrusted {
+        key: output,
+        source: CompactError::Dest(delete_fails()),
+    });
+    state.record(at(T0 + 100_000), &Job::Compact(job), &failed);
+    let delete = Job::Delete(DeleteJob::new(vec![output]).unwrap());
+    let now = at(T0 + 101_000);
+    state.record(now, &delete, &Outcome::Deleted { count: 1 });
+    assert!(state.held_over_damage(), "the damaged input still stands");
+    assert_eq!(
+        state.backing_off_until(level(2), now),
+        None,
+        "free to merge at once"
+    );
+    assert_eq!(state.distrusted_at(level(2)), None);
+    state.settle_damage(&inv(vec![file(1, 5, 5, T0), file(2, 1, 4, T0)]), true);
+    assert!(state.held_over_damage(), "the input still stands");
+    state.settle_damage(&inv(vec![file(1, 5, 5, T0), file(2, 1, 5, T0)]), true);
+    assert!(!state.held_over_damage(), "a level-2 file now covers it");
+}
+
 /// A damaged input that a level-2 file reaches into, from its first transaction on, is no input
 /// of any level-2 merge: the planner takes only files that start past the level's newest
 /// (`plan_level`). The hold over it ends there, or maintenance would stay degraded over a file
