@@ -1,6 +1,8 @@
 # Maintenance judges a listing against staging and the confirmed id only, not against the ids one
 # of the engine's own running drops vouched for: after a drop, and before the snapshot is staged,
-# the engine's own unconfirmed upload reads as another writer's file and the engine stops.
+# the engine's own unconfirmed upload reads as another writer's file and the engine stops. The
+# drop keeps a takeover record through those ids first, which maintenance now also asks
+# (docs/decisions/D587.md), so the plant drops the held record too to make the same wrong stop.
 name = "maintenance-ignores-drop-vouched-ids"
 fix = "claude/takeover-drop-check"
 package = "lsr-core"
