@@ -2238,11 +2238,12 @@ impl Actor {
         // record keeps its ids this engine's own across a restart, and a
         // bridge staged again after a drop meets its own earlier bridge there
         // (docs/decisions/D495.md).
-        // Experiment: a takeover record's id range no longer passes a diverged tail.
-        let vouched = self.engine.reach.vouches(from);
+        // Experiment: a takeover record's id range no longer passes a diverged tail, and the
+        // ledger's vouched ids (`ReplicaReach::vouches`) no longer skip the compare below.
         let ours = match token {
-            Some(token) if !vouched => still_holds(env.staging, &token).await,
-            Some(_) | None => Ok(false),
+            // Experiment: the ledger's vouched ids no longer skip the compare with the staged copy.
+            Some(token) => still_holds(env.staging, &token).await,
+            None => Ok(false),
         };
         match ours {
             Ok(true) => self.fault(Task::Upload, Fault::RemoteAheadOfLocal, now),
