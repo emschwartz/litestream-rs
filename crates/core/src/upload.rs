@@ -76,7 +76,10 @@
 //! ([`SLICE`] a tick), so a file as long as the database does not hold the engine for its
 //! length (`docs/decisions/D217.md`). What is left of a file is a [`Sending`]: the decoder
 //! part-way through it, the bytes tallied so far and the upload begun for it, kept by the
-//! caller between steps in an [`InFlight`]. The next step reads on from where the last
+//! caller between steps in an [`InFlight`]. A send is in one of three phases ([`Phase`]): its
+//! header not whole yet (nothing is begun, so it holds no write mode and begins under the guard
+//! of the step that finds the header whole), begun (the upload's writer holds the mode the
+//! store fixed), or read to its last byte and waiting for its parts (`docs/decisions/D587.md`). The next step reads on from where the last
 //! stopped, so every byte sent is still verified on the read that produced it, and the
 //! upload is committed only when the whole file verified against its token. Nothing of a
 //! send is on disk: a fault, a restart or a rebuild starts the file again from its first
