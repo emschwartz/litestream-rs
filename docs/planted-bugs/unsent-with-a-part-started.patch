@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 521227ec1..a035eccb5 100644
+index 2fb16a382..ec307a919 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -805,7 +805,7 @@ impl InFlight {
+@@ -1083,7 +1083,7 @@ impl InFlight {
      /// may be deleted.
      pub(crate) async fn stop(&mut self) -> Unsent<'_> {
          if let Some(sending) = self.sending.take() {
--            abort(sending.open).await;
-+            drop(sending.open);
+-            sending.abort().await;
++            drop(sending);
          }
          Unsent(PhantomData)
      }

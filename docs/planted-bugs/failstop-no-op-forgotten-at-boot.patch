@@ -1,14 +1,14 @@
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 98a604577..a5c636351 100644
+index 543cfc774..33a1135b9 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -970,7 +970,8 @@ impl Actor {
+@@ -983,7 +983,8 @@ impl Actor {
              Ok(seeded) => seeded,
              Err(fault) => return self.boot_failed(fault, took(), now),
          };
 -        self.quiet_at_boot(quiet);
 +        let _ = quiet;
 +        self.quiet_at_boot(crate::failstop::QuietFiles::new());
-         // A bridge the boot continues from is owed its cap; a boot that snapshots stages its
-         // own course (`absorb`).
-         let cap_owed = bridge
+         let doubt = gate.doubt(upload.confirmed());
+         // Every step succeeded: the engine is assigned whole.
+         self.engine = Engine {

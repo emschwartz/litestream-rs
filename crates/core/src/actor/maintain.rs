@@ -247,7 +247,7 @@ impl Actor {
         created_at_read: u64,
     ) -> Tick {
         let outcome = if let Some((inputs, level)) = job.merge() {
-            let (sent, guard) = (&self.engine.sent, self.guard());
+            let sent = &self.engine.sent;
             // Boxed, as the merge's slices are below: a merge's futures are the deepest the
             // replicator thread polls (`lsr_replica::stack`).
             let begun = Box::pin(Merging::begin(
@@ -255,12 +255,11 @@ impl Actor {
                 level,
                 (env.staging, env.remote),
                 sent,
-                guard,
             ));
             match begun.await {
                 Ok(merging) => {
-                    let sliced = Box::new(Sliced::Merge(merging));
-                    self.engine.sliced = Some((job.clone(), sliced));
+                    let sliced = Sliced::Merge(merging);
+                    self.engine.sliced = Some(SlicedJob::begun(job.clone(), sliced));
                     return match self.sliced_unit(env, now, created_at_read).await {
                         Some(tick) => tick,
                         None => self.ran(Event::Sending { bytes: 0 }, now),
@@ -539,8 +538,8 @@ impl Actor {
                 // The table as the snapshot's proof left it; the syncs between its slices
                 // record pages the database file does not hold yet.
                 self.engine.pages.pin();
-                let sliced = Box::new(Sliced::Snapshot(snapshot));
-                self.engine.sliced = Some((job.clone(), sliced));
+                let sliced = Sliced::Snapshot(snapshot);
+                self.engine.sliced = Some(SlicedJob::begun(job.clone(), sliced));
                 match self.sliced_unit(env, now, 0).await {
                     Some(tick) => tick,
                     None => self.ran(Event::Sending { bytes: 0 }, now),
@@ -555,8 +554,7 @@ impl Actor {
     }
 
     /// The next slice of the job part-way (`docs/decisions/D217.md` for a staged file's):
-    /// `None` when there is none, or when it waits for its upload's parts and handed nothing
-    /// over.
+    /// `None` when there is none, or when it only found its upload's parts in the way.
     pub(super) async fn sliced_unit<
         W: WalSource,
         P: PageSource,
@@ -569,9 +567,12 @@ impl Actor {
         now: Timestamp,
         created_at_read: u64,
     ) -> Option<Tick> {
-        let (job, sliced) = self.engine.sliced.take()?;
+        let SlicedJob {
+            job,
+            sliced,
+            went_last,
+        } = self.engine.sliced.take()?;
         let budget = self.kept.cfg.upload.bytes_per_tick.get();
-        let before = sliced.handoff().sent;
         let sliced = match *sliced {
             Sliced::Snapshot(mut snapshot) => {
                 let sources = (&mut *env.wal, &mut *env.db, &mut self.engine.pages);
@@ -612,23 +613,25 @@ impl Actor {
                 }
             }
         };
-        let Handoff {
-            sent: bytes,
-            waits: waited,
-        } = sliced.handoff();
-        self.engine.sliced = Some((job, Box::new(sliced)));
-        // A slice that handed bytes over before its parts were in the way is the tick's unit
-        // all the same: the tick has spent its bytes.
-        if waited && bytes == before {
+        let handoff = sliced.handoff();
+        // A slice that asked the store for anything but where its parts stand is the tick's unit,
+        // however it ended: the tick has spent its requests.
+        let unit = !handoff.idle();
+        self.engine.sliced = Some(SlicedJob {
+            job,
+            sliced: Box::new(sliced),
+            went_last: went_last || unit,
+        });
+        if !unit {
             return None;
         }
+        let bytes = handoff.sent;
         self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
-        self.engine.job_went_last = true;
         Some(self.ran(Event::Sending { bytes }, now))
     }
 
     pub(super) async fn end_sliced(&mut self) {
-        if let Some((_, sliced)) = self.engine.sliced.take() {
+        if let Some(SlicedJob { sliced, .. }) = self.engine.sliced.take() {
             if sliced.is_snapshot() {
                 self.engine.pages.unpin();
             }
@@ -648,7 +651,7 @@ impl Actor {
     /// own and a staged file's together, ran since the WAL step's turn, and only once an
     /// upload with work had its turn after the job's last slice.
     pub(super) fn sliced_owed(&self) -> bool {
-        let turn = !self.job_went_last() || self.uploads_idle();
+        let turn = !self.engine.job_went_last() || self.uploads_idle();
         self.engine.sliced.is_some() && self.engine.slices_ahead < state::FAIR_SHARE && turn
     }
 

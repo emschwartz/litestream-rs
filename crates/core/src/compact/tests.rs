@@ -1608,7 +1608,6 @@ fn begun(source: &impl ObjectStore, infos: &[FileInfo], budget: Budget) -> Compa
         &Staging(source),
         &inputs(infos),
         level(1),
-        WriteMode::Replace,
         budget,
     ))
     .unwrap()
@@ -1627,7 +1626,14 @@ fn a_slice_reads_exactly_its_budget_of_input() {
         flush: 1 << 20,
     };
     let mut job = begun(&source, &infos, budget);
-    let sliced = block_on(job.slice(&Staging(&source), &dest, 4 * chunk, true)).unwrap();
+    let sliced = block_on(job.slice(
+        &Staging(&source),
+        &dest,
+        4 * chunk,
+        true,
+        WriteMode::Replace,
+    ))
+    .unwrap();
     assert!(sliced.is_none());
     assert_eq!(source.script().read_bytes, 4 * chunk);
     assert_eq!(job.handoff.sent, 0, "nothing reached a flush");
@@ -1647,9 +1653,10 @@ fn a_buffer_that_holds_exactly_a_flush_is_handed_over() {
             flush,
         };
         let mut job = begun(&source, &infos, budget);
-        let trailer = block_on(job.slice(&Staging(&source), &dest, u64::MAX, true))
-            .unwrap()
-            .unwrap();
+        let trailer =
+            block_on(job.slice(&Staging(&source), &dest, u64::MAX, true, WriteMode::Replace))
+                .unwrap()
+                .unwrap();
         block_on(job.commit(trailer)).unwrap();
         dest.script().write_lens.clone()
     };
@@ -1669,7 +1676,14 @@ fn a_compaction_part_way_shows_its_header_and_bytes_sent() {
     let mut job = begun(&source, &infos, budget);
     let opening = format!("{job:?}");
     assert!(opening.contains("header: None"), "{opening}");
-    let ended = block_on(job.slice(&Staging(&source), &Spy::default(), 1, true)).unwrap();
+    let ended = block_on(job.slice(
+        &Staging(&source),
+        &Spy::default(),
+        1,
+        true,
+        WriteMode::Replace,
+    ))
+    .unwrap();
     assert!(ended.is_none());
     let shown = format!("{job:?}");
     assert!(shown.starts_with("Compacting {"), "{shown}");
@@ -1719,12 +1733,11 @@ fn bytes_a_tick_in<S: Role>(
         source,
         &inputs(infos),
         level(1),
-        WriteMode::Replace,
         budget,
     ))
     .unwrap();
     loop {
-        let ended = block_on(job.slice(source, &dest, slice, true)).unwrap();
+        let ended = block_on(job.slice(source, &dest, slice, true, WriteMode::Replace)).unwrap();
         let now = spy.script().read_bytes;
         read.push(now - before);
         before = now;
@@ -1821,11 +1834,11 @@ fn a_merge_that_ends_part_way_through_its_opening_leaves_nothing() {
         let dest = Spy::default();
         let source = Replica(&spy);
         let four = inputs(&infos);
-        let begin = Compacting::begin(&source, &four, level(1), WriteMode::Replace);
+        let begin = Compacting::begin(&source, &four, level(1));
         let mut job = block_on(begin).unwrap();
         for _ in 0..n {
             assert!(
-                block_on(job.slice(&source, &dest, 1, true))
+                block_on(job.slice(&source, &dest, 1, true, WriteMode::Replace))
                     .unwrap()
                     .is_none()
             );
@@ -1838,11 +1851,11 @@ fn a_merge_that_ends_part_way_through_its_opening_leaves_nothing() {
         );
         if let Some(err) = fails {
             spy.script().fail_read = Some((n, err));
-            let ended = block_on(job.slice(&source, &dest, 1, true));
+            let ended = block_on(job.slice(&source, &dest, 1, true, WriteMode::Replace));
             assert!(matches!(ended, Err(CompactError::Source(_))), "{ended:?}");
         } else {
             block_on(spy.delete(&[infos[2].key])).unwrap();
-            let ended = block_on(job.slice(&source, &dest, u64::MAX, true));
+            let ended = block_on(job.slice(&source, &dest, u64::MAX, true, WriteMode::Replace));
             assert!(
                 matches!(ended, Err(CompactError::InputVanished { key }) if key == infos[2].key),
                 "{ended:?}"
@@ -1872,23 +1885,22 @@ fn an_output_not_begun_yet_writes_under_the_mode_it_is_told() {
             &Staging(&source),
             &inputs(&infos),
             level(1),
-            WriteMode::New,
             budget,
         ))
         .unwrap()
     };
     let mut job = begin();
-    job.unbegun_writes_as(WriteMode::Replace);
-    let trailer = block_on(job.slice(&Staging(&source), &dest, u64::MAX, true))
-        .unwrap()
-        .unwrap();
+    let slice = |job: &mut Compacting, mode| {
+        block_on(job.slice(&Staging(&source), &dest, u64::MAX, true, mode))
+            .unwrap()
+            .unwrap()
+    };
+    let trailer = slice(&mut job, WriteMode::Replace);
     block_on(job.commit(trailer)).unwrap();
 
     let mut job = begin();
-    let trailer = block_on(job.slice(&Staging(&source), &dest, u64::MAX, true))
-        .unwrap()
-        .unwrap();
-    job.unbegun_writes_as(WriteMode::Replace);
+    let trailer = slice(&mut job, WriteMode::New);
+    assert_eq!(job.begun_as(), Some(WriteMode::New));
     assert!(matches!(
         block_on(job.commit(trailer)),
         Err(CompactError::Dest(StoreError::CreateOnlyUnsupported { .. }))

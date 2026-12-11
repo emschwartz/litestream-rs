@@ -1,14 +1,14 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..25ff27d05 100644
+index 12f20ecfd..08a5c2fb0 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -569,6 +569,9 @@ impl Actor {
+@@ -567,6 +567,9 @@ impl Actor {
          now: Timestamp,
          created_at_read: u64,
      ) -> Option<Tick> {
 +        if !self.sliced_ready() {
 +            return None;
 +        }
-         let (job, sliced) = self.engine.sliced.take()?;
-         let budget = self.kept.cfg.upload.bytes_per_tick.get();
-         let before = sliced.handoff().sent;
+         let SlicedJob {
+             job,
+             sliced,

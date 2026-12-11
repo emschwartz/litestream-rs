@@ -849,6 +849,19 @@ fn the_courses_files_count_toward_the_cap_on_staged_files() {
     assert_eq!(actor.engine.witnesses.len(), 2);
 }
 
+/// A local course stages from what it knows of the WAL and never a bridge, which needs the
+/// replica's newest id: it owes no cap at any step.
+#[test]
+fn a_local_course_owes_no_cap() {
+    let (mut rig, mut actor, at) = restarted_down(go_like());
+    assert!(is_local(&actor) && !cap_owed(&actor));
+    for n in 4..8 {
+        rig.commit(n);
+        rig.settle(&mut actor, at.saturating_add(i64::from(n)));
+        assert!(is_local(&actor) && !cap_owed(&actor), "after commit {n}");
+    }
+}
+
 /// A WAL that returns at another page size is reported before anything is staged, as a
 /// booted engine reports it, from the course's first step on: the course knows the size its
 /// files have.

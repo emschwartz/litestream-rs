@@ -169,7 +169,7 @@ impl Actor {
     }
 
     /// Everything committed is staged and everything staged is on the replica ([`drain::finished`]).
-    fn settled<W: WalSource>(&self, wal: &mut W) -> bool {
+    pub(super) fn settled<W: WalSource>(&self, wal: &mut W) -> bool {
         drain::finished(drain::Progress {
             wal_synced: wal
                 .committed()

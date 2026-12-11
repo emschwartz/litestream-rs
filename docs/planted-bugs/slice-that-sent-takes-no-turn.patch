@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..ec94531f5 100644
+index 12f20ecfd..05954870b 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -619,7 +619,7 @@ impl Actor {
-         self.engine.sliced = Some((job, Box::new(sliced)));
-         // A slice that handed bytes over before its parts were in the way is the tick's unit
-         // all the same: the tick has spent its bytes.
--        if waited && bytes == before {
-+        if waited {
-             return None;
-         }
-         self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
+@@ -616,7 +616,7 @@ impl Actor {
+         let handoff = sliced.handoff();
+         // A slice that asked the store for anything but where its parts stand is the tick's unit,
+         // however it ended: the tick has spent its requests.
+-        let unit = !handoff.idle();
++        let unit = !handoff.waits;
+         self.engine.sliced = Some(SlicedJob {
+             job,
+             sliced: Box::new(sliced),
