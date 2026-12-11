@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index d34771a49..dfddbd5d7 100644
+index 900065d8e..53a109467 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1179,7 +1179,7 @@ impl Merging {
-     ) -> Result<Self, Outcome> {
+@@ -1180,7 +1180,7 @@ impl Merging {
          let output = FileKey::new(self.level, self.inputs.range());
+         self.job.handoff.begin_slice();
          self.job.unbegun_writes_as(mode);
 -        if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
 +        if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::Replace) {
@@ -12,10 +12,10 @@ index d34771a49..dfddbd5d7 100644
              // so it would refuse the output once every byte of it was sent. Once its parts are
              // answered it begins again under the replace mode (`docs/decisions/D479.md`); until
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index d16e44b2b..b5f99697c 100644
+index e099f930b..cffe7aab9 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -991,7 +991,7 @@ impl InFlight {
+@@ -1090,7 +1090,7 @@ impl InFlight {
          mut sending: Box<Sending>,
          mode: WriteMode,
      ) -> Result<Option<Box<Sending>>, PutError> {
