@@ -361,9 +361,8 @@ fn a_file_put_whole_beside_a_compaction_counts_ahead_of_the_wal_step() {
 }
 
 /// A tick that asked the store for a job part-way is never reported idle, however it ended: a
-/// slice that read inputs and then found its upload's parts in the way, or asked about the
-/// last part, sent nothing and still spent the tick (an idle tick is the one that asks the
-/// store nothing).
+/// slice that read inputs and then found its upload's parts in the way sent nothing and still
+/// spent the tick (an idle tick is the one that asks the store nothing).
 #[test]
 fn a_tick_that_asked_the_store_for_a_compaction_is_not_idle() {
     let (mut rig, mut actor) = before_a_long_compaction();

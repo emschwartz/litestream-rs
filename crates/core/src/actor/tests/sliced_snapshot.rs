@@ -422,39 +422,3 @@ fn a_file_in_flight_and_a_snapshot_part_way_take_turns() {
     let expected: Vec<_> = (0..12).map(|n| (n % 2 == 1, n % 2 == 0)).collect();
     assert_eq!(turns, expected);
 }
-
-/// A tick that asked the store for the snapshot part-way is never reported idle: one that finds
-/// the upload's last part in the way asked about it, which may have started it.
-#[test]
-fn a_tick_that_asked_the_store_for_a_snapshot_is_not_idle() {
-    let (mut rig, mut actor) = before_a_long_snapshot();
-    part_way(&mut rig, &mut actor);
-    let mut asked_and_sent_nothing = 0;
-    for n in 0..200 {
-        if actor.engine.sliced.is_none() {
-            break;
-        }
-        // After a send the parts are in the way once more; a tick after one that waited finds
-        // them in the way, then clear.
-        let script: &[Flight] = if !actor.awaits_parts() {
-            &[Flight::Idle, Flight::Full, Flight::Full, Flight::Full]
-        } else if n % 2 == 0 {
-            &[Flight::Full; 4]
-        } else {
-            &[]
-        };
-        rig.remote.flights.lock().unwrap().extend(script);
-        let calls = store_calls(&rig);
-        let sent = handed(&actor);
-        let tick = rig.tick(&mut actor, T0);
-        rig.remote.flights.lock().unwrap().clear();
-        if store_calls(&rig) > calls {
-            assert_ne!(event(&tick), Some(&Event::Idle), "{tick:?}");
-            asked_and_sent_nothing += usize::from(handed(&actor) == sent);
-        }
-    }
-    assert!(
-        asked_and_sent_nothing > 0,
-        "no tick asked the store and sent nothing"
-    );
-}

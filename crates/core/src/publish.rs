@@ -74,9 +74,11 @@ pub(crate) struct Handoff {
     /// The last slice stopped for the upload's parts.
     pub(crate) waits: bool,
     /// The last slice asked the store for more than where its upload's parts stand: it read
-    /// inputs, began or began again an upload, handed bytes over or asked about the last part,
-    /// which may start it. Only a slice that did none of this is idle ([`Self::idle`]), so a
-    /// step that asks the store sets it before it asks.
+    /// inputs, began or began again an upload, or handed bytes over. Only a slice that did none
+    /// of this is idle ([`Self::idle`]), so a step that asks the store sets it before it asks.
+    /// A question about the parts does not count, though the last one may start a part: the
+    /// part is owed, no other request is made for it, and the tick goes on to the engine's other
+    /// work (`docs/decisions/D457.md` has the refusals it meets there).
     worked: bool,
 }
 
@@ -113,8 +115,6 @@ impl Handoff {
         if patient {
             return Ok(true);
         }
-        // The question about the last part starts it, as an S3 upload does.
-        self.worked |= rest == Rest::None;
         let flight = open.flight(rest).await?;
         let clear = match rest {
             Rest::More => flight != Flight::Full,

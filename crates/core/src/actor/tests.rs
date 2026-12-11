@@ -63,9 +63,6 @@ struct CountingUpload {
     created: Option<Timestamp>,
     /// What the next questions about the upload's parts are answered, in order.
     flights: Arc<std::sync::Mutex<std::collections::VecDeque<Flight>>>,
-    /// The store's count of calls: a question about an upload whose bytes are all handed over
-    /// that finds a part in the way has started the last one, a request on S3.
-    calls: Arc<AtomicU32>,
     /// The upload's key, and where a commit records it as the store's newest file.
     key: FileKey,
     newest: Arc<std::sync::Mutex<Option<FileKey>>>,
@@ -101,11 +98,8 @@ impl Upload for CountingUpload {
         self.inner.write_from(chunk, again)
     }
 
-    fn flight(&mut self, rest: Rest) -> impl Future<Output = Result<Flight, StoreError>> + Send {
+    fn flight(&mut self, _rest: Rest) -> impl Future<Output = Result<Flight, StoreError>> + Send {
         let flight = self.flights.lock().unwrap().pop_front();
-        if rest == Rest::None && flight.is_some_and(|flight| flight != Flight::Idle) {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-        }
         async move { Ok(flight.unwrap_or(Flight::Idle)) }
     }
 
@@ -525,7 +519,6 @@ impl ObjectStore for Counting {
         let inner = self.inner.clone();
         let created = self.commit_says_created.then_some(created_at);
         let flights = Arc::clone(&self.flights);
-        let calls = Arc::clone(&self.calls);
         let (key, newest) = (*key, Arc::clone(&self.newest));
         let cuts = (Arc::clone(&self.cuts_at_commit), Arc::clone(&self.cut_off));
         let drops = self
@@ -549,7 +542,6 @@ impl ObjectStore for Counting {
                 inner,
                 created,
                 flights,
-                calls,
                 key,
                 newest,
                 drops,
