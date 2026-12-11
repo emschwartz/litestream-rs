@@ -194,8 +194,8 @@ impl ReplicaReach {
             .map(|reach| cap.map_or(staged, |cap| staged.min(cap)).min(reach));
         let burned = self
             .doubt
-            .filter(|doubt| self.doubt_open() && from <= *doubt && staged >= *doubt)
-            .and_then(Txid::next);
+            // Experiment: the record reaches the staged file at the doubt, not the id past it.
+            .filter(|doubt| self.doubt_open() && from <= *doubt && staged >= *doubt);
         held.max(burned)
     }
 
@@ -425,11 +425,8 @@ pub(crate) fn boot_doubt(
 /// ids the bridge takes (`docs/decisions/D425.md`), so the next boot remembers the doubt and
 /// takes a stale bridge that lands first as its own.
 pub(crate) fn boot_drop_through(tip: Option<Txid>, replica: Txid, local: Txid, from: Txid) -> Txid {
-    let burn = |end: Txid| {
-        end.next()
-            .filter(|next| from <= *next && local >= *next)
-            .and_then(Txid::next)
-    };
+    // Experiment: the record reaches the staged file at the doubt, not the id past it.
+    let burn = |end: Txid| end.next().filter(|next| from <= *next && local >= *next);
     let burned = tip.and_then(burn).max(burn(replica));
     let held = replica.min(local);
     burned.map_or(held, |burned| burned.max(held))

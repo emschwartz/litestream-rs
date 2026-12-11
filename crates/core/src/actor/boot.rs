@@ -64,11 +64,8 @@ pub(super) struct BootGate {
 impl BootGate {
     /// The newest id staging or the takeover record held when the boot began: this engine's own.
     pub(super) fn held(self) -> Option<Txid> {
-        let record = match self.takeover {
-            Takeover::Vouch(record) => record.map(TakeoverRecord::txid),
-            Takeover::Off => None,
-        };
-        self.local.max(record)
+        // Experiment: the record no longer seeds the running ledger's own ids.
+        self.local
     }
 
     /// Whether the replica's newest transaction `tip` is above the local
@@ -148,10 +145,11 @@ impl BootGate {
 
     /// Whether replica files through `tip` that the WAL did not vouch for
     /// stop the boot.
-    fn refuses(self, tip: Txid) -> bool {
+    fn refuses(self, _tip: Txid) -> bool {
         match self.takeover {
             Takeover::Off => false,
-            Takeover::Vouch(record) => !record.is_some_and(|record| record.covers(tip)),
+            // Experiment: a record's id range admits no tip.
+            Takeover::Vouch(_) => true,
         }
     }
 }

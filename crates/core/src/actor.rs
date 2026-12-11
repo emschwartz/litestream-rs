@@ -2238,7 +2238,8 @@ impl Actor {
         // record keeps its ids this engine's own across a restart, and a
         // bridge staged again after a drop meets its own earlier bridge there
         // (docs/decisions/D495.md).
-        let vouched = self.engine.reach.vouches(from) || self.kept.takeovers.covers(from);
+        // Experiment: a takeover record's id range no longer passes a diverged tail.
+        let vouched = self.engine.reach.vouches(from);
         let ours = match token {
             Some(token) if !vouched => still_holds(env.staging, &token).await,
             Some(_) | None => Ok(false),
