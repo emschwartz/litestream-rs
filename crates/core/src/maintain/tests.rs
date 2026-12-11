@@ -2252,6 +2252,39 @@ fn a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing() {
     assert_eq!(listed(&replica, 1), vec![job.output_key()]);
 }
 
+/// The bytes a merge has handed to the replica never fall: its output begun again as a replace
+/// keeps the count of the refused attempt's. The actor tells a slice that handed nothing over
+/// from one that did by that count, and a begun-again output that reached the same count would
+/// end a tick that read the inputs, began an upload and sent a part as idle.
+#[test]
+fn a_merge_begun_again_as_a_replace_keeps_counting_the_bytes_it_handed_over() {
+    let (local, replica) = (MemStore::new(), MemStore::new());
+    three_l0(&local, &replica);
+    let job = l1_job(&replica);
+    let (from, to) = (Staging(&local), Replica(&replica));
+    let sent = Sent::default();
+    let begin = Merging::begin(
+        job.inputs(),
+        job.level(),
+        (&from, &to),
+        &sent,
+        WriteMode::New,
+    );
+    let mut merging = block_on(begin).unwrap();
+    while merging.handoff().sent == 0 {
+        merging = block_on(merging.slice((&from, &to), 1, true, WriteMode::New)).unwrap();
+    }
+    assert_eq!(merging.job.begun_as(), Some(WriteMode::New));
+    replica.refuse_create_only();
+    let before = merging.handoff().sent;
+    let reopened = block_on(merging.slice((&from, &to), 1, true, WriteMode::Replace)).unwrap();
+    assert!(
+        reopened.handoff().sent >= before,
+        "{} fell from {before}",
+        reopened.handoff().sent
+    );
+}
+
 /// A compaction whose output key already holds an object (an earlier run's
 /// output a listing did not show) writes nothing over it, so a rejected commit
 /// can never delete it: the delete after a failed write takes only what that
