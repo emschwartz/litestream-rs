@@ -12,21 +12,29 @@
 //! | | the scratch file written and synced | no record, a scratch file the next create replaces |
 //! | | renamed over the record, and the directory synced | the old record or the new one, whole |
 //! | append before a publish | the other half written in place, then its data synced (one `fdatasync`, no size change) | the half before it, whole: the version is not durable, and no publish of it was sent |
+//! | an output's put answered | the same, one `fdatasync` | the half before it: the output back in its slot, which the load moves to the outstanding set, and the listing's whole verified read of its key proves it |
+//! | a put refused or rejected | the same, one `fdatasync` | the half before it: the attempt back as unsettled, settled by the next listing as below, which may read a refusing writer's object as another writer's |
 //!
 //! A version is [`Durable`] only once its write returned: a failed write or sync is a fault the
 //! caller retries, and the record in memory keeps the version, so the retry writes it again
 //! (a sync that failed once proves nothing about the pages it covered, so the whole half is
-//! written again, never only synced again). Proofs (an answered put, a verified read, a merge
-//! into a cover) change the record in memory only; the next write carries them. A crash loses
+//! written again, never only synced again). Proofs (an answered level-0 put, a verified read, a
+//! merge into a cover) and the other settlements (a put with no answer, an abort, a listing
+//! that clears a witness or reads its key back) change the record in memory only; the next write
+//! carries them, and a crash before it leaves each witness unsettled, for a listing to settle
+//! again. A crash loses
 //! those since the last write, which leaves an entry pending that a proof had freed: a later proof
 //! frees it again, and nothing is published unwitnessed.
 
 use std::io;
-use std::num::NonZeroUsize;
+use std::time::Duration;
 
-use super::image::{self, ImageError};
+use lsr_ltx::Timestamp;
+
+use super::image::{self, Capacity, ImageError};
 use super::{Durable, Full, Own, Record, Unproven, Verified, Version};
 use crate::fault::Fault;
+use crate::layout::Level;
 
 /// The record's file in the meta directory, outside staging. Implemented over the host's
 /// filesystem by the replicator, and in memory by the simulator and tests.
@@ -134,28 +142,32 @@ pub(crate) struct RecordLog {
     syncs: u64,
 }
 
-fn empty(slots: NonZeroUsize, chain: NonZeroUsize) -> Option<Record> {
-    Record::new(slots.get(), chain.get())
-}
-
 impl RecordLog {
-    /// Opens the record in `file`, creating it when there is none or none of it decodes.
+    /// Opens the record in `file` at `now`, creating it when there is none or none of it
+    /// decodes. An output its slot held moves to the outstanding set, in memory: the next write
+    /// carries it, and a crash before then moves it again.
     ///
     /// # Errors
     /// The record file's fault, or [`Fault::Bug`] when the capacity cannot size a file.
     pub(crate) fn open(
         file: &mut dyn RecordFile,
-        slots: NonZeroUsize,
-        chain: NonZeroUsize,
+        capacity: Capacity,
+        now: Timestamp,
     ) -> Result<(Self, Opened), Fault> {
+        let (mut log, opened) = Self::read(file, capacity)?;
+        log.record.booted(now);
+        Ok((log, opened))
+    }
+
+    fn read(file: &mut dyn RecordFile, capacity: Capacity) -> Result<(Self, Opened), Fault> {
         let bug = || crate::fault::BugSite::WitnessRecordCapacity.hit();
-        let fresh = empty(slots, chain).ok_or_else(bug)?;
+        let fresh = Record::with(capacity).ok_or_else(bug)?;
         let bytes = file.read().map_err(RecordIoError::fault)?;
         let (record, seq, newest, opened) = match bytes.as_deref().map(newest_half) {
             None => (fresh, 0, Half::First, Opened::Created),
             Some(Err(err)) => (fresh, 0, Half::First, Opened::Reset(err)),
             Some(Ok((record, seq, newest, half))) => {
-                if (record.slots, record.chain) == (slots, chain) {
+                if record.capacity() == capacity {
                     let log = Self {
                         record,
                         seq,
@@ -166,7 +178,7 @@ impl RecordLog {
                     };
                     return Ok((log, Opened::Loaded));
                 }
-                match record.resized(slots, chain) {
+                match record.resized(capacity) {
                     Some(resized) => (resized, seq, Half::First, Opened::Resized),
                     None => {
                         let log = Self {
@@ -182,7 +194,7 @@ impl RecordLog {
                 }
             }
         };
-        let half = image::half_len(slots, chain).ok_or_else(bug)?;
+        let half = image::half_len(capacity).ok_or_else(bug)?;
         let seq = seq.saturating_add(1);
         let mut bytes = image::encode(&record, seq).ok_or_else(bug)?;
         bytes.resize(half.saturating_mul(2), 0);
@@ -217,8 +229,14 @@ impl RecordLog {
         if held && self.synced {
             return Ok(Durable(appended.0));
         }
+        self.write(file).map_err(Unwritten::Fault)?;
+        Ok(Durable(appended.0))
+    }
+
+    /// Writes the record to the other half and syncs it.
+    fn write(&mut self, file: &mut dyn RecordFile) -> Result<(), Fault> {
         let seq = self.seq.saturating_add(1);
-        let bug = || Unwritten::Fault(crate::fault::BugSite::WitnessRecordCapacity.hit());
+        let bug = || crate::fault::BugSite::WitnessRecordCapacity.hit();
         let bytes = image::encode(&self.record, seq).ok_or_else(bug)?;
         let target = self.newest.other();
         let offset = match target {
@@ -228,14 +246,82 @@ impl RecordLog {
         self.synced = false;
         let wrote = file.write_at(offset, &bytes);
         self.syncs = self.syncs.saturating_add(1);
-        wrote.map_err(|err| Unwritten::Fault(err.fault()))?;
+        wrote.map_err(RecordIoError::fault)?;
         (self.seq, self.newest, self.synced) = (seq, target, true);
-        Ok(Durable(appended.0))
+        Ok(())
     }
 
     /// The store answered the put of `durable`: it is the engine's own, and its slot is free.
-    pub(crate) fn acknowledged(&mut self, durable: Durable) -> Own {
-        self.record.acknowledged(durable)
+    /// An output's promotion to a pinned cover is written at once, so a crash cannot bring back
+    /// an output slot that waits on an answered put; a level-0 proof rides the next write.
+    ///
+    /// # Errors
+    /// The output's write failed: the proof holds in memory, and the next write carries it.
+    pub(crate) fn acknowledged(
+        &mut self,
+        file: &mut dyn RecordFile,
+        durable: Durable,
+    ) -> (Own, Result<(), Fault>) {
+        let own = self.record.acknowledged(durable);
+        let written = if durable.0.key().level() == Level::ZERO {
+            Ok(())
+        } else {
+            self.write(file)
+        };
+        (own, written)
+    }
+
+    /// The store answered that the put of `durable` did not land. Written at once: a crash before
+    /// the next write would bring that attempt back as unsettled, and a listing would then read
+    /// the object that refused it as another writer's, at a key where the refusal claimed nothing.
+    ///
+    /// # Errors
+    /// The write failed: the record in memory holds the settlement, and the next write carries it.
+    pub(crate) fn not_landed(
+        &mut self,
+        file: &mut dyn RecordFile,
+        durable: Durable,
+    ) -> Result<(), Fault> {
+        self.record.not_landed(durable);
+        self.write(file)
+    }
+
+    /// The put of `durable` got no settling answer, heard at `now`; the next write carries it.
+    pub(crate) fn unanswered(&mut self, durable: Durable, now: Timestamp) {
+        self.record.unanswered(durable, now);
+    }
+
+    /// The abort of `version`'s multipart upload was answered; the next write carries it.
+    pub(crate) fn aborted(&mut self, version: Version) {
+        self.record.aborted(version);
+    }
+
+    /// The keys a listing settles: see [`Record::unsettled_keys`].
+    pub(crate) fn unsettled_keys(&self) -> Vec<crate::layout::FileKey> {
+        self.record.unsettled_keys()
+    }
+
+    /// A listing showed `key` absent; the next write carries what it cleared.
+    pub(crate) fn absent(
+        &mut self,
+        key: crate::layout::FileKey,
+        listed_at: Timestamp,
+        bound: Duration,
+    ) {
+        self.record.absent(key, listed_at, bound);
+    }
+
+    /// A whole verified read of a key a listing showed under an unsettled witness.
+    ///
+    /// # Errors
+    /// [`Unproven`]: another writer's object.
+    pub(crate) fn read_back(
+        &mut self,
+        seen: Verified,
+        listed_at: Timestamp,
+        bound: Duration,
+    ) -> Result<Own, Unproven> {
+        self.record.read_back(seen, listed_at, bound)
     }
 
     /// Judges a verified read of a replica object against the record.

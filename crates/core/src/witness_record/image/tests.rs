@@ -1,6 +1,4 @@
-use std::num::NonZeroUsize;
-
-use lsr_ltx::{FileChecksum, Txid, TxidRange};
+use lsr_ltx::{FileChecksum, Timestamp, Txid, TxidRange};
 use proptest::prelude::*;
 
 use super::{ImageError, decode, encode, half_len};
@@ -18,12 +16,14 @@ fn version(level: u8, min: u64, max: u64, sum: u64) -> Version {
 }
 
 fn record() -> Record {
-    let mut record = Record::new(4, 3).unwrap();
+    let mut record = Record::new(4, 3, 2).unwrap();
     record.append(version(0, 1, 1, 1)).unwrap();
     let cover = record.append(version(1, 1, 1, 2)).unwrap();
     record.acknowledged(Durable::assumed(cover));
     record.append(version(0, 2, 2, 3)).unwrap();
-    record.append(version(2, 1, 2, 4)).unwrap();
+    let lost = record.append(version(2, 1, 2, 4)).unwrap();
+    record.unanswered(Durable::assumed(lost), Timestamp::from_unix_millis(0));
+    record.append(version(2, 1, 2, 5)).unwrap();
     record
 }
 
@@ -38,11 +38,7 @@ fn reseal(half: &mut [u8]) {
 fn a_record_comes_back_from_its_half() {
     let record = record();
     let half = encode(&record, 7).unwrap();
-    let four = NonZeroUsize::new(4).unwrap();
-    assert_eq!(
-        half.len(),
-        half_len(four, NonZeroUsize::new(3).unwrap()).unwrap()
-    );
+    assert_eq!(half.len(), half_len(record.capacity()).unwrap());
     assert_eq!(decode(&half), Ok((record, 7)));
 }
 
@@ -80,7 +76,16 @@ fn a_half_of_another_length_than_its_capacity_is_refused() {
 fn more_entries_than_the_capacity_holds_are_refused() {
     let mut half = encode(&record(), 1).unwrap();
     // The pending count, at the slots' value: one more than a record may hold.
-    half[24..28].copy_from_slice(&4u32.to_be_bytes());
+    half[28..32].copy_from_slice(&4u32.to_be_bytes());
+    reseal(&mut half);
+    assert_eq!(decode(&half), Err(ImageError::Count));
+}
+
+#[test]
+fn more_outstanding_outputs_than_the_capacity_holds_are_refused() {
+    let mut half = encode(&record(), 1).unwrap();
+    // The outstanding count, one past the two the record is sized for.
+    half[38..42].copy_from_slice(&3u32.to_be_bytes());
     reseal(&mut half);
     assert_eq!(decode(&half), Err(ImageError::Count));
 }
@@ -89,7 +94,7 @@ fn more_entries_than_the_capacity_holds_are_refused() {
 fn an_entry_that_names_no_file_is_refused() {
     let mut half = encode(&record(), 1).unwrap();
     // The first entry's level.
-    half[34] = 200;
+    half[42] = 200;
     reseal(&mut half);
     assert_eq!(decode(&half), Err(ImageError::Entry));
 }
@@ -101,7 +106,7 @@ proptest! {
         covers in proptest::collection::vec((1u64..50, 1u64..20), 0..4),
         seq in any::<u64>(),
     ) {
-        let mut record = Record::new(8, 4).unwrap();
+        let mut record = Record::new(8, 4, 2).unwrap();
         for (n, id) in ids.iter().enumerate() {
             let _full = record.append(version(0, *id, *id, u64::try_from(n).unwrap()));
         }
@@ -109,7 +114,12 @@ proptest! {
             let sum = u64::try_from(n).unwrap().checked_add(100).unwrap();
             let cover = version(1, *min, min.checked_add(*len).unwrap(), sum);
             if let Ok(appended) = record.append(cover) {
-                record.acknowledged(Durable::assumed(appended));
+                // Every other output goes unanswered, and stays outstanding.
+                if n % 2 == 0 {
+                    record.acknowledged(Durable::assumed(appended));
+                } else {
+                    record.unanswered(Durable::assumed(appended), Timestamp::from_unix_millis(0));
+                }
             }
         }
         let half = encode(&record, seq).unwrap();

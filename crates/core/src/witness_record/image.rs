@@ -6,27 +6,32 @@
 //! |---|---|
 //! | 8 | magic `lsr-wit1` |
 //! | 8 | sequence: the newer of the file's two valid halves holds the record |
-//! | 4, 4 | slots and chain: the capacity the half is sized for |
+//! | 4, 4, 4 | slots, chain and outstanding: the capacity the half is sized for |
 //! | 4 | pending entries |
 //! | 1, 1 | whether an output and a tip follow (0 or 1) |
 //! | 4 | pinned covers |
-//! | 33 each | entries: pending, then the output, the tip and the covers |
+//! | 4 | outstanding outputs |
+//! | 33 each | entries: pending, then the output, the tip, the covers and the outstanding outputs |
 //! | zeros | up to the half's size less 8 |
 //! | 8 | CRC-64 (Go's ISO table, as LTX's) of every byte before it |
 //!
 //! An entry is a level (1 byte), the range's first and last ids, the object's length and its
 //! LTX file checksum (8 bytes each). A half decodes only whole: a torn or stale half fails its
 //! checksum, and every count is held to the capacity, so nothing past the half is read.
+//!
+//! When an outstanding output was heard of is not kept: the clock that aged it belongs to the
+//! process that heard it, so a load stamps every one anew ([`Record::booted`]), and a restart
+//! only lengthens its wait.
 
 use std::num::NonZeroUsize;
 
-use lsr_ltx::{FileChecksum, Txid, TxidRange};
+use lsr_ltx::{FileChecksum, Timestamp, Txid, TxidRange};
 
-use super::{Record, Version};
+use super::{Outstanding, Pending, Record, Version};
 use crate::layout::{FileKey, Level};
 
 const MAGIC: &[u8; 8] = b"lsr-wit1";
-const HEAD: usize = 8 + 8 + 4 + 4 + 4 + 1 + 1 + 4;
+const HEAD: usize = 8 + 8 + 4 + 4 + 4 + 4 + 1 + 1 + 4 + 4;
 const ENTRY: usize = 1 + 8 + 8 + 8 + 8;
 const CRC: usize = 8;
 
@@ -53,9 +58,22 @@ pub(crate) enum ImageError {
     Entry,
 }
 
-/// The bytes of one half for a record of `slots` and `chain`; `None` when they overflow.
-pub(crate) fn half_len(slots: NonZeroUsize, chain: NonZeroUsize) -> Option<usize> {
-    let entries = slots.get().checked_add(1)?.checked_add(chain.get())?;
+/// The capacity a record is sized for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Capacity {
+    pub(crate) slots: NonZeroUsize,
+    pub(crate) chain: NonZeroUsize,
+    pub(crate) unsettled: NonZeroUsize,
+}
+
+/// The bytes of one half for a record of `capacity`; `None` when they overflow.
+pub(crate) fn half_len(capacity: Capacity) -> Option<usize> {
+    let entries = capacity
+        .slots
+        .get()
+        .checked_add(1)?
+        .checked_add(capacity.chain.get())?
+        .checked_add(capacity.unsettled.get())?;
     entries
         .checked_mul(ENTRY)?
         .checked_add(HEAD)?
@@ -82,22 +100,26 @@ fn crc(bytes: &[u8]) -> u64 {
 
 /// Encodes `record` as the half of sequence `seq`; `None` when its capacity overflows.
 pub(crate) fn encode(record: &Record, seq: u64) -> Option<Vec<u8>> {
-    let len = half_len(record.slots, record.chain)?;
+    let len = half_len(record.capacity())?;
     let mut out = Vec::with_capacity(len);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(&count(record.slots.get()));
     out.extend_from_slice(&count(record.chain.get()));
+    out.extend_from_slice(&count(record.unsettled.get()));
     out.extend_from_slice(&count(record.pending.len()));
     out.push(u8::from(record.output.is_some()));
     out.push(u8::from(record.tip.is_some()));
     out.extend_from_slice(&count(record.covers.len()));
+    out.extend_from_slice(&count(record.outstanding.len()));
     for version in record
         .pending
         .iter()
+        .map(|held| &held.version)
         .chain(record.output.iter())
         .chain(record.tip.iter())
         .chain(record.covers.iter())
+        .chain(record.outstanding.iter().map(|held| &held.version))
     {
         put_entry(&mut out, version);
     }
@@ -170,23 +192,42 @@ pub(crate) fn decode(half: &[u8]) -> Result<(Record, u64), ImageError> {
     let seq = read.u64()?;
     let slots = NonZeroUsize::new(read.usize()?).ok_or(ImageError::Capacity)?;
     let chain = NonZeroUsize::new(read.usize()?).ok_or(ImageError::Capacity)?;
-    if half_len(slots, chain) != Some(half.len()) {
+    let unsettled = NonZeroUsize::new(read.usize()?).ok_or(ImageError::Capacity)?;
+    let capacity = Capacity {
+        slots,
+        chain,
+        unsettled,
+    };
+    if half_len(capacity) != Some(half.len()) {
         return Err(ImageError::Capacity);
     }
     let pending = read.usize()?;
     let (output, tip) = (read.flag()?, read.flag()?);
     let covers = read.usize()?;
-    if pending >= slots.get() || covers > chain.get() {
+    let outstanding = read.usize()?;
+    if pending >= slots.get() || covers > chain.get() || outstanding > unsettled.get() {
         return Err(ImageError::Count);
     }
-    let mut record = Record::new(slots.get(), chain.get()).ok_or(ImageError::Capacity)?;
+    let mut record = Record::with(capacity).ok_or(ImageError::Capacity)?;
     for _ in 0..pending {
-        record.pending.push(read.entry()?);
+        let version = read.entry()?;
+        // Stamped when the record is loaded.
+        let unanswered = None;
+        record.pending.push(Pending {
+            version,
+            unanswered,
+        });
     }
     record.output = output.then(|| read.entry()).transpose()?;
     record.tip = tip.then(|| read.entry()).transpose()?;
     for _ in 0..covers {
         record.covers.push(read.entry()?);
+    }
+    for _ in 0..outstanding {
+        // Stamped anew when the record is loaded.
+        let since = Timestamp::from_unix_millis(0);
+        let version = read.entry()?;
+        record.outstanding.push(Outstanding { version, since });
     }
     Ok((record, seq))
 }

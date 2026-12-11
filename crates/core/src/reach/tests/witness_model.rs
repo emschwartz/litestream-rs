@@ -23,8 +23,9 @@
 //! engine took in memory and never wrote again is lost across a restart.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Duration;
 
-use lsr_ltx::{FileChecksum, Txid, TxidRange};
+use lsr_ltx::{FileChecksum, Timestamp, Txid, TxidRange};
 
 use crate::layout::{FileKey, Level};
 use crate::witness_record::{Durable, Full, Record, Unproven, Verified, Version};
@@ -1093,7 +1094,9 @@ impl Decide for Today {
 /// a put is sent only once its version is durable, the store's answer to it proves it, a read
 /// matching a version the record holds proves it, and a merge reads a staged copy only when the
 /// record or this process's answered puts prove that version. With nothing local proving a
-/// boot's tip, page equality lets the boot snapshot above it.
+/// boot's tip, page equality lets the boot snapshot above it. A put with no settling answer keeps
+/// its witness, outside the output slot, until a listing reads its key back or, past the age
+/// bound, finds it absent.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Witnessed<const SLOTS: usize> {
     record: Record,
@@ -1104,6 +1107,8 @@ pub(super) struct Witnessed<const SLOTS: usize> {
     durable: Vec<(Key, Durable)>,
     /// What this process's answered puts proved, held in memory until a crash.
     sent: Vec<Version>,
+    /// The engine's clock: each `Event::Age` moves it one age bound on.
+    now: Timestamp,
 }
 
 fn version(key: Key, content: Content) -> Version {
@@ -1114,19 +1119,32 @@ fn version(key: Key, content: Content) -> Version {
     Version::new(file, 100, FileChecksum::from_raw(sum).unwrap())
 }
 
+/// How long a put with no answer waits before a listing may clear its witness.
+const AGE_BOUND: Duration = Duration::from_secs(1);
+
+/// The model's key for a record's.
+fn model_key(key: FileKey) -> Key {
+    Key {
+        level: key.level().get(),
+        min: key.range().min().get(),
+        max: key.range().max().get(),
+    }
+}
+
 impl<const SLOTS: usize> Decide for Witnessed<SLOTS> {
     fn streamed(&self, made: Content, staged: Content) -> Option<Content> {
         (made == staged).then_some(made)
     }
 
     fn fresh() -> Self {
-        let record = Record::new(SLOTS, 10).unwrap();
+        let record = Record::new(SLOTS, 10, 1).unwrap();
         Self {
             disk: record.clone(),
             record,
             appended: 0,
             durable: Vec::new(),
             sent: Vec::new(),
+            now: Timestamp::from_unix_millis(0),
         }
     }
 
@@ -1134,6 +1152,7 @@ impl<const SLOTS: usize> Decide for Witnessed<SLOTS> {
         self.durable.clear();
         self.sent.clear();
         self.record = self.disk.clone();
+        self.record.booted(self.now);
     }
 
     fn booting(&mut self, _: u64, _: u64) {}
@@ -1173,6 +1192,53 @@ impl<const SLOTS: usize> Decide for Witnessed<SLOTS> {
         let (_, durable) = self.durable.remove(at);
         let own = self.record.acknowledged(durable);
         self.sent.push(own.version());
+        // An output's promotion is written at once.
+        if key.level > 0 {
+            self.disk = self.record.clone();
+        }
+    }
+
+    fn refused(&mut self, key: Key, content: Content) {
+        self.record.not_landed(Durable::of(version(key, content)));
+        self.disk = self.record.clone();
+    }
+
+    fn rejected(&mut self, key: Key, content: Content) {
+        self.record.not_landed(Durable::of(version(key, content)));
+        self.disk = self.record.clone();
+    }
+
+    fn unanswered(&mut self, key: Key, content: Content) {
+        self.record
+            .unanswered(Durable::of(version(key, content)), self.now);
+    }
+
+    fn aborted(&mut self, key: Key, content: Content) {
+        self.record.aborted(version(key, content));
+    }
+
+    fn aged(&mut self) {
+        if self.record.waiting(self.now, AGE_BOUND) {
+            self.now = self.now.saturating_add(AGE_BOUND);
+        }
+    }
+
+    fn listed(&mut self, replica: &BTreeMap<Key, Content>) -> Vec<(Key, Content, Verdict)> {
+        let mut reads = Vec::new();
+        for file in self.record.unsettled_keys() {
+            let key = model_key(file);
+            let Some(&read) = replica.get(&key) else {
+                self.record.absent(file, self.now, AGE_BOUND);
+                continue;
+            };
+            let seen = Verified::decoded(version(key, read));
+            let verdict = match self.record.read_back(seen, self.now, AGE_BOUND) {
+                Ok(_) => Verdict::Own,
+                Err(Unproven::Other | Unproven::Unwitnessed) => Verdict::Other,
+            };
+            reads.push((key, read, verdict));
+        }
+        reads
     }
 
     fn owner(&mut self, key: Key, read: Content, staged: Option<Content>) -> Verdict {
