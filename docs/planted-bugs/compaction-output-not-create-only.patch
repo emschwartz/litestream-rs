@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index 826e15f56..79404cd70 100644
+index 900065d8e..74251fde2 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
 @@ -1177,6 +1177,7 @@ impl Merging {
@@ -8,5 +8,5 @@ index 826e15f56..79404cd70 100644
      ) -> Result<Self, Outcome> {
 +        let mode = WriteMode::Replace;
          let output = FileKey::new(self.level, self.inputs.range());
+         self.job.handoff.begin_slice();
          self.job.unbegun_writes_as(mode);
-         if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
