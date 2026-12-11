@@ -361,6 +361,32 @@ impl Kept {
     }
 }
 
+/// The reads of a step that found the wal-index reset ahead of the WAL header: the index, the
+/// header's salts and the file's length. Recovery finding the same again after a snapshot taken
+/// under them (the old generation's frames still in the file) is a verdict that snapshot acted
+/// on. Built only from such a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResetRead {
+    committed: CommittedRead,
+    header: Salts,
+    len: Option<WalFileLen>,
+}
+
+impl ResetRead {
+    /// The reads, if the index read is reset ahead of a header with these salts.
+    pub(super) fn of(
+        committed: CommittedRead,
+        header: Salts,
+        len: Option<WalFileLen>,
+    ) -> Option<Self> {
+        committed.reset_ahead_of(header).then_some(Self {
+            committed,
+            header,
+            len,
+        })
+    }
+}
+
 /// What is known of the WAL past the synced position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tail {
@@ -513,10 +539,9 @@ pub(super) struct Engine {
     /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
     /// holds nothing new (the cap, [`crate::sync::Step::Cap`]).
     pub(super) cap_owed: bool,
-    /// What a snapshot taken under a wal-index reset ahead of the WAL header read: the index,
-    /// the header's salts and the file's length. Recovery finding the same again after it
-    /// (the old generation's frames still in the file) is the verdict that snapshot acted on.
-    pub(super) snapshot_read: Option<(CommittedRead, Salts, Option<WalFileLen>)>,
+    /// What the last snapshot step read, when the wal-index was reset ahead of the WAL header
+    /// then; `None` after a snapshot under any other read.
+    pub(super) snapshot_read: Option<ResetRead>,
     /// The uploader's tokens for the pending staged files (`crate::witness`):
     /// held in memory only, so a new engine witnesses again at boot.
     pub(super) witnesses: Witnesses,

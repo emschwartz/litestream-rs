@@ -228,9 +228,38 @@ fn an_owed_snapshot_under_a_reset_index_is_taken_once_after_the_next_commit() {
     rig.wal.force_restart();
     rig.commit(2);
     let after = rig.follow(&mut actor, 2 * DAY, 400);
+    let [snapshot] = Rig::files(&rig.remote, Level::SNAPSHOT)[..] else {
+        panic!("exactly one level-9 snapshot after the commit: {after:?}");
+    };
+    let newest = ranges(&rig.remote).last().map(|range| range.1);
     assert_eq!(
-        Rig::files(&rig.remote, Level::SNAPSHOT).len(),
+        Some(snapshot.key.range().max().get()),
+        newest,
+        "the snapshot holds the commit"
+    );
+    assert_eq!(restored(&rig), 2, "a restore returns the commit's pages");
+    assert_eq!(
+        resnapshots(&after.into_iter().map(|tick| (0, tick)).collect::<Vec<_>>()),
         1,
-        "{after:?}"
+        "the commit's own unproven restart is the only level-0 snapshot"
+    );
+}
+
+/// A snapshot step under any other read leaves no memory behind: a generation change that a
+/// restart the position cannot prove brings is snapshotted whatever the step before read.
+#[test]
+fn a_generation_change_outside_a_reset_index_still_takes_its_snapshot() {
+    let (mut rig, mut actor) = caught_up();
+    actor.request_snapshot();
+    rig.settle(&mut actor, T0 + 10);
+    assert_eq!(actor.engine.snapshot_read, None);
+    rig.wal.set_epoch(rig.wal.epoch().next());
+    rig.wal.force_restart();
+    rig.commit(2);
+    let seen = rig.settle(&mut actor, T0 + 20);
+    assert!(
+        seen.iter()
+            .any(|tick| event(tick) == Some(&Event::Resnapshot(SnapshotCause::GenerationChanged))),
+        "{seen:?}"
     );
 }
