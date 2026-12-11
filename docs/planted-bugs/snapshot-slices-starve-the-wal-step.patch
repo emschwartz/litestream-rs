@@ -1,9 +1,10 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2949,7 +2949,7 @@
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..ba784e272 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -649,7 +649,7 @@ impl Actor {
      /// upload with work had its turn after the job's last slice.
-     fn sliced_owed(&self) -> bool {
+     pub(super) fn sliced_owed(&self) -> bool {
          let turn = !self.job_went_last() || self.uploads_idle();
 -        self.engine.sliced.is_some() && self.engine.slices_ahead < state::FAIR_SHARE && turn
 +        self.engine.sliced.is_some() && turn

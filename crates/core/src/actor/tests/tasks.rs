@@ -300,6 +300,27 @@ fn a_passed_wait_with_no_work_left_is_not_a_deadline() {
     }
 }
 
+/// A reset wal-index gives a snapshot of the database no proof until the next commit, and
+/// nothing new is committed until then: the job waits for the listing after that commit's
+/// upload instead of retrying its step.
+#[test]
+fn a_snapshot_job_under_a_reset_index_waits_for_the_next_commit() {
+    let (mut rig, mut actor) = super::rejected_snapshot::before_first_snapshot();
+    actor.engine.maintain.state.refuse_seed();
+    rig.wal
+        .script_committed(Some(super::index_reset::reset(&rig.wal)));
+    let waited = rig.tick(&mut actor, T0);
+    assert_eq!(
+        event(&waited),
+        Some(&Event::Maintained {
+            event: MaintainedEvent::Waiting { held: None },
+            created_at_read: 0,
+        }),
+        "{waited:?}"
+    );
+    assert!(Rig::files(&rig.remote, Level::SNAPSHOT).is_empty());
+}
+
 /// A snapshot job whose step the witness cap holds stays due: the tick reports
 /// the empty sync and the snapshot runs once the cap has room, not after the
 /// next listing.

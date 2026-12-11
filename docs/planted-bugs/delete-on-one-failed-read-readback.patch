@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 238fb5f..2678e46 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1584,7 +1584,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..bf44d7fe3 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -223,7 +223,7 @@ impl Actor {
          };
          // One failed read says nothing about the bytes: act only when a read on
          // a later tick fails too.

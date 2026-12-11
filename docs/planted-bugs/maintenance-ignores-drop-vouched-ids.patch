@@ -1,11 +1,11 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index f25789abb..bbbc7c418 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -3034,7 +3034,7 @@ impl Actor {
-     ///   nothing meanwhile. Taken as this engine's own, another writer's file went into a
-     ///   compaction, and the boot after the stop took that output as holding the commit.
-     fn listing_untrusted(&mut self, listed: Option<Txid>, now: Timestamp) -> Option<Tick> {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..5928e78ae 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -392,7 +392,7 @@ impl Actor {
+         listed: Option<Txid>,
+         now: Timestamp,
+     ) -> Option<Tick> {
 -        match self.engine.reach.owner(listed, self.staged()) {
 +        match ReplicaReach::at(self.engine.reach.state()).owner(listed, self.staged()) {
              Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
