@@ -375,12 +375,15 @@ impl Actor {
     /// file ends at `listed`: a file this engine does not know to be its own. No compaction,
     /// snapshot or delete takes such a file as input.
     ///
-    /// - Past everything this engine staged or confirmed, and past the ids one of its own
+    /// - Past everything this engine staged or confirmed, past the ids one of its own
     ///   running drops vouched for (UP-10: the replica may hold its unconfirmed upload there
-    ///   while staging, emptied by the drop, stands lower), the file is another writer's
-    ///   (`RemoteAheadOfLocal`). In steady state this listing is the first to see one.
+    ///   while staging, emptied by the drop, stands lower), and past the held takeover record,
+    ///   the file is another writer's (`RemoteAheadOfLocal`). In steady state this listing is
+    ///   the first to see one.
     /// - Above what the uploader confirmed, at an id this engine staged and has not put yet,
-    ///   it is unjudged: another writer's, or this engine's own put whose answer was lost.
+    ///   or at one only the held takeover record covers (an earlier process's bridge or drop,
+    ///   `docs/decisions/D587.md`), it is unjudged: another writer's, or this engine's own put
+    ///   whose answer was lost.
     ///   Maintenance has its turn while uploads are busy (`run`), between the slices of a
     ///   file in flight too, so it can list before the uploader has looked. Only the uploader
     ///   tells the two apart, by the bytes (`crate::upload`), and it does so at its next put
@@ -392,7 +395,8 @@ impl Actor {
         listed: Option<Txid>,
         now: Timestamp,
     ) -> Option<Tick> {
-        match self.engine.reach.owner(listed, self.staged()) {
+        let takeovers = &self.kept.takeovers;
+        match self.engine.reach.owner(listed, self.staged(), takeovers) {
             Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
             Owner::Unjudged => Some(self.list_again_later(now)),
             Owner::Confirmed => None,

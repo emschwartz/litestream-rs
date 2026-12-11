@@ -487,7 +487,10 @@ impl World {
         let Some((key, content)) = self.listed_tail(newest) else {
             return Ok(());
         };
-        let stops = engine.reach.owner(txid(newest), txid(engine.pos)) == Owner::Foreign;
+        let owner = engine
+            .reach
+            .owner(txid(newest), txid(engine.pos), &engine.takeovers);
+        let stops = owner == Owner::Foreign;
         let ours = self.judged_ours().max(num(engine.reach.confirmed()));
         if content.writer == Writer::Other && newest > ours && !stops {
             return Err(Law::OtherWriterMissed(key));
@@ -500,7 +503,9 @@ impl World {
     fn maintain(&mut self) -> Option<Result<(), Law>> {
         let engine = self.engine.as_ref()?;
         let newest = self.replica_newest();
-        let owner = engine.reach.owner(txid(newest), txid(engine.pos));
+        let owner = engine
+            .reach
+            .owner(txid(newest), txid(engine.pos), &engine.takeovers);
         if owner != Owner::Foreign {
             return Some(Ok(()));
         }
@@ -1172,4 +1177,18 @@ fn a_late_bridge_at_ids_the_held_record_covers_is_not_another_writers() {
         Event::Maintain,
     ];
     assert_eq!(replay(&history), Ok(()));
+}
+
+/// The held takeover record makes its ids, and none past them, this engine's own to maintenance's
+/// listing: an id it covers past everything the ledger holds is unjudged, the next one foreign.
+#[test]
+fn the_held_record_reaches_its_own_ids_and_no_further() {
+    let reach = ReplicaReach::booted(UploadState::At(txid(3)), txid(4), txid(5));
+    let mut takeovers = Takeovers::default();
+    assert_eq!(reach.owner(txid(5), txid(3), &takeovers), Owner::Foreign);
+    takeovers.remember(record(5));
+    assert_eq!(reach.owner(txid(4), txid(3), &takeovers), Owner::Unjudged);
+    assert_eq!(reach.owner(txid(5), txid(3), &takeovers), Owner::Unjudged);
+    assert_eq!(reach.owner(txid(6), txid(3), &takeovers), Owner::Foreign);
+    assert_eq!(reach.owner(txid(3), txid(3), &takeovers), Owner::Confirmed);
 }

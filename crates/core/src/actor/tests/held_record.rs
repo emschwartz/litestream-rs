@@ -99,3 +99,22 @@ fn a_late_landing_at_ids_the_held_record_covers_is_not_another_writers() {
     );
     assert_eq!(restored(&rig), 1);
 }
+
+/// The other direction: the earlier process's bridge 4-5 lands after the boot, and another writer
+/// puts 6, one id past what the held record reaches. Maintenance lists before the engine takes
+/// 4-5 again, and 6 is another writer's: the engine stops.
+#[test]
+fn another_writers_file_just_past_the_held_record_still_stops() {
+    let (mut rig, actor) = caught_up();
+    drop(actor);
+    let (mut actor, bridge) = booted_over_a_bridge_in_flight(&mut rig);
+    put(&rig.remote.inner, key(4, 5), &bridge);
+    super::second_writer::put_foreign(&rig, 6);
+    rig.wal.inject(SourceOp::Committed, SourceError::Busy);
+    let seen = rig.follow(&mut actor, T0 + 2, 40);
+    assert_eq!(
+        seen.last(),
+        Some(&Tick::Stopped(StopCause::OtherWriter)),
+        "{seen:?}"
+    );
+}

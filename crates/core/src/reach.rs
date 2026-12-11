@@ -35,9 +35,12 @@ pub(crate) enum Owner {
     /// Confirmed: a listing or an answered put showed this engine's own file there.
     Confirmed,
     /// This engine's own put may be there unconfirmed, or another writer's file: only the
-    /// uploader tells the two apart, by the bytes.
+    /// uploader tells the two apart, by the bytes. An id only the held takeover record covers is
+    /// one: the record vouches it the engine's own, but not that the object is the file the
+    /// engine put there.
     Unjudged,
-    /// Past every id this engine staged, sent or took as its own: another writer's.
+    /// Past every id this engine staged, sent or took as its own, and past the held takeover
+    /// record: another writer's.
     Foreign,
 }
 
@@ -132,9 +135,19 @@ impl ReplicaReach {
             .max(self.staged_doubt)
     }
 
-    /// Whose a listing's newest id `listed` is, given the newest id this engine staged.
-    pub(crate) fn owner(&self, listed: Option<Txid>, staged: Option<Txid>) -> Owner {
-        if listed > self.own_through(staged) {
+    /// Whose a listing's newest id `listed` is, given the newest id this engine staged and the
+    /// takeover records it holds. The held record reaches ids an earlier process of this engine
+    /// took as its own (a bridge's two ids, `docs/decisions/D425.md`, or what a drop kept), which
+    /// a restart leaves out of the ledger: a file there is never another writer's, as
+    /// `Actor::diverged` and the boot take it (`docs/decisions/D495.md`).
+    pub(crate) fn owner(
+        &self,
+        listed: Option<Txid>,
+        staged: Option<Txid>,
+        takeovers: &Takeovers,
+    ) -> Owner {
+        let held = listed.is_some_and(|listed| takeovers.covers(listed));
+        if listed > self.own_through(staged) && !held {
             Owner::Foreign
         } else if listed > self.confirmed() {
             Owner::Unjudged
