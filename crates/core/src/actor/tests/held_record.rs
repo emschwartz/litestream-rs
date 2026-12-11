@@ -1,8 +1,9 @@
 //! Ids the held takeover record covers, as maintenance's listing judges them.
 //!
-//! The record reaches ids this engine took as its own before a restart: a bridge's two ids
-//! (`docs/decisions/D425.md`) or what a drop kept. `Actor::diverged` takes such an id as the
-//! engine's own (`docs/decisions/D495.md`), and so must maintenance.
+//! The record reaches ids this engine took as its own before a restart, among them a bridge's
+//! two ids (`docs/decisions/D425.md`). `Actor::diverged` takes such an id as the engine's own
+//! (`docs/decisions/D495.md`), and so does maintenance for the bridge the boot found owed, while
+//! it is owed (`docs/decisions/D587.md`).
 
 use super::*;
 use crate::TakeoverRecord;

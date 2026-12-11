@@ -35,12 +35,12 @@ pub(crate) enum Owner {
     /// Confirmed: a listing or an answered put showed this engine's own file there.
     Confirmed,
     /// This engine's own put may be there unconfirmed, or another writer's file: only the
-    /// uploader tells the two apart, by the bytes. An id only the held takeover record covers is
-    /// one: the record vouches it the engine's own, but not that the object is the file the
-    /// engine put there.
+    /// uploader tells the two apart, by the bytes. The owed bridge's second id that only the
+    /// takeover record reaches is one (`ReplicaReach::held_bridge`): the record vouches it the
+    /// engine's own, but not that the object is the file the engine put there.
     Unjudged,
-    /// Past every id this engine staged, sent or took as its own, and past the held takeover
-    /// record: another writer's.
+    /// Past every id this engine staged, sent or took as its own, and past the owed bridge the
+    /// takeover record reaches: another writer's.
     Foreign,
 }
 
