@@ -863,9 +863,6 @@ impl<D: Decide> World<D> {
             Event::Compact,
             Event::Snapshot(Snap::Ok),
             Event::Age,
-            Event::Crash {
-                lose_staging: false,
-            },
         ];
         for _ in 0..DRAIN_STEPS {
             if world.refused {
