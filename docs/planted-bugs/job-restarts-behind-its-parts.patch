@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..11204bfc3 100644
+index 004dc290a..44ccb00ea 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -620,6 +620,7 @@ impl Actor {
-         // A slice that handed bytes over before its parts were in the way is the tick's unit
-         // all the same: the tick has spent its bytes.
-         if waited && bytes == before {
+@@ -629,6 +629,7 @@ impl Actor {
+             went_last: went_last || unit,
+         });
+         if !unit {
 +            self.end_sliced().await;
              return None;
          }

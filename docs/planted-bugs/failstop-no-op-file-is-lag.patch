@@ -1,9 +1,9 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index af6a581f5..a254d8125 100644
+index ee6bf6143..452f1e7a0 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2326,7 +2326,7 @@ impl Actor {
-                 self.engine.cap_owed = key.range().min() != key.range().max();
+@@ -1963,7 +1963,7 @@ impl Actor {
+                 let cap = Cap::after(&key);
                  self.engine.witnesses.insert(witness);
                  // With a cause pending, the step that wrote was the snapshot.
 -                if !changes || self.pending().is_none() && self.staged_only_own_frame(txs, &end) {

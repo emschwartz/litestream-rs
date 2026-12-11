@@ -1,12 +1,12 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..8cb943380 100644
+index 004dc290a..f229a7863 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -622,7 +622,6 @@ impl Actor {
-         if waited && bytes == before {
+@@ -631,7 +631,6 @@ impl Actor {
+         if !unit {
              return None;
          }
 -        self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
-         self.engine.job_went_last = true;
          Some(self.ran(Event::Sending { bytes }, now))
      }
+ 
