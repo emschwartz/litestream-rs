@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index dd414da50..c52ffeba8 100644
+index 12f20ecfd..e11edb7e5 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -615,6 +615,7 @@ impl Actor {
-         // A slice that asked the store for anything but where its parts stand is the tick's unit,
-         // however it ended: the tick has spent its requests.
-         if handoff.idle() {
+@@ -623,6 +623,7 @@ impl Actor {
+             went_last: went_last || unit,
+         });
+         if !unit {
 +            self.end_sliced().await;
              return None;
          }

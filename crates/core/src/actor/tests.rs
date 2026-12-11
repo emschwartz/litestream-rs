@@ -208,6 +208,9 @@ struct Counting {
     /// While set, the next commit fails as a dropped connection before it publishes, and the
     /// store is cut off from then on: a host that lost the store in the middle of a put.
     cuts_at_commit: Arc<AtomicBool>,
+    /// Deletes that go through before the next one fails, once: a drop of several files that
+    /// loses the store after it deleted some of them.
+    deletes_before_failure: Arc<std::sync::Mutex<Option<u32>>>,
 }
 
 /// A listing call: the level it lists and the key it lists after, if any.
@@ -555,6 +558,16 @@ impl ObjectStore for Counting {
             Request::Delete,
             keys.first().map_or(Level::ZERO, FileKey::level),
         );
+        let failing = {
+            let mut left = self.deletes_before_failure.lock().unwrap();
+            let failing = *left == Some(0);
+            *left = match *left {
+                Some(0) | None => None,
+                Some(n) => Some(n.saturating_sub(1)),
+            };
+            failing
+        };
+        let cut = cut.or(failing.then_some(transient(StoreOp::Delete)));
         let (inner, keys) = (self.inner.clone(), keys.to_vec());
         if cut.is_none() {
             self.deletes.lock().unwrap().extend_from_slice(&keys);
@@ -784,6 +797,25 @@ fn caught_up() -> (Rig, Actor) {
     let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     (rig, actor)
+}
+
+/// Whether the cap a bridge is owed is still to be staged: the one place the tests read it.
+const fn cap_owed(actor: &Actor) -> bool {
+    matches!(actor.engine.course.cap(), Cap::Owed)
+}
+
+/// Marks the cap owed on a course that follows a position, as a bridge staged just now would
+/// leave it.
+fn owe_cap(actor: &mut Actor) {
+    let Course::At { cap, .. } = &mut actor.engine.course else {
+        panic!("no cap is owed on this course");
+    };
+    *cap = Cap::Owed;
+}
+
+/// Whether the job part-way sent the last slice: the one place the tests read the flag.
+fn went_last(actor: &Actor) -> bool {
+    actor.engine.job_went_last()
 }
 
 /// A restart whose staged copy of the replica's newest file matches it reads
@@ -1334,7 +1366,7 @@ fn a_replica_ahead_of_staging_names_the_page_size() {
 /// snapshot above 2. When that delete failed, the uploader had already taken
 /// 2 as confirmed and uploaded the staged 3, built on the staged 2, onto the
 /// other object (seed 0xd79).
-fn a_divergence_at_two_whose_drop_fails() -> (Rig, Vec<Tick>) {
+fn a_divergence_at_two_before_its_failing_drop(deleted_first: u32) -> (Rig, Actor, i64) {
     let two = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
     let other_two = |n: u8| {
         let (mut other, mut writer) = caught_up();
@@ -1369,10 +1401,13 @@ fn a_divergence_at_two_whose_drop_fails() -> (Rig, Vec<Tick>) {
             up.commit().await.unwrap();
         });
     }
-    rig.staging
-        .inner
-        .inject_failure(StoreOp::Delete, transient(StoreOp::Delete));
+    *rig.staging.deletes_before_failure.lock().unwrap() = Some(deleted_first);
     rig.commit(3);
+    (rig, actor, now)
+}
+
+fn a_divergence_at_two_whose_drop_fails() -> (Rig, Vec<Tick>) {
+    let (mut rig, mut actor, now) = a_divergence_at_two_before_its_failing_drop(0);
     let ticks = rig.follow(&mut actor, now, 60);
     (rig, ticks)
 }
@@ -2942,6 +2977,7 @@ mod blocked_truncate;
 mod boot_reads_newest_once;
 mod boot_truncated;
 mod checkpoint_failed;
+mod course_cap;
 mod create_only;
 mod degraded;
 mod fence_after_retention;

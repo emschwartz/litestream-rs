@@ -717,6 +717,7 @@ pub(super) fn boot_course(
     cause: Option<SnapshotCause>,
     asked: Option<SnapshotCause>,
     staged: Option<Txid>,
+    cap: Cap,
 ) -> Course {
     // A snapshot the boot needs answers an operator's request made before
     // it: every cause a boot finds clears the table of page checksums
@@ -728,6 +729,12 @@ pub(super) fn boot_course(
             position,
             tail: Tail::Synced,
             snapshot,
+            // A snapshot stages its own file, and the debt with it.
+            cap: if snapshot.is_some() {
+                Cap::Settled
+            } else {
+                cap
+            },
         },
         (Err(found), pending) => Course::Snapshot {
             staged,
@@ -964,24 +971,23 @@ impl Actor {
         };
         let cause = boot_cause(dropped, refused, from.err());
         let staged = newest_staged.map(|newest_staged| newest_staged.txid());
-        let course = boot_course(from, cause, self.kept.asked(), staged);
+        // A bridge the boot continues from is owed its cap.
+        let cap = if bridge && refused.is_none() && matches!(dropped, Dropped::Nothing) {
+            Cap::Owed
+        } else {
+            Cap::Settled
+        };
+        let course = boot_course(from, cause, self.kept.asked(), staged, cap);
         let (pages, quiet) = match boot_seed(env.remote, &course, upload.confirmed(), seeding).await
         {
             Ok(seeded) => seeded,
             Err(fault) => return self.boot_failed(fault, took(), now),
         };
         self.quiet_at_boot(quiet);
-        // A bridge the boot continues from is owed its cap; a boot that snapshots stages its
-        // own course (`absorb`).
-        let cap_owed = bridge
-            && refused.is_none()
-            && matches!(dropped, Dropped::Nothing)
-            && matches!(course, Course::At { snapshot: None, .. });
         let doubt = gate.doubt(upload.confirmed());
         // Every step succeeded: the engine is assigned whole.
         self.engine = Engine {
             reach: ReplicaReach::booted(upload, doubt, gate.held()),
-            cap_owed,
             course,
             page_size,
             pages,
