@@ -320,10 +320,6 @@ impl Counting {
 impl ObjectStore for Counting {
     type Upload = CountingUpload;
 
-    fn free_bytes(&self) -> Option<u64> {
-        self.inner.free_bytes()
-    }
-
     /// Forwards to the store it wraps, unless a test made it fail.
     async fn remove_scratch(&self) -> Result<u64, StoreError> {
         self.scratch_calls.fetch_add(1, Ordering::SeqCst);
@@ -565,9 +561,6 @@ struct Rig {
     /// The takeover record a driver would keep in the meta directory: what an
     /// actor asked for ([`Actor::takeover_wanted`]), handed back at once.
     takeover: Option<crate::TakeoverRecord>,
-    /// Whole-database copies that said they may not fit ([`Event::StagingShort`], told through
-    /// [`Env::notice`]): the bytes the copy can take and the bytes free.
-    short: Vec<(u64, u64)>,
     /// Files a listing showed at another length than this process put them
     /// ([`Event::Replaced`], told through [`Env::notice`]): the key, the length put and the
     /// length listed.
@@ -600,7 +593,6 @@ impl Rig {
             staging: Counting::default(),
             remote: Counting::default(),
             takeover: None,
-            short: Vec::new(),
             replaced: Vec::new(),
             uncompared: Vec::new(),
         };
@@ -613,7 +605,6 @@ impl Rig {
     }
 
     fn tick(&mut self, actor: &mut Actor, now: i64) -> Tick {
-        let short = &mut self.short;
         let replaced = &mut self.replaced;
         let uncompared = &mut self.uncompared;
         let env = Env {
@@ -624,9 +615,6 @@ impl Rig {
             remote: &self.remote,
             clock: &FakeClock::new(ts(now)),
             notice: &mut |event| {
-                if let Event::StagingShort { needed, free } = event {
-                    short.push((*needed, *free));
-                }
                 if let Event::Replaced { key, put, listed } = event {
                     replaced.push((*key, *put, *listed));
                 }
@@ -2842,7 +2830,6 @@ mod second_writer;
 mod sliced;
 mod sliced_compaction;
 mod sliced_snapshot;
-mod staging_space;
 mod stamp;
 mod sync_forced;
 mod tasks;

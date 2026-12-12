@@ -1775,7 +1775,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => Ok(Step::Ran),
         }
@@ -1825,7 +1824,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => return Ok(()),
         };
@@ -1878,7 +1876,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => {}
         }
@@ -2221,7 +2218,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. } | Event::CorruptInput { .. }
             | Event::Retrying { .. }
             | Event::WritesHeld { .. }
@@ -4537,7 +4533,6 @@ fn capped(
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
         | Event::CounterUncompared { .. }
-        | Event::StagingShort { .. }
         | Event::Replaced { .. }
         | Event::CorruptInput { .. } => return Ok(()),
     };
