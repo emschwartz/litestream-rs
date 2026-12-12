@@ -1,8 +1,7 @@
 diff --git a/crates/core/src/recover.rs b/crates/core/src/recover.rs
-index 011f116ec..7d43149a7 100644
 --- a/crates/core/src/recover.rs
 +++ b/crates/core/src/recover.rs
-@@ -657,9 +657,8 @@ fn chain_moved(checked: &LastPageCheck, header: &Header) -> bool {
+@@ -422,9 +422,8 @@ fn chain_moved(checked: &LastPageCheck, header: &Header) -> bool {
      let LastPageCheck::Match { cursor, .. } = checked else {
          return false;
      };
@@ -13,4 +12,4 @@ index 011f116ec..7d43149a7 100644
 +    cursor.next().frame_index() > 0 && false
  }
  
- /// The scan from the origin stopped short of the newest staged file's end. If the header still names
+ fn match_last_page<R: Read + Seek>(

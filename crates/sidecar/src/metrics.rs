@@ -416,6 +416,17 @@ fn state_series(out: &mut Out, views: &[DbView], now: Timestamp) {
         out.sample(at, &labels, value);
     }
     out.family(
+        "lsr_store_denied",
+        "gauge",
+        "1 while the store's latest refusal stands, by the provider's error code",
+    );
+    for (db, health) in &dbs {
+        if let Some(denial) = &health.denial {
+            let code = denial.code().unwrap_or("none");
+            out.sample("lsr_store_denied", &[("db", db), ("code", code)], 1);
+        }
+    }
+    out.family(
         "lsr_stopped",
         "gauge",
         "1 once the replicator stopped, by cause",

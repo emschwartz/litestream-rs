@@ -2,6 +2,7 @@ use super::*;
 
 mod held_back;
 mod late;
+mod torn_replace;
 
 fn ops(trace: &[String]) -> Vec<&str> {
     trace
@@ -448,39 +449,38 @@ fn a_damaged_tip_is_the_tail_a_boot_reads_and_still_torn() {
     );
 }
 
-/// The runner tells each process's calls from the last's: a landed staged file deleted from
-/// outside, read torn once, a restart, read torn once more and put with other bytes is no
-/// two-read judgment of one engine, and is not excused; the same reads with no restart between
-/// are (docs/decisions/D613.md).
+/// The judge's counter excuse (`docs/decisions/D609.md`) reads the two counters from the pages
+/// the simulator holds: at or above the replica's excuses a boot above another writer's file,
+/// below it or no counter on either side does not, whatever the other pages hold.
 #[test]
-fn a_restart_between_two_torn_reads_leaves_the_reput_unexcused() {
-    use crate::store::FaultShape;
-    use lsr_core::conformance::block_on;
-    use lsr_core::{ObjectStore, StoreOp};
-    let key = crate::testkit::fkey(0, 3, 3);
-    let reput = |restart: bool| {
-        let mut r = Runner::new(Seed::new(1), &crate::side::SideMaker::default(), 1);
-        crate::testkit::put(&r.w.remote, 0, 3, 3, &crate::testkit::ltx(3, 3, 1, 1, None));
-        r.w.staged_deleted_landed.push(crate::oracle::LandedDelete {
-            key,
-            at: r.w.remote_recorder.len(),
-            seen: r.w.remote_faults.seen().len(),
-        });
-        let torn = |r: &Runner| {
-            let shape = FaultShape::FlipByteOnRead { at: 8 };
-            r.w.remote_faults.push_in(StoreOp::Read, 0, shape);
-            let len = lsr_core::ReadLen::new(1 << 16).unwrap();
-            block_on(r.w.remote.read(&key, 0, len)).unwrap();
-        };
-        torn(&r);
-        if restart {
-            r.reboot();
-        }
-        torn(&r);
-        crate::testkit::put(&r.w.remote, 0, 3, 3, &crate::testkit::ltx(3, 3, 1, 2, None));
-        let sent: Vec<lsr_core::FileKey> = r.w.sent_twice_outside().iter().map(|s| s.key).collect();
-        sent
+fn the_counter_excuse_rests_on_the_counters_alone() {
+    let size = PageSize::new(4096).unwrap();
+    let bytes = size.bytes();
+    let database = |seq: u32, data: u8| {
+        let mut image = crate::structured::schema_page(size);
+        image.extend(crate::structured::counter_page(size, seq));
+        image.extend(vec![data; bytes]);
+        image
     };
-    assert_eq!(reput(false), vec![key]);
-    assert!(reput(true).is_empty());
+    let replica = (
+        crate::structured::schema_page(size),
+        crate::structured::counter_page(size, 2),
+    );
+    let excuses = |image: &[u8], replica: Option<&(Vec<u8>, Vec<u8>)>, new: bool| {
+        counter_excuses(image, bytes, replica, new)
+    };
+    // Pages differ (page 3), counters say above and equal: excused over a new folder.
+    assert!(excuses(&database(3, 9), Some(&replica), true));
+    assert!(excuses(&database(2, 9), Some(&replica), true));
+    // A kept folder is never excused, whatever the counters say.
+    assert!(!excuses(&database(3, 9), Some(&replica), false));
+    // Below: not excused.
+    assert!(!excuses(&database(1, 9), Some(&replica), true));
+    // No counter table in the database: not excused.
+    assert!(!excuses(&vec![0; 3 * bytes], Some(&replica), true));
+    // The replica's counter cannot be read: nothing to compare, so a new folder carries on.
+    let unreadable = (vec![0; bytes], vec![0; bytes]);
+    assert!(excuses(&database(3, 9), Some(&unreadable), true));
+    assert!(excuses(&database(3, 9), None, true));
+    assert!(!excuses(&database(3, 9), None, false));
 }

@@ -42,13 +42,11 @@ impl FailStopJudge {
         };
         match trip {
             None | Some(Trip::Stopped(_)) => Ok(()),
-            Some(Trip::RefusedAtStart(_)) if booted => {
-                wrong("this life already listed the replica")
-            }
-            Some(Trip::RefusedAtStart(_)) if !self.refused => {
+            Some(Trip::RefusedAtStart) if booted => wrong("this life already listed the replica"),
+            Some(Trip::RefusedAtStart) if !self.refused => {
                 wrong("no store refusal fired in this life")
             }
-            Some(Trip::RefusedAtStart(_)) => Ok(()),
+            Some(Trip::RefusedAtStart) => Ok(()),
         }
     }
 }

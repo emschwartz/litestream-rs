@@ -47,8 +47,6 @@ fn quiet_of(pages: u32, fill: impl Fn(u32, u8) -> Vec<u8>) -> Rig {
         staging: Counting::default(),
         remote: Counting::default(),
         takeover: None,
-        announced: Vec::new(),
-        short: Vec::new(),
         replaced: Vec::new(),
         uncompared: Vec::new(),
     };
@@ -471,16 +469,13 @@ mod other_copies {
         assert_eq!(reads, 2);
     }
 
-    /// A start with an empty working folder, after the WAL restarted, checks the database
-    /// against the replica and then starts a chain above it: the check reads every page of the
-    /// file (page 1 included: the WAL has none), and the snapshot that follows reads them
-    /// again. The check also looks for the replicator's counter before it compares: one more
-    /// read of page 1, the schema's root, which here holds no b-tree, so the walk ends there. A
-    /// schema with more pages costs one read of each, never of the data pages. Only a start
-    /// that runs the check (a fresh working folder over a replica it cannot account for) pays
-    /// it; a start that continues from its own staging reads nothing extra but the cap's page.
+    /// A start with an empty working folder, after the WAL restarted, looks for the
+    /// replicator's counter in the file (page 1 the schema, then the counter's root: two reads,
+    /// never the data pages) and then starts a chain above the replica, whose snapshot reads
+    /// every page once. Only a start that cannot account for the replica pays for the counter; a
+    /// start that continues from its own staging reads nothing extra but the cap's page.
     #[test]
-    fn a_start_with_an_empty_working_folder_reads_each_page_twice_and_the_schema_once() {
+    fn a_start_with_an_empty_working_folder_reads_the_counter_and_each_page_once() {
         let mut rig = redeployed_with_a_new_meta_directory();
         let mut actor = Actor::new(cfg());
         let reads = reads_after(&mut rig, |rig| {
@@ -489,8 +484,8 @@ mod other_copies {
         // Such a start cannot show that no put of the replica's next id is still in flight,
         // so its snapshot takes two ids and a one-page cap follows it (`docs/decisions/D425.md`):
         // one more read, of the page the cap holds.
-        let (pages, schema_reads, cap_reads) = (3, 1, 1);
-        assert_eq!(reads, 2 * pages + schema_reads + cap_reads);
+        let (pages, counter_reads, cap_reads, size_probe) = (3, 2, 1, 1);
+        assert_eq!(reads, pages + counter_reads + cap_reads + size_probe);
     }
 }
 

@@ -10,7 +10,6 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::conformance::block_on;
-use crate::created_at::{Resolve, ResolvedCreatedAt};
 use crate::fault::Fault;
 use crate::fault::role::{Replica, Staging};
 use crate::layout::{CreatedAt, ListedTime};
@@ -83,7 +82,7 @@ pub(super) fn due(
     )
 }
 
-/// `super::due` on a listing that carries every created-at time, so nothing is asked.
+/// `super::due` on a listing.
 pub(super) fn due_state(
     inventory: &Inventory,
     now: Timestamp,
@@ -91,17 +90,7 @@ pub(super) fn due_state(
     published: Option<Txid>,
     state: &mut MaintainState,
 ) -> Due {
-    match super::due(
-        inventory,
-        now,
-        config,
-        published,
-        state,
-        &ResolvedCreatedAt::default(),
-    ) {
-        Resolve::Done(due) => due,
-        Resolve::Need(file) => panic!("a stored listing asked for a created-at time: {file:?}"),
-    }
+    super::due(inventory, now, config, published, state)
 }
 
 /// `run_compaction` for a compaction job.
@@ -1045,18 +1034,7 @@ proptest! {
 // Holes: a level never gains a file that leaves a hole a lower level could have closed.
 
 fn level_step(inventory: &Inventory, now: i64, dst: u8, state: &MaintainState, view: View) -> Step {
-    match plan_level(
-        inventory,
-        at(now),
-        &defaults(),
-        level(dst),
-        state,
-        &ResolvedCreatedAt::default(),
-        view,
-    ) {
-        Ok(step) => step,
-        Err(_) => panic!("a stored listing asked for a created-at time"),
-    }
+    plan_level(inventory, at(now), &defaults(), level(dst), state, view)
 }
 
 fn compaction(step: Step) -> CompactJob {
@@ -1497,151 +1475,6 @@ proptest! {
     }
 }
 
-// The schedule on a listing that carries only last-modified times.
-
-/// A lazy store holding `files` (one byte each, recorded as created as listed).
-fn lazy_store(files: &[FileInfo]) -> MemStore {
-    let store = MemStore::with_listed_last_modified();
-    block_on(async {
-        for f in files {
-            let created_at = f.created_at().unwrap().at();
-            let mut up = store
-                .begin_upload(&f.key, created_at, WriteMode::Replace)
-                .await
-                .unwrap();
-            up.write(b"x").await.unwrap();
-            up.commit().await.unwrap();
-        }
-    });
-    store
-}
-
-/// `due` over a lazy listing of `files`: the decision and the keys whose
-/// created-at times it asked for.
-pub(super) fn lazy_due(
-    files: &[FileInfo],
-    now: i64,
-    cfg: &Maintenance,
-    published: Option<Txid>,
-) -> (Due, Vec<FileKey>) {
-    let store = lazy_store(files);
-    let listing = load(&store);
-    let state = MaintainState::default();
-    let mut asked = Vec::new();
-    let mut step = |resolved: &ResolvedCreatedAt| {
-        let got = super::due(&listing, at(now), cfg, published, &state, resolved);
-        if let Resolve::Need(file) = &got {
-            asked.push(file.first().key);
-        }
-        got
-    };
-    let done = block_on(crate::created_at::resolve(&store, &mut step)).unwrap();
-    assert_eq!(done.created_at_read, store.created_at_calls());
-    assert_eq!(done.created_at_read, u64::try_from(asked.len()).unwrap());
-    (done.value, asked)
-}
-
-#[test]
-fn schedule_reads_only_lasts_with_work() {
-    // L1 has files above its last, so its last file's created-at time is needed and
-    // no other: L2 is empty, L0 and the snapshot decide without a created-at time.
-    let mut files = l0_run(1, 5, T0 - 100_000);
-    files.push(file(1, 1, 3, T0 - 1));
-    let (got, asked) = lazy_due(&files, T0 + 1, &defaults(), None);
-    assert_eq!(compact_job(&run_job(got)).level(), level(1));
-    assert_eq!(asked, vec![key(1, 1, 3)]);
-
-    // Every level caught up and no snapshot yet: the snapshot is due
-    // without any created-at time.
-    let mut files = l0_run(1, 3, T0 - 100_000);
-    files.extend([
-        file(1, 1, 3, T0 - 1),
-        file(2, 1, 3, T0 - 1),
-        file(3, 1, 3, T0 - 1),
-    ]);
-    let (got, asked) = lazy_due(&files, T0 + 1, &defaults(), None);
-    assert!(matches!(got, Due::Run(Job::Snapshot(_))), "{got:?}");
-    assert!(asked.is_empty(), "{asked:?}");
-
-    // Only an otherwise-due snapshot asks for the newest snapshot's created-at time.
-    let due_files = converged(T0 - 1000, 3, 4).files().to_vec();
-    let (got, asked) = lazy_due(&due_files, T0 + 5000, &defaults(), None);
-    assert!(matches!(got, Due::Run(Job::Snapshot(_))), "{got:?}");
-    assert_eq!(asked, vec![key(9, 1, 3)]);
-    // Idle, nothing is due: the schedule asks for no snapshot created-at time, so every
-    // created-at time read is retention's (lasts, snapshot starts, scanned level 0).
-    let idle_files = converged(T0 - 5 * 86_400_000, 4, 4).files().to_vec();
-    let (got, asked) = lazy_due(&idle_files, T0, &defaults(), None);
-    assert_eq!(
-        got,
-        Due::Wait {
-            until: None,
-            held: None
-        }
-    );
-    assert!(
-        asked.contains(&key(9, 1, 4)),
-        "retention reads snapshot starts"
-    );
-}
-
-/// Two decisions agree: a compaction is the same when it reads the same
-/// keys, whatever created-at time kind its inputs were listed with.
-fn same_decision(a: &Due, b: &Due) -> bool {
-    match (a, b) {
-        (Due::Run(Job::Compact(x)), Due::Run(Job::Compact(y))) => {
-            x.output_key() == y.output_key() && input_keys(x) == input_keys(y)
-        }
-        (Due::Run(Job::Snapshot(x)), Due::Run(Job::Snapshot(y))) => {
-            let keys = |job: &SnapshotJob| {
-                job.from.as_ref().map(|inputs| {
-                    inputs
-                        .files()
-                        .iter()
-                        .map(|info| info.key)
-                        .collect::<Vec<_>>()
-                })
-            };
-            (x.after, x.through, keys(x)) == (y.after, y.through, keys(y))
-        }
-        _ => a == b,
-    }
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
-
-    /// A lazy listing decides what the stored one does at every tick of a
-    /// write history, and never asks for a created-at time it could do without.
-    #[test]
-    fn due_matches_main_on_stored_listings((which, events) in history()) {
-        let cfg = if which == 0 { defaults() } else { small() };
-        let mut model = Model::default();
-        let (mut now, mut next) = (T0, 1u64);
-        for (kind, gap) in events {
-            now += i64::from(gap);
-            if kind < 7 {
-                model.files.push(file(0, next, next, now));
-                next += 1;
-                continue;
-            }
-            for _ in 0..5000 {
-                let want = due(&model.inv(), at(now), &cfg, None);
-                let (got, asked) = lazy_due(&model.files, now, &cfg, None);
-                prop_assert!(same_decision(&got, &want), "{got:?} vs {want:?}");
-                let mut sorted = asked.clone();
-                sorted.sort();
-                sorted.dedup();
-                prop_assert_eq!(sorted.len(), asked.len());
-                match want {
-                    Due::Run(job) => model.apply(&job, now),
-                    Due::Wait { .. } => break,
-                }
-            }
-        }
-    }
-}
-
 // The executor.
 
 const PAGE: u32 = 4096;
@@ -2059,7 +1892,7 @@ fn a_local_source_read_error_is_failed_and_publishes_nothing() {
     let job = l1_job(&replica);
     let fault = StoreError::Denied {
         op: StoreOp::Read,
-        why: crate::store::Denied::Credentials,
+        denial: crate::store::Denial::said("denied"),
     };
     local.inject_failure(StoreOp::Read, fault);
     let out = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
@@ -2282,7 +2115,7 @@ fn run_delete_counts_tolerates_gone_keys_and_maps_a_store_error() {
         StoreOp::Delete,
         StoreError::Denied {
             op: StoreOp::Delete,
-            why: crate::store::Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
     );
     let failed = block_on(run_delete(&job, &replica));
@@ -2730,7 +2563,7 @@ fn local_read_errors() -> [(StoreError, Fault); 3] {
         (
             StoreError::Denied {
                 op: StoreOp::Read,
-                why: crate::store::Denied::Permission,
+                denial: crate::store::Denial::said("denied"),
             },
             Fault::LocalIo,
         ),
@@ -2874,17 +2707,14 @@ fn a_local_read_error_while_compacting_is_a_staging_fault() {
 /// published up to `published`.
 fn gate_of(config: &Maintenance, published: Option<Txid>) -> Gate {
     let inventory = inv([file(0, 1, 1, T0)]);
-    match due_full(
+    due_full(
         &inventory,
         at(T0 + 1_000),
         config,
         published,
         &MaintainState::default(),
-        &ResolvedCreatedAt::default(),
-    ) {
-        Resolve::Done(decided) => decided.gate,
-        Resolve::Need(file) => panic!("a stored listing asked for a created-at time: {file:?}"),
-    }
+    )
+    .gate
 }
 
 /// A listing behind what was published fails the retention gate, unless retention is off, when

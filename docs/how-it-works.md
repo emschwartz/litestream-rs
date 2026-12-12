@@ -74,7 +74,7 @@ At start the replicator decides how to continue, from the working folder, the WA
 
 That last case is the one place it stops by default. Another replicator writing to the same path and an empty or wrong database look the same from here, and carrying on would make the wrong database the newest state. An operator chooses: `lsr trust-local` if the database is right, `lsr restore` if the bucket is.
 
-A working folder that was lost is not a stop when the database can speak for itself. The replicator compares the database with the bucket's newest state page by page. If they are equal it continues. If the database was written after the bucket's newest file and still holds at least half of its pages, it also reads the replicator's own counter (`_litestream_seq`), which each checkpoint raises and nothing lowers. A counter below the bucket's means an older copy of the database, and the start stops. Otherwise it takes a snapshot on top and warns (`ahead_of_replica`). A copy taken just after the bucket's last counter bump passes ([limitations](limitations.md)).
+A working folder that was lost is not a stop when the database can speak for itself. The replicator reads its own counter (`_litestream_seq`) from the database and from the bucket's newest state. The counter is raised by each checkpoint and nothing lowers it. A counter below the bucket's means an older copy of the database, and a database with no counter table is not the bucket's database: the start stops in both cases. Otherwise it takes a snapshot on top and warns (`ahead_of_replica`). A copy taken just after the bucket's last counter bump passes ([limitations](limitations.md)).
 
 ## What stops replication, and what blocking writes means
 

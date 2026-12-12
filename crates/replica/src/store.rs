@@ -15,6 +15,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lsr_core::Denial;
 use lsr_core::{
     BatchKind, Clock, CreatedAt, FileInfo, FileKey, Flight, Level, ListAt, Listing, ObjectStore,
     PageLimit, ReadLen, ReadStream, Reread, Rest, StoreError, Upload,
@@ -23,8 +24,9 @@ pub use lsr_core::{BoxFuture, DynUpload};
 use lsr_ltx::{Timestamp, TxidRange};
 
 use crate::health::{OpCounters, StoreCounters};
-use crate::runtime::millis_until;
+use crate::runtime::{lock, millis_until};
 use lsr_core::WriteMode;
+use std::sync::Mutex;
 
 /// [`ObjectStore`] with boxed futures, so a store can sit behind `Arc<dyn DynStore>`.
 /// Implemented for every `ObjectStore`; an application never implements it itself.
@@ -295,6 +297,8 @@ pub(crate) struct OpMeter {
     calls: AtomicU64,
     errors: AtomicU64,
     millis: AtomicU64,
+    /// What the store last said when it refused this operation, cleared by its next success.
+    denial: Mutex<Option<Denial>>,
 }
 
 impl OpMeter {
@@ -307,6 +311,11 @@ impl OpMeter {
     fn note_more<T>(&self, result: &Result<T, StoreError>, began: Timestamp, ended: Timestamp) {
         if result.is_err() {
             self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        match result {
+            Err(StoreError::Denied { denial, .. }) => *lock(&self.denial) = Some(denial.clone()),
+            Ok(_) => *lock(&self.denial) = None,
+            Err(_) => {}
         }
         self.millis
             .fetch_add(millis_until(began, ended), Ordering::Relaxed);
@@ -336,6 +345,24 @@ pub(crate) struct Meters {
 }
 
 impl Meters {
+    /// The store's latest refusal of an operation that has not succeeded since, in the order
+    /// the operations are listed: the words health, the log and the metrics show beside a
+    /// denied cause (`docs/decisions/D611.md`).
+    pub(crate) fn denial(&self) -> Option<Denial> {
+        [
+            &self.list,
+            &self.read,
+            &self.created_at,
+            &self.begin_upload,
+            &self.write,
+            &self.commit,
+            &self.abort,
+            &self.delete,
+        ]
+        .iter()
+        .find_map(|meter| lock(&meter.denial).clone())
+    }
+
     pub(crate) fn read(&self) -> StoreCounters {
         StoreCounters {
             list: self.list.read(),

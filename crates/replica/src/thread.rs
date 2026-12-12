@@ -187,6 +187,8 @@ struct Seen {
     app_reported: u64,
     /// The skipped scratch sweep was reported as an event.
     scratch_reported: bool,
+    /// The refusal last reported as an event, so each one is told once.
+    denial_reported: Option<lsr_core::Denial>,
     stopped_reported: bool,
 }
 
@@ -492,7 +494,7 @@ impl Worker {
     fn tick(&mut self, now: Timestamp) -> Result<Tick, Reopen> {
         let sqlite = self.connection()?;
         // Reads are paced only while the application's writes go through: a read that runs
-        // while the replicator holds them (the boot's identity check) would hold them longer.
+        // while the replicator holds them (the boot) would hold them longer.
         let limit = self
             .blocked
             .is_none()
@@ -506,28 +508,9 @@ impl Worker {
             self.shared.writes_held.clone(),
         );
         let (sink, sink_panics) = (&mut self.sink, &mut self.seen.counters.sink_panics);
-        let (shared, held) = (&self.shared, self.gate.is_held());
-        let booting = matches!(self.blocked, Some(WhyBlocked::Booting));
-        let (why, reported) = (&mut self.why, &mut self.reported);
-        // The identity check restores the replica's state and reads every local page, as long
-        // as a restore takes, inside this tick: health and the log name it as it starts.
+        // An event the engine tells mid-tick reaches the log as it happens, not at the tick's end.
         let mut notice = |event: &EngineEvent| {
             emit_to(sink, sink_panics, &Event::Engine(event.clone()));
-            if !(booting && matches!(event, EngineEvent::CheckingIdentity { .. })) {
-                return;
-            }
-            let checking = WhyBlocked::CheckingIdentity;
-            let writes = if held {
-                Writes::Blocked(checking)
-            } else {
-                Writes::Blocking(checking)
-            };
-            shared.update(|state| state.health.writes = writes);
-            if held {
-                *why = checking;
-                *reported = writes;
-                emit_to(sink, sink_panics, &Event::WritesBlocked { why: checking });
-            }
         };
         let env = Env {
             wal: &mut wal,
@@ -592,8 +575,7 @@ impl Worker {
             | EngineEvent::Sending { .. }
             | EngineEvent::Resnapshot(_)
             | EngineEvent::TakeoverWanted(_)
-            | EngineEvent::CounterUncompared { .. }
-            | EngineEvent::CheckingIdentity { .. } => true,
+            | EngineEvent::CounterUncompared { .. } => true,
             EngineEvent::Checkpointed { .. }
             | EngineEvent::CheckpointHeldBack { .. }
             | EngineEvent::CheckpointDeferred { .. }
@@ -602,7 +584,6 @@ impl Worker {
             | EngineEvent::Degraded { .. }
             | EngineEvent::Retrying { .. }
             | EngineEvent::WritesHeld { .. }
-            | EngineEvent::StagingShort { .. }
             | EngineEvent::Replaced { .. }
             | EngineEvent::CorruptInput { .. }
             | EngineEvent::Clamped(_) => false,
@@ -612,6 +593,7 @@ impl Worker {
         }
         self.report_app();
         self.report_scratch();
+        self.report_denial();
         if self.stop.is_some() && progress {
             return Turn::Again;
         }
@@ -673,10 +655,8 @@ impl Worker {
             | EngineEvent::WritesHeld { .. }
             | EngineEvent::CheckpointDeferred { .. }
             | EngineEvent::TakeoverWanted(_)
-            | EngineEvent::StagingShort { .. }
             | EngineEvent::Replaced { .. } | EngineEvent::CorruptInput { .. }
-            | EngineEvent::CounterUncompared { .. }
-            | EngineEvent::CheckingIdentity { .. } => {}
+            | EngineEvent::CounterUncompared { .. } => {}
         }
     }
 
@@ -706,6 +686,18 @@ impl Worker {
         if self.actor.scratch_sweep_denied() && !self.seen.scratch_reported {
             self.seen.scratch_reported = true;
             self.emit(&Event::ScratchSweepDenied);
+        }
+    }
+
+    /// Reports each new refusal the store gives, with its own words, once.
+    fn report_denial(&mut self) {
+        let now = self.shared.meters.denial();
+        if now == self.seen.denial_reported {
+            return;
+        }
+        self.seen.denial_reported.clone_from(&now);
+        if let Some(denial) = now {
+            self.emit(&Event::StoreDenied { denial });
         }
     }
 
@@ -859,11 +851,6 @@ impl Worker {
             .app_gate
             .judge(self.config.if_replication_stops, trip, judged);
         self.blocked = blocks_writes(self.config.if_replication_stops, gate);
-        // The identity check spans ticks once its restore takes more than one: the hold keeps
-        // naming it until the boot after it compares (`docs/decisions/D267.md`).
-        if self.blocked == Some(WhyBlocked::Booting) && self.actor.checking_identity() {
-            self.blocked = Some(WhyBlocked::CheckingIdentity);
-        }
         FailStop::of(trip, gate)
     }
 
@@ -875,9 +862,7 @@ impl Worker {
             self.why = why;
         }
         let hold = match self.blocked {
-            Some(WhyBlocked::Booting | WhyBlocked::CheckingIdentity | WhyBlocked::Tripped(_)) => {
-                true
-            }
+            Some(WhyBlocked::Booting | WhyBlocked::Tripped(_)) => true,
             None => false,
         };
         let kept = if hold {

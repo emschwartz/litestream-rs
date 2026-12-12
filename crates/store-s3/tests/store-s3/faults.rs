@@ -116,7 +116,7 @@ mod cases {
     }
 
     #[test]
-    fn connection_reset_is_transient_and_tls_failure_is_named_tls() {
+    fn connection_reset_is_transient_and_tls_failure_is_denied() {
         let t = faulty();
         let k = key(0, 1, 1);
         for (err, want) in [
@@ -131,7 +131,7 @@ mod cases {
                 TransportError::Tls,
                 StoreError::Denied {
                     op: StoreOp::Read,
-                    why: lsr_core::Denied::Tls,
+                    denial: lsr_core::Denial::said("tls handshake or certificate check failed"),
                 },
             ),
         ] {

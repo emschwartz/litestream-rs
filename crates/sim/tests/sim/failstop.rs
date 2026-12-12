@@ -5,7 +5,7 @@
 use std::io::ErrorKind;
 use std::time::Duration;
 
-use lsr_core::{Denied, StoreError, StoreOp, Trip};
+use lsr_core::{StoreError, StoreOp, Trip};
 use lsr_sim::run::run_ops;
 use lsr_sim::{FaultShape, Op, Opts, RunReport, Seed, Target};
 
@@ -135,7 +135,7 @@ fn a_store_down_at_boot_does_not_trip() {
 fn a_refusal_at_boot_holds_until_it_heals() {
     let denied = StoreError::Denied {
         op: StoreOp::List,
-        why: Denied::ClockSkew,
+        denial: lsr_core::Denial::said("denied"),
     };
     let mut ops = vec![down(StoreOp::List, denied)];
     ops.extend(ticks(4));
@@ -144,7 +144,7 @@ fn a_refusal_at_boot_holds_until_it_heals() {
     let report = run_refused(&ops);
     assert_eq!(
         first_trip(&report).map(|(_, trip)| trip),
-        Some(Trip::RefusedAtStart(Denied::ClockSkew)),
+        Some(Trip::RefusedAtStart),
         "{:?}",
         report.trips
     );
@@ -158,7 +158,7 @@ fn a_refusal_at_boot_holds_until_it_heals() {
 fn a_refused_scratch_sweep_never_holds_the_boot() {
     let denied = StoreError::Denied {
         op: StoreOp::Upload,
-        why: Denied::Permission,
+        denial: lsr_core::Denial::said("denied"),
     };
     let mut ops = vec![Op::StoreFault {
         target: Target::Remote,
@@ -178,7 +178,7 @@ fn a_refused_scratch_sweep_never_holds_the_boot() {
 fn a_refusal_after_the_first_listing_inside_the_bound_never_trips() {
     let denied = StoreError::Denied {
         op: StoreOp::Upload,
-        why: Denied::Credentials,
+        denial: lsr_core::Denial::said("denied"),
     };
     let mut ops: Vec<Op> = ticks(4).collect();
     ops.extend([down(StoreOp::Upload, denied), commit()]);

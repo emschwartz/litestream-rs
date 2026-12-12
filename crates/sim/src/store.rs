@@ -1122,6 +1122,9 @@ impl<U: Upload> FaultsUpload<U> {
                     }
                 }
                 info.size = info.size.saturating_sub(1);
+                if let Some(begun) = self.begun {
+                    lock(&self.state).note_landed(self.key, begun);
+                }
                 Ok(info)
             }
             Verdict::Checksum => {

@@ -26,15 +26,17 @@
 //!
 //! Rule 6 proves one restart with the read lock and `salt1 + 1`; it
 //! does not check `checkpoint_seq`, which real SQLite takes from the restarting
-//! connection's own count. At boot, rule 9 compares the whole newest staged file with
-//! the WAL range it covers (page bytes and commit size), not only the last page,
-//! so a tail dropped by power loss and regrown differently is a rewind.
+//! connection's own count. At boot, rule 9 is Go's last-page check, plus the chain checksum
+//! a level-0 file written by `lsr` records (`crate::chain_tip`, D449): a tail dropped by power
+//! loss and regrown differently is a rewind when the checksum at the file's end differs. A file
+//! with no checksum (Go's, or an older `lsr`'s) gets the last-page check alone, as under Go
+//! (`docs/decisions/D607.md`).
 //!
 //! Rule 5 is a stop, not a snapshot: a replica prefix holds one page size. At
 //! boot the actor also stops when the newest staged file is not readable but the replica's
 //! newest file names another size than the WAL, before `recover` runs.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 use std::num::NonZeroU32;
 
@@ -42,9 +44,10 @@ use lsr_ltx::{
     Event, HEADER_LEN, Header, PageChecksum, PageNo, PageSize, Timestamp, Txid, WalOrigin,
 };
 use lsr_wal::{
-    CommittedEnd, FrameCursor, FrameRef, PageMap, ResumeError, Salts, ScanLimit, TxOutcome,
-    WalError, WalHeader, WalOffset, WalReader,
+    CommittedEnd, FrameCursor, FrameRef, ResumeError, Salts, WalHeader, WalOffset, WalReader,
 };
+#[cfg(any(test, feature = "testing"))]
+use lsr_wal::{ScanLimit, TxOutcome};
 
 use crate::fault::role::{Role, Staging};
 use crate::fault::{Fault, SnapshotCause, StopCause};
@@ -53,8 +56,7 @@ use crate::ltx_read::{LtxRead, ReadFault};
 use crate::position::{Continuity, LastPage, Position, ReadLockHold, WalFileLen};
 use crate::source::CommittedRead;
 use crate::store::{ListAt, ObjectStore, PageLimit, ReadLen, StoreError};
-use crate::witness::MAX_WITNESSED;
-use crate::witness::read_judged;
+use crate::witness::read_staged;
 
 /// How much of the newest staged file one store read asks for while it is verified.
 const NEWEST_STAGED_READ: ReadLen = ReadLen::CHUNK;
@@ -124,9 +126,9 @@ pub enum LastPageCheck {
     NotInNewestStagedFile,
     /// There is no such frame.
     NoFrame(Miss),
-    /// The WAL holds a last page like the file's, but what it holds in the file's range is not
-    /// what the file staged: another page set, other bytes or another commit size (a rewound
-    /// tail regrown with a different transaction).
+    /// The WAL holds a last page like the file's, but its chain checksum at the file's end is
+    /// not the one the file recorded (`crate::chain_tip`): a frame before the file's range was
+    /// rewritten, a tail regrown with a different transaction.
     Rewritten,
 }
 
@@ -198,75 +200,20 @@ impl NewestStagedFile {
         if !span {
             return Ok(Some(unreadable));
         }
-        let mut wal = wal;
-        // The header and the view come from one read that verified the file whole: a header
-        // read on its own is covered by no checksum and decides nothing.
-        let (header, view) = match scanned.get(&txid) {
-            Some((header, view)) => (*header, Some(*view)),
-            None => {
-                let older = wal.as_mut().map(BootWal::reborrow);
-                match read_judged(staging, newest.key, older, |_| true).await? {
-                    Some(read) => read,
-                    None => return Ok(Some(unreadable)),
-                }
-            }
-        };
-        let Some(origin) = Origin::of(&header) else {
-            return Ok(Some(unreadable));
-        };
-        let Some(Self::Readable {
-            last_page: LastPageCheck::Match { .. },
-            ..
-        }) = view
-        else {
-            return Ok(Some(view.unwrap_or(unreadable)));
-        };
-        // The newest file matches, but a power loss can have dropped an earlier file's frames and
-        // the application written other pages into them: the same comparison runs over the
-        // staged files below it that are still in staging and in the live WAL.
-        let below = match wal {
-            Some(mut wal) => {
-                rewritten_below(
-                    staging,
-                    &mut wal,
-                    newest.key.range().max(),
-                    origin.origin.offset(),
-                    scanned,
-                )
-                .await?
-            }
-            None => Below::Same,
-        };
-        let rewritten = match below {
-            Below::Same => false,
-            Below::Rewritten => true,
-            // History the comparison could not read proves nothing either way: the newest file
-            // is no position until a read verifies it, as when the newest file itself does not
-            // read (the boot doubts that once and reads again, then snapshots).
-            Below::Unverified => return Ok(Some(unreadable)),
-        };
-        Ok(Some(match view {
-            Some(Self::Readable {
-                txid,
-                origin,
-                commit,
-                page_size,
-                timestamp,
-                ..
-            }) if rewritten => Self::Readable {
-                txid,
-                origin,
-                commit,
-                page_size,
-                timestamp,
-                last_page: LastPageCheck::Rewritten,
+        // The view comes from a read that verified the file whole: a header read on its own is
+        // covered by no checksum and decides nothing.
+        let view = match scanned.get(&txid) {
+            Some((_, view)) => *view,
+            None => match read_staged(staging, newest.key, wal).await? {
+                Some(read) => read.view,
+                None => unreadable,
             },
-            other => other.unwrap_or(unreadable),
-        }))
+        };
+        Ok(Some(view))
     }
 
     /// Checks the newest staged file whose header names a WAL origin against `wal`: the frame
-    /// before its end and the whole range it covers ([`Compare`]). `first`, when
+    /// before its end ([`Compare`]). `first`, when
     /// given, is the file's first [`NEWEST_STAGED_READ`] bytes, already read. `None` when
     /// the file does not decode and verify whole.
     ///
@@ -306,24 +253,20 @@ impl NewestStagedFile {
     }
 }
 
-/// One staged file being compared with the WAL on the read that verifies it: begun once its
+/// One staged file being checked against the WAL on the read that verifies it: begun once its
 /// header is known, fed every page as the decoder yields it, and ended once the file verified
-/// whole. The WAL is read before the pages (the frame before the file's end and the range it
-/// covers) and once after them (the resume point), so the file itself is read once.
+/// whole. The WAL is read before the pages (the frame before the file's end) and once after them
+/// (the resume point), so the file itself is read once.
 pub(crate) struct Compare<'w, R> {
     at: Origin,
-    frame: Option<(BootWal<'w, R>, FrameCheck, Range)>,
+    frame: Option<(BootWal<'w, R>, FrameCheck)>,
     /// The page of the frame before the file's end.
     wanted: Option<PageNo>,
     seen: NewestStagedPages,
-    /// Pages of the WAL's range the file holds with the same bytes.
-    matching: usize,
-    /// The file holds a page of the WAL's range with other bytes.
-    differing: bool,
 }
 
 impl<'w, R: Read + Seek> Compare<'w, R> {
-    /// Reads what the WAL holds where the file's header says it came from.
+    /// Reads what the WAL holds in the frame before where the file's header says it ended.
     ///
     /// # Errors
     /// A failed WAL read, or a WAL that moved under it.
@@ -331,18 +274,17 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
         let (salt1, salt2) = at.origin.salts();
         let salts = Salts { salt1, salt2 };
         let frame = match wal {
-            Some(mut wal) => {
+            Some(wal) => {
                 // At the WAL's start there is no frame before: `frame_before` answers a miss
                 // without reading, and `frame_state` takes any miss there as fresh.
                 let check = FrameCheck::of(wal.reader.frame_before(at.end, salts, wal.committed))?;
-                let range = wal_range(&mut wal, at.origin.offset(), at.end, salts)?;
-                Some((wal, check, range))
+                Some((wal, check))
             }
             None => None,
         };
         let wanted = match frame {
-            Some((_, FrameCheck::Frame(frame), _)) => Some(frame.pgno()),
-            Some((_, FrameCheck::Miss(_), _)) | None => None,
+            Some((_, FrameCheck::Frame(frame))) => Some(frame.pgno()),
+            Some((_, FrameCheck::Miss(_))) | None => None,
         };
         Ok(Self {
             at,
@@ -351,10 +293,7 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
             seen: NewestStagedPages {
                 wanted: None,
                 last: None,
-                holds_wal_pages: false,
             },
-            matching: 0,
-            differing: false,
         })
     }
 
@@ -364,21 +303,13 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
         if self.wanted == Some(pgno) {
             self.seen.wanted = Some(digest);
         }
-        let Some((_, _, Range::Pages { pages, .. })) = &self.frame else {
-            return;
-        };
-        match pages.get(&pgno) {
-            Some(held) if *held == digest => self.matching = self.matching.saturating_add(1),
-            Some(_) => self.differing = true,
-            None => {}
-        }
     }
 
     /// The file verified whole: what it is as a position, `header` being its header.
     ///
     /// # Errors
     /// A failed WAL read.
-    pub(crate) fn end(mut self, header: &Header) -> Result<NewestStagedFile, Fault> {
+    pub(crate) fn end(self, header: &Header) -> Result<NewestStagedFile, Fault> {
         let Origin {
             origin,
             end,
@@ -388,21 +319,9 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
         let salts = Salts { salt1, salt2 };
         let last_page = match self.frame {
             None => LastPageCheck::NoFrame(Miss::Truncated),
-            Some((mut wal, check, range)) => {
-                let expected = match &range {
-                    Range::Pages { pages, .. } => pages.len(),
-                    Range::Rewritten | Range::NotInThisWal => 0,
-                };
-                self.seen.holds_wal_pages = !self.differing && self.matching == expected;
+            Some((mut wal, check)) => {
                 let checked = match_last_page(&mut wal, check, end, salts, &self.seen)?;
-                let matched = match checked {
-                    LastPageCheck::Match { .. } => true,
-                    LastPageCheck::Mismatch
-                    | LastPageCheck::NotInNewestStagedFile
-                    | LastPageCheck::NoFrame(_)
-                    | LastPageCheck::Rewritten => false,
-                };
-                if (matched && !range.agrees(&self.seen, commit)) || chain_moved(&checked, header) {
+                if chain_moved(&checked, header) {
                     LastPageCheck::Rewritten
                 } else {
                     checked
@@ -425,93 +344,6 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
 /// header and what it is as a position. A file that names no usable WAL origin is held as
 /// [`NewestStagedFile::Unreadable`].
 pub(crate) type Scanned = BTreeMap<Txid, (Header, NewestStagedFile)>;
-
-/// Adds `key` (keys arrive oldest first) and drops the oldest when more than `cap` are held.
-fn keep_newest(keys: &mut VecDeque<FileKey>, key: FileKey, cap: usize) {
-    keys.push_back(key);
-    if keys.len() > cap {
-        keys.pop_front();
-    }
-}
-
-/// What the staged files below the newest one say of the WAL under them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Below {
-    /// Every file the chain reaches holds what the WAL holds in its range.
-    Same,
-    /// One holds other pages than the WAL: an earlier transaction was rewritten.
-    Rewritten,
-    /// One did not read whole and verified, so nothing is known of its range.
-    Unverified,
-}
-
-/// Whether a staged file other than `newest`, made in the generation the live WAL holds, differs from
-/// what the WAL holds in its range (the newest file's comparison, [`Compare`]).
-/// The newest [`MAX_WITNESSED`] files below it are judged: one the boot's pass read (`scanned`) from
-/// that read, any other (below the replica's newest transaction) read whole here, one at a time,
-/// with its header taken from the same verified read. A file that does not read whole and
-/// verified is [`Below::Unverified`], never skipped: one bad read must not pass for a range that
-/// matches.
-async fn rewritten_below<L: Role, R: Read + Seek>(
-    staging: &L,
-    wal: &mut BootWal<'_, R>,
-    newest: Txid,
-    mut starts: u64,
-    scanned: &Scanned,
-) -> Result<Below, Fault> {
-    let live = wal.reader.header().salts();
-    let (mut at, mut keys) = (ListAt::first(Level::ZERO), VecDeque::new());
-    loop {
-        let page = staging
-            .list(at.level, at.after, PageLimit::MAX)
-            .await
-            .map_err(|err| L::fault(&err))?;
-        for info in page
-            .files
-            .iter()
-            .filter(|info| info.key.range().max() != newest)
-        {
-            keep_newest(&mut keys, info.key, MAX_WITNESSED);
-        }
-        match at
-            .following(page.next)
-            .map_err(Fault::from_staging_listing)?
-        {
-            Some(next) => at = next,
-            None => break,
-        }
-    }
-    // Newest first, while each file ends where the one above it starts in the live generation: a
-    // file the chain does not reach (a snapshot was taken above it) is history the snapshot
-    // already answered, and comparing it would raise the same alarm at every boot.
-    for key in keys.into_iter().rev() {
-        let ends = starts;
-        let follows = |at: &Origin| {
-            let (salt1, salt2) = at.origin.salts();
-            Salts { salt1, salt2 } == live && at.end.get() == ends
-        };
-        let (header, view) = match scanned.get(&key.range().max()) {
-            Some((header, view)) => (*header, Some(*view)),
-            None => match read_judged(staging, key, Some(wal.reborrow()), follows).await? {
-                Some(read) => read,
-                None => return Ok(Below::Unverified),
-            },
-        };
-        let Some(at) = Origin::of(&header).filter(follows) else {
-            break;
-        };
-        starts = at.origin.offset();
-        if let Some(NewestStagedFile::Readable { last_page, .. }) = view
-            && matches!(
-                last_page,
-                LastPageCheck::Rewritten | LastPageCheck::Mismatch
-            )
-        {
-            return Ok(Below::Rewritten);
-        }
-    }
-    Ok(Below::Same)
-}
 
 /// The WAL a boot reads and the committed end its one wal-index read gave: every range a
 /// boot proves ends at or before it. Frames past the committed end may still verify (residue
@@ -581,111 +413,6 @@ impl Origin {
 struct NewestStagedPages {
     wanted: Option<PageChecksum>,
     last: Option<LastPage>,
-    /// Every page the WAL holds in the file's range is in the file with the same bytes. The
-    /// file may hold more: pages the database file supplied (grown pages, a snapshot's).
-    holds_wal_pages: bool,
-}
-
-/// What the WAL holds in a staged file's range of frames.
-pub(crate) enum Range {
-    /// The newest version of each page, and the commit size of the range's last
-    /// transaction (`None` for an empty range).
-    Pages {
-        pages: BTreeMap<PageNo, PageChecksum>,
-        commit: Option<NonZeroU32>,
-    },
-    /// The range does not start or end on a transaction boundary of this WAL.
-    Rewritten,
-    /// The range is not in this WAL (the newest staged file from an earlier generation): nothing to
-    /// compare, so nothing to veto.
-    NotInThisWal,
-}
-
-impl Range {
-    fn agrees(
-        &self,
-        newest_staged: &NewestStagedPages,
-        newest_staged_file_commit: NonZeroU32,
-    ) -> bool {
-        match self {
-            Self::Pages { commit, .. } => {
-                newest_staged.holds_wal_pages
-                    && commit.is_none_or(|commit| commit == newest_staged_file_commit)
-            }
-            Self::Rewritten => false,
-            Self::NotInThisWal => true,
-        }
-    }
-}
-
-/// Re-derives a staged file from the WAL frames in `[start, end)`.
-///
-/// Rule 9's last-page match cannot see an earlier page of the newest staged file that differs: a
-/// power loss with `synchronous=NORMAL` drops the tail, and the application commits
-/// another transaction over the same frames. Comparing the newest version of every
-/// page the range holds, and the commit size, closes that. It reads the range once,
-/// at boot, in the bounded memory of one file's page map. The boot witness
-/// (`crate::witness`) runs the same compare over every pending file.
-pub(crate) fn wal_range<R: Read + Seek>(
-    boot: &mut BootWal<'_, R>,
-    start: u64,
-    end: WalOffset,
-    salts: Salts,
-) -> Result<Range, Fault> {
-    let page_size = end.page_size();
-    let Some(start) = WalOffset::new(start, page_size) else {
-        return Ok(Range::Rewritten);
-    };
-    let within = boot.committed;
-    if within.salts() == salts && end.frame_index() > within.frame_count() {
-        // Past what SQLite committed: residue, or frames not yet committed.
-        return Ok(Range::Rewritten);
-    }
-    let wal = &mut *boot.reader;
-    let mut cursor = match wal.resume(start, salts, within) {
-        Ok(cursor) => cursor,
-        Err(ResumeError::PrevFrame { .. } | ResumeError::NotAtCommit { .. }) => {
-            return Ok(Range::Rewritten);
-        }
-        Err(ResumeError::Io(_)) => return Err(Fault::LocalIo),
-        Err(
-            ResumeError::Truncated { .. }
-            | ResumeError::Restarted { .. }
-            | ResumeError::PageSizeMismatch { .. },
-        ) => return Ok(Range::NotInThisWal),
-    };
-    let mut map = PageMap::new(page_size);
-    while cursor.next().get() < end.get() {
-        match wal.next_tx(&cursor, ScanLimit::Committed(within)) {
-            Ok(TxOutcome::Tx(tx)) => {
-                map.apply(&tx).map_err(Fault::from_page_map)?;
-                cursor = *tx.end();
-            }
-            Err(WalError::Io(_)) => return Err(Fault::LocalIo),
-            // The scan started at the origin and did not reach the end on one verified
-            // chain: frames past it may be residue of a dropped tail.
-            Ok(TxOutcome::End { .. })
-            | Err(
-                WalError::PageSizeMismatch { .. }
-                | WalError::Restarted { .. }
-                | WalError::CursorPastEnd { .. }
-                | WalError::CorruptBelowCommitted { .. }
-                | WalError::TruncatedBelowCommitted { .. }
-                | WalError::EndNotAtCommit { .. }
-                | WalError::TooManyFrames,
-            ) => return unreached(wal),
-        }
-    }
-    if cursor.next() != end {
-        return Ok(Range::Rewritten);
-    }
-    Ok(Range::Pages {
-        pages: map
-            .pages()
-            .map(|frame| (frame.pgno(), frame.digest()))
-            .collect(),
-        commit: map.commit(),
-    })
 }
 
 /// Whether the WAL's chain checksum at the file's end is not the one the file recorded
@@ -698,17 +425,6 @@ fn chain_moved(checked: &LastPageCheck, header: &Header) -> bool {
     cursor.next().frame_index() > 0
         && crate::chain_tip::claimed(header.fields().node_id)
             .is_some_and(|recorded| recorded != cursor.checksum())
-}
-
-/// The scan from the origin stopped short of the newest staged file's end. If the header still names
-/// the scanned generation the range was rewritten; if not, the WAL moved under the
-/// read and the caller retries (`generation_unchanged` tells the two apart).
-fn unreached<R: Read + Seek>(wal: &mut WalReader<R>) -> Result<Range, Fault> {
-    match wal.generation_unchanged() {
-        Ok(true) => Ok(Range::Rewritten),
-        Ok(false) => Err(Fault::WalMoved),
-        Err(_err) => Err(Fault::LocalIo),
-    }
 }
 
 fn match_last_page<R: Read + Seek>(
@@ -1178,7 +894,7 @@ enum FrameState {
     Mismatch,
     /// No frame to compare.
     Miss(Miss),
-    /// The last page matches but the range before it is not what the newest staged file staged.
+    /// The last page matches but the chain checksum at the file's end is not the one it recorded.
     Rewritten,
 }
 

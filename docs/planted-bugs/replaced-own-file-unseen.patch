@@ -1,7 +1,8 @@
-diff --git a/crates/core/src/created_at.rs b/crates/core/src/created_at.rs
---- a/crates/core/src/created_at.rs
-+++ b/crates/core/src/created_at.rs
-@@ -108,7 +108,7 @@
+diff --git a/crates/core/src/known.rs b/crates/core/src/known.rs
+index 62163818a..7eb1a07ab 100644
+--- a/crates/core/src/known.rs
++++ b/crates/core/src/known.rs
+@@ -58,7 +58,7 @@ impl Known {
          files: impl IntoIterator<Item = &'a FileInfo>,
      ) -> Option<(FileInfo, u64)> {
          files.into_iter().find_map(|info| {
@@ -9,4 +10,4 @@ diff --git a/crates/core/src/created_at.rs b/crates/core/src/created_at.rs
 +            if info.key.level().is_snapshot() || info.size > 0 {
                  return None;
              }
-             let known = self
+             let (key, size) = self

@@ -341,12 +341,13 @@ pub struct World {
     /// such a put may yet land at. These keys, and no other, are excused from the laws on one
     /// id and one key ([`World::sent_twice_outside`]).
     pub staged_deleted: Vec<FileKey>,
-    /// The newest staged files an outside hand deleted after their put had landed, with nothing
-    /// in flight, each with where the replica's recorder and the fault layer's kept calls stood. A start while staging
-    /// is behind may read the replica's copy torn, take it for its own and put a local course's
-    /// file over it, the case `docs/decisions/D604.md` accepts; these keys are excused for that
-    /// alone ([`World::sent_twice_outside`], `docs/decisions/D613.md`).
-    pub staged_deleted_landed: Vec<crate::oracle::LandedDelete>,
+    /// Level-0 keys the engine put with other bytes over a whole replica object that a read had
+    /// shown it torn, after an outside hand deleted the staged file under the key (or wiped
+    /// staging) while the replica held it. A local course then stages the id again from other
+    /// commits, and the boot takes the object for its own torn upload: the accepted limit of
+    /// docs/decisions/D604.md. These keys join [`World::staged_deleted`] in the excuse from the
+    /// laws on one id and one key ([`World::sent_twice_outside`]).
+    pub torn_replaced: Vec<FileKey>,
     /// The keys another hand changed at the store, each with the replica recorder's length then:
     /// every put of the other writer's, and every late put that landed over a file of the other
     /// writer's. A merge that read one of them may be sent again with other pages
@@ -541,7 +542,7 @@ impl World {
             restores: crate::restores::Restores::default(),
             lost: BTreeSet::new(),
             staged_deleted: Vec::new(),
-            staged_deleted_landed: Vec::new(),
+            torn_replaced: Vec::new(),
             foreign: Vec::new(),
             resurrected: 0,
             go: crate::go_writer::GoWriter::default(),
@@ -1890,27 +1891,18 @@ impl World {
         deletes(self.remote_recorder.events(), retention, &self.deletable())
     }
 
-    /// The keys of [`World::staged_deleted`] that the replica was sent with two contents, each
-    /// with the contents: after the deletion nothing says which one the key holds. With them,
-    /// the keys of [`World::staged_deleted_landed`] put again as `docs/decisions/D604.md`
-    /// accepts ([`crate::oracle::sent_twice_after_torn_reads`]).
+    /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`] that the replica was
+    /// sent with two contents, each with the contents: after the deletion nothing says which one
+    /// the key holds.
     #[must_use]
     pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
-        let mut twice =
-            crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.staged_deleted);
-        let landed: Vec<crate::oracle::LandedDelete> = self
-            .staged_deleted_landed
+        let keys: Vec<FileKey> = self
+            .staged_deleted
             .iter()
-            .filter(|deleted| !self.staged_deleted.contains(&deleted.key))
+            .chain(&self.torn_replaced)
             .copied()
             .collect();
-        twice.extend(crate::oracle::sent_twice_after_torn_reads(
-            &self.model,
-            &self.remote_recorder,
-            &landed,
-            &self.remote_faults.seen(),
-        ));
-        twice
+        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &keys)
     }
 
     /// The keys the engine may delete whatever retention keeps: those whose commit the store

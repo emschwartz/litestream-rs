@@ -82,7 +82,11 @@ fn credentials_never_print() {
     let refused = Endpoint::new(&secret_endpoint).unwrap_err();
     assert_clean("endpoint error", &format!("{refused:?} {refused}"));
 
-    let body = format!("<Error><Code>AccessDenied</Code><Message>{CANARY}</Message></Error>");
+    // The code and message are the provider's words and are shown by design (D611); every other
+    // element and every header stays out of an error.
+    let body = format!(
+        "<Error><Code>AccessDenied</Code><Message>Access Denied</Message><HostId>{CANARY}</HostId></Error>"
+    );
     for status in [200, 400, 403, 404, 429, 500, 503] {
         let response = HttpResponse::new(
             status,

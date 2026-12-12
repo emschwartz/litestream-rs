@@ -4,7 +4,7 @@
 
 use std::io::ErrorKind;
 
-use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreError, StoreOp, Task};
+use lsr_core::{DegradedCause, Event, StoreError, StoreOp, Task};
 use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{
@@ -77,57 +77,37 @@ fn a_short_object_left_on_the_replica_is_reported_as_remote_corrupt_in_the_perma
 #[test]
 fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
     let ops = [
+        Op::Hold {
+            hold: Hold::LyingDisk,
+            ticks: 9,
+        },
+        Op::Pause { read: 8, millis: 0 },
         // Two ticks more than the run recorded before every first start took a takeover record
         // and staged a cap after its bridge (`docs/decisions/D431.md`).
-        Op::SecondWriter { ticks: 6 },
-        Op::EnvFault(EnvFault::Source(
-            SourceOp::Open,
-            SourceError::Io(ErrorKind::Other),
-        )),
-        Op::Hold {
-            hold: Hold::StoreDown(StoreOp::Read),
-            ticks: 3,
-        },
-        Op::EnvFault(EnvFault::WipeStaging),
-        Op::EnvFault(EnvFault::Source(
-            SourceOp::Len,
-            SourceError::Io(ErrorKind::Other),
-        )),
-        Op::SecondWriter { ticks: 1 },
-        Op::WalDamage {
-            op: WalOp::RegrowSameSalts(0),
-            ticks: 1,
-        },
-        // The fourth upload, a single put: a bridge before it goes in parts whose checksums
-        // catch the damage, and the store must keep a whole put's corrupted bytes.
+        Op::SecondWriter { ticks: 4 },
+        // A single put: a bridge before it goes in parts whose checksums catch the damage, and
+        // the store must keep a whole put's corrupted bytes.
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
-            ahead: 3,
+            ahead: 0,
             shape: FaultShape::CorruptPublish,
         },
         Op::SecondWriter { ticks: 1 },
+        Op::SecondWriter { ticks: 2 },
     ];
     let opts = Opts {
         drawn: true,
-        block_crash_law: true,
-        staging_fs: true,
+        error_domain: true,
+        kill_after_fault: true,
+        remote_s3: true,
         no_create_only: true,
         latency_tail: true,
-        after_restart: AfterRestart::Busy,
+        after_restart: AfterRestart::Redo,
         clock_law: ClockLaw::EachRead,
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(
-                vec![3206, 9618, 48090],
-                96180,
-                184_026,
-                Some(27562),
-                3466,
-            )
-            .expect("a ladder"),
-        ),
+        truncate_pages: std::num::NonZeroU32::new(2),
+        remote_parts: lsr_sim::remote::Parts::new(256, 3),
         permanent: vec![Condition::DiskFull],
-        restore_polls: 1,
         record: true,
         ..Opts::default()
     };
@@ -544,7 +524,7 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
                 per_mille: 54,
                 err: StoreError::Denied {
                     op: StoreOp::Upload,
-                    why: lsr_core::Denied::Credentials,
+                    denial: lsr_core::Denial::said("denied"),
                 },
             },
         },
@@ -589,8 +569,7 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
         ..Opts::default()
     };
     // The history the simulator shrank to; the seed draws the other writer's turns.
-    let report = run_ops(Seed::new(0x4be5_a72a_e123_4076), &ops, &opts)
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(Seed::new(34), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert!(
         report.reach.get("drain.damaged_tip_held_above") > 0,
         "no drain waited behind the short file a level-1 file holds"

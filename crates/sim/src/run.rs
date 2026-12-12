@@ -573,6 +573,11 @@ struct Runner {
     /// staged at least what it confirmed: until then, a boot may find the
     /// replica ahead of staging with no other writer, and refuse.
     staging_disturbed: bool,
+    /// The largest staged file an outside edit removed while this engine ran, in bytes: the
+    /// engine may hold it open part-way through a send, and a drain then sends the rest of a
+    /// file that staging no longer lists. Zero from each boot, which starts with no send, and from
+    /// each finished upload, which ends the one send there is.
+    unstaged_open: u64,
     /// The tip of the running process's boot refusal ([`Actor::refused_through`]) once it was
     /// judged, in the tick that made it. A stopped engine reports the same refusal on every later
     /// tick while the replica moves on under it (its own put, answered as lost, lands over the
@@ -590,6 +595,12 @@ struct Runner {
     staged_high: Option<Txid>,
     /// How many of the recorder's keys sent again with other pages the judge has settled.
     sent_again_settled: usize,
+    /// Each level-0 staged file an outside hand deleted while the replica held its key: the key,
+    /// the replica's bytes then, and the recorder's and the read-flip log's lengths then
+    /// ([`Runner::judge_torn_replaced`]).
+    staged_gone: Vec<create_only::StagedGone>,
+    /// How many of the replica recorder's events the torn-replace judge has read.
+    torn_replaced_seen: usize,
     /// How many keys held by the send-time law (a put of them was answered with a failure that
     /// may still land) the judge has counted, apart from the excused ones.
     sent_again_judged: usize,
@@ -646,9 +657,6 @@ struct Runner {
     /// Boots that listed the replica and failed (each is tried again, and
     /// costs the replica a boot's reads).
     failed_boots: u32,
-    /// The replica files a restore could read, summed over the ticks that began unbooted with
-    /// nothing staged ([`budget::Spent::restores`]).
-    restore_files: u64,
     /// The level-0 files pending a level-1 compaction, summed over every tick that began unbooted
     /// (`crate::budget::Spent::boot_inputs`).
     boot_inputs: u64,
@@ -836,10 +844,13 @@ impl Runner {
             taken_through: None,
             handed_through: None,
             staging_disturbed: false,
+            unstaged_open: 0,
             refusal_judged: None,
             damaged_staged: Vec::new(),
             staged_high: None,
             sent_again_settled: 0,
+            staged_gone: Vec::new(),
+            torn_replaced_seen: 0,
             sent_again_judged: 0,
             sent_again_merged: 0,
             app_autocheckpoint: Some(lsr_core::SQLITE_AUTOCHECKPOINT),
@@ -868,7 +879,6 @@ impl Runner {
             database_put_back: false,
             rate_active: false,
             failed_boots: 0,
-            restore_files: 0,
             boot_inputs: 0,
             corrupt: crate::budget::CorruptRetries::default(),
             attempt_reads: crate::store::Reads::default(),
@@ -1015,7 +1025,6 @@ impl Runner {
         self.w.high.note(now);
         self.marks.ticked();
         let actor = &mut self.actor;
-        let checking = std::cell::Cell::new(false);
         let corrupt = std::cell::Cell::new(None);
         let fut = async {
             let env = Env {
@@ -1026,9 +1035,6 @@ impl Runner {
                 remote: &remote,
                 clock: clock.as_ref(),
                 notice: &mut |event| {
-                    if let Event::CheckingIdentity { .. } = event {
-                        checking.set(true);
-                    }
                     if let Event::CorruptInput { key } = event {
                         corrupt.set(Some(*key));
                     }
@@ -1045,7 +1051,6 @@ impl Runner {
         } else {
             std::collections::BTreeSet::new()
         };
-        self.gate_saw_identity_check(checking.get());
         self.w.sim_clock.settle();
         self.app_in_tick_seen();
         ended
@@ -1306,11 +1311,6 @@ impl Runner {
             // A boot's spare is for its own tick: nothing after it may spend what is left.
             self.spare = crate::cost::Spare::default();
         }
-        if booting && self.w.staged_level_zero().is_empty() {
-            self.restore_files = self
-                .restore_files
-                .saturating_add(self.w.remote_file_count());
-        }
         let held = self.holding_writes();
         self.forcings_before_tick();
         self.staging_moved()?;
@@ -1337,6 +1337,7 @@ impl Runner {
         self.note_boot(booting, remote0.lists);
         self.judge_stores()?;
         self.judge_unguarded()?;
+        self.judge_torn_replaced();
         self.judge_burned_ids()?;
         let crashed = matches!(ended, TickEnd::Crashed { .. });
         self.forcings_mid_tick(hits0, crashed)?;
@@ -1692,6 +1693,9 @@ impl Runner {
         self.note_wait(event);
         // A boot makes the replica the engine's doing again: an excuse for a late put's older
         // content lapses (docs/decisions/D460.md), as it does at any write the recorder logs.
+        if matches!(event, Event::Booted { .. } | Event::Uploaded(_)) {
+            self.unstaged_open = 0;
+        }
         if matches!(event, Event::Booted { .. }) {
             self.w.history.withdraw_excuse_to();
             self.excused_to_from = None;
@@ -1763,8 +1767,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => Ok(Step::Ran),
         }
@@ -1814,8 +1816,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => return Ok(()),
         };
@@ -1868,8 +1868,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => {}
         }
@@ -2176,7 +2174,7 @@ impl Runner {
             | Event::CheckpointDeferred { .. }
             | Event::Degraded {
                 task: Task::Maintenance,
-                cause: DegradedCause::StoreDenied(_) | DegradedCause::RemoteCorrupt,
+                cause: DegradedCause::StoreDenied | DegradedCause::RemoteCorrupt,
                 ..
             }
             // A reader keeps the TRUNCATE blocked, or holds its backlog copy back, and the
@@ -2212,8 +2210,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. } | Event::CorruptInput { .. }
             | Event::Retrying { .. }
             | Event::WritesHeld { .. }
@@ -2299,12 +2295,15 @@ impl Runner {
     }
 
     /// The slices of new bytes one drain may send before it sends a bridge ([`slices_to_drain`]).
+    /// The files it may send are those staging lists and the one an outside edit took from
+    /// under a send ([`Self::unstaged_open`]).
     fn drain_slices(&self) -> Result<u64, Violation> {
         let staged = self
             .w
             .staged_files()
             .map_err(|err| bug_fault(format!("the drain could not list staging: {err}")))?;
-        let sizes: Vec<u64> = staged.iter().map(|file| file.size).collect();
+        let open = (self.unstaged_open > 0).then_some(self.unstaged_open);
+        let sizes: Vec<u64> = staged.iter().map(|file| file.size).chain(open).collect();
         Ok(slices_to_drain(
             self.limits().slice_bytes,
             self.page_len(),
@@ -2700,89 +2699,19 @@ impl Runner {
             .any(|info| damaged.contains(&info.key))
     }
 
-    /// Whether `cause` is maintenance's `RemoteCorrupt` over a chain that holds the other writer's
-    /// files: the tick's merge named the input it could not take (`Event::CorruptInput`), that
-    /// key is still on the replica, and it or a level-0 key above it holds the file the other
-    /// writer put there, at its length. The engine takes another writer's file at an id it burned
-    /// as its own (`docs/decisions/D425.md`) and puts its next file above it; merging the two,
-    /// maintenance can find a page that survives a shrink, or a regrow that skips one, and refuse
-    /// the set: a true report of a chain no database was (`docs/decisions/D439.md`). The key a
-    /// merge names need not be the culprit: a page that survives a shrink names the older file,
-    /// which may be the engine's own below the other writer's shrink (`docs/decisions/D459.md`),
-    /// or the other writer's below a shrink of the engine's. So every level-0 file of the engine's
-    /// from the named key up, the named one included, must hold the commit the model says it was
-    /// staged from, and the other writer's file is the only input left to blame. That file must
-    /// also have shrunk the database below a page the named file holds, any of its pages and not
-    /// only its highest, as the store's bytes show: an input of the other writer's that shrank
-    /// nothing cannot have caused the refusal. The merge's newest input, the engine's, must owe
-    /// no copy of that page (`Self::newest_owes_no_copy`, `docs/decisions/D500.md`).
-    /// A chain with no
-    /// file of the other writer's, or another task's `RemoteCorrupt`, excuses nothing. Each
-    /// excuse is counted.
+    /// Whether `cause` is maintenance's `RemoteCorrupt` over a level-1 or higher file the other
+    /// writer compacted: the tick's merge named the input it could not take
+    /// (`Event::CorruptInput`) and [`Self::foreign_compaction_refused`] proves the refusal
+    /// true from the store's bytes. A level-0 file of the other writer's is no excuse: the
+    /// engine stops at another writer's files, so no merge runs over one. Another task's
+    /// `RemoteCorrupt` excuses nothing. Each excuse is counted.
     fn foreign_input_refused(&self, cause: DegradedCause) -> bool {
         let maintenance = self
             .actor
             .degraded(Task::Maintenance)
             .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt);
         let judged = cause == DegradedCause::RemoteCorrupt && maintenance;
-        // Read from the store's own bytes, never the engine's word: the named file's highest
-        // page, and each input's commit size.
-        let decode = |key: &FileKey| {
-            crate::world::read_all(&self.w.remote_raw, key)
-                .ok()
-                .and_then(|bytes| crate::world::decoded(&bytes))
-        };
-        let foreign = self.corrupt_input.is_some_and(|key| {
-            let stored = self.w.remote_raw.stored();
-            // Every page the named file holds may be the one that survives, not only its
-            // highest: a later input can rewrite the top page and leave a lower one stranded
-            // (`docs/decisions/D500.md`).
-            let held: Vec<u32> = decode(&key).map_or_else(Vec::new, |file| {
-                file.pages.iter().map(|(pgno, _)| pgno.get()).collect()
-            });
-            let newest = (self.corrupt_reads.iter())
-                .filter(|read| read.level() == lsr_core::Level::ZERO)
-                .max_by_key(|read| read.range().max())
-                .copied();
-            key.level() == lsr_core::Level::ZERO
-                && stored.iter().any(|info| info.key == key)
-                // One of the other writer's files among the refused merge's inputs shrank the
-                // database below a page the named file holds: the shrink a surviving page breaks.
-                && stored.iter().any(|info| {
-                    info.key.level() == lsr_core::Level::ZERO
-                        && info.key.range().min() >= key.range().min()
-                        && self.corrupt_reads.contains(&info.key)
-                        && self.w.go.stands(&info.key, info.size)
-                        && held.iter().any(|&page| {
-                            decode(&info.key).is_some_and(|file| file.fields.commit < page)
-                                // And the database grew back past the page by the merge's
-                                // newest input, whose commit is the output's: a merge refuses a
-                                // surviving page only while the output's commit still holds it.
-                                && newest.is_some_and(|newest| {
-                                    newest.range().min() > info.key.range().max()
-                                        && decode(&newest)
-                                            .is_some_and(|file| file.fields.commit >= page)
-                                })
-                                // And no level-0 input above the named file holds the page: a
-                                // merge takes the newest copy, so one rewritten above the shrink
-                                // never survives, and one held between the named file and the
-                                // shrink is the copy the merge would have named.
-                                && !self.corrupt_reads.iter().any(|above| {
-                                    above.level() == lsr_core::Level::ZERO
-                                        && above.range().min() > key.range().max()
-                                        && decode(above).is_some_and(|file| {
-                                            file.pages.iter().any(|(pgno, _)| pgno.get() == page)
-                                        })
-                                })
-                                // And the engine's own commits left the page as it was across
-                                // the other writer's files: one the engine changed there belongs
-                                // in an engine file above the shrink, and its absence is the
-                                // engine's defect, not the other writer's.
-                                && self.newest_owes_no_copy(page, newest)
-                        })
-                })
-                && self.engine_files_hold_from(key)
-        }) || self
+        let foreign = self
             .corrupt_input
             .is_some_and(|key| self.foreign_compaction_refused(key));
         if judged && self.corrupt_input.is_some() {
@@ -2857,22 +2786,6 @@ impl Runner {
         })
     }
 
-    /// Whether the merge's `newest` input, a file of the engine's, owed no copy of `page`: the
-    /// model's database holds it alike at the commit staged as that file and at the one staged
-    /// under the id just below it, the engine's own even where the other writer's file took the
-    /// id. A page the file's own commits changed belongs in it, and its absence is the engine's
-    /// defect, not the other writer's.
-    fn newest_owes_no_copy(&self, page: u32, newest: Option<FileKey>) -> bool {
-        let Some(newest) = newest else {
-            return false;
-        };
-        let Some(info) = (self.w.remote_raw.stored().into_iter()).find(|info| info.key == newest)
-        else {
-            return false;
-        };
-        !self.w.go.stands(&newest, info.size) && self.owes_no_copy(page, newest)
-    }
-
     /// Whether the engine's file `key` owed no copy of `page`: the model's database holds it
     /// alike at the commit staged as that file and at the one staged under the id just below it,
     /// the engine's own even where the other writer's file took the id. A page the file's own
@@ -2889,34 +2802,6 @@ impl Runner {
             (Some(before), Some(after)) => before.page(page) == after.page(page),
             (None, _) | (_, None) => false,
         }
-    }
-
-    /// Whether every level-0 file on the replica from `named` up that the other writer did not
-    /// put, `named` included, decodes whole and holds, in its commit size and each of its pages,
-    /// the commit the model says it was staged from: the engine's files that a merge refusal may
-    /// in truth be about.
-    fn engine_files_hold_from(&self, named: FileKey) -> bool {
-        self.w.remote_raw.stored().iter().all(|info| {
-            let key = info.key;
-            if key.level() != lsr_core::Level::ZERO
-                || key.range().min() < named.range().min()
-                || self.w.go.stands(&key, info.size)
-            {
-                return true;
-            }
-            let Ok(bytes) = crate::world::read_all(&self.w.remote_raw, &key) else {
-                return false;
-            };
-            let image = self.staged_image(key, &bytes);
-            let (Some(file), Some(image)) = (crate::world::decoded(&bytes), image) else {
-                return false;
-            };
-            file.fields.commit == image.db_size()
-                && file
-                    .pages
-                    .iter()
-                    .all(|(pgno, page)| image.page(pgno.get()).is_some_and(|held| **held == *page))
-        })
     }
 
     /// The database the model says the engine's level-0 file `key` was staged from: the model's
@@ -3190,6 +3075,9 @@ impl Runner {
     fn restart_while_stopped(&mut self) -> Result<bool, Violation> {
         self.restart(CrashKind::Process);
         for _ in 0..SETTLE_AFTER_RESTART {
+            // The simulator's own record of the folder this boot starts from: no staged file and
+            // no takeover record is a new working folder.
+            let new_folder = self.w.staged_level_zero().is_empty() && self.takeover.is_none();
             let (step, stats) = self.step(None)?;
             // A boot that took a level-0 file the other writer put past everything it staged
             // or confirmed as history built above another writer, unless the boot proved the
@@ -3203,7 +3091,7 @@ impl Runner {
                 self.w.go.stands(&info.key, info.size) && ours < Some(info.key.range().max())
             });
             if let Some(info) = theirs.filter(|_| matches!(stats.event, Some(Event::Booted { .. })))
-                && !self.local_is_replica()?
+                && !self.local_is_replica(new_folder)?
             {
                 return Err(Violation::OtherWriterMissed {
                     key: info.key.to_string(),
@@ -3227,22 +3115,35 @@ impl Runner {
         Ok(false)
     }
 
-    /// Whether the database the app sees holds, page for page, what a restore of the replica's
-    /// newest transaction builds. A boot with a brand-new meta directory builds above replica
-    /// files nothing local vouches for exactly when it proves this (`docs/decisions/D170.md`),
-    /// and then the replica holds nothing the database did not write, so no stop is owed
-    /// (`docs/decisions/D347.md`). The judge's earlier belief, that a foreign file past the
-    /// boot's empty staged position is always one the boot built above, ignored that proof.
-    fn local_is_replica(&self) -> Result<bool, Violation> {
-        let Ok((replica, _)) =
-            crate::history::restored_digest(&self.w.remote_raw, lsr_core::RestoreTarget::Latest)?
+    /// Whether a boot with a brand-new meta directory may build above the replica's files with
+    /// no stop owed: the database the app sees holds, page for page, what a restore of the
+    /// replica's newest transaction builds (then the replica holds nothing the database did not
+    /// write, `docs/decisions/D347.md`), or the boot's folder is new and its counter is at or above the counter in that
+    /// restore, the case a new working folder carries on from with a snapshot and a warning
+    /// (`docs/decisions/D609.md`). The counters are read from the pages the simulator holds,
+    /// never from the engine's event or belief.
+    fn local_is_replica(&mut self, new_folder: bool) -> Result<bool, Violation> {
+        let Ok((built, replica)) =
+            crate::restores::run(&self.w.remote_raw, lsr_core::RestoreTarget::Latest)?
         else {
             return Ok(false);
         };
         let image = self.w.sqlite.image();
         let size = self.w.sqlite.page_size().bytes();
         let page_size = u32::try_from(size).unwrap_or(u32::MAX);
-        Ok(replica == lsr_history::Digest::of_pages(page_size, image.chunks(size.max(1))))
+        if built.digest == lsr_history::Digest::of_pages(page_size, image.chunks(size.max(1))) {
+            return Ok(true);
+        }
+        let carries_on = counter_excuses(
+            &image,
+            size,
+            replica.page(1).zip(replica.page(2)).as_ref(),
+            new_folder,
+        );
+        if carries_on {
+            self.report.reach.bump("other_writer.counter_at_or_above");
+        }
+        Ok(carries_on)
     }
 
     fn remote_read_faults(&self) -> u32 {
@@ -3666,6 +3567,11 @@ impl Runner {
         if op != MetaOp::Save {
             self.staging_disturbed = true;
         }
+        let listed = |w: &World| {
+            w.staged_files()
+                .map_err(|err| bug_fault(format!("the run could not list staging: {err}")))
+        };
+        let before = listed(&self.w)?;
         let newest = match op {
             MetaOp::FlipNewestByte | MetaOp::TruncateNewest | MetaOp::DeleteNewest => {
                 self.w.newest_staged()
@@ -3678,6 +3584,16 @@ impl Runner {
         .ok()
         .flatten()
         .map(|info| info.key);
+        let gone = match op {
+            MetaOp::DeleteNewest => newest.into_iter().collect(),
+            MetaOp::DeleteAll => self.w.staged_level_zero(),
+            MetaOp::Save
+            | MetaOp::Restore
+            | MetaOp::FlipNewestByte
+            | MetaOp::FlipOldestByte
+            | MetaOp::StripNewestOrigin
+            | MetaOp::TruncateNewest => Vec::new(),
+        };
         let w = &self.w;
         let done = match op {
             MetaOp::Save => w
@@ -3724,25 +3640,31 @@ impl Runner {
                 bytes.truncate(half);
             }),
         };
+        // A file the edit took (or put back at another size) may be the one a send holds open.
+        let after = listed(&self.w)?;
+        let removed = (before.iter())
+            .filter(|file| {
+                !after
+                    .iter()
+                    .any(|kept| kept.key == file.key && kept.size == file.size)
+            })
+            .map(|file| file.size);
+        self.unstaged_open = removed.fold(self.unstaged_open, u64::max);
         if op == MetaOp::DeleteNewest
             && matches!(done, Ok(true))
             && let Some(key) = newest
         {
-            // A key whose put was sent and may still land is excused later (docs/decisions/D435.md).
-            // One whose put landed is excused only if a read of the replica's copy comes back
-            // faulted before the key is put again (docs/decisions/D613.md).
+            // Only a key whose put was sent and may still land is excused later: a deletion with
+            // nothing in flight leaves no doubt to excuse (docs/decisions/D435.md).
             if self.w.remote_recorder.doubted().contains(&key) {
                 self.w.staged_deleted.push(key);
                 self.report.reach.bump("outside_delete.in_doubt");
             } else {
-                let landed = crate::oracle::LandedDelete {
-                    key,
-                    at: self.w.remote_recorder.len(),
-                    seen: self.w.remote_faults.seen().len(),
-                };
-                self.w.staged_deleted_landed.push(landed);
                 self.report.reach.bump("outside_delete.nothing_in_flight");
             }
+        }
+        if matches!(done, Ok(true)) {
+            self.note_staged_gone(&gone);
         }
         if matches!(done, Ok(true))
             && let Some(key) = newest
@@ -4094,10 +4016,8 @@ impl Runner {
         // written after the boot goes a slice a tick, so its slices do not count against the
         // settle budget; the drain's tick cap bounds them. A tick that found its upload waiting
         // for a part is part of the same sending (the store wakes a real driver when the part
-        // lands), so it counts as a slice too (docs/decisions/D284.md). So does a tick of the
-        // boot's identity check, which reads the replica a tick's bytes at a time: the
-        // replica's size bounds it as a file's bounds its slices (docs/decisions/D510.md).
-        let (mut ticks, mut slices, mut checked) = (0_u32, 0_u32, 0_u64);
+        // lands), so it counts as a slice too (docs/decisions/D284.md).
+        let (mut ticks, mut slices) = (0_u32, 0_u32);
         let settle_ticks = self.settle_ticks();
         while ticks < settle_ticks && slices < DRAIN_TICKS {
             let spins = self.report.spins;
@@ -4106,19 +4026,7 @@ impl Runner {
                 return Ok(());
             }
             let part_wait = matches!(stats.event, Some(Event::Idle)) && self.actor.awaits_parts();
-            let checking = matches!(stats.event, Some(Event::CheckingIdentity { .. }));
-            if checking {
-                self.report.reach.bump("idle.identity_slices");
-                checked = checked.saturating_add(1);
-                within(
-                    Bound::IdentityCheckTicks,
-                    checked,
-                    self.identity_check_ticks(),
-                )?;
-            } else {
-                checked = 0;
-            }
-            if part_wait || checking || matches!(stats.event, Some(Event::Sending { .. })) {
+            if part_wait || matches!(stats.event, Some(Event::Sending { .. })) {
                 slices = slices.saturating_add(1);
             } else {
                 ticks = ticks.saturating_add(1);
@@ -4152,21 +4060,6 @@ impl Runner {
     /// has it check retention often, the checks it makes while level 0 ages and before the
     /// whole listing that settles what the short ones could not
     /// ([`WHOLE_LISTING_MILLIS`]). Go's defaults add 10.
-    /// The most ticks one identity check may take: each of its ticks reads a tick's bytes of
-    /// the replica or finishes a file, so the whole replica bounds it whatever chain it reads,
-    /// with a tick for the boot that begins it (`docs/decisions/D510.md`).
-    fn identity_check_ticks(&self) -> u64 {
-        let stored = self.w.remote_raw.stored();
-        let bytes = stored
-            .iter()
-            .fold(0_u64, |sum, info| sum.saturating_add(info.size));
-        let files = u64::try_from(stored.len()).unwrap_or(u64::MAX);
-        bytes
-            .div_ceil(self.limits().slice_bytes.max(1))
-            .saturating_add(files)
-            .saturating_add(1)
-    }
-
     fn settle_ticks(&self) -> u32 {
         let every = self.maintenance.retention_check_every().millis().max(1);
         let aging = match self.maintenance.l0_retention() {
@@ -4209,7 +4102,7 @@ impl Runner {
             // A hole stands until the next snapshot, which may be a day away.
             DegradedCause::ReplicaHole => true,
             DegradedCause::Stalled(_)
-            | DegradedCause::StoreDenied(_)
+            | DegradedCause::StoreDenied
             | DegradedCause::StoreRefused
             | DegradedCause::RemoteCorrupt
             | DegradedCause::RootRefused(_)
@@ -4334,7 +4227,6 @@ impl Runner {
                 .saturating_add(u64::from(self.regressions)),
             fault_hits: hits(&self.w.remote_faults),
             degraded_retries: self.report.reach.get("event.Degraded"),
-            restores: self.restore_files,
             boot_inputs: self.boot_inputs,
             corrupt_reads: self.corrupt.reads(),
         };
@@ -4633,8 +4525,6 @@ fn capped(
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
         | Event::CounterUncompared { .. }
-        | Event::CheckingIdentity { .. }
-        | Event::StagingShort { .. }
         | Event::Replaced { .. }
         | Event::CorruptInput { .. } => return Ok(()),
     };
@@ -4859,7 +4749,7 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         | DegradedCause::WalUnlinked
         | DegradedCause::WalSyncFailed
         | DegradedCause::ReplicaHole => true,
-        DegradedCause::StoreDenied(_)
+        DegradedCause::StoreDenied
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
         | DegradedCause::RootRefused(_)
@@ -4881,7 +4771,7 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
         | StopCause::WalTruncated
         | StopCause::WalUnlinked
         | StopCause::WalSyncFailed => true,
-        StopCause::StoreDenied(_)
+        StopCause::StoreDenied
         | StopCause::StoreRefused
         | StopCause::RemoteCorrupt
         | StopCause::RootRefused(_)
@@ -4986,6 +4876,26 @@ const fn still_imposed(stall: lsr_core::Stall) -> bool {
 
 mod remote_s3;
 mod staging_fs;
+/// Whether D609 lets a boot carry on above the replica's files, so no stop is owed: only over a
+/// new working folder, and then when the counter in the database image `local` (pages of `size`
+/// bytes) is at or above the restored replica's, or the replica's cannot be read (nothing to
+/// compare). A counter below, or no counter table in the database, stops. Both counters are
+/// read from the pages' own bytes.
+fn counter_excuses(
+    local: &[u8],
+    size: usize,
+    replica: Option<&(Vec<u8>, Vec<u8>)>,
+    new_folder: bool,
+) -> bool {
+    let mut pages = local.chunks(size.max(1));
+    let local = pages
+        .next()
+        .zip(pages.next())
+        .and_then(|(one, two)| crate::structured::counter_of(one, two));
+    let remote = replica.and_then(|(one, two)| crate::structured::counter_of(one, two));
+    new_folder && local.is_some_and(|local| remote.is_none_or(|remote| local >= remote))
+}
+
 #[cfg(test)]
 mod tests;
 

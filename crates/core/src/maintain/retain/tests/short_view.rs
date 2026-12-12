@@ -12,18 +12,7 @@ fn short(
     cfg: &Maintenance,
     published: Option<Txid>,
 ) -> ShortZero {
-    match short_level_zero(
-        view,
-        known,
-        now,
-        cfg,
-        published,
-        &MaintainState::default(),
-        &ResolvedCreatedAt::default(),
-    ) {
-        Ok(zero) => zero,
-        Err(file) => panic!("a stored listing asked for a created-at time: {file:?}"),
-    }
+    short_level_zero(view, known, now, cfg, published, &MaintainState::default())
 }
 
 /// The files a short listing returns: level 0 and level 9 whole, and at each level 1 to 8 the
@@ -202,18 +191,7 @@ fn the_scan_stops_at_the_first_young_file_covered_or_not() {
 fn a_pinned_restore_point_leaves_level_zero_to_the_whole_listing() {
     let mut state = MaintainState::default();
     state.set_kept_restore_point(Some(txid(30)));
-    let got = short_level_zero(
-        &inv(ladder()),
-        &[],
-        ladder_now(),
-        &defaults(),
-        None,
-        &state,
-        &ResolvedCreatedAt::default(),
-    );
-    let Ok(zero) = got else {
-        panic!("asked for a created-at time");
-    };
+    let zero = short_level_zero(&inv(ladder()), &[], ladder_now(), &defaults(), None, &state);
     assert!(zero.keys.is_empty());
 }
 

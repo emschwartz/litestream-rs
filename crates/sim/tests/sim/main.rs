@@ -109,6 +109,8 @@ mod survival;
 #[cfg(test)]
 mod tally;
 #[cfg(test)]
+mod torn_tail;
+#[cfg(test)]
 mod unaided;
 #[cfg(test)]
 mod verify;

@@ -120,7 +120,7 @@ fn auth_is_permanent() {
     assert_eq!(
         classify(&StoreError::Denied {
             op: StoreOp::Read,
-            why: crate::store::Denied::Credentials
+            denial: crate::store::Denial::said("denied")
         }),
         Class::Permanent
     );
@@ -266,7 +266,7 @@ fn auth_makes_no_wait_and_one_call() {
         StoreOp::Delete,
         StoreError::Denied {
             op: StoreOp::Delete,
-            why: crate::store::Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
     );
     let got = conformance::block_on(store.delete(&[key()]));
@@ -274,7 +274,7 @@ fn auth_makes_no_wait_and_one_call() {
         got,
         Err(StoreError::Denied {
             op: StoreOp::Delete,
-            why: crate::store::Denied::Credentials
+            denial: crate::store::Denial::said("denied")
         })
     );
     assert!(sleeper.waits().is_empty());
@@ -592,7 +592,7 @@ fn any_error() -> impl Strategy<Value = StoreError> {
         (1_u64..9_000).prop_map(|n| throttled(Some(ms(n)))),
         Just(StoreError::Denied {
             op: StoreOp::List,
-            why: crate::store::Denied::Credentials
+            denial: crate::store::Denial::said("denied")
         }),
         Just(StoreError::NotFound { key: key() }),
     ]

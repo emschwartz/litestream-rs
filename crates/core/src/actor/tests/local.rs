@@ -592,28 +592,22 @@ fn the_boot_after_the_course_snapshots_over_a_replica_rolled_back_past_staging()
 fn a_refusal_during_the_course_holds_the_start_and_keeps_the_course() {
     let (mut rig, mut actor, at) = restarted_down(cfg());
     assert!(actor.boot_judged());
-    *rig.remote.scratch_error.lock().unwrap() = Some(StoreError::Denied {
+    up(&rig);
+    *rig.remote.list_error.lock().unwrap() = Some(StoreError::Denied {
         op: StoreOp::List,
-        why: Denied::Credentials,
+        denial: crate::store::Denial::said("denied"),
     });
     let seen = run(&mut rig, &mut actor, at + 1, at + 60_000);
     assert!(is_local(&actor), "{seen:?}");
-    assert_eq!(
-        actor.trip(),
-        Some(crate::failstop::Trip::RefusedAtStart(Denied::Credentials))
-    );
+    assert_eq!(actor.trip(), Some(crate::failstop::Trip::RefusedAtStart));
     assert!(!actor.boot_judged(), "a refusal holds the start");
     let degraded = actor.degraded(Task::Upload).map(|was| was.cause);
-    assert_eq!(
-        degraded,
-        Some(DegradedCause::StoreDenied(Denied::Credentials)),
-        "{seen:?}"
-    );
+    assert_eq!(degraded, Some(DegradedCause::StoreDenied), "{seen:?}");
     assert_eq!(actor.degraded(Task::Sync), None);
     rig.commit(4);
     let tick = rig.tick(&mut actor, at + 60_001);
     assert_eq!(event(&tick), Some(&Event::Synced { files: 1 }), "{tick:?}");
-    up(&rig);
+    *rig.remote.list_error.lock().unwrap() = None;
     let seen = run(&mut rig, &mut actor, at + 600_000, at + 600_000);
     no_stop(&seen);
     assert!(

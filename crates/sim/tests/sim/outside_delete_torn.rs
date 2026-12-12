@@ -66,6 +66,10 @@ fn a_landed_file_deleted_from_staging_and_put_again_under_lying_reads_is_excused
         ticks: 10,
     });
     assert_eq!(report.reach.get("outside_delete.nothing_in_flight"), 1);
+    assert_eq!(
+        report.reach.get("judge.torn_replace.outside_staged_delete"),
+        1
+    );
     assert!(report.reach.get("check.write_once.excused") >= 1);
 }
 
@@ -75,5 +79,9 @@ fn a_landed_file_deleted_from_staging_and_put_again_under_lying_reads_is_excused
 fn the_same_deletion_with_honest_reads_uses_no_excuse() {
     let report = run(Op::Tick);
     assert_eq!(report.reach.get("outside_delete.nothing_in_flight"), 1);
+    assert_eq!(
+        report.reach.get("judge.torn_replace.outside_staged_delete"),
+        0
+    );
     assert_eq!(report.reach.get("check.write_once.excused"), 0);
 }

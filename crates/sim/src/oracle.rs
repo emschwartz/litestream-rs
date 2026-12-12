@@ -70,9 +70,6 @@ pub enum Bound {
     DrainTicks,
     /// Ticks in one drain that sent a slice of a staged file ([`crate::run`]'s `drain_slices`).
     DrainSlices,
-    /// Ticks in a row of one identity check after the last boot: each reads a tick's bytes of
-    /// the replica or finishes a file of it (`docs/decisions/D510.md`).
-    IdentityCheckTicks,
     /// Times a drain was asked again after its deadline.
     DrainsAskedAgain,
     /// Attempts a commit took to reach the replica under a rate of failing requests.
@@ -129,7 +126,6 @@ impl fmt::Display for Bound {
             Self::UploadBuffer => "upload buffer",
             Self::DrainTicks => "ticks to drain",
             Self::DrainSlices => "slices to drain",
-            Self::IdentityCheckTicks => "ticks of one identity check",
             Self::DrainsAskedAgain => "drains asked again",
             Self::DrainAttempts => "attempts to drain",
             Self::CleanAttemptsUnpublished => {
@@ -302,14 +298,10 @@ pub enum Violation {
         /// The forcings in effect.
         window: Vec<crate::forcing::Forcing>,
     },
-    /// A provider refused a request with an answer an operator fixes one way
-    /// ([`crate::remote::expected_denial`]), and the engine reported no refusal, or another.
-    #[error(
-        "the store refused with what an operator fixes as {expected:?}; the engine reported {got}"
-    )]
+    /// A provider refused a request ([`crate::remote::refuses`]), and the engine reported no
+    /// refusal.
+    #[error("the store refused a request; the engine reported {got}")]
     DenialMisreported {
-        /// The refusal the answer means.
-        expected: lsr_core::Denied,
         /// What the engine's tasks reported after the tick.
         got: String,
     },
@@ -975,107 +967,6 @@ pub(crate) fn put_commit(
     model
         .staged_from(max, salts, end, at)
         .or_else(|| model.find(salts, end, at))
-}
-
-/// A newest staged file an outside hand deleted after its put landed, with where the replica's
-/// recorder and the fault layer's kept calls stood at the deletion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LandedDelete {
-    /// The deleted file's key.
-    pub key: FileKey,
-    /// The replica recorder's length.
-    pub at: usize,
-    /// The calls the fault layer had kept ([`crate::store::FaultHandle::seen`]).
-    pub seen: usize,
-}
-
-/// The keys of `landed` put again as `docs/decisions/D604.md` accepts: the put of the key's
-/// second content is the first put the replica took since the deletion, it was answered to the
-/// upload that sent it, and the last two calls on the key before that upload began are reads
-/// that came back flipped, made by the engine that began it. `seen` holds the calls the fault
-/// layer kept, in order. D604's tail judge takes a copy that "reads torn on two reads" for its own
-/// torn upload and puts the local course's file over it before anything else it uploads
-/// (`docs/decisions/D613.md`).
-pub(crate) fn sent_twice_after_torn_reads(
-    model: &Model,
-    recorder: &RecorderLog,
-    landed: &[LandedDelete],
-    seen: &[crate::store::KeyCall],
-) -> Vec<SentTwice> {
-    use crate::store::Saw;
-    let events = recorder.events();
-    let keys: Vec<FileKey> = landed.iter().map(|deleted| deleted.key).collect();
-    sent_twice_of(model, recorder, &keys)
-        .into_iter()
-        .filter(|sent| {
-            let Some(put) = second_content_at(&events, sent.key) else {
-                return false;
-            };
-            // The upload whose answer the put was: a put that landed late, or under an error,
-            // names none.
-            let Some(begun) = seen.iter().find_map(|call| match call.what {
-                Saw::Landed { begun }
-                    if call.key == sent.key && call.at.checked_sub(1) == Some(put) =>
-                {
-                    Some(begun)
-                }
-                Saw::Landed { .. } | Saw::HonestRead | Saw::TornRead | Saw::Begin => None,
-            }) else {
-                return false;
-            };
-            let Some(begin) = seen.get(begun) else {
-                return false;
-            };
-            landed
-                .iter()
-                .filter(|deleted| deleted.key == sent.key)
-                .any(|deleted| {
-                    let first = (events.iter().enumerate().skip(deleted.at))
-                        .find(|(_, event)| matches!(event, RecorderEvent::Put { .. }))
-                        .map(|(at, _)| at);
-                    // An upload begun between the two reads breaks them: the put that landed
-                    // must come of a judgment of its own.
-                    let last: Vec<&crate::store::KeyCall> = (seen.get(deleted.seen..begun))
-                        .unwrap_or_default()
-                        .iter()
-                        .rev()
-                        .filter(|call| {
-                            call.key == sent.key && !matches!(call.what, Saw::Landed { .. })
-                        })
-                        .take(TORN_READS)
-                        .collect();
-                    let torn = last.len() == TORN_READS
-                        && last
-                            .iter()
-                            .all(|call| call.what == Saw::TornRead && call.life == begin.life);
-                    first == Some(put) && torn
-                })
-        })
-        .collect()
-}
-
-/// The reads of one object that D604's tail judge needs to come back wrong before it takes the
-/// object for its own torn upload.
-const TORN_READS: usize = 2;
-
-/// The recorder position of the first put of `key` whose bytes differ from its first put's.
-fn second_content_at(events: &[RecorderEvent], key: FileKey) -> Option<usize> {
-    let mut first = None;
-    events
-        .iter()
-        .enumerate()
-        .find_map(|(at, event)| match event {
-            RecorderEvent::Put {
-                key: put, digest, ..
-            } if *put == key => match first {
-                None => {
-                    first = Some(*digest);
-                    None
-                }
-                Some(was) => (was != *digest).then_some(at),
-            },
-            RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
-        })
 }
 
 /// The keys among `deleted` that the recorder shows put with two contents, each with them.

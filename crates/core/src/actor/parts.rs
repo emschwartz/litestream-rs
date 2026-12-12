@@ -29,9 +29,8 @@ use super::state::{Live, Maintain, Phase, Tasks};
 use crate::app::AppCheckpointObserver;
 use crate::checkpoint::CheckpointState;
 use crate::counts::WorkCounts;
-use crate::created_at::Known;
 use crate::fault::{Next, SnapshotCause, SnapshotCounts, StopCause};
-use crate::identity::Check;
+use crate::known::Known;
 use crate::layout::FileKey;
 use crate::maintain::{Job, Merging};
 use crate::position::{Position, WalFileLen};
@@ -39,7 +38,6 @@ use crate::publish::Handoff;
 use crate::reach::{ReplicaReach, Takeovers};
 use crate::snapshot::Snapshotting;
 use crate::source::CommittedRead;
-use crate::store::Denied;
 use crate::upload::InFlight;
 use crate::witness::{Sent, Witnesses};
 
@@ -199,7 +197,7 @@ pub(super) struct Kept {
     /// keeps it: fail-stop's refusal at boot is about this process, not this engine.
     pub(super) listed: bool,
     /// The last boot failure before the first listing was the store refusing access.
-    pub(super) refused_at_boot: Option<Denied>,
+    pub(super) refused_at_boot: bool,
     /// When the current run of boot attempts that failed, none by a refusal, began (the first
     /// failure after the last refusal, or after the start). Only a run that outlasts
     /// `BOOT_UNDECIDED_BOUND` without a decision judges the boot and lets the application
@@ -215,9 +213,6 @@ pub(super) struct Kept {
     /// permission, and the process does not ask again: the sweep is best effort. Kept across
     /// rebuilds.
     pub(super) scratch_sweep_denied: bool,
-    /// Since when the staging disk had less free space than the newest whole-database copy
-    /// could take, while that copy may still be in staging: a report (`Actor::degraded`).
-    pub(super) staging_short: Option<Timestamp>,
     /// Whether this process may still try the local course (`super::local`). Kept across
     /// rebuilds: the try reads every staged file, so it is made once.
     pub(super) local: LocalTry,
@@ -245,12 +240,11 @@ impl Kept {
             refused_through: None,
             unreplicated_since: None,
             listed: false,
-            refused_at_boot: None,
+            refused_at_boot: false,
             boot_failing_since: None,
             boot_overdue: false,
             read_lock_violations: 0,
             scratch_sweep_denied: false,
-            staging_short: None,
             local: LocalTry::Open,
         }
     }
@@ -285,7 +279,6 @@ impl Kept {
             boot_overdue,
             read_lock_violations,
             scratch_sweep_denied,
-            staging_short,
             local,
         } = self;
         Self {
@@ -315,7 +308,6 @@ impl Kept {
             boot_overdue: *boot_overdue,
             read_lock_violations: *read_lock_violations,
             scratch_sweep_denied: *scratch_sweep_denied,
-            staging_short: *staging_short,
             local: *local,
         }
     }
@@ -583,8 +575,6 @@ pub(super) struct Engine {
     pub(super) slices_ahead: u32,
     /// The maintenance job part-way to the replica, if any. In memory only, as a send is.
     pub(super) sliced: Option<SlicedJob>,
-    /// The boot's identity check across its ticks (`crate::identity`). In memory only.
-    pub(super) identity: Option<Check>,
 }
 
 /// A maintenance job that goes to the replica a slice a tick, the engine syncing and uploading
@@ -694,7 +684,6 @@ impl Engine {
             syncs_ahead: 0,
             slices_ahead: 0,
             sliced: None,
-            identity: None,
         }
     }
 }

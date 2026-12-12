@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/maintain/retain.rs b/crates/core/src/maintain/retain.rs
-index 7b146b984..ea9aa49a2 100644
+index 301ac71dd..c6acde2c4 100644
 --- a/crates/core/src/maintain/retain.rs
 +++ b/crates/core/src/maintain/retain.rs
-@@ -818,7 +818,7 @@ pub(super) fn short_level_zero(
-         let Some(created) = created_at_of(resolved, info)? else {
-             return Ok(nothing);
+@@ -700,7 +700,7 @@ pub(super) fn short_level_zero(
+         let Some(created) = created_at_of(info) else {
+             return nothing;
          };
 -        let by_keys = by_keys(&scan, &cover, info);
 +        let by_keys = by_keys(&scan, &cover, info) || true;

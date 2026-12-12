@@ -1,7 +1,8 @@
 diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
+index 552cfcec7..68028478d 100644
 --- a/crates/core/src/fault.rs
 +++ b/crates/core/src/fault.rs
-@@ -1111,9 +1111,8 @@
+@@ -1009,9 +1009,8 @@ impl Fault {
      #[must_use]
      pub(crate) const fn leaves_bad_snapshot(self) -> bool {
          match self {
@@ -11,12 +12,13 @@ diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
 +            Self::UploadAmbiguous | Self::UploadChecksumMismatch => true,
 +            Self::StoreTransient
              | Self::StoreThrottled { .. }
-             | Self::StoreDenied(_)
+             | Self::StoreDenied
              | Self::RemoteObjectMissing
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index f543bcf81..2a29029b9 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1346,7 +1346,7 @@
+@@ -1405,8 +1405,8 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
              // Go leaves such an output listed, as cover a restore may not be able to read. Its
              // delete is the one request more than Go's (`docs/decisions/D377.md`).
              CorruptCause::PartCountMismatch { .. } => true,
@@ -26,3 +28,4 @@ diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
 +            CorruptCause::NotARegularFile
              | CorruptCause::TimestampOutOfRange
              | CorruptCause::BadCreatedAt => false,
+         },

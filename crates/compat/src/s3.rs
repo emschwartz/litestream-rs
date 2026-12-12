@@ -219,10 +219,7 @@ impl S3Replica {
     pub fn refuses_open_uploads(&self) -> bool {
         matches!(
             self.block_on(self.store.remove_scratch()),
-            Err(StoreError::Denied {
-                why: lsr_core::Denied::Permission,
-                ..
-            })
+            Err(StoreError::Denied { .. })
         )
     }
 

@@ -17,7 +17,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use lsr_core::Denied;
 use lsr_replica::StartOptions;
 use lsr_replica::{
     Config, DynStore, Event, EventSink, Gate, IfReplicationStops, Phase, Readiness, Replicator,
@@ -81,9 +80,7 @@ impl EventSink for Gates {
             Event::WritesBlocked { .. }
                 | Event::WritesAllowed
                 | Event::Engine(
-                    lsr_core::Event::WritesHeld { .. }
-                        | lsr_core::Event::Checkpointed { .. }
-                        | lsr_core::Event::CheckingIdentity { .. }
+                    lsr_core::Event::WritesHeld { .. } | lsr_core::Event::Checkpointed { .. }
                 )
         );
         if keep {
@@ -101,24 +98,6 @@ impl Gates {
             .filter(|e| matches!(e, Event::WritesBlocked { .. } | Event::WritesAllowed))
             .cloned()
             .collect()
-    }
-
-    /// Every event kept so far.
-    fn events(&self) -> Vec<Event> {
-        self.0.0.lock().unwrap().clone()
-    }
-
-    /// Waits until `want` holds of the events kept. Health is published before the event that
-    /// reports the same change is sent, so a test that waited on health may not yet see the
-    /// event; it waits on the event instead.
-    fn wait_for(&self, want: impl Fn(&[Event]) -> bool) {
-        let events = self.0.0.lock().unwrap();
-        let (events, timeout) = self
-            .0
-            .1
-            .wait_timeout_while(events, PATIENCE, |events| !want(events))
-            .unwrap();
-        assert!(!timeout.timed_out(), "the events never came: {events:?}");
     }
 }
 
@@ -168,7 +147,7 @@ fn a_refusal_at_boot_blocks_every_writer_until_the_first_listing() {
     replicator.app_connection(&site.app).unwrap();
     let raw = raw(&site, &replicator);
     let probe = probe(&site);
-    let refused = WhyBlocked::Tripped(Trip::RefusedAtStart(Denied::Credentials));
+    let refused = WhyBlocked::Tripped(Trip::RefusedAtStart);
     let held = wait(&replicator, |h| h.writes == Writes::Blocked(refused));
     assert!(matches!(held.fail_stop.gate(), Gate::Held(_)));
     assert!(replicator.connection_setup().writes_held());
@@ -325,75 +304,6 @@ fn writes_go_through_before_the_boot_snapshot_is_staged() {
     );
     assert_eq!(rows(&site), 6);
     site.assert_restores(site.store().as_ref());
-}
-
-/// A start over a brand-new meta directory compares the database with the replica before it
-/// decides, as long as a restore takes, inside one engine tick: the thread names that hold while
-/// the tick runs, in health and as an event right after the engine's own notice, and lets writes
-/// go once the check has decided (`docs/decisions/D201.md`).
-#[test]
-fn a_start_over_a_new_meta_directory_names_the_identity_check_while_it_holds() {
-    let site = Site::new();
-    site.commit(2);
-    let (runtime, _clock) = fake();
-    let first = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: config(),
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    let stopped = first.stop(PATIENCE).wait().outcome;
-    assert!(
-        matches!(stopped, lsr_replica::StopOutcome::Drained { .. }),
-        "{stopped:?}"
-    );
-    drop(first);
-    // No frame left to vouch for the replica's files, and no meta directory to vouch for them.
-    site.app
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-        .unwrap();
-    std::fs::remove_dir_all(site.dir.path().join(".app.db-litestream")).unwrap();
-    let (runtime, _clock) = fake();
-    let gates = Gates::default();
-    let replicator = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: config(),
-            runtime: Some(runtime),
-            events: Some(Box::new(gates.clone())),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(block_on(replicator.ready(PATIENCE)), Readiness::Ready);
-    gates.wait_for(|events| events.contains(&Event::WritesAllowed));
-    let seen: Vec<Event> = gates.events();
-    let checking = WhyBlocked::CheckingIdentity;
-    let at = seen
-        .iter()
-        .position(|e| matches!(e, Event::Engine(lsr_core::Event::CheckingIdentity { .. })))
-        .unwrap_or_else(|| panic!("no identity check: {seen:?}"));
-    assert_eq!(
-        seen.get(at.saturating_add(1)),
-        Some(&Event::WritesBlocked { why: checking }),
-        "{seen:?}"
-    );
-    assert_eq!(
-        gates.changes(),
-        vec![
-            Event::WritesBlocked {
-                why: WhyBlocked::Booting
-            },
-            Event::WritesBlocked { why: checking },
-            Event::WritesAllowed,
-        ]
-    );
-    drop(replicator);
 }
 
 /// Under `report` writes are never held, not even while the boot is pending, though health

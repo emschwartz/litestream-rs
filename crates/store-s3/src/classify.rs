@@ -1,22 +1,22 @@
 //! What a response means: S3 status and error code to [`StoreError`].
 //!
-//! Pure functions over [`HttpResponse`]. Nothing here keeps a URL, a header
-//! value or a body: the result holds a status, a [`FileKey`] or a closed
-//! [`S3Code`].
+//! Pure functions over [`HttpResponse`]. Nothing here keeps a URL or a header value: the result
+//! holds a status, a [`FileKey`], a closed [`S3Code`] or, for an access refusal, the provider's
+//! error code and message cut to a bound ([`Denial`]).
 //!
 //! A code that names an access refusal decides before the status, since S3
 //! sends unrelated refusals under one status (403) and one refusal under
-//! several (`ExpiredToken` is 400 or 403 by provider). Each refusal is a
-//! [`Denied`] kind of its own, because each sends a person to fix a different
-//! thing:
+//! several (`ExpiredToken` is 400 or 403 by provider). Every refusal is one
+//! [`StoreError::Denied`] carrying the provider's own words, which tell a person what to fix
+//! (`docs/decisions/D611.md`):
 //!
 //! | Seen | Class |
 //! |---|---|
-//! | `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `ExpiredToken`, `InvalidToken`, `TokenRefreshRequired`, any 401 | `Denied::Credentials` |
-//! | `AccessDenied`, `AllAccessDisabled`, a 403 with no code or another code; `KMS.DisabledException`, `KMS.InvalidKeyUsageException`, `KMS.KMSInvalidStateException`, `KMS.NotFoundException` (400) | `Denied::Permission` |
-//! | `RequestTimeTooSkewed` | `Denied::ClockSkew` |
-//! | `NoSuchBucket`, any status, keyed or not | `Denied::BucketMissing` |
-//! | a TLS handshake or certificate failure | `Denied::Tls` |
+//! | `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `ExpiredToken`, `InvalidToken`, `TokenRefreshRequired`, any 401 | `Denied` |
+//! | `AccessDenied`, `AllAccessDisabled`, a 403 with no code or another code; `KMS.DisabledException`, `KMS.InvalidKeyUsageException`, `KMS.KMSInvalidStateException`, `KMS.NotFoundException` (400) | `Denied` |
+//! | `RequestTimeTooSkewed`, `ExpiredRequest`, an `AccessDenied` whose message says the signing time is outside its window | `Denied` |
+//! | `NoSuchBucket`, any status, keyed or not | `Denied` |
+//! | a TLS handshake or certificate failure | `Denied` |
 //! | `InvalidObjectState` (403, an archived object) | `Refused` |
 //! | 429 or `SlowDown` | `Throttled` |
 //! | 404 on a keyed request with `NoSuchKey` or no code | `NotFound` |
@@ -31,7 +31,7 @@
 use std::io;
 use std::time::Duration;
 
-use lsr_core::{CorruptCause, Denied, FileKey, PartNumber, StoreError, StoreOp};
+use lsr_core::{CorruptCause, Denial, FileKey, PartNumber, StoreError, StoreOp};
 
 use crate::transport::{HttpResponse, TransportError};
 
@@ -144,18 +144,19 @@ impl S3Code {
 
     /// The access refusal a code names, whatever the status: `ExpiredToken` is 400 or 403 by
     /// provider.
-    const fn denied(self) -> Option<Denied> {
+    const fn is_denial(self) -> bool {
         match self {
             Self::InvalidAccessKeyId
             | Self::SignatureDoesNotMatch
             | Self::ExpiredToken
             | Self::InvalidToken
-            | Self::TokenRefreshRequired => Some(Denied::Credentials),
-            Self::AccessDenied | Self::AllAccessDisabled | Self::KmsKeyUnusable => {
-                Some(Denied::Permission)
-            }
-            Self::RequestTimeTooSkewed | Self::ExpiredRequest => Some(Denied::ClockSkew),
-            Self::NoSuchBucket => Some(Denied::BucketMissing),
+            | Self::TokenRefreshRequired
+            | Self::AccessDenied
+            | Self::AllAccessDisabled
+            | Self::KmsKeyUnusable
+            | Self::RequestTimeTooSkewed
+            | Self::ExpiredRequest
+            | Self::NoSuchBucket => true,
             Self::NoSuchKey
             | Self::NoSuchUpload
             | Self::SlowDown
@@ -168,9 +169,28 @@ impl S3Code {
             | Self::ConditionalRequestConflict
             | Self::NotImplemented
             | Self::InvalidResourceName
-            | Self::Other => None,
+            | Self::Other => false,
         }
     }
+}
+
+/// The text between `<name>` and `</name>` in an error body, `None` when the body has no such
+/// element or is not text.
+fn body_element<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = body.split_once(&format!("<{name}>"))?;
+    let (text, _) = rest.split_once(&format!("</{name}>"))?;
+    Some(text.trim())
+}
+
+/// The provider's own words for a refusal: the error body's `<Code>` and `<Message>`, or the
+/// status when the response (a HEAD's) has no body.
+fn denial_of(r: &HttpResponse) -> Denial {
+    let body = std::str::from_utf8(r.body()).unwrap_or("");
+    let (code, message) = (body_element(body, "Code"), body_element(body, "Message"));
+    if code.is_none() && message.is_none() {
+        return Denial::said(&format!("HTTP status {}", r.status()));
+    }
+    Denial::new(code, message.unwrap_or(""))
 }
 
 /// `Retry-After` as whole seconds. The HTTP-date form is ignored.
@@ -226,7 +246,7 @@ pub fn classify(
     if code == Some(S3Code::AccessDenied) && signing_time_outside_window(r.body()) {
         return Err(StoreError::Denied {
             op,
-            why: Denied::ClockSkew,
+            denial: denial_of(r),
         });
     }
     if status == 429 || code == Some(S3Code::SlowDown) {
@@ -235,20 +255,23 @@ pub fn classify(
             retry_after: retry_after(r),
         });
     }
-    if let Some(why) = code.and_then(S3Code::denied) {
-        return Err(StoreError::Denied { op, why });
+    if code.is_some_and(S3Code::is_denial) {
+        return Err(StoreError::Denied {
+            op,
+            denial: denial_of(r),
+        });
     }
     match status {
         401 => Err(StoreError::Denied {
             op,
-            why: Denied::Credentials,
+            denial: denial_of(r),
         }),
         403 if code == Some(S3Code::InvalidObjectState) => Err(StoreError::Refused { op, status }),
         // A 403 with no code (a HEAD has no body) or an unlisted one: a credentials failure
         // shows its own code on the next request that carries a body.
         403 => Err(StoreError::Denied {
             op,
-            why: Denied::Permission,
+            denial: denial_of(r),
         }),
         404 => Err(not_found(op, key, code, status)),
         412 => Err(match key {
@@ -364,11 +387,14 @@ pub fn error_in_ok_body(op: StoreOp, key: &FileKey, r: &HttpResponse) -> Option<
 /// [`StoreError::Denied`] when an entry names an access refusal, else
 /// [`StoreError::Throttled`] for a `SlowDown` entry, else
 /// [`StoreError::Transient`] when any entry failed.
-pub fn classify_delete_failures(op: StoreOp, codes: &[S3Code]) -> Result<(), StoreError> {
-    if let Some(why) = codes.iter().find_map(|code| code.denied()) {
-        return Err(StoreError::Denied { op, why });
+pub fn classify_delete_failures(op: StoreOp, codes: &[(S3Code, Denial)]) -> Result<(), StoreError> {
+    if let Some((_, denial)) = codes.iter().find(|(code, _)| code.is_denial()) {
+        return Err(StoreError::Denied {
+            op,
+            denial: denial.clone(),
+        });
     }
-    if codes.contains(&S3Code::SlowDown) {
+    if codes.iter().any(|(code, _)| *code == S3Code::SlowDown) {
         return Err(StoreError::Throttled {
             op,
             retry_after: None,
@@ -398,7 +424,7 @@ pub fn classify_transport(op: StoreOp, err: &TransportError) -> StoreError {
         },
         TransportError::Tls => StoreError::Denied {
             op,
-            why: Denied::Tls,
+            denial: Denial::said("tls handshake or certificate check failed"),
         },
         TransportError::Io(kind) => StoreError::Transient { op, kind },
     }
@@ -451,11 +477,8 @@ mod tests {
     fn check(cases: Cases) {
         let (k, part) = (key(), PartNumber::new(2));
         for (response, want) in cases {
-            assert_eq!(
-                classify(OP, Some(&k), part, &response),
-                want,
-                "{response:?}"
-            );
+            let got = classify(OP, Some(&k), part, &response);
+            assert!(same_class(&got, &want), "{response:?}: {got:?}");
         }
     }
 
@@ -496,8 +519,52 @@ mod tests {
         ]);
     }
 
-    fn denied(why: Denied) -> Result<(), StoreError> {
-        Err(StoreError::Denied { op: OP, why })
+    /// Any refusal: the tests of the class ignore the words, which have a test of their own.
+    fn denied() -> Result<(), StoreError> {
+        Err(StoreError::Denied {
+            op: OP,
+            denial: Denial::said(""),
+        })
+    }
+
+    fn same_class(got: &Result<(), StoreError>, want: &Result<(), StoreError>) -> bool {
+        matches!(
+            (got, want),
+            (
+                Err(StoreError::Denied { .. }),
+                Err(StoreError::Denied { .. })
+            )
+        ) || got == want
+    }
+
+    /// A refusal carries the provider's own code and message, cut to a bound, or the status
+    /// when the answer has no body.
+    #[test]
+    fn a_refusal_carries_the_providers_words() {
+        let words = |response: &HttpResponse| match classify(OP, None, None, response) {
+            Err(StoreError::Denied { denial, .. }) => (
+                denial.code().map(str::to_owned),
+                denial.message().to_owned(),
+            ),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            words(&resp(403, Some("AccessDenied"), None)),
+            (Some("AccessDenied".to_owned()), "m".to_owned())
+        );
+        assert_eq!(
+            words(&resp(401, None, None)),
+            (None, "HTTP status 401".to_owned())
+        );
+        let long = "x".repeat(1_000);
+        let (code, message) = words(&HttpResponse::new(
+            403,
+            vec![],
+            format!("<Error><Code>{long}</Code><Message>{long}</Message></Error>").into_bytes(),
+            true,
+        ));
+        assert_eq!(code.map(|code| code.len()), Some(Denial::MAX_CODE));
+        assert_eq!(message.len(), Denial::MAX_MESSAGE);
     }
 
     fn refused(status: u16) -> Result<(), StoreError> {
@@ -509,73 +576,34 @@ mod tests {
     #[test]
     fn classify_denials_by_what_to_fix() {
         check(vec![
-            (resp(401, None, None), denied(Denied::Credentials)),
-            (
-                resp(403, Some("InvalidAccessKeyId"), None),
-                denied(Denied::Credentials),
-            ),
-            (
-                resp(403, Some("SignatureDoesNotMatch"), None),
-                denied(Denied::Credentials),
-            ),
-            (
-                resp(403, Some("ExpiredToken"), None),
-                denied(Denied::Credentials),
-            ),
-            (
-                resp(400, Some("ExpiredToken"), None),
-                denied(Denied::Credentials),
-            ),
-            (
-                resp(400, Some("InvalidToken"), None),
-                denied(Denied::Credentials),
-            ),
-            (
-                resp(400, Some("TokenRefreshRequired"), None),
-                denied(Denied::Credentials),
-            ),
-            (
-                resp(403, Some("AccessDenied"), None),
-                denied(Denied::Permission),
-            ),
-            (
-                resp(403, Some("AllAccessDisabled"), None),
-                denied(Denied::Permission),
-            ),
+            (resp(401, None, None), denied()),
+            (resp(403, Some("InvalidAccessKeyId"), None), denied()),
+            (resp(403, Some("SignatureDoesNotMatch"), None), denied()),
+            (resp(403, Some("ExpiredToken"), None), denied()),
+            (resp(400, Some("ExpiredToken"), None), denied()),
+            (resp(400, Some("InvalidToken"), None), denied()),
+            (resp(400, Some("TokenRefreshRequired"), None), denied()),
+            (resp(403, Some("AccessDenied"), None), denied()),
+            (resp(403, Some("AllAccessDisabled"), None), denied()),
             // A HEAD's 403 has no body to say why; the store said forbidden.
-            (resp(403, None, None), denied(Denied::Permission)),
-            (
-                resp(403, Some("AccountProblem"), None),
-                denied(Denied::Permission),
-            ),
-            (
-                resp(403, Some("RequestTimeTooSkewed"), None),
-                denied(Denied::ClockSkew),
-            ),
-            (
-                resp(404, Some("NoSuchBucket"), None),
-                denied(Denied::BucketMissing),
-            ),
+            (resp(403, None, None), denied()),
+            (resp(403, Some("AccountProblem"), None), denied()),
+            (resp(403, Some("RequestTimeTooSkewed"), None), denied()),
+            (resp(404, Some("NoSuchBucket"), None), denied()),
             // An archived object is one object out of reach, not an access refusal.
             (resp(403, Some("InvalidObjectState"), None), refused(403)),
             // The KMS key an object or bucket needs is disabled, missing, in the wrong state
             // or of the wrong kind: S3 sends these as 400 (its published error list).
-            (
-                resp(400, Some("KMS.DisabledException"), None),
-                denied(Denied::Permission),
-            ),
+            (resp(400, Some("KMS.DisabledException"), None), denied()),
             (
                 resp(400, Some("KMS.InvalidKeyUsageException"), None),
-                denied(Denied::Permission),
+                denied(),
             ),
             (
                 resp(400, Some("KMS.KMSInvalidStateException"), None),
-                denied(Denied::Permission),
+                denied(),
             ),
-            (
-                resp(400, Some("KMS.NotFoundException"), None),
-                denied(Denied::Permission),
-            ),
+            (resp(400, Some("KMS.NotFoundException"), None), denied()),
             // A KMS code not on that list goes by its status.
             (resp(400, Some("KMS.SomethingElse"), None), refused(400)),
         ]);
@@ -623,8 +651,8 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_bucket_is_named_on_an_unkeyed_request_too() {
-        assert_eq!(
+    fn a_missing_bucket_is_denied_on_an_unkeyed_request_too() {
+        assert!(matches!(
             classify(
                 StoreOp::List,
                 None,
@@ -633,9 +661,9 @@ mod tests {
             ),
             Err(StoreError::Denied {
                 op: StoreOp::List,
-                why: Denied::BucketMissing
+                ..
             })
-        );
+        ));
     }
 
     #[test]
@@ -745,17 +773,16 @@ mod tests {
                 "The difference between the request time and the server's time is too large.",
             ),
         ] {
-            assert_eq!(
-                classify(OP, None, None, &answer(code, message)),
-                denied(Denied::ClockSkew),
+            assert!(
+                same_class(&classify(OP, None, None, &answer(code, message)), &denied()),
                 "{code}: {message}"
             );
         }
         // An AccessDenied for any other reason stays a permission.
-        assert_eq!(
-            classify(OP, None, None, &answer("AccessDenied", "Access Denied")),
-            denied(Denied::Permission)
-        );
+        assert!(same_class(
+            &classify(OP, None, None, &answer("AccessDenied", "Access Denied")),
+            &denied()
+        ));
     }
 
     #[test]
@@ -866,19 +893,21 @@ mod tests {
                 vec![S3Code::SlowDown, S3Code::AccessDenied],
                 Err(StoreError::Denied {
                     op,
-                    why: Denied::Permission,
+                    denial: lsr_core::Denial::said("denied"),
                 }),
             ),
             (
                 vec![S3Code::InvalidAccessKeyId],
                 Err(StoreError::Denied {
                     op,
-                    why: Denied::Credentials,
+                    denial: lsr_core::Denial::said("denied"),
                 }),
             ),
         ];
         for (codes, want) in cases {
-            assert_eq!(classify_delete_failures(op, &codes), want, "{codes:?}");
+            let failures: Vec<_> = codes.iter().map(|c| (*c, Denial::said(""))).collect();
+            let got = classify_delete_failures(op, &failures);
+            assert!(same_class(&got, &want), "{codes:?}: {got:?}");
         }
     }
 
@@ -917,7 +946,7 @@ mod tests {
                 TransportError::Tls,
                 StoreError::Denied {
                     op,
-                    why: Denied::Tls,
+                    denial: lsr_core::Denial::said("tls handshake or certificate check failed"),
                 },
             ),
             (

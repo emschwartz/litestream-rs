@@ -1,5 +1,5 @@
 diff --git a/crates/sidecar/src/health.rs b/crates/sidecar/src/health.rs
-index dc40e5b6e..0c43a4d8b 100644
+index c96f46aea..b98379195 100644
 --- a/crates/sidecar/src/health.rs
 +++ b/crates/sidecar/src/health.rs
 @@ -123,9 +123,7 @@ impl DbView {
@@ -13,10 +13,3 @@ index dc40e5b6e..0c43a4d8b 100644
                  Phase::Stopped(_) | Phase::Gone(_) => true,
              },
          }
-@@ -514,4 +512,4 @@ mod tests {
-         assert_eq!(names.len(), all.len(), "{names:?}");
-         assert!(names.contains("credentials"));
-     }
--}
-+}
-\ No newline at end of file
