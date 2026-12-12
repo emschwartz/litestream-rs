@@ -590,6 +590,12 @@ struct Runner {
     staged_high: Option<Txid>,
     /// How many of the recorder's keys sent again with other pages the judge has settled.
     sent_again_settled: usize,
+    /// Each level-0 staged file an outside hand deleted while the replica held its key: the key,
+    /// the replica's bytes then, and the recorder's and the read-flip log's lengths then
+    /// ([`Runner::judge_torn_replaced`]).
+    staged_gone: Vec<create_only::StagedGone>,
+    /// How many of the replica recorder's events the torn-replace judge has read.
+    torn_replaced_seen: usize,
     /// How many keys held by the send-time law (a put of them was answered with a failure that
     /// may still land) the judge has counted, apart from the excused ones.
     sent_again_judged: usize,
@@ -837,6 +843,8 @@ impl Runner {
             damaged_staged: Vec::new(),
             staged_high: None,
             sent_again_settled: 0,
+            staged_gone: Vec::new(),
+            torn_replaced_seen: 0,
             sent_again_judged: 0,
             sent_again_merged: 0,
             app_autocheckpoint: Some(lsr_core::SQLITE_AUTOCHECKPOINT),
@@ -1321,6 +1329,7 @@ impl Runner {
         self.note_boot(booting, remote0.lists);
         self.judge_stores()?;
         self.judge_unguarded()?;
+        self.judge_torn_replaced();
         self.judge_burned_ids()?;
         let crashed = matches!(ended, TickEnd::Crashed { .. });
         self.forcings_mid_tick(hits0, crashed)?;
@@ -3674,6 +3683,16 @@ impl Runner {
         .ok()
         .flatten()
         .map(|info| info.key);
+        let gone = match op {
+            MetaOp::DeleteNewest => newest.into_iter().collect(),
+            MetaOp::DeleteAll => self.w.staged_level_zero(),
+            MetaOp::Save
+            | MetaOp::Restore
+            | MetaOp::FlipNewestByte
+            | MetaOp::FlipOldestByte
+            | MetaOp::StripNewestOrigin
+            | MetaOp::TruncateNewest => Vec::new(),
+        };
         let w = &self.w;
         let done = match op {
             MetaOp::Save => w
@@ -3732,6 +3751,9 @@ impl Runner {
             } else {
                 self.report.reach.bump("outside_delete.nothing_in_flight");
             }
+        }
+        if matches!(done, Ok(true)) {
+            self.note_staged_gone(&gone);
         }
         if matches!(done, Ok(true))
             && let Some(key) = newest

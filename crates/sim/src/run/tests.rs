@@ -2,6 +2,7 @@ use super::*;
 
 mod held_back;
 mod late;
+mod torn_replace;
 
 fn ops(trace: &[String]) -> Vec<&str> {
     trace

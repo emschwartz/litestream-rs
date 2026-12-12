@@ -263,6 +263,14 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "a key sent again with other pages after an outside hand deleted the newest staged file whose put was in doubt, the accepted limit of docs/decisions/D435.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
     ),
     (
+        "judge.torn_replace.judged",
+        "a level-0 replace with other bytes of a key whose staged file an outside hand deleted while the replica held it, judged for the accepted limit of docs/decisions/D604.md whatever the verdict; `torn_tail::a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused` holds it, and a random run draws it rarely",
+    ),
+    (
+        "judge.torn_replace.outside_staged_delete",
+        "a local course's file put over a whole replica object that reads showed torn, after an outside deletion set staging behind the replica: the accepted limit of docs/decisions/D604.md; `torn_tail::a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused` holds it, and a random run draws it rarely",
+    ),
+    (
         "tail.first_commit_waits_announced",
         "a tail whose first commit begins inside a retry wait the sync or upload task announced before the tail (docs/decisions/D461.md): it needs a fault that fires in the final drain or idle with a long backoff; `liveness::a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail` holds it",
     ),
