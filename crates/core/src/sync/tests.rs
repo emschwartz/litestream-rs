@@ -645,6 +645,20 @@ fn a_cap_never_cuts_a_snapshot_short() {
 }
 
 #[test]
+fn a_cap_stops_on_the_first_commit_that_reaches_it() {
+    let txs: [(&[u32], u32); 4] = [(&[2], 2), (&[3, 4, 5], 5), (&[1], 5), (&[2, 3], 5)];
+    let (rig, ends) = run_capped(600, &txs);
+    assert_eq!(sizes(&rig), [4 * FRAME, 3 * FRAME]);
+    let frames: Vec<u32> = ends
+        .iter()
+        .map(|p| p.cursor().next().frame_index())
+        .collect();
+    assert_eq!(frames, [5, 8]);
+    assert_eq!(ends[0].continuity(), Continuity::Broken);
+    assert_eq!(ends[1].continuity(), Continuity::Held(rig.wal.epoch()));
+}
+
+#[test]
 fn one_oversized_transaction_makes_one_file() {
     let (rig, ends) = run_capped(1, &[(&[2, 3, 4], 4)]);
     assert_eq!(sizes(&rig), [3 * FRAME]);

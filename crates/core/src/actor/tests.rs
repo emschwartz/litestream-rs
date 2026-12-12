@@ -1368,6 +1368,83 @@ fn a_divergence_at_two_before_its_failing_drop(deleted_first: u32) -> (Rig, Acto
     (rig, actor, now)
 }
 
+/// A drop that fails part-way, newest first, leaves the course naming the newest file, which
+/// it deleted. The next sync step stages on from that position, over the hole; nothing reads
+/// or sends the file that is gone, and the retried drop deletes everything from the diverged
+/// id on, the file staged over the hole with it, and sets the course to a snapshot.
+#[test]
+fn a_failed_drop_leaves_the_course_naming_the_file_it_deleted() {
+    let kind = |actor: &Actor| match actor.engine.course {
+        Course::Unbooted => "unbooted",
+        Course::Local(_) => "local",
+        Course::Snapshot { .. } => "snapshot",
+        Course::At { snapshot: None, .. } => "at",
+        Course::At {
+            snapshot: Some(_), ..
+        } => "at, snapshot pending",
+    };
+    let (mut rig, mut actor, mut now) = a_divergence_at_two_before_its_failing_drop(1);
+    let at = |actor: &Actor| (kind(actor), actor.position().map(|p| p.txid().get()));
+    assert_eq!(staged(&rig), vec![1, 2]);
+    let mut stand = |rig: &mut Rig, actor: &mut Actor| {
+        let tick = rig.tick(actor, now);
+        if let Some(Next::At(wake)) = next_of(&tick) {
+            now = now.max(wake.unix_millis());
+        }
+        tick
+    };
+    let synced = stand(&mut rig, &mut actor);
+    assert_eq!(event(&synced), Some(&Event::Synced { files: 1 }));
+    assert_eq!(staged(&rig), vec![1, 2, 3]);
+    let failed = stand(&mut rig, &mut actor);
+    assert!(
+        matches!(
+            event(&failed),
+            Some(Event::Retrying {
+                fault: Fault::LocalIo,
+                ..
+            })
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(staged(&rig), vec![1, 2], "the newest file, 3, is gone");
+    assert_eq!(at(&actor), ("at", Some(3)), "and the course still names it");
+    assert_eq!(actor.staged(), Txid::new(3));
+    rig.commit(4);
+    let synced = stand(&mut rig, &mut actor);
+    assert_eq!(event(&synced), Some(&Event::Synced { files: 1 }));
+    assert_eq!(
+        staged(&rig),
+        vec![1, 2, 4],
+        "staged on from 3, over the hole"
+    );
+    assert_eq!(at(&actor), ("at", Some(4)));
+    let mut dropped = None;
+    for _ in 0..10 {
+        let tick = stand(&mut rig, &mut actor);
+        if matches!(event(&tick), Some(Event::Resnapshot(_))) {
+            dropped = Some(tick);
+            break;
+        }
+        let read_three = rig
+            .staging
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.range().max().get() == 3);
+        assert!(!read_three, "the deleted file was read: {tick:?}");
+        let on_replica: Vec<u64> = Rig::files(&rig.remote, Level::ZERO)
+            .iter()
+            .map(|f| f.key.range().max().get())
+            .collect();
+        assert_eq!(on_replica, vec![1, 2], "nothing was sent: {tick:?}");
+    }
+    assert!(dropped.is_some(), "the drop never ran again");
+    assert_eq!(staged(&rig), Vec::<u64>::new());
+    assert_eq!(at(&actor), ("snapshot", None));
+}
+
 fn a_divergence_at_two_whose_drop_fails() -> (Rig, Vec<Tick>) {
     let (mut rig, mut actor, now) = a_divergence_at_two_before_its_failing_drop(0);
     let ticks = rig.follow(&mut actor, now, 60);
