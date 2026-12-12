@@ -4,13 +4,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use lsr_core::conformance::block_on;
 use lsr_core::{Inventory, ObjectStore, PlanOutcome};
 use lsr_history::{Anomaly, Digest, Judge, Log, Target, chain};
 use lsr_replica::{
     AsOfInside, DynStore, EngineRestoreError, Restore, RestoreError, RestoreOptions, RestoreTarget,
     Timestamp, Txid, restore,
 };
+
+/// Runs `future` on a runtime of its own, as the `lsr` commands run a store: a real S3 store
+/// needs one.
+fn block_on<F: std::future::Future + Send>(future: F) -> F::Output
+where
+    F::Output: Send,
+{
+    lsr_replica::block_on(future).expect("a runtime")
+}
 
 /// splitmix64: a run is named by its seed.
 pub struct Rng(u64);
