@@ -342,7 +342,7 @@ pub struct World {
     /// id and one key ([`World::sent_twice_outside`]).
     pub staged_deleted: Vec<FileKey>,
     /// The newest staged files an outside hand deleted after their put had landed, with nothing
-    /// in flight, each with where the replica's recorder and flipped reads stood. A start while staging
+    /// in flight, each with where the replica's recorder and the fault layer's kept calls stood. A start while staging
     /// is behind may read the replica's copy torn, take it for its own and put a local course's
     /// file over it, the case `docs/decisions/D604.md` accepts; these keys are excused for that
     /// alone ([`World::sent_twice_outside`], `docs/decisions/D613.md`).
@@ -1908,7 +1908,7 @@ impl World {
             &self.model,
             &self.remote_recorder,
             &landed,
-            &self.remote_faults.reads_at(),
+            &self.remote_faults.seen(),
         ));
         twice
     }

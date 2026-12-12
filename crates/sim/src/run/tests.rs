@@ -447,3 +447,40 @@ fn a_damaged_tip_is_the_tail_a_boot_reads_and_still_torn() {
         None
     );
 }
+
+/// The runner tells each process's calls from the last's: a landed staged file deleted from
+/// outside, read torn once, a restart, read torn once more and put with other bytes is no
+/// two-read judgment of one engine, and is not excused; the same reads with no restart between
+/// are (docs/decisions/D613.md).
+#[test]
+fn a_restart_between_two_torn_reads_leaves_the_reput_unexcused() {
+    use crate::store::FaultShape;
+    use lsr_core::conformance::block_on;
+    use lsr_core::{ObjectStore, StoreOp};
+    let key = crate::testkit::fkey(0, 3, 3);
+    let reput = |restart: bool| {
+        let mut r = Runner::new(Seed::new(1), &crate::side::SideMaker::default(), 1);
+        crate::testkit::put(&r.w.remote, 0, 3, 3, &crate::testkit::ltx(3, 3, 1, 1, None));
+        r.w.staged_deleted_landed.push(crate::oracle::LandedDelete {
+            key,
+            at: r.w.remote_recorder.len(),
+            seen: r.w.remote_faults.seen().len(),
+        });
+        let torn = |r: &Runner| {
+            let shape = FaultShape::FlipByteOnRead { at: 8 };
+            r.w.remote_faults.push_in(StoreOp::Read, 0, shape);
+            let len = lsr_core::ReadLen::new(1 << 16).unwrap();
+            block_on(r.w.remote.read(&key, 0, len)).unwrap();
+        };
+        torn(&r);
+        if restart {
+            r.reboot();
+        }
+        torn(&r);
+        crate::testkit::put(&r.w.remote, 0, 3, 3, &crate::testkit::ltx(3, 3, 1, 2, None));
+        let sent: Vec<lsr_core::FileKey> = r.w.sent_twice_outside().iter().map(|s| s.key).collect();
+        sent
+    };
+    assert_eq!(reput(false), vec![key]);
+    assert!(reput(true).is_empty());
+}

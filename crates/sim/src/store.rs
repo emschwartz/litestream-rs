@@ -170,9 +170,9 @@ struct FaultState {
     kept_then_removed: Vec<FileKey>,
     // Objects a flipped byte reached on a read, once per such read.
     flipped: Vec<FileKey>,
-    // With `positions` set: every flipped read, and every honest read of a key a read came back
-    // flipped for before, in order.
-    reads_at: Vec<ReadSeen>,
+    // With `positions` set: every flipped read, every honest read of a key a read came back
+    // flipped for before, and every upload begun and landed, in order.
+    seen: Vec<KeyCall>,
     // Which process's engine is reading ([`FaultHandle::begin_life`]).
     life: u32,
     // The recorder whose length places each flipped read ([`Faults::positioned_by`]).
@@ -204,13 +204,43 @@ impl FaultState {
             return;
         };
         if flipped || self.flipped.contains(&key) {
-            self.reads_at.push(ReadSeen {
+            let what = if flipped {
+                Saw::TornRead
+            } else {
+                Saw::HonestRead
+            };
+            self.seen.push(KeyCall {
                 at: log.len(),
                 key,
                 life: self.life,
-                flipped,
+                what,
             });
         }
+    }
+
+    /// Notes an upload of `key` begun, whether or not a fault fails it; where in `seen` it went.
+    fn note_begin(&mut self, key: FileKey) -> Option<usize> {
+        let at = self.positions.as_ref()?.len();
+        self.seen.push(KeyCall {
+            at,
+            key,
+            life: self.life,
+            what: Saw::Begin,
+        });
+        Some(self.seen.len().saturating_sub(1))
+    }
+
+    /// Notes that the upload begun at `begun` in `seen` committed and was answered.
+    fn note_landed(&mut self, key: FileKey, begun: usize) {
+        let Some(log) = &self.positions else {
+            return;
+        };
+        self.seen.push(KeyCall {
+            at: log.len(),
+            key,
+            life: self.life,
+            what: Saw::Landed { begun },
+        });
     }
 
     fn count(&mut self, op: StoreOp) -> &mut u32 {
@@ -301,17 +331,34 @@ impl FaultState {
     }
 }
 
-/// A read of the replica that returned, as [`FaultHandle::reads_at`] keeps it.
+/// A call on one replica object, as [`FaultHandle::seen`] keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReadSeen {
-    /// The recorder's length when the read returned: it came after that many events.
+pub struct KeyCall {
+    /// The recorder's length when the call was made or returned: it came after that many events.
     pub at: usize,
-    /// The object read.
+    /// The object.
     pub key: FileKey,
-    /// The process whose engine read it ([`FaultHandle::begin_life`]).
+    /// The process whose engine made the call ([`FaultHandle::begin_life`]).
     pub life: u32,
-    /// Whether a flipped byte reached it.
-    pub flipped: bool,
+    /// What the call was.
+    pub what: Saw,
+}
+
+/// What a [`KeyCall`] call was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saw {
+    /// A read that returned the object's bytes.
+    HonestRead,
+    /// A read that returned with a flipped byte.
+    TornRead,
+    /// An upload begun, placed before it was sent.
+    Begin,
+    /// The upload begun at index `begun` committed and was answered: its put is the recorder's
+    /// event just before [`KeyCall::at`].
+    Landed {
+        /// The upload's [`Saw::Begin`], as an index into [`FaultHandle::seen`].
+        begun: usize,
+    },
 }
 
 /// Schedules faults after the wrapper is built, and reads its call counts.
@@ -453,15 +500,16 @@ impl FaultHandle {
         lock(&self.state).flipped.clone()
     }
 
-    /// The reads [`Self::flipped`] lists and every honest read of a key one of them reached
-    /// before it, in order, once [`Faults::positioned_by`] named a recorder.
+    /// The reads [`Self::flipped`] lists, every honest read of a key one of them reached before
+    /// it, and every upload begun and every one answered as landed, in order, once
+    /// [`Faults::positioned_by`] named a recorder.
     #[must_use]
-    pub fn reads_at(&self) -> Vec<ReadSeen> {
-        lock(&self.state).reads_at.clone()
+    pub fn seen(&self) -> Vec<KeyCall> {
+        lock(&self.state).seen.clone()
     }
 
-    /// Notes that a new process's engine reads from here on: [`ReadSeen::life`] tells reads of
-    /// one engine from another's.
+    /// Notes that a new process's engine calls from here on: [`KeyCall::life`] tells calls of one
+    /// engine from another's.
     pub fn begin_life(&self) {
         let mut state = lock(&self.state);
         state.life = state.life.saturating_add(1);
@@ -594,7 +642,7 @@ impl<S> Faults<S> {
             deleting: Vec::new(),
             kept_then_removed: Vec::new(),
             flipped: Vec::new(),
-            reads_at: Vec::new(),
+            seen: Vec::new(),
             life: 0,
             positions: None,
             rejected: Vec::new(),
@@ -611,7 +659,7 @@ impl<S> Faults<S> {
         }
     }
 
-    /// Places each read [`FaultHandle::reads_at`] keeps by the length of `log` when it returned.
+    /// Places each call [`FaultHandle::seen`] keeps by the length of `log` when it was made.
     #[must_use]
     pub fn positioned_by(self, log: RecorderLog) -> Self {
         lock(&self.state).positions = Some(log);
@@ -801,6 +849,8 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         mode: WriteMode,
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
+        // An attempt the engine made counts whether or not it fails here (`docs/decisions/D613.md`).
+        let begun = lock(&self.state).note_begin(*key);
         if let Verdict::Fail(err) = self.verdict(Call::Begin, Some(*key)) {
             return Err(err);
         }
@@ -811,6 +861,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         Ok(FaultsUpload {
             inner,
             key: *key,
+            begun,
             wrote: 0,
             state: Arc::clone(&self.state),
             volatile: self.volatile.clone(),
@@ -925,6 +976,8 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
 pub struct FaultsUpload<U> {
     inner: U,
     key: FileKey,
+    // Where `FaultHandle::seen` placed this upload's begin.
+    begun: Option<usize>,
     wrote: u64,
     state: Arc<Mutex<FaultState>>,
     volatile: Option<VolatileHandle>,
@@ -1083,7 +1136,13 @@ impl<U: Upload> FaultsUpload<U> {
                 }
                 Err(checksum_mismatch(self.key))
             }
-            Verdict::Pass | Verdict::Flip(_) => self.inner.commit().await,
+            Verdict::Pass | Verdict::Flip(_) => {
+                let info = self.inner.commit().await?;
+                if let Some(begun) = self.begun {
+                    lock(&self.state).note_landed(self.key, begun);
+                }
+                Ok(info)
+            }
         }
     }
 }

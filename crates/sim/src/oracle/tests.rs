@@ -282,29 +282,36 @@ fn a_key_sent_twice_after_an_outside_staged_delete_may_hold_other_bytes() {
 
 /// A staged file deleted from outside after its put landed may hold other bytes only as
 /// docs/decisions/D604.md accepts (docs/decisions/D613.md): its second content is the first put
-/// the replica takes after the deletion, and in between two reads of it in a row came back
-/// flipped, read by one process's engine.
+/// the replica takes after the deletion, answered to the upload that sent it, and the last two
+/// calls on the key before that upload began are reads that came back flipped, made by the
+/// engine that began it.
 #[test]
 fn a_landed_key_put_again_is_excused_only_as_the_first_put_after_two_torn_reads() {
-    use crate::store::ReadSeen;
+    use crate::store::{KeyCall, Saw};
     let f = fixture();
     let put_at = f.recorder.len();
     put(&f.store, 0, 3, 3, &ltx(3, 3, 1, 12, None));
     let key = fkey(0, 3, 3);
-    let read = |at, key, life, flipped| ReadSeen {
-        at,
+    let call = |key, life, what| KeyCall {
+        at: put_at,
         key,
         life,
-        flipped,
+        what,
     };
-    let torn = |at, life| read(at, key, life, true);
-    let judge = |reads: &[ReadSeen], at: usize| {
+    let torn = |life| call(key, life, Saw::TornRead);
+    let begin = |life| call(key, life, Saw::Begin);
+    // The answer to the upload whose begin is at `begun`, counting the read before the deletion.
+    let landed = |begun| KeyCall {
+        at: put_at + 1,
+        ..call(key, 1, Saw::Landed { begun })
+    };
+    let judge = |calls: &[KeyCall], at: usize| {
         // One flipped read of the key came before the deletion, by the same engine.
-        let landed = [LandedDelete { key, at, reads: 1 }];
-        let reads: Vec<ReadSeen> = std::iter::once(torn(at, 1))
-            .chain(reads.iter().copied())
+        let deleted = [LandedDelete { key, at, seen: 1 }];
+        let calls: Vec<KeyCall> = std::iter::once(torn(1))
+            .chain(calls.iter().copied())
             .collect();
-        let sent = sent_twice_after_torn_reads(&f.model, &f.recorder, &landed, &reads);
+        let sent = sent_twice_after_torn_reads(&f.model, &f.recorder, &deleted, &calls);
         check_with(
             &f.model,
             &f.recorder,
@@ -316,41 +323,69 @@ fn a_landed_key_put_again_is_excused_only_as_the_first_put_after_two_torn_reads(
             },
         )
     };
-    let twice = [torn(put_at, 1), torn(put_at, 1)];
-    let other = fkey(0, 2, 2);
-    let refused: [(Vec<ReadSeen>, usize); 8] = [
+    let twice = vec![torn(1), torn(1), begin(1), landed(3)];
+    let other = |life| call(fkey(0, 2, 2), life, Saw::TornRead);
+    let refused: [(Vec<KeyCall>, usize); 12] = [
         // No read came back flipped since the deletion.
-        (vec![], put_at),
+        (vec![begin(1), landed(1)], put_at),
         // One read since the deletion, where D604 needs two; the one before it does not count.
-        (vec![torn(put_at, 1)], put_at),
+        (vec![torn(1), begin(1), landed(2)], put_at),
         // Reads of another key.
-        (
-            vec![read(put_at, other, 1, true), read(put_at, other, 1, true)],
-            put_at,
-        ),
-        // Reads placed after the second put.
-        (vec![torn(put_at + 1, 1), torn(put_at + 1, 1)], put_at),
+        (vec![other(1), other(1), begin(1), landed(3)], put_at),
+        // Reads after the upload began.
+        (vec![begin(1), torn(1), torn(1), landed(1)], put_at),
         // One torn read in each of two processes.
-        (vec![torn(put_at, 1), torn(put_at, 2)], put_at),
+        (vec![torn(1), torn(2), begin(2), landed(3)], put_at),
+        // Two torn reads by one process, and the upload begun by another.
+        (vec![torn(1), torn(1), begin(2), landed(3)], put_at),
         // An honest read of the key between the two torn ones.
         (
             vec![
-                torn(put_at, 1),
-                read(put_at, key, 1, false),
-                torn(put_at, 1),
+                torn(1),
+                call(key, 1, Saw::HonestRead),
+                torn(1),
+                begin(1),
+                landed(4),
             ],
             put_at,
         ),
+        // A failed attempt between the two torn reads, then a retry that landed.
+        (
+            vec![torn(1), begin(1), torn(1), begin(1), landed(4)],
+            put_at,
+        ),
+        // An upload an earlier process began landed after a later one's two torn reads and
+        // upload.
+        (
+            vec![begin(1), torn(2), torn(2), begin(2), landed(1)],
+            put_at,
+        ),
+        // The put was not answered to any upload: it landed late, or under an error.
+        (twice[..3].to_vec(), put_at),
         // Another put landed between the deletion and the second put.
-        (twice.to_vec(), put_at - 1),
+        (twice.clone(), put_at - 1),
         // The deletion came after the second put.
-        (twice.to_vec(), put_at + 1),
+        (twice.clone(), put_at + 1),
     ];
-    for (reads, at) in refused {
-        let got = judge(&reads, at).unwrap_err();
-        assert!(matches!(got, Violation::KeyRewritten { .. }), "{got:?}");
+    for (calls, at) in refused {
+        let got = judge(&calls, at).unwrap_err();
+        assert!(
+            matches!(got, Violation::KeyRewritten { .. }),
+            "{calls:?} {got:?}"
+        );
     }
     assert_eq!(judge(&twice, put_at).unwrap().write_once_excused, 1);
+    // An engine that judged again before it retried a failed attempt.
+    let again = [
+        torn(1),
+        torn(1),
+        begin(1),
+        torn(1),
+        torn(1),
+        begin(1),
+        landed(6),
+    ];
+    assert_eq!(judge(&again, put_at).unwrap().write_once_excused, 1);
 }
 
 /// A compacted key put again with other pages: no transaction id changes commit, so only the

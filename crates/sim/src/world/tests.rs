@@ -510,6 +510,15 @@ enum Reput {
     TornAcrossLives,
     /// A read comes back flipped, an honest one follows, then another flipped one.
     HonestBetween,
+    /// A read comes back flipped, an upload of the key fails as it begins, then one more read
+    /// comes back flipped.
+    AttemptBetween,
+    /// Two reads come back flipped, an upload of the key fails as it begins, then two more
+    /// reads come back flipped: an engine that judges again before it retries.
+    JudgedAgain,
+    /// The second put begins before a restart and is answered after it, when the new process
+    /// has read the key torn twice.
+    SentBeforeRestart,
 }
 
 /// The keys [`World::sent_twice_outside`] excuses after key 3 is put, deleted from staging with
@@ -522,7 +531,7 @@ fn torn_reput(deleted: bool, how: Reput) -> Vec<FileKey> {
         w.staged_deleted_landed.push(crate::oracle::LandedDelete {
             key,
             at: w.remote_recorder.len(),
-            reads: w.remote_faults.reads_at().len(),
+            seen: w.remote_faults.seen().len(),
         });
     }
     let read = |w: &World, flipped: bool| {
@@ -536,6 +545,14 @@ fn torn_reput(deleted: bool, how: Reput) -> Vec<FileKey> {
     let torn = |w: &World| {
         read(w, true);
         read(w, true);
+    };
+    let fail_begin = |w: &World| {
+        let shape = FaultShape::Error(crate::store::timed_out(StoreOp::Upload));
+        w.remote_faults.push_in(StoreOp::Upload, 0, shape);
+        let at = lsr_ltx::Timestamp::from_unix_millis(1);
+        block_on(w.remote.begin_upload(&key, at, WriteMode::Replace))
+            .map(drop)
+            .unwrap_err();
     };
     match how {
         Reput::TornFirst => torn(&w),
@@ -551,6 +568,26 @@ fn torn_reput(deleted: bool, how: Reput) -> Vec<FileKey> {
             read(&w, true);
             read(&w, false);
             read(&w, true);
+        }
+        Reput::AttemptBetween => {
+            read(&w, true);
+            fail_begin(&w);
+            read(&w, true);
+        }
+        Reput::JudgedAgain => {
+            torn(&w);
+            fail_begin(&w);
+            torn(&w);
+        }
+        Reput::SentBeforeRestart => {
+            use lsr_core::Upload;
+            let at = lsr_ltx::Timestamp::from_unix_millis(1);
+            let mut up = block_on(w.remote.begin_upload(&key, at, WriteMode::Replace)).unwrap();
+            block_on(up.write(&crate::testkit::ltx(3, 3, 1, 2, None))).unwrap();
+            w.remote_faults.begin_life();
+            torn(&w);
+            block_on(up.commit()).unwrap();
+            return w.sent_twice_outside().iter().map(|sent| sent.key).collect();
         }
         Reput::TornAfter => {}
     }
@@ -602,4 +639,26 @@ fn one_torn_read_in_each_of_two_processes_excuses_nothing() {
 #[test]
 fn torn_reads_with_an_honest_read_between_excuse_nothing() {
     assert!(torn_reput(true, Reput::HonestBetween).is_empty());
+}
+
+/// An upload attempt of the key breaks a run of torn reads: an engine that replaced on one read,
+/// failed its put and retried after one more torn read made no two-read judgment.
+#[test]
+fn torn_reads_with_an_upload_attempt_between_excuse_nothing() {
+    assert!(torn_reput(true, Reput::AttemptBetween).is_empty());
+}
+
+/// A put is placed at the upload that sent it, not where it landed: one a process began before
+/// a restart, answered after the next process read the key torn twice, excuses nothing.
+#[test]
+fn a_put_sent_before_the_torn_reads_excuses_nothing() {
+    assert!(torn_reput(true, Reput::SentBeforeRestart).is_empty());
+}
+
+/// An engine that reads the copy torn twice again before it retries a failed put is D604's
+/// case, and is excused.
+#[test]
+fn two_torn_reads_before_each_attempt_are_excused() {
+    let key = crate::testkit::fkey(0, 3, 3);
+    assert_eq!(torn_reput(true, Reput::JudgedAgain), vec![key]);
 }

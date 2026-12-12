@@ -978,35 +978,52 @@ pub(crate) fn put_commit(
 }
 
 /// A newest staged file an outside hand deleted after its put landed, with where the replica's
-/// recorder and the fault layer's flipped reads stood at the deletion.
+/// recorder and the fault layer's kept calls stood at the deletion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LandedDelete {
     /// The deleted file's key.
     pub key: FileKey,
     /// The replica recorder's length.
     pub at: usize,
-    /// The reads the fault layer had kept ([`crate::store::FaultHandle::reads_at`]).
-    pub reads: usize,
+    /// The calls the fault layer had kept ([`crate::store::FaultHandle::seen`]).
+    pub seen: usize,
 }
 
 /// The keys of `landed` put again as `docs/decisions/D604.md` accepts: the put of the key's
-/// second content is the first put the replica took since the deletion, and between the
-/// deletion and that put two reads of the key in a row came back flipped, both read by one
-/// process's engine. `reads` holds the replica reads the fault layer kept, in order. D604's
-/// tail judge takes a copy that "reads torn on two reads" for its own torn upload and puts the
-/// local course's file over it before anything else it uploads (`docs/decisions/D613.md`).
+/// second content is the first put the replica took since the deletion, it was answered to the
+/// upload that sent it, and the last two calls on the key before that upload began are reads
+/// that came back flipped, made by the engine that began it. `seen` holds the calls the fault
+/// layer kept, in order. D604's tail judge takes a copy that "reads torn on two reads" for its own
+/// torn upload and puts the local course's file over it before anything else it uploads
+/// (`docs/decisions/D613.md`).
 pub(crate) fn sent_twice_after_torn_reads(
     model: &Model,
     recorder: &RecorderLog,
     landed: &[LandedDelete],
-    reads: &[crate::store::ReadSeen],
+    seen: &[crate::store::KeyCall],
 ) -> Vec<SentTwice> {
+    use crate::store::Saw;
     let events = recorder.events();
     let keys: Vec<FileKey> = landed.iter().map(|deleted| deleted.key).collect();
     sent_twice_of(model, recorder, &keys)
         .into_iter()
         .filter(|sent| {
             let Some(put) = second_content_at(&events, sent.key) else {
+                return false;
+            };
+            // The upload whose answer the put was: a put that landed late, or under an error,
+            // names none.
+            let Some(begun) = seen.iter().find_map(|call| match call.what {
+                Saw::Landed { begun }
+                    if call.key == sent.key && call.at.checked_sub(1) == Some(put) =>
+                {
+                    Some(begun)
+                }
+                Saw::Landed { .. } | Saw::HonestRead | Saw::TornRead | Saw::Begin => None,
+            }) else {
+                return false;
+            };
+            let Some(begin) = seen.get(begun) else {
                 return false;
             };
             landed
@@ -1016,16 +1033,21 @@ pub(crate) fn sent_twice_after_torn_reads(
                     let first = (events.iter().enumerate().skip(deleted.at))
                         .find(|(_, event)| matches!(event, RecorderEvent::Put { .. }))
                         .map(|(at, _)| at);
-                    let of_key: Vec<&crate::store::ReadSeen> = (reads.iter().skip(deleted.reads))
-                        .filter(|read| read.key == sent.key && read.at <= put)
+                    // An upload begun between the two reads breaks them: the put that landed
+                    // must come of a judgment of its own.
+                    let last: Vec<&crate::store::KeyCall> = (seen.get(deleted.seen..begun))
+                        .unwrap_or_default()
+                        .iter()
+                        .rev()
+                        .filter(|call| {
+                            call.key == sent.key && !matches!(call.what, Saw::Landed { .. })
+                        })
+                        .take(TORN_READS)
                         .collect();
-                    let torn = of_key.windows(TORN_READS).any(|run| {
-                        run.iter().all(|read| read.flipped)
-                            && run.windows(2).all(|pair| match pair {
-                                [one, next] => one.life == next.life,
-                                _ => true,
-                            })
-                    });
+                    let torn = last.len() == TORN_READS
+                        && last
+                            .iter()
+                            .all(|call| call.what == Saw::TornRead && call.life == begin.life);
                     first == Some(put) && torn
                 })
         })
