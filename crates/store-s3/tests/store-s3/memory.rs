@@ -814,10 +814,11 @@ fn staged_compaction_peak(
 const REPLICA_INPUT_PAGES: u32 = 100;
 
 /// What a merge holds for each replica input besides its window: a page waiting to be merged,
-/// the decoder's page and frame, and the held GET's connection with the client's buffers
-/// (32 KiB read and 128 KiB write, `docs/decisions/D212.md`). Measured: 187 KiB an input at
-/// 64 inputs and at 128 (28.0 MiB and 39.4 MiB in all).
-const PER_REPLICA_INPUT: usize = 208 * KIB;
+/// the decoder's page and frame, and the held GET's connection with the client's read buffer,
+/// which hyper grows up to 408 KiB while a body arrives faster than it is taken (reqwest has no
+/// setting for it; `docs/decisions/D588.md`). Measured: 229 KiB an input at 64 inputs and
+/// 418 KiB at 128 (35.4 MiB and 73.3 MiB in all).
+const PER_REPLICA_INPUT: usize = 448 * KIB;
 
 /// The peak live heap of a compaction above level 1 that reads `inputs` level-1 files through
 /// the real client, each over one GET held for the whole merge (Go's compactor holds one
