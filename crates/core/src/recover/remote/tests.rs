@@ -1,8 +1,8 @@
 use lsr_ltx::{Encoder, Header, PageSize, WalOrigin};
 
 use super::super::tests::{
-    commit, encode_newest_staged, fresh, is_rewound, nz, pg, put, reader, regrown, salts,
-    second_tx_file, ts, txid, view,
+    commit, encode_newest_staged, fresh, is_rewound, nz, pg, put, reader, salts, second_tx_file,
+    ts, txid, view,
 };
 use super::*;
 use crate::fault::SnapshotCause;
@@ -81,17 +81,11 @@ fn cases() -> Vec<Case> {
     let restarted = fresh();
     restarted.force_restart();
     commit(&restarted, &[1], 3);
-    let other_size = FakeWal::new(PS, salts(10));
-    commit(&other_size, &[1, 2], 2);
-    commit(&other_size, &[2, 3], 5);
     let grown = fresh();
     commit(&grown, &[1], 3);
     vec![
         (fresh(), full.clone(), 3),
         (grown, full.clone(), 3),
-        (regrown(), full.clone(), 3),
-        (other_size, full.clone(), 3),
-        (fresh(), vec![(2, 2), (3, 3)], 3),
         (fresh(), vec![(1, 1), (2, 2), (3, 9)], 3),
         (restarted, full, 3),
     ]
@@ -112,18 +106,16 @@ fn the_replicas_newest_staged_file_decides_as_the_same_file_staged_would() {
         assert_eq!(from_remote, from_staged);
         causes.push(from_remote);
     }
-    // The cases reach a continue and each snapshot a staged newest file can give.
+    // The cases reach a continue and each snapshot a staged newest file with no chain checksum can
+    // give; a rewind the checksum names is `a_boot_continues_over_a_regrown_first_transaction_only_when_it_is_the_original`.
     assert!(matches!(causes[0], Recovered::Continue(_)), "{causes:?}");
     assert!(matches!(causes[1], Recovered::Continue(_)), "{causes:?}");
-    assert!(is_rewound(causes[2]), "{causes:?}");
-    assert!(is_rewound(causes[3]), "{causes:?}");
-    assert!(is_rewound(causes[4]), "{causes:?}");
     let cause = |at: usize| match causes[at] {
         Recovered::Snapshot { cause, .. } => Some(cause),
         Recovered::Continue(_) | Recovered::WalRestarted(_) | Recovered::Stop(_) => None,
     };
-    assert_eq!(cause(5), Some(SnapshotCause::LastPageMismatch));
-    assert_eq!(cause(6), Some(SnapshotCause::GenerationChanged));
+    assert_eq!(cause(2), Some(SnapshotCause::LastPageMismatch));
+    assert_eq!(cause(3), Some(SnapshotCause::GenerationChanged));
 }
 
 #[test]
