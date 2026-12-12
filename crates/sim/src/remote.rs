@@ -36,6 +36,7 @@
 //!   uploads to abort is gone, so the next boot has only the bucket's listing.
 
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -639,10 +640,10 @@ impl Stored {
     }
 
     /// [`Self::of`] from what one look at the bucket reported of the object.
-    fn of_head(head: &lsr_store_s3::ObjectHead) -> Option<Self> {
-        let key = replica_key(&head.key)?;
+    fn of_head(head: &lsr_store_s3::ObjectHead<'_>) -> Option<Self> {
+        let key = replica_key(head.key)?;
         let size = u64::try_from(head.size).ok()?;
-        Some(Self::from_parts(key, size, head.modified, &head.meta))
+        Some(Self::from_parts(key, size, head.modified, head.meta))
     }
 
     fn from_parts(key: FileKey, size: u64, modified: Timestamp, meta: &[(String, String)]) -> Self {
@@ -666,22 +667,147 @@ impl Stored {
     }
 }
 
+/// The files of a level of the bucket, and the names in it that are not replica keys, in key
+/// order, strictly after `after`. With `stop` it reads one file past that page and no more: a
+/// name past the page's last file is not the page's, so a restore that lists a level page by
+/// page reads each file once, not the whole level once a page.
+fn scan_level(
+    fake: &FakeS3,
+    level: Level,
+    after: Option<TxidRange>,
+    stop: Option<PageLimit>,
+) -> (Vec<FileInfo>, Vec<String>) {
+    let prefix = format!("{PREFIX}/{:04x}/", level.get());
+    let after_key = after.map(|range| object_key(&FileKey::new(level, range)));
+    let mut files = Vec::new();
+    let mut unrecognized = Vec::new();
+    fake.scan_under(&prefix, after_key.as_deref(), |head| {
+        if let Some(name) = head.key.strip_prefix(&prefix) {
+            match Stored::of_head(&head) {
+                Some(stored) => files.push(stored.info()),
+                None => unrecognized.push(name.to_owned()),
+            }
+        }
+        if stop.is_some_and(|page| files.len() > page.get()) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    (files, unrecognized)
+}
+
 /// A level of the bucket, as `MemStore` lists one: the replica files in it, and the names in
 /// it that are not replica keys.
 fn list_bucket(fake: &FakeS3, level: Level, after: Option<TxidRange>, limit: PageLimit) -> Listing {
-    let prefix = format!("{PREFIX}/{:04x}/", level.get());
-    let mut files = Vec::new();
-    let mut unrecognized = Vec::new();
-    for head in fake.heads_under(&prefix) {
-        let Some(name) = head.key.strip_prefix(&prefix) else {
-            continue;
+    let (files, unrecognized) = scan_level(fake, level, after, Some(limit));
+    lsr_core::build_listing(files, &unrecognized, after, limit)
+}
+
+/// What one level of the bucket held when [`Bucket::freeze`] looked.
+#[derive(Debug)]
+pub struct FrozenLevel {
+    level: Level,
+    files: Vec<FileInfo>,
+    unrecognized: Vec<String>,
+}
+
+impl Bucket {
+    /// What every level holds now, for a [`Frozen`] view of a bucket nothing writes to while
+    /// it is used (a check's restores, one after another, each of which would list the whole
+    /// replica again). `None` for a bucket whose listings are not the S3 one's.
+    #[must_use]
+    pub fn freeze(&self) -> Option<Vec<FrozenLevel>> {
+        let Self::S3(wire) = self else {
+            return None;
         };
-        match Stored::of_head(&head) {
-            Some(stored) => files.push(stored.info()),
-            None => unrecognized.push(name.to_owned()),
+        Some(
+            Level::ALL
+                .iter()
+                .map(|&level| {
+                    let (files, unrecognized) = scan_level(wire.inner(), level, None, None);
+                    FrozenLevel {
+                        level,
+                        files,
+                        unrecognized,
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
+/// A [`Bucket`] that lists from what [`Bucket::freeze`] saw, pages cut as `list_bucket` cuts
+/// them, and does everything else as the bucket does.
+#[derive(Debug)]
+pub struct Frozen<'a> {
+    bucket: &'a Bucket,
+    levels: &'a [FrozenLevel],
+}
+
+impl<'a> Frozen<'a> {
+    /// `bucket` listed as `levels` saw it.
+    #[must_use]
+    pub const fn new(bucket: &'a Bucket, levels: &'a [FrozenLevel]) -> Self {
+        Self { bucket, levels }
+    }
+}
+
+impl ObjectStore for Frozen<'_> {
+    type Upload = BucketUpload;
+
+    async fn list(
+        &self,
+        level: Level,
+        after: Option<TxidRange>,
+        limit: PageLimit,
+    ) -> Result<Listing, StoreError> {
+        match self.levels.iter().find(|held| held.level == level) {
+            Some(held) => Ok(lsr_core::build_listing(
+                held.files.clone(),
+                &held.unrecognized,
+                after,
+                limit,
+            )),
+            None => self.bucket.list(level, after, limit).await,
         }
     }
-    lsr_core::build_listing(files, &unrecognized, after, limit)
+
+    async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
+        self.bucket.read(key, offset, len).await
+    }
+
+    async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
+        self.bucket.created_at(file).await
+    }
+
+    async fn read_with_created_at(
+        &self,
+        file: &FileInfo,
+        len: ReadLen,
+    ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
+        self.bucket.read_with_created_at(file, len).await
+    }
+
+    async fn begin_sized_upload(
+        &self,
+        key: &FileKey,
+        created_at: Timestamp,
+        mode: WriteMode,
+        len: Option<u64>,
+    ) -> Result<BucketUpload, StoreError> {
+        self.bucket
+            .begin_sized_upload(key, created_at, mode, len)
+            .await
+    }
+
+    async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
+        self.bucket.delete(keys).await
+    }
+
+    async fn remove_scratch(&self) -> Result<u64, StoreError> {
+        self.bucket.remove_scratch().await
+    }
 }
 
 fn read_bucket(
