@@ -1053,3 +1053,31 @@ fn a_late_put_over_another_writers_file_does_not_reopen_the_refusal() {
         "the refusal and the late landing were not both reached"
     );
 }
+
+/// A put timed out and stayed on its way; staging then lost that file, and the next process
+/// staged its transaction again with other bytes and put it. When the first put lands over the
+/// new copy, the replica holds the earlier process's file under a key below its tip, and the
+/// boot after stops for another writer, as it must (it cannot tell its own stale put from
+/// another writer's). The judge counts the staged copy below the tip that departs from the
+/// replica as the refusal's cause, and the operator's trust-local lets the run go on.
+#[test]
+fn a_lost_staged_file_whose_put_lands_late_under_the_tip_is_a_cause_for_a_refusal() {
+    let ops = [
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Shutdown,
+        Op::Vacuum { page_size: None },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Shutdown,
+        Op::Tick,
+        Op::LandLate(0),
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only: true,
+        after_restart: AfterRestart::Retry,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("http_fault.landed_late"), 1);
+    assert_eq!(report.reach.get("refusal.trust_local"), 1);
+}

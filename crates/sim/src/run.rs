@@ -1531,7 +1531,18 @@ impl Runner {
             .unwrap_or_else(|| {
                 lsr_core::FileKey::new(lsr_core::Level::ZERO, lsr_ltx::TxidRange::single(tip))
             });
-        let diverged = self.w.staging_departs_from_remote(key).map_err(read)?;
+        // A staged key below the tip counts as the tip's does: the boot refuses a key under
+        // the tip that the replica holds at another length (`lsr_core`'s `staged_replaced`),
+        // and a put sent before staging lost its file can land over the copy made again since
+        // (docs/decisions/D613.md).
+        let below = self.w.staged_keys().map_err(read)?;
+        let below = below
+            .into_iter()
+            .filter(|staged| staged.range().max() < tip);
+        let mut diverged = false;
+        for key in std::iter::once(key).chain(below) {
+            diverged = diverged || self.w.staging_departs_from_remote(key).map_err(read)?;
+        }
         if !self.staging_disturbed && !diverged {
             return Err(bug_fault(format!(
                 "a boot refused replica files through {tip} with staging intact and no other writer"
