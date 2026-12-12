@@ -1,8 +1,20 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 24fc0c13d..c30a63fd5 100644
+index 3ba1f51ff..b71b34e64 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2040,7 +2040,7 @@ impl Actor {
+@@ -1616,7 +1616,6 @@ impl Actor {
+     /// change it does not know of is the caller's to wake on.
+     fn ready_work(&self, now: Timestamp) -> bool {
+         let sync = self.kept.tasks.ready(Task::Sync, now)
+-            && self.staging_has_room()
+             && (self.pending().is_some()
+                 || self.more_wal()
+                 || self.cap_due()
+diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
+index e0078f0d7..1726e5503 100644
+--- a/crates/core/src/actor/sync.rs
++++ b/crates/core/src/actor/sync.rs
+@@ -158,7 +158,7 @@ impl Actor {
          env: &mut Env<'_, W, P, C, L, R>,
          now: Timestamp,
      ) -> Result<Stepped, Fault> {
@@ -11,11 +23,3 @@ index 24fc0c13d..c30a63fd5 100644
              // Marked as a step cut short, so the sync runs again when room
              // frees up: no new WAL change may come to wake it.
              self.engine.course.set_tail(Tail::More);
-@@ -3345,7 +3345,6 @@ impl Actor {
-     /// change it does not know of is the caller's to wake on.
-     fn ready_work(&self, now: Timestamp) -> bool {
-         let sync = self.kept.tasks.ready(Task::Sync, now)
--            && self.staging_has_room()
-             && (self.pending().is_some()
-                 || self.more_wal()
-                 || self.cap_due()

@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index ee6bf6143..452f1e7a0 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1963,7 +1963,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
+index e0078f0d7..2aeca2245 100644
+--- a/crates/core/src/actor/sync.rs
++++ b/crates/core/src/actor/sync.rs
+@@ -402,7 +402,7 @@ impl Actor {
                  let cap = Cap::after(&key);
                  self.engine.witnesses.insert(witness);
                  // With a cause pending, the step that wrote was the snapshot.

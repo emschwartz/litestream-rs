@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 68bb77e3b..1e80cbada 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1699,6 +1699,9 @@ impl Actor {
+diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
+index e0078f0d7..6dbee887a 100644
+--- a/crates/core/src/actor/sync.rs
++++ b/crates/core/src/actor/sync.rs
+@@ -66,6 +66,9 @@ impl Actor {
          if let (Some(proof), Some((decision, mode))) = (proof, decision) {
              return Some(self.checkpoint_unit(env, proof, decision, mode, now).await);
          }
