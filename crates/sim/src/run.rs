@@ -3425,11 +3425,6 @@ impl Runner {
             EnvFault::EmptyDatabase => self.w.sqlite.empty_database_once(),
             EnvFault::TruncateFails => self.w.sqlite.fail_next_truncate(),
             EnvFault::DriverWritesNothing => self.w.sqlite.driver_writes_nothing_once(),
-            EnvFault::FlipDatabasePage(pgno) => {
-                let flipped = self.w.sqlite.flip_db_page(pgno);
-                self.scenario_bool("FlipDatabasePage", flipped)?;
-                self.w.adopt_local_state();
-            }
         }
         Ok(())
     }
@@ -4216,7 +4211,6 @@ impl Runner {
             | DegradedCause::WalUnlinked
             | DegradedCause::WalSyncFailed
             | DegradedCause::PageSizeChanged { .. }
-            | DegradedCause::DatabasePageMismatch { .. }
             | DegradedCause::ConditionalWritesUnsupported
             | DegradedCause::Bug => true,
         }
@@ -4861,7 +4855,6 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         | DegradedCause::RemoteCorrupt
         | DegradedCause::RootRefused(_)
         | DegradedCause::PageSizeChanged { .. }
-        | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
         | DegradedCause::Bug
         | DegradedCause::PendingCapReached
@@ -4884,7 +4877,6 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
         | StopCause::RemoteCorrupt
         | StopCause::RootRefused(_)
         | StopCause::PageSizeChanged { .. }
-        | StopCause::DatabasePageMismatch { .. }
         | StopCause::ConditionalWritesUnsupported
         | StopCause::Shutdown
         | StopCause::Bug => false,

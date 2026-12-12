@@ -93,7 +93,7 @@ impl Actor {
         if Some(proof.position().txid()) != self.engine.reach.confirmed() {
             return Ok(());
         }
-        let live = read_live(proof, env.wal, env.db, &mut self.engine.pages)?;
+        let live = read_live(proof, env.wal, env.db)?;
         self.kept.live = Live::Read(live);
         Ok(())
     }
@@ -223,7 +223,6 @@ impl Actor {
             &mut reader,
             committed,
             &mut *env.db,
-            &mut self.engine.pages,
             env.staging,
             &self.kept.cfg.sync,
             stamp,
@@ -268,11 +267,10 @@ impl Actor {
         committed: CommittedRead,
     ) -> Result<Result<Step, Stepped>, Fault> {
         match (self.pending(), self.position()) {
-            // A snapshot that keeps the page table trusts it to describe the
-            // database, which holds only while the WAL still follows the
-            // position: recovery first, and a verdict (a WAL that moved
-            // under the position) replaces the cause with one that clears it.
-            (Some(cause), Some(position)) if !snapshot_clears(&cause) => Ok(self
+            // An operator's request follows the position only while the WAL still does:
+            // recovery first, and a verdict (a WAL that moved under the position) replaces
+            // the request with the cause that names it.
+            (Some(cause @ SnapshotCause::OperatorRequested), Some(position)) => Ok(self
                 .recovered(len, reader, committed, &position)?
                 .map(|_| self.snapshot_step(Some(position.timestamp()), cause))),
             (Some(cause), position) => Ok(Ok(

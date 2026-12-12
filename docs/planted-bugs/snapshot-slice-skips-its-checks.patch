@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/snapshot.rs b/crates/core/src/snapshot.rs
-index feaeb76d4..b2a4cee19 100644
+index 55bc19670..118153de0 100644
 --- a/crates/core/src/snapshot.rs
 +++ b/crates/core/src/snapshot.rs
-@@ -302,7 +302,7 @@ impl Snapshotting {
-     /// synced end, and, for a snapshot the engine syncs beside, the table's pin.
-     fn holds<W: WalSource>(&self, wal: &mut W, pages: &PageChecksumTable) -> Result<(), Fault> {
+@@ -284,7 +284,7 @@ impl Snapshotting {
+     /// synced end.
+     fn holds<W: WalSource>(&self, wal: &mut W) -> Result<(), Fault> {
          let committed = committed_untorn(wal)?;
 -        if committed.epoch() != self.epoch {
 +        if committed.epoch() != self.epoch && false {

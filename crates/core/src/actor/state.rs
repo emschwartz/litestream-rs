@@ -79,8 +79,7 @@ pub struct Degraded {
 /// process restarts, D79): every later success is a replacing write.
 const fn outlasts_success(cause: DegradedCause) -> bool {
     match cause {
-        DegradedCause::DatabasePageMismatch { .. }
-        | DegradedCause::ConditionalWritesUnsupported => true,
+        DegradedCause::ConditionalWritesUnsupported => true,
         DegradedCause::StoreDenied(_)
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
@@ -219,10 +218,7 @@ impl Retry {
     }
 
     /// A success: the next failure starts from the first attempt, and the
-    /// task is no longer degraded, unless by a database page that did not
-    /// match (shipping the file's bytes is the success, and the page stays
-    /// reported until the table no longer holds it as mismatched,
-    /// [`Tasks::page_matches_again`]) or by a store without create-only writes
+    /// task is no longer degraded, unless by a store without create-only writes
     /// (every later success is a replacing write, until the process restarts),
     /// or by a regression (until a listing shows the replica whole).
     pub(super) fn succeed(&mut self) {
@@ -302,21 +298,6 @@ impl Tasks {
         Task::ALL
             .iter()
             .any(|task| self.get(*task).degraded().is_some())
-    }
-
-    /// The page checksum table holds no mismatched page any more (a WAL frame
-    /// rewrote it, the table was emptied, or an operator accepted it): no task
-    /// is degraded by one.
-    pub(super) fn page_matches_again(&mut self) {
-        for task in Task::ALL {
-            let retry = self.get_mut(task);
-            if retry
-                .degraded
-                .is_some_and(|was| matches!(was.cause, DegradedCause::DatabasePageMismatch { .. }))
-            {
-                retry.degraded = None;
-            }
-        }
     }
 
     /// Lets every passed wait go (W1: a passed deadline is work, not a wait).

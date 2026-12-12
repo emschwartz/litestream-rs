@@ -42,7 +42,6 @@ mod maintain;
 mod mem;
 #[cfg(any(test, feature = "testing"))]
 pub mod needs;
-mod pages;
 mod plan;
 mod position;
 mod publish;
@@ -112,7 +111,6 @@ pub use maintain::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use mem::{MemStore, MemUpload};
-pub use pages::{Mismatch, PageChecksumTable};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use plan::plan_reference;

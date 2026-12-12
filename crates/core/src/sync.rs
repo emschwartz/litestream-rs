@@ -37,7 +37,6 @@ use std::io::{Read, Seek};
 use crate::fault::role::{Role, Staging};
 use crate::fault::{BugSite, Clamped, Fault, SnapshotCause};
 use crate::layout::{FileInfo, FileKey, Level};
-use crate::pages::{PageChecksumTable, snapshot_clears};
 use crate::position::{Continuity, LastPage, Position, ReachedEnd, ReadLockHold};
 use crate::publish::Writer;
 use crate::source::{CommittedRead, PageSource, WalSource};
@@ -602,13 +601,12 @@ async fn fill<R: Read + Seek, P: PageSource, U: FileSink>(
     plan: &Plan<'_>,
     wal: &mut WalReader<R>,
     db: &mut P,
-    pages: &mut PageChecksumTable,
     map_store: fn(&StoreError) -> Fault,
 ) -> Result<Filled, Fault> {
     let mut filling = Filling::new(header, plan)?;
     let mut bytes = Seeing::new();
     while !filling.whole() {
-        filling.encode(plan, wal, db, pages, false)?;
+        filling.encode(plan, wal, db)?;
         let out = filling.out();
         // A file not yet whole has bytes waiting after every step, and the buffer handed over is
         // the one `whole` reads: either failing would spin this loop forever.
@@ -709,11 +707,6 @@ impl Filling {
         })
     }
 
-    /// The next page to encode: every page below it is.
-    pub(crate) const fn next(&self) -> u32 {
-        self.next
-    }
-
     /// Whether the file is encoded and every byte of it taken from [`Self::out`].
     pub(crate) fn whole(&self) -> bool {
         self.buf.whole()
@@ -725,16 +718,12 @@ impl Filling {
     }
 
     /// Encodes `plan`'s pages from where the last step stopped, then the index and the
-    /// trailer, until [`FLUSH_AT`] bytes wait in [`Self::out`] or the file is encoded. Every
-    /// database-file page is checked against `pages` first, as the table stood at its pin
-    /// when `pinned` (`PageChecksumTable::check_pinned`).
+    /// trailer, until [`FLUSH_AT`] bytes wait in [`Self::out`] or the file is encoded.
     pub(crate) fn encode<R: Read + Seek, P: PageSource>(
         &mut self,
         plan: &Plan<'_>,
         wal: &mut WalReader<R>,
         db: &mut P,
-        pages: &mut PageChecksumTable,
-        pinned: bool,
     ) -> Result<(), Fault> {
         let Some(encoder) = self.buf.encoder() else {
             return Ok(());
@@ -752,14 +741,6 @@ impl Filling {
                         .map_err(|err| page_fault(run.wal(), err))?,
                     PageFrom::Db(pgno) => {
                         db.read_page(pgno, &mut buf).map_err(Fault::from_source)?;
-                        let checked = if pinned {
-                            pages.check_pinned(pgno, &buf)
-                        } else {
-                            pages.check(pgno, &buf)
-                        };
-                        checked.map_err(|mismatch| Fault::DatabasePageMismatch {
-                            pgno: mismatch.pgno,
-                        })?;
                     }
                 }
                 encoder
@@ -799,8 +780,7 @@ impl Filling {
 }
 
 /// Writes one file into `store`; the upload is aborted when anything before the
-/// commit fails. Every database-file page is checked against `pages` before it
-/// is encoded. The store's role says which store it is: the staging directory
+/// commit fails. The store's role says which store it is: the staging directory
 /// and the replica read the same error differently ([`Role`]). The
 /// [`Witnessed`] token is minted from the bytes written and the encoder's own
 /// trailer: this process made the file.
@@ -811,7 +791,6 @@ pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Role>(
     plan: &Plan<'_>,
     wal: &mut WalReader<R>,
     db: &mut P,
-    pages: &mut PageChecksumTable,
 ) -> Result<(FileInfo, Option<LastPage>, Witnessed), Fault> {
     let map_store: fn(&StoreError) -> Fault = L::fault;
     // A staged file replaces a torn one under its key, and a snapshot (level 9)
@@ -825,7 +804,7 @@ pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Role>(
     )
     .await
     .map_err(|err| map_store(&err))?;
-    match fill(&mut upload, header, plan, wal, db, pages, map_store).await {
+    match fill(&mut upload, header, plan, wal, db, map_store).await {
         Ok(filled) => {
             let file = upload
                 .commit()
@@ -871,61 +850,38 @@ pub(crate) fn wal_barrier<W: WalSource>(wal: &mut W) -> Result<(), Fault> {
 /// `committed` carries the read-lock hold it was taken under. A position pinned
 /// to another epoch fails with `ReadTxLost`: the checkpoint
 /// protocol retook the read transaction, and `recover` must prove the new one.
-/// `pages` is the page checksum table (`crate::pages`): every database-file page
-/// is checked against it, every staged WAL page recorded in it. `now` is the
+/// `now` is the
 /// file's created-at time: a clock read taken after `committed` was read, so
 /// that no transaction the file carries committed after it (`Env::clock`).
 ///
 /// # Errors
 /// [`StepFailed`], carrying the same step to run again.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the plan fixes this signature; each argument is a distinct source of the step"
-)]
 pub async fn sync_step<R: Read + Seek, P: PageSource, L: ObjectStore>(
     step: Step,
     wal: &mut WalReader<R>,
     committed: CommittedRead,
     db: &mut P,
-    pages: &mut PageChecksumTable,
     staging: &L,
     cfg: &SyncConfig,
     now: Timestamp,
 ) -> Result<Synced, StepFailed> {
-    match run(
-        &step,
-        wal,
-        committed,
-        db,
-        pages,
-        &Staging(staging),
-        cfg,
-        now,
-    )
-    .await
-    {
+    match run(&step, wal, committed, db, &Staging(staging), cfg, now).await {
         Ok(synced) => Ok(synced),
         Err(fault) => Err(StepFailed { fault, retry: step }),
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the plan fixes this signature; each argument is a distinct source of the step"
-)]
 async fn run<R: Read + Seek, P: PageSource, L: Role>(
     step: &Step,
     wal: &mut WalReader<R>,
     committed: CommittedRead,
     db: &mut P,
-    pages: &mut PageChecksumTable,
     staging: &L,
     cfg: &SyncConfig,
     now: Timestamp,
 ) -> Result<Synced, Fault> {
     let epoch = committed.epoch();
     let start = Start::of(step, wal)?;
-    forget(pages, step, wal.header().page_size());
     if let Some(Continuity::Held(held)) = start.held.map(|held| held.continuity())
         && held != epoch
     {
@@ -948,7 +904,7 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
     }
     if nothing && let Some(held) = start.held {
         if matches!(step, Step::Cap(_) | Step::Bridge(_)) {
-            let stores = (staging, db, pages);
+            let stores = (staging, db);
             return stage_cap(&start, held, scanned.cursor, (wal, committed), stores, now).await;
         }
         return Ok(Synced::Idle(ReachedEnd::new(
@@ -961,8 +917,7 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
     let plan = Plan::new(&scanned.map, start.prev_commit(), commit, page_size);
     let header = created_at(&start, &scanned, wal, commit, now)?;
     let key = FileKey::new(Level::ZERO, header.txids());
-    let (file, last_written, witness) =
-        stage_recorded(staging, &key, header, &plan, wal, db, pages).await?;
+    let (file, last_written, witness) = stage(staging, &key, header, &plan, wal, db).await?;
     let last_page = match (scanned.last_frame, last_written) {
         (Some(frame), _) => LastPage::of_frame(&frame),
         (None, Some(page)) => page,
@@ -998,7 +953,7 @@ async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
     held: Position,
     cursor: FrameCursor,
     (wal, committed): (&mut WalReader<R>, CommittedRead),
-    (staging, db, pages): (&L, &mut P, &mut PageChecksumTable),
+    (staging, db): (&L, &mut P),
     now: Timestamp,
 ) -> Result<Synced, Fault> {
     let whole = scan_whole(wal, committed)?;
@@ -1014,8 +969,7 @@ async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
     let fields = header_fields(txids, commit, page_size, origin, timestamp, tip);
     let header = Header::new(fields).map_err(|_err| BugSite::Encode.hit())?;
     let key = FileKey::new(Level::ZERO, txids);
-    let (file, _last, witness) =
-        stage_recorded(staging, &key, header, &plan, wal, db, pages).await?;
+    let (file, _last, witness) = stage(staging, &key, header, &plan, wal, db).await?;
     let position = Position::new(
         start.txid,
         cursor,
@@ -1042,45 +996,6 @@ fn ended(position: Position, reset: bool, stopped_short: bool, epoch: ReadLockHo
     } else {
         StepEnd::Through(ReachedEnd::new(position, epoch))
     }
-}
-
-/// Empties the table on a page-size change and before a snapshot whose cause
-/// says the WAL may hold frames the database never got.
-fn forget(pages: &mut PageChecksumTable, step: &Step, page_size: PageSize) {
-    pages.fit(page_size);
-    if let Step::Snapshot { cause, .. } = step
-        && snapshot_clears(cause)
-    {
-        pages.clear();
-    }
-}
-
-/// [`stage`] from the staging store, then [`record`] the file's pages in the table.
-async fn stage_recorded<R: Read + Seek, P: PageSource, L: Role>(
-    staging: &L,
-    key: &FileKey,
-    header: Header,
-    plan: &Plan<'_>,
-    wal: &mut WalReader<R>,
-    db: &mut P,
-    pages: &mut PageChecksumTable,
-) -> Result<(FileInfo, Option<LastPage>, Witnessed), Fault> {
-    let commit = NonZeroU32::new(header.fields().commit).ok_or_else(|| BugSite::Encode.hit())?;
-    let (file, last, witness) = stage(staging, key, header, plan, wal, db, pages).await?;
-    record(pages, plan, commit);
-    Ok((file, last, witness))
-}
-
-/// Records the staged WAL pages, the newest copy of each, and forgets pages the
-/// database no longer has.
-fn record(pages: &mut PageChecksumTable, plan: &Plan<'_>, commit: NonZeroU32) {
-    for page in plan.iter() {
-        match page {
-            PageFrom::Wal(frame) => pages.record(frame.pgno(), frame.digest()),
-            PageFrom::Db(_) => {}
-        }
-    }
-    pages.truncate(commit);
 }
 
 /// The database size after the scanned transactions, or the database file's

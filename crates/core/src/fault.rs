@@ -43,7 +43,7 @@ use std::io;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use lsr_ltx::{PageNo, PageSize, Timestamp, Txid};
+use lsr_ltx::{PageSize, Timestamp, Txid};
 use lsr_wal::{PageMapError, ReadPageError, WalError, WalOffset};
 
 use crate::compact::CompactError;
@@ -162,12 +162,6 @@ pub enum Fault {
     WalTruncatedBelowCommitted,
     /// The WAL file was deleted under us.
     WalUnlinked,
-    /// A database-file page is not what the page checksum table holds for it
-    /// (`crate::pages`): something other than SQLite's backfill changed it.
-    DatabasePageMismatch {
-        /// The page.
-        pgno: PageNo,
-    },
     /// The replica's store cannot make a create-only write (an S3 provider without conditional
     /// writes): the level-0 upload published nothing, and from now on uploads replace as Go's
     /// do, with nothing to refuse another writer's file under the same key (D79).
@@ -474,11 +468,6 @@ pub enum StopCause {
         /// The database's page size now.
         now: PageSize,
     },
-    /// A database-file page is not what the page checksum table holds.
-    DatabasePageMismatch {
-        /// The page.
-        pgno: PageNo,
-    },
     /// The replica's store cannot make a create-only write, and the response is to stop.
     ConditionalWritesUnsupported,
     /// The shutdown deadline arrived.
@@ -518,11 +507,6 @@ pub enum DegradedCause {
         was: PageSize,
         /// The database's page size now.
         now: PageSize,
-    },
-    /// A database-file page is not what the page checksum table holds.
-    DatabasePageMismatch {
-        /// The page.
-        pgno: PageNo,
     },
     /// The replica's store cannot make a create-only write: uploads replace, as Go's do, and a
     /// second writer under the same key is no longer refused by the bucket. Stands until the
@@ -630,7 +614,6 @@ impl Stall {
             | Fault::WalTruncatedBelowCommitted
             | Fault::WalUnlinked
             | Fault::WalSyncFailed
-            | Fault::DatabasePageMismatch { .. }
             | Fault::CreateOnlyUnsupported
             | Fault::ShutdownDeadline
             | Fault::Bug(_) => None,
@@ -655,7 +638,6 @@ impl DegradedCause {
             StopCause::WalUnlinked => Some(Self::WalUnlinked),
             StopCause::WalSyncFailed => Some(Self::WalSyncFailed),
             StopCause::PageSizeChanged { was, now } => Some(Self::PageSizeChanged { was, now }),
-            StopCause::DatabasePageMismatch { pgno } => Some(Self::DatabasePageMismatch { pgno }),
             StopCause::ConditionalWritesUnsupported => Some(Self::ConditionalWritesUnsupported),
             StopCause::Bug => Some(Self::Bug),
             StopCause::Shutdown => None,
@@ -689,7 +671,6 @@ impl DegradedCause {
             Self::WalUnlinked => StopCause::WalUnlinked,
             Self::WalSyncFailed => StopCause::WalSyncFailed,
             Self::PageSizeChanged { was, now } => StopCause::PageSizeChanged { was, now },
-            Self::DatabasePageMismatch { pgno } => StopCause::DatabasePageMismatch { pgno },
             Self::ConditionalWritesUnsupported => StopCause::ConditionalWritesUnsupported,
             Self::Bug => StopCause::Bug,
             Self::Stalled(_) | Self::PendingCapReached | Self::ReplicaHole => return None,
@@ -717,7 +698,6 @@ impl DegradedCause {
             | Self::WalUnlinked
             | Self::WalSyncFailed
             | Self::PageSizeChanged { .. }
-            | Self::DatabasePageMismatch { .. }
             | Self::ConditionalWritesUnsupported
             | Self::Stalled(_)
             | Self::PendingCapReached
@@ -808,9 +788,6 @@ pub const fn policy(fault: &Fault) -> Policy {
         Fault::WalTruncatedBelowCommitted => Policy::Persistent(DegradedCause::WalTruncated),
         Fault::WalUnlinked => Policy::Persistent(DegradedCause::WalUnlinked),
         Fault::WalSyncFailed => Policy::Persistent(DegradedCause::WalSyncFailed),
-        Fault::DatabasePageMismatch { pgno } => {
-            Policy::Persistent(DegradedCause::DatabasePageMismatch { pgno: *pgno })
-        }
         Fault::CreateOnlyUnsupported => {
             Policy::Persistent(DegradedCause::ConditionalWritesUnsupported)
         }
@@ -1039,7 +1016,6 @@ impl Fault {
             | Self::WalCorruptBelowCommitted
             | Self::WalTruncatedBelowCommitted
             | Self::WalUnlinked
-            | Self::DatabasePageMismatch { .. }
             | Self::CreateOnlyUnsupported
             | Self::ShutdownDeadline
             | Self::Bug(_) => false,

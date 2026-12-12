@@ -8,8 +8,8 @@
 //!   taken a chunk at a time), whatever the database's size and however long the chain. The gate runs a
 //!   size N and a size 4N, so a buffer that grows with the file shows as a difference,
 //!   and also caps the peak by the constants the window is made of.
-//! - A snapshot is linear in pages and in nothing else: the page checksum table and the
-//!   page plan cost a fixed number of bytes a page. The gate pins that number (issue #64
+//! - A snapshot is linear in pages and in nothing else: the file's page index costs a fixed
+//!   number of bytes a page. The gate pins that number (issue #64
 //!   asks whether the table should be bounded) and the largest chunk handed to the
 //!   upload.
 //! - Planning borrows the inventory it is given: a plan over 10^5 files holds a
@@ -36,9 +36,9 @@ use lsr_core::WriteMode;
 use lsr_core::conformance::block_on;
 use lsr_core::{
     AsOfPlanner, BatchKind, CreatedAt, DatabaseSink, FakeWal, FileInfo, FileKey, Inventory,
-    KeyTarget, Level, ListedTime, Listing, ObjectStore, PageChecksumTable, PageLimit, PageSource,
-    PlanOutcome, ReadLen, ReadStream, RestoreTarget, SourceError, Step, StepEnd, StoreError,
-    SyncConfig, Synced, Upload, build_listing, plan, restore, sync_step,
+    KeyTarget, Level, ListedTime, Listing, ObjectStore, PageLimit, PageSource, PlanOutcome,
+    ReadLen, ReadStream, RestoreTarget, SourceError, Step, StepEnd, StoreError, SyncConfig, Synced,
+    Upload, build_listing, plan, restore, sync_step,
 };
 use lsr_ltx::{
     DbChecksum, DbPages, Encoder, Header, HeaderFields, PageNo, PageRef, PageSize, Timestamp, Txid,
@@ -601,7 +601,6 @@ pub fn snapshot_run(pages: u32) -> SnapshotRun {
         lsr_core::CommittedRead::new(wal.committed_end(), wal.backfilled(), wal.epoch()).unwrap();
     let mut reader = WalReader::open(Cursor::new(bytes)).unwrap();
     let mut db = GeneratedDb { pages };
-    let mut table = PageChecksumTable::new();
     let void = Void::default();
     let step = Step::Snapshot {
         after: None,
@@ -615,7 +614,6 @@ pub fn snapshot_run(pages: u32) -> SnapshotRun {
             &mut reader,
             committed,
             &mut db,
-            &mut table,
             &void,
             &SyncConfig::default(),
             stamp(),
@@ -635,14 +633,12 @@ pub fn snapshot_run(pages: u32) -> SnapshotRun {
     }
 }
 
-/// Bytes a snapshot holds for each page of the database, in the page checksum table
-/// and the encoder's page index. The table is one 8-byte slot a page and the index about
-/// nine varint bytes, so the law is linear in the database's pages and its floor is 17
-/// bytes a page (74 MiB measured at 16 GiB of 4 KiB pages: 18). The plan holds nothing a page costs: it
-/// is walked, never listed. Measured: 16 to 18 bytes a page; the ceiling is that plus about
-/// 15%, so a listed plan, a map table, a copied index, or holding page contents (4096 bytes a
-/// page) breaks it.
-pub const SNAPSHOT_BYTES_PER_PAGE: usize = 20;
+/// Bytes a snapshot holds for each page of the database, in the encoder's page index (about
+/// nine varint bytes), so the law is linear in the database's pages. The plan holds nothing a
+/// page costs: it is walked, never listed. Measured: 9 bytes a page (8 in the sliced-job gate);
+/// the ceiling is 10, about 11% over, so a listed plan, a per-page table, a copied index, or
+/// holding page contents (4096 bytes a page) breaks it.
+pub const SNAPSHOT_BYTES_PER_PAGE: usize = 10;
 
 /// The most one `Upload::write` may carry, the last included: a snapshot streams its pages
 /// and then its index in pieces of about 256 KiB (measured: 271 KiB), so no write is a file

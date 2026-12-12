@@ -140,7 +140,6 @@ impl Rig {
             &mut wal,
             committed,
             &mut self.db,
-            &mut PageChecksumTable::new(),
             &self.staging,
             &SyncConfig::default(),
             ts(now),
@@ -168,7 +167,6 @@ impl Rig {
             proof,
             &mut self.wal,
             db,
-            &mut PageChecksumTable::new(),
             &Replica(&self.remote),
             ts(now),
         ))
@@ -532,7 +530,6 @@ fn begun(rig: &mut Rig) -> Snapshotting {
         &mut rig.wal,
         &Replica(&rig.remote),
         ts(5000),
-        true,
     ))
     .unwrap()
 }
@@ -540,10 +537,9 @@ fn begun(rig: &mut Rig) -> Snapshotting {
 fn slice(
     rig: &mut Rig,
     snapshot: &mut Snapshotting,
-    pages: &mut PageChecksumTable,
     budget: u64,
 ) -> Result<Option<FileInfo>, Fault> {
-    let sources = (&mut rig.wal, &mut rig.db, pages);
+    let sources = (&mut rig.wal, &mut rig.db);
     block_on(snapshot.slice::<_, _, Replica<'_, MemStore>>(sources, budget, false))
 }
 
@@ -574,8 +570,6 @@ fn a_snapshot_in_slices_hands_over_no_more_than_each_budget_and_publishes_once_w
     let mut rig = noisy();
     let whole = rig.snapshot(5000).unwrap();
     block_on(rig.remote.delete(&[whole.key])).unwrap();
-    let mut pages = PageChecksumTable::new();
-    pages.pin();
     let mut snapshot = begun(&mut rig);
     let mut slices = 0_u64;
     // Every slice hands over bytes until the last, which publishes: a snapshot that stalls
@@ -587,12 +581,8 @@ fn a_snapshot_in_slices_hands_over_no_more_than_each_budget_and_publishes_once_w
             "the snapshot did not finish within {limit} slices of 100 bytes"
         );
         let before = snapshot.handoff.sent;
-        let sliced = slice(&mut rig, &mut snapshot, &mut pages, 100).unwrap();
+        let sliced = slice(&mut rig, &mut snapshot, 100).unwrap();
         assert!(snapshot.handoff.sent - before <= 100);
-        assert!(
-            snapshot.filling.next() > 1,
-            "the pin is moved past what was read"
-        );
         slices += 1;
         match sliced {
             Some(info) => break info,
@@ -618,18 +608,15 @@ fn the_last_slice_publishes_only_once_no_part_is_in_flight() {
     store.asked().flights = std::iter::repeat_with(|| Ok(Flight::Room))
         .take(10_000)
         .collect();
-    let mut pages = PageChecksumTable::new();
-    pages.pin();
     let proof = rig.through.as_ref().unwrap();
     let mut snapshot = block_on(Snapshotting::begin(
         proof,
         &mut rig.wal,
         &Replica(&store),
         ts(5000),
-        true,
     ))
     .unwrap();
-    let sources = (&mut rig.wal, &mut rig.db, &mut pages);
+    let sources = (&mut rig.wal, &mut rig.db);
     let sliced =
         block_on(snapshot.slice::<_, _, Replica<'_, Rereads>>(sources, u64::MAX, false)).unwrap();
     assert_eq!(sliced, None);
@@ -640,7 +627,7 @@ fn the_last_slice_publishes_only_once_no_part_is_in_flight() {
         "nothing is visible while a part is out"
     );
     store.asked().flights.clear();
-    let sources = (&mut rig.wal, &mut rig.db, &mut pages);
+    let sources = (&mut rig.wal, &mut rig.db);
     let sliced =
         block_on(snapshot.slice::<_, _, Replica<'_, Rereads>>(sources, u64::MAX, false)).unwrap();
     assert!(sliced.is_some());
@@ -651,32 +638,29 @@ fn the_last_slice_publishes_only_once_no_part_is_in_flight() {
 /// not hold.
 #[test]
 fn a_slice_after_the_read_moved_ends_the_snapshot() {
-    type Move = fn(&mut Rig, &mut PageChecksumTable);
-    let moves: [(Move, Fault); 5] = [
+    type Move = fn(&mut Rig);
+    let moves: [(Move, Fault); 4] = [
         (
-            |rig, _| rig.wal.set_epoch(rig.wal.epoch().next()),
+            |rig| rig.wal.set_epoch(rig.wal.epoch().next()),
             Fault::ReadTxLost,
         ),
-        (|rig, _| rig.wal.force_restart(), Fault::WalMoved),
+        (|rig| rig.wal.force_restart(), Fault::WalMoved),
         (
-            |rig, _| {
+            |rig| {
                 rig.commit(&[2]);
                 rig.backfill_to(rig.txs.len());
             },
             Fault::WalMoved,
         ),
-        (|_, pages| pages.clear(), Fault::WalMoved),
-        (|rig, _| rig.wal.remove_file(), Fault::WalUnlinked),
+        (|rig| rig.wal.remove_file(), Fault::WalUnlinked),
     ];
     for (moved, fault) in moves {
         let mut rig = noisy();
-        let mut pages = PageChecksumTable::new();
-        pages.pin();
         let mut snapshot = begun(&mut rig);
-        assert_eq!(slice(&mut rig, &mut snapshot, &mut pages, 100), Ok(None));
-        moved(&mut rig, &mut pages);
+        assert_eq!(slice(&mut rig, &mut snapshot, 100), Ok(None));
+        moved(&mut rig);
         let reads = rig.db.reads();
-        assert_eq!(slice(&mut rig, &mut snapshot, &mut pages, 100), Err(fault));
+        assert_eq!(slice(&mut rig, &mut snapshot, 100), Err(fault));
         assert_eq!(rig.db.reads(), reads);
         block_on(snapshot.abort());
         assert_eq!(rig.remote.scratch(), 0);
@@ -689,13 +673,11 @@ fn a_slice_after_the_read_moved_ends_the_snapshot() {
 #[test]
 fn a_torn_wal_index_read_does_not_end_the_snapshot() {
     let mut rig = noisy();
-    let mut pages = PageChecksumTable::new();
-    pages.pin();
     let mut snapshot = begun(&mut rig);
-    assert_eq!(slice(&mut rig, &mut snapshot, &mut pages, 100), Ok(None));
+    assert_eq!(slice(&mut rig, &mut snapshot, 100), Ok(None));
     rig.wal.inject(SourceOp::Committed, SourceError::Busy);
     let before = snapshot.handoff.sent;
-    assert_eq!(slice(&mut rig, &mut snapshot, &mut pages, 100), Ok(None));
+    assert_eq!(slice(&mut rig, &mut snapshot, 100), Ok(None));
     assert!(snapshot.handoff.sent > before);
 }
 
@@ -705,14 +687,12 @@ fn a_torn_wal_index_read_does_not_end_the_snapshot() {
 fn torn_wal_index_reads_end_the_snapshot_only_past_the_bound() {
     for (torn, ends) in [(TORN_READS - 1, false), (TORN_READS, true)] {
         let mut rig = noisy();
-        let mut pages = PageChecksumTable::new();
-        pages.pin();
         let mut snapshot = begun(&mut rig);
-        assert_eq!(slice(&mut rig, &mut snapshot, &mut pages, 100), Ok(None));
+        assert_eq!(slice(&mut rig, &mut snapshot, 100), Ok(None));
         for _ in 0..torn {
             rig.wal.inject(SourceOp::Committed, SourceError::Busy);
         }
-        let sliced = slice(&mut rig, &mut snapshot, &mut pages, 100);
+        let sliced = slice(&mut rig, &mut snapshot, 100);
         let expected = if ends {
             Err(Fault::SqliteBusy)
         } else {
@@ -746,14 +726,12 @@ impl PageSource for Retaking {
 #[test]
 fn a_read_that_moved_before_the_commit_publishes_nothing() {
     let mut rig = two_commits();
-    let mut pages = PageChecksumTable::new();
-    pages.pin();
     let mut snapshot = begun(&mut rig);
     let mut db = Retaking {
         inner: std::mem::replace(&mut rig.db, FakeDb::new(PS)),
         wal: rig.wal.clone(),
     };
-    let sources = (&mut rig.wal, &mut db, &mut pages);
+    let sources = (&mut rig.wal, &mut db);
     let sliced = block_on(snapshot.slice::<_, _, Replica<'_, MemStore>>(sources, u64::MAX, false));
     assert_eq!(sliced, Err(Fault::ReadTxLost));
     assert_eq!(rig.remote_files(), 0);

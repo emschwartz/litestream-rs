@@ -94,8 +94,6 @@ pub enum FaultKind {
     WalUnlinked,
     /// [`Fault::WalSyncFailed`].
     WalSyncFailed,
-    /// [`Fault::DatabasePageMismatch`].
-    DatabasePageMismatch,
     /// [`Fault::CreateOnlyUnsupported`].
     CreateOnlyUnsupported,
     /// [`Fault::ShutdownDeadline`].
@@ -106,7 +104,7 @@ pub enum FaultKind {
 
 impl FaultKind {
     /// Every fault, in the order of [`Fault`].
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 36] = [
         Self::StoreTransient,
         Self::StoreThrottled,
         Self::StoreCredentials,
@@ -140,7 +138,6 @@ impl FaultKind {
         Self::WalTruncatedBelowCommitted,
         Self::WalUnlinked,
         Self::WalSyncFailed,
-        Self::DatabasePageMismatch,
         Self::CreateOnlyUnsupported,
         Self::ShutdownDeadline,
         Self::Bug,
@@ -194,7 +191,6 @@ impl From<&Fault> for FaultKind {
             Fault::WalTruncatedBelowCommitted => Self::WalTruncatedBelowCommitted,
             Fault::WalUnlinked => Self::WalUnlinked,
             Fault::WalSyncFailed => Self::WalSyncFailed,
-            Fault::DatabasePageMismatch { .. } => Self::DatabasePageMismatch,
             Fault::CreateOnlyUnsupported => Self::CreateOnlyUnsupported,
             Fault::ShutdownDeadline => Self::ShutdownDeadline,
             Fault::Bug(_) => Self::Bug,
@@ -232,9 +228,6 @@ pub fn stop_of(kind: FaultKind) -> Option<StopCause> {
         FaultKind::WalTruncatedBelowCommitted => Some(StopCause::WalTruncated),
         FaultKind::WalUnlinked => Some(StopCause::WalUnlinked),
         FaultKind::WalSyncFailed => Some(StopCause::WalSyncFailed),
-        FaultKind::DatabasePageMismatch => {
-            lsr_ltx::PageNo::new(1, page).map(|pgno| StopCause::DatabasePageMismatch { pgno })
-        }
         FaultKind::CreateOnlyUnsupported => Some(StopCause::ConditionalWritesUnsupported),
         FaultKind::ShutdownDeadline => Some(StopCause::Shutdown),
         FaultKind::Bug => Some(StopCause::Bug),
@@ -339,7 +332,6 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
             wal_fsync_fails_then_power_loss,
             wal_fsync_fails_then_restart,
         ],
-        FaultKind::DatabasePageMismatch => &[db_page_flipped_under_sync],
         FaultKind::CreateOnlyUnsupported => &[create_only_refused_mid_run],
         FaultKind::ShutdownDeadline => &[sigterm_during_upload],
         FaultKind::Bug => &[],
@@ -1809,33 +1801,6 @@ pub fn wal_fsync_fails_then_restart() -> Scenario {
             vec![Op::Restore],
         ],
         vec![Expect::Stopped(StopCause::WalSyncFailed), Expect::Oracle],
-    )
-}
-
-/// The database page a stray write flips in [`db_page_flipped_under_sync`]:
-/// one the database file alone holds after the scenario's first commit.
-const FLIPPED: u32 = 3;
-
-/// A byte of a database page flips between two syncs, outside SQLite, and an
-/// operator's snapshot then reads the page from the file. The page checksum
-/// table recorded it at the first snapshot, so the read is a mismatch naming
-/// the page: a stop under strict responses, before the page is shipped; under
-/// the default a degraded sync task that ships the page as the file holds it
-/// (the database the application serves, which the oracle then judges by), keeps
-/// syncing and pins retention.
-#[must_use]
-pub fn db_page_flipped_under_sync() -> Scenario {
-    let pgno = lsr_ltx::PageNo::new(FLIPPED, PageSize::MIN);
-    let flipped = pgno.map_or(StopCause::Bug, |pgno| StopCause::DatabasePageMismatch {
-        pgno,
-    });
-    injected(
-        "db_page_flipped_under_sync",
-        vec![
-            Op::EnvFault(EnvFault::FlipDatabasePage(FLIPPED)),
-            Op::RequestSnapshot,
-        ],
-        vec![Expect::Stopped(flipped)],
     )
 }
 

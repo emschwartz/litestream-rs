@@ -209,11 +209,6 @@ policy_is!(
     Policy::Shutdown
 );
 policy_is!(
-    a_database_page_mismatch_is_persistent,
-    Fault::DatabasePageMismatch { pgno: page_two() },
-    persistent(DegradedCause::DatabasePageMismatch { pgno: page_two() })
-);
-policy_is!(
     a_store_without_create_only_writes_is_persistent,
     Fault::CreateOnlyUnsupported,
     persistent(DegradedCause::ConditionalWritesUnsupported)
@@ -258,7 +253,6 @@ fn every_fault_has_a_named_policy_test() {
         | Fault::WalTruncatedBelowCommitted
         | Fault::WalUnlinked
         | Fault::WalSyncFailed
-        | Fault::DatabasePageMismatch { .. }
         | Fault::CreateOnlyUnsupported
         | Fault::ShutdownDeadline
         | Fault::Bug(_) => true,
@@ -266,13 +260,9 @@ fn every_fault_has_a_named_policy_test() {
     assert!(tested(&Fault::Bug(BugSite::PageMap)));
 }
 
-fn page_two() -> PageNo {
-    PageNo::new(2, PageSize::MIN).unwrap()
-}
-
 const DROPS_SLASH: RootRefusal = RootRefusal::DropsSlash;
 
-fn every_persistent_cause() -> [DegradedCause; 18] {
+fn every_persistent_cause() -> [DegradedCause; 17] {
     [
         DegradedCause::StoreDenied(Denied::Credentials),
         DegradedCause::StoreDenied(Denied::Permission),
@@ -292,7 +282,6 @@ fn every_persistent_cause() -> [DegradedCause; 18] {
             was: PageSize::MIN,
             now: ps(),
         },
-        DegradedCause::DatabasePageMismatch { pgno: page_two() },
         DegradedCause::ConditionalWritesUnsupported,
         DegradedCause::Bug,
     ]
@@ -319,7 +308,6 @@ fn every_persistent_cause_is_listed() {
         | DegradedCause::WalUnlinked
         | DegradedCause::WalSyncFailed
         | DegradedCause::PageSizeChanged { .. }
-        | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
         | DegradedCause::Bug => true,
         // Not configurable: `every_retried_fault_stalls_and_no_stall_stops` covers it.
@@ -350,7 +338,6 @@ fn only_another_writer_stops_and_each_cause_has_its_action() {
             | DegradedCause::WalUnlinked
             | DegradedCause::WalSyncFailed
             | DegradedCause::PageSizeChanged { .. }
-            | DegradedCause::DatabasePageMismatch { .. }
             | DegradedCause::ConditionalWritesUnsupported
             | DegradedCause::PendingCapReached
             | DegradedCause::ReplicaHole
@@ -375,7 +362,7 @@ fn a_persistent_cause_and_its_stop_cause_round_trip() {
 
 /// Every fault, pinned by the match in [`every_fault_has_a_named_policy_test`]'s spirit: the
 /// array's length breaks when a variant is added.
-pub(crate) fn every_fault() -> [Fault; 37] {
+pub(crate) fn every_fault() -> [Fault; 36] {
     [
         Fault::StoreTransient,
         Fault::StoreThrottled { retry_after: None },
@@ -414,7 +401,6 @@ pub(crate) fn every_fault() -> [Fault; 37] {
         Fault::WalCorruptBelowCommitted,
         Fault::WalTruncatedBelowCommitted,
         Fault::WalUnlinked,
-        Fault::DatabasePageMismatch { pgno: page_two() },
         Fault::ShutdownDeadline,
         Fault::Bug(BugSite::PageMap),
     ]

@@ -1,12 +1,12 @@
 diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
-index e0078f0d7..399430085 100644
+index add5e83ce..ce414c2a3 100644
 --- a/crates/core/src/actor/sync.rs
 +++ b/crates/core/src/actor/sync.rs
-@@ -272,9 +272,6 @@ impl Actor {
-             // database, which holds only while the WAL still follows the
-             // position: recovery first, and a verdict (a WAL that moved
-             // under the position) replaces the cause with one that clears it.
--            (Some(cause), Some(position)) if !snapshot_clears(&cause) => Ok(self
+@@ -270,9 +270,6 @@ impl Actor {
+             // An operator's request follows the position only while the WAL still does:
+             // recovery first, and a verdict (a WAL that moved under the position) replaces
+             // the request with the cause that names it.
+-            (Some(cause @ SnapshotCause::OperatorRequested), Some(position)) => Ok(self
 -                .recovered(len, reader, committed, &position)?
 -                .map(|_| self.snapshot_step(Some(position.timestamp()), cause))),
              (Some(cause), position) => Ok(Ok(

@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use lsr_core::conformance::block_on;
 use lsr_core::{
-    CheckpointMode, CheckpointOutcome, FileInfo, MemStore, PageChecksumTable, Position,
-    PositionSource, Probes, ReachedEnd, Step, StepEnd, SyncConfig, Synced, SyncedThrough, Verdict,
-    WalView, checkpoint, recover_traced, sync_step,
+    CheckpointMode, CheckpointOutcome, FileInfo, MemStore, Position, PositionSource, Probes,
+    ReachedEnd, Step, StepEnd, SyncConfig, Synced, SyncedThrough, Verdict, WalView, checkpoint,
+    recover_traced, sync_step,
 };
 use lsr_ltx::{Timestamp, Txid};
 use lsr_wal::{Salts, WalReader};
@@ -44,8 +44,6 @@ pub struct Stepper<B: Backend> {
     pub staging: MemStore,
     through: Option<SyncedThrough>,
     position: Option<Position>,
-    /// The page checksum table, as the actor keeps one.
-    pages: PageChecksumTable,
     now: i64,
 }
 
@@ -80,7 +78,6 @@ impl<B: Backend> Stepper<B> {
             staging: MemStore::new(),
             through: None,
             position: None,
-            pages: PageChecksumTable::new(),
             now: 1_000,
         };
         stepper.write(100)?;
@@ -254,7 +251,6 @@ impl<B: Backend> Stepper<B> {
             &mut wal,
             committed,
             &mut db,
-            &mut self.pages,
             &self.staging,
             &SyncConfig::default(),
             Timestamp::from_unix_millis(self.now),
@@ -323,7 +319,6 @@ impl<B: Backend> Stepper<B> {
             mode,
             &mut wal,
             &mut db,
-            &mut self.pages,
             &mut ck,
             &self.staging,
             &lsr_core::CheckpointConfig::default(),

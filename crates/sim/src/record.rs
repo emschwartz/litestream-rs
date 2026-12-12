@@ -363,7 +363,6 @@ fn env(fault: EnvFault) -> Result<String, Unprintable> {
         EnvFault::UnlinkWal => "EnvFault::UnlinkWal".to_owned(),
         EnvFault::EmptyDatabase => "EnvFault::EmptyDatabase".to_owned(),
         EnvFault::TruncateFails => "EnvFault::TruncateFails".to_owned(),
-        EnvFault::FlipDatabasePage(pgno) => format!("EnvFault::FlipDatabasePage({pgno})"),
         EnvFault::DriverWritesNothing => "EnvFault::DriverWritesNothing".to_owned(),
     })
 }

@@ -513,7 +513,7 @@ const NO_COMMITS: Shape = Shape {
 };
 
 /// The level-9 snapshot read from the database file, sliced over thousands of ticks, carries
-/// the checksum table it pins, the plan and the encoder's index: linear in pages at the
+/// the plan and the encoder's index: linear in pages at the
 /// pinned coefficient of a one-call snapshot, with a fixed part of its own. A copy of each
 /// page it read, which is 4096 bytes a page, breaks the first law.
 #[test]

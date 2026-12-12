@@ -148,7 +148,6 @@ use crate::maintain::{
     Due, Job, MAX_DELETE, MaintainError, Maintenance, Merging, Outcome, RetentionHold, due_full,
     listing_after_upload, run_delete,
 };
-use crate::pages::{PageChecksumTable, Seeding, snapshot_clears};
 use crate::position::{Position, SyncedThrough, WalFileLen};
 use crate::publish::Why;
 use crate::reach::{Owner, Remember, ReplicaReach, boot_doubt, boot_drop_through};
@@ -771,13 +770,6 @@ impl Actor {
         }
     }
 
-    /// An operator accepts the database file as it is: every page the page
-    /// checksum table reported as mismatched is trusted with the bytes it now
-    /// holds, and the degraded state and kept restore point it held go.
-    pub fn accept_database_pages(&mut self) {
-        self.engine.pages.accept();
-    }
-
     /// The newest transaction staged locally.
     #[must_use]
     pub const fn staged(&self) -> Option<Txid> {
@@ -1047,9 +1039,6 @@ impl Actor {
         R: Role,
     {
         self.expire(now);
-        if self.engine.pages.mismatch().is_none() {
-            self.kept.tasks.page_matches_again();
-        }
         self.release_restore_point();
         // A boot that keeps failing must not outlast a drain's deadline.
         if let (false, Some(deadline)) = (self.booted(), self.drain_deadline())

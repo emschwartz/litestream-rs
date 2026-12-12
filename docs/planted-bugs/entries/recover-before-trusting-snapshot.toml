@@ -1,8 +1,9 @@
+# A requested snapshot over a WAL that restarted since the engine's position is cut as
+# asked, staged from the old position, and never names the restart: recovery must decide first.
 name = "recover-before-trusting-snapshot"
 fix = "b1b9b1e"
-package = "lsr-sim"
-test_bin = "sim"
+package = "lsr-core"
 tests = [
-    "a_requested_snapshot_after_the_wal_moved_trusts_no_stale_page",
+    "actor::tests::requested_snapshot_after_restart::a_requested_snapshot_over_a_restarted_wal_is_replaced_by_the_restart",
 ]
-unaided = 176
+unaided_miss = "Needs a fault or interleaving at one request or tick (a rejected part, a busy checkpoint, a slice boundary, a second SQLite in the process) that the swarm does not aim at; only a targeted test sets it up."

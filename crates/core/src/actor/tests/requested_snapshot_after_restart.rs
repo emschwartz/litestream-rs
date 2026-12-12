@@ -2,10 +2,9 @@
 
 use super::*;
 
-/// A request keeps the page table, which describes the database only while the WAL still
-/// follows the engine's position. When the WAL restarted before the request ran, recovery
-/// decides first and its verdict replaces the request with a cause that clears the table: a
-/// user who asks for a snapshot across a restart must get one cut from the database as it is
+/// A request follows the engine's position only while the WAL still does. When the WAL
+/// restarted before the request ran, recovery decides first and its verdict replaces the
+/// request with the cause that names the restart: a user who asks for a snapshot across a restart must get one cut from the database as it is
 /// now, not frames from the old generation. Run as the request alone, the step would stage
 /// from the old position and never name the restart.
 #[test]

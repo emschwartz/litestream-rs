@@ -34,7 +34,6 @@ use crate::fault::{Next, SnapshotCause, SnapshotCounts, StopCause};
 use crate::identity::Check;
 use crate::layout::FileKey;
 use crate::maintain::{Job, Merging};
-use crate::pages::PageChecksumTable;
 use crate::position::{Position, WalFileLen};
 use crate::publish::Handoff;
 use crate::reach::{ReplicaReach, Takeovers};
@@ -539,8 +538,6 @@ pub(super) struct Engine {
     /// The replica's page size, one per prefix; `None` while the replica and
     /// staging are both empty.
     pub(super) page_size: Option<PageSize>,
-    /// What each database-file page should hold (`crate::pages`).
-    pub(super) pages: PageChecksumTable,
     pub(super) checkpoint: CheckpointState,
     pub(super) gate: Next,
     /// Checkpoints in a row that found the write lock busy at their barrier
@@ -679,7 +676,6 @@ impl Engine {
         Self {
             course: Course::Unbooted,
             page_size: None,
-            pages: PageChecksumTable::new(),
             // Replaced at boot, when the time is known.
             checkpoint: CheckpointState::boot(Timestamp::from_unix_millis(0)),
             gate: Next::Now,

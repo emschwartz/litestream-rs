@@ -70,7 +70,6 @@ use crate::env::Clock;
 use crate::fault::role::{Role, Staging};
 use crate::fault::{BugSite, Fault, Next};
 use crate::layout::FileInfo;
-use crate::pages::PageChecksumTable;
 use crate::position::{Continuity, Position, ReadLockHold, SyncedThrough};
 use crate::source::{
     CheckpointMode, CheckpointRun, Checkpointer, PageSource, SourceError, WalSource,
@@ -619,7 +618,6 @@ const fn open_fault(err: &OpenError) -> Fault {
 struct Protocol<'a, W, P, C, L> {
     wal: &'a mut W,
     db: &'a mut P,
-    pages: &'a mut PageChecksumTable,
     ck: &'a mut C,
     staging: &'a L,
     /// [`CheckpointConfig::barrier_frames`].
@@ -682,7 +680,6 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
             &mut reader,
             committed,
             &mut *self.db,
-            &mut *self.pages,
             self.staging,
             &cfg,
             stamp,
@@ -986,7 +983,6 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
     mode: CheckpointMode,
     wal: &mut W,
     db: &mut P,
-    pages: &mut PageChecksumTable,
     ck: &mut C,
     staging: &L,
     policy: &CheckpointConfig,
@@ -997,7 +993,6 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
     let mut protocol = Protocol {
         wal,
         db,
-        pages,
         ck,
         staging: &staging,
         barrier_frames: policy.barrier_frames(),

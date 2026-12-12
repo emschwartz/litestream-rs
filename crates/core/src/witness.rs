@@ -31,8 +31,7 @@
 //! That pass is the only read a boot makes of a pending file
 //! (`docs/decisions/D219.md`). As the decoder yields each page, the same read
 //! compares it with what the live WAL holds in the file's range (recovery then
-//! judges the newest staged file from that, `crate::recover`) and records it
-//! for the page checksum table (`crate::pages`). Nothing is taken from a file
+//! judges the newest staged file from that, `crate::recover`). Nothing is taken from a file
 //! that did not verify whole on that read. The live WAL is not the proof that
 //! a file's bytes are the commits' bytes: the token is.
 //!
@@ -44,15 +43,12 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 
-use lsr_ltx::{
-    Decoder, Event, FileChecksum, Header, PageChecksum, PageNo, Timestamp, Txid, TxidRange,
-};
+use lsr_ltx::{Decoder, Event, FileChecksum, Header, Timestamp, Txid, TxidRange};
 use lsr_wal::{Salts, WalOffset};
 
 use crate::fault::role::Role;
 use crate::fault::{BugSite, Fault};
 use crate::layout::{FileKey, Level};
-use crate::pages::Seeding;
 use crate::recover::{BootWal, Compare, NewestStagedFile, Origin, Scanned};
 use crate::store::{ObjectStore, ReadLen, Seeing, Seen, StoreError};
 use crate::upload::StagedPages;
@@ -362,14 +358,11 @@ pub(crate) struct Scan {
     pub(crate) bad: Option<(FileKey, Bad)>,
     /// Every file read, as recovery sees it against the WAL.
     pub(crate) scanned: Scanned,
-    /// The page checksum table those reads give.
-    pub(crate) seeding: Seeding,
 }
 
 /// One staged file, verified on the read that produced everything here.
 struct StagedRead {
     file: Decoded,
-    pages: Vec<(PageNo, PageChecksum)>,
     view: NewestStagedFile,
 }
 
@@ -396,7 +389,7 @@ pub(crate) enum Base<'a, S> {
 /// replica's newest transaction on (every one when the replica is empty, or was not asked),
 /// oldest first. Each file is read whole once, and that read verifies it, mints the token of
 /// a pending file (one above `confirmed`), compares its pages with what `wal` holds in its
-/// range, and feeds the page checksum table (see the module docs). The first pending file must
+/// range. The first pending file must
 /// follow the replica's newest file, read from staging when it is still there, else from the
 /// replica; when that file does not decode, only a file at the first frame can start the run.
 /// The pass ends at the first file that cannot stay.
@@ -416,7 +409,6 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
         tokens: Vec::new(),
         bad: None,
         scanned: Scanned::new(),
-        seeding: Seeding::new(),
     };
     let mut expect = confirmed.map_or(Some(Txid::MIN), Txid::next);
     // Where the file before sits in its WAL. The replica's newest file is asked of the
@@ -477,7 +469,6 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
             }
             linked |= Some(info.key.range().max()) == confirmed;
             prev = link;
-            scan.seeding.add(&header, &read.pages);
             scan.scanned
                 .insert(info.key.range().max(), (header, read.view));
         }
@@ -501,31 +492,21 @@ async fn replica_tip<S: Role>(remote: &S, tip: Txid) -> Result<Option<Decoded>, 
     .await
 }
 
-/// Reads the staged file `key` whole, once: verified, with its pages and what it is as a
+/// Reads the staged file `key` whole, once: verified, with what it is as a
 /// position against `wal`. `None` when it does not verify and name exactly `key`.
 async fn read_staged<L: Role, R: Read + Seek>(
     staging: &L,
     key: FileKey,
     wal: Option<BootWal<'_, R>>,
 ) -> Result<Option<StagedRead>, Fault> {
-    let mut pages = Vec::new();
-    let judged = judge_read(
-        staging,
-        key,
-        wal,
-        |_| true,
-        |pgno, checksum| {
-            pages.push((pgno, checksum));
-        },
-    )
-    .await?;
+    let judged = judge_read(staging, key, wal, |_| true).await?;
     let Some((file, view)) = judged else {
         return Ok(None);
     };
     let view = view.unwrap_or(NewestStagedFile::Unreadable {
         txid: key.range().max(),
     });
-    Ok(Some(StagedRead { file, pages, view }))
+    Ok(Some(StagedRead { file, view }))
 }
 
 /// Reads the staged file `key` whole, once, verified, one bounded chunk at a time, and judges
@@ -539,7 +520,7 @@ pub(crate) async fn read_judged<L: Role, R: Read + Seek>(
     wal: Option<BootWal<'_, R>>,
     follows: impl Fn(&Origin) -> bool,
 ) -> Result<Option<(Header, Option<NewestStagedFile>)>, Fault> {
-    let judged = judge_read(staging, key, wal, follows, |_, _| {}).await?;
+    let judged = judge_read(staging, key, wal, follows).await?;
     Ok(judged.map(|(file, view)| (file.header, view)))
 }
 
@@ -548,7 +529,6 @@ async fn judge_read<L: Role, R: Read + Seek>(
     key: FileKey,
     mut wal: Option<BootWal<'_, R>>,
     follows: impl Fn(&Origin) -> bool,
-    mut on_page: impl FnMut(PageNo, PageChecksum),
 ) -> Result<Option<(Decoded, Option<NewestStagedFile>)>, Fault> {
     let mut compare = None;
     let file = walk(staging, key, L::fault, |event| {
@@ -559,7 +539,6 @@ async fn judge_read<L: Role, R: Read + Seek>(
                 }
             }
             Event::Page(page) => {
-                on_page(page.pgno(), page.checksum());
                 if let Some(compare) = &mut compare {
                     compare.page(page.pgno(), page.checksum());
                 }

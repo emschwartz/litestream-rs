@@ -189,7 +189,6 @@ classes! {
     EnvUnlinkWal = "EnvFault.UnlinkWal", Undrawn;
     EnvEmptyDatabase = "EnvFault.EmptyDatabase", Undrawn;
     EnvTruncateFails = "EnvFault.TruncateFails", Undrawn;
-    EnvFlipDatabasePage = "EnvFault.FlipDatabasePage", Undrawn;
     EnvDriverWritesNothing = "EnvFault.DriverWritesNothing", Undrawn;
     // Undrawn: a copy put back is an operator's act (docs/decisions/D173.md): scenarios only.
     MetaSave = "Meta.Save", Undrawn;
@@ -366,7 +365,6 @@ impl Class {
             EnvFault::UnlinkWal => Self::EnvUnlinkWal,
             EnvFault::EmptyDatabase => Self::EnvEmptyDatabase,
             EnvFault::TruncateFails => Self::EnvTruncateFails,
-            EnvFault::FlipDatabasePage(_) => Self::EnvFlipDatabasePage,
             EnvFault::DriverWritesNothing => Self::EnvDriverWritesNothing,
         }
     }
