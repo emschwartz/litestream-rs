@@ -1,0 +1,17 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index 7cea271f8..2bb8c4ea8 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -367,11 +367,8 @@ impl Record {
+     /// A process loaded the record at `now`: whatever it holds unproven was sent, if at all, by a
+     /// process that never heard the answer. Each ages from now on this process's clock.
+     pub(crate) fn booted(&mut self, now: Timestamp) {
+-        for held in &mut self.outstanding {
+-            held.since = now;
+-        }
+         for held in &mut self.pending {
+-            held.unanswered = Some(now);
++            held.unanswered = held.unanswered.or(Some(now));
+         }
+         if let Some(version) = self.output.take() {
+             self.outstand(version, now);

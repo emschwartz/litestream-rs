@@ -39,15 +39,21 @@
 //! Go takes no lock, so a Go process on the same meta directory is not
 //! excluded.
 //!
+//! - `lsr-witness`: the witness record (`lsr_core`'s `RecordFile`), the versions this engine made
+//!   durable before it sent their puts. Created through `lsr-witness.new`: new ancestors of the
+//!   meta directory created and each synced in its parent, the scratch written and synced,
+//!   renamed over the file, and the directory synced. Every later write goes in place, inside
+//!   the file, and syncs its data (`fdatasync`); the file never grows after it is created.
+//!
 //! None of the names ends in `.tmp`: Go deletes every `*.tmp` under the meta
 //! directory at open and on disk-full errors. Go neither reads nor removes
 //! these files.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use lsr_core::TakeoverRecord;
+use lsr_core::{RecordFile, RecordIoError, TakeoverRecord};
 
 use crate::error::StartError;
 use crate::events::TrustRecordUnusable;
@@ -56,6 +62,75 @@ pub(crate) const LOCK_FILE: &str = "lsr-lock";
 pub(crate) const TAKEOVER_FILE: &str = "lsr-takeover";
 /// The takeover record's scratch name, renamed over it.
 const TAKEOVER_SCRATCH: &str = "lsr-takeover.new";
+pub(crate) const RECORD_FILE: &str = "lsr-witness";
+/// The witness record's scratch name, renamed over it when it is created.
+const RECORD_SCRATCH: &str = "lsr-witness.new";
+
+/// The witness record's file in a meta directory.
+#[derive(Debug)]
+pub(crate) struct FsRecordFile {
+    meta: PathBuf,
+}
+
+impl FsRecordFile {
+    /// The record file of the meta directory `meta`, which need not exist yet.
+    pub(crate) fn new(meta: &Path) -> Self {
+        Self {
+            meta: meta.to_owned(),
+        }
+    }
+}
+
+impl RecordFile for FsRecordFile {
+    fn read(&mut self) -> Result<Option<Vec<u8>>, RecordIoError> {
+        match fs::read(self.meta.join(RECORD_FILE)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(RecordIoError::Read(err.kind())),
+        }
+    }
+
+    fn create(&mut self, bytes: &[u8]) -> Result<(), RecordIoError> {
+        let write = |err: io::Error| RecordIoError::Write(err.kind());
+        let sync = |err: io::Error| RecordIoError::Sync(err.kind());
+        // Each directory this creates is synced in its parent: until then a power loss may
+        // take the new entry, and the record with it, though every file sync returned.
+        let mut missing = Vec::new();
+        let mut at = Some(self.meta.as_path());
+        while let Some(dir) = at.filter(|dir| !dir.as_os_str().is_empty() && !dir.exists()) {
+            missing.push(dir.to_owned());
+            at = dir.parent();
+        }
+        fs::create_dir_all(&self.meta).map_err(write)?;
+        for dir in missing.iter().rev() {
+            let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
+            let parent = parent.unwrap_or_else(|| Path::new("."));
+            File::open(parent)
+                .and_then(|p| p.sync_all())
+                .map_err(sync)?;
+        }
+        let scratch = self.meta.join(RECORD_SCRATCH);
+        let mut file = File::create(&scratch).map_err(write)?;
+        file.write_all(bytes).map_err(write)?;
+        file.sync_all().map_err(sync)?;
+        fs::rename(&scratch, self.meta.join(RECORD_FILE)).map_err(write)?;
+        File::open(&self.meta)
+            .and_then(|dir| dir.sync_all())
+            .map_err(sync)
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), RecordIoError> {
+        use std::os::unix::fs::FileExt;
+        let file = OpenOptions::new()
+            .write(true)
+            .open(self.meta.join(RECORD_FILE))
+            .map_err(|err| RecordIoError::Write(err.kind()))?;
+        file.write_all_at(bytes, offset)
+            .map_err(|err| RecordIoError::Write(err.kind()))?;
+        file.sync_data()
+            .map_err(|err| RecordIoError::Sync(err.kind()))
+    }
+}
 
 /// The exclusive lock on a meta directory, held while this value lives.
 #[derive(Debug)]
@@ -231,5 +306,42 @@ mod tests {
             read_takeover(dir.path()),
             Err(TrustRecordUnusable::Unreadable { .. })
         ));
+    }
+
+    /// The record file is created with the meta directory's new ancestors, then written in
+    /// place: a read gives back each write, and the file never grows.
+    #[test]
+    fn the_witness_record_file_is_created_with_its_directories_and_written_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("a").join("b");
+        let mut file = FsRecordFile::new(&meta);
+        assert_eq!(file.read().unwrap(), None);
+        file.create(&[0; 8]).unwrap();
+        assert!(!meta.join(RECORD_SCRATCH).exists());
+        file.write_at(2, &[7, 7]).unwrap();
+        assert_eq!(file.read().unwrap(), Some(vec![0, 0, 7, 7, 0, 0, 0, 0]));
+        file.create(&[1; 4]).unwrap();
+        assert_eq!(file.read().unwrap(), Some(vec![1; 4]));
+    }
+
+    /// A write to a record file that is not there fails as a write, never creates one.
+    #[test]
+    fn a_write_with_no_record_file_fails_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = FsRecordFile::new(dir.path());
+        assert!(matches!(
+            file.write_at(0, &[1]),
+            Err(RecordIoError::Write(_))
+        ));
+        assert_eq!(file.read().unwrap(), None);
+    }
+
+    /// A record path that is a directory cannot be read: the error is a read's.
+    #[test]
+    fn an_unreadable_record_file_is_a_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(RECORD_FILE)).unwrap();
+        let mut file = FsRecordFile::new(dir.path());
+        assert!(matches!(file.read(), Err(RecordIoError::Read(_))));
     }
 }

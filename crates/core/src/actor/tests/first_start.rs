@@ -44,6 +44,7 @@ fn quiet_of(pages: u32, fill: impl Fn(u32, u8) -> Vec<u8>) -> Rig {
         wal,
         db,
         ck,
+        record: crate::MemRecordFile::new(),
         staging: Counting::default(),
         remote: Counting::default(),
         takeover: None,

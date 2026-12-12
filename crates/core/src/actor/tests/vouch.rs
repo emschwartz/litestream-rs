@@ -272,6 +272,7 @@ fn a_takeover_the_driver_cannot_write_keeps_the_staged_files_and_waits() {
     let mut waited = false;
     for _ in 0..20 {
         let env = Env {
+            record: &mut rig.record,
             wal: &mut rig.wal,
             db: &mut rig.db,
             ck: &mut rig.ck,

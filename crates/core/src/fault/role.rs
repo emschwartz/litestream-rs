@@ -26,7 +26,20 @@ use crate::store::{
 };
 
 /// A store whose errors mean what they mean on one side of the engine.
+/// A store whose uploads commit without a witness: the staging directory.
+pub(crate) trait Local: Role<Target = crate::publish::ToLocal> {}
+
+impl<S: Role<Target = crate::publish::ToLocal>> Local for S {}
+
+/// A store whose uploads publish only through the witness record: the replica.
+pub(crate) trait Remote: Role<Target = crate::publish::ToReplica> {}
+
+impl<S: Role<Target = crate::publish::ToReplica>> Remote for S {}
+
 pub(crate) trait Role: ObjectStore {
+    /// Where an upload to this store publishes ([`crate::publish::Target`]).
+    type Target: crate::publish::Target;
+
     /// The fault an error from this store is.
     fn fault(err: &StoreError) -> Fault;
 
@@ -83,6 +96,8 @@ impl<S> Clone for Replica<'_, S> {
 impl<S> Copy for Replica<'_, S> {}
 
 impl<S: ObjectStore> Role for Staging<'_, S> {
+    type Target = crate::publish::ToLocal;
+
     fn fault(err: &StoreError) -> Fault {
         Fault::from_staging(err)
     }
@@ -96,6 +111,8 @@ impl<S: ObjectStore> Role for Staging<'_, S> {
 }
 
 impl<S: ObjectStore> Role for Replica<'_, S> {
+    type Target = crate::publish::ToReplica;
+
     fn fault(err: &StoreError) -> Fault {
         Fault::from_remote(err)
     }

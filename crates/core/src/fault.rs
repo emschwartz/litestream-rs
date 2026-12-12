@@ -125,6 +125,10 @@ pub enum Fault {
     LocalIo,
     /// The fsync of a staged file failed: encode and write it again.
     LocalFsyncFailed,
+    /// The witness record has no room for the version a publish would send: nothing is sent
+    /// until a proof (the store's answer to a put, a verified read, a merge proven over the
+    /// level-0 files) frees a slot. It waits; it never evicts a witness.
+    WitnessRecordFull,
     /// The engine's fsync of the WAL before staging (`WalSource::sync`) failed.
     /// Nothing is staged from the frames it covered, and the sync is tried again. The kernel
     /// may call the pages clean after reporting the failure once, so a later sync that
@@ -217,6 +221,12 @@ pub enum BugSite {
     WalPageRead,
     /// The page map was fed out of the order one scan produces.
     PageMap,
+    /// The witness record's capacity sizes no file: its constructor rules that out.
+    WitnessRecordCapacity,
+    /// A publish came before boot loaded the witness record.
+    WitnessRecordUnloaded,
+    /// A whole LTX file handed to a publish did not end with its file checksum.
+    PublishedNoChecksum,
 }
 
 impl BugSite {
@@ -583,6 +593,8 @@ pub enum Stall {
     LocalIo,
     /// [`Fault::LocalFsyncFailed`].
     LocalFsyncFailed,
+    /// [`Fault::WitnessRecordFull`].
+    WitnessRecordFull,
     /// [`Fault::SqliteBusy`].
     SqliteBusy,
     /// [`Fault::ReadersHeld`], or TRUNCATE checkpoints that SQLite ran and reported blocked or
@@ -614,6 +626,7 @@ impl Stall {
             Fault::LocalDiskFull => Some(Self::LocalDiskFull),
             Fault::LocalIo => Some(Self::LocalIo),
             Fault::LocalFsyncFailed => Some(Self::LocalFsyncFailed),
+            Fault::WitnessRecordFull => Some(Self::WitnessRecordFull),
             Fault::SqliteBusy => Some(Self::SqliteBusy),
             Fault::ReadersHeld => Some(Self::ReadersHeld),
             Fault::WalMoved => Some(Self::WalMoved),
@@ -932,6 +945,7 @@ pub const fn policy(fault: &Fault) -> Policy {
         | Fault::LocalDiskFull
         | Fault::LocalIo
         | Fault::LocalFsyncFailed
+        | Fault::WitnessRecordFull
         | Fault::SqliteBusy
         | Fault::ReadersHeld
         | Fault::WalMoved
@@ -1147,7 +1161,7 @@ impl Fault {
             CompactError::Inputs(_) | CompactError::SnapshotLevel { .. } => {
                 Self::Bug(BugSite::CompactionInputs)
             }
-            CompactError::Bug(fault) => *fault,
+            CompactError::Unwitnessed(fault) | CompactError::Bug(fault) => *fault,
         }
     }
 
@@ -1174,6 +1188,7 @@ impl Fault {
             | Self::LocalDiskFull
             | Self::LocalIo
             | Self::LocalFsyncFailed
+            | Self::WitnessRecordFull
             | Self::WalSyncFailed
             | Self::SqliteBusy
             | Self::ReadersHeld

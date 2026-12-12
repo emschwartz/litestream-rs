@@ -72,7 +72,7 @@ use lsr_ltx::{Event, Header, PageChecksum, PageNo, PageSize, Txid};
 use lsr_wal::WalReader;
 
 use crate::fault::Fault;
-use crate::fault::role::Role;
+use crate::fault::role::Remote;
 use crate::inventory::{Inventory, InventoryError};
 use crate::layout::{FileKey, Level};
 use crate::ltx_read::{LtxRead, ReadFault};
@@ -104,7 +104,7 @@ impl From<Fault> for CheckError {
 /// call (a read, a listing page) or a replica changing under the restore is the store's fault,
 /// retried as such; a history that does not plan, a file or database that does not verify, or a
 /// listing no real store returns is the replica's damage.
-pub(crate) fn restore_fault<R: Role>(err: &RestoreError) -> CheckError {
+pub(crate) fn restore_fault<R: Remote>(err: &RestoreError) -> CheckError {
     match err {
         RestoreError::Store(StoreError::Corrupt { .. } | StoreError::RootRefused { .. })
         | RestoreError::Inventory(
@@ -235,7 +235,7 @@ impl Check {
     ///
     /// # Errors
     /// The [`Fault`] a read met; a damaged replica is [`Check::Unrestorable`], not an error.
-    pub(crate) async fn begin<F: Read + Seek, P: PageSource, R: Role>(
+    pub(crate) async fn begin<F: Read + Seek, P: PageSource, R: Remote>(
         reader: Option<&mut WalReader<F>>,
         (committed, page_size): (CommittedRead, PageSize),
         db: &mut P,
@@ -264,7 +264,7 @@ impl Check {
     ///
     /// # Errors
     /// As [`Self::begin`].
-    pub(crate) async fn step<R: Role>(self, remote: &R, budget: u64) -> Result<Self, Fault> {
+    pub(crate) async fn step<R: Remote>(self, remote: &R, budget: u64) -> Result<Self, Fault> {
         let Self::Restoring { tip, restore } = self else {
             return Ok(self);
         };
@@ -279,7 +279,7 @@ impl Check {
         }
     }
 
-    fn failed<R: Role>(tip: Txid, err: &RestoreError) -> Result<Self, Fault> {
+    fn failed<R: Remote>(tip: Txid, err: &RestoreError) -> Result<Self, Fault> {
         match restore_fault::<R>(err) {
             CheckError::Unrestorable => Ok(Self::Unrestorable { tip }),
             CheckError::Fault(fault) => Err(fault),
@@ -379,7 +379,12 @@ pub(crate) enum ByCounter {
 ///
 /// # Errors
 /// The [`Fault`] a read met, or the WAL moving under the local reads.
-pub(crate) async fn older_by_counter<W: WalSource, P: PageSource, L: Role, R: Role>(
+pub(crate) async fn older_by_counter<
+    W: WalSource,
+    P: PageSource,
+    L: crate::fault::role::Local,
+    R: Remote,
+>(
     wal: &mut W,
     reader: Option<&mut WalReader<W::Wal>>,
     (committed, page_size): (CommittedRead, PageSize),
@@ -427,7 +432,7 @@ enum Holds {
 /// chain to `tip` below what they covered, at most [`COUNTER_FILES`] of its files. `None`
 /// when none read holds it, or the walk meets a file that does not verify or is longer than
 /// [`COUNTER_FILE_BYTES`].
-async fn newest_page<L: Role, R: Role>(
+async fn newest_page<L: crate::fault::role::Local, R: Remote>(
     (staging, remote, inventory): (&L, &R, &Inventory),
     tip: Txid,
     root: PageNo,
@@ -475,7 +480,10 @@ async fn newest_page<L: Role, R: Role>(
 
 /// The staged level-0 files that end at or below `tip`, newest first, at most
 /// [`COUNTER_STAGED_FILES`] of them.
-async fn staged_through<L: Role>(staging: &L, tip: Txid) -> Result<Vec<FileKey>, Fault> {
+async fn staged_through<L: crate::fault::role::Local>(
+    staging: &L,
+    tip: Txid,
+) -> Result<Vec<FileKey>, Fault> {
     let mut keys = VecDeque::with_capacity(COUNTER_STAGED_FILES);
     let mut after = None;
     loop {

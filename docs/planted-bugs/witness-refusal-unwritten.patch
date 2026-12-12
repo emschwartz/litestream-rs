@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/witness_record/log.rs b/crates/core/src/witness_record/log.rs
+index 21d134361..32a85b7df 100644
+--- a/crates/core/src/witness_record/log.rs
++++ b/crates/core/src/witness_record/log.rs
+@@ -283,7 +283,8 @@ impl RecordLog {
+         durable: Durable,
+     ) -> Result<(), Fault> {
+         self.record.not_landed(durable);
+-        self.write(file)
++        let _ = file;
++        Ok(())
+     }
+ 
+     /// The put of `durable` got no settling answer, heard at `now`; the next write carries it.

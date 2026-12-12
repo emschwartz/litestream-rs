@@ -67,7 +67,7 @@ use lsr_ltx::{Timestamp, Txid};
 use lsr_wal::{OpenError, WalHeader, WalReader};
 
 use crate::env::Clock;
-use crate::fault::role::{Role, Staging};
+use crate::fault::role::{Local, Staging};
 use crate::fault::{BugSite, Fault, Next};
 use crate::layout::{FileInfo, FileKey};
 use crate::pages::PageChecksumTable;
@@ -643,7 +643,7 @@ struct Protocol<'a, W, P, C, L> {
     blocked: bool,
 }
 
-impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C, L> {
+impl<W: WalSource, P: PageSource, C: Checkpointer, L: Local> Protocol<'_, W, P, C, L> {
     fn reader(&mut self) -> Result<WalReader<W::Wal>, Fault> {
         let file = self
             .wal

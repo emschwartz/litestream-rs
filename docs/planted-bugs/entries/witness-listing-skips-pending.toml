@@ -1,0 +1,5 @@
+name = "witness-listing-skips-pending"
+fix = "claude/witness-record"
+package = "lsr-core"
+tests = ["a_put_with_no_answer_across_a_restart_settles"]
+unaided_miss = "The witness record's settlement rules run only in the core model and unit tests until the engine is wired to the record; no swarm run calls them."

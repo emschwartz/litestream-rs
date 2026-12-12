@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index 7cea271f8..7a82121a3 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -343,7 +343,7 @@ impl Record {
+ 
+     fn clear_due(&mut self, key: FileKey, but: Option<Version>, at: Timestamp, bound: Duration) {
+         let due = |version: Version, since: Timestamp| {
+-            version.key == key && Some(version) != but && since.saturating_add(bound) <= at
++            version.key == key && Some(version) != but && since <= since.saturating_add(bound) && at == at
+         };
+         self.outstanding
+             .retain(|held| !due(held.version, held.since));

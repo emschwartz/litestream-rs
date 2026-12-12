@@ -68,6 +68,8 @@ pub enum FaultKind {
     LocalIo,
     /// [`Fault::LocalFsyncFailed`].
     LocalFsyncFailed,
+    /// [`Fault::WitnessRecordFull`].
+    WitnessRecordFull,
     /// [`Fault::SqliteBusy`].
     SqliteBusy,
     /// [`Fault::ReadersHeld`].
@@ -106,7 +108,7 @@ pub enum FaultKind {
 
 impl FaultKind {
     /// Every fault, in the order of [`Fault`].
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::StoreTransient,
         Self::StoreThrottled,
         Self::StoreCredentials,
@@ -127,6 +129,7 @@ impl FaultKind {
         Self::LocalDiskFull,
         Self::LocalIo,
         Self::LocalFsyncFailed,
+        Self::WitnessRecordFull,
         Self::SqliteBusy,
         Self::ReadersHeld,
         Self::WritesHeld,
@@ -181,6 +184,7 @@ impl From<&Fault> for FaultKind {
             Fault::LocalDiskFull => Self::LocalDiskFull,
             Fault::LocalIo => Self::LocalIo,
             Fault::LocalFsyncFailed => Self::LocalFsyncFailed,
+            Fault::WitnessRecordFull => Self::WitnessRecordFull,
             Fault::SqliteBusy => Self::SqliteBusy,
             Fault::ReadersHeld => Self::ReadersHeld,
             Fault::WritesHeld => Self::WritesHeld,
@@ -247,6 +251,7 @@ pub fn stop_of(kind: FaultKind) -> Option<StopCause> {
         | FaultKind::LocalDiskFull
         | FaultKind::LocalIo
         | FaultKind::LocalFsyncFailed
+        | FaultKind::WitnessRecordFull
         | FaultKind::SqliteBusy
         | FaultKind::ReadersHeld
         | FaultKind::WritesHeld
@@ -319,6 +324,7 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
         FaultKind::LocalDiskFull => &[disk_full_on_staging],
         FaultKind::LocalIo => &[eio_on_wal_read],
         FaultKind::LocalFsyncFailed => &[fsync_fails_once],
+        FaultKind::WitnessRecordFull => &[],
         FaultKind::SqliteBusy => &[shm_header_mid_update],
         FaultKind::ReadersHeld => &[readers_hold_the_wal],
         FaultKind::WritesHeld => &[writes_held_through_a_checkpoint],
@@ -353,6 +359,11 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
 pub const fn fault_reason(kind: FaultKind) -> Option<&'static str> {
     if matches!(kind, FaultKind::Bug) {
         Some("every run fails on it: the oracle's BugFault violation")
+    } else if matches!(kind, FaultKind::WitnessRecordFull) {
+        Some(
+            "the witness record fills only when more puts are in doubt at once than it has room \
+             for, which no fault the simulator plants holds; core's record tests reach it",
+        )
     } else {
         None
     }

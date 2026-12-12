@@ -310,6 +310,8 @@ pub struct Chain {
     events: Vec<Event>,
     archive: Vec<PathBuf>,
     seen: BTreeSet<String>,
+    /// The witness record's file, kept across the chain's ticks.
+    record: lsr_core::MemRecordFile,
 }
 
 /// The real time in Unix milliseconds.
@@ -413,6 +415,7 @@ impl Chain {
             events: Vec::new(),
             archive: Vec::new(),
             seen: BTreeSet::new(),
+            record: lsr_core::MemRecordFile::new(),
         })
     }
 
@@ -441,6 +444,7 @@ impl Chain {
             staging: &self.staging,
             remote: &self.remote,
             clock: &clock,
+            record: &mut self.record,
             notice: &mut |_| {},
         };
         block_on(self.actor.tick(env, now))

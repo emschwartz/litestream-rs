@@ -323,6 +323,9 @@ pub struct World {
     pub remote_faults: FaultHandle,
     /// Staging's power-loss bookkeeping.
     pub volatile: VolatileHandle,
+    /// The witness record's file in the meta directory: kept across restarts, cut back to
+    /// its last sync by a power loss, and gone with the meta directory.
+    pub record: lsr_core::MemRecordFile,
     /// What the database really was.
     pub model: Model,
     /// What the engine has acknowledged.
@@ -530,6 +533,7 @@ impl World {
             staging_recorder: staging_recorder_log,
             remote_recorder: remote_recorder_log,
             volatile: volatile_handle,
+            record: lsr_core::MemRecordFile::new(),
             model,
             acked: Acked::new(),
             history,
@@ -894,6 +898,7 @@ impl World {
                         .power_loss(&self.volatile, &self.crash_entropy),
                 )
                 .unwrap_or_default();
+                self.record.power_loss(false);
                 self.log_history();
                 self.model.on_power_loss(
                     self.sqlite.salts(),

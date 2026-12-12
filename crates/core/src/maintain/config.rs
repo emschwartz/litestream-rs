@@ -20,6 +20,7 @@
 //! maintenance listing, so it changes when the replica is listed and never
 //! what a listing decides.
 
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -367,6 +368,37 @@ impl Maintenance {
     #[must_use]
     pub const fn snapshot_interval(&self) -> Interval {
         self.snapshot_interval
+    }
+
+    /// The pinned covers the witness record keeps room for: each level's outputs between two
+    /// compactions of the level above (the snapshot above the top level), and the snapshot,
+    /// twice over so a merge that runs late never waits on the record. A cover stays pinned
+    /// until one at its level or above holds its range. With Go's intervals that is 47 covers,
+    /// room for 94; the bound keeps the record a few kilobytes whatever is configured.
+    pub(crate) fn witness_chain(&self) -> NonZeroUsize {
+        const MOST: u64 = 4096;
+        let mut every: Vec<u64> = self.levels.iter().map(|level| level.millis()).collect();
+        every.push(self.snapshot_interval.millis());
+        let covers = every.windows(2).fold(1_u64, |covers, pair| match pair {
+            [this, next] => covers.saturating_add(next.div_ceil((*this).max(1))),
+            _ => covers,
+        });
+        let room = covers.saturating_mul(2).clamp(2, MOST);
+        usize::try_from(room)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .unwrap_or(NonZeroUsize::MIN)
+    }
+
+    /// The witness record's capacity: its level-0 slots, its chain of pinned covers, and the
+    /// outputs it keeps witnesses for while their put is unsettled.
+    pub(crate) fn witness_capacity(&self) -> crate::witness_record::Capacity {
+        use crate::witness_record::log::{SLOTS, UNSETTLED};
+        crate::witness_record::Capacity {
+            slots: SLOTS,
+            chain: self.witness_chain(),
+            unsettled: UNSETTLED,
+        }
     }
 
     /// How long snapshots are kept.

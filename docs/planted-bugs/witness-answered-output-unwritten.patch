@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/witness_record/log.rs b/crates/core/src/witness_record/log.rs
+index 21d134361..2694dc9e7 100644
+--- a/crates/core/src/witness_record/log.rs
++++ b/crates/core/src/witness_record/log.rs
+@@ -263,7 +263,7 @@ impl RecordLog {
+         durable: Durable,
+     ) -> (Own, Result<(), Fault>) {
+         let own = self.record.acknowledged(durable);
+-        let written = if durable.0.key().level() == Level::ZERO {
++        let written = if durable.0.key().level() != Level::SNAPSHOT || true {
+             Ok(())
+         } else {
+             self.write(file)

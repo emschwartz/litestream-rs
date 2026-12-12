@@ -2,10 +2,12 @@ use lsr_ltx::{Timestamp, Txid, TxidRange};
 
 use super::*;
 use crate::conformance::block_on;
+use crate::fault::role::Staging;
 use crate::layout::Level;
 use crate::mem::MemStore;
 use crate::mem::reread::Rereads;
 use crate::mem::short::{DigestLiar, SizeLiar};
+use crate::publish::ToLocal;
 use crate::store::PageLimit;
 
 fn key() -> FileKey {
@@ -19,8 +21,14 @@ fn write<S: ObjectStore>(
     mode: WriteMode,
 ) -> Result<Result<Published, Unpublished>, StoreError> {
     block_on(async {
-        let mut up =
-            Writer::begin(store, &key(), Timestamp::from_unix_millis(1), mode, None).await?;
+        let mut up = Writer::begin(
+            &Staging(store),
+            &key(),
+            Timestamp::from_unix_millis(1),
+            mode,
+            None,
+        )
+        .await?;
         up.write(&bytes[..2]).await?;
         up.write(&bytes[2..]).await?;
         Ok(up.commit().await)
@@ -149,7 +157,7 @@ fn an_open_upload_prints_its_key_what_it_wrote_and_its_mode() {
     let store = MemStore::new();
     let printed = block_on(async {
         let at = Timestamp::from_unix_millis(1);
-        let mut up = Writer::begin(&store, &key(), at, WriteMode::New, None)
+        let mut up = Writer::begin(&Staging(&store), &key(), at, WriteMode::New, None)
             .await
             .unwrap();
         up.write(b"abcd").await.unwrap();
@@ -160,9 +168,9 @@ fn an_open_upload_prints_its_key_what_it_wrote_and_its_mode() {
     assert!(printed.contains("written: 4"), "{printed}");
     assert!(printed.contains("mode: New"), "{printed}");
 }
-fn open_upload(store: &Rereads) -> Open {
+fn open_upload(store: &Rereads) -> Open<ToLocal> {
     block_on(Writer::begin(
-        store,
+        &Staging(store),
         &key(),
         Timestamp::from_unix_millis(1),
         WriteMode::Replace,

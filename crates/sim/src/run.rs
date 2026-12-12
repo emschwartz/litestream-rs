@@ -1032,6 +1032,7 @@ impl Runner {
         );
         let staging = self.w.staging.clone();
         let remote = self.w.remote.clone();
+        let mut record = self.w.record.clone();
         let clock = std::sync::Arc::clone(&self.w.sim_clock);
         // The tick's own reading is the first of its clock reads.
         let now = clock.now();
@@ -1048,6 +1049,7 @@ impl Runner {
                 staging: &staging,
                 remote: &remote,
                 clock: clock.as_ref(),
+                record: &mut record,
                 notice: &mut |event| {
                     if let Event::CheckingIdentity { .. } = event {
                         checking.set(true);
@@ -3784,6 +3786,7 @@ impl Runner {
             MetaOp::StripNewestOrigin => w.strip_newest_origin(),
             MetaOp::DeleteAll => {
                 self.takeover = None;
+                w.record.lose();
                 w.wipe_staging()
                     .map(|()| true)
                     .map_err(StagedEditError::from)
@@ -5038,6 +5041,7 @@ const fn still_imposed(stall: lsr_core::Stall) -> bool {
         | S::UploadChecksumMismatch
         | S::StagedLost
         | S::LocalDiskFull
+        | S::WitnessRecordFull
         | S::LocalIo
         | S::LocalFsyncFailed
         | S::SqliteBusy

@@ -152,6 +152,11 @@ policy_is!(
     Fault::LocalFsyncFailed,
     doubling()
 );
+policy_is!(
+    witness_record_full_waits_by_retrying,
+    Fault::WitnessRecordFull,
+    doubling()
+);
 policy_is!(sqlite_busy_retries, Fault::SqliteBusy, doubling());
 policy_is!(readers_held_retries, Fault::ReadersHeld, doubling());
 policy_is!(writes_held_waits, Fault::WritesHeld, Policy::Wait);
@@ -245,6 +250,7 @@ fn every_fault_has_a_named_policy_test() {
         | Fault::LocalDiskFull
         | Fault::LocalIo
         | Fault::LocalFsyncFailed
+        | Fault::WitnessRecordFull
         | Fault::SqliteBusy
         | Fault::ReadersHeld
         | Fault::WritesHeld
@@ -448,7 +454,7 @@ fn a_persistent_cause_and_its_stop_cause_round_trip() {
 
 /// Every fault, pinned by the match in [`every_fault_has_a_named_policy_test`]'s spirit: the
 /// array's length breaks when a variant is added.
-pub(crate) fn every_fault() -> [Fault; 37] {
+pub(crate) fn every_fault() -> [Fault; 38] {
     [
         Fault::StoreTransient,
         Fault::StoreThrottled { retry_after: None },
@@ -471,6 +477,7 @@ pub(crate) fn every_fault() -> [Fault; 37] {
         Fault::LocalDiskFull,
         Fault::LocalIo,
         Fault::LocalFsyncFailed,
+        Fault::WitnessRecordFull,
         Fault::WalSyncFailed,
         Fault::SqliteBusy,
         Fault::ReadersHeld,

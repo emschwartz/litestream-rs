@@ -1,0 +1,5 @@
+name = "witness-refusal-unwritten"
+fix = "claude/witness-record"
+package = "lsr-core"
+tests = ["a_refusal_costs_one_sync_and_the_other_settlements_ride_the_next_write"]
+unaided_miss = "The witness record's settlement rules run only in the core model and unit tests until the engine is wired to the record; no swarm run calls them."

@@ -111,6 +111,32 @@ fn a_steady_writer_reads_no_level_zero_file_back() {
     assert_eq!(bill.get(&(Request::Get, 0)), None, "{bill:?}");
 }
 
+/// The witness record's cost on a steady writer: one fdatasync per level-0 put (made before
+/// the put is sent; its answer rides the next write), and two per compaction output or snapshot
+/// (one before the put, one for its answer, which pins it). No other write is made.
+#[test]
+fn a_steady_writer_syncs_the_witness_record_once_per_put_and_twice_per_output() {
+    let mut rig = s3_like();
+    let mut actor = Actor::new(paced());
+    let start = 600_000_000;
+    let now = drive(&mut rig, &mut actor, start, start + 360_000);
+    let (mark, syncs) = (rig.remote.requests_made(), rig.record.syncs());
+    drive(&mut rig, &mut actor, now, now + 120_000);
+    let bill = bill(&rig, mark);
+    let syncs = rig.record.syncs() - syncs;
+    let level_zero = bill.get(&(Request::Put, 0)).copied().unwrap_or(0);
+    let outputs: usize = (1..=9)
+        .map(|level| bill.get(&(Request::Put, level)).copied().unwrap_or(0))
+        .sum();
+    eprintln!("record syncs {syncs}: {level_zero} level-0 puts, {outputs} outputs");
+    assert!(level_zero > 0 && outputs > 0, "{bill:?}");
+    assert_eq!(
+        usize::try_from(syncs).unwrap(),
+        level_zero + 2 * outputs,
+        "{bill:?}"
+    );
+}
+
 /// After the boot, which lists every level, a steady writer's whole listings never read the
 /// empty levels above the top (4 to 8): Go never lists them, and here they cost five LISTs
 /// per whole listing before.

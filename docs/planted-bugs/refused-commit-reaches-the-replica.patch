@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 2fb16a382..b73727acf 100644
+index 3874464ef..b4dcec3da 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1639,12 +1639,12 @@ impl Sending {
-             return Err(PutError::Before(BugSite::UploadNeverOpened.hit()));
+@@ -1744,12 +1744,12 @@ impl Sending {
+             Err(NotPublished::Store(unpublished)) => Err(unpublished),
+             Ok(published) => Ok(published),
          };
-         let answer = open.commit().await;
 +        reach.asked(MayHaveLanded(key));
          if let Err(unpublished) = &answer
              && notes.gave(unpublished.error())

@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index 7cea271f8..dca09e1e5 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -227,7 +227,6 @@ impl Record {
+         }
+         // A retry of a version held: its put is in flight again, so its age starts over.
+         if let Some(held) = self.pending.iter_mut().find(|held| held.version == version) {
+-            held.unanswered = None;
+             return Ok(Appended(version));
+         }
+         if self.outstanding.iter().any(|held| held.version == version) {

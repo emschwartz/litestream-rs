@@ -31,29 +31,52 @@
 //! exceptions it lists. [`crate::Retrying`] settles its own commits with the
 //! same [`settle`].
 
+use std::marker::PhantomData;
 use std::num::NonZeroU64;
 
-use lsr_ltx::Timestamp;
+use lsr_ltx::{FileChecksum, Timestamp};
 
+use crate::fault::BugSite;
+use crate::fault::role::Role;
 use crate::layout::{FileInfo, FileKey};
 use crate::store::{
     CorruptCause, DynUpload, Flight, ObjectStore, Reread, Rest, StoreError, Upload, WriteMode,
 };
 use crate::upload::Unsent;
+use crate::witness_record::Version;
+use crate::witness_record::log::{Unwritten, Witness};
+
+/// Where an upload publishes, which fixes how it may be committed: an upload to the replica
+/// only through [`Writer::publish`], with a durable witness of exactly what it wrote.
+pub(crate) trait Target {}
+
+/// The staging directory, or a store a tool writes outside any engine: [`Writer::commit`].
+#[derive(Debug)]
+pub(crate) struct ToLocal;
+
+/// The replica: [`Writer::publish`].
+#[derive(Debug)]
+pub(crate) struct ToReplica;
+
+impl Target for ToLocal {}
+impl Target for ToReplica {}
 
 /// An upload whose commit is checked against the bytes written. It borrows no store, so one
 /// can be kept between ticks.
-pub(crate) struct Writer<U> {
+pub(crate) struct Writer<U, T> {
     key: FileKey,
     upload: U,
     written: u64,
+    /// The last eight bytes written: an LTX file's own checksum once the file is whole.
+    tail: [u8; 8],
     mode: WriteMode,
+    target: PhantomData<fn() -> T>,
 }
 
 /// An upload begun and not committed, of any store: what the engine keeps of a file part-way
 /// sent. Dropping one does no I/O and leaves scratch the store's `remove_scratch` clears at
 /// the next boot, as a crash does.
-pub(crate) type Open = Writer<Box<dyn DynUpload>>;
+pub(crate) type Open<T> = Writer<Box<dyn DynUpload>, T>;
 
 /// Where an upload's parts stand ([`Writer::parts`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +131,7 @@ impl Handoff {
     /// What the store's answer was.
     pub(crate) async fn clear(
         &mut self,
-        open: &mut Open,
+        open: &mut Open<impl Sized>,
         rest: Rest,
         patient: bool,
     ) -> Result<bool, StoreError> {
@@ -131,7 +154,7 @@ impl Handoff {
     /// What the store's write returned.
     pub(crate) async fn send(
         &mut self,
-        open: &mut Open,
+        open: &mut Open<impl Sized>,
         out: &mut Vec<u8>,
         room: NonZeroU64,
     ) -> Result<Option<NonZeroU64>, StoreError> {
@@ -147,14 +170,14 @@ impl Handoff {
     }
 }
 
-impl<U> Writer<U> {
+impl<U, T> Writer<U, T> {
     /// The mode the store fixed when the upload began.
     pub(crate) const fn mode(&self) -> WriteMode {
         self.mode
     }
 }
 
-impl<U> std::fmt::Debug for Writer<U> {
+impl<U, T> std::fmt::Debug for Writer<U, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Writer")
             .field("key", &self.key)
@@ -222,13 +245,13 @@ impl Unpublished {
     }
 }
 
-impl<U: Upload> Writer<U> {
+impl<U: Upload, T> Writer<U, T> {
     /// Opens an upload of `key` in `store`, which `mode` says may or may not
-    /// replace an object already under the key.
+    /// replace an object already under the key. The store's role fixes how it may be committed.
     ///
     /// # Errors
     /// What the store's `begin_upload` returned.
-    pub(crate) async fn begin<S: ObjectStore<Upload = U>>(
+    pub(crate) async fn begin<S: Role<Upload = U, Target = T>>(
         store: &S,
         key: &FileKey,
         created_at: Timestamp,
@@ -240,12 +263,14 @@ impl<U: Upload> Writer<U> {
             key: *key,
             upload,
             written: 0,
+            tail: [0; 8],
             mode,
+            target: PhantomData,
         })
     }
 
     /// The same upload with its store's type erased.
-    pub(crate) fn boxed(self) -> Open
+    pub(crate) fn boxed(self) -> Open<T>
     where
         U: 'static,
     {
@@ -254,7 +279,9 @@ impl<U: Upload> Writer<U> {
             key: self.key,
             upload,
             written: self.written,
+            tail: self.tail,
             mode: self.mode,
+            target: PhantomData,
         }
     }
 
@@ -294,6 +321,20 @@ impl<U: Upload> Writer<U> {
     fn wrote(&mut self, chunk: &[u8]) {
         let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
         self.written = self.written.saturating_add(len);
+        // At most the last eight bytes move, whatever the chunk's size.
+        for byte in chunk.iter().rev().take(8).rev() {
+            self.tail.rotate_left(1);
+            if let Some(end) = self.tail.last_mut() {
+                *end = *byte;
+            }
+        }
+    }
+
+    /// The version this upload holds once whole: its key, the bytes written and the LTX file
+    /// checksum they end with. `None` when they end with no flagged checksum.
+    fn version(&self) -> Option<Version> {
+        let checksum = FileChecksum::from_raw(u64::from_be_bytes(self.tail))?;
+        Some(Version::new(self.key, self.written, checksum))
     }
 
     /// Whether the upload's parts are all answered, without starting its last part.
@@ -316,16 +357,13 @@ impl<U: Upload> Writer<U> {
         self.upload.abort().await
     }
 
-    /// Publishes the object into the store it was begun in, checked against the bytes written.
-    ///
-    /// # Errors
-    /// [`Unpublished`], saying what the store left under the key.
-    pub(crate) async fn commit(self) -> Result<Published, Unpublished> {
+    async fn commit_unchecked(self) -> Result<Published, Unpublished> {
         let Self {
             key,
             upload,
             written,
             mode,
+            ..
         } = self;
         let info = match upload.commit().await {
             Ok(info) => info,
@@ -337,6 +375,66 @@ impl<U: Upload> Writer<U> {
             WriteMode::Replace => HowPublished::Replaced,
         };
         Ok(Published { info, how })
+    }
+}
+
+impl<U: Upload> Writer<U, ToLocal> {
+    /// Publishes the object into the staging directory, or a tool's store, checked against the
+    /// bytes written.
+    ///
+    /// # Errors
+    /// [`Unpublished`], saying what the store left under the key.
+    pub(crate) async fn commit(self) -> Result<Published, Unpublished> {
+        self.commit_unchecked().await
+    }
+}
+
+/// Why a publish to the replica did not publish.
+#[derive(Debug)]
+pub(crate) enum NotPublished {
+    /// No witness of the version could be made durable: nothing was sent.
+    Unwritten(Unwritten),
+    /// The commit failed.
+    Store(Unpublished),
+}
+
+impl<U: Upload> Writer<U, ToReplica> {
+    /// Publishes the object into the replica: a witness of exactly the bytes written (key,
+    /// length, LTX file checksum) is made durable first, the commit is sent only then, and the
+    /// store's answer proves the version this engine's own. The one way to commit an upload to
+    /// the replica.
+    ///
+    /// # Errors
+    /// [`NotPublished::Unwritten`] before anything is sent; [`NotPublished::Store`] as
+    /// [`Writer::commit`] says.
+    pub(crate) async fn publish(
+        self,
+        witness: &mut Witness<'_>,
+    ) -> Result<Published, NotPublished> {
+        let version = self.version().ok_or_else(|| {
+            NotPublished::Unwritten(Unwritten::Fault(BugSite::PublishedNoChecksum.hit()))
+        })?;
+        let durable = witness.durable(version).map_err(NotPublished::Unwritten)?;
+        match self.commit_unchecked().await {
+            Ok(published) => {
+                // A failed write of the answered output leaves the proof in memory for the next
+                // write; a crash before it leaves the put unsettled, for a listing to prove.
+                let _unwritten = witness.acknowledged(durable);
+                Ok(published)
+            }
+            Err(unpublished @ (Unpublished::Taken(_) | Unpublished::Rejected(_))) => {
+                // The store's answer says this attempt left nothing of its own under the key.
+                witness
+                    .not_landed(durable)
+                    .map_err(|fault| NotPublished::Unwritten(Unwritten::Fault(fault)))?;
+                Err(NotPublished::Store(unpublished))
+            }
+            Err(unpublished) => {
+                // No answer that settles it: the put may still land.
+                witness.unanswered(durable);
+                Err(NotPublished::Store(unpublished))
+            }
+        }
     }
 }
 

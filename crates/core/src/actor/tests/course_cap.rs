@@ -37,6 +37,7 @@ impl Rig {
     fn lose_staged(&mut self, actor: &mut Actor, from: u64, now: i64) -> Tick {
         use crate::fault::role::{Replica, Staging};
         let mut env = Env {
+            record: &mut self.record,
             wal: &mut self.wal,
             db: &mut self.db,
             ck: &mut self.ck,

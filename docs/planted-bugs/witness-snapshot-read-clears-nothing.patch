@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index ba97b49ff..27fc9dd31 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -341,7 +341,7 @@ impl Record {
+         bound: Duration,
+     ) -> Result<Own, Unproven> {
+         let own = self.prove(seen);
+-        self.clear_due(seen.0.key, Some(seen.0), listed_at, bound);
++        let _ = (listed_at, bound);
+         own
+     }
+ 

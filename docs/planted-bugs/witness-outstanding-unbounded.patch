@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index 7cea271f8..6d1789d94 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -244,7 +244,6 @@ impl Record {
+                 .iter()
+                 .any(|held| replaces(version.key, held.key));
+             if self.output.is_some()
+-                || self.outstanding.len() >= self.unsettled.get()
+                 || (self.covers.len() >= self.chain.get() && !replaces_one)
+             {
+                 return Err(Full);

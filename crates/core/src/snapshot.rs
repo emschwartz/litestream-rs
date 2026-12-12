@@ -28,16 +28,17 @@ use lsr_ltx::{Header, HeaderFields, PageChecksum, PageSize, Timestamp};
 use lsr_wal::{CommittedEnd, OpenError, PageMap, Salts, WalReader};
 use thiserror::Error;
 
-use crate::fault::role::Role;
+use crate::fault::role::Remote;
 use crate::fault::{BugSite, Fault};
 use crate::layout::{FileInfo, FileKey};
 use crate::pages::PageChecksumTable;
 use crate::position::{Continuity, ReadLockHold, SyncedThrough};
-use crate::publish::{Handoff, Open, Writer};
+use crate::publish::{Handoff, NotPublished, Open, ToReplica, Writer};
 use crate::source::{CommittedRead, PageSource, SourceError, WalSource};
 use crate::store::{Rest, WriteMode};
 use crate::sync::{Filling, PageFrom, Plan, clamp, scan_whole};
 use crate::verify::LivePages;
+use crate::witness_record::log::Witness;
 
 /// A snapshot that was not written. Nothing of this attempt is visible under `key`, unless
 /// the store took the commit at another size (`UploadAmbiguous`): the caller deletes the key
@@ -61,18 +62,16 @@ pub struct SnapshotFailed {
 /// # Errors
 /// [`SnapshotFailed`]. Retrying the same call is safe: the key is the same and
 /// a commit replaces whatever an earlier, rejected one left under it.
-pub(crate) async fn write_snapshot<W: WalSource, P: PageSource, S: Role>(
+pub(crate) async fn write_snapshot<W: WalSource, P: PageSource, S: Remote>(
     proof: &SyncedThrough,
-    wal: &mut W,
-    db: &mut P,
-    pages: &mut PageChecksumTable,
-    remote: &S,
+    (wal, db, pages): (&mut W, &mut P, &mut PageChecksumTable),
+    (remote, witness): (&S, &mut Witness<'_>),
     now: Timestamp,
 ) -> Result<FileInfo, SnapshotFailed> {
     let mut snapshot = Snapshotting::begin(proof, wal, remote, now, false).await?;
     let key = snapshot.key();
     match snapshot
-        .slice::<_, _, S>((wal, db, pages), u64::MAX, true)
+        .slice::<_, _, S>((wal, db, pages), witness, u64::MAX, true)
         .await
     {
         Ok(Some(info)) => Ok(info),
@@ -161,7 +160,7 @@ pub(crate) struct Snapshotting {
     commit: NonZeroU32,
     page_size: PageSize,
     filling: Filling,
-    open: Option<Open>,
+    open: Option<Open<ToReplica>>,
     pub(crate) handoff: Handoff,
     pinned: bool,
 }
@@ -173,7 +172,7 @@ impl Snapshotting {
     ///
     /// # Errors
     /// [`SnapshotFailed`]; nothing was written.
-    pub(crate) async fn begin<W: WalSource, S: Role>(
+    pub(crate) async fn begin<W: WalSource, S: Remote>(
         proof: &SyncedThrough,
         wal: &mut W,
         remote: &S,
@@ -235,9 +234,10 @@ impl Snapshotting {
     ///
     /// # Errors
     /// The fault; the caller aborts the upload ([`Self::abort`]).
-    pub(crate) async fn slice<W: WalSource, P: PageSource, S: Role>(
+    pub(crate) async fn slice<W: WalSource, P: PageSource, S: Remote>(
         &mut self,
         (wal, db, pages): (&mut W, &mut P, &mut PageChecksumTable),
+        witness: &mut Witness<'_>,
         budget: u64,
         patient: bool,
     ) -> Result<Option<FileInfo>, Fault> {
@@ -281,7 +281,10 @@ impl Snapshotting {
             .open
             .take()
             .ok_or_else(|| BugSite::UploadNeverOpened.hit())?;
-        let published = open.commit().await.map_err(|err| S::fault(err.error()))?;
+        let published = open.publish(witness).await.map_err(|err| match err {
+            NotPublished::Unwritten(why) => why.fault(),
+            NotPublished::Store(err) => S::fault(err.error()),
+        })?;
         Ok(Some(published.info()))
     }
 

@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index 7cea271f8..2dc7a1141 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -373,9 +373,6 @@ impl Record {
+         for held in &mut self.pending {
+             held.unanswered = Some(now);
+         }
+-        if let Some(version) = self.output.take() {
+-            self.outstand(version, now);
+-        }
+     }
+ 
+     fn outstand(&mut self, version: Version, since: Timestamp) {

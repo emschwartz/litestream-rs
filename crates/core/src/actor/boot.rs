@@ -4,6 +4,8 @@
 //! after them run a boot, call them and own the retries.
 
 use super::*;
+use crate::fault::role::{Local, Remote};
+use crate::witness_record::log::RecordLog;
 
 pub(super) struct Booted {
     /// The newest staged file, or the replica's newest level-0 file.
@@ -88,7 +90,7 @@ impl BootGate {
     /// flight: the record then reaches the id after it too, the two ids the bridge takes
     /// (`docs/decisions/D425.md`), so the next boot remembers the doubt and takes a stale bridge
     /// that lands first as its own.
-    pub(super) async fn vouch<R: Role>(
+    pub(super) async fn vouch<R: Remote>(
         self,
         remote: &R,
         tip: Option<Txid>,
@@ -166,7 +168,7 @@ impl BootGate {
 /// the replica's contents. A refusal for want of permission is noted in `denied`, skipped, and
 /// not asked again by this process; the listing right after fails the same way if the
 /// permission it needs is missing too. Any other failure is the replica not answering.
-async fn remove_scratch<L: Role, R: Role>(
+async fn remove_scratch<L: Local, R: Remote>(
     staging: &L,
     remote: &R,
     denied: &mut bool,
@@ -205,7 +207,7 @@ pub(super) enum Dropped {
 /// Boot's scratch removal and listing: the upload state to start from, the transaction the
 /// staged files diverge from the replica at, if they do, and the gate. Nothing in staging is
 /// read or deleted here: a boot that cannot reach the replica leaves it as it found it.
-pub(super) async fn boot_listing<L: Role, R: Role>(
+pub(super) async fn boot_listing<L: Local, R: Remote>(
     staging: &L,
     remote: &R,
     denied: &mut bool,
@@ -231,6 +233,9 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
         Some(Txid::MAX),
         (None, Some(Txid::MAX)),
         other_writer,
+        // The boot restamped every unsettled witness at its own time, so no listing it makes
+        // can clear one; the first listing after the age bound settles them.
+        None,
     )
     .await;
     let (upload, diverged, empty, inventory) = match listed {
@@ -324,7 +329,7 @@ pub(super) struct BootStaged {
 /// the key on the replica (a read, since a listing may lag), the key stays as
 /// the replica holds it and is confirmed: new content never takes a
 /// transaction the replica holds, so the snapshot goes above it.
-async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
+async fn boot_staged<L: Local, R: Remote, W: std::io::Read + std::io::Seek>(
     (staging, remote): (&L, &R),
     listed: Listed,
     suspect: &mut Option<FileKey>,
@@ -424,7 +429,7 @@ pub(super) struct Judged {
 /// file's size: a snapshot records every page it reads. The quiet files are kept for every
 /// course: a pending file that holds no commit stays no commit when this boot takes a snapshot
 /// of its own, and dated by its stamp it would trip the age bound after a long pause.
-pub(super) async fn boot_seed<R: Role>(
+pub(super) async fn boot_seed<R: Remote>(
     remote: &R,
     course: &Course,
     confirmed: Option<Txid>,
@@ -453,7 +458,7 @@ pub(super) async fn boot_seed<R: Role>(
 
 /// The pass over the staged files and recovery. Both judge the WAL on one wal-index read and
 /// one reader opened after it, and no range past that committed end.
-pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>(
+pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Local, R: Remote>(
     env: &mut Env<'_, W, P, C, L, R>,
     mut listed: Listed,
     (suspect, checks): (&mut Option<FileKey>, Checks<'_>),
@@ -495,7 +500,7 @@ pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>
 /// boot stops with `OtherWriter` unless the gate is off or a takeover record
 /// covers them; then the verdict is the one recovery gives without the gate,
 /// a snapshot above them.
-async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
+async fn boot_recover<W: WalSource, P: PageSource, C, L: Local, R: Remote>(
     env: &mut Env<'_, W, P, C, L, R>,
     mut reader: Option<&mut WalReader<W::Wal>>,
     (len, committed): (Option<WalFileLen>, CommittedRead),
@@ -667,7 +672,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
 /// the replica's newest file's, since the next file goes on its prefix. A newest
 /// staged file unusable as a position names nothing: it can never be
 /// uploaded (it gets no witness), so its page size constrains no file.
-async fn prefix_page_size<R: Role>(
+async fn prefix_page_size<R: Remote>(
     newest_staged: Option<&NewestStagedFile>,
     confirmed: Option<Txid>,
     remote: &R,
@@ -693,7 +698,7 @@ pub(super) const PAGE_SIZE_HEADERS: usize = 8;
 /// other bytes) says nothing, so the next newest file is read; when none of the newest
 /// [`PAGE_SIZE_HEADERS`] decodes, the replica is corrupt as far as a boot can tell. Taking no
 /// answer for no constraint let a boot snapshot a new page size onto the prefix.
-async fn replica_page_size<R: Role>(remote: &R) -> Result<Option<PageSize>, Fault> {
+async fn replica_page_size<R: Remote>(remote: &R) -> Result<Option<PageSize>, Fault> {
     let inventory = Inventory::load(remote)
         .await
         .map_err(|err| inventory_fault::<R>(&err))?;
@@ -863,7 +868,7 @@ impl Actor {
     /// of it once [`state::FAIR_SHARE`] ticks in a row ended in that work, as an upload does
     /// (`owed_upload`): an application that never stops writing does not keep the engine from
     /// seeing the store answer.
-    pub(super) async fn boot<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    pub(super) async fn boot<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
@@ -899,7 +904,7 @@ impl Actor {
     /// Lists the replica, checks the pending staged files
     /// (`crate::witness`), reads the newest staged file left and
     /// recovers (in that order). A failure anywhere boots again from the start.
-    async fn boot_attempt<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    async fn boot_attempt<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
@@ -913,6 +918,13 @@ impl Actor {
         self.end_sliced().await;
         let mut in_flight = std::mem::take(&mut self.engine.in_flight);
         let unsent = in_flight.stop().await;
+        // The witness record is read again at every boot: what its file holds is the record. A
+        // meta directory without one (an older engine's, or a new one) gets it here, empty.
+        let capacity = self.kept.cfg.maintenance.witness_capacity();
+        let record = match RecordLog::open(&mut *env.record, capacity, now) {
+            Ok((record, _opened)) => record,
+            Err(fault) => return self.boot_failed(fault, took(), now),
+        };
         let mut listed = match self.boot_listed(env, takeover, &unsent).await {
             Ok(listed) => listed,
             Err(step) => {
@@ -997,6 +1009,7 @@ impl Actor {
                 empty,
                 ..state::Maintain::default()
             },
+            record: Some(record),
             ..Engine::fresh()
         };
         // The suspect, the pass's or the newest file's, stood until a boot judged it: a boot cut

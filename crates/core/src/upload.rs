@@ -106,18 +106,24 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lsr_ltx::{Decoder, Txid, TxidRange, Verified};
 
-use crate::fault::role::{Replica, Role, Staging};
+use crate::fault::role::{Local, Remote, Role};
+#[cfg(any(test, feature = "testing"))]
+use crate::fault::role::{Replica, Staging};
 use crate::fault::{BugSite, Fault, OtherWriter};
 use crate::inventory::{EmptyLevels, Inventory, InventoryError};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::ltx_read::verified;
-use crate::publish::{self, Open, Parts, Unpublished, Writer};
+use crate::publish::{self, NotPublished, Open, Parts, ToReplica, Unpublished, Writer};
 use crate::reach::{Remember, ReplicaReach};
 use crate::store::{
     Again, BoxFuture, Flight, ListAt, ObjectStore, Opened, PageLimit, ReadLen, Reread, Rest,
     Seeing, Seen, StoreError, StoreOp, WriteMode,
 };
 use crate::witness::{Witnessed, Witnesses};
+use crate::witness_record::Version;
+#[cfg(any(test, feature = "testing"))]
+use crate::witness_record::log::RecordLog;
+use crate::witness_record::log::Witness;
 
 /// How much of a staged file is read at once.
 const CHUNK: ReadLen = ReadLen::or_chunk(256 * 1024);
@@ -269,6 +275,7 @@ pub(crate) fn plan_upload(
 /// that shows the replica ahead of `newest_staged` or behind what was confirmed, a
 /// staged file that is missing or fails verification: persistent faults
 /// (another writer, a replica that went backwards) and `StagedLost`.
+#[cfg(any(test, feature = "testing"))]
 pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
     state: UploadState,
     staging: &L,
@@ -277,18 +284,31 @@ pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
     witnesses: &Witnesses,
 ) -> Result<Uploaded, UploadFailed> {
     let (staging, remote) = (&Staging(staging), &Replica(remote));
+    // Outside an engine there is no record to keep: each call witnesses its puts in memory, in
+    // the smallest record, since a call ends at its first put with no answer.
+    let mut file = crate::MemRecordFile::new();
+    let capacity = crate::witness_record::Capacity {
+        slots: std::num::NonZeroUsize::MIN.saturating_add(1),
+        chain: std::num::NonZeroUsize::MIN,
+        unsettled: std::num::NonZeroUsize::MIN,
+    };
+    let opened = RecordLog::open(&mut file, capacity, lsr_ltx::Timestamp::from_unix_millis(0));
+    let mut log = Some(opened.map_err(|fault| fail(state, fault))?.0);
     // Outside an engine nothing is configured: the default response to another writer.
     let with = (witnesses, WriteMode::New, OtherWriter::Stop);
     let mut in_flight = InFlight::default();
     let mut reach = ReplicaReach::at(state);
     loop {
         let mut budget = SLICE.get();
+        let mut witness =
+            Witness::new(&mut log, &mut file, lsr_ltx::Timestamp::from_unix_millis(0));
         let step = upload_step(
             &mut reach,
             (staging, remote),
             newest_staged,
             with,
             (&mut in_flight, &mut budget),
+            &mut witness,
         );
         if let Some(uploaded) = step.await? {
             return Ok(uploaded);
@@ -303,12 +323,13 @@ pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
 ///
 /// # Errors
 /// As [`upload_next`]. A failed step leaves nothing in flight.
-pub(crate) async fn upload_step<L: Role, S: Role>(
+pub(crate) async fn upload_step<L: Local, S: Remote>(
     reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
     newest_staged: Option<Txid>,
     (witnesses, mode, other_writer): (&Witnesses, WriteMode, OtherWriter),
     (in_flight, budget): (&mut InFlight, &mut u64),
+    witness: &mut Witness<'_>,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
     let plan = plan_upload(&state, newest_staged, witnesses);
@@ -324,8 +345,16 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
         })),
         (UploadPlan::List, _) => {
             let ids = (reach.vouched(), own_bound(reach));
-            let (listed, _, _) =
-                list_step(state, staging, remote, newest_staged, ids, other_writer).await?;
+            let (listed, _, _) = list_step(
+                state,
+                staging,
+                remote,
+                newest_staged,
+                ids,
+                other_writer,
+                Some(witness),
+            )
+            .await?;
             Ok(Some(listed))
         }
         (UploadPlan::Upload(key), Some(sending)) => {
@@ -337,7 +366,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             let stores = (staging, remote);
             let flight = (in_flight, budget);
             let how = (mode, other_writer);
-            put_step(reach, stores, sending, newest_staged, flight, how).await
+            put_step(reach, stores, sending, newest_staged, flight, how, witness).await
         }
         // No witness: the file is refused unread, as a lost one is.
         (UploadPlan::Upload(_), None) => Err(fail(state, Fault::StagedLost)),
@@ -377,18 +406,24 @@ pub(crate) fn inventory_fault<R: Role>(err: &InventoryError) -> Fault {
 /// empty (the boot keeps that for maintenance, `EmptyLevels`), and the listing itself (the
 /// boot judges its staged copies against it, [`staged_replaced`]). `other_writer` is the
 /// configured response to another writer: one that continues past it checks nothing.
-pub(crate) async fn list_step<L: Role, S: Role>(
+pub(crate) async fn list_step<L: Local, S: Role>(
     state: UploadState,
     staging: &L,
     remote: &S,
     newest_staged: Option<Txid>,
     (vouched, own): (Option<Txid>, Option<Txid>),
     other_writer: OtherWriter,
+    witness: Option<&mut Witness<'_>>,
 ) -> Result<(Uploaded, EmptyLevels, Inventory), UploadFailed> {
     let starts = Level::ALL.map(ListAt::first);
     let inventory = Inventory::load_from(remote, &starts)
         .await
         .map_err(|err| fail(state, inventory_fault::<S>(&err)))?;
+    if let Some(witness) = witness {
+        settle_listed(remote, &inventory, witness)
+            .await
+            .map_err(|fault| fail(state, fault))?;
+    }
     let mut empty = EmptyLevels::default();
     empty.learn(&inventory, &starts);
     let confirmed = state.confirmed();
@@ -481,7 +516,7 @@ fn held_above(inventory: &Inventory, txid: Txid) -> bool {
 /// newest level-0 key is judged: one that ends below it is behind the replica (a backup put
 /// back, another database's staging), whose lengths say nothing about another writer, and
 /// the boot's page size and identity checks judge it.
-pub(crate) async fn staged_replaced<L: Role>(
+pub(crate) async fn staged_replaced<L: Local>(
     staging: &L,
     inventory: &Inventory,
 ) -> Result<Option<Txid>, Fault> {
@@ -556,7 +591,7 @@ enum TailVerdict {
 /// the same key; `size` is the replica object's listed size. Only the newest key is read
 /// back: an older one was confirmed by its own commit, and reading every key at boot would
 /// be a whole replica scan.
-async fn judge_tail<L: Role, S: Role>(
+async fn judge_tail<L: Local, S: Role>(
     (staging, remote): (&L, &S),
     key: FileKey,
     size: u64,
@@ -653,7 +688,7 @@ async fn judge_tail<L: Role, S: Role>(
 /// it would put this engine's next file over another writer's database
 /// (`docs/decisions/D497.md`). The replica's header comes from the read that verifies the
 /// object, which confirming it takes anyway; the bridge's comes from staging.
-async fn bridge_second_id<L: Role, S: Role>(
+async fn bridge_second_id<L: Local, S: Role>(
     staging: &L,
     remote: &S,
     bridge: &FileKey,
@@ -683,7 +718,7 @@ async fn bridge_second_id<L: Role, S: Role>(
 ///
 /// # Errors
 /// The staging store's fault when the read fails other than for a missing or unusable file.
-async fn claims<L: Role>(
+async fn claims<L: Local>(
     staging: &L,
     bridge: &FileKey,
     theirs: Option<lsr_wal::WalChecksum>,
@@ -714,7 +749,7 @@ enum Length {
 ///
 /// # Errors
 /// Either store's fault when a read fails.
-async fn same_ends<L: Role, S: Role>(
+async fn same_ends<L: Local, S: Role>(
     staging: &L,
     remote: &S,
     key: &FileKey,
@@ -748,7 +783,7 @@ async fn same_ends<L: Role, S: Role>(
 const END_PROBE: ReadLen = ReadLen::or_chunk(2);
 
 /// Streams both copies and compares them chunk by chunk.
-pub(crate) async fn same_bytes<L: Role, S: Role>(
+pub(crate) async fn same_bytes<L: Local, S: Role>(
     staging: &L,
     remote: &S,
     key: &FileKey,
@@ -795,6 +830,61 @@ pub(crate) async fn remote_verifies<S: Role>(remote: &S, key: &FileKey) -> Resul
         .map(|summary| summary.is_some())
 }
 
+/// Settles each witness the record holds for a put that got no settling answer against a listing
+/// of every level made at the witness's time or after it: a key the listing does not show clears
+/// the witnesses there old enough (`witness_record::log::AGE_BOUND`), and a key it shows is read
+/// whole: a version the record holds is proven, and the other attempts there old enough clear.
+/// The store is trusted to list what it holds, as every listing here trusts it (a store whose
+/// listings lag its writes is unsupported, docs/decisions/D173.md).
+///
+/// The read is made only when an output's answer was lost and its key is listed, where Go reads
+/// nothing: one whole read of that output, once, in place of a stop the next boot would make on
+/// an output it cannot vouch for (see the witness record's decision file).
+///
+/// # Errors
+/// The store's fault when a read fails.
+pub(crate) async fn settle_listed<S: Role>(
+    remote: &S,
+    inventory: &Inventory,
+    witness: &mut Witness<'_>,
+) -> Result<(), Fault> {
+    for key in witness.unsettled_keys() {
+        let listed = inventory
+            .level(key.level())
+            .iter()
+            .any(|file| file.key == key);
+        if !listed {
+            witness.absent(key);
+            continue;
+        }
+        // A listed level-0 key is the tail's to judge, by its ends: a whole read as well would be
+        // a request Go does not make. It stays unsettled until a merge covers it or a read the
+        // engine makes anyway proves it.
+        if key.level() == Level::ZERO {
+            continue;
+        }
+        let mut read = crate::ltx_read::LtxRead::new(key, CHUNK);
+        let summary = match read
+            .read_verified(remote, |_| Ok::<(), std::convert::Infallible>(()))
+            .await
+        {
+            Ok(summary) => summary,
+            Err(crate::ltx_read::ReadFault::Store(err)) => return Err(S::fault(&err)),
+            // A torn object proves nothing: the witness waits, and the tail's own judge decides.
+            Err(crate::ltx_read::ReadFault::Decode(_)) => continue,
+            Err(crate::ltx_read::ReadFault::Rejected(never)) => match never {},
+        };
+        if summary.header().txids() != key.range() {
+            continue;
+        }
+        let version = Version::new(key, read.bytes_read(), summary.trailer().file_checksum());
+        // An object the record cannot prove changes no decision here: the listing's own judges
+        // of the tail and of replaced files decide what it is, as they did before the record.
+        witness.read_back(crate::witness_record::Verified::decoded(version));
+    }
+    Ok(())
+}
+
 /// Whether the replica's object `key` fails verification on two reads in a
 /// row. Writing over it is decided by this, never by one read: a read that
 /// came back wrong says nothing about the stored bytes, and a verifying
@@ -805,7 +895,7 @@ async fn remote_torn<S: Role>(remote: &S, key: &FileKey) -> Result<bool, Fault> 
 
 /// What verified of the staged file `key`: its summary when it verifies whole and names
 /// exactly `key`. A missing or unusable one does not; any other store error is the fault.
-async fn staged_verified<L: Role>(staging: &L, key: &FileKey) -> Result<Option<Verified>, Fault> {
+async fn staged_verified<L: Local>(staging: &L, key: &FileKey) -> Result<Option<Verified>, Fault> {
     match verified(staging, key, CHUNK, L::fault).await {
         Err(Fault::StagedLost) => Ok(None),
         other => other,
@@ -834,7 +924,7 @@ impl StagedPages {
     ///
     /// # Errors
     /// The staging store's fault when it cannot list, or lists with a cursor that stalls.
-    pub(crate) async fn next<L: Role>(
+    pub(crate) async fn next<L: Local>(
         &mut self,
         staging: &L,
     ) -> Result<Option<Vec<FileInfo>>, Fault> {
@@ -901,7 +991,7 @@ pub async fn staged_past<S: ObjectStore>(
 /// # Errors
 /// As [`StagedPages::next`].
 #[cfg(test)]
-pub(crate) async fn staged_from<L: Role>(
+pub(crate) async fn staged_from<L: Local>(
     staging: &L,
     from: Option<Txid>,
     most: usize,
@@ -926,7 +1016,7 @@ pub(crate) async fn staged_from<L: Role>(
 ///
 /// # Errors
 /// The staging store's fault when it cannot list or delete.
-pub(crate) async fn drop_staged_from<L: Role>(
+pub(crate) async fn drop_staged_from<L: Local>(
     staging: &L,
     from: Txid,
     unsent: &Unsent<'_>,
@@ -937,7 +1027,7 @@ pub(crate) async fn drop_staged_from<L: Role>(
     deleted
 }
 
-async fn delete_staged_from<L: Role>(
+async fn delete_staged_from<L: Local>(
     staging: &L,
     from: Txid,
     unsent: &Unsent<'_>,
@@ -1003,10 +1093,13 @@ enum Phase {
     Header { held: Vec<u8>, begin: Begin },
     /// The upload is begun, in the mode its writer holds ([`Open::mode`]), and the file is
     /// read on.
-    Body { open: Open, stopped: Stopped },
+    Body {
+        open: Open<ToReplica>,
+        stopped: Stopped,
+    },
     /// The file's last byte was read and the whole verified: only the upload's parts and its
     /// commit are left, so a send left in this phase waits for its parts.
-    Whole { open: Open },
+    Whole { open: Open<ToReplica> },
 }
 
 impl Default for Phase {
@@ -1021,7 +1114,7 @@ impl Default for Phase {
 
 impl Phase {
     /// The begun upload, if the send has one.
-    fn open_mut(&mut self) -> Option<&mut Open> {
+    fn open_mut(&mut self) -> Option<&mut Open<ToReplica>> {
         match self {
             Self::Header { .. } => None,
             Self::Body { open, .. } | Self::Whole { open } => Some(open),
@@ -1126,7 +1219,7 @@ impl InFlight {
     ///
     /// # Errors
     /// A part that failed, as the send's own poll reports it; its upload is aborted.
-    async fn under<L: Role, S: Role>(
+    async fn under<L: Local, S: Role>(
         &mut self,
         mut sending: Box<Sending>,
         guard: WriteMode,
@@ -1164,13 +1257,14 @@ impl InFlight {
 }
 
 /// Sends `sending` until its file is whole or the budget runs out, and settles the outcome.
-async fn put_step<L: Role, S: Role>(
+async fn put_step<L: Local, S: Remote>(
     reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
     mut sending: Box<Sending>,
     newest_staged: Option<Txid>,
     (in_flight, budget): (&mut InFlight, &mut u64),
     (guard, other_writer): (WriteMode, OtherWriter),
+    witness: &mut Witness<'_>,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
     let token = sending.token;
@@ -1179,7 +1273,7 @@ async fn put_step<L: Role, S: Role>(
             in_flight.sending = Some(sending);
             return Ok(None);
         }
-        Ok(Reached::End) => sending.commit::<L, S>(reach).await,
+        Ok(Reached::End) => sending.commit::<L, S>(reach, witness).await,
         Err(err) => {
             sending.abort().await;
             Err(err)
@@ -1194,6 +1288,7 @@ async fn put_step<L: Role, S: Role>(
                 (&token, newest_staged),
                 in_flight,
                 other_writer,
+                witness,
             )
             .await
         }
@@ -1234,12 +1329,13 @@ fn list_first(state: UploadState) -> UploadState {
 
 /// The bucket refused the upload of `key`: an object is already there. See
 /// the module docs for what each read-back finds.
-async fn taken<L: Role, S: Role>(
+async fn taken<L: Local, S: Role>(
     reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
     (token, newest_staged): (&Witnessed, Option<Txid>),
     in_flight: &mut InFlight,
     other_writer: OtherWriter,
+    witness: &mut Witness<'_>,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
     let key = token.key();
@@ -1288,6 +1384,7 @@ async fn taken<L: Role, S: Role>(
         bound,
         (reach.vouched(), own_bound(reach)),
         other_writer,
+        Some(witness),
     )
     .await?;
     // The bucket just refused the key as taken, yet the listing ends below it: a listing that
@@ -1352,7 +1449,7 @@ impl Notes {
 
     /// The fault of a write, a part or a commit that failed with `err`: the staged file's
     /// when `err` is what a second read of it answered the store with, else the replica's.
-    fn fault<L: Role, S: Role>(&self, err: &StoreError) -> Fault {
+    fn fault<L: Local, S: Role>(&self, err: &StoreError) -> Fault {
         let unread = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match unread.iter().find(|unread| unread.error() == *err) {
             Some(Unread::Changed) => Fault::StagedLost,
@@ -1377,7 +1474,7 @@ struct Staged<'a, L> {
     notes: &'a Notes,
 }
 
-impl<L: Role> Reread for Staged<'_, L> {
+impl<L: Local> Reread for Staged<'_, L> {
     fn open(&self) -> BoxFuture<'_, Result<Box<dyn Again>, StoreError>> {
         Box::pin(async move {
             let unread = match self.staging.open(&self.key).await {
@@ -1493,7 +1590,7 @@ impl Sending {
     /// before the first slice always, one replaced between two slices when the store reads
     /// it by range (a file held open is still the file that was opened, and goes up if that
     /// one is what was witnessed).
-    async fn advance<L: Role, S: Role>(
+    async fn advance<L: Local, S: Remote>(
         &mut self,
         staging: &L,
         remote: &S,
@@ -1627,9 +1724,10 @@ impl Sending {
     /// coming from the replica, and a drop's record must not vouch for the id. Any other
     /// answer may stand beside a published object (a rejection can come after the object went
     /// up).
-    async fn commit<L: Role, S: Role>(
+    async fn commit<L: Local, S: Role>(
         self: Box<Self>,
         reach: &mut ReplicaReach,
+        witness: &mut Witness<'_>,
     ) -> Result<FileInfo, PutError> {
         let Self {
             token,
@@ -1641,7 +1739,11 @@ impl Sending {
         let Phase::Whole { open } = phase else {
             return Err(PutError::Before(BugSite::UploadNeverOpened.hit()));
         };
-        let answer = open.commit().await;
+        let answer = match open.publish(witness).await {
+            Err(NotPublished::Unwritten(why)) => return Err(PutError::Before(why.fault())),
+            Err(NotPublished::Store(unpublished)) => Err(unpublished),
+            Ok(published) => Ok(published),
+        };
         if let Err(unpublished) = &answer
             && notes.gave(unpublished.error())
         {
@@ -1681,8 +1783,8 @@ impl MayHaveLanded {
 
 /// Hands the upload a chunk: one it may let go of and read back from the staged file when
 /// `again` is given, else one it keeps.
-async fn write_chunk<L: Role, S: Role>(
-    upload: &mut Open,
+async fn write_chunk<L: Local, S: Role>(
+    upload: &mut Open<ToReplica>,
     chunk: &[u8],
     again: Option<&Staged<'_, L>>,
     notes: &Notes,

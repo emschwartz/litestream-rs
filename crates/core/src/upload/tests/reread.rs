@@ -5,6 +5,7 @@
 use super::slices::{QUARTER_MIB, finish, staged_big, step};
 use super::*;
 use crate::mem::reread::{Rereads, When};
+use crate::witness_record::log::Scratch;
 
 /// The reads that take `bytes` a chunk at a time.
 pub(super) fn chunks(bytes: &[u8]) -> u32 {
@@ -135,7 +136,14 @@ fn a_commit_that_failed_before_publishing_reaches_nothing() {
         let mut budget = SLICE.get();
         let with = (&witnesses, WriteMode::New, OtherWriter::Stop);
         let flight = (&mut in_flight, &mut budget);
-        match block_on(upload_step(&mut reach, stores, Some(txid(1)), with, flight)) {
+        match block_on(upload_step(
+            &mut reach,
+            stores,
+            Some(txid(1)),
+            with,
+            flight,
+            &mut Scratch::new().witness(),
+        )) {
             Ok(None) => {}
             done => {
                 ended = Some(done);

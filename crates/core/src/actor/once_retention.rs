@@ -29,7 +29,7 @@ use lsr_ltx::Timestamp;
 use super::{Actor, Env, MaintainedEvent, Tick};
 use crate::created_at::{ResolvedCreatedAt, resolve_knowing};
 use crate::fault::Fault;
-use crate::fault::role::Role;
+use crate::fault::role::{Local, Remote};
 use crate::inventory::Inventory;
 use crate::layout::FileKey;
 use crate::maintain::{
@@ -123,8 +123,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     {
         let FinalRetention::Asked { deleted, repeated } = self.kept.final_retention.clone() else {
             return None;
@@ -198,7 +198,7 @@ impl Actor {
         })
     }
 
-    async fn delete_step<R: Role>(
+    async fn delete_step<R: Remote>(
         &mut self,
         remote: &R,
         job: &crate::maintain::DeleteJob,

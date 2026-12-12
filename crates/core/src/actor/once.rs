@@ -19,11 +19,12 @@ use lsr_ltx::Txid;
 
 use super::{Actor, Env, Event, MaintainedEvent, Stepped, Task, Tick};
 use crate::fault::Fault;
-use crate::fault::role::Role;
+use crate::fault::role::{Local, Remote};
 use crate::layout::FileInfo;
 use crate::publish::Why;
 use crate::snapshot::write_snapshot;
 use crate::source::{Checkpointer, PageSource, WalSource};
+use crate::witness_record::log::Witness;
 use lsr_ltx::Timestamp;
 
 /// Steps that end without a proof before the snapshot is given up: a checkpoint by another
@@ -87,8 +88,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     {
         let FinalSnapshot::Asked { tries } = self.kept.final_snapshot else {
             return None;
@@ -127,10 +128,11 @@ impl Actor {
             .map_or(now, super::clock::EngineClock::stamp_floor);
         let written = write_snapshot(
             &proof,
-            &mut *env.wal,
-            &mut *env.db,
-            &mut self.engine.pages,
-            env.remote,
+            (&mut *env.wal, &mut *env.db, &mut self.engine.pages),
+            (
+                env.remote,
+                &mut Witness::new(&mut self.engine.record, &mut *env.record, now),
+            ),
             stamp,
         )
         .await;

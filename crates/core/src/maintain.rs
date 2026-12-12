@@ -113,13 +113,14 @@ use thiserror::Error;
 
 use crate::compact::{CompactError, Compacted, Compacting, CompactionInputs, MAX_INPUTS};
 use crate::created_at::{Need, Resolve, ResolvedCreatedAt};
-use crate::fault::role::Role;
+use crate::fault::role::{Local, Remote};
 use crate::inventory::{Inventory, is_snapshot_start};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::plan::PlanOutcome;
-use crate::publish::{Handoff, Parts};
+use crate::publish::{Handoff, Parts, ToReplica};
 use crate::store::{CorruptCause, ObjectStore, ReadLen, StoreError, WriteMode};
 use crate::witness::Sent;
+use crate::witness_record::log::Witness;
 use retain::{Retention, retention};
 
 pub use config::{
@@ -1061,13 +1062,14 @@ pub enum Outcome {
 /// Runs one merge of `inputs` into `level` to its end in one patient slice (tests only; the
 /// engine slices a [`Merging`] across ticks).
 #[cfg(test)]
-pub(crate) async fn run_compaction<L: Role, R: Role>(
+pub(crate) async fn run_compaction<L: Local, R: Remote>(
     inputs: &CompactionInputs,
     level: Level,
     local: &L,
     replica: &R,
     sent: &Sent,
     mode: WriteMode,
+    witness: &mut Witness<'_>,
 ) -> Outcome {
     let mut merging = match Merging::begin(inputs, level, (local, replica), sent).await {
         Ok(merging) => merging,
@@ -1076,7 +1078,10 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
     // A patient slice with no limit on its bytes ends the merge, unless it found a staged copy
     // gone or unreadable and began again from the replica's copies, which happens once at most.
     for _ in 0..2 {
-        merging = match merging.slice((local, replica), u64::MAX, true, mode).await {
+        merging = match merging
+            .slice((local, replica), witness, u64::MAX, true, mode)
+            .await
+        {
             Ok(merging) => merging,
             Err(outcome) => return outcome,
         };
@@ -1116,7 +1121,7 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
 /// `docs/decisions/D173.md`, `docs/decisions/D246.md`).
 #[derive(Debug)]
 pub(crate) struct Merging {
-    job: Compacting,
+    job: Compacting<ToReplica>,
     /// Bytes the check of the staged copies may have read of either store, which the first
     /// slice, in the same tick, does not read again.
     checked: u64,
@@ -1131,7 +1136,7 @@ impl Merging {
     ///
     /// # Errors
     /// How the merge ended when it could not begin.
-    pub(crate) async fn begin<L: Role, R: Role>(
+    pub(crate) async fn begin<L: Local, R: Remote>(
         inputs: &CompactionInputs,
         level: Level,
         (local, replica): (&L, &R),
@@ -1169,9 +1174,10 @@ impl Merging {
     ///
     /// # Errors
     /// How the merge ended.
-    pub(crate) async fn slice<L: Role, R: Role>(
+    pub(crate) async fn slice<L: Local, R: Remote>(
         mut self,
         (local, replica): (&L, &R),
+        witness: &mut Witness<'_>,
         budget: u64,
         patient: bool,
         mode: WriteMode,
@@ -1225,7 +1231,7 @@ impl Merging {
         };
         let ended = match sliced {
             Ok(None) => return Ok(self),
-            Ok(Some(trailer)) => self.job.commit(trailer).await,
+            Ok(Some(trailer)) => self.job.publish(trailer, witness, !self.staged).await,
             Err(err) => {
                 self.job.abort().await;
                 let again = self.staged
@@ -1272,12 +1278,12 @@ impl Merging {
 
 /// Begins the merge from the staged copies when `staged`, else from the replica's (see
 /// [`Merging`]). Says which it reads.
-async fn open<L: Role, R: Role>(
+async fn open<L: Local, R: Remote>(
     staged: bool,
     inputs: &CompactionInputs,
     level: Level,
     (local, replica): (&L, &R),
-) -> Result<(Compacting, bool), CompactError> {
+) -> Result<(Compacting<ToReplica>, bool), CompactError> {
     if staged {
         // The source is staging here, so a failed read is staging's error
         // (`CompactError::Local`), by its role.
@@ -1290,7 +1296,7 @@ async fn open<L: Role, R: Role>(
     begun.map(|job| (job, false))
 }
 
-async fn judge<R: Role>(
+async fn judge<R: Remote>(
     result: Result<Compacted, CompactError>,
     output: FileKey,
     replica: &R,
@@ -1317,6 +1323,7 @@ async fn judge<R: Role>(
             | CompactError::Encode(_)
             | CompactError::SnapshotLevel { .. }
             | CompactError::Inputs(_)
+            | CompactError::Unwitnessed(_)
             | CompactError::Bug(_)),
         ) => Outcome::Failed(MaintainError::Compact(err)),
     }
@@ -1349,7 +1356,7 @@ const _: () = assert!(matches!(TRAILER_LEN.checked_add(1), Some(17)));
 /// with no check that it is the object the replica holds, so a stale staged copy
 /// becomes the level-1 file restores read while the replica's level 0 says
 /// otherwise. One 17-byte read per input is what tells the two apart.
-async fn local_is_replica<L: Role, R: Role>(
+async fn local_is_replica<L: Local, R: Remote>(
     local: &L,
     replica: &R,
     inputs: &CompactionInputs,

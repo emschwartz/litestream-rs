@@ -1,0 +1,5 @@
+name = "witness-retake-stays-outstanding"
+fix = "claude/witness-record"
+package = "lsr-core"
+tests = ["a_retry_of_an_outstanding_output_takes_the_slot_back"]
+unaided_miss = "The witness record's settlement rules run only in the core model and unit tests until the engine is wired to the record; no swarm run calls them."

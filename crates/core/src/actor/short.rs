@@ -2,6 +2,7 @@
 //! decision. The rules, per delete kind, are in `crate::maintain`'s `short` module.
 
 use super::*;
+use crate::fault::role::{Local, Remote};
 use crate::maintain::{ShortDecided, Tail, due_short};
 
 /// What a short pass decided: the job or wait, and what to do after a level-0 delete.
@@ -34,8 +35,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     >(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
@@ -156,7 +157,13 @@ impl Actor {
     /// What a pass does with its decision. `after_delete` is `Some` for a short pass: the
     /// level-0 delete it plans cannot make anything else due, so unless the job was full the
     /// next pass waits for `after_delete` instead of listing again.
-    pub(super) async fn act_on<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    pub(super) async fn act_on<
+        W: WalSource,
+        P: PageSource,
+        C: Checkpointer,
+        L: Local,
+        R: Remote,
+    >(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         due: Due,

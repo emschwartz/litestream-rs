@@ -4,9 +4,10 @@
 //! decisions over typed facts with a model test, and touches no engine field.
 
 use super::*;
+use crate::fault::role::{Local, Remote};
 
 impl Actor {
-    pub(super) async fn run<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    pub(super) async fn run<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
@@ -49,7 +50,7 @@ impl Actor {
     }
 
     /// Only sync and upload run; maintenance and checkpoints wait for the next start.
-    pub(super) async fn drain<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    pub(super) async fn drain<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
@@ -94,8 +95,8 @@ impl Actor {
         W: WalSource,
         P: PageSource,
         C: Checkpointer,
-        L: Role,
-        R: Role,
+        L: Local,
+        R: Remote,
     {
         // The snapshot first, as Go takes it before retention; a snapshot that was not written
         // skips this database's retention, as Go returns before it.
@@ -114,7 +115,13 @@ impl Actor {
 
     /// The drain's deadline passed with work left: what was left, and the
     /// stop the deadline's fault routes to.
-    pub(super) async fn missed<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    pub(super) async fn missed<
+        W: WalSource,
+        P: PageSource,
+        C: Checkpointer,
+        L: Local,
+        R: Remote,
+    >(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
@@ -133,7 +140,7 @@ impl Actor {
 
     /// What is not on the replica ([`drain::report`]): this gathers the facts, and a failed read
     /// counts high, never low.
-    async fn unfinished<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
+    async fn unfinished<W: WalSource, P: PageSource, C: Checkpointer, L: Local, R: Remote>(
         &self,
         env: &mut Env<'_, W, P, C, L, R>,
     ) -> Unfinished {

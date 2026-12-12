@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/witness_record.rs b/crates/core/src/witness_record.rs
+index 7cea271f8..ca0a1ffe8 100644
+--- a/crates/core/src/witness_record.rs
++++ b/crates/core/src/witness_record.rs
+@@ -234,8 +234,6 @@ impl Record {
+             if self.output.is_some() {
+                 return Err(Full);
+             }
+-            self.outstanding.retain(|held| held.version != version);
+-            self.output = Some(version);
+             return Ok(Appended(version));
+         }
+         if version.key.level() != Level::ZERO {

@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
-index 834cbcfb4..e9220d295 100644
+index dfad6fa96..f4950eb2f 100644
 --- a/crates/core/src/compact.rs
 +++ b/crates/core/src/compact.rs
-@@ -619,10 +619,11 @@ impl Opening {
+@@ -645,10 +645,11 @@ impl Opening {
          let encoder = Encoder::new(out, header).map_err(CompactError::Encode)?;
          let key = FileKey::new(self.level, self.range);
          let created_at = header.fields().timestamp;
@@ -17,52 +17,88 @@ index 834cbcfb4..e9220d295 100644
          Ok(Writing {
              merge,
              header,
-@@ -969,10 +970,9 @@ impl Compacting {
-         };
-         let info = writing
-             .upload
--            .commit()
-+            .commit_unchecked()
-             .await
+@@ -1031,10 +1032,7 @@ impl Compacting<ToLocal> {
+             merge,
+             ..
+         } = *writing;
+-        let published = upload.commit().await;
+-        let info = published
 -            .map_err(|err| CompactError::Dest(err.into_error()))?
 -            .info();
-+            .map_err(CompactError::Dest)?;
-         Ok(Compacted {
-             info,
-             header: writing.header,
++        let info = upload.commit_raw().await.map_err(CompactError::Dest)?;
+         Ok(Compacted::of((header, pages, &merge), info, trailer))
+     }
+ }
+@@ -1070,8 +1068,8 @@ impl Compacting<ToReplica> {
+                 witness.prove(witness_record::Verified::decoded(version));
+             }
+         }
+-        let info = match upload.publish(witness).await {
+-            Ok(published) => published.info(),
++        let info = match upload.publish_unchecked(witness).await {
++            Ok(info) => info,
+             Err(NotPublished::Store(err)) => return Err(CompactError::Dest(err.into_error())),
+             Err(NotPublished::Unwritten(why)) => {
+                 return Err(CompactError::Unwitnessed(why.fault()));
 diff --git a/crates/core/src/publish.rs b/crates/core/src/publish.rs
-index 88376b642..8da264907 100644
+index 9f640a74f..25bf4c8ed 100644
 --- a/crates/core/src/publish.rs
 +++ b/crates/core/src/publish.rs
-@@ -291,6 +291,24 @@ impl<U: Upload> Writer<U> {
-         self.upload.abort().await
+@@ -269,6 +269,26 @@ impl<U: Upload, T> Writer<U, T> {
+         })
      }
  
++    /// Publishes without the check against the bytes written.
++    ///
++    /// # Errors
++    /// What the store's commit returned.
++    pub(crate) async fn commit_raw(self) -> Result<FileInfo, StoreError> {
++        self.upload.commit().await
++    }
++
 +    /// Wraps an upload the caller opened on its own.
 +    pub(crate) const fn over(upload: U, key: FileKey, mode: WriteMode) -> Self {
 +        Self {
 +            key,
 +            upload,
 +            written: 0,
++            tail: [0; 8],
 +            mode,
++            target: PhantomData,
 +        }
 +    }
 +
+     /// The same upload with its store's type erased.
+     pub(crate) fn boxed(self) -> Open<T>
+     where
+@@ -438,6 +458,30 @@ impl<U: Upload> Writer<U, ToReplica> {
+     }
+ }
+ 
++impl<U: Upload> Writer<U, ToReplica> {
 +    /// Publishes without the check against the bytes written.
 +    ///
 +    /// # Errors
-+    /// What the store's commit returned.
-+    pub(crate) async fn commit_unchecked(self) -> Result<FileInfo, StoreError> {
-+        self.upload.commit().await
++    /// As [`Writer::publish`].
++    pub(crate) async fn publish_unchecked(
++        self,
++        witness: &mut Witness<'_>,
++    ) -> Result<FileInfo, NotPublished> {
++        let version = self.version().ok_or_else(|| {
++            NotPublished::Unwritten(Unwritten::Fault(BugSite::PublishedNoChecksum.hit()))
++        })?;
++        let durable = witness.durable(version).map_err(NotPublished::Unwritten)?;
++        let (key, mode) = (self.key, self.mode);
++        let info = self
++            .upload
++            .commit()
++            .await
++            .map_err(|err| NotPublished::Store(unpublished(err, key, mode)))?;
++        let _unwritten = witness.acknowledged(durable);
++        Ok(info)
 +    }
++}
 +
-     /// Publishes the object into the store it was begun in, checked against the bytes written.
-     ///
-     /// # Errors
-@@ -424,4 +442,4 @@ pub(crate) const fn settle(
- #[cfg(test)]
- mod guard;
- #[cfg(test)]
--mod tests;
-+mod tests;
-\ No newline at end of file
+ /// What a failed commit of `key`, written under `mode`, left.
+ fn unpublished(err: StoreError, key: FileKey, mode: WriteMode) -> Unpublished {
+     let rejected = matches!(

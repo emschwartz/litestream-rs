@@ -65,6 +65,7 @@ const fn retry_after(err: &MaintainError) -> Option<Duration> {
                 | CompactError::Encode(_)
                 | CompactError::Inputs(_)
                 | CompactError::SnapshotLevel { .. }
+                | CompactError::Unwitnessed(_)
                 | CompactError::Bug(_) => return None,
             }
         }

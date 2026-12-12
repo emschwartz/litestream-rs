@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use lsr_ltx::{Header, TRAILER_LEN, Trailer, Txid};
 
 use crate::fault::Fault;
-use crate::fault::role::Role;
+use crate::fault::role::{Remote, Role};
 use crate::inventory::Inventory;
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::plan::{KeyTarget, plan_without};
@@ -119,7 +119,7 @@ pub(crate) fn restores_without(inventory: &Inventory, key: &FileKey) -> bool {
 ///
 /// # Errors
 /// The replica's fault when a read fails; nothing was judged then.
-pub(crate) async fn read_back<R: Role>(
+pub(crate) async fn read_back<R: Remote>(
     remote: &R,
     inventory: &Inventory,
 ) -> Result<ReadBack, Fault> {
@@ -144,7 +144,7 @@ pub(crate) async fn read_back<R: Role>(
 ///
 /// # Errors
 /// The replica's fault when a read fails.
-async fn ends_sound<R: Role>(remote: &R, info: &FileInfo) -> Result<bool, Fault> {
+async fn ends_sound<R: Remote>(remote: &R, info: &FileInfo) -> Result<bool, Fault> {
     Ok(sound_ends(remote, &info.key, info.size).await?.is_some())
 }
 

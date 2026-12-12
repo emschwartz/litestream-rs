@@ -873,6 +873,7 @@ impl OtherFailures {
                 | EngineFault::UploadChecksumMismatch
                 | EngineFault::StagedLost
                 | EngineFault::LocalDiskFull
+                | EngineFault::WitnessRecordFull
                 | EngineFault::LocalIo
                 | EngineFault::LocalFsyncFailed => self.transient,
                 EngineFault::CreateOnlyUnsupported => create_only,
@@ -913,6 +914,7 @@ impl OtherFailures {
                             | Stall::UploadChecksumMismatch
                             | Stall::StagedLost
                             | Stall::LocalDiskFull
+                            | Stall::WitnessRecordFull
                             | Stall::LocalIo
                             | Stall::LocalFsyncFailed => true,
                             Stall::SqliteBusy

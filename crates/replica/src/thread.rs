@@ -61,7 +61,7 @@ use crate::config::Config;
 use crate::events::{Event, EventSink, TrustRecordUnusable};
 use crate::exec::{block_on, block_on_tick};
 use crate::health::{Counters, FailStop, Gone, Phase, StopOutcome, Writes};
-use crate::meta::{MetaLock, remove_takeover, write_takeover};
+use crate::meta::{FsRecordFile, MetaLock, remove_takeover, write_takeover};
 use crate::pace::Paced;
 use crate::readers::Guarded;
 use crate::replicator::{Shared, raised};
@@ -215,6 +215,8 @@ pub(crate) struct Worker {
     meta: PathBuf,
     /// The meta directory's lock, held for the thread's life.
     _meta_lock: MetaLock,
+    /// The witness record's file in the meta directory (`crate::meta`).
+    record: FsRecordFile,
     /// Whether fail-stop has let the application run yet (`lsr_core::AppGate`).
     app_gate: AppGate,
     gate: WriteGate,
@@ -305,6 +307,7 @@ impl Worker {
             scheduled,
             meta: meta.to_owned(),
             _meta_lock: meta_lock,
+            record: FsRecordFile::new(meta),
             last_reading: None,
             app_gate: AppGate::default(),
             blocked,
@@ -542,6 +545,7 @@ impl Worker {
             staging: &self.staging,
             remote: &self.remote,
             clock: self.runtime.clock.as_ref(),
+            record: &mut self.record,
             notice: &mut notice,
         };
         Ok(block_on_tick(self.actor.tick(env, now), &self.runtime.park))
