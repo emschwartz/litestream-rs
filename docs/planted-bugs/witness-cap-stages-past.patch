@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 24fc0c13d..c30a63fd5 100644
+index ae163c8..5eca1f8 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -2040,7 +2040,7 @@ impl Actor {
+@@ -1645,7 +1645,7 @@ impl Actor {
          env: &mut Env<'_, W, P, C, L, R>,
          now: Timestamp,
      ) -> Result<Stepped, Fault> {
@@ -11,11 +11,11 @@ index 24fc0c13d..c30a63fd5 100644
              // Marked as a step cut short, so the sync runs again when room
              // frees up: no new WAL change may come to wake it.
              self.engine.course.set_tail(Tail::More);
-@@ -3345,7 +3345,6 @@ impl Actor {
+@@ -2215,7 +2215,6 @@ impl Actor {
      /// change it does not know of is the caller's to wake on.
      fn ready_work(&self, now: Timestamp) -> bool {
          let sync = self.kept.tasks.ready(Task::Sync, now)
 -            && self.staging_has_room()
              && (self.pending().is_some()
                  || self.more_wal()
-                 || self.cap_due()
+                 || (self.checkpoints() && self.checkpoint_decision(now).is_some()));

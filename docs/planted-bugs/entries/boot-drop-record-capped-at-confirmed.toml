@@ -1,8 +1,8 @@
 # A boot drop records only through the confirmed transaction, short of a tail judged torn.
 # Seed 0x3ed killed it until the boot witness's read of a refused key moved that history; the
 # core test that keeps a torn-looking tail killed it until a drop at the replica's next id began
-# to burn the id after it (docs/decisions/D425.md), which reaches past a torn-looking tail anyway;
-# the gate case with a drop above the next id kills it now.
+# to burn the id after it (docs/decisions/D425.md, removed by D600), which reached past a torn-looking
+# tail anyway; the gate case with a drop above the next id kills it now.
 name = "boot-drop-record-capped-at-confirmed"
 fix = "88577ff"
 package = "lsr-core"

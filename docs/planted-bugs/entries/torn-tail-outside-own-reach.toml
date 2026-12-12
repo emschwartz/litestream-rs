@@ -1,8 +1,9 @@
 # A boot whose listing judges the replica's newest level-0 file torn finds no id in doubt, so the
 # engine's own reach stays below that file: when the staged copy is lost before it is put again, the
 # drop keeps a takeover record short of the tail, the snapshot takes the tail's id, and the engine
-# stops for another writer over its own earlier upload (docs/decisions/D406.md). The torn tail's id
-# is held in doubt since docs/decisions/D425.md, which is the only guard now: the patch removes it.
+# stops for another writer over its own earlier upload (docs/decisions/D406.md). The boot's torn-tail
+# mark (`ReplicaReach::booted`) is the guard since the id in doubt went (docs/decisions/D600.md): the
+# patch removes it.
 name = "torn-tail-outside-own-reach"
 fix = "claude/nightly-drain-otherwriter"
 package = "lsr-core"

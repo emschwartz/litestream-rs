@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 543cfc774..e8163efd4 100644
+index 43c6939..6471676 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -969,7 +969,8 @@ impl Actor {
+@@ -901,7 +901,8 @@ impl Actor {
                  return self.verdict(task, cause, now);
              }
          };
@@ -10,5 +10,5 @@ index 543cfc774..e8163efd4 100644
 +        let cause =
 +            boot_cause(dropped, refused, from.err()).or(Some(SnapshotCause::LastPageMismatch));
          let staged = newest_staged.map(|newest_staged| newest_staged.txid());
-         // A bridge the boot continues from is owed its cap.
-         let cap = if bridge && refused.is_none() && matches!(dropped, Dropped::Nothing) {
+         let course = boot_course(from, cause, self.kept.asked(), staged);
+         let pages = boot_seed(&course, seeding);
