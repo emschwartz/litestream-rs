@@ -224,7 +224,7 @@ fn a_third_content_at_an_excused_key_is_not_excused() {
     assert_eq!(contents, Some(3));
 }
 
-/// The checks below are D613's, which amends the excuse to the history D604 names: two reads in
+/// The checks below are D623's, which amends the excuse to the history D604 names: two reads in
 /// a row that lied, by the process that began the upload the replace answers, right before it
 /// began. A history the deletion, the course file and a lying read already arm, with one read.
 fn gone_and_staged() -> (Runner, FileKey) {

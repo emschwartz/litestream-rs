@@ -849,7 +849,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         mode: WriteMode,
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
-        // An attempt the engine made counts whether or not it fails here (`docs/decisions/D613.md`).
+        // An attempt the engine made counts whether or not it fails here (`docs/decisions/D623.md`).
         let begun = lock(&self.state).note_begin(*key);
         if let Verdict::Fail(err) = self.verdict(Call::Begin, Some(*key)) {
             return Err(err);

@@ -223,7 +223,7 @@ impl Runner {
     ///   bytes are a file staged under the key since the deletion;
     /// - the replace answers an upload begun after the deletion, and the last two calls on the
     ///   key before that upload began are reads that returned flipped bytes, made by the process
-    ///   that began it ([`torn_twice_before`], docs/decisions/D613.md).
+    ///   that began it ([`torn_twice_before`], docs/decisions/D623.md).
     ///
     /// Every other replace stays for the laws on one id and one key to fail, and a key is
     /// excused for one replace only, so a third content fails too.
@@ -615,7 +615,7 @@ const TORN_READS: usize = 2;
 /// returned flipped bytes, made by the process that began it. An upload attempt or an honest
 /// read between them breaks the run; an upload another process began, or one begun before the
 /// reads, was judged on no two reads; a put that landed late or under an error answers to no
-/// upload the fault layer saw (docs/decisions/D613.md).
+/// upload the fault layer saw (docs/decisions/D623.md).
 fn torn_twice_before(seen: &[KeyCall], from: usize, key: FileKey, put: usize) -> bool {
     let Some(begun) = seen.iter().find_map(|call| match call.what {
         Saw::Landed { begun } if call.key == key && call.at.checked_sub(1) == Some(put) => {
