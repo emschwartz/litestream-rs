@@ -434,9 +434,6 @@ impl Actor {
                 self.ran_maintained(event, created_at_read, now)
             }
             Outcome::Failed(err) => {
-                if let MaintainError::OutputDistrusted { key, .. } = &err {
-                    state.distrust_snapshot(*key);
-                }
                 let fault = Fault::from_maintain(&err);
                 state.record_snapshot(now, Some(&fault));
                 state.refuse_seed();
@@ -622,12 +619,9 @@ impl Actor {
         SnapshotFailed { fault, key }: SnapshotFailed,
         now: Timestamp,
     ) -> Tick {
-        if fault.leaves_bad_snapshot()
-            && crate::publish::remove_one(remote, key, Why::RejectedSnapshot)
-                .await
-                .is_err()
-        {
-            self.engine.maintain.state.distrust_snapshot(key);
+        if fault.leaves_bad_snapshot() {
+            // One try: the retry writes the snapshot again, over a key that is left (D612).
+            drop(crate::publish::remove_one(remote, key, Why::RejectedSnapshot).await);
         }
         let waiter = self.job_waiter(job, now);
         self.fault(waiter, fault, now)

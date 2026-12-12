@@ -1019,3 +1019,103 @@ fn an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered() {
         report.reach
     );
 }
+
+/// A compaction output the store took one byte short (it holds the size it reports) is deleted
+/// once; that delete fails, so the output stays listed and the level writes over it on its retry
+/// (`docs/decisions/D612.md`). Retention runs while the level backs off, and restores in the
+/// meantime stop with a typed refusal or answer from the files below it; none returns another
+/// database. The oracle judges every restore, and rests on the store's own record of the short
+/// object.
+#[test]
+fn a_short_compaction_output_whose_delete_failed_stays_listed_and_restores_are_judged() {
+    let mut scenario = lsr_sim::scenario::corrupt_l1_publish_then_power_loss();
+    let at = scenario
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::PowerLoss))
+        .unwrap();
+    scenario.ops.truncate(at);
+    for op in &mut scenario.ops {
+        if let Op::StoreFault { shape, .. } = op
+            && matches!(shape, FaultShape::CorruptPublish)
+        {
+            *shape = FaultShape::SizeMismatch;
+        }
+    }
+    // Past the level-0 retention, with the level still waiting out its failed merge.
+    for _ in 0..3 {
+        scenario.ops.push(Op::ClockJump(20_000));
+        scenario.ops.extend(std::iter::repeat_n(Op::Tick, 4));
+    }
+    scenario.ops.push(Op::Restore);
+    let opts = Opts {
+        record: true,
+        ladder: lsr_sim::ladder::Ladder::new(
+            vec![30_000],
+            3_600_000,
+            3_600_000,
+            Some(10_000),
+            5_000,
+        ),
+        ..Opts::default()
+    };
+    let report =
+        run_ops(scenario.seed, &scenario.ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let [short] = report.remote_damaged[..] else {
+        panic!("the store damaged {:?}", report.remote_damaged);
+    };
+    assert_eq!(short.level().get(), 1, "{short}");
+    assert!(
+        report.reach.get("check.asof.refused") > 0,
+        "no restore was refused over the short output"
+    );
+}
+
+/// The same for a snapshot: the store took it one byte short, its one delete failed, and a day
+/// later the next snapshot is written under a later key, so nothing replaces it. Restores stop
+/// with a typed refusal, never a shorter history, and the judge rests on the store's own record
+/// of the short object.
+#[test]
+fn a_short_snapshot_whose_delete_failed_stays_listed_and_restores_refuse() {
+    let commit = |pages| Op::Commit { pages, grow: false };
+    let mut ops = vec![commit(3)];
+    ops.extend(std::iter::repeat_n(Op::Tick, 5));
+    ops.extend([
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Delete,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::Delete,
+                kind: ErrorKind::ConnectionReset,
+            }),
+        },
+        Op::Tick,
+        commit(2),
+    ]);
+    ops.extend(std::iter::repeat_n(Op::Tick, 4));
+    ops.push(Op::ClockJump(86_400_000));
+    ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    ops.push(commit(2));
+    ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    ops.push(Op::Restore);
+    let opts = Opts {
+        record: true,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let [short] = report.remote_damaged[..] else {
+        panic!("the store damaged {:?}", report.remote_damaged);
+    };
+    assert_eq!(short.level().get(), 9, "{short}");
+    assert!(
+        report.reach.get("check.asof.refused") > 0,
+        "no restore was refused over the short snapshot"
+    );
+}

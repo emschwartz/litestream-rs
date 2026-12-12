@@ -786,14 +786,14 @@ pub fn assert_retention_borrows(files: usize) {
         .max()
         .unwrap();
     let now = Timestamp::from_unix_millis(newest.unix_millis() + 7 * 86_400_000);
-    let mut state = MaintainState::default();
+    let state = MaintainState::default();
     let (decided, peak) = peak_of(|| {
         due(
             &inventory,
             now,
             &config,
             None,
-            &mut state,
+            &state,
             &ResolvedCreatedAt::default(),
         )
     });

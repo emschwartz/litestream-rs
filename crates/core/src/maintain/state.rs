@@ -9,18 +9,11 @@
 //!   starve the snapshot and the deletes behind it. A success at the level
 //!   clears it. Go runs each level on its own ticker; this
 //!   is the same independence without a thread.
-//! - Distrusted outputs. A compaction output or a snapshot the store took at a size
-//!   other than the one sent is deleted at once (a checksum refusal deletes nothing); when that delete fails the key is
-//!   remembered here, [`super::due`] plans its delete before anything else at the
-//!   level, and retention holds until it is gone. A listing cannot tell such an
-//!   object from a good one, and the inputs it "covers" would be deleted.
-//!
 //! - Windows this engine closed. A level is compacted once per window, and the
 //!   output's time (its last input's) is usually from the window before, so it
 //!   cannot say the window is closed. The time of this engine's last compaction
 //!   into each level that took every source file is kept instead
 //!   ([`MaintainState::drained_since`]).
-//!
 //! - The kept restore point. While a task of the actor is degraded, the newest
 //!   transaction the replica held when the degradation began is pinned: the
 //!   files of its restore chain are not deleted, and the rest of the replica
@@ -32,9 +25,7 @@
 //!
 //! None of it survives a restart. That is safe for backoff (one extra
 //! attempt) and for a closed window (one more compaction in the window the
-//! process starts in). A distrusted key forgotten by a crash between the corrupt publish
-//! and its delete is not found again: nothing reads each level's newest file at a boot
-//! (`docs/decisions/D606.md`).
+//! process starts in).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -52,7 +43,7 @@ use crate::store::StoreError;
 /// The wait a throttled store asked for, if the job failed on one.
 const fn retry_after(err: &MaintainError) -> Option<Duration> {
     let store = match err {
-        MaintainError::Compact(err) | MaintainError::OutputDistrusted { source: err, .. } => {
+        MaintainError::Compact(err) => {
             match err {
                 CompactError::Source(err) | CompactError::Dest(err) => err,
                 // A local store names no wait.
@@ -163,19 +154,6 @@ impl LevelRetry {
             Self::Held { .. } | Self::Backoff { .. } => self,
         }
     }
-
-    /// The level's distrusted output is deleted: the level may merge again at once, over the
-    /// damaged input it is held over, if any (`docs/decisions/D458.md`).
-    fn output_deleted(self, now: Timestamp) -> Option<Self> {
-        match self {
-            Self::Held { input, .. } => Some(Self::Held {
-                input,
-                failures: NonZeroU32::MIN,
-                until: now,
-            }),
-            Self::Backoff { .. } => None,
-        }
-    }
 }
 
 /// Maintenance memory. Start with [`Default`]; feed every job's outcome to
@@ -184,8 +162,6 @@ impl LevelRetry {
 pub struct MaintainState {
     /// By destination level; [`Level::SNAPSHOT`] is the snapshot's slot.
     retries: BTreeMap<Level, LevelRetry>,
-    /// At most one per level above 0: a level's delete runs first.
-    distrusted: BTreeMap<Level, FileKey>,
     /// The restore point retention keeps with its chain.
     kept_restore_point: Option<Txid>,
     /// A snapshot built from level-0 files failed: until a restart, the first snapshot is read
@@ -235,7 +211,7 @@ impl MaintainState {
     pub fn record(&mut self, now: Timestamp, job: &Job, outcome: &Outcome) {
         match job {
             Job::Compact(job) => self.record_compact(now, job, outcome),
-            Job::Delete(job) => self.record_delete(now, job, outcome),
+            Job::Delete(job) => self.record_delete(job, outcome),
             // The actor's loop runs it and reports through `record_snapshot`.
             Job::Snapshot(_) => {}
         }
@@ -259,13 +235,6 @@ impl MaintainState {
         }
     }
 
-    /// Remembers a snapshot the store rejected and that could not be deleted:
-    /// its delete is planned before the next snapshot, and retention holds
-    /// until it is gone.
-    pub fn distrust_snapshot(&mut self, key: FileKey) {
-        self.distrusted.insert(Level::SNAPSHOT, key);
-    }
-
     fn record_compact(&mut self, now: Timestamp, job: &CompactJob, outcome: &Outcome) {
         let level = job.level();
         match outcome {
@@ -279,10 +248,6 @@ impl MaintainState {
             }
             // The listing changed under the job; asking again is the answer.
             Outcome::Replan { .. } => {}
-            Outcome::Failed(err @ MaintainError::OutputDistrusted { key, .. }) => {
-                self.distrusted.insert(level, *key);
-                self.fail(level, now, retry_after(err));
-            }
             Outcome::Failed(err @ (MaintainError::Compact(_) | MaintainError::Delete(_))) => {
                 self.fail(level, now, retry_after(err));
             }
@@ -290,35 +255,11 @@ impl MaintainState {
         }
     }
 
-    fn record_delete(&mut self, now: Timestamp, job: &DeleteJob, outcome: &Outcome) {
+    fn record_delete(&mut self, job: &DeleteJob, outcome: &Outcome) {
         // A delete of a damaged input ends the hold over it: no merge reads it again.
         if let Outcome::Deleted { .. } = outcome {
             for retry in self.retries.values_mut() {
                 *retry = retry.deleted(job.keys());
-            }
-        }
-        let hit: Vec<Level> = self
-            .distrusted
-            .iter()
-            .filter(|(_, key)| job.keys().binary_search(key).is_ok())
-            .map(|(level, _)| *level)
-            .collect();
-        for level in hit {
-            match outcome {
-                Outcome::Deleted { .. } => {
-                    self.distrusted.remove(&level);
-                    let kept = self
-                        .retries
-                        .remove(&level)
-                        .and_then(|retry| retry.output_deleted(now));
-                    if let Some(retry) = kept {
-                        self.retries.insert(level, retry);
-                    }
-                }
-                Outcome::Failed(err) => self.fail(level, now, retry_after(err)),
-                Outcome::Compacted { .. } | Outcome::Replan { .. } => {
-                    self.fail(level, now, None);
-                }
             }
         }
     }
@@ -408,34 +349,13 @@ impl MaintainState {
             .filter(|until| *until > now)
     }
 
-    /// When a failed `job` may be planned again, if its level keeps a wait:
-    /// a compaction's destination, the snapshot's slot, or the level of a
-    /// distrusted key the delete names. A retention delete keeps none.
+    /// When a failed `job` may be planned again, if its level keeps a wait: a compaction's
+    /// destination or the snapshot's slot. A delete keeps none.
     pub(crate) fn retry_at(&self, job: &Job, now: Timestamp) -> Option<Timestamp> {
         match job {
             Job::Compact(job) => self.backing_off_until(job.level(), now),
             Job::Snapshot(_) => self.backing_off_until(Level::SNAPSHOT, now),
-            Job::Delete(job) => job
-                .keys()
-                .iter()
-                .filter(|key| self.distrusted_at(key.level()) == Some(**key))
-                .filter_map(|key| self.backing_off_until(key.level(), now))
-                .min(),
+            Job::Delete(_) => None,
         }
-    }
-
-    /// The level's distrusted output.
-    pub(super) fn distrusted_at(&self, level: Level) -> Option<FileKey> {
-        self.distrusted.get(&level).copied()
-    }
-
-    /// Whether any level holds a rejected output that could not be deleted.
-    pub(crate) fn has_distrusted(&self) -> bool {
-        !self.distrusted.is_empty()
-    }
-
-    /// Forgets distrusted keys that `listed` no longer holds.
-    pub(super) fn forget_unlisted(&mut self, listed: impl Fn(&FileKey) -> bool) {
-        self.distrusted.retain(|_, key| listed(key));
     }
 }

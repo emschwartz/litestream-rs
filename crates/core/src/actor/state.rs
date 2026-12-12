@@ -378,7 +378,7 @@ impl Live {
 /// could change its answer.
 #[derive(Clone, Debug)]
 pub(super) struct Maintain {
-    /// The planner's per-level backoff and distrusted outputs.
+    /// The planner's per-level backoff.
     pub(super) state: MaintainState,
     /// A job, a boot or a setting changed what a listing would decide: the
     /// next maintenance tick lists.

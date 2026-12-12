@@ -484,16 +484,9 @@ pub(crate) mod cases {
         let (resolved, counts) = rig.counted(|| {
             block_on(async {
                 let inventory = Inventory::load(&store).await.unwrap();
-                let mut state = MaintainState::default();
+                let state = MaintainState::default();
                 let mut step = |resolved: &ResolvedCreatedAt| {
-                    due(
-                        &inventory,
-                        now,
-                        config,
-                        Some(txid(TXNS)),
-                        &mut state,
-                        resolved,
-                    )
+                    due(&inventory, now, config, Some(txid(TXNS)), &state, resolved)
                 };
                 resolve(&store, &mut step).await.unwrap()
             })

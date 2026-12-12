@@ -1,6 +1,8 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index b8b4d0644..219ac3380 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -791,7 +791,11 @@
+@@ -809,7 +809,11 @@ fn plan_fill(
      // Every source counts, not only those that start above the destination's newest: one that
      // starts at or below it and ends above holds the transactions between, and a fill would
      // be written under it.
@@ -10,6 +12,6 @@
 +        .iter()
 +        .filter(|info| dst_max.is_none_or(|max| info.key.range().min() > max));
 +    let hole = first_hole(dst_max, above)?;
-     // A rejected output is never an input, and its level gains nothing before its delete.
-     // A fill may read or write any level up to the hole's, so the hole waits for the delete.
-     let rejected = |level: &Level| *level <= src_level && state.distrusted_at(*level).is_some();
+     let job = fill(inventory, src_level, hole)?;
+     // The fill may start at a lower level than the hole's: it waits out the level it writes.
+     Some(match state.backing_off_until(job.level(), now) {

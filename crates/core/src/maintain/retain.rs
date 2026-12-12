@@ -153,7 +153,7 @@ pub(super) fn retention(
     state: &MaintainState,
     resolved: &ResolvedCreatedAt,
 ) -> Needs<Retention> {
-    if let Some(hold) = gate(inventory, published, state) {
+    if let Some(hold) = gate(inventory, published) {
         return Ok(Retention::Held(hold));
     }
     let anchors = anchor_files(inventory);
@@ -233,13 +233,8 @@ fn anchor_files(inventory: &Inventory) -> Vec<FileInfo> {
     files
 }
 
-fn gate(
-    inventory: &Inventory,
-    published: Option<Txid>,
-    state: &MaintainState,
-) -> Option<RetentionHold> {
-    distrusted(inventory, state)
-        .or_else(|| unrecognized_names(inventory))
+fn gate(inventory: &Inventory, published: Option<Txid>) -> Option<RetentionHold> {
+    unrecognized_names(inventory)
         .or_else(|| {
             inventory
                 .malformed_snapshots()
@@ -253,24 +248,8 @@ fn gate(
 
 /// Whether the retention gate passes on this listing (see the module docs): what the short
 /// view's level-0 rule needs from the last whole listing.
-pub(super) fn gate_is_clear(
-    inventory: &Inventory,
-    published: Option<Txid>,
-    state: &MaintainState,
-) -> bool {
-    gate(inventory, published, state).is_none()
-}
-
-/// A compaction output or a snapshot the store rejected that is still listed.
-fn distrusted(inventory: &Inventory, state: &MaintainState) -> Option<RetentionHold> {
-    Level::ALL.iter().skip(1).find_map(|level| {
-        let key = state.distrusted_at(*level)?;
-        inventory
-            .level(*level)
-            .iter()
-            .any(|info| info.key == key)
-            .then_some(RetentionHold::OutputDistrusted { key })
-    })
+pub(super) fn gate_is_clear(inventory: &Inventory, published: Option<Txid>) -> bool {
+    gate(inventory, published).is_none()
 }
 
 fn unrecognized_names(inventory: &Inventory) -> Option<RetentionHold> {
@@ -701,7 +680,7 @@ pub(super) struct ShortZero {
 ///   skips an uncovered one without reading its age. Stopping earlier only deletes less. A
 ///   file that ends below the first listed level-1 file and that no listed file covers is
 ///   skipped unread, as the full rule skips it: no level-1 file will ever cover it.
-/// - Nothing is deleted while a kept restore point is pinned, an output is distrusted, a
+/// - Nothing is deleted while a kept restore point is pinned, a
 ///   name did not parse, a snapshot is malformed or the listing is behind `published`.
 ///
 /// What it does not repeat is the full gate's walk of the whole history (no hole after the
@@ -727,11 +706,7 @@ pub(super) fn short_level_zero(
     let (L0Retention::After(age), Some(last_zero)) = (config.l0_retention(), files.last()) else {
         return Ok(nothing);
     };
-    let distrusted = Level::ALL
-        .iter()
-        .any(|level| state.distrusted_at(*level).is_some());
-    if distrusted || state.kept_restore_point().is_some() || short_gate(listed, published).is_some()
-    {
+    if state.kept_restore_point().is_some() || short_gate(listed, published).is_some() {
         return Ok(nothing);
     }
     let mut anchors: Vec<FileInfo> = vec![*last_zero];

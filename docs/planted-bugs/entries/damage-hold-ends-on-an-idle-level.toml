@@ -1,8 +1,8 @@
 # A level held over a damaged input is released whenever a whole listing plans nothing for it,
-# though a level also plans nothing while its source waits behind a distrusted output: the hold
+# though a level also plans nothing while its source waits behind a failed merge: the hold
 # ends with the damaged input still standing (docs/decisions/D458.md).
 name = "damage-hold-ends-on-an-idle-level"
 fix = "plant"
 package = "lsr-core"
 tests = ["maintain::tests::a_hold_over_a_damaged_input_ends_only_on_what_a_listing_shows"]
-unaided_miss = "It needs a level held over a body damaged behind a sound header and tail while the level below it waits behind an output the store rejected and the engine could not delete; no swarm seed of 100 builds both at once."
+unaided_miss = "It needs a level held over a body damaged behind a sound header and tail while the level below it waits out a failed merge; no swarm seed of 100 builds both at once."

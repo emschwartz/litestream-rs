@@ -1059,9 +1059,7 @@ impl Fault {
     #[must_use]
     pub(crate) fn from_maintain(err: &MaintainError) -> Self {
         match err {
-            MaintainError::Compact(err) | MaintainError::OutputDistrusted { source: err, .. } => {
-                Self::from_compact(err)
-            }
+            MaintainError::Compact(err) => Self::from_compact(err),
             MaintainError::Delete(err) => Self::from_remote(err),
         }
     }

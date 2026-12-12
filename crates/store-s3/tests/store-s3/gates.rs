@@ -345,16 +345,9 @@ fn level_zero_retention_tick_is_shallow() {
     let (keys, tally) = link.measure(|| {
         block_on(async {
             let inventory = Inventory::load(&store).await.unwrap();
-            let mut state = MaintainState::default();
+            let state = MaintainState::default();
             let mut step = |resolved: &lsr_core::ResolvedCreatedAt| {
-                due(
-                    &inventory,
-                    now,
-                    &config,
-                    Some(txid(TXNS)),
-                    &mut state,
-                    resolved,
-                )
+                due(&inventory, now, &config, Some(txid(TXNS)), &state, resolved)
             };
             let resolved = resolve(&store, &mut step).await.unwrap();
             let Due::Run(Job::Delete(job)) = resolved.value else {
