@@ -194,9 +194,12 @@ impl Pki {
 }
 
 fn get(transport: &dyn Transport, url: &Url) -> Result<u16, TransportError> {
-    transport
-        .send(HttpRequest::for_test(Method::Get, url.clone(), Vec::new()))
-        .map(|response| response.status())
+    crate::transport::block(transport.send(HttpRequest::for_test(
+        Method::Get,
+        url.clone(),
+        Vec::new(),
+    )))
+    .map(|response| response.status())
 }
 
 /// A configuration whose endpoint is `url`'s server, trusting `ca_file` when given.
@@ -213,10 +216,9 @@ fn config_for(url: &Url, ca_file: Option<crate::CaFile>) -> crate::S3Config {
     }
 }
 
-/// Go's `ca-file`: the clients built for a configuration with a CA file trust its CA; the
-/// clients built for one without it, and the credential sources' client, which never reads one
-/// (`UreqTransport::new`), refuse it. On macOS and Windows the ureq client refuses to be built
-/// with a CA file rather than trade the operating system's verifier for a list of roots.
+/// Go's `ca-file`: the client built for a configuration with a CA file trusts its CA; the
+/// client built for one without it, and the credential sources' client, which never reads one
+/// (`ReqwestTransport::for_credentials`), refuse it.
 #[test]
 fn the_clients_built_for_a_configuration_trust_its_ca_file() {
     let pki = Pki::new();
@@ -224,40 +226,19 @@ fn the_clients_built_for_a_configuration_trust_its_ca_file() {
     let ca_file = crate::CaFile::read(&pki.ca()).expect("the CA file");
     let with = config_for(&url, Some(ca_file));
     let without = config_for(&url, None);
-    #[cfg(feature = "ureq")]
-    {
-        let client = |config| crate::UreqTransport::for_config(config).expect("a TLS provider");
-        if cfg!(all(unix, not(target_vendor = "apple"))) {
-            assert_eq!(get(&client(&with), &url), Ok(200), "ureq");
-        } else {
-            assert_eq!(
-                crate::UreqTransport::for_config(&with).map(|_built| ()),
-                Err(crate::ConfigError::CaFileWithPlatformVerifier),
-                "ureq"
-            );
-        }
-        assert_eq!(
-            get(&client(&without), &url),
-            Err(TransportError::Tls),
-            "ureq"
-        );
-        let credentials = crate::UreqTransport::new(DEADLINE).expect("a TLS provider");
-        assert_eq!(
-            get(&credentials, &url),
-            Err(TransportError::Tls),
-            "credentials"
-        );
-    }
-    #[cfg(feature = "reqwest")]
-    {
-        let client = |config| crate::ReqwestTransport::for_config(config).expect("transport");
-        assert_eq!(get(&client(&with), &url), Ok(200), "reqwest");
-        assert_eq!(
-            get(&client(&without), &url),
-            Err(TransportError::Tls),
-            "reqwest"
-        );
-    }
+    let client = |config| crate::ReqwestTransport::for_config(config).expect("transport");
+    assert_eq!(get(&client(&with), &url), Ok(200), "with the file");
+    assert_eq!(
+        get(&client(&without), &url),
+        Err(TransportError::Tls),
+        "without it"
+    );
+    let credentials = crate::ReqwestTransport::for_credentials(DEADLINE).expect("transport");
+    assert_eq!(
+        get(&credentials, &url),
+        Err(TransportError::Tls),
+        "credentials"
+    );
 }
 
 /// A CA file adds to the system's roots, as Go appends it to its system pool: every system
@@ -303,16 +284,6 @@ fn env_child() {
         Ok("trusted") => Ok(200),
         _ => Err(TransportError::Tls),
     };
-    #[cfg(feature = "ureq")]
-    assert_eq!(
-        get(
-            &crate::UreqTransport::new(DEADLINE).expect("a TLS provider"),
-            &url
-        ),
-        want,
-        "ureq"
-    );
-    #[cfg(feature = "reqwest")]
     assert_eq!(
         get(
             &crate::ReqwestTransport::new(DEADLINE).expect("transport"),
@@ -360,7 +331,7 @@ fn run_child(url: &Url, vars: Vars<'_>, expect: &str) {
     );
 }
 
-/// `UreqTransport::new` and `ReqwestTransport::new` read the real variables: a private CA
+/// `ReqwestTransport::new` reads the real variables: a private CA
 /// the system lacks is refused, and trusted once `SSL_CERT_FILE` or `SSL_CERT_DIR` names it.
 #[test]
 fn the_default_clients_read_the_process_environment() {
@@ -419,14 +390,13 @@ fn a_native_tls_app_client_refusing_the_certificate_is_tls() {
         .tls_backend_native()
         .build()
         .expect("client");
-    let transport = crate::ReqwestTransport::with_client(client, DEADLINE).expect("transport");
+    let transport = crate::ReqwestTransport::with_client(client, DEADLINE);
     assert_eq!(get(&transport, &pki.serve()), Err(TransportError::Tls));
 }
 
 /// Child half of `an_installed_default_provider_is_the_one_the_clients_use`: a process of its
 /// own, because installing a process default happens once and stays. Run alone, without the
 /// variables, it has nothing to check.
-#[cfg(feature = "ureq")]
 #[test]
 #[ignore = "run by an_installed_default_provider_is_the_one_the_clients_use in a child process"]
 fn provider_child() {
@@ -454,7 +424,7 @@ fn provider_child() {
     } else {
         Err(TransportError::Tls)
     };
-    let transport = crate::UreqTransport::new(DEADLINE).expect("a TLS provider");
+    let transport = crate::ReqwestTransport::new(DEADLINE).expect("a TLS provider");
     assert_eq!(get(&transport, &url), want);
 }
 
@@ -462,7 +432,6 @@ fn provider_child() {
 /// one: the control child trusts the private CA and handshakes (Linux and the BSDs; elsewhere
 /// the operating system's verifier refuses the CA either way), the child with a provider that
 /// verifies no signature refuses it.
-#[cfg(feature = "ureq")]
 #[test]
 fn an_installed_default_provider_is_the_one_the_clients_use() {
     let pki = Pki::new();

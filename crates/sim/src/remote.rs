@@ -41,15 +41,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lsr_core::conformance::block_on;
 use lsr_core::{
-    BatchKind, Clock, CreatedAt, Entropy, FakeClock, FileInfo, FileKey, Flight, Level, ListAt,
-    Listing, MemStore, ObjectStore, PageLimit, ReadLen, Reread, Rest, SeededEntropy, StoreError,
-    Upload, WriteMode, parse_file_name,
+    BatchKind, BoxFuture, Clock, CreatedAt, Entropy, FakeClock, FileInfo, FileKey, Flight, Level,
+    ListAt, Listing, MemStore, ObjectStore, PageLimit, ReadLen, Reread, Rest, SeededEntropy,
+    StoreError, Upload, WriteMode, parse_file_name,
 };
 use lsr_ltx::{Timestamp, TxidRange};
 use lsr_store_s3::{
-    BucketName, Endpoint, FakeS3, Fault, FaultTransport, HttpRequest, HttpResponse, Inline, Lanes,
-    Manual, PartSize, Prefix, S3Config, S3Credentials, S3Store, S3Upload, SecretString, Shape,
-    Transport, TransportError,
+    BucketName, Endpoint, FakeS3, Fault, FaultTransport, HttpRequest, HttpResponse, Manual,
+    PartSize, Prefix, S3Config, S3Credentials, S3Store, S3Upload, SecretString, Shape, Task,
+    Transport, TransportError, run_inline,
 };
 
 use crate::generate::{DenialCode, HttpFault, HttpShape};
@@ -69,20 +69,26 @@ pub struct WireTransport {
 }
 
 impl Transport for WireTransport {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        let answer = self.wire.send(request);
-        if matches!(answer, Err(TransportError::Timeout)) {
-            self.stall
-                .add(u64::try_from(client_timeout().as_millis()).unwrap_or(u64::MAX));
-        }
-        answer
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        Box::pin(async move {
+            let answer = self.wire.send(request).await;
+            if matches!(answer, Err(TransportError::Timeout)) {
+                self.stall
+                    .add(u64::try_from(client_timeout().as_millis()).unwrap_or(u64::MAX));
+            }
+            answer
+        })
     }
 
-    fn lanes(&self, _most: NonZeroUsize) -> Arc<dyn Lanes> {
+    fn spawn(&self, task: Task) {
         match &self.lanes {
-            Some(lanes) => Arc::<Manual>::clone(lanes),
-            None => Arc::new(Inline),
+            Some(lanes) => lanes.start(task),
+            None => run_inline(task),
         }
+    }
+
+    fn help(&self) -> bool {
+        self.lanes.as_ref().is_some_and(|lanes| lanes.help())
     }
 }
 
@@ -804,7 +810,7 @@ impl Bucket {
         } else {
             WriteMode::Replace
         };
-        let _answer = wire.land_late(at)?;
+        let _answer = block_on(wire.land_late(at))?;
         let after = held();
         let mut changes = Vec::new();
         for object in before.keys().filter(|object| !after.contains_key(*object)) {

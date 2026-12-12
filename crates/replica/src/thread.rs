@@ -59,7 +59,7 @@ use lsr_store_fs::FsStore;
 
 use crate::config::Config;
 use crate::events::{Event, EventSink, TrustRecordUnusable};
-use crate::exec::{block_on, block_on_tick};
+use crate::exec::waking;
 use crate::health::{Counters, FailStop, Gone, Phase, StopOutcome, Writes};
 use crate::meta::{MetaLock, remove_takeover, write_takeover};
 use crate::pace::Paced;
@@ -200,6 +200,8 @@ pub(crate) struct Worker {
     actor: Actor,
     config: Config,
     runtime: Runtime,
+    /// What the stores run on (`crate::exec`): the tick is polled inside it.
+    tokio: tokio::runtime::Runtime,
     sink: Option<Box<dyn EventSink>>,
     next_poll: Timestamp,
     rebuilt: Option<Rebuilt>,
@@ -260,6 +262,7 @@ impl Worker {
         store: Arc<dyn DynStore>,
         config: Config,
         runtime: Runtime,
+        tokio: tokio::runtime::Runtime,
         events: Option<Box<dyn EventSink>>,
         meta_lock: MetaLock,
         takeover: Result<Option<TakeoverRecord>, TrustRecordUnusable>,
@@ -273,7 +276,8 @@ impl Worker {
                 Arc::clone(&shared.meters),
                 Arc::clone(&runtime.clock),
             );
-            Scheduled::new(every.get(), store, Arc::clone(&runtime.park), now)
+            let handle = tokio.handle().clone();
+            Scheduled::new(every.get(), store, Arc::clone(&runtime.park), handle, now)
         });
         let remote = Metered::new(
             store,
@@ -296,6 +300,7 @@ impl Worker {
             next_poll: later(now, config.poll_interval.get()),
             config,
             runtime,
+            tokio,
             sink: events,
             rebuilt: None,
             stopped: None,
@@ -544,7 +549,8 @@ impl Worker {
             clock: self.runtime.clock.as_ref(),
             notice: &mut notice,
         };
-        Ok(block_on_tick(self.actor.tick(env, now), &self.runtime.park))
+        let tick = waking(self.actor.tick(env, now), &self.runtime.park);
+        Ok(self.tokio.block_on(tick))
     }
 
     fn after(&mut self, tick: Tick, now: Timestamp) -> Turn {
@@ -967,7 +973,9 @@ impl Worker {
     fn counted_high(&self) -> Unfinished {
         let kept = self.progress.left;
         let confirmed = self.progress.replicated.map(|(txid, _)| txid);
-        let staged = block_on(staged_past(&self.staging, confirmed, |_| ()));
+        let staged = self
+            .tokio
+            .block_on(staged_past(&self.staging, confirmed, |_| ()));
         Unfinished {
             unsynced_wal_bytes: raised(kept.unsynced_wal_bytes, self.wal_len()),
             staged_not_uploaded: raised(kept.staged_not_uploaded, staged),

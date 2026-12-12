@@ -32,11 +32,19 @@ mod soak {
     use std::time::{Duration, Instant};
 
     use lsr_compat::{PageDigest, SplitMix, Step, Workload, hash_pages, integrity_check};
-    use lsr_core::conformance::block_on;
     use lsr_core::needs::{Resource, must};
     use lsr_core::{Level, ObjectStore, PageLimit, ReadLen};
     use lsr_ltx::{HEADER_LEN, Header};
-    use lsr_store_s3::{S3Credentials, S3Store, SecretString, UreqTransport};
+    use lsr_store_s3::{ReqwestTransport, S3Credentials, S3Store, SecretString};
+
+    /// Runs `future` over a runtime of its own, as `lsr` runs its commands: the real client needs
+    /// one.
+    fn block_on<F: std::future::Future + Send>(future: F) -> F::Output
+    where
+        F::Output: Send,
+    {
+        lsr_replica::block_on(future).expect("a runtime")
+    }
 
     /// The longest one commit may take to reach the bucket before the soak gives up.
     const CATCH_UP: Duration = Duration::from_secs(600);
@@ -82,7 +90,7 @@ mod soak {
             format!("s3://{}/{}", self.bucket, self.path)
         }
 
-        fn store(&self) -> S3Store<UreqTransport> {
+        fn store(&self) -> S3Store<ReqwestTransport> {
             let escaped = self.endpoint.replace(':', "%3A").replace('/', "%2F");
             // Virtual-host style; Go's rule would pick path style.
             let url = format!(
@@ -96,7 +104,7 @@ mod soak {
                 &lsr_config::ProcessEnv,
             )
             .expect("config");
-            let transport = UreqTransport::new(config.deadline()).expect("a TLS provider");
+            let transport = ReqwestTransport::new(config.deadline()).expect("a TLS provider");
             let credentials =
                 S3Credentials::new(self.access.clone(), SecretString::new(self.secret.clone()));
             S3Store::over(config, credentials, transport).expect("store")
@@ -297,7 +305,7 @@ dbs:
 
     struct Soak {
         bucket: Bucket,
-        store: S3Store<UreqTransport>,
+        store: S3Store<ReqwestTransport>,
         wl: Workload,
         db: PathBuf,
         scratch: PathBuf,
@@ -555,7 +563,7 @@ dbs:
     }
 
     /// Deletes every object under the replica's prefix; returns how many are left.
-    fn delete_all(store: &S3Store<UreqTransport>) -> usize {
+    fn delete_all(store: &S3Store<ReqwestTransport>) -> usize {
         for level in Level::ALL {
             let mut after = None;
             loop {

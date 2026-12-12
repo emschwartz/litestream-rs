@@ -164,8 +164,14 @@ mod cases {
         let builder = lsr_store_s3::RequestBuilder::new(&bare_config(), &credentials()).unwrap();
         let clock = lsr_core::FakeClock::new(now());
         for foreign in ["/notes.ltx", "0000/0000000000000002-0000000000000002.ltx"] {
-            lsr_store_s3::abandon_upload(&*h.wire, &builder, &clock, foreign, vec![7; PART])
-                .unwrap();
+            block_on(lsr_store_s3::abandon_upload(
+                &*h.wire,
+                &builder,
+                &clock,
+                foreign,
+                vec![7; PART],
+            ))
+            .unwrap();
         }
         assert_eq!(h.wire.inner().open_uploads(), 3);
         let next = lsr_store_s3::S3Store::with_transport(

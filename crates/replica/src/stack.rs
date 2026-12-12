@@ -31,7 +31,7 @@
 //! each `async fn` on the path from the engine's loop down to a compaction (the loop, the tick,
 //! the maintenance step, the job, the merge) has a frame of 15 to 37 KiB; release is far
 //! smaller. An HTTPS request
-//! through ureq and rustls needed 48 KiB alone when last measured (it fails at 32); it is not
+//! through rustls needed 48 KiB alone when last measured (it failed at 32); it is not
 //! in these suites, which need no network. [`ENGINE_STACK`] is 768 KiB: 2.8 times the debug
 //! peak and 16 times the release peak, with room for the HTTPS path on top of either
 //! (`docs/decisions/D202.md`). The stack is reserved

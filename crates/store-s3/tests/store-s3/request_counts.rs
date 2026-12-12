@@ -24,6 +24,7 @@ pub(crate) mod cases {
     use std::time::Duration;
 
     use super::common::*;
+    use lsr_core::BoxFuture;
     use lsr_core::WriteMode;
     use lsr_core::conformance::block_on;
     use lsr_core::{
@@ -115,7 +116,10 @@ pub(crate) mod cases {
     pub(crate) struct Shared(Arc<FaultTransport<FakeS3>>);
 
     impl Transport for Shared {
-        fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
             self.0.send(request)
         }
     }
@@ -741,7 +745,10 @@ pub(crate) mod cases {
     struct OneByOne(Shared);
 
     impl Transport for OneByOne {
-        fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
             self.0.send(request)
         }
     }

@@ -20,7 +20,6 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use lsr_core::conformance::block_on;
 use lsr_core::{
     FileInfo, FileKey, Level, ObjectStore, PageLimit, ReadLen, RestoreError, RestoreOptions,
     RestoreTarget, Restored, StoreError, cmp_range, restore, restore_with,
@@ -157,6 +156,8 @@ pub struct S3Replica {
     env: MinioEnv,
     prefix: String,
     store: S3Store,
+    /// What the store's client runs on while the harness waits on it.
+    runtime: tokio::runtime::Runtime,
 }
 
 impl std::fmt::Debug for S3Replica {
@@ -190,11 +191,21 @@ impl S3Replica {
             env.access_key.clone(),
             SecretString::new(env.secret_key.clone()),
         );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| CompatError::Fixture(format!("the store's runtime: {e}")))?;
         Ok(Self {
             env: env.clone(),
             prefix: prefix.to_owned(),
             store: S3Store::new(config, credentials).map_err(bad)?,
+            runtime,
         })
+    }
+
+    /// Runs `future`, a call on [`Self::store`], to its end.
+    pub(crate) fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
     }
 
     /// The store itself, for a harness that reads the bucket its own way (the benchmark's
@@ -207,7 +218,7 @@ impl S3Replica {
     /// a run as the guide's policy user, which a root user would silently void.
     pub fn refuses_open_uploads(&self) -> bool {
         matches!(
-            block_on(self.store.remove_scratch()),
+            self.block_on(self.store.remove_scratch()),
             Err(StoreError::Denied {
                 why: lsr_core::Denied::Permission,
                 ..
@@ -265,8 +276,9 @@ impl S3Replica {
         for level in Level::ALL {
             let mut after = None;
             loop {
-                let listing =
-                    block_on(self.store.list(level, after, page)).map_err(store_error("list"))?;
+                let listing = self
+                    .block_on(self.store.list(level, after, page))
+                    .map_err(store_error("list"))?;
                 out.extend(listing.files);
                 match listing.next {
                     Some(next) if after.is_none_or(|prev| cmp_range(next, prev).is_gt()) => {
@@ -319,7 +331,7 @@ impl S3Replica {
             .ok()
             .and_then(ReadLen::new)
             .ok_or_else(|| CompatError::Fixture(format!("{} is too large", rel_of(&file.key))))?;
-        match block_on(self.store.read(&file.key, 0, len)) {
+        match self.block_on(self.store.read(&file.key, 0, len)) {
             Ok(bytes) => summarize_bytes(&bytes, &rel_of(&file.key)).map(Some),
             Err(StoreError::NotFound { .. }) => Ok(None),
             Err(e) => Err(store_error("read")(e)),
@@ -352,7 +364,7 @@ impl S3Replica {
     ) -> Result<Result<Restored, RestoreError>, CompatError> {
         let sink = FileSink::create(out)
             .map_err(|e| CompatError::Fixture(format!("creating the restore sink: {e}")))?;
-        Ok(block_on(restore(&self.store, target, sink)))
+        Ok(self.block_on(restore(&self.store, target, sink)))
     }
 
     /// [`S3Replica::restore`] with `options` for the cases the executor can either refuse or accept.
@@ -367,7 +379,7 @@ impl S3Replica {
     ) -> Result<Result<Restored, RestoreError>, CompatError> {
         let sink = FileSink::create(out)
             .map_err(|e| CompatError::Fixture(format!("creating the restore sink: {e}")))?;
-        Ok(block_on(restore_with(&self.store, target, options, sink)))
+        Ok(self.block_on(restore_with(&self.store, target, options, sink)))
     }
 
     /// Deletes every file under the prefix, so a run leaves the bucket as it found it.
@@ -377,7 +389,8 @@ impl S3Replica {
     pub fn delete_all(&self) -> Result<(), CompatError> {
         let keys: Vec<FileKey> = self.files()?.iter().map(|f| f.key).collect();
         for chunk in keys.chunks(500) {
-            block_on(self.store.delete(chunk)).map_err(store_error("delete"))?;
+            self.block_on(self.store.delete(chunk))
+                .map_err(store_error("delete"))?;
         }
         Ok(())
     }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lsr_core::FakeClock;
+use lsr_core::{BoxFuture, FakeClock};
 use lsr_ltx::Timestamp;
 use tempfile::TempDir;
 
@@ -26,7 +26,7 @@ struct Scripted {
 }
 
 impl Transport for Scripted {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         self.sent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -35,7 +35,7 @@ impl Transport for Scripted {
                 request.url().as_str().to_owned(),
                 request.headers().to_vec(),
             ));
-        (self.answer)(&request)
+        Box::pin(std::future::ready((self.answer)(&request)))
     }
 }
 

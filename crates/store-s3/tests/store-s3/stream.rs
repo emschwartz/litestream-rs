@@ -10,6 +10,7 @@ mod cases {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use super::common::*;
+    use lsr_core::BoxFuture;
     use lsr_core::conformance::block_on;
     use lsr_core::{FakeClock, ObjectStore, ReadLen, StoreError, StoreOp};
     use lsr_store_s3::{HttpRequest, HttpResponse, S3Store, Transport, TransportError};
@@ -20,8 +21,8 @@ mod cases {
         ranges: Arc<Mutex<Vec<Option<String>>>>,
     }
 
-    impl Transport for Script {
-        fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    impl Script {
+        fn answer(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
             self.ranges
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -31,6 +32,15 @@ mod cases {
                 .unwrap_or_else(PoisonError::into_inner)
                 .pop_front()
                 .ok_or(TransportError::Io(io::ErrorKind::UnexpectedEof))
+        }
+    }
+
+    impl Transport for Script {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            Box::pin(std::future::ready(self.answer(request)))
         }
     }
 

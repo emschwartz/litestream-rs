@@ -1,6 +1,7 @@
 //! Transport-level helpers: only the test files that build requests by hand
 //! declare this module (`#[path = "common/wire.rs"] mod wire;`).
 use lsr_core::FileKey;
+use lsr_core::conformance::block_on;
 use lsr_ltx::Timestamp;
 use lsr_store_s3::{HttpRequest, HttpResponse, RequestBuilder, Transport};
 
@@ -29,9 +30,9 @@ pub fn put(
             Timestamp::from_unix_millis(created_at),
         )
         .unwrap();
-    transport.send(request).unwrap()
+    block_on(transport.send(request)).unwrap()
 }
 
 pub fn send(transport: &impl Transport, request: HttpRequest) -> HttpResponse {
-    transport.send(request).unwrap()
+    block_on(transport.send(request)).unwrap()
 }

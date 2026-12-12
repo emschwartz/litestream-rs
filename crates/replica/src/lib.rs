@@ -1,6 +1,6 @@
 //! Replicate a live SQLite database in the application's process, Litestream-compatible.
 //!
-//! An application builds a store (`S3Store` over ureq or reqwest, `FsStore`, or its own), wraps it once
+//! An application builds a store (`S3Store` over reqwest, `FsStore`, or its own), wraps it once
 //! in an `Arc`, and starts one [`Replicator`] per database ([`Replicator::start`]) before its connection pool
 //! opens. The replicator owns one OS thread and three SQLite connections, holds a read
 //! transaction that pins the WAL from before the application's first write, and returns a handle.
@@ -151,8 +151,8 @@
 //!   (`crates/sqlite/tests/sqlite/read_ahead.rs`, `a_sequential_copy_is_one_read_per_run_and_the_pages_are_the_same`;
 //!   `docs/decisions/D454.md`).
 //!
-//! Not in these bounds: SQLite's own page cache, the `reqwest` transport (the gates run the `ureq` one that
-//! `S3Store::new` builds), and what the process's allocator keeps after a free: a resident
+//! Not in these bounds: SQLite's own page cache, hyper's read buffer
+//! in the `reqwest` transport (about 400 KiB a connection at most, `docs/decisions/D588.md`), and what the process's allocator keeps after a free: a resident
 //! size can sit well above the live heap (about three times on macOS, where freed large blocks
 //! stay mapped), which no gate here sees.
 

@@ -64,9 +64,15 @@ impl Orphans {
 
 impl<T: Transport> Inner<T> {
     /// One AbortMultipartUpload. An upload that is already gone is aborted.
-    pub(crate) fn abort_upload(&self, key: &FileKey, id: &UploadId) -> Result<(), StoreError> {
+    pub(crate) async fn abort_upload(
+        &self,
+        key: &FileKey,
+        id: &UploadId,
+    ) -> Result<(), StoreError> {
         let op = StoreOp::Upload;
-        let response = self.call(op, |b, now| b.abort_multipart(now, key, id))?;
+        let response = self
+            .call(op, |b, now| b.abort_multipart(now, key, id))
+            .await?;
         if response.status() == 404
             && S3Code::from_body(response.body()) == Some(S3Code::NoSuchUpload)
         {
@@ -91,13 +97,13 @@ impl<T: Transport> Inner<T> {
     /// (`s3/replica_client.go:513`, `manager.NewUploader`), which aborts only an upload that
     /// fails inside the process, and nothing in Go lists open uploads, so the parts of an
     /// upload a killed process left stay billed until a bucket lifecycle rule removes them.
-    pub(crate) fn remove_scratch(&self) -> Result<u64, StoreError> {
+    pub(crate) async fn remove_scratch(&self) -> Result<u64, StoreError> {
         let op = StoreOp::Upload;
         // An engine rebuilt over this store may have dropped an upload a moment ago: its
         // parts end first, so no upload listed below has a part of this process on the wire.
-        self.parts_ended();
+        self.parts_ended().await;
         let start = self.now();
-        let dropped = self.abort_orphans()?;
+        let dropped = self.abort_orphans().await?;
         let mut removed = u64::try_from(dropped).unwrap_or(u64::MAX);
         let mut markers: Option<(String, String)> = None;
         for _ in 0..SWEEP_PAGES {
@@ -105,13 +111,13 @@ impl<T: Transport> Inner<T> {
             let at = markers
                 .as_ref()
                 .map(|(key, id)| (key.as_str(), id.as_str()));
-            let response = self.call(op, |b, now| b.list_uploads(now, at))?;
+            let response = self.call(op, |b, now| b.list_uploads(now, at)).await?;
             classify(op, None, None, &response)?;
             let page =
                 parse_uploads(&response, &self.prefix()).map_err(|err| err.into_store(op, None))?;
             for (key, id) in &page.ours {
                 self.within_budget(op, start)?;
-                self.abort_upload(key, id)?;
+                self.abort_upload(key, id).await?;
                 removed = removed.saturating_add(1);
             }
             match page.next {
@@ -124,14 +130,15 @@ impl<T: Transport> Inner<T> {
 
     /// Aborts every listed upload, oldest first, and returns how many are settled.
     /// The first failure stops the pass and keeps that id and the rest listed.
-    pub(crate) fn abort_orphans(&self) -> Result<usize, StoreError> {
+    pub(crate) async fn abort_orphans(&self) -> Result<usize, StoreError> {
         let start = self.now();
         let mut queue = self.orphans.take();
         let mut settled = 0_usize;
         while let Some((key, id)) = queue.pop_front() {
-            let outcome = self
-                .within_budget(StoreOp::Upload, start)
-                .and_then(|()| self.abort_upload(&key, &id));
+            let outcome = match self.within_budget(StoreOp::Upload, start) {
+                Ok(()) => self.abort_upload(&key, &id).await,
+                Err(err) => Err(err),
+            };
             if let Err(err) = outcome {
                 queue.push_front((key, id));
                 self.orphans.restore(queue);

@@ -5,8 +5,11 @@
 //! `#[cfg(test)] #[path = "common/real.rs"] mod real;`.
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lsr_core::WriteMode;
@@ -17,9 +20,9 @@ use lsr_core::{
 };
 use lsr_ltx::{Timestamp, Txid, TxidRange};
 use lsr_store_s3::{
-    BucketName, Endpoint, HttpRequest, HttpResponse, Prefix, Region, RequestBuilder, S3Code,
-    S3Config, S3Credentials, S3Store, SecretString, StreamedRequest, Transport, TransportError,
-    UploadId, UreqTransport, classify, level_prefix, object_key,
+    BucketName, Endpoint, HttpRequest, HttpResponse, Prefix, Region, RequestBuilder,
+    ReqwestTransport, S3Code, S3Config, S3Credentials, S3Store, SecretString, StreamedRequest,
+    Task, Transport, TransportError, UploadId, classify, level_prefix, object_key,
 };
 
 pub const CREATED_AT_HEADER: &str = "x-amz-meta-litestream-timestamp";
@@ -133,19 +136,89 @@ impl Counting {
     }
 }
 
-/// The store's client: ureq, or reqwest when `LSR_S3_TRANSPORT=reqwest` (needs
-/// the `reqwest` feature), so the same suite runs over both.
-fn store_transport(deadline: std::time::Duration) -> Box<dyn Transport> {
-    match std::env::var("LSR_S3_TRANSPORT").as_deref() {
-        #[cfg(feature = "reqwest")]
-        Ok("reqwest") => Box::new(lsr_store_s3::ReqwestTransport::new(deadline).unwrap()),
-        Ok("ureq") | Err(_) => Box::new(UreqTransport::new(deadline).expect("a TLS provider")),
-        Ok(other) => panic!("LSR_S3_TRANSPORT={other}: ureq, or reqwest with the feature"),
+/// The runtime the real clients run on. A test polls the store from its own thread with a
+/// blocking `block_on`; these workers drive the sockets and the timers meanwhile, and run the
+/// parts of uploads.
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
+}
+
+/// A future polled inside [`runtime`]'s context, as the client needs.
+struct Entered<'a, T>(BoxFuture<'a, T>);
+
+impl<T> Future for Entered<'_, T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let _entered = runtime().enter();
+        self.0.as_mut().poll(cx)
     }
 }
 
+/// A body read inside [`runtime`]'s context.
+struct EnteredBody(Box<dyn lsr_store_s3::Body>);
+
+impl lsr_store_s3::Body for EnteredBody {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, TransportError>> {
+        Box::pin(Entered(self.0.read(buf)))
+    }
+}
+
+/// The shipped client on [`runtime`], for a test that drives the store without one.
+pub struct OnRuntime(ReqwestTransport);
+
+impl OnRuntime {
+    pub fn new(deadline: std::time::Duration) -> Self {
+        Self(ReqwestTransport::new(deadline).expect("a TLS provider"))
+    }
+}
+
+impl Transport for OnRuntime {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        Box::pin(Entered(self.0.send(request)))
+    }
+
+    fn send_streamed<'a>(
+        &'a self,
+        request: StreamedRequest<'a>,
+    ) -> BoxFuture<'a, Result<HttpResponse, TransportError>> {
+        Box::pin(Entered(self.0.send_streamed(request)))
+    }
+
+    fn open(
+        &self,
+        request: HttpRequest,
+    ) -> BoxFuture<'_, Result<lsr_store_s3::Opened, TransportError>> {
+        Box::pin(Entered(Box::pin(async move {
+            let (response, body) = self.0.open(request).await?;
+            let body: Box<dyn lsr_store_s3::Body> = Box::new(EnteredBody(body));
+            Ok((response, body))
+        })))
+    }
+
+    fn pause(&self, wait: std::time::Duration) -> BoxFuture<'_, ()> {
+        Box::pin(Entered(self.0.pause(wait)))
+    }
+
+    fn spawn(&self, task: Task) {
+        drop(runtime().spawn(task));
+    }
+}
+
+/// The store's client.
+fn store_transport(deadline: std::time::Duration) -> Box<dyn Transport> {
+    Box::new(OnRuntime::new(deadline))
+}
+
 impl Transport for Counting {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         let is_list = request
             .url()
             .query()
@@ -156,32 +229,34 @@ impl Transport for Counting {
             self.counts.heads.fetch_add(1, Ordering::Relaxed);
         }
         self.counts.requests.fetch_add(1, Ordering::Relaxed);
-        let response = self.inner.send(request)?;
-        self.counts.note(&response);
-        Ok(response)
-    }
-
-    /// Batches run concurrently against the real server, each request counted.
-    fn send_many(
-        &self,
-        requests: Vec<HttpRequest>,
-        limit: std::num::NonZeroUsize,
-    ) -> Vec<Result<HttpResponse, TransportError>> {
-        lsr_store_s3::send_on_threads(self, requests, limit)
+        Box::pin(async move {
+            let response = self.inner.send(request).await?;
+            self.counts.note(&response);
+            Ok(response)
+        })
     }
 
     /// A body read while it is sent goes to the client as it is, so the real server is sent
     /// it the way the shipped store sends it; the request is counted.
-    fn send_streamed(&self, request: StreamedRequest<'_>) -> Result<HttpResponse, TransportError> {
+    fn send_streamed<'a>(
+        &'a self,
+        request: StreamedRequest<'a>,
+    ) -> BoxFuture<'a, Result<HttpResponse, TransportError>> {
         self.counts.requests.fetch_add(1, Ordering::Relaxed);
-        let response = self.inner.send_streamed(request)?;
-        self.counts.note(&response);
-        Ok(response)
+        Box::pin(async move {
+            let response = self.inner.send_streamed(request).await?;
+            self.counts.note(&response);
+            Ok(response)
+        })
     }
 
-    /// Parts go out on the client's own sender threads, as the shipped store sends them.
-    fn lanes(&self, most: std::num::NonZeroUsize) -> Arc<dyn lsr_store_s3::Lanes> {
-        self.inner.lanes(most)
+    fn pause(&self, wait: std::time::Duration) -> BoxFuture<'_, ()> {
+        self.inner.pause(wait)
+    }
+
+    /// Parts go out on the client's runtime, as the shipped store sends them.
+    fn spawn(&self, task: Task) {
+        self.inner.spawn(task);
     }
 }
 
@@ -266,11 +341,6 @@ impl RealHarness {
         )
         .with_region(Region::new(&server.region).unwrap());
         let counts = Arc::new(Counts::default());
-        eprintln!(
-            "{}-transport: {}",
-            server.name,
-            std::env::var("LSR_S3_TRANSPORT").unwrap_or_else(|_| "ureq".into())
-        );
         let transport = Counting::new(store_transport(config.deadline()), Arc::clone(&counts));
         let store = S3Store::with_transport(
             config.clone(),
@@ -314,7 +384,7 @@ impl RealHarness {
             store_transport(self.config.deadline()),
             Arc::clone(&self.counts),
         );
-        transport.send(request).unwrap()
+        block_on(transport.send(request)).unwrap()
     }
 
     /// A signed request the builder cannot make: any method, query, headers, body, signed
@@ -341,8 +411,7 @@ impl RealHarness {
             .builder()
             .raw(WallClock.now(), verb, object, query, headers, body.to_vec())
             .unwrap();
-        let response = store_transport(self.config.deadline())
-            .send(request)
+        let response = block_on(store_transport(self.config.deadline()).send(request))
             .unwrap_or_else(|err| {
                 panic!(
                     "{method} failed: {}",
@@ -787,7 +856,7 @@ pub fn create_only_multipart_into_a_taken_key_is_refused(h: &RealHarness) {
     assert_eq!(err, StoreError::AlreadyExists { key });
     assert_eq!(h.read_back(&key, 5), b"first");
     assert_eq!(h.store.write_stats().refused_taken, 1);
-    assert_eq!(h.store.abort_orphans().unwrap(), 1);
+    assert_eq!(block_on(h.store.abort_orphans()).unwrap(), 1);
     assert_eq!(h.open_uploads(), 0);
 }
 
@@ -823,9 +892,9 @@ pub fn dropped_multipart_is_invisible_then_aborted(h: &RealHarness) {
     assert_eq!(h.open_uploads(), 1);
     // The part the write started may still be on a sender thread; the id is orphaned when it
     // lets go.
-    h.store.wait_for_parts();
+    block_on(h.store.wait_for_parts());
     assert_eq!(h.store.pending_orphans(), 1);
-    assert_eq!(h.store.abort_orphans().unwrap(), 1);
+    assert_eq!(block_on(h.store.abort_orphans()).unwrap(), 1);
     assert_eq!(h.open_uploads(), 0);
 }
 

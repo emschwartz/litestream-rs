@@ -16,8 +16,9 @@
 //!    replicator's own connection, as every other read does.
 //! 2. The pages go to a thread of its own (`lsr-verify`, started on the first run), which runs
 //!    `lsr_core::verify_against`: the listing checks of `verify` at `Depth::Names`, then the
-//!    real restore of that transaction into a sink that keeps one checksum a page. Every store
-//!    call, however slow, happens there, so the sync task never waits on one. One run at a
+//!    real restore of that transaction into a sink that keeps one checksum a page, polled on
+//!    the replicator's runtime through a handle. Every store call, however slow, happens there,
+//!    so the sync task never waits on one. One run at a
 //!    time: the hand-off is a slot of one.
 //! 3. The result comes back to the replicator's thread (the verify thread unparks it), which
 //!    updates `Health::verification`, emits `Event::Verified`, and pins retention.
@@ -34,9 +35,9 @@ use std::time::Duration;
 
 use lsr_core::{Actor, Compared, LivePages, Severity, Verified, VerifyError, verify_against};
 use lsr_ltx::{Timestamp, Txid};
+use tokio::runtime::Handle;
 
 use crate::events::Event;
-use crate::exec::block_on;
 use crate::health::{Mismatch, Verification, VerifyFailure, VerifyOutcome};
 use crate::runtime::{Park, later, lock};
 use crate::store::Metered;
@@ -91,9 +92,12 @@ impl Job {
 }
 
 /// The verify thread's body: one run at a time until the replicator goes.
-fn serve(job: &Job, store: &Metered, park: &dyn Park) {
+fn serve(job: &Job, store: &Metered, park: &dyn Park, runtime: &Handle) {
     while let Some(live) = job.next() {
-        let result = catch_unwind(AssertUnwindSafe(|| block_on(verify_against(store, &live)))).ok();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            runtime.block_on(verify_against(store, &live))
+        }))
+        .ok();
         lock(&job.slot).done = Some((live.txid(), result));
         park.unpark();
     }
@@ -104,8 +108,8 @@ pub(crate) struct Scheduled {
     interval: Duration,
     stage: Stage,
     job: Arc<Job>,
-    /// The store and the park, until the thread starts and takes them.
-    start: Option<(Metered, Arc<dyn Park>)>,
+    /// The store, the park and the replicator's runtime, until the thread starts and takes them.
+    start: Option<(Metered, Arc<dyn Park>, Handle)>,
     health: Verification,
 }
 
@@ -114,13 +118,14 @@ impl Scheduled {
         interval: Duration,
         store: Metered,
         park: Arc<dyn Park>,
+        runtime: Handle,
         now: Timestamp,
     ) -> Self {
         Self {
             interval,
             stage: Stage::Due(later(now, interval)),
             job: Arc::new(Job::default()),
-            start: Some((store, park)),
+            start: Some((store, park, runtime)),
             health: Verification::default(),
         }
     }
@@ -172,10 +177,10 @@ impl Scheduled {
     }
 
     fn hand_over(&mut self, live: LivePages, now: Timestamp) {
-        if let Some((store, park)) = self.start.take() {
+        if let Some((store, park, runtime)) = self.start.take() {
             let job = Arc::clone(&self.job);
             let spawned = crate::stack::spawn(THREAD, crate::stack::ENGINE_STACK, move || {
-                serve(&job, &store, &*park)
+                serve(&job, &store, &*park, &runtime)
             });
             if spawned.is_err() {
                 // No thread, so no run: counted, and tried again at the next interval.

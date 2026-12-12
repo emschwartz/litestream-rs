@@ -26,8 +26,8 @@
 //!   `Transient`, so the caller lists and reads back rather than trusting
 //!   either answer.
 //!
-//! Parts are sent one request each on the store's lanes (`upload.rs`, `lanes.rs`); each is
-//! judged alone when its upload collects its answer, and its ETag is kept by its number.
+//! Parts are sent one request each, each part a task of its own (`upload.rs`); each is judged
+//! alone when its upload collects its answer, and its ETag is kept by its number.
 
 use std::num::NonZeroU8;
 use std::time::Duration;
@@ -84,7 +84,7 @@ const PART_RETRY: RetryPolicy = RetryPolicy {
 /// How long to wait before sending a part again after its `failures`-th failure (1-based),
 /// or `None` when the failure is the part's last: the attempts are used up, the error is not
 /// one a repeat can mend, or the store named a wait longer than the cap. The wait has no
-/// jitter: the lanes of one upload do not fail in step for long, and the store holds no
+/// jitter: the parts of one upload do not fail in step for long, and the store holds no
 /// entropy source.
 pub(crate) fn part_retry_wait(failures: u32, err: &StoreError) -> Option<Duration> {
     if failures >= u32::from(PART_RETRY.attempts.get()) {
@@ -117,21 +117,23 @@ pub(crate) fn judge_part(
 impl<T: Transport> Inner<T> {
     /// CreateMultipartUpload; the created-at time rides on the request so the completed
     /// object carries it.
-    pub(crate) fn create_upload(
+    pub(crate) async fn create_upload(
         &self,
         key: &FileKey,
         created_at: Timestamp,
     ) -> Result<UploadId, StoreError> {
         let op = StoreOp::Upload;
-        let response = self.exec(op, Some(key), |b, now| {
-            b.create_multipart(now, key, created_at)
-        })?;
+        let response = self
+            .exec(op, Some(key), |b, now| {
+                b.create_multipart(now, key, created_at)
+            })
+            .await?;
         parse_create(&response).map_err(|err| err.into_store(op, Some(*key)))
     }
 
     /// CompleteMultipartUpload; returns the completed object's ETag. See the
     /// module docs for the answers that are not plain.
-    pub(crate) fn complete_upload(
+    pub(crate) async fn complete_upload(
         &self,
         key: &FileKey,
         id: &UploadId,
@@ -141,12 +143,14 @@ impl<T: Transport> Inner<T> {
     ) -> Result<String, StoreError> {
         let op = StoreOp::Upload;
         let precondition = self.precondition(mode);
-        let response = self.call(op, |b, now| {
-            b.complete_multipart_if(now, key, id, etags, precondition)
-        })?;
+        let response = self
+            .call(op, |b, now| {
+                b.complete_multipart_if(now, key, id, etags, precondition)
+            })
+            .await?;
         self.refuse_unsupported_or_tally(precondition, key, &response)?;
         if S3Code::from_body(response.body()) == Some(S3Code::NoSuchUpload) {
-            return self.settle_spent_upload(key, sent);
+            return self.settle_spent_upload(key, sent).await;
         }
         classify(op, Some(key), None, &response)?;
         if let Some(err) = error_in_ok_body(op, key, &response) {
@@ -179,10 +183,10 @@ impl<T: Transport> Inner<T> {
 
     /// The upload id is spent: a HEAD that matches what was sent returns its ETag; anything
     /// else is for the caller to list and read back.
-    fn settle_spent_upload(&self, key: &FileKey, sent: Sent) -> Result<String, StoreError> {
+    async fn settle_spent_upload(&self, key: &FileKey, sent: Sent) -> Result<String, StoreError> {
         let op = StoreOp::Upload;
         let ambiguous = invalid_data(op);
-        let response = self.call(op, |b, now| b.head(now, key))?;
+        let response = self.call(op, |b, now| b.head(now, key)).await?;
         if !(200..300).contains(&response.status()) {
             return Err(ambiguous);
         }

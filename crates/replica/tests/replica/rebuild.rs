@@ -154,7 +154,7 @@ fn a_deadline_report_after_a_panic_counts_the_staged_files_past_the_replica() {
     clock.advance(retry);
     wait(&replicator, |h| h.counters.panics == 1);
     let meta = config().meta_dir_for(&site.db).unwrap();
-    let listed = lsr_replica::block_on(lsr_store_fs::FsStore::new(&meta).list(
+    let listed = lsr_core::conformance::block_on(lsr_store_fs::FsStore::new(&meta).list(
         Level::ZERO,
         None,
         PageLimit::MAX,
@@ -176,7 +176,7 @@ fn a_deadline_report_after_a_panic_counts_the_staged_files_past_the_replica() {
     let staging = lsr_store_fs::FsStore::new(&meta);
     for n in 1_000_000..1_000_000 + extra {
         let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(n).unwrap()));
-        lsr_replica::block_on(async {
+        lsr_core::conformance::block_on(async {
             let mut up = staging
                 .begin_upload(&key, Timestamp::from_unix_millis(0), WriteMode::Replace)
                 .await
@@ -227,7 +227,7 @@ fn a_deadline_report_after_a_panic_counts_the_files_a_local_course_keeps_apart()
         let slot = Level::new(8).unwrap();
         for (level, n) in [(Level::ZERO, 1), (slot, 2), (slot, 3), (slot, 4)] {
             let key = FileKey::new(level, TxidRange::single(Txid::new(n).unwrap()));
-            lsr_replica::block_on(async {
+            lsr_core::conformance::block_on(async {
                 let mut up = staging
                     .begin_upload(&key, Timestamp::from_unix_millis(0), WriteMode::Replace)
                     .await

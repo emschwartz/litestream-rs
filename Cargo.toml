@@ -28,17 +28,20 @@ lsr-store-s3 = { path = "crates/store-s3" }
 lsr-wal = { path = "crates/wal" }
 arbitrary = { version = "1.4", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+bytes = { version = "1.12", default-features = false, features = ["std"] }
 clap = { version = "4", default-features = false, features = ["std", "error-context"] }
 crc = "3.4.0"
 crc-fast = { version = "1.10.0", default-features = false, features = ["std"] }
 jiff = { version = "1.0", default-features = false, features = ["std"] }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
+http-body = { version = "1.1", default-features = false }
 hmac = { version = "0.13", default-features = false }
 md-5 = { version = "0.11", default-features = false }
 native-tls = { version = "0.2.16", default-features = false }
 percent-encoding = { version = "2", default-features = false, features = ["alloc"] }
-# `rustls-no-provider` (here and on ureq): the store supplies the provider rustls resolves, so
+# `rustls-no-provider`: the store supplies the provider rustls resolves, so
 # neither client pulls in its own default (aws-lc-rs or ring). See docs/decisions/D249.md.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false }
@@ -63,7 +66,6 @@ tempfile = { version = "3", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
 toml = { version = "1.1", default-features = false, features = ["parse", "serde", "std"] }
-ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url = { version = "2.5.4", default-features = false, features = ["std"] }
 webpki-roots = { version = "1", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }

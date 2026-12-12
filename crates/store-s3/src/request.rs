@@ -153,6 +153,11 @@ impl HttpRequest {
         &self.body
     }
 
+    /// The body, shared: a client sends it without a copy.
+    pub(crate) fn shared_body(&self) -> &Arc<Vec<u8>> {
+        &self.body
+    }
+
     /// Gives a request built without its body the body read for it
     /// ([`StreamedRequest::into_buffered`](crate::StreamedRequest::into_buffered)).
     pub(crate) fn set_body(&mut self, body: impl Into<Arc<Vec<u8>>>) {

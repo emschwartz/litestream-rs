@@ -390,6 +390,12 @@ pub enum CliError {
     /// Writing the result failed.
     #[error("writing the result: {0}")]
     Output(#[source] io::Error),
+    /// The runtime the stores run on could not be started (`lsr_replica::block_on`).
+    #[error("the I/O runtime cannot be started: {kind:?}")]
+    Runtime {
+        /// What the OS said.
+        kind: io::ErrorKind,
+    },
     /// A replica URL `restore` was given is not a usable replica (Go's `NewReplicaFromConfig`).
     #[error("{0}")]
     Config(lsr_config::ConfigError),
@@ -576,6 +582,7 @@ pub fn exit_for_error(error: &CliError) -> Exit {
         | CliError::Takeover { .. }
         | CliError::NoMetaDir { .. }
         | CliError::Output(_)
+        | CliError::Runtime { .. }
         | CliError::Parent(_)
         | CliError::ListingTimedOut { .. } => Exit::Environment,
     }
@@ -999,6 +1006,7 @@ fn no_ltx_folder(error: CliError, path: PathBuf) -> CliError {
         | CliError::Create(_)
         | CliError::Clear(_)
         | CliError::Output(_)
+        | CliError::Runtime { .. }
         | CliError::Takeover { .. }
         | CliError::NoMetaDir { .. }
         | CliError::Daemon(_)) => other,
