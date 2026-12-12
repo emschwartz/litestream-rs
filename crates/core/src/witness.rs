@@ -361,9 +361,9 @@ pub(crate) struct Scan {
 }
 
 /// One staged file, verified on the read that produced everything here.
-struct StagedRead {
+pub(crate) struct StagedRead {
     file: Decoded,
-    view: NewestStagedFile,
+    pub(crate) view: NewestStagedFile,
 }
 
 /// A whole file, verified on this read: its header, its bytes and its trailer
@@ -494,12 +494,12 @@ async fn replica_tip<S: Role>(remote: &S, tip: Txid) -> Result<Option<Decoded>, 
 
 /// Reads the staged file `key` whole, once: verified, with what it is as a
 /// position against `wal`. `None` when it does not verify and name exactly `key`.
-async fn read_staged<L: Role, R: Read + Seek>(
+pub(crate) async fn read_staged<L: Role, R: Read + Seek>(
     staging: &L,
     key: FileKey,
     wal: Option<BootWal<'_, R>>,
 ) -> Result<Option<StagedRead>, Fault> {
-    let judged = judge_read(staging, key, wal, |_| true).await?;
+    let judged = judge_read(staging, key, wal).await?;
     let Some((file, view)) = judged else {
         return Ok(None);
     };
@@ -510,31 +510,19 @@ async fn read_staged<L: Role, R: Read + Seek>(
 }
 
 /// Reads the staged file `key` whole, once, verified, one bounded chunk at a time, and judges
-/// it against `wal` as a position when the origin its own header names is one `follows`
-/// accepts: its header and that view, `None` for the view when it names no origin or one
-/// `follows` refuses. `None` when the file does not verify and name exactly `key`. Every
-/// verdict rests on bytes this one read verified (`crate::recover::rewritten_below`).
-pub(crate) async fn read_judged<L: Role, R: Read + Seek>(
-    staging: &L,
-    key: FileKey,
-    wal: Option<BootWal<'_, R>>,
-    follows: impl Fn(&Origin) -> bool,
-) -> Result<Option<(Header, Option<NewestStagedFile>)>, Fault> {
-    let judged = judge_read(staging, key, wal, follows).await?;
-    Ok(judged.map(|(file, view)| (file.header, view)))
-}
-
+/// it against `wal` as a position when its own header names a WAL origin: its header and that
+/// view, `None` for the view when it names no origin. `None` when the file does not verify and
+/// name exactly `key`. Every verdict rests on bytes this one read verified.
 async fn judge_read<L: Role, R: Read + Seek>(
     staging: &L,
     key: FileKey,
     mut wal: Option<BootWal<'_, R>>,
-    follows: impl Fn(&Origin) -> bool,
 ) -> Result<Option<(Decoded, Option<NewestStagedFile>)>, Fault> {
     let mut compare = None;
     let file = walk(staging, key, L::fault, |event| {
         match event {
             Event::Header(header) => {
-                if let Some(at) = Origin::of(&header).filter(|at| follows(at)) {
+                if let Some(at) = Origin::of(&header) {
                     compare = Some(Compare::begin(at, wal.take())?);
                 }
             }

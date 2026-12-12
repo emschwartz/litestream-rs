@@ -10,8 +10,8 @@ use lsr_sim::{EnvFault, Judges, Op, Opts, OtherProcessMode, Seed, Target};
 const FILES: usize = 1050;
 
 /// The engine stages and uploads one file a commit until level 0 holds two pages, then loses
-/// its meta directory and boots into a brand-new one that checks identity with a restore:
-/// whole listings of the replica, each paying a second call for level 0. The listing bound
+/// its meta directory and boots into a brand-new one: whole listings of the replica, each
+/// paying a second call for level 0. The listing bound
 /// grown by pages lets those ticks by; an engine that lists the replica again whenever a level
 /// spills past one page breaks it (the plant `relists-the-replica-past-one-page`).
 #[test]
@@ -26,7 +26,7 @@ fn a_boot_over_two_pages_of_level_zero_lists_each_page_once_a_pass() {
     }
     // As `lsr_sim::scenario::meta_lost_with_commits_not_uploaded`: a commit staged and not
     // uploaded dies with the meta directory, and the checkpointed database is ahead of the
-    // replica, so the boot over the new meta directory checks identity with a restore.
+    // replica, so the boot over the new meta directory compares the counter.
     ops.extend([
         Op::StoreFault {
             target: Target::Remote,

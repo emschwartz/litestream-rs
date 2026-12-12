@@ -781,8 +781,6 @@ impl<B: Backend> Rig<B> {
             | Event::Resnapshot(_)
             | Event::Clamped(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. } | Event::CorruptInput { .. }
             // The rig runs no write gate.
             | Event::WritesHeld { .. } => {}

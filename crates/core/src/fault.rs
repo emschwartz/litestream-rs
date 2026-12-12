@@ -47,10 +47,9 @@ use lsr_ltx::{PageSize, Timestamp, Txid};
 use lsr_wal::{PageMapError, ReadPageError, WalError, WalOffset};
 
 use crate::compact::CompactError;
-use crate::created_at::ResolveError;
 use crate::maintain::MaintainError;
 use crate::source::SourceError;
-use crate::store::{CorruptCause, Denied, ListingStalled, RootRefusal, StoreError};
+use crate::store::{CorruptCause, ListingStalled, RootRefusal, StoreError};
 
 /// The longest a retry waits (Go `DefaultSyncBackoffMax`).
 pub const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -67,7 +66,7 @@ pub enum Fault {
         retry_after: Option<Duration>,
     },
     /// The store refuses access, or could not be reached securely.
-    StoreDenied(Denied),
+    StoreDenied,
     /// An object we listed or staged is gone from the replica.
     RemoteObjectMissing,
     /// An upload's commit failed after the object may have become visible.
@@ -200,8 +199,6 @@ pub enum BugSite {
     /// A short maintenance pass planned a compaction whose output would not start at the
     /// transaction after the newest file of its level: the level would gain a hole.
     CompactionLeavesAHole,
-    /// A file's created-at time was asked for twice in one resolve.
-    CreatedAtRepeated,
     /// A WAL page was read back into a buffer of the wrong size.
     WalPageRead,
     /// The page map was fed out of the order one scan produces.
@@ -438,7 +435,7 @@ impl SnapshotCounts {
 pub enum StopCause {
     /// The store refuses access, or could not be reached securely; the kind
     /// says what a person must fix.
-    StoreDenied(Denied),
+    StoreDenied,
     /// The store refuses a request outright (not an access refusal).
     StoreRefused,
     /// A replica object is corrupt.
@@ -482,7 +479,7 @@ pub enum StopCause {
 pub enum DegradedCause {
     /// The store refuses access, or could not be reached securely; the kind
     /// says what a person must fix.
-    StoreDenied(Denied),
+    StoreDenied,
     /// The store refuses a request outright (not an access refusal).
     StoreRefused,
     /// A replica object is corrupt.
@@ -601,7 +598,7 @@ impl Stall {
             Fault::NothingToSnapshot => Some(Self::NothingToSnapshot),
             Fault::ReadTxLost => Some(Self::ReadTxLost),
             Fault::WritesHeld
-            | Fault::StoreDenied(_)
+            | Fault::StoreDenied
             | Fault::StoreRefused
             | Fault::RemoteCorrupt
             | Fault::RootRefused(_)
@@ -627,7 +624,7 @@ impl DegradedCause {
     #[must_use]
     pub const fn of(cause: StopCause) -> Option<Self> {
         match cause {
-            StopCause::StoreDenied(why) => Some(Self::StoreDenied(why)),
+            StopCause::StoreDenied => Some(Self::StoreDenied),
             StopCause::StoreRefused => Some(Self::StoreRefused),
             StopCause::RemoteCorrupt => Some(Self::RemoteCorrupt),
             StopCause::RootRefused(why) => Some(Self::RootRefused(why)),
@@ -660,7 +657,7 @@ impl DegradedCause {
     #[must_use]
     pub const fn stop(self) -> Option<StopCause> {
         Some(match self {
-            Self::StoreDenied(why) => StopCause::StoreDenied(why),
+            Self::StoreDenied => StopCause::StoreDenied,
             Self::StoreRefused => StopCause::StoreRefused,
             Self::RemoteCorrupt => StopCause::RemoteCorrupt,
             Self::RootRefused(why) => StopCause::RootRefused(why),
@@ -689,7 +686,7 @@ impl DegradedCause {
     /// What the actor does about this cause.
     pub(crate) const fn action(self) -> Action {
         match self {
-            Self::StoreDenied(_)
+            Self::StoreDenied
             | Self::StoreRefused
             | Self::RemoteCorrupt
             | Self::RootRefused(_)
@@ -776,7 +773,7 @@ pub const fn policy(fault: &Fault) -> Policy {
             was: *was,
             now: *now,
         }),
-        Fault::StoreDenied(why) => Policy::Persistent(DegradedCause::StoreDenied(*why)),
+        Fault::StoreDenied => Policy::Persistent(DegradedCause::StoreDenied),
         Fault::StoreRefused => Policy::Persistent(DegradedCause::StoreRefused),
         Fault::RemoteCorrupt => Policy::Persistent(DegradedCause::RemoteCorrupt),
         Fault::RootRefused(why) => Policy::Persistent(DegradedCause::RootRefused(*why)),
@@ -838,7 +835,7 @@ impl Fault {
             StoreError::Throttled { retry_after, .. } => Self::StoreThrottled {
                 retry_after: retry_after.filter(|wait| !wait.is_zero()),
             },
-            StoreError::Denied { why, .. } => Self::StoreDenied(*why),
+            StoreError::Denied { .. } => Self::StoreDenied,
             // Retrying the same object cannot help, and a person must act on it: the object is
             // over the store's limit, which only a smaller replica or another store fixes.
             StoreError::Refused { .. } | StoreError::ObjectTooLarge { .. } => Self::StoreRefused,
@@ -990,7 +987,7 @@ impl Fault {
             Self::UploadChecksumMismatch
             | Self::StoreTransient
             | Self::StoreThrottled { .. }
-            | Self::StoreDenied(_)
+            | Self::StoreDenied
             | Self::RemoteObjectMissing
             | Self::StoreRefused
             | Self::RemoteCorrupt
@@ -1019,15 +1016,6 @@ impl Fault {
             | Self::CreateOnlyUnsupported
             | Self::ShutdownDeadline
             | Self::Bug(_) => false,
-        }
-    }
-
-    /// An error resolving a file's created-at time.
-    #[must_use]
-    pub(crate) fn from_created_at(err: &ResolveError) -> Self {
-        match err {
-            ResolveError::Store(err) => Self::from_remote(err),
-            ResolveError::Repeated { .. } => Self::Bug(BugSite::CreatedAtRepeated),
         }
     }
 

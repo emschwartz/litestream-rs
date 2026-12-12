@@ -1,36 +1,29 @@
 diff --git a/crates/store-s3/src/classify.rs b/crates/store-s3/src/classify.rs
-index e4dd8adc2..cb67ad979 100644
+index 1d6979f3e..659f49e2a 100644
 --- a/crates/store-s3/src/classify.rs
 +++ b/crates/store-s3/src/classify.rs
-@@ -144,10 +144,10 @@ impl S3Code {
-             | Self::InvalidToken
-             | Self::TokenRefreshRequired => Some(Denied::Credentials),
-             Self::AccessDenied | Self::AllAccessDisabled | Self::KmsKeyUnusable => {
--                Some(Denied::Permission)
-+                Some(Denied::Credentials)
-             }
--            Self::RequestTimeTooSkewed | Self::ExpiredRequest => Some(Denied::ClockSkew),
--            Self::NoSuchBucket => Some(Denied::BucketMissing),
-+            Self::RequestTimeTooSkewed | Self::ExpiredRequest => Some(Denied::Credentials),
-+            Self::NoSuchBucket => Some(Denied::Credentials),
-             Self::NoSuchKey
+@@ -155,9 +155,9 @@ impl S3Code {
+             | Self::AllAccessDisabled
+             | Self::KmsKeyUnusable
+             | Self::RequestTimeTooSkewed
+-            | Self::ExpiredRequest
+-            | Self::NoSuchBucket => true,
+-            Self::NoSuchKey
++            | Self::ExpiredRequest => true,
++            Self::NoSuchBucket
++            | Self::NoSuchKey
              | Self::NoSuchUpload
              | Self::SlowDown
-@@ -239,7 +239,7 @@ pub fn classify(
-         // shows its own code on the next request that carries a body.
-         403 => Err(StoreError::Denied {
+             | Self::InvalidObjectState
+@@ -422,9 +422,9 @@ pub fn classify_transport(op: StoreOp, err: &TransportError) -> StoreError {
              op,
--            why: Denied::Permission,
-+            why: Denied::Credentials,
-         }),
-         404 => Err(not_found(op, key, code, status)),
-         412 => Err(match key {
-@@ -373,7 +373,7 @@ pub fn classify_transport(op: StoreOp, err: &TransportError) -> StoreError {
+             kind: io::ErrorKind::ConnectionRefused,
          },
-         TransportError::Tls => StoreError::Denied {
+-        TransportError::Tls => StoreError::Denied {
++        TransportError::Tls => StoreError::Transient {
              op,
--            why: Denied::Tls,
-+            why: Denied::Credentials,
+-            denial: Denial::said("tls handshake or certificate check failed"),
++            kind: io::ErrorKind::Other,
          },
          TransportError::Io(kind) => StoreError::Transient { op, kind },
      }

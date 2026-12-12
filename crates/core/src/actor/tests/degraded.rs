@@ -16,7 +16,7 @@ fn degraded(tick: &Tick) -> Option<(Task, DegradedCause, Timestamp)> {
 fn auth() -> StoreError {
     StoreError::Denied {
         op: StoreOp::Upload,
-        why: crate::store::Denied::Credentials,
+        denial: crate::store::Denial::said("denied"),
     }
 }
 
@@ -54,13 +54,7 @@ fn revoked_credentials_degrade_the_upload_task_until_an_upload_succeeds() {
     let Some((task, cause, until)) = degraded(&failed) else {
         panic!("{failed:?}");
     };
-    assert_eq!(
-        (task, cause),
-        (
-            Task::Upload,
-            DegradedCause::StoreDenied(crate::store::Denied::Credentials)
-        )
-    );
+    assert_eq!((task, cause), (Task::Upload, DegradedCause::StoreDenied));
     assert_eq!(until, ts(T0 + 1_010));
     assert_eq!(actor.phase(), Phase::Running);
     let state = actor.degraded(Task::Upload).unwrap();
@@ -313,9 +307,9 @@ fn a_job_to_plan_again_leaves_maintenance_degraded() {
     assert!(was.is_some());
     let key = FileKey::new(Level::new(1).unwrap(), TxidRange::single(Txid::MIN));
     let job = Job::Delete(DeleteJob::new(vec![key]).unwrap());
-    actor.job_ended(&job, Outcome::Replan { key }, ts(T0 + 2_000), 0);
+    actor.job_ended(&job, Outcome::Replan { key }, ts(T0 + 2_000));
     assert_eq!(actor.degraded(Task::Maintenance), was);
-    actor.snapshot_merged(&job, Outcome::Replan { key }, ts(T0 + 2_000), 0);
+    actor.snapshot_merged(&job, Outcome::Replan { key }, ts(T0 + 2_000));
     assert_eq!(actor.degraded(Task::Maintenance), was);
 }
 

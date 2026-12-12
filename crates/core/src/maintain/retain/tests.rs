@@ -9,17 +9,13 @@ use lsr_ltx::{Timestamp, Txid};
 use proptest::prelude::*;
 
 use super::*;
-use crate::created_at::{Resolve, ResolvedCreatedAt, resolve};
 use crate::inventory::Inventory;
-use crate::layout::ListedTime;
+use crate::layout::{CreatedAt, ListedTime};
 use crate::maintain::tests::{
     Model, T0, at, defaults, due, file, inv, key, level, secs, small, txid,
 };
 use crate::maintain::{Due, Job};
-use crate::mem::MemStore;
 use crate::plan::RestoreTarget;
-use crate::store::WriteMode;
-use crate::store::{ObjectStore, Upload};
 
 fn set_created_at(file: &mut FileInfo, at: Timestamp) {
     file.listed = ListedTime::Created(CreatedAt::mtime(at));
@@ -42,17 +38,7 @@ fn retention_state(
     published: Option<Txid>,
     state: &MaintainState,
 ) -> Retention {
-    match super::retention(
-        inventory,
-        now,
-        config,
-        published,
-        state,
-        &ResolvedCreatedAt::default(),
-    ) {
-        Ok(retention) => retention,
-        Err(file) => panic!("a stored listing asked for a created-at time: {file:?}"),
-    }
+    super::retention(inventory, now, config, published, state)
 }
 
 const HOUR: i64 = 3_600_000;
@@ -1882,58 +1868,7 @@ fn retention_r_prime_jobs_are_restore_safe() {
     assert!(deleted_total > 1000);
 }
 
-// The clock from created-at times read on demand (R').
-
-/// A lazy store holding `files` (each recorded as created as listed, one byte each) and
-/// the retention run over its listing.
-struct Lazy {
-    store: MemStore,
-}
-
-impl Lazy {
-    fn new(files: &[FileInfo]) -> Self {
-        let store = MemStore::with_listed_last_modified();
-        crate::conformance::block_on(async {
-            for f in files {
-                let created_at = f.created_at().unwrap().at();
-                let mut up = store
-                    .begin_upload(&f.key, created_at, WriteMode::Replace)
-                    .await
-                    .unwrap();
-                up.write(b"x").await.unwrap();
-                up.commit().await.unwrap();
-            }
-        });
-        Self { store }
-    }
-
-    /// The decision and the keys whose created-at times it asked for, in order.
-    fn run(&self, now: i64, cfg: &Maintenance) -> (Retention, Vec<FileKey>) {
-        let inventory = crate::conformance::block_on(Inventory::load(&self.store)).unwrap();
-        let mut asked = Vec::new();
-        let mut step = |resolved: &ResolvedCreatedAt| {
-            let got = Resolve::from(super::retention(
-                &inventory,
-                at(now),
-                cfg,
-                None,
-                &MaintainState::default(),
-                resolved,
-            ));
-            if let Resolve::Need(file) = &got {
-                asked.push(file.first().key);
-            }
-            got
-        };
-        let done = crate::conformance::block_on(resolve(&self.store, &mut step)).unwrap();
-        assert_eq!(done.created_at_read, u64::try_from(asked.len()).unwrap());
-        (done.value, asked)
-    }
-}
-
-fn key_set(keys: &[FileKey]) -> BTreeSet<FileKey> {
-    keys.iter().copied().collect()
-}
+// The clock from the lasts and snapshot starts.
 
 /// On one writer's listing the newest created-at time is on a last file or a snapshot
 /// start, so the clock from them is main's, and so is every decision.
@@ -1944,10 +1879,9 @@ fn retention_equals_exact_on_writer_listings() {
     for case in 0..80u64 {
         let files = gen_listing(&mut x, Shape::Writer);
         let cfg = &configs()[usize::try_from(case % 4).unwrap()];
-        let lazy = Lazy::new(&files);
         for now in anchors(&files, cfg) {
             let now = now.min(newest_created_at(&files) + DAY);
-            let (got, _) = lazy.run(now, cfg);
+            let got = retention(&inv(files.clone()), at(now), cfg, None);
             ANCHOR_FROM_EVERY_FILE.set(true);
             let want = retention(&inv(files.clone()), at(now), cfg, None);
             ANCHOR_FROM_EVERY_FILE.set(false);
@@ -1984,79 +1918,6 @@ fn retention_r_prime_anchor_is_at_most_the_exact_anchor() {
             assert_eq!(r_prime, newest_of(&files), "case {case}");
         }
     }
-}
-
-#[test]
-fn retention_reads_only_lasts_snaps_and_scanned_level_zero() {
-    let files = ladder();
-    let now = newest_created_at(&files);
-    let (got, asked) = Lazy::new(&files).run(now, &defaults());
-    assert_eq!(keys(&got), expected_ladder_deletes());
-    let mut want = vec![key(0, 30, 30), key(1, 21, 30), key(2, 1, 10)];
-    want.extend([key(9, 1, 10), key(9, 1, 20), key(9, 1, 30)]);
-    want.extend((25..=29).map(|n| key(0, n, n)));
-    assert_eq!(key_set(&asked), key_set(&want), "{asked:?}");
-    assert_eq!(
-        asked.len(),
-        want.len(),
-        "a created-at time was asked twice: {asked:?}"
-    );
-}
-
-/// The level-0 scan ends at the first young file: later ones are not read.
-#[test]
-fn level_zero_reading_stops_at_the_first_young_file() {
-    let mut files = ladder();
-    let now = newest_created_at(&files);
-    for f in &mut files {
-        if (27..=29).contains(&f.key.range().max().get()) && f.key.level() == Level::ZERO {
-            set_created_at(f, at(now - 1_000));
-        }
-    }
-    let (got, asked) = Lazy::new(&files).run(now, &defaults());
-    assert!(
-        matches!(got, Retention::Delete(_) | Retention::Wait { .. }),
-        "{got:?}"
-    );
-    let level_zero: BTreeSet<u64> = asked
-        .iter()
-        .filter(|k| k.level() == Level::ZERO)
-        .map(|k| k.range().max().get())
-        .collect();
-    assert_eq!(level_zero, BTreeSet::from([25, 26, 27, 30]), "{asked:?}");
-}
-
-/// What a lazy listing calls last-modified is the store's clock, so moving it
-/// changes neither the decision nor what is read.
-#[test]
-fn retention_ignores_last_modified() {
-    let files = ladder();
-    let now = newest_created_at(&files);
-    let lazy = Lazy::new(&files);
-    let base = lazy.run(now, &defaults());
-    for moved in [0, i64::MAX / 2] {
-        for f in &files {
-            lazy.store.set_last_modified(&f.key, at(moved));
-        }
-        assert_eq!(lazy.run(now, &defaults()), base, "last-modified {moved}");
-    }
-}
-
-/// Stored created-at times all young while last-modified says everything is ancient:
-/// nothing may be deleted.
-#[test]
-fn retention_never_deletes_on_last_modified() {
-    let mut files = ladder();
-    let now = newest_created_at(&files);
-    for f in &mut files {
-        set_created_at(f, at(now));
-    }
-    let lazy = Lazy::new(&files);
-    for f in &files {
-        lazy.store.set_last_modified(&f.key, at(0));
-    }
-    let (got, _) = lazy.run(now, &defaults());
-    assert!(!matches!(got, Retention::Delete(_)), "{got:?}");
 }
 
 /// A young level-0 file ahead of an without a created-at time one: the without a created-at time file is

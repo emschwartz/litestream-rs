@@ -417,12 +417,12 @@ pub enum StoreError {
     /// The store refuses access to the replica, or could not be reached
     /// securely: waiting alone does not fix it, a person does, and `why` says
     /// which person and what to fix.
-    #[error("{op} refused: {why}")]
+    #[error("{op} refused: {denial}")]
     Denied {
         /// What was being done.
         op: StoreOp,
-        /// Which kind of refusal.
-        why: Denied,
+        /// What the store said, for the person who has to fix it.
+        denial: Denial,
     },
     /// The object does not exist.
     #[error("object {key} not found")]
@@ -497,35 +497,70 @@ pub enum StoreError {
     },
 }
 
-/// Why a store refuses access. Each kind asks a different person to fix a
-/// different thing, so they are told apart all the way to the health report:
-/// clock skew, a missing bucket or a failed certificate check must not send
-/// operators to rotate keys that are fine.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Error)]
-pub enum Denied {
-    /// The store does not accept the credentials: an unknown access key, a
-    /// signature that does not match, an expired or malformed session token.
-    #[error("credentials not accepted")]
-    Credentials,
-    /// The credentials are accepted and a policy refuses this request: a
-    /// bucket or IAM policy, a KMS key policy or a KMS key that is disabled,
-    /// missing or of the wrong kind, object lock refusing a delete, a local
-    /// directory's permissions. Other requests may still succeed.
-    #[error("permission denied")]
-    Permission,
-    /// The request's signing time is too far from the store's clock
-    /// (`RequestTimeTooSkewed`): this host's clock is wrong, not its keys.
-    #[error("host clock too far from the store's")]
-    ClockSkew,
-    /// The bucket does not exist (`NoSuchBucket`): a wrong name or region in
-    /// the configuration, or a deleted bucket.
-    #[error("bucket does not exist")]
-    BucketMissing,
-    /// The TLS handshake or certificate check failed, so no request reached
-    /// the store: an expired or untrusted certificate, a missing trust store,
-    /// or an endpoint that is not the store.
-    #[error("tls handshake or certificate check failed")]
-    Tls,
+/// What a store said when it refused access: the provider's error code and message, bounded so
+/// a hostile or chatty endpoint cannot grow a log line or a health report. One kind of refusal
+/// reaches the engine whatever the code was (`docs/decisions/D611.md`); the words are the
+/// operator's to read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Denial {
+    code: Option<Box<str>>,
+    message: Box<str>,
+}
+
+impl Denial {
+    /// The longest code kept, in characters.
+    pub const MAX_CODE: usize = 64;
+    /// The longest message kept, in characters.
+    pub const MAX_MESSAGE: usize = 256;
+
+    /// A refusal with the provider's `code` (when it sent one) and `message`, cut to the bounds.
+    /// A code that is not a plain token (ASCII letters, digits, `_`, `.`, `-`) is dropped: it
+    /// becomes a metric label, and an endpoint must not mint label values from arbitrary text.
+    /// Every S3 error code is such a token.
+    #[must_use]
+    pub fn new(code: Option<&str>, message: &str) -> Self {
+        let cut = |text: &str, max: usize| -> Box<str> { text.chars().take(max).collect() };
+        let token = |code: &&str| {
+            !code.is_empty()
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        };
+        Self {
+            code: code.filter(token).map(|code| cut(code, Self::MAX_CODE)),
+            message: cut(message, Self::MAX_MESSAGE),
+        }
+    }
+
+    /// A refusal that has no provider words to say: a local permission error, a failed
+    /// handshake the transport named.
+    #[must_use]
+    pub fn said(message: &str) -> Self {
+        Self::new(None, message)
+    }
+
+    /// The provider's error code (`AccessDenied`, `NoSuchBucket`), when it sent one.
+    #[must_use]
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    /// The provider's message, or what this side knows of the refusal.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for Denial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.code(), self.message()) {
+            (Some(code), "") => write!(f, "{code}"),
+            (Some(code), message) => write!(f, "{code}: {message}"),
+            (None, "") => write!(f, "no reason given"),
+            (None, message) => write!(f, "{message}"),
+        }
+    }
 }
 
 impl StoreError {
@@ -537,7 +572,7 @@ impl StoreError {
             (io::ErrorKind::NotFound, Some(key)) => Self::NotFound { key },
             (io::ErrorKind::PermissionDenied, _) => Self::Denied {
                 op,
-                why: Denied::Permission,
+                denial: Denial::said("permission denied"),
             },
             (kind, _) => Self::Transient { op, kind },
         }
@@ -764,14 +799,6 @@ pub trait ObjectStore: Send + Sync {
     /// that leaves nothing behind (memory) answers 0. A wrapper forwards it. There is no
     /// default, so a new store or wrapper cannot drop it by saying nothing.
     fn remove_scratch(&self) -> impl Future<Output = Result<u64, StoreError>> + Send;
-
-    /// Bytes this store can still take before its disk is full, when it can say: a directory
-    /// store reports the free space of its filesystem. A store with no disk of its own (memory,
-    /// a bucket) answers `None`, the default; a wrapper forwards it. The engine asks only before
-    /// it stages a whole-database copy, to report that the copy may not fit (Go does not look).
-    fn free_bytes(&self) -> Option<u64> {
-        None
-    }
 
     /// How many items of a batch of `kind` this store runs at once. A caller
     /// asks for at most this many at a time, so its memory is this many
@@ -1182,6 +1209,25 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn a_denial_keeps_only_a_plain_token_as_its_code() {
+        assert_eq!(
+            Denial::new(Some("AccessDenied"), "no").code(),
+            Some("AccessDenied")
+        );
+        assert_eq!(Denial::new(Some("x.y_z-1"), "no").code(), Some("x.y_z-1"));
+        for odd in ["", "a b", "a\"b", "a\nb", "é", "a{b}"] {
+            let denial = Denial::new(Some(odd), "the words");
+            assert_eq!(denial.code(), None, "{odd:?}");
+            assert_eq!(denial.message(), "the words");
+        }
+        let long = "A".repeat(Denial::MAX_CODE + 10);
+        assert_eq!(
+            Denial::new(Some(&long), "").code().map(str::len),
+            Some(Denial::MAX_CODE)
+        );
+    }
+
+    #[test]
     fn page_limit_max_matches_its_raw_form() {
         assert_eq!(PageLimit::new(PageLimit::MAX_RAW), Some(PageLimit::MAX));
     }
@@ -1323,7 +1369,7 @@ mod tests {
             ),
             StoreError::Denied {
                 op: StoreOp::List,
-                why: Denied::Permission
+                denial: Denial::said("permission denied")
             }
         );
         assert_eq!(

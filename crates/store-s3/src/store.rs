@@ -173,7 +173,7 @@ impl S3Store<ReqwestTransport> {
     /// A store over HTTP(S) whose credentials are not in hand yet: the chain is resolved on the
     /// first request, and again by each request until it answers, as Go's SDK fetches
     /// credentials lazily per request. A request made while the chain fails fails as any
-    /// failed fetch does, `Transient` when waiting may fix it and `Denied(Credentials)`
+    /// failed fetch does, `Transient` when waiting may fix it and `Denied`
     /// otherwise, so the replica's health reports it and the engine retries. Once the chain
     /// answers, the store signs with what it gave and fetches again before it expires.
     ///

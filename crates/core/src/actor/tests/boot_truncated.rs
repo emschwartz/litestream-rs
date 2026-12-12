@@ -150,13 +150,7 @@ fn a_wal_restarted_during_the_boot_is_not_a_rewound_wal() {
     };
     let tick = block_on(booted.tick(env, ts(T0 + 2)));
     assert!(
-        matches!(
-            event(&tick),
-            Some(Event::Retrying {
-                fault: Fault::WalMoved,
-                ..
-            })
-        ),
+        matches!(event(&tick), Some(Event::Booted { cause: None })),
         "{tick:?}"
     );
     assert_eq!(booted.snapshots().total(), 0);

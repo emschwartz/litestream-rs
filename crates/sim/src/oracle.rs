@@ -70,9 +70,6 @@ pub enum Bound {
     DrainTicks,
     /// Ticks in one drain that sent a slice of a staged file ([`crate::run`]'s `drain_slices`).
     DrainSlices,
-    /// Ticks in a row of one identity check after the last boot: each reads a tick's bytes of
-    /// the replica or finishes a file of it (`docs/decisions/D510.md`).
-    IdentityCheckTicks,
     /// Times a drain was asked again after its deadline.
     DrainsAskedAgain,
     /// Attempts a commit took to reach the replica under a rate of failing requests.
@@ -129,7 +126,6 @@ impl fmt::Display for Bound {
             Self::UploadBuffer => "upload buffer",
             Self::DrainTicks => "ticks to drain",
             Self::DrainSlices => "slices to drain",
-            Self::IdentityCheckTicks => "ticks of one identity check",
             Self::DrainsAskedAgain => "drains asked again",
             Self::DrainAttempts => "attempts to drain",
             Self::CleanAttemptsUnpublished => {
@@ -302,14 +298,10 @@ pub enum Violation {
         /// The forcings in effect.
         window: Vec<crate::forcing::Forcing>,
     },
-    /// A provider refused a request with an answer an operator fixes one way
-    /// ([`crate::remote::expected_denial`]), and the engine reported no refusal, or another.
-    #[error(
-        "the store refused with what an operator fixes as {expected:?}; the engine reported {got}"
-    )]
+    /// A provider refused a request ([`crate::remote::refuses`]), and the engine reported no
+    /// refusal.
+    #[error("the store refused a request; the engine reported {got}")]
     DenialMisreported {
-        /// The refusal the answer means.
-        expected: lsr_core::Denied,
         /// What the engine's tasks reported after the tick.
         got: String,
     },

@@ -24,9 +24,6 @@
 //! - The boot is judged once it has listed the replica and decided how to start. A first
 //!   snapshot it asks for is taken after, while the application writes
 //!   (`docs/decisions/D201.md`).
-//! - A start with an empty meta directory first compares the database with the replica's newest
-//!   state, which takes as long as a restore, and holds writes through it
-//!   ([`WhyBlocked::CheckingIdentity`]).
 //! - [`Replicator::ready`] (a future that needs no runtime) and [`Replicator::wait_booted`] say
 //!   when writes go through. [`Health::writes`] and the `WritesBlocked` and `WritesAllowed`
 //!   events say whether they are held, and why.
@@ -203,7 +200,7 @@ pub use store::{BoxFuture, DynStore, DynUpload};
 
 pub use lsr_core::{
     AppCheckpoint, AppCheckpoints, AsOfInside, CallTotals, CheckpointConfig, CheckpointMode, Clock,
-    Degraded, DegradedCause, Denied, Depth, Entropy, Event as EngineEvent, Fault, FileFault,
+    Degraded, DegradedCause, Denial, Depth, Entropy, Event as EngineEvent, Fault, FileFault,
     FileKey, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfReplicationStops,
     InventoryError, L0Retention, Maintenance, NoPlan, PlanOutcome, Report,
     RestoreError as EngineRestoreError, RestoreOptions, RestoreTarget, Restored, RootRefusal,

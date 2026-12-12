@@ -384,6 +384,14 @@ impl EventSink for DbEvents {
                 "the replica refused the sweep of leftover uploads at start (needs s3:ListBucketMultipartUploads and s3:AbortMultipartUpload); replication continues, and open multipart uploads a killed process left stay until a bucket lifecycle rule or an operator removes them",
                 vec![],
             ),
+            Event::StoreDenied { denial } => (
+                LogLevel::Warn,
+                "the store refused a request",
+                vec![
+                    ("store_code", denial.code().unwrap_or("").into()),
+                    ("store_message", denial.message().into()),
+                ],
+            ),
             Event::Panicked => (LogLevel::Error, "replicator panicked", vec![]),
             Event::Stopped(cause) => (LogLevel::Error, "replication stopped", stop_fields(*cause)),
             Event::ConnectionsStillOpen { open } => (
@@ -427,13 +435,13 @@ impl EventSink for DbEvents {
 }
 
 /// The text for a boot with a brand-new meta directory that found the database ahead of the
-/// replica: not its newest state, but written after it, holding most of its pages and not showing
-/// a replicator counter below the replica's (`lsr_core::SnapshotCause::AheadOfReplica`). Two
-/// images cannot show that it is not an older copy, so the text says what is known and what a
-/// start on an older copy costs. A warning, not an error: the engine goes on.
+/// replica: its replicator counter is not below the replica's, or could not be compared
+/// (`lsr_core::SnapshotCause::AheadOfReplica`, `docs/decisions/D609.md`). A copy taken after the
+/// last counter bump looks the same, so the text says what is known and what a start on an older
+/// copy costs. A warning, not an error: the engine goes on.
 fn ahead_message(tip: Txid) -> String {
     format!(
-        "the meta directory has no record of the replica's newest transaction {tip}. This database was written after it, holds most of its pages and shows no sign of being older, so it is replicated as that state plus commits that never reached the replica, starting with a snapshot above {tip}. If it is an older copy of the database, the commits the replica holds after it leave the newest state and stay reachable by transaction id until retention removes them. If another replicator writes to this prefix, stop it."
+        "the meta directory has no record of the replica's newest transaction {tip}. This database's replicator counter is not below the replica's, so it is replicated as that state plus commits that never reached the replica, starting with a snapshot above {tip}. If it is an older copy of the database that shows no lower counter, the commits the replica holds after it leave the newest state and stay reachable by transaction id until retention removes them. If another replicator writes to this prefix, stop it."
     )
 }
 
@@ -495,7 +503,7 @@ pub(crate) fn stop_fields(cause: StopCause) -> Vec<(&'static str, Value)> {
 /// A task's degraded event: the two causes that report lost commits are logged on their own.
 fn degraded_line(task: Task, cause: DegradedCause, until: Timestamp) -> Line {
     match cause {
-        DegradedCause::StoreDenied(_)
+        DegradedCause::StoreDenied
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
         | DegradedCause::OtherWriter
@@ -642,16 +650,6 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
             LogLevel::Debug,
             "could not compare the replicator counter with the replica's",
             vec![("tip", tip.get().into())],
-        ),
-        EngineEvent::CheckingIdentity { tip } => (
-            LogLevel::Info,
-            "comparing the database with the replica before starting",
-            vec![("tip", tip.get().into())],
-        ),
-        EngineEvent::StagingShort { needed, free } => (
-            LogLevel::Warn,
-            "staging disk has less free space than the database copy may need, copying anyway",
-            vec![("needed", (*needed).into()), ("free", (*free).into())],
         ),
         EngineEvent::Replaced { key, put, listed } => (
             LogLevel::Warn,

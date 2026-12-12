@@ -7,12 +7,12 @@
 //! A failed fetch keeps the credentials in hand while they are still valid, so an outage of
 //! the source shorter than the refresh margin changes nothing; once they have expired the
 //! request fails with the fetch's error, `Transient` when waiting may fix it and
-//! `Denied { Credentials }` otherwise, so the replica's health reports it.
+//! `Denied` otherwise, so the replica's health reports it.
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lsr_core::{Denied, StoreError, StoreOp};
+use lsr_core::{Denial, StoreError, StoreOp};
 use lsr_ltx::Timestamp;
 
 use crate::chain::CredentialError;
@@ -85,7 +85,7 @@ fn fetch_error(op: StoreOp, err: &CredentialError) -> StoreError {
     } else {
         StoreError::Denied {
             op,
-            why: Denied::Credentials,
+            denial: Denial::said("the credentials could not be refreshed"),
         }
     }
 }
@@ -260,10 +260,7 @@ mod tests {
         for _ in 0..3 {
             assert!(matches!(
                 signs_with(&signer, at(HOUR)),
-                Err(StoreError::Denied {
-                    why: Denied::Credentials,
-                    ..
-                })
+                Err(StoreError::Denied { .. })
             ));
         }
     }

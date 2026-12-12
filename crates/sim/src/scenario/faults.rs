@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use lsr_core::{
-    DegradedCause, Denied, Did, Event, Fault, SnapshotCause, SourceError, SourceOp, StopCause,
+    DegradedCause, Denial, Did, Event, Fault, SnapshotCause, SourceError, SourceOp, StopCause,
     StoreError, StoreOp,
 };
 use lsr_ltx::PageSize;
@@ -32,16 +32,8 @@ pub enum FaultKind {
     StoreTransient,
     /// [`Fault::StoreThrottled`].
     StoreThrottled,
-    /// [`Fault::StoreDenied`] for [`Denied::Credentials`].
-    StoreCredentials,
-    /// [`Fault::StoreDenied`] for [`Denied::Permission`].
-    StorePermission,
-    /// [`Fault::StoreDenied`] for [`Denied::ClockSkew`].
-    StoreClockSkew,
-    /// [`Fault::StoreDenied`] for [`Denied::BucketMissing`].
-    StoreBucketMissing,
-    /// [`Fault::StoreDenied`] for [`Denied::Tls`].
-    StoreTls,
+    /// [`Fault::StoreDenied`].
+    StoreDenied,
     /// [`Fault::RemoteObjectMissing`].
     RemoteObjectMissing,
     /// [`Fault::UploadAmbiguous`].
@@ -104,14 +96,10 @@ pub enum FaultKind {
 
 impl FaultKind {
     /// Every fault, in the order of [`Fault`].
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 32] = [
         Self::StoreTransient,
         Self::StoreThrottled,
-        Self::StoreCredentials,
-        Self::StorePermission,
-        Self::StoreClockSkew,
-        Self::StoreBucketMissing,
-        Self::StoreTls,
+        Self::StoreDenied,
         Self::RemoteObjectMissing,
         Self::UploadAmbiguous,
         Self::UploadChecksumMismatch,
@@ -144,26 +132,12 @@ impl FaultKind {
     ];
 }
 
-impl FaultKind {
-    /// The kind for one access refusal.
-    #[must_use]
-    pub const fn denied(why: Denied) -> Self {
-        match why {
-            Denied::Credentials => Self::StoreCredentials,
-            Denied::Permission => Self::StorePermission,
-            Denied::ClockSkew => Self::StoreClockSkew,
-            Denied::BucketMissing => Self::StoreBucketMissing,
-            Denied::Tls => Self::StoreTls,
-        }
-    }
-}
-
 impl From<&Fault> for FaultKind {
     fn from(fault: &Fault) -> Self {
         match fault {
             Fault::StoreTransient => Self::StoreTransient,
             Fault::StoreThrottled { .. } => Self::StoreThrottled,
-            Fault::StoreDenied(why) => Self::denied(*why),
+            Fault::StoreDenied => Self::StoreDenied,
             Fault::RemoteObjectMissing => Self::RemoteObjectMissing,
             Fault::UploadAmbiguous => Self::UploadAmbiguous,
             Fault::UploadChecksumMismatch => Self::UploadChecksumMismatch,
@@ -209,11 +183,7 @@ pub fn persistent_of(kind: FaultKind) -> Option<DegradedCause> {
 pub fn stop_of(kind: FaultKind) -> Option<StopCause> {
     let page = PageSize::MIN;
     match kind {
-        FaultKind::StoreCredentials => Some(StopCause::StoreDenied(Denied::Credentials)),
-        FaultKind::StorePermission => Some(StopCause::StoreDenied(Denied::Permission)),
-        FaultKind::StoreClockSkew => Some(StopCause::StoreDenied(Denied::ClockSkew)),
-        FaultKind::StoreBucketMissing => Some(StopCause::StoreDenied(Denied::BucketMissing)),
-        FaultKind::StoreTls => Some(StopCause::StoreDenied(Denied::Tls)),
+        FaultKind::StoreDenied => Some(StopCause::StoreDenied),
         FaultKind::StoreRefused => Some(StopCause::StoreRefused),
         FaultKind::RemoteCorrupt => Some(StopCause::RemoteCorrupt),
         FaultKind::RemoteAheadOfLocal | FaultKind::BridgeIdTaken | FaultKind::OwnFileReplaced => {
@@ -266,7 +236,7 @@ pub fn names_fault(scenario: &Scenario, kind: FaultKind) -> bool {
             (Expect::Event(EventMatch::Resnapshot(CauseKind::NewestStagedFileUnreadable)), _) => {
                 kind == FaultKind::StagedLost
             }
-            (Expect::Stopped(got @ StopCause::StoreDenied(_)), Some(stop)) => *got == stop,
+            (Expect::Stopped(got @ StopCause::StoreDenied), Some(stop)) => *got == stop,
             (Expect::Stopped(got), Some(stop)) => {
                 std::mem::discriminant(got) == std::mem::discriminant(&stop)
             }
@@ -284,11 +254,7 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
             fault_drops_what_the_engine_remembers_of_the_replica,
         ],
         FaultKind::StoreThrottled => &[store_429_retry_after],
-        FaultKind::StoreCredentials => &[creds_revoked_mid_run],
-        FaultKind::StorePermission => &[permission_revoked_mid_run],
-        FaultKind::StoreClockSkew => &[clock_skewed_against_the_store_mid_run],
-        FaultKind::StoreBucketMissing => &[bucket_deleted_mid_run],
-        FaultKind::StoreTls => &[tls_fails_mid_run],
+        FaultKind::StoreDenied => &[store_denies_upload_mid_run],
         FaultKind::RemoteObjectMissing => &[remote_file_deleted_externally],
         FaultKind::UploadAmbiguous => &[size_mismatch_on_commit],
         FaultKind::UploadChecksumMismatch => &[etag_mismatch_on_put],
@@ -296,7 +262,6 @@ pub fn fault_scenarios(kind: FaultKind) -> &'static [fn() -> Scenario] {
         FaultKind::RemoteCorrupt => &[remote_bitrot_on_list_read],
         FaultKind::RemoteAheadOfLocal => &[
             older_copy_on_a_new_host,
-            older_copy_with_the_working_folder_kept,
             second_writer_mid_run,
             second_writer_survives_restart,
             second_writer_between_whole_listings,
@@ -630,56 +595,24 @@ fn quiet_after_stop(report: &RunReport) -> Result<(), String> {
     }
 }
 
-/// The store refuses an upload for `why` in the middle of the run: a stop
-/// under that kind of refusal and no other, and no further calls.
-fn store_denies_upload(name: &'static str, why: Denied) -> Scenario {
+/// The store refuses an upload in the middle of the run, whatever its words: a stop for the
+/// refusal and no further calls.
+#[must_use]
+pub fn store_denies_upload_mid_run() -> Scenario {
     let mut s = injected(
-        name,
+        "store_denies_upload_mid_run",
         vec![remote_fault(
             StoreOp::Upload,
             0,
             FaultShape::Error(StoreError::Denied {
                 op: StoreOp::Upload,
-                why,
+                denial: Denial::said("denied"),
             }),
         )],
-        vec![
-            Expect::Stopped(StopCause::StoreDenied(why)),
-            Expect::Recovered,
-        ],
+        vec![Expect::Stopped(StopCause::StoreDenied), Expect::Recovered],
     );
     s.check = Some(quiet_after_stop);
     s
-}
-
-/// The credentials stop working in the middle of the run.
-#[must_use]
-pub fn creds_revoked_mid_run() -> Scenario {
-    store_denies_upload("creds_revoked_mid_run", Denied::Credentials)
-}
-
-/// A policy starts refusing uploads in the middle of the run.
-#[must_use]
-pub fn permission_revoked_mid_run() -> Scenario {
-    store_denies_upload("permission_revoked_mid_run", Denied::Permission)
-}
-
-/// The host clock drifts too far from the store's in the middle of the run.
-#[must_use]
-pub fn clock_skewed_against_the_store_mid_run() -> Scenario {
-    store_denies_upload("clock_skewed_against_the_store_mid_run", Denied::ClockSkew)
-}
-
-/// The bucket is deleted in the middle of the run.
-#[must_use]
-pub fn bucket_deleted_mid_run() -> Scenario {
-    store_denies_upload("bucket_deleted_mid_run", Denied::BucketMissing)
-}
-
-/// The store's certificate stops verifying in the middle of the run.
-#[must_use]
-pub fn tls_fails_mid_run() -> Scenario {
-    store_denies_upload("tls_fails_mid_run", Denied::Tls)
 }
 
 /// The backend refuses an upload for a reason a retry does not change.
@@ -2355,22 +2288,10 @@ pub fn sealed_then_bump_io() -> Scenario {
 /// place of the database with no working folder, as a plain `cp` puts it on a new host. It
 /// holds most of the replica's pages and was written after the replica's newest file, but its
 /// counter is below the replica's: the boot stops instead of snapshotting the older database
-/// above the replica's newest state (`docs/decisions/D214.md`).
+/// above the replica's newest state (`docs/decisions/D609.md`).
 #[must_use]
 pub fn older_copy_on_a_new_host() -> Scenario {
     let mut s = super::older_copy_history("older_copy_on_a_new_host", 2, false);
-    s.expect = vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle];
-    s.check = Some(quiet_after_stop);
-    s
-}
-
-/// Issue 541: the same older copy put back on the same host, the working folder kept. The start
-/// finds the WAL gone or restarted and would snapshot the copy; its counter is below the
-/// replica's, so it stops (`docs/decisions/D397.md`).
-#[must_use]
-pub fn older_copy_with_the_working_folder_kept() -> Scenario {
-    let mut s =
-        super::older_copy_history_with("older_copy_with_the_working_folder_kept", 2, false, false);
     s.expect = vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle];
     s.check = Some(quiet_after_stop);
     s

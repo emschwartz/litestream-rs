@@ -715,13 +715,12 @@ pub fn read_only_rows(uri: &str, sql: &str, limit: usize) -> Result<Vec<String>,
     Ok(rows)
 }
 
-/// Reads back what [`app_connection`] sets, and that the connection syncs at all: its
-/// `synchronous` level is the application's to choose, except OFF.
+/// Reads back what [`app_connection`] sets. The connection's `synchronous` level is the
+/// application's to choose and is not checked (`docs/decisions/D616.md`).
 ///
 /// # Errors
-/// [`SetupError::AutocheckpointOn`] for a connection that is not set up;
-/// [`SetupError::SynchronousOff`] for one that never syncs; [`SetupError::Sqlite`] when a read
-/// itself fails.
+/// [`SetupError::AutocheckpointOn`] for a connection that is not set up; [`SetupError::Sqlite`]
+/// when a read itself fails.
 #[cfg(feature = "rusqlite")]
 pub fn check_app_connection(conn: &rusqlite::Connection) -> Result<(), SetupError> {
     let conn = Handle::of_rusqlite(conn).map_err(SetupError::Sqlite)?;
@@ -730,12 +729,6 @@ pub fn check_app_connection(conn: &rusqlite::Connection) -> Result<(), SetupErro
         .map_err(SetupError::Sqlite)?;
     if pages != 0 {
         return Err(SetupError::AutocheckpointOn { pages });
-    }
-    let level = conn
-        .query_int("PRAGMA synchronous")
-        .map_err(SetupError::Sqlite)?;
-    if level == 0 {
-        return Err(SetupError::SynchronousOff);
     }
     Ok(())
 }

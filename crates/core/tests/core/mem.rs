@@ -769,7 +769,7 @@ pub const RETENTION_BYTES_PER_FILE: usize = 12;
 /// Checks that retention over `files` files, down to the self-check that the delete
 /// leaves a restorable history, copies none of them.
 pub fn assert_retention_borrows(files: usize) {
-    use lsr_core::{Due, Job, L0Retention, MaintainState, Maintenance, ResolvedCreatedAt, due};
+    use lsr_core::{Due, Job, L0Retention, MaintainState, Maintenance, due};
     let day = std::time::Duration::from_secs(86_400);
     let hour = std::time::Duration::from_secs(3_600);
     let config = Maintenance::new(vec![hour], day, day, L0Retention::After(hour)).unwrap();
@@ -783,21 +783,9 @@ pub fn assert_retention_borrows(files: usize) {
         .unwrap();
     let now = Timestamp::from_unix_millis(newest.unix_millis() + 7 * 86_400_000);
     let state = MaintainState::default();
-    let (decided, peak) = peak_of(|| {
-        due(
-            &inventory,
-            now,
-            &config,
-            None,
-            &state,
-            &ResolvedCreatedAt::default(),
-        )
-    });
+    let (decided, peak) = peak_of(|| due(&inventory, now, &config, None, &state));
     eprintln!("retention over {files} files: +{} KiB", peak.extra >> 10);
-    assert!(
-        matches!(decided, lsr_core::Resolve::Done(Due::Run(Job::Delete(_)))),
-        "{decided:?}"
-    );
+    assert!(matches!(decided, Due::Run(Job::Delete(_))), "{decided:?}");
     assert!(
         peak.extra <= PLAN_CAP + RETENTION_BYTES_PER_FILE * files,
         "retention held {} bytes for {files} files",
@@ -819,9 +807,4 @@ fn the_planning_fixture_has_the_shape_it_claims() {
     assert_eq!((count(0), count(1), count(2), count(9)), (900, 90, 9, 10));
     let by_level: BTreeMap<u8, usize> = [0, 1, 2, 9].into_iter().map(|l| (l, count(l))).collect();
     assert_eq!(by_level.values().sum::<usize>(), inventory.files().len());
-}
-/// A store that says nothing of its disk is a store with no free-space answer: the default.
-#[test]
-fn a_store_that_does_not_say_has_no_free_space_answer() {
-    assert_eq!(Spool::build(2, 0, 1).free_bytes(), None);
 }

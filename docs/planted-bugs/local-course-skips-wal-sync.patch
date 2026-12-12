@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
-index e0078f0d7..5dd174951 100644
+index 0195b4e98..93bb3ed36 100644
 --- a/crates/core/src/actor/sync.rs
 +++ b/crates/core/src/actor/sync.rs
-@@ -217,7 +217,9 @@ impl Actor {
-         if matches!(step, Step::Snapshot { .. }) {
-             self.check_staging_space(env, size, now);
-         }
+@@ -214,7 +214,9 @@ impl Actor {
+                 return Ok(verdict);
+             }
+         };
 -        wal_barrier(&mut *env.wal)?;
 +        if !matches!(self.engine.course, Course::Local(_)) {
 +            wal_barrier(&mut *env.wal)?;

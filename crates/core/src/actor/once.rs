@@ -129,7 +129,7 @@ impl Actor {
         Some(match written {
             Ok(info) => {
                 self.kept.final_snapshot = FinalSnapshot::Written(info);
-                self.snapshot_written(info, now, 0)
+                self.snapshot_written(info, now)
             }
             Err(failed) => {
                 if failed.fault.leaves_bad_snapshot() {
@@ -156,6 +156,6 @@ impl Actor {
             return self.drained();
         }
         self.kept.final_snapshot = FinalSnapshot::Asked { tries };
-        self.ran_maintained(MaintainedEvent::Waiting { held: None }, 0, now)
+        self.ran_maintained(MaintainedEvent::Waiting { held: None }, now)
     }
 }

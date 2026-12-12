@@ -97,11 +97,7 @@ fn every_persistent_scenario_degrades_and_the_oracle_holds() {
         }
     }
     for kind in [
-        FaultKind::StoreCredentials,
-        FaultKind::StorePermission,
-        FaultKind::StoreClockSkew,
-        FaultKind::StoreBucketMissing,
-        FaultKind::StoreTls,
+        FaultKind::StoreDenied,
         FaultKind::StoreRefused,
         FaultKind::RemoteCorrupt,
         FaultKind::RemoteRegressed,
@@ -204,28 +200,8 @@ fn clock_jumps_forward_an_hour() {
 }
 
 #[test]
-fn creds_revoked_mid_run() {
-    run(scenario::creds_revoked_mid_run);
-}
-
-#[test]
-fn permission_revoked_mid_run() {
-    run(scenario::permission_revoked_mid_run);
-}
-
-#[test]
-fn clock_skewed_against_the_store_mid_run() {
-    run(scenario::clock_skewed_against_the_store_mid_run);
-}
-
-#[test]
-fn bucket_deleted_mid_run() {
-    run(scenario::bucket_deleted_mid_run);
-}
-
-#[test]
-fn tls_fails_mid_run() {
-    run(scenario::tls_fails_mid_run);
+fn store_denies_upload_mid_run() {
+    run(scenario::store_denies_upload_mid_run);
 }
 
 #[test]
@@ -261,11 +237,6 @@ fn remote_bitrot_on_list_read() {
 #[test]
 fn older_copy_on_a_new_host() {
     run(scenario::older_copy_on_a_new_host);
-}
-
-#[test]
-fn older_copy_with_the_working_folder_kept() {
-    run(scenario::older_copy_with_the_working_folder_kept);
 }
 
 #[test]
@@ -421,16 +392,6 @@ fn writes_held_while_the_boot_is_pending() {
 #[test]
 fn writes_allowed_before_the_boot_snapshot() {
     run(scenario::writes_allowed_before_the_boot_snapshot);
-}
-
-#[test]
-fn writes_held_while_the_boot_checks_identity() {
-    run(scenario::writes_held_while_the_boot_checks_identity);
-}
-
-#[test]
-fn an_identity_check_runs_in_the_tick_that_lists() {
-    run(scenario::an_identity_check_runs_in_the_tick_that_lists);
 }
 
 #[test]

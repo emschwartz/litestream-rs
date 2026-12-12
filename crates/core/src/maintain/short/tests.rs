@@ -194,12 +194,7 @@ fn decided_asking(store: &MemStore, known: &Remembered, now: i64, retention: boo
     ))
     .unwrap();
     let state = MaintainState::default();
-    let got = block_on(crate::created_at::resolve(
-        store,
-        &mut |resolved: &ResolvedCreatedAt| due_short(&tail, at(now), &cfg, None, &state, resolved),
-    ))
-    .unwrap();
-    got.value
+    due_short(&tail, at(now), &cfg, None, &state)
 }
 
 /// A remembered file may not be there any more, so it is never what covers a level-0
@@ -1005,12 +1000,7 @@ fn a_short_pass_that_meets_a_hole_decides_nothing_and_asks_for_a_whole_listing()
     let known = Remembered::default();
     let tail = block_on(Tail::load(&store, &known, &cfg, plan, at(T0), None)).unwrap();
     let state = MaintainState::default();
-    let got = block_on(crate::created_at::resolve(
-        &store,
-        &mut |resolved: &ResolvedCreatedAt| due_short(&tail, at(T0), &cfg, None, &state, resolved),
-    ))
-    .unwrap()
-    .value;
+    let got = due_short(&tail, at(T0), &cfg, None, &state);
     assert!(got.whole);
     assert_eq!(
         got.due,
@@ -1027,12 +1017,7 @@ fn a_short_pass_that_meets_a_hole_decides_nothing_and_asks_for_a_whole_listing()
         retention: false,
     };
     let tail = block_on(Tail::load(&store, &known, &cfg, plan, at(T0), None)).unwrap();
-    let got = block_on(crate::created_at::resolve(
-        &store,
-        &mut |resolved: &ResolvedCreatedAt| due_short(&tail, at(T0), &cfg, None, &state, resolved),
-    ))
-    .unwrap()
-    .value;
+    let got = due_short(&tail, at(T0), &cfg, None, &state);
     assert!(!got.whole);
     assert!(matches!(got.due, Due::Run(Job::Compact(_))));
 }
