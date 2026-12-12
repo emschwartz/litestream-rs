@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(classify(None), (VerifyOutcome::Incomplete, None));
         let failed = VerifyError::Store(StoreError::Denied {
             op: StoreOp::List,
-            why: lsr_core::Denied::Credentials,
+            denial: lsr_core::Denial::said("denied"),
         });
         assert_eq!(
             classify(Some(Err(failed))),

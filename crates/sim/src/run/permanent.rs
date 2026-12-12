@@ -31,7 +31,7 @@
 use std::io::ErrorKind;
 use std::time::Duration;
 
-use lsr_core::{DegradedCause, Denied, Stall, StopCause, StoreError, StoreOp, Task};
+use lsr_core::{DegradedCause, Stall, StopCause, StoreError, StoreOp, Task};
 
 use super::hold::{ALL_OPS, Placed};
 use super::tail::{Rule, TAIL_COMMITS};
@@ -106,7 +106,7 @@ impl Reported {
         match self {
             Self::StoreTransient => matches!(cause, DegradedCause::Stalled(Stall::StoreTransient)),
             Self::CredentialsDenied => {
-                matches!(cause, DegradedCause::StoreDenied(Denied::Credentials))
+                matches!(cause, DegradedCause::StoreDenied)
             }
             Self::DiskFull => matches!(cause, DegradedCause::Stalled(Stall::LocalDiskFull)),
         }
@@ -199,7 +199,7 @@ impl Imposed {
         match (task, cause) {
             (Task::Upload, DegradedCause::ConditionalWritesUnsupported) => self.no_create_only,
             (Task::Sync | Task::Upload, _) => false,
-            (_, DegradedCause::StoreDenied(Denied::Permission)) => self.deletes_denied,
+            (_, DegradedCause::StoreDenied) => self.deletes_denied,
             (_, DegradedCause::Stalled(Stall::StoreTransient)) => self.requests_fail,
             (Task::Checkpoint, DegradedCause::Stalled(Stall::ReadersHeld | Stall::SqliteBusy)) => {
                 self.readers_held
@@ -304,7 +304,7 @@ impl Runner {
             Condition::DeletesDenied => {
                 let err = StoreError::Denied {
                     op: StoreOp::Delete,
-                    why: Denied::Permission,
+                    denial: lsr_core::Denial::said("denied"),
                 };
                 Standing::Remote(vec![self.w.remote_faults.hold(StoreOp::Delete, err)])
             }
@@ -443,8 +443,7 @@ impl Runner {
         if imposed.deletes_denied && self.denied_deletes() > refused0 {
             self.report.reach.bump("permanent.deletes_denied.refused");
             let reported = self.permanent_seen.iter().any(|(task, cause)| {
-                *task == Task::Maintenance
-                    && matches!(cause, DegradedCause::StoreDenied(Denied::Permission))
+                *task == Task::Maintenance && matches!(cause, DegradedCause::StoreDenied)
             });
             if !reported {
                 return Err(Violation::PermanentTail {
@@ -496,7 +495,7 @@ impl Runner {
                 match step {
                     Step::Stopped(cause) => {
                         if !(reported == Reported::CredentialsDenied
-                            && cause == StopCause::StoreDenied(Denied::Credentials))
+                            && cause == StopCause::StoreDenied)
                         {
                             return Err(Violation::PermanentTail {
                                 missed: Missed::Stopped(cause),

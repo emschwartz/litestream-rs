@@ -342,11 +342,11 @@ fn a_refused_boot_is_degraded_and_recovers() {
     .unwrap();
     assert_eq!(
         booted(&replicator),
-        Readiness::Degraded(DegradedCause::StoreDenied(lsr_core::Denied::Credentials))
+        Readiness::Degraded(DegradedCause::StoreDenied)
     );
     assert_eq!(
         replicator.health().task(Task::Sync).map(|d| d.cause),
-        Some(DegradedCause::StoreDenied(lsr_core::Denied::Credentials))
+        Some(DegradedCause::StoreDenied)
     );
     faulty.refuse.store(false, Ordering::SeqCst);
     clock.advance(POLL);

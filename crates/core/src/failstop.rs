@@ -7,7 +7,7 @@
 //! 1. **An unsafe stop.** The engine stopped for any cause but the end of a drain. A stop is
 //!    terminal, so this has no bound and never clears by itself.
 //! 2. **Refused at boot.** Before this process has listed the replica once, the store refuses
-//!    it ([`crate::Denied`]). Timeouts, 5xx and throttling never hold. The first successful
+//!    it ([`crate::Denial`] says what). Timeouts, 5xx and throttling never hold. The first successful
 //!    listing ends it for the life of the process.
 //!
 //! **What the trip does** is [`gate`]'s answer, per [`IfReplicationStops`]: `report` never
@@ -21,7 +21,6 @@
 //! (`docs/decisions/D192.md`).
 
 use crate::fault::StopCause;
-use crate::store::Denied;
 
 /// What a trip does to the application (`docs/decisions.md` D13, D14).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,7 +39,7 @@ pub enum Trip {
     /// The engine stopped for a cause other than the end of a drain.
     Stopped(StopCause),
     /// The store refused this process before it listed the replica once.
-    RefusedAtStart(Denied),
+    RefusedAtStart,
 }
 
 impl Trip {
@@ -50,7 +49,7 @@ impl Trip {
     pub const fn clears_by_itself(self) -> bool {
         match self {
             Self::Stopped(_) => false,
-            Self::RefusedAtStart(_) => true,
+            Self::RefusedAtStart => true,
         }
     }
 }
@@ -91,13 +90,13 @@ pub const fn blocks_writes(mode: IfReplicationStops, gate: Gate) -> Option<WhyBl
 
 /// The engine's trip, from what it knows. A stop wins over the others: it is terminal.
 #[must_use]
-pub const fn trip(stopped: Option<StopCause>, refused_at_boot: Option<Denied>) -> Option<Trip> {
+pub const fn trip(stopped: Option<StopCause>, refused_at_boot: bool) -> Option<Trip> {
     match (stopped, refused_at_boot) {
-        (Some(StopCause::Shutdown) | None, None) => None,
-        (Some(StopCause::Shutdown) | None, Some(why)) => Some(Trip::RefusedAtStart(why)),
+        (Some(StopCause::Shutdown) | None, false) => None,
+        (Some(StopCause::Shutdown) | None, true) => Some(Trip::RefusedAtStart),
         (
             Some(
-                cause @ (StopCause::StoreDenied(_)
+                cause @ (StopCause::StoreDenied
                 | StopCause::StoreRefused
                 | StopCause::RemoteCorrupt
                 | StopCause::RootRefused(_)
@@ -125,7 +124,7 @@ pub const fn gate(mode: IfReplicationStops, released: bool, trip: Option<Trip>) 
     };
     let holds = match (mode, trip) {
         (IfReplicationStops::Report, _) => false,
-        (IfReplicationStops::HoldStart, Trip::Stopped(_) | Trip::RefusedAtStart(_)) => !released,
+        (IfReplicationStops::HoldStart, Trip::Stopped(_) | Trip::RefusedAtStart) => !released,
     };
     if holds {
         Gate::Held(trip)

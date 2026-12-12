@@ -384,6 +384,14 @@ impl EventSink for DbEvents {
                 "the replica refused the sweep of leftover uploads at start (needs s3:ListBucketMultipartUploads and s3:AbortMultipartUpload); replication continues, and open multipart uploads a killed process left stay until a bucket lifecycle rule or an operator removes them",
                 vec![],
             ),
+            Event::StoreDenied { denial } => (
+                LogLevel::Warn,
+                "the store refused a request",
+                vec![
+                    ("store_code", denial.code().unwrap_or("").into()),
+                    ("store_message", denial.message().into()),
+                ],
+            ),
             Event::Panicked => (LogLevel::Error, "replicator panicked", vec![]),
             Event::Stopped(cause) => (LogLevel::Error, "replication stopped", stop_fields(*cause)),
             Event::ConnectionsStillOpen { open } => (
@@ -495,7 +503,7 @@ pub(crate) fn stop_fields(cause: StopCause) -> Vec<(&'static str, Value)> {
 /// A task's degraded event: the two causes that report lost commits are logged on their own.
 fn degraded_line(task: Task, cause: DegradedCause, until: Timestamp) -> Line {
     match cause {
-        DegradedCause::StoreDenied(_)
+        DegradedCause::StoreDenied
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
         | DegradedCause::OtherWriter

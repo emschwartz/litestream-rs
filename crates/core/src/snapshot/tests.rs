@@ -455,14 +455,11 @@ fn snapshot_store_error_maps_by_from_remote() {
         StoreOp::Upload,
         StoreError::Denied {
             op: StoreOp::Upload,
-            why: crate::store::Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
     );
     let failed = rig.snapshot(5000).unwrap_err();
-    assert_eq!(
-        failed.fault,
-        Fault::StoreDenied(crate::store::Denied::Credentials)
-    );
+    assert_eq!(failed.fault, Fault::StoreDenied);
     assert_eq!(failed.key.level(), Level::SNAPSHOT);
     assert_eq!(rig.remote_files(), 0);
     // The same call, again, is the retry.

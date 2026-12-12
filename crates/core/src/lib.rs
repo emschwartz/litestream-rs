@@ -144,7 +144,7 @@ pub use source::{
     CheckpointCall, CheckpointEffect, CheckpointScript, FakeCheckpointer, FakeDb, FakeWal, SourceOp,
 };
 pub use store::{
-    Again, BatchKind, BoxFuture, CorruptCause, Denied, DynUpload, Flight, ListAt, Listing,
+    Again, BatchKind, BoxFuture, CorruptCause, Denial, DynUpload, Flight, ListAt, Listing,
     ListingStalled, ObjectStore, Opened, PageLimit, PartNumber, ReadLen, ReadStream, Reread, Rest,
     RootLayout, RootRefusal, SPAN_TO_END, Seeing, Seen, StoreError, StoreOp, Upload, WriteMode,
     build_listing,

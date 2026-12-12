@@ -36,15 +36,12 @@ impl Actor {
             return;
         }
         if !self.kept.listed {
-            self.kept.refused_at_boot = if let Some(Fault::StoreDenied(why)) = fault {
-                Some(why)
-            } else {
-                None
-            };
+            self.kept.refused_at_boot = matches!(fault, Some(Fault::StoreDenied));
             // A refusal ends the run: it holds until healed, and what follows starts afresh.
-            self.kept.boot_failing_since = match self.kept.refused_at_boot {
-                Some(_) => None,
-                None => self.kept.boot_failing_since.or(Some(now)),
+            self.kept.boot_failing_since = if self.kept.refused_at_boot {
+                None
+            } else {
+                self.kept.boot_failing_since.or(Some(now))
             };
         }
     }
@@ -53,7 +50,7 @@ impl Actor {
     pub(super) fn boot_overdue_at(&self) -> Option<Timestamp> {
         self.kept
             .boot_failing_since
-            .filter(|_| !self.kept.listed && self.kept.refused_at_boot.is_none())
+            .filter(|_| !self.kept.listed && !self.kept.refused_at_boot)
             .map(|since| since.saturating_add(BOOT_UNDECIDED_BOUND))
     }
 
@@ -63,7 +60,7 @@ impl Actor {
         self.kept.boot_overdue = self.boot_overdue_at().is_some_and(|at| now >= at);
         if self.booted() {
             self.kept.listed = true;
-            self.kept.refused_at_boot = None;
+            self.kept.refused_at_boot = false;
             self.kept.unreplicated_since = self.engine.witnesses.oldest_stamp();
         }
     }
@@ -88,7 +85,7 @@ impl Actor {
             super::Phase::Stopped(cause) => Some(cause),
             super::Phase::Boot | super::Phase::Running | super::Phase::Draining { .. } => None,
         };
-        let refused = self.kept.refused_at_boot.filter(|_| !self.kept.listed);
+        let refused = self.kept.refused_at_boot && !self.kept.listed;
         trip(stopped, refused)
     }
 

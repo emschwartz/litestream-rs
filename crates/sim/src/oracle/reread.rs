@@ -63,7 +63,7 @@ const fn blames_replica(fault: &Fault) -> bool {
     match fault {
         Fault::StoreTransient
         | Fault::StoreThrottled { .. }
-        | Fault::StoreDenied(_)
+        | Fault::StoreDenied
         | Fault::RemoteObjectMissing
         | Fault::UploadAmbiguous
         | Fault::UploadChecksumMismatch

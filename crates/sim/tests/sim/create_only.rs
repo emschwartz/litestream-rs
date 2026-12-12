@@ -2,7 +2,7 @@
 //! default of keeping trying: uploads go on as replacing writes, and the runner's judge
 //! (`crates/sim/src/run/create_only.rs`) requires the standing cause on every one of them.
 
-use lsr_core::{Denied, StoreError, StoreOp};
+use lsr_core::{StoreError, StoreOp};
 use lsr_sim::generate::{Op, RemoteOp};
 use lsr_sim::run::run_ops;
 use lsr_sim::{AfterRestart, ClockLaw, FaultShape, Opts, OtherProcessMode, Seed, Target};
@@ -189,7 +189,7 @@ fn the_first_refused_upload_of_the_tail_process_is_no_waste() {
             ahead: 0,
             shape: FaultShape::Error(StoreError::Denied {
                 op: StoreOp::Read,
-                why: Denied::Credentials,
+                denial: lsr_core::Denial::said("denied"),
             }),
         },
     ];

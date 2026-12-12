@@ -4,7 +4,7 @@
 
 use std::io::ErrorKind;
 
-use lsr_core::{Denied, Event, SnapshotCause, StopCause, StoreError, StoreOp};
+use lsr_core::{Event, SnapshotCause, StopCause, StoreError, StoreOp};
 use lsr_ltx::PageSize;
 use lsr_sim::generate::{MetaOp, RemoteOp, Target, WalOp};
 use lsr_sim::ladder::Ladder;
@@ -215,7 +215,7 @@ fn a_file_at_an_id_the_engine_sent_before_a_drop_is_owed_no_stop() {
             ahead: 2,
             shape: FaultShape::Error(StoreError::Denied {
                 op: StoreOp::Read,
-                why: Denied::Permission,
+                denial: lsr_core::Denial::said("denied"),
             }),
         },
         Op::EnvFault(EnvFault::WipeStaging),

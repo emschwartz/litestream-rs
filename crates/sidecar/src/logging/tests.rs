@@ -158,7 +158,7 @@ fn a_refused_bucket_is_logged_with_its_whole_text() {
         );
         let cause = DegradedCause::RootRefused(why);
         assert_eq!(crate::health::cause_name(cause), "remote_corrupt");
-        assert_eq!(crate::health::cause_detail(cause), why.to_string());
+        assert_eq!(crate::health::cause_detail(cause, None), why.to_string());
     }
 }
 

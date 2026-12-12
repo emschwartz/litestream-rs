@@ -33,9 +33,9 @@ fn the_operation_and_class_lists_hold_every_variant_once_in_order() {
     assert_eq!(classes, SOURCE_CLASSES);
     let denials = STORE_CLASSES
         .iter()
-        .filter(|class| matches!(class, StoreClass::Denied(_)))
+        .filter(|class| matches!(class, StoreClass::Denied))
         .count();
-    assert_eq!(denials, 5, "one class per denial kind");
+    assert_eq!(denials, 1, "one class for every denial");
     let distinct: BTreeSet<String> = STORE_CLASSES.iter().map(|c| format!("{c:?}")).collect();
     assert_eq!(distinct.len(), STORE_CLASSES.len());
 }
@@ -88,7 +88,7 @@ fn every_cell_is_drawn_or_says_why_not() {
     // Drawn, unmodelled. A move in these numbers is a change to the domain: say
     // it in the pull request.
     assert_eq!(tally(source_cells()), [20, 4], "source cells");
-    assert_eq!(tally(store_cells()), [41, 0], "store cells");
+    assert_eq!(tally(store_cells()), [25, 0], "store cells");
     // Each SQLite call fails at least one way, but the sync of
     // the WAL: a failed sync is modelled by its scenarios, not drawn (`docs/decisions/D173.md`);
     // and the write lock's calls, which the engine never makes.
@@ -162,11 +162,11 @@ fn only_the_errors_the_contract_names_stop_the_engine() {
     assert_eq!(source_stop(SourceError::Busy), None);
     let denied = StoreError::Denied {
         op: StoreOp::List,
-        why: Denied::ClockSkew,
+        denial: lsr_core::Denial::said("denied"),
     };
     assert_eq!(
         store_stop(Target::Remote, &denied),
-        Some(StopCause::StoreDenied(Denied::ClockSkew))
+        Some(StopCause::StoreDenied)
     );
     assert_eq!(store_stop(Target::Staging, &denied), None);
     assert!(refused_before_acting(&denied));
