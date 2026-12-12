@@ -137,13 +137,11 @@
 //!   to four GiB in `crates/core/tests/core/mem_big.rs`). A restore into a file ([`local::FileSink`])
 //!   adds its 1 MiB run of pages (`RUN_BYTES`; `docs/decisions/D453.md`), held once, and
 //!   `consecutive_pages_are_written_in_runs` pins that a run is one write.
-//! - **Idle:** a replicator on a quiet database holds about 1 MiB of live heap (the page
-//!   checksum table and the HTTP client's idle connections: up to 16, 160 KiB of buffers each, which only a
-//!   16-wide batch leaves open).
-//! - **Snapshot:** 18 bytes a page on top of the above, 4 MiB at 1 GiB of 4 KiB pages and 74 MiB
-//!   at 16 GiB: an 8-byte slot a page in the page checksum table, which a replicator holds for
-//!   good, and about 9 bytes of the file's page index, which it holds while the snapshot is
-//!   written (`snapshot_peak_heap_is_linear_in_pages_with_a_pinned_coefficient`; issue #64 and
+//! - **Idle:** a replicator on a quiet database holds about 1 MiB of live heap (the HTTP
+//!   client's idle connections: up to 16, 160 KiB of buffers each, which only a 16-wide batch
+//!   leaves open).
+//! - **Snapshot:** 8 bytes a page on top of the above, 2 MiB at 1 GiB of 4 KiB pages and 32 MiB
+//!   at 16 GiB: the file's page index, which it holds while the snapshot is written (`snapshot_peak_heap_is_linear_in_pages_with_a_pinned_coefficient`; issue #64 and
 //!   `docs/decisions/D213.md`). A copy of the database file also holds one read-ahead buffer of at
 //!   most 256 KiB, whatever its size, kept for the source's life and served only under the read
 //!   transaction it was read in

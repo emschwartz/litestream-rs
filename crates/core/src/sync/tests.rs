@@ -99,7 +99,6 @@ struct Rig {
     wal: FakeWal,
     db: FakeDb,
     store: MemStore,
-    pages: PageChecksumTable,
 }
 
 impl Rig {
@@ -114,7 +113,6 @@ impl Rig {
             ),
             db: FakeDb::new(PS),
             store: MemStore::new(),
-            pages: PageChecksumTable::new(),
         }
     }
 
@@ -131,7 +129,6 @@ impl Rig {
             &mut wal,
             committed,
             &mut self.db,
-            &mut self.pages,
             &self.store,
             cfg,
             ts(now),
@@ -151,7 +148,6 @@ impl Rig {
             &mut wal,
             committed,
             &mut self.db,
-            &mut self.pages,
             &self.store,
             &SyncConfig::default(),
             ts(5000),
@@ -428,18 +424,7 @@ fn a_step_from_the_start_follows_a_header_written_again_with_the_same_salts() {
     assert_eq!(fills(pages), [(2, 2)]);
 }
 
-// The page checksum table.
-fn operator_snapshot(after: &Position) -> Step {
-    Step::Snapshot {
-        after: Some(after.txid()),
-        prev_timestamp: Some(after.timestamp()),
-        cause: SnapshotCause::OperatorRequested,
-        burn: false,
-    }
-}
-
-/// A database with pages 1 to 3 in the file and page 2 in the WAL, snapshotted:
-/// pages 1 and 3 are recorded from their first read, page 2 from its frame.
+/// A database with pages 1 to 3 in the file and page 2 in the WAL, snapshotted.
 fn recorded() -> (Rig, Position) {
     let mut rig = Rig::new();
     for n in 1..=3 {
@@ -448,93 +433,6 @@ fn recorded() -> (Rig, Position) {
     commit(&rig.wal, &[2], 3);
     let position = position_of(rig.snapshot(1000));
     (rig, position)
-}
-
-#[test]
-fn a_snapshot_records_every_page_it_ships() {
-    let (rig, _) = recorded();
-    assert_eq!(rig.pages.len(), 3);
-    let files = rig.files();
-    for (pgno, data) in &files[0].2 {
-        assert_eq!(rig.pages.get(*pgno), Some(PageChecksum::of(*pgno, data)));
-    }
-}
-
-#[test]
-fn a_database_page_flipped_between_two_syncs_is_a_mismatch_naming_it_and_stages_nothing() {
-    let (mut rig, position) = recorded();
-    rig.db.write_page(pg(3), &[0x33; 512]);
-    let failed = rig.step_at(operator_snapshot(&position)).unwrap_err();
-    assert_eq!(failed.fault, Fault::DatabasePageMismatch { pgno: pg(3) });
-    assert_eq!(rig.files().len(), 1);
-    assert_eq!(rig.pages.mismatch(), Some(pg(3)));
-    // The retry ships the file's bytes: the database the application serves.
-    rig.step_at(operator_snapshot(&position)).unwrap();
-    let files = rig.files();
-    assert_eq!(fills(&files[1].2), [(1, db_fill(1)), (2, 2), (3, 0x33)]);
-}
-
-/// A grown page is above every commit the table knows, so its read is a
-/// first read; it records the page, and a later snapshot checks it.
-#[test]
-fn a_grown_page_is_recorded_by_its_read_and_a_later_snapshot_checks_it() {
-    let mut rig = Rig::new();
-    commit(&rig.wal, &[1], 1);
-    let first = position_of(rig.snapshot(1000));
-    rig.db.write_page(pg(2), &[db_fill(2); 512]);
-    rig.db.write_page(pg(3), &[db_fill(3); 512]);
-    commit(&rig.wal, &[1], 3);
-    let grown = position_of(rig.step_at(Step::Incremental(first)).unwrap());
-    assert_eq!(
-        rig.pages.get(pg(3)),
-        Some(PageChecksum::of(pg(3), &[db_fill(3); 512]))
-    );
-    rig.db.write_page(pg(3), &[0x44; 512]);
-    let failed = rig.step_at(operator_snapshot(&grown)).unwrap_err();
-    assert_eq!(failed.fault, Fault::DatabasePageMismatch { pgno: pg(3) });
-}
-
-#[test]
-fn a_local_rewind_empties_the_table_and_raises_no_mismatch() {
-    let (mut rig, position) = recorded();
-    rig.db.write_page(pg(3), &[0x33; 512]);
-    let rewound = Step::Snapshot {
-        after: Some(position.txid()),
-        prev_timestamp: Some(position.timestamp()),
-        cause: SnapshotCause::LocalRewound {
-            synced: position.synced().offset(),
-            committed: position.synced().offset(),
-        },
-        burn: false,
-    };
-    rig.step_at(rewound).unwrap();
-    assert_eq!(rig.pages.mismatch(), None);
-    assert_eq!(
-        rig.pages.get(pg(3)),
-        Some(PageChecksum::of(pg(3), &[0x33; 512]))
-    );
-}
-
-#[test]
-fn a_shrink_keeps_the_table_within_the_database() {
-    let mut rig = Rig::new();
-    commit(&rig.wal, &[1, 2, 3, 4], 4);
-    let first = position_of(rig.snapshot(1000));
-    assert_eq!(rig.pages.len(), 4);
-    commit(&rig.wal, &[1], 2);
-    rig.step_at(Step::Incremental(first)).unwrap();
-    assert_eq!(rig.pages.len(), 2);
-}
-
-/// Seeding from the staged files gives the table the steps built.
-#[test]
-fn a_boot_seed_from_the_staged_files_is_the_table_the_steps_built() {
-    let (mut rig, position) = recorded();
-    commit(&rig.wal, &[1, 3], 3);
-    let next = position_of(rig.step_at(Step::Incremental(position)).unwrap());
-    let mut seeded = block_on(boot_pass(&rig.store)).unwrap().seeding.finish();
-    seeded.truncate(next.commit());
-    assert_eq!(seeded, rig.pages);
 }
 
 /// The boot's one pass over `staging` with an empty replica and no WAL to compare with.
@@ -548,7 +446,7 @@ async fn boot_pass(staging: &MemStore) -> Result<crate::witness::Scan, Fault> {
 }
 
 #[test]
-fn a_staged_file_that_does_not_verify_ends_the_pass_and_seeds_nothing() {
+fn a_staged_file_that_does_not_verify_ends_the_pass() {
     let (mut rig, position) = recorded();
     commit(&rig.wal, &[1], 3);
     rig.step_at(Step::Incremental(position)).unwrap();
@@ -569,7 +467,6 @@ fn a_staged_file_that_does_not_verify_ends_the_pass_and_seeds_nothing() {
     let found = block_on(boot_pass(&rig.store)).unwrap();
     assert_eq!(found.bad, Some((first, crate::witness::Bad::Unreadable)));
     assert!(found.tokens.is_empty());
-    assert!(found.seeding.finish().is_empty());
 }
 
 // A wal-index reset ahead of the WAL header (#26).
@@ -884,7 +781,6 @@ fn a_page_that_changes_between_scan_and_read_is_a_retry_and_stages_nothing() {
         &mut wal,
         committed,
         &mut rig.db,
-        &mut PageChecksumTable::new(),
         &rig.store,
         &SyncConfig::default(),
         ts(1),
@@ -1020,7 +916,6 @@ fn a_large_file_reaches_the_upload_in_writes_of_the_flush_size() {
         &plan,
         &mut wal,
         &mut db,
-        &mut PageChecksumTable::new(),
         Staging::<MemStore>::fault,
     ))
     .unwrap();
@@ -1067,7 +962,6 @@ fn a_small_file_reaches_the_upload_in_one_write() {
         &plan,
         &mut wal,
         &mut db,
-        &mut PageChecksumTable::new(),
         Staging::<MemStore>::fault,
     ))
     .unwrap();
@@ -1273,9 +1167,6 @@ fn oracle(copy: &Copy) -> Vec<u8> {
 
 struct Chain {
     store: MemStore,
-    /// Kept across every step: a database page that a step reads and that
-    /// does not match is the table's false alarm, and fails the run.
-    pages: PageChecksumTable,
     position: Option<Position>,
     clock: i64,
     spilled: bool,
@@ -1319,7 +1210,6 @@ fn sync_copy(chain: &mut Chain, copy: &Copy, ps: PageSize, cap: Option<NonZeroU6
             &mut wal,
             committed,
             &mut db,
-            &mut chain.pages,
             &chain.store,
             &cfg,
             ts(chain.clock),
@@ -1409,7 +1299,6 @@ fn workload(ps: u32, cap: Option<u64>, ops: &[Op]) -> bool {
     let db = Db::new(ps);
     let mut chain = Chain {
         store: MemStore::new(),
-        pages: PageChecksumTable::new(),
         position: None,
         clock: 0,
         spilled: false,
@@ -1611,7 +1500,6 @@ fn snapshot_under_read_mark_zero(
         &mut zero.wal,
         zero.committed,
         &mut zero.rig.db,
-        &mut PageChecksumTable::new(),
         &zero.rig.store,
         &SyncConfig::default(),
         ts(1),
@@ -1707,7 +1595,6 @@ fn fill_under_read_mark_zero(file: impl FnOnce(&Rig) -> Vec<u8>) -> Result<Synce
         &mut zero.wal,
         zero.committed,
         &mut zero.rig.db,
-        &mut PageChecksumTable::new(),
         &zero.rig.store,
         &SyncConfig::default(),
         ts(1),

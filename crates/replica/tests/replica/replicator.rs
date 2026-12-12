@@ -690,10 +690,10 @@ fn dropping_the_last_handle_drains_and_closes() {
     site.assert_restores(&*site.store());
 }
 
-/// A database page changed in the file without a WAL frame degrades syncing; the operator's
-/// acceptance of the file as it is ends the degradation.
+/// A database page changed in the file without a WAL frame is replicated as the file holds
+/// it, as Go does: nothing degrades, and the replica restores to the file's bytes.
 #[test]
-fn accepting_the_database_pages_ends_a_page_mismatch() {
+fn a_page_changed_in_the_file_is_replicated_as_found() {
     use std::os::unix::fs::FileExt as _;
     let site = Site::new();
     site.commit(20);
@@ -711,7 +711,7 @@ fn accepting_the_database_pages_ends_a_page_mismatch() {
         },
     )
     .unwrap();
-    wait(&replicator, caught_up);
+    let before = wait(&replicator, caught_up);
     // Page 3 lives in the database file alone: the WAL is empty since the checkpoint.
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -719,14 +719,10 @@ fn accepting_the_database_pages_ends_a_page_mismatch() {
         .unwrap();
     file.write_all_at(&[0xEE; 4096], 2 * 4096).unwrap();
     replicator.request_snapshot();
-    let mismatched = |h: &lsr_replica::Health| {
-        h.task(Task::Sync)
-            .is_some_and(|d| matches!(d.cause, DegradedCause::DatabasePageMismatch { .. }))
-    };
-    wait(&replicator, mismatched);
-    replicator.accept_database_pages();
-    replicator.request_snapshot();
-    wait(&replicator, |h| h.task(Task::Sync).is_none());
+    let after = wait(&replicator, |h| {
+        caught_up(h) && h.counters.syncs > before.counters.syncs
+    });
+    assert_eq!(after.task(Task::Sync), None);
     assert!(matches!(
         stopped(&replicator, &clock),
         StopOutcome::Drained { .. }
@@ -761,10 +757,6 @@ fn request_snapshot_stages_a_snapshot_and_events_report_it() {
         "{seen:?}"
     );
     assert_eq!(events.dropped(), 0);
-    // An operator's acceptance of the database pages changes nothing on a healthy database.
-    replicator.accept_database_pages();
-    let health = wait(&replicator, caught_up);
-    assert_eq!(health.task(Task::Sync), None);
     assert!(matches!(
         stopped(&replicator, &clock),
         StopOutcome::Drained { .. }

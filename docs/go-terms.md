@@ -35,7 +35,6 @@ A translation aid for reading this code beside Go Litestream, LTX and SQLite. Ea
 | snapshot level 9 | `SnapshotLevel` | `.upstream/litestream/compaction_level.go:9` |
 | `RetentionHold` | none (Go's retention only deletes) | `.upstream/litestream/db.go:3122` (`EnforceSnapshotRetention`) |
 | kept restore point | none | none |
-| `PageChecksumTable` | none (Go checks no database page) | none |
 | `StopCause` | none (Go returns an error and exits) | none |
 | snapshot cause (`SnapshotCause`) | `info.reason` | `.upstream/litestream/db.go:1840` |
 | journal files | SQLite `-wal`, `-shm`, `-journal` | SQLite file formats (not in the clones) |

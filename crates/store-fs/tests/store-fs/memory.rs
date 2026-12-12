@@ -34,8 +34,8 @@ use lsr_core::WriteMode;
 use lsr_core::conformance::block_on;
 use lsr_core::{
     CommittedRead, CompactionInputs, Did, FakeWal, FileKey, Level, MAX_INPUTS, ObjectStore,
-    PageChecksumTable, PageLimit, PageSource, SnapshotCause, SourceError, Step, SyncConfig, Synced,
-    Upload, UploadState, Witnesses, compact, compact_staged, sync_step, upload_next,
+    PageLimit, PageSource, SnapshotCause, SourceError, Step, SyncConfig, Synced, Upload,
+    UploadState, Witnesses, compact, compact_staged, sync_step, upload_next,
 };
 use lsr_ltx::{
     DbPages, Encoder, Header, HeaderFields, PageNo, PageSize, Timestamp, Txid, TxidRange,
@@ -290,7 +290,6 @@ pub(crate) fn staged_database(pages: u32) -> (tempfile::TempDir, FsStore, Witnes
         &mut reader,
         committed,
         &mut GeneratedDb { pages },
-        &mut PageChecksumTable::new(),
         &staging,
         &SyncConfig::default(),
         Timestamp::from_unix_millis(1_700_000_000_000),

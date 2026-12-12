@@ -174,7 +174,6 @@ fn a_drain_ends_the_snapshot_part_way() {
         "{ticks:?}"
     );
     assert!(actor.engine.sliced.is_none());
-    assert!(!actor.engine.pages.pinned());
     assert_eq!(newest(&rig, Level::SNAPSHOT), None);
 }
 
@@ -190,10 +189,10 @@ fn a_snapshot_part_way_reads_no_staged_copy() {
     assert!(!sliced.reads_staging());
 }
 
-/// A failed slice ends the snapshot and lets the pin go; the job is retried from its first
+/// A failed slice ends the snapshot; the job is retried from its first
 /// page on its own schedule.
 #[test]
-fn a_failed_slice_ends_the_snapshot_and_lets_the_pin_go() {
+fn a_failed_slice_ends_the_snapshot() {
     let (mut rig, mut actor) = before_a_long_snapshot();
     part_way(&mut rig, &mut actor);
     rig.remote
@@ -209,7 +208,6 @@ fn a_failed_slice_ends_the_snapshot_and_lets_the_pin_go() {
     }
     assert!(failed);
     assert!(actor.engine.sliced.is_none());
-    assert!(!actor.engine.pages.pinned());
     assert_eq!(newest(&rig, Level::SNAPSHOT), None);
 }
 

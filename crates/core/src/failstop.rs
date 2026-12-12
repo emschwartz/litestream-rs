@@ -114,7 +114,6 @@ pub const fn trip(stopped: Option<StopCause>, refused_at_boot: Option<Denied>) -
                 | StopCause::WalUnlinked
                 | StopCause::WalSyncFailed
                 | StopCause::PageSizeChanged { .. }
-                | StopCause::DatabasePageMismatch { .. }
                 | StopCause::ConditionalWritesUnsupported
                 | StopCause::Bug),
             ),

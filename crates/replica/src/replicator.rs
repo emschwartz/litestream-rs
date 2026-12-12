@@ -65,7 +65,6 @@ pub(crate) struct Commands {
     pub(crate) snapshot: bool,
     pub(crate) final_retention: bool,
     pub(crate) final_snapshot: bool,
-    pub(crate) accept_pages: bool,
     pub(crate) sink: Option<Box<dyn EventSink>>,
 }
 
@@ -567,14 +566,6 @@ impl Replicator {
     pub fn request_final_snapshot(&self) {
         self.shared
             .command(|commands| commands.final_snapshot = true);
-    }
-
-    /// An operator accepts the database file as it is: every page the page checksum table
-    /// found changed without a WAL frame (the degraded cause
-    /// `DegradedCause::DatabasePageMismatch`) is trusted with the bytes it now holds, and the
-    /// degradation and the kept restore point it held go.
-    pub fn accept_database_pages(&self) {
-        self.shared.command(|commands| commands.accept_pages = true);
     }
 
     /// Sends every event from the thread's next turn on to `sink`, replacing the sink before

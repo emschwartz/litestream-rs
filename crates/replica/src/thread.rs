@@ -391,9 +391,6 @@ impl Worker {
         if commands.final_snapshot {
             actor.request_final_snapshot();
         }
-        if commands.accept_pages {
-            actor.accept_database_pages();
-        }
         if let Some(sink) = commands.sink {
             self.sink = Some(sink);
         }

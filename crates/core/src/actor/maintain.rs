@@ -487,11 +487,8 @@ impl Actor {
             }
         };
         let stamp = self.kept.clock.map_or(now, EngineClock::stamp_floor);
-        match Snapshotting::begin(&proof, &mut *env.wal, env.remote, stamp, true).await {
+        match Snapshotting::begin(&proof, &mut *env.wal, env.remote, stamp).await {
             Ok(snapshot) => {
-                // The table as the snapshot's proof left it; the syncs between its slices
-                // record pages the database file does not hold yet.
-                self.engine.pages.pin();
                 let sliced = Sliced::Snapshot(snapshot);
                 self.engine.sliced = Some(SlicedJob::begun(job.clone(), sliced));
                 match self.sliced_unit(env, now, 0).await {
@@ -529,21 +526,19 @@ impl Actor {
         let budget = self.kept.cfg.upload.bytes_per_tick.get();
         let sliced = match *sliced {
             Sliced::Snapshot(mut snapshot) => {
-                let sources = (&mut *env.wal, &mut *env.db, &mut self.engine.pages);
+                let sources = (&mut *env.wal, &mut *env.db);
                 let sliced = snapshot.slice::<_, _, R>(sources, budget, false).await;
                 let state = &mut self.engine.maintain.state;
                 match sliced {
                     Ok(None) => Sliced::Snapshot(snapshot),
                     Ok(Some(info)) => {
                         state.record_snapshot(now, None);
-                        self.engine.pages.unpin();
                         return Some(self.snapshot_written(info, now, 0));
                     }
                     Err(fault) => {
                         state.record_snapshot(now, Some(&fault));
                         let key = snapshot.key();
                         snapshot.abort().await;
-                        self.engine.pages.unpin();
                         let failed = SnapshotFailed { fault, key };
                         return Some(self.snapshot_failed(env.remote, &job, failed, now).await);
                     }
@@ -586,9 +581,6 @@ impl Actor {
 
     pub(super) async fn end_sliced(&mut self) {
         if let Some(SlicedJob { sliced, .. }) = self.engine.sliced.take() {
-            if sliced.is_snapshot() {
-                self.engine.pages.unpin();
-            }
             sliced.abort().await;
         }
     }

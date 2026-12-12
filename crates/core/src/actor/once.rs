@@ -125,15 +125,7 @@ impl Actor {
             .kept
             .clock
             .map_or(now, super::clock::EngineClock::stamp_floor);
-        let written = write_snapshot(
-            &proof,
-            &mut *env.wal,
-            &mut *env.db,
-            &mut self.engine.pages,
-            env.remote,
-            stamp,
-        )
-        .await;
+        let written = write_snapshot(&proof, &mut *env.wal, &mut *env.db, env.remote, stamp).await;
         Some(match written {
             Ok(info) => {
                 self.kept.final_snapshot = FinalSnapshot::Written(info);

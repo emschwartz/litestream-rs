@@ -269,8 +269,6 @@ pub(super) struct BootStaged {
     pub(super) tokens: Vec<Witnessed>,
     /// The files the pass read, for recovery.
     pub(super) scanned: Scanned,
-    /// The page checksum table, from the same reads.
-    pub(super) seeding: Seeding,
 }
 
 /// Judges the staged files against the listed replica: drops the ones that diverged from it,
@@ -326,7 +324,6 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         tokens,
         bad,
         scanned,
-        seeding,
     } = scan(
         staging,
         Base::Replica(remote, tip),
@@ -374,7 +371,6 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         refused,
         tokens,
         scanned,
-        seeding,
     })
 }
 
@@ -389,29 +385,6 @@ pub(super) fn boot_wal_of<R>(
 pub(super) struct Judged {
     pub(super) staged: BootStaged,
     pub(super) booted: Booted,
-}
-
-/// The page table a boot starts with, from the reads its pass made (`seeding`). Only a boot
-/// that continues keeps the table, truncated to the newest staged file's size: a snapshot
-/// records every page it reads.
-pub(super) fn boot_seed(course: &Course, seeding: Seeding) -> PageChecksumTable {
-    let mut table = seeding.finish();
-    match course {
-        Course::At {
-            position,
-            snapshot: None,
-            ..
-        } => {
-            table.truncate(position.commit());
-            table
-        }
-        Course::At {
-            snapshot: Some(_), ..
-        }
-        | Course::Snapshot { .. }
-        | Course::Local(_)
-        | Course::Unbooted => PageChecksumTable::new(),
-    }
 }
 
 /// The pass over the staged files and recovery. Both judge the WAL on one wal-index read and
@@ -682,10 +655,6 @@ pub(super) fn boot_course(
     staged: Option<Txid>,
     cap: Cap,
 ) -> Course {
-    // A snapshot the boot needs answers an operator's request made before
-    // it: every cause a boot finds clears the table of page checksums
-    // (`snapshot_clears`), which a requested snapshot alone would trust.
-    debug_assert!(cause.as_ref().is_none_or(snapshot_clears), "{cause:?}");
     let pending = cause.or(asked);
     match (from, pending) {
         (Ok(position), snapshot) => Course::At {
@@ -900,7 +869,6 @@ impl Actor {
                     dropped,
                     refused,
                     tokens,
-                    seeding,
                     scanned: _,
                 },
             booted:
@@ -942,14 +910,12 @@ impl Actor {
             Cap::Settled
         };
         let course = boot_course(from, cause, self.kept.asked(), staged, cap);
-        let pages = boot_seed(&course, seeding);
         let doubt = gate.doubt(upload.confirmed());
         // Every step succeeded: the engine is assigned whole.
         self.engine = Engine {
             reach: ReplicaReach::booted(upload, doubt, gate.held()),
             course,
             page_size,
-            pages,
             checkpoint: CheckpointState::boot(now),
             witnesses: tokens.into_iter().collect(),
             maintain: state::Maintain {

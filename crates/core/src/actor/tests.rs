@@ -2975,7 +2975,6 @@ mod once;
 mod once_retention;
 mod one_off;
 mod own_checkpoint;
-mod pages;
 mod rejected_snapshot;
 mod requested_snapshot_after_restart;
 mod retry_after_hang;
