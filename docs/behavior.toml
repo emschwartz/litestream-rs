@@ -192,7 +192,6 @@ at_risk = "None"
 recovery = "Automatic"
 detected_by = "core::`a_listed_tail_whose_trailer_differs_is_replaced_by_the_staged_file`, core::`a_tail_checkpointed_away_behind_a_lagging_listing_leaves_the_key_to_the_replica`, core::`a_torn_tail_a_higher_level_file_already_holds_is_not_replaced`; plant::`torn-tail-replaced-under-a-held-file`"
 recovered_by = "core::`a_listed_tail_whose_trailer_differs_is_replaced_by_the_staged_file`"
-in_review = "#96: the tail is read twice before it is judged torn"
 
 [[row]]
 table = "Boot"
@@ -909,7 +908,6 @@ signal = "`lsr_uploads_total`"
 at_risk = "None"
 recovery = "n/a"
 detected_by = "core::`every_single_byte_flip_of_a_staged_file_is_refused_and_leaves_nothing_visible`, core::`a_staged_file_without_a_witness_is_refused_unread`, core::`steady_state_makes_no_list_call_in_a_thousand_ticks`; oracle::`UnstagedPut`"
-in_review = "#96: the PUT becomes conditional"
 
 [[row]]
 table = "Upload"
@@ -982,7 +980,6 @@ at_risk = "None"
 recovery = "Automatic"
 detected_by = "sim::`commit_fails_after_publish`, core::`a_commit_that_failed_after_publishing_is_found_by_one_listing_and_not_uploaded_twice`, core::`a_listing_confirms_by_content_not_size`"
 recovered_by = "sim::`commit_fails_after_publish`"
-in_review = "#96"
 
 [[row]]
 table = "Upload"
@@ -1029,7 +1026,6 @@ detected_by = "core::`maintenance_stops_on_a_file_past_its_position`, core::`rul
 survived_by = "sim::`a_second_writer_s_file_leaves_the_replica_restorable_while_it_stands`"
 recovered_by = "sim::`second_writer_mid_run`, sim::`under_go_like_a_second_writer_stops_uploads_and_maintenance`"
 notes = "R only after the other writer's files were removed. S: the simulator writes one file as the other writer and runs 6 ticks; the second of the two judgments is made while that file stands, the first before it is written. Several foreign files, and a real Go writer, are not judged this way here"
-in_review = "#96"
 
 [[row]]
 table = "Upload"
@@ -1059,13 +1055,12 @@ notes = "The scenario injects one `NotFound` on a read, then recovers. No object
 table = "Upload"
 id = "UP-13"
 circumstance = "A retried multipart Complete is answered `NoSuchUpload` because the first Complete succeeded"
-response = "degraded, `StoreRefused`, although the object is published (`classify.rs`)"
-signal = "`store_refused`"
-at_risk = "None. Lag until the retry lists and confirms"
-recovery = "Automatic at the next listing. **code only** for that recovery"
-no_test = "code only"
-notes = "Fixed by commit ce35d57 on #96, whose test is `a_retried_complete_finding_its_upload_spent_is_settled_by_a_head`"
-in_review = "#96 settles it with a HEAD"
+response = "continue. A `NoSuchUpload` on a retried Complete is settled by a HEAD of the key: when the object there is this upload's, the write succeeded; when it is another object, the caller lists and reads back (`multipart.rs`)"
+signal = "none"
+at_risk = "None"
+recovery = "Automatic"
+detected_by = "store-s3::`a_retried_complete_finding_its_upload_spent_is_settled_by_a_head`, store-s3::`a_spent_upload_with_another_object_under_the_key_is_ambiguous`"
+notes = "Fixed by #96 (squash f846c3512)"
 
 [[row]]
 table = "Upload"
@@ -2351,7 +2346,6 @@ recovery = "Automatic inside the lock's reach (the second waits); outside it, th
 detected_by = "replica::`second_writer::a_second_engine_on_one_meta_directory_is_refused`, replica::`second_writer::a_second_process_on_one_meta_directory_is_refused`, sidecar::`daemon::tests::a_start_on_a_locked_meta_directory_waits_for_the_lock`; plant::`meta-dir-unlocked`"
 no_test = "outside the lock's reach: unknown"
 notes = "The lock's reach is by reading the platforms' `flock` semantics; only Linux local disk and tmpfs are exercised"
-in_review = "#96 would make the second PUT of a level-0 key fail outside the lock's reach"
 
 [[row]]
 table = "Circumstances the code does not distinguish"

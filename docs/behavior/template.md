@@ -33,7 +33,7 @@ Evidence is cited as: a test name with its crate ("sim" is `sim/tests/sim`, "cor
 
 The count of rows by mark is not kept here, since a count in a committed file goes stale when two branches each add a row: `just behavior-tally` prints it from `docs/behavior.toml`.
 
-**Changes in review.** None. Main is described as it is. Four pull requests were once listed here: #96 (`claude/listing-trust`) and #89 (`claude/rewound-snapshot`) were closed unmerged, and #86 and #97 merged. A row whose In review cell still names one of them has a stale tag and is read again when it is next touched.
+**Changes in review.** None. Main is described as it is. Four pull requests were once listed here: #96 (`claude/listing-trust`), #86 and #97 merged, and #89 (`claude/rewound-snapshot`) was closed unmerged. D173 later cut the lagging-listing support that #96 added. A row whose In review cell still names one of them has a stale tag and is read again when it is next touched.
 
 ---
 
@@ -44,7 +44,7 @@ Each guarantee is stated as something an outside observer can check, the conditi
 | Guarantee | Open on main | Counted against it |
 |---|---|---|
 | G0 a restore of the latest state succeeds and is not older than what health reported | Yes | UP-11 (unseen case), MAINT-11, D2 (accepted) |
-| G1 a successful restore is a committed state | Hazards, none with a test that fails on main in the gate | BOOT-19 (accepted, as Go does it, D173), BOOT-18 (shown on #96's tree only), RUN-12 under the default response |
+| G1 a successful restore is a committed state | Hazards, none with a test that fails on main in the gate | BOOT-19 (accepted, as Go does it, D173), BOOT-18 (a lagging listing, cut by D173), RUN-12 under the default response |
 | G2 latest does not go backwards unreported | None shown on main | The exceptions' signals can be missing after a bucket rollback (D17, CHK-4) |
 | G3 as-of returns nothing begun after the instant | None since #98 | Checked by the simulator's per-read clock since C7 was fixed (RUN-25, RUN-26) |
 | G4 lag | No tested bound | N1 |
@@ -273,7 +273,7 @@ The simulator can inject exactly these: `Op` (commit, spill, vacuum, shrink, oth
 | Bucket rolled back to an earlier version | Seen while running when a listing ends below what the engine confirmed. Not seen across a restart, as Go | UP-11, BOOT-19 | sim `bucket_rolled_back`, `bucket_rolled_back_while_idle` |
 | A second writer on the same prefix | In, detected late while running; at boot when it wrote while this engine was down | UP-10, UP-14, BOOT-22 | sim `second_writer_mid_run`, `maintenance_stops_on_another_writer`, `foreign_file_while_down_stops` |
 | Listings that lag the bucket | Not modelled: a store whose listings lag is unsupported (D173) | Not handled (BOOT-18, MAINT-12) | `consistency_probe` on MinIO: 0 stale results in 1000 rounds. On Tigris, AWS S3 and R2 (2026-11-24, from one region): 0 stale listings or reads in 1000 writes each, and 0 after a 2500-key delete (`provider::a_second_connection_lists_and_reads_each_of_1000_writes_at_once`); Tigris cross-region and long runs not measured |
-| Multipart quirks: 200 with an error body, a retried Complete answered `NoSuchUpload`, ETags not in MD5 form | Partly | UP-13 | store-s3 fault transport. Fixed on #96 |
+| Multipart quirks: 200 with an error body, a retried Complete answered `NoSuchUpload`, ETags not in MD5 form | Partly | UP-13 | store-s3 fault transport. Fixed by #96 |
 | Versioned buckets | **Gap.** Standard for backup buckets | A delete leaves a noncurrent version and a delete marker; the engine sees the key as gone, which is what it expects. A version restore by an operator is a rollback (BOOT-19, UP-11). Storage is not reclaimed by retention. All by reasoning | None. **unknown** (WORLD-24) |
 | Object lock, or a policy that denies delete | **Gap** | Retention deletes fail for good, reported as `permission_denied` on the maintenance task (WORLD-23) | store-s3 `a_delete_refused_for_one_key_is_a_permission_denial` (the class only). **untested** in the engine |
 | Objects moved to an archive tier, or under a disabled KMS key | **Gap** | An archived object is `store_refused`; a KMS failure goes by status (WORLD-22) | store-s3 `classify_denials_by_what_to_fix` (the archive class only). **untested** in the engine |
@@ -509,7 +509,7 @@ Three other ways replication ends that are not a `StopCause`:
 | D4 | **Closed by #98.** A restore as of an instant could return a state committed up to one tick's read after the instant | G3 | Merged |
 | D5 | **Closed by scope.** A boot or relist listing that lags the bucket is trusted; a store that lags is unsupported (D173) | BOOT-18, MAINT-12 | `docs/decisions/D173.md` |
 | D6 | **Closed.** Level-0 writes are create-only, so a second writer or a reused id is refused, and UP-17 stops the refused writer (core `failover_with_the_old_host_alive_never_publishes_one_id_twice`, run in the gate). Open: a Go process's puts are unconditional (GO-9) | UP-14, GO-9, WORLD-5 | Merged. GO-9: issue #346 |
-| D7 | A retried multipart Complete that already succeeded is reported as `store_refused` | UP-13 | #96 |
+| D7 | **Closed by #96.** A retried multipart Complete that already succeeded was reported as `store_refused`; a HEAD of the key now settles it | UP-13 | Merged |
 | D9 | **Accepted limit** (`docs/decisions/D174.md`). Retry counts, waits and degraded states reset on restart, as Go's do. The one stop the engine makes by default, `OtherWriter`, holds across a restart because every boot refuses the other writer's files again (BOOT-13, BOOT-22), whether it saw them before or was down when they appeared | BOOT-21, BOOT-22; a halt across restarts goes unreported, reached by the simulator's overlapping holds (CHK-9), which count it and do not judge it | `claude/second-writer` for the stop; `docs/decisions/D174.md` for the rest, left out of v1 |
 | D10 | A commit is dated by when it was staged. After an outage, a restore as of an instant inside the outage leaves out commits made before that instant. The contract "what the replica held at t" is not stated anywhere a user reads | G3 | None. None |
 | D12 | **Closed by #104.** A fault whose policy is a plain retry never became a degraded state. Now each degrades its task as `Stalled(<fault>)` at the 8th failure in a row, and a failed WAL fsync is its own persistent cause, `WalSyncFailed` | RUN-3, RUN-13, RUN-14, CKPT-3 | Merged |
