@@ -1,13 +1,12 @@
 diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
-index af8238667..62cf8d316 100644
 --- a/crates/core/src/actor/upload.rs
 +++ b/crates/core/src/actor/upload.rs
-@@ -233,7 +233,7 @@ impl Actor {
+@@ -212,7 +212,7 @@ impl Actor {
+         // bridge staged again after a drop meets its own earlier bridge there
          // (docs/decisions/D495.md).
          let vouched = self.engine.reach.vouches(from) || self.kept.takeovers.covers(from);
-         let ours = match token {
--            Some(token) if !vouched => still_holds(env.staging, &token).await,
-+            Some(_token) if !vouched => Ok(false),
-             Some(_) | None => Ok(false),
-         };
-         match ours {
+-        if !vouched {
++        if !vouched && false {
+             return self.fault(Task::Upload, Fault::RemoteAheadOfLocal, now);
+         }
+         if let Some(tick) = self.vouch_before_drop(Task::Upload, from, Some(from), now) {

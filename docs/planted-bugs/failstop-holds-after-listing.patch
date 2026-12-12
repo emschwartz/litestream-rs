@@ -1,5 +1,4 @@
 diff --git a/crates/core/src/actor/lag.rs b/crates/core/src/actor/lag.rs
-index 46ed0b829..113f1c15a 100644
 --- a/crates/core/src/actor/lag.rs
 +++ b/crates/core/src/actor/lag.rs
 @@ -63,7 +63,6 @@ impl Actor {
@@ -7,7 +6,7 @@ index 46ed0b829..113f1c15a 100644
          if self.booted() {
              self.kept.listed = true;
 -            self.kept.refused_at_boot = None;
-             self.kept.unreplicated_since = self.engine.witnesses.oldest_stamp();
+             self.kept.unreplicated_since = self.engine.in_flight.oldest();
          }
      }
 @@ -88,7 +87,7 @@ impl Actor {
