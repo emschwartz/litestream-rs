@@ -1,9 +1,7 @@
-diff --git a/crates/store-s3/src/again.rs b/crates/store-s3/src/again.rs
-index 216ebe477..18a6a54c1 100644
 --- a/crates/store-s3/src/again.rs
 +++ b/crates/store-s3/src/again.rs
-@@ -93,7 +93,7 @@ fn cell(
-     let bytes = block_on(reader.read(offset, was))?;
+@@ -82,7 +82,7 @@
+     let bytes = reader.read(offset, was).await?;
      // The source answers with the bytes seen or with an error. One that gives other bytes
      // broke that, and they must not leave for the store.
 -    if Seen::of(&bytes) != *was {

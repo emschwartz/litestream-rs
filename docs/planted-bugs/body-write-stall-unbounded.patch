@@ -1,0 +1,11 @@
+--- a/crates/store-s3/src/reqwest_transport.rs
++++ b/crates/store-s3/src/reqwest_transport.rs
+@@ -171,7 +171,7 @@
+         sent: u64,
+     ) -> Result<reqwest::Response, TransportError> {
+         let sending = pin!(tokio::time::timeout(self.bounds.cap(sent), builder.send()));
+-        let watch = pin!(progress.stalled(self.bounds.stall()));
++        let watch = pin!(std::future::pending::<TransportError>());
+         match select(sending, watch).await {
+             Either::Left((Ok(answered), _)) => answered.map_err(|err| map_error(&err)),
+             Either::Left((Err(_elapsed), _)) => Err(TransportError::Timeout),

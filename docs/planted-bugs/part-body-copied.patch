@@ -1,17 +1,11 @@
-diff --git a/crates/store-s3/src/ureq_transport.rs b/crates/store-s3/src/ureq_transport.rs
-index 2d544d9b8..b9015e304 100644
---- a/crates/store-s3/src/ureq_transport.rs
-+++ b/crates/store-s3/src/ureq_transport.rs
-@@ -140,10 +140,10 @@ impl UreqTransport {
+--- a/crates/store-s3/src/reqwest_transport.rs
++++ b/crates/store-s3/src/reqwest_transport.rs
+@@ -302,7 +302,7 @@
  
-     /// The request as ureq takes it. The body is borrowed from `request`, not copied: a
-     /// multipart part is megabytes, and an upload sends a batch of them at once.
--    fn build(request: &HttpRequest) -> Result<http::Request<&[u8]>, TransportError> {
-+    fn build(request: &HttpRequest) -> Result<http::Request<Vec<u8>>, TransportError> {
-         // ureq frames the body from its length, which is the value that was signed.
-         head(request, false)
--            .body(request.body())
-+            .body(request.body().to_vec())
-             .map_err(|_malformed| TransportError::Io(io::ErrorKind::InvalidInput))
+     /// The body `request` holds, shared with it rather than copied.
+     fn held(request: &HttpRequest) -> Self {
+-        let bytes = Bytes::from_owner(Shared(Arc::clone(request.shared_body())));
++        let bytes = Bytes::copy_from_slice(request.body());
+         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+         Self::new(Source::Held(bytes), len)
      }
- }

@@ -1,10 +1,8 @@
-diff --git a/crates/store-s3/src/store/root.rs b/crates/store-s3/src/store/root.rs
-index 3ce3ae397..00ede563e 100644
 --- a/crates/store-s3/src/store/root.rs
 +++ b/crates/store-s3/src/store/root.rs
-@@ -149,7 +149,7 @@ impl<T: Transport> Inner<T> {
-         let clean = self.look_under(op, RootLayout::Clean)? == Held::Replica;
-         let dot = self.look_under(op, RootLayout::Dot)?;
+@@ -162,7 +162,7 @@
+         let clean = self.look_under(op, RootLayout::Clean).await? == Held::Replica;
+         let dot = self.look_under(op, RootLayout::Dot).await?;
          let why = match (slash, clean, dot == Held::Replica) {
 -            (false, false, false) if dot == Held::NoDotNames => return Err(DROPS_SLASH),
 +            (_, _, false) if dot == Held::NoDotNames => return Err(DROPS_SLASH),
