@@ -488,7 +488,6 @@ fn opts_fields(opts: &Opts) -> Vec<String> {
         trace: _,
         record: _,
         allow_stop: _,
-        responses: _,
         retention: _,
         switch_retention: _,
         drawn,

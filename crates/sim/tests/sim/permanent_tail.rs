@@ -2,10 +2,9 @@
 //! commits, with the outcome its row of the table requires, and a judge that fails when the
 //! engine does not show it.
 
-use lsr_core::{Response, Responses};
 use lsr_sim::ladder::Ladder;
 use lsr_sim::remote::Parts;
-use lsr_sim::run::{Condition, Missed, run_ops};
+use lsr_sim::run::{Condition, run_ops};
 use lsr_sim::{Op, Opts, RunReport, Seed, Violation};
 
 /// Three levels at 2, 6 and 18 s, a snapshot every 36 s kept 36 s, level 0 kept 5 s and checked
@@ -105,30 +104,6 @@ fn refused_deletes_are_reported_and_replication_goes_on() {
     }
     assert!(refused > 0, "no delete came due in the phase");
     assert_eq!(refused, reported);
-}
-
-/// The judge fails: an engine told to stop on a permission refusal stops at the first refused
-/// delete, where the row says it goes on.
-#[test]
-fn a_stop_on_a_refused_delete_fails_the_tail() {
-    let opts = Opts {
-        responses: Responses {
-            permission_denied: Response::Stop,
-            ..Responses::GO_LIKE
-        },
-        ..Opts::default()
-    };
-    let failed =
-        (1..=6).find_map(|seed| run(&[Condition::DeletesDenied], seed, opts.clone()).err());
-    assert!(
-        matches!(
-            failed,
-            Some(Violation::PermanentTail {
-                missed: Missed::Stopped(_)
-            })
-        ),
-        "{failed:?}"
-    );
 }
 
 /// A store that stays down for the whole phase is reported as a stall: some task says the

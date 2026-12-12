@@ -47,7 +47,7 @@ fn staged_page(rig: &Rig, pgno: PageNo) -> Vec<Vec<u8>> {
 
 #[test]
 fn a_flipped_database_page_degrades_the_sync_task_ships_the_file_and_keeps_syncing() {
-    let (mut rig, mut actor) = caught_up_with(go_like());
+    let (mut rig, mut actor) = caught_up_with(cfg());
     let held = Rig::files(&rig.remote, Level::ZERO)
         .iter()
         .map(|f| f.key.range().max())
@@ -84,7 +84,7 @@ fn a_flipped_database_page_degrades_the_sync_task_ships_the_file_and_keeps_synci
 
 #[test]
 fn a_frame_that_rewrites_the_page_clears_the_degraded_state_and_the_kept_restore_point() {
-    let (mut rig, mut actor) = caught_up_with(go_like());
+    let (mut rig, mut actor) = caught_up_with(cfg());
     flip(&mut rig);
     actor.request_snapshot();
     rig.follow(&mut actor, T0 + 10, 50);
@@ -98,7 +98,7 @@ fn a_frame_that_rewrites_the_page_clears_the_degraded_state_and_the_kept_restore
 
 #[test]
 fn an_operator_accepting_the_file_clears_the_degraded_state() {
-    let (mut rig, mut actor) = caught_up_with(go_like());
+    let (mut rig, mut actor) = caught_up_with(cfg());
     flip(&mut rig);
     actor.request_snapshot();
     rig.follow(&mut actor, T0 + 10, 50);
@@ -106,25 +106,6 @@ fn an_operator_accepting_the_file_clears_the_degraded_state() {
     actor.accept_database_pages();
     let tick = rig.tick(&mut actor, T0 + 100_000_000);
     assert_eq!(actor.degraded(Task::Sync), None, "{tick:?}");
-}
-
-#[test]
-fn a_flipped_database_page_stops_a_strict_engine_before_it_is_shipped() {
-    let (mut rig, mut actor) = caught_up_with(cfg());
-    flip(&mut rig);
-    actor.request_snapshot();
-    let seen = rig.follow(&mut actor, T0 + 10, 50);
-    assert_eq!(
-        seen.last(),
-        Some(&Tick::Stopped(StopCause::DatabasePageMismatch {
-            pgno: three()
-        })),
-        "{seen:?}"
-    );
-    assert!(
-        !staged_page(&rig, three()).contains(&vec![0xEE; PS.bytes()]),
-        "the flipped page was staged"
-    );
 }
 
 /// A boot that continues seeds the table from the staged files from the replica's newest on,
@@ -142,11 +123,11 @@ fn a_boot_that_continues_checks_pages_the_last_run_recorded() {
     assert_eq!(event(&booted), Some(&Event::Booted { cause: None }));
     actor.request_snapshot();
     let seen = rig.follow(&mut actor, T0 + 20, 50);
-    assert_eq!(
-        seen.last(),
-        Some(&Tick::Stopped(StopCause::DatabasePageMismatch {
-            pgno: three()
-        })),
+    assert!(
+        seen.iter().any(|tick| super::degraded_by(
+            tick,
+            DegradedCause::DatabasePageMismatch { pgno: three() }
+        )),
         "{seen:?}"
     );
 }

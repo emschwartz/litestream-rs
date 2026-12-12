@@ -1,24 +1,25 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 7ab3bbf98..e4ef08866 100644
+index 24895b015..b48b964bb 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1366,7 +1366,7 @@ impl Actor {
+@@ -1404,6 +1404,9 @@ impl Actor {
          cap: Option<Txid>,
          now: Timestamp,
      ) -> Option<Tick> {
--        if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories {
-+        if self.kept.cfg.responses.other_writer != OtherWriter::Stop || task == task {
-             return None;
-         }
++        if task == task {
++            return None;
++        }
          let through = self
+             .engine
+             .reach
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 7ab3bbf98..e4ef08866 100644
+index 27f9d2f9e..67818972f 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -3546,6 +3546,9 @@ impl BootGate {
-         let Takeover::Vouch(record) = self.takeover else {
-             return Ok(());
-         };
+@@ -81,6 +81,9 @@ impl BootGate {
+         from: Txid,
+     ) -> Result<(), BootStep> {
+         let record = self.takeover;
 +        if record.is_none() || record.is_some() {
 +            return Ok(());
 +        }

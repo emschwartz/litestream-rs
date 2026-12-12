@@ -39,23 +39,13 @@ impl From<Fault> for BootStep {
     }
 }
 
-/// Whether a boot needs replica files above the local position vouched for
-/// (`crate::takeover`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Takeover {
-    /// No: the configuration continues past another writer.
-    Off,
-    /// The live WAL's word, or this takeover record covering them.
-    Vouch(Option<TakeoverRecord>),
-}
-
 /// What a boot needs before it builds on replica files above the local
 /// position: the newest staged transaction before the boot dropped any of
 /// its own staged files (a drop of this engine's own files never makes the
 /// replica's foreign).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BootGate {
-    pub(super) takeover: Takeover,
+    pub(super) takeover: Option<TakeoverRecord>,
     pub(super) local: Option<Txid>,
     /// The replica's newest level-0 id the boot's listing showed, confirmed or judged torn.
     pub(super) listed: Option<Txid>,
@@ -64,11 +54,7 @@ pub(super) struct BootGate {
 impl BootGate {
     /// The newest id staging or the takeover record held when the boot began: this engine's own.
     pub(super) fn held(self) -> Option<Txid> {
-        let record = match self.takeover {
-            Takeover::Vouch(record) => record.map(TakeoverRecord::txid),
-            Takeover::Off => None,
-        };
-        self.local.max(record)
+        self.local.max(self.takeover.map(TakeoverRecord::txid))
     }
 
     /// Whether the replica's newest transaction `tip` is above the local
@@ -94,9 +80,7 @@ impl BootGate {
         tip: Option<Txid>,
         from: Txid,
     ) -> Result<(), BootStep> {
-        let Takeover::Vouch(record) = self.takeover else {
-            return Ok(());
-        };
+        let record = self.takeover;
         let covers = |txid: Txid| record.is_some_and(|record| record.covers(txid));
         let Some(local) = self.local.filter(|local| !covers(*local)) else {
             return Ok(());
@@ -131,11 +115,7 @@ impl BootGate {
     /// file is staged and synced before its put. Over an empty replica it is id 1
     /// ([`crate::reach::boot_doubt`]).
     pub(super) fn doubt(self, tip: Option<Txid>) -> Option<Txid> {
-        let record = match self.takeover {
-            Takeover::Vouch(record) => record,
-            Takeover::Off => None,
-        };
-        boot_doubt(tip, self.listed, self.local, record)
+        boot_doubt(tip, self.listed, self.local, self.takeover)
     }
 
     /// Whether the meta directory is brand new: nothing staged when the boot began and no
@@ -143,16 +123,13 @@ impl BootGate {
     /// replica's state (`crate::identity`); either is a record of this engine's past, and the
     /// gate's own rules judge with it (`docs/decisions/D176.md`).
     const fn fresh(self) -> bool {
-        self.local.is_none() && matches!(self.takeover, Takeover::Vouch(None))
+        self.local.is_none() && self.takeover.is_none()
     }
 
     /// Whether replica files through `tip` that the WAL did not vouch for
     /// stop the boot.
     fn refuses(self, tip: Txid) -> bool {
-        match self.takeover {
-            Takeover::Off => false,
-            Takeover::Vouch(record) => !record.is_some_and(|record| record.covers(tip)),
-        }
+        !self.takeover.is_some_and(|record| record.covers(tip))
     }
 }
 
@@ -209,7 +186,7 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
     staging: &L,
     remote: &R,
     denied: &mut bool,
-    takeover: Takeover,
+    takeover: Option<TakeoverRecord>,
 ) -> Result<Listed, BootStep> {
     remove_scratch(staging, remote, denied).await?;
     // Where staging stood before this boot dropped anything of its own: the
@@ -220,17 +197,12 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
     // At boot a replica ahead of the local newest staged file is `recover`'s to judge (a
     // snapshot after it), not the uploader's (a stop), so the listing names no newest staged file.
     let start = UploadState::ListFirst { confirmed: None };
-    let other_writer = match takeover {
-        Takeover::Off => OtherWriter::ContinueAndInterleaveHistories,
-        Takeover::Vouch(_) => OtherWriter::Stop,
-    };
     let listed = crate::upload::list_step(
         start,
         staging,
         remote,
         Some(Txid::MAX),
         (None, Some(Txid::MAX)),
-        other_writer,
     )
     .await;
     let (upload, diverged, empty, inventory) = match listed {

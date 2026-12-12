@@ -37,11 +37,11 @@ fn truncates(rig: &Rig) -> usize {
         .count()
 }
 
-/// A caught-up actor under the default responses whose next sync of the WAL fails, with one
+/// A caught-up actor whose next sync of the WAL fails, with one
 /// more transaction committed; the tick that failed.
 fn failed_sync() -> (Rig, Actor, Tick) {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     rig.wal.inject(SourceOp::Sync, SourceError::FsyncFailed);
     rig.commit(2);
@@ -88,7 +88,7 @@ fn a_failed_wal_sync_stages_nothing_and_is_tried_again() {
 #[test]
 fn a_wal_sync_failed_in_a_checkpoint_seal_is_tried_again() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     actor.fault(Task::Checkpoint, Fault::WalSyncFailed, ts(T0 + 1));
     let before = ranges(&rig);
@@ -96,18 +96,4 @@ fn a_wal_sync_failed_in_a_checkpoint_seal_is_tried_again() {
     rig.settle(&mut actor, T0 + 100_000);
     assert_eq!(truncates(&rig), 0, "{:?}", rig.ck.calls());
     assert!(newest(&ranges(&rig)) > newest(&before));
-}
-
-/// Under the strict responses the failed sync stops the engine with its cause.
-#[test]
-fn a_failed_wal_sync_stops_under_strict_responses() {
-    let (mut rig, mut actor) = caught_up();
-    let before = ranges(&rig);
-    rig.wal.inject(SourceOp::Sync, SourceError::FsyncFailed);
-    rig.commit(2);
-    assert_eq!(
-        rig.tick(&mut actor, T0 + 1),
-        Tick::Stopped(StopCause::WalSyncFailed)
-    );
-    assert_eq!(ranges(&rig), before);
 }

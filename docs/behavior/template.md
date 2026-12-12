@@ -349,27 +349,27 @@ Every policy written "retry" below also stalls: from the 8th failure in a row on
 | `ShutdownDeadline` | stop: `Shutdown`, not configurable | RUN-24 |
 | `Bug` | persistent: `Bug` | RUN-20 |
 
-### Persistent causes and their configured responses
+### Persistent causes and what the engine does about each
 
 <!-- enum: PersistentCause -->
 
-`Responses` (`core/src/fault.rs`) has one field per cause but `Stalled`, which is not configurable. `GO_LIKE` is the default: keep trying on every cause, stop on another writer. `STRICT` stops on every cause. Evidence that each preset routes every cause as it says: sim `under_strict_every_persistent_scenario_stops_with_its_cause`, `under_go_like_every_persistent_scenario_degrades_and_the_oracle_holds`. Most of those scenarios inject one error; they show routing (D), not behaviour under a lasting cause.
+What the engine does about a cause is fixed (`DegradedCause::action`, `core/src/fault.rs`, `docs/decisions/D610.md`): it keeps trying on every cause but `OtherWriter`, which stops it. `Stalled` is a report, never a stop. Evidence that each cause routes as it says: core `only_another_writer_stops_and_each_cause_has_its_action`, sim `every_persistent_scenario_degrades_and_the_oracle_holds`. Most of those scenarios inject one error; they show routing (D), not behaviour under a lasting cause.
 
-| `PersistentCause` | Default | What "keep trying" does (`action`, `fault.rs`) | Clears when |
+| `PersistentCause` | Response | What it does (`action`, `fault.rs`) | Clears when |
 |---|---|---|---|
-| `StoreDenied(Denied)` | keep trying | Retries the same step. One response per kind: `credentials`, `permission_denied`, `clock_skew`, `bucket_missing`, `tls` | The step succeeds |
+| `StoreDenied(Denied)` | keep trying | Retries the same step. The kind (`credentials`, `permission_denied`, `clock_skew`, `bucket_missing`, `tls`) is in the report | The step succeeds |
 | `StoreRefused` | keep trying | Retries the same step | The step succeeds |
 | `RemoteCorrupt` | keep trying | Retries the same step | The object verifies, or is repaired (MAINT-4) |
-| `OtherWriter` | **stop** | With `ContinueAndInterleaveHistories`: drops all engine state, boots again, and snapshots after the other writer's newest transaction | n/a under the default |
+| `OtherWriter` | **stop** | Stops the engine | n/a: a restart |
 | `RemoteRegressed` | keep trying | Lists the replica again, continues from what it holds now, and sends again the staged files it lacks. A regression seen again before the cause clears waits twice as long as the last, up to 5 minutes, and uploads wait with it (`docs/decisions/D317.md`) | A maintenance listing, taken once every staged file is confirmed, does not end below what the engine confirmed. An upload's success alone does not clear it |
 | `WalCorrupt` | keep trying | Rescans. Nothing is staged past the bad frame | The frame verifies, or the WAL starts a new generation |
 | `WalTruncated` | keep trying | Rescans | The WAL covers its committed end again, or a new generation |
 | `WalUnlinked` | keep trying | Retries | Never by itself: the file is gone. An operator restarts the application and the replicator |
-| `WalSyncFailed` | keep trying (`litestream-rs.responses.wal-sync-failed`) | The step that met it stages nothing. The next sync step runs the fsync again and remembers nothing, as Go would (RUN-3, `docs/decisions/D173.md`) | An fsync succeeds |
+| `WalSyncFailed` | keep trying | The step that met it stages nothing. The next sync step runs the fsync again and remembers nothing, as Go would (RUN-3, `docs/decisions/D173.md`) | An fsync succeeds |
 | `PageSizeChanged` | keep trying | Retries. Never writes the new page size | The page size returns, or a restart onto a new prefix |
 | `DatabasePageMismatch` | keep trying | Ships the page as the file holds it; stays degraded | A verified WAL frame rewrites the page, the page table is emptied by a snapshot, or an operator calls `accept_database_pages` |
 | `Bug` | keep trying | Drops all engine state and boots again after the wait | The fresh boot succeeds |
-| `Stalled(<fault>)` | keep trying, not configurable, never a stop | Retries on the fault's own wait. Raised at the 8th failure in a row of a retried fault on one task | The task's next success |
+| `Stalled(<fault>)` | keep trying, never a stop | Retries on the fault's own wait. Raised at the 8th failure in a row of a retried fault on one task | The task's next success |
 
 While any task is degraded, retention pins the newest transaction the replica held when the first degradation began, and keeps its whole restore chain (`core/src/actor.rs`, `maintain/retain.rs`).
 
@@ -469,20 +469,20 @@ Every `SnapshotCause` variant (`core/src/fault.rs`). A snapshot reads every page
 
 Every `StopCause` variant (`core/src/fault.rs`). A stopped engine does no I/O; every later tick returns the same cause (core `stop_is_terminal`). `/healthz` answers 503 and `lsr_stopped` is set. Nothing but a restart of the replicator clears a stop, and a restart forgets the stop (BOOT-21).
 
-Under the default responses only two causes stop the engine: `OtherWriter` and `Shutdown`. The other twelve stop only when configured to (`Responses::STRICT`, or one field set to `Stop`).
+Only two causes stop the engine: `OtherWriter` and `Shutdown`. The other twelve never do (`docs/decisions/D610.md`).
 
-| `StopCause` | Stops by default? | Why continuing is unsafe | What the operator does |
+| `StopCause` | Stops the engine? | Why continuing is unsafe | What the operator does |
 |---|---|---|---|
 | `OtherWriter` | **Yes** | Two writers on one prefix give one transaction id two contents, and each one's retention can delete the other's files. Continuing would damage a history this engine does not own | Find the other replicator. Stop one. If this database is the right one, run `lsr trust-local <db> --replica <url>` (or remove the other's files) and start again. If the replica is the right one, restore from it with `lsr restore`. A restart alone stops again (BOOT-21, BOOT-22) |
-| `Shutdown` | **Yes**, not configurable | A drain's deadline passed. The caller asked for an end | Nothing. The next start replicates what was left; the stop reported how much |
-| `StoreDenied(Denied)` | No | Not unsafe. Stopping makes an access failure loud for an orchestrator | Fix what the kind names (the keys, the policy, the host clock, the bucket name, the TLS trust); restart |
+| `Shutdown` | **Yes** | A drain's deadline passed. The caller asked for an end | Nothing. The next start replicates what was left; the stop reported how much |
+| `StoreDenied(Denied)` | No | Not unsafe. Health says so | Fix what the kind names (the keys, the policy, the host clock, the bucket name, the TLS trust); restart |
 | `StoreRefused` | No | Not unsafe | Read the status in the log; fix the request's cause; restart |
 | `RemoteCorrupt` | No | Building on a corrupt object would make files that depend on it | Remove or replace the object named in the log; restart. A snapshot follows if the chain is broken |
 | `RemoteRegressed` | No | The replica lost files it had confirmed. Continuing accepts that loss and may reuse the vacated range | Decide whether the rollback was intended. Restart to continue from what the replica holds |
 | `WalCorrupt` | No | Nothing past the bad frame can be trusted | Run `PRAGMA integrity_check`; checkpoint from the application so the WAL restarts; restart. A snapshot follows |
 | `WalTruncated` | No | Same | Same |
 | `WalUnlinked` | No | The file the engine reads is no longer the database's WAL | Restart the application's connections and the replicator |
-| `WalSyncFailed` | No | The frames the failed sync covered may never reach the disk | None required: the engine runs the fsync again and goes on, and a power loss before one succeeds makes the next boot snapshot. Under `STRICT` the stop happens once; restart |
+| `WalSyncFailed` | No | The frames the failed sync covered may never reach the disk | None required: the engine runs the fsync again and goes on, and a power loss before one succeeds makes the next boot snapshot. |
 | `PageSizeChanged` | No | A replica prefix holds one page size, in this port and in Go | Point the replicator at a new prefix. The old prefix keeps every state up to the change |
 | `DatabasePageMismatch` | No | The database file holds bytes no WAL frame wrote. Shipping them replicates possible corruption | Inspect the page named in `/healthz`. Then either repair the database, or accept it (`accept_database_pages`) |
 | `Bug` | No | The engine's own state contradicted itself | Report it with the `BugSite` from the log. A restart boots from disk and bucket |

@@ -78,7 +78,7 @@ A working folder that was lost is not a stop when the database can speak for its
 
 ## What stops replication, and what blocking writes means
 
-By default every failure that lasts is retried without end and reported as degraded: wrong credentials, a missing bucket, a store that is down, a full disk, a corrupt WAL. Only another writer stops it. The `litestream-rs.responses` config section can turn any of these into a stop.
+By default every failure that lasts is retried without end and reported as degraded: wrong credentials, a missing bucket, a store that is down, a full disk, a corrupt WAL. Only another writer stops it.
 
 Separately, `if-replication-stops` decides what a stopped or stuck replicator does to the application:
 

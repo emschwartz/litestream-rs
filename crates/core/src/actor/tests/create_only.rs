@@ -16,12 +16,12 @@ fn cause(actor: &Actor) -> Option<DegradedCause> {
     actor.degraded(Task::Upload).map(|degraded| degraded.cause)
 }
 
-/// Under the default responses the refusal degrades the upload task, the retry replaces, and
+/// The refusal degrades the upload task, the retry replaces, and
 /// the cause stands after that and later successes: every upload from then on is unguarded.
 #[test]
 fn a_store_without_create_only_writes_degrades_and_uploads_by_replacing() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     assert_eq!(newest_on_replica(&rig), Some(3));
     rig.remote.inner.refuse_create_only();
@@ -53,7 +53,7 @@ fn a_store_without_create_only_writes_degrades_and_uploads_by_replacing() {
 #[test]
 fn the_refused_create_only_write_publishes_nothing() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     rig.remote.inner.refuse_create_only();
     rig.commit(2);
@@ -75,33 +75,17 @@ fn the_refused_create_only_write_publishes_nothing() {
     assert_eq!(newest_on_replica(&rig), Some(3));
 }
 
-/// Under `STRICT` the engine stops on the first refusal, and nothing more is uploaded.
-#[test]
-fn a_store_without_create_only_writes_stops_under_strict_responses() {
-    let mut rig = Rig::new();
-    let mut actor = Actor::new(cfg());
-    rig.settle(&mut actor, T0);
-    rig.remote.inner.refuse_create_only();
-    rig.commit(2);
-    let seen = rig.settle(&mut actor, T0 + 1);
-    assert!(
-        seen.contains(&Tick::Stopped(StopCause::ConditionalWritesUnsupported)),
-        "{seen:?}"
-    );
-    assert_eq!(newest_on_replica(&rig), Some(3));
-}
-
 /// The switch lasts one process: a new one asks the store again, and is told again.
 #[test]
 fn a_restart_asks_for_create_only_writes_again() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     rig.remote.inner.refuse_create_only();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     rig.settle(&mut actor, T0 + 60_000);
     assert_eq!(newest_on_replica(&rig), Some(4));
-    let mut restarted = Actor::new(go_like());
+    let mut restarted = Actor::new(cfg());
     rig.settle(&mut restarted, T0 + 120_000);
     assert_eq!(cause(&restarted), None, "nothing to upload yet");
     commit_and_settle(&mut rig, &mut restarted, 3, T0 + 120_001);
@@ -117,7 +101,7 @@ fn a_restart_asks_for_create_only_writes_again() {
 #[test]
 fn the_cause_comes_back_after_another_fault_on_the_upload_task() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     rig.remote.inner.refuse_create_only();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
@@ -154,13 +138,13 @@ fn the_cause_comes_back_after_another_fault_on_the_upload_task() {
 fn a_refused_compaction_output_is_written_again_by_replacing() {
     let one = Level::new(1).unwrap();
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     assert_eq!(newest_on_replica(&rig), Some(4));
     let before = Rig::files(&rig.remote, one).len();
     rig.remote.inner.refuse_create_only();
-    let mut restarted = Actor::new(go_like());
+    let mut restarted = Actor::new(cfg());
     let seen = rig.settle(&mut restarted, T0 + 60_000);
     assert!(
         seen.iter().any(|tick| matches!(
@@ -188,22 +172,6 @@ fn a_refused_compaction_output_is_written_again_by_replacing() {
     assert_eq!(
         cause(&restarted),
         Some(DegradedCause::ConditionalWritesUnsupported)
-    );
-}
-
-/// Under the stop response the engine stops on a compaction's refusal too.
-#[test]
-fn a_refused_compaction_output_stops_under_strict_responses() {
-    let mut rig = Rig::new();
-    let mut actor = Actor::new(cfg());
-    rig.settle(&mut actor, T0);
-    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
-    rig.remote.inner.refuse_create_only();
-    let mut restarted = Actor::new(cfg());
-    let seen = rig.settle(&mut restarted, T0 + 60_000);
-    assert!(
-        seen.contains(&Tick::Stopped(StopCause::ConditionalWritesUnsupported)),
-        "{seen:?}"
     );
 }
 
@@ -270,7 +238,7 @@ fn refuse_write(rig: &Rig) {
 fn a_first_refused_upload_is_tried_again_at_once_and_keeps_the_earlier_failures() {
     for (earlier, next_wait) in [(0, 1_000), (1, 2_000), (3, 8_000), (5, 32_000)] {
         let mut rig = Rig::new();
-        let mut actor = Actor::new(go_like());
+        let mut actor = Actor::new(cfg());
         rig.settle(&mut actor, T0);
         rig.remote.inner.refuse_create_only();
         fail_uploads(&rig, earlier);
@@ -303,7 +271,7 @@ fn a_first_refused_upload_is_tried_again_at_once_and_keeps_the_earlier_failures(
 #[test]
 fn the_retry_costs_one_listing_and_one_write() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     rig.remote.inner.refuse_create_only();
     rig.commit(2);
@@ -325,7 +293,7 @@ fn the_retry_costs_one_listing_and_one_write() {
 #[test]
 fn the_retry_overwrites_no_other_writers_file() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     rig.remote.inner.refuse_create_only();
     rig.commit(2);
@@ -344,7 +312,7 @@ fn the_retry_overwrites_no_other_writers_file() {
 #[test]
 fn a_store_that_refuses_forever_is_tried_at_once_only_once() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     for _ in 0..5 {
         refuse_write(&rig);
@@ -365,7 +333,7 @@ fn a_store_that_refuses_forever_is_tried_at_once_only_once() {
 #[test]
 fn a_success_does_not_earn_another_retry_at_once() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     refuse_write(&rig);
     rig.commit(2);
@@ -383,7 +351,7 @@ fn a_success_does_not_earn_another_retry_at_once() {
 #[test]
 fn a_rebuild_does_not_earn_another_retry_at_once() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     refuse_write(&rig);
     rig.commit(2);

@@ -59,7 +59,7 @@ fn under_fault(
     fault: &Arc<AtomicBool>,
     rig: &mut Rig,
 ) -> ((usize, usize), Vec<Option<DegradedCause>>) {
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     rig.remote.request_cap.store(5_000, Ordering::SeqCst);
     fault.store(true, Ordering::SeqCst);

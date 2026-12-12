@@ -24,7 +24,7 @@ use lsr_replica::StartOptions;
 use lsr_replica::{
     AppCheckpoint, AppCheckpoints, AppNotice, ChannelSink, CheckpointConfig, Config, DegradedCause,
     Depth, DynStore, Event, EventReceiver, EventSink, Gone, IfMissing, Phase, Readiness,
-    Replicator, Responses, SetupError, StartError, StopCause, StopOutcome, Task, Unfinished,
+    Replicator, SetupError, StartError, StopCause, StopOutcome, Task, Unfinished,
     restore_if_missing, verify,
 };
 use rusqlite::Connection;
@@ -321,7 +321,7 @@ fn a_sink_given_at_start_sees_the_first_boot() {
     site.assert_restores(&*store);
 }
 
-/// A boot the store refuses is degraded and keeps trying (the default responses); once the
+/// A boot the store refuses is degraded and keeps trying; once the
 /// store takes the credentials again, the next retry boots.
 #[test]
 fn a_refused_boot_is_degraded_and_recovers() {
@@ -688,43 +688,6 @@ fn dropping_the_last_handle_drains_and_closes() {
         StopOutcome::Drained { .. }
     ));
     site.assert_restores(&*site.store());
-}
-
-/// Under the strict responses a refusing store stops the replicator: health, the boot wait and
-/// the stop all name the cause.
-#[test]
-fn a_stopped_replicator_reports_its_cause() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    faulty.refuse.store(true, Ordering::SeqCst);
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, clock) = fake();
-    let strict = Config {
-        responses: Responses::STRICT,
-        ..config()
-    };
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: strict,
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        booted(&replicator),
-        Readiness::Stopped(StopCause::StoreDenied(lsr_core::Denied::Credentials))
-    );
-    assert_eq!(
-        replicator.health().phase,
-        Phase::Stopped(StopCause::StoreDenied(lsr_core::Denied::Credentials))
-    );
-    assert_eq!(
-        stopped(&replicator, &clock),
-        StopOutcome::Stopped(StopCause::StoreDenied(lsr_core::Denied::Credentials))
-    );
 }
 
 /// A database page changed in the file without a WAL frame degrades syncing; the operator's
@@ -1099,34 +1062,6 @@ fn a_panic_rebuilds_the_engine_and_replication_continues() {
         StopOutcome::Drained { .. }
     ));
     site.assert_restores(&*site.store());
-}
-
-#[test]
-fn a_panic_under_strict_responses_stops_with_bug() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    faulty.panics.store(1, Ordering::SeqCst);
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, clock) = fake();
-    let strict = Config {
-        responses: Responses::STRICT,
-        ..config()
-    };
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: strict,
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(booted(&replicator), Readiness::Stopped(StopCause::Bug));
-    assert_eq!(
-        stopped(&replicator, &clock),
-        StopOutcome::Stopped(StopCause::Bug)
-    );
 }
 
 /// A checkpoint the application ran behind the replicator's back is counted and reported.

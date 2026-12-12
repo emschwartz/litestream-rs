@@ -332,37 +332,14 @@ fn every_persistent_cause_is_listed() {
     assert!(every_persistent_cause().into_iter().all(listed));
 }
 
+/// Another writer stops the engine and nothing else does. A bug rebuilds it, a replica that
+/// went backwards is listed again, and every other cause retries the same step.
 #[test]
-fn go_like_keeps_trying_on_every_cause_but_a_second_writer() {
-    for cause in every_persistent_cause() {
-        assert_eq!(
-            Responses::GO_LIKE.stops(cause),
-            cause == DegradedCause::OtherWriter,
-            "{cause:?}"
-        );
-    }
-    assert_eq!(Responses::default(), Responses::GO_LIKE);
-}
-
-#[test]
-fn strict_stops_on_every_cause() {
-    for cause in every_persistent_cause() {
-        assert!(Responses::STRICT.stops(cause), "{cause:?}");
-    }
-}
-
-/// Keeping trying on a bug, or past another writer, never resumes the state
-/// the failure left: both rebuild. A replica that went backwards is listed
-/// again; every other cause retries the same step.
-#[test]
-fn keeping_trying_rebuilds_where_the_state_cannot_be_trusted() {
-    let all = Responses {
-        other_writer: OtherWriter::ContinueAndInterleaveHistories,
-        ..Responses::GO_LIKE
-    };
+fn only_another_writer_stops_and_each_cause_has_its_action() {
     for cause in every_persistent_cause() {
         let want = match cause {
-            DegradedCause::Bug | DegradedCause::OtherWriter => Action::Rebuild,
+            DegradedCause::OtherWriter => Action::Stop,
+            DegradedCause::Bug => Action::Rebuild,
             DegradedCause::RemoteRegressed => Action::Relist,
             DegradedCause::StoreDenied(_)
             | DegradedCause::StoreRefused
@@ -379,62 +356,12 @@ fn keeping_trying_rebuilds_where_the_state_cannot_be_trusted() {
             | DegradedCause::ReplicaHole
             | DegradedCause::Stalled(_) => Action::Retry,
         };
-        assert_eq!(all.action(cause), want, "{cause:?}");
-    }
-}
-
-/// Each field answers for its own cause only.
-#[test]
-fn each_field_names_one_cause() {
-    for cause in every_persistent_cause() {
-        let mut one = Responses::GO_LIKE;
-        match cause {
-            DegradedCause::StoreDenied(why) => match why {
-                Denied::Credentials => one.credentials = Response::Stop,
-                Denied::Permission => one.permission_denied = Response::Stop,
-                Denied::ClockSkew => one.clock_skew = Response::Stop,
-                Denied::BucketMissing => one.bucket_missing = Response::Stop,
-                Denied::Tls => one.tls = Response::Stop,
-            },
-            DegradedCause::StoreRefused => one.store_refused = Response::Stop,
-            DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_) => {
-                one.remote_corrupt = Response::Stop;
-            }
-            DegradedCause::OtherWriter => {
-                one.other_writer = OtherWriter::ContinueAndInterleaveHistories;
-            }
-            DegradedCause::RemoteRegressed => one.remote_regressed = Response::Stop,
-            DegradedCause::WalCorrupt => one.wal_corrupt = Response::Stop,
-            DegradedCause::WalTruncated => one.wal_truncated = Response::Stop,
-            DegradedCause::WalUnlinked => one.wal_unlinked = Response::Stop,
-            DegradedCause::WalSyncFailed => one.wal_sync_failed = Response::Stop,
-            DegradedCause::PageSizeChanged { .. } => one.page_size_changed = Response::Stop,
-            DegradedCause::DatabasePageMismatch { .. } => {
-                one.database_page_mismatch = Response::Stop;
-            }
-            DegradedCause::ConditionalWritesUnsupported => {
-                one.conditional_writes_unsupported = Response::Stop;
-            }
-            DegradedCause::Bug => one.bug = Response::Stop,
-            DegradedCause::Stalled(_)
-            | DegradedCause::PendingCapReached
-            | DegradedCause::ReplicaHole => {}
-        }
-        for other in every_persistent_cause() {
-            let flipped = Responses::GO_LIKE.stops(other) != one.stops(other);
-            // A refused bucket has no field of its own.
-            let one_field = [cause, other].iter().all(|c| {
-                matches!(
-                    c,
-                    DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_)
-                )
-            });
-            assert_eq!(
-                flipped,
-                other == cause || one_field,
-                "{cause:?} changed {other:?}"
-            );
-        }
+        assert_eq!(cause.action(), want, "{cause:?}");
+        assert_eq!(
+            cause.stops(),
+            cause == DegradedCause::OtherWriter,
+            "{cause:?}"
+        );
     }
 }
 
@@ -511,8 +438,8 @@ fn every_retried_fault_stalls_and_no_stall_stops() {
         assert!(ends_degraded, "{fault:?}");
         if let Some(stall) = Stall::of(&fault) {
             let cause = DegradedCause::Stalled(stall);
-            assert!(!Responses::STRICT.stops(cause), "{fault:?}");
-            assert_eq!(Responses::STRICT.action(cause), Action::Retry);
+            assert!(!cause.stops(), "{fault:?}");
+            assert_eq!(cause.action(), Action::Retry);
             assert_eq!(cause.stop(), None);
         }
     }

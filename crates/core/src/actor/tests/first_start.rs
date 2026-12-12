@@ -482,7 +482,7 @@ mod other_copies {
     #[test]
     fn a_start_with_an_empty_working_folder_reads_each_page_twice_and_the_schema_once() {
         let mut rig = redeployed_with_a_new_meta_directory();
-        let mut actor = Actor::new(go_like());
+        let mut actor = Actor::new(cfg());
         let reads = reads_after(&mut rig, |rig| {
             rig.settle(&mut actor, T0 + 2);
         });

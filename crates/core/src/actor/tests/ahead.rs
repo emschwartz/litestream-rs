@@ -50,7 +50,7 @@ fn page_one(rig: &Rig, target: RestoreTarget) -> u8 {
 #[test]
 fn a_new_meta_directory_over_the_replica_plus_more_snapshots_above_it() {
     let mut rig = ahead(Some(T0 + 2));
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0 + 2);
     assert_eq!(
         event(&boot),
@@ -85,7 +85,7 @@ fn a_new_meta_directory_over_an_empty_database_still_stops() {
     let mut rig = ahead(Some(T0 + 2));
     rig.wal.remove_file();
     rig.db.set_page_count(0);
-    stops(&mut rig, &mut Actor::new(go_like()));
+    stops(&mut rig, &mut Actor::new(cfg()));
 }
 
 /// An unrelated database of the same page size, written after the replica's newest file,
@@ -96,7 +96,7 @@ fn a_new_meta_directory_over_an_unrelated_database_still_stops() {
     for n in 1..=3 {
         rig.db.write_page(pg(n), &vec![0x5a; PS.bytes()]);
     }
-    stops(&mut rig, &mut Actor::new(go_like()));
+    stops(&mut rig, &mut Actor::new(cfg()));
 }
 
 /// A database last written before the replica's newest file (an image put back with its
@@ -107,7 +107,7 @@ fn a_new_meta_directory_over_an_unrelated_database_still_stops() {
 fn a_new_meta_directory_over_a_database_not_written_after_the_replica_still_stops() {
     for written in [Some(T0), Some(TIP_WRITTEN), None] {
         let mut rig = ahead(written);
-        stops(&mut rig, &mut Actor::new(go_like()));
+        stops(&mut rig, &mut Actor::new(cfg()));
     }
 }
 
@@ -117,7 +117,7 @@ fn a_new_meta_directory_over_a_database_not_written_after_the_replica_still_stop
 #[test]
 fn a_takeover_record_short_of_the_replica_still_stops_over_a_database_ahead() {
     let mut rig = ahead(Some(T0 + 2));
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     actor.remember_takeover(TakeoverRecord::through(tx(4)));
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
@@ -135,7 +135,7 @@ fn a_four_page_database_sharing_three_pages_carries_on() {
     rig.db.set_page_count(4);
     rig.db.write_page(pg(4), &vec![4; PS.bytes()]);
     rig.wal.set_modified(Some(ts(T0 + 2)));
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let seen = rig.follow(&mut actor, T0 + 2, 50);
     assert!(
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
@@ -153,7 +153,7 @@ fn a_four_page_unrelated_database_stops() {
         rig.db.write_page(pg(n), &vec![0x77; PS.bytes()]);
     }
     rig.wal.set_modified(Some(ts(T0 + 2)));
-    stops(&mut rig, &mut Actor::new(go_like()));
+    stops(&mut rig, &mut Actor::new(cfg()));
 }
 
 /// A database of two pages never passes, though both its pages are the replica's (two of
@@ -164,5 +164,5 @@ fn a_two_page_database_never_carries_on() {
     rig.wal.remove_file();
     rig.db.set_page_count(2);
     rig.wal.set_modified(Some(ts(T0 + 2)));
-    stops(&mut rig, &mut Actor::new(go_like()));
+    stops(&mut rig, &mut Actor::new(cfg()));
 }

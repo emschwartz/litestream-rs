@@ -107,7 +107,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use lsr_ltx::{Decoder, Txid, TxidRange, Verified};
 
 use crate::fault::role::{Replica, Role, Staging};
-use crate::fault::{BugSite, Fault, OtherWriter};
+use crate::fault::{BugSite, Fault};
 use crate::inventory::{EmptyLevels, Inventory, InventoryError};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::ltx_read::verified;
@@ -277,8 +277,7 @@ pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
     witnesses: &Witnesses,
 ) -> Result<Uploaded, UploadFailed> {
     let (staging, remote) = (&Staging(staging), &Replica(remote));
-    // Outside an engine nothing is configured: the default response to another writer.
-    let with = (witnesses, WriteMode::New, OtherWriter::Stop);
+    let with = (witnesses, WriteMode::New);
     let mut in_flight = InFlight::default();
     let mut reach = ReplicaReach::at(state);
     loop {
@@ -307,7 +306,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
     reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
     newest_staged: Option<Txid>,
-    (witnesses, mode, other_writer): (&Witnesses, WriteMode, OtherWriter),
+    (witnesses, mode): (&Witnesses, WriteMode),
     (in_flight, budget): (&mut InFlight, &mut u64),
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
@@ -324,8 +323,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
         })),
         (UploadPlan::List, _) => {
             let ids = (reach.vouched(), own_bound(reach));
-            let (listed, _, _) =
-                list_step(state, staging, remote, newest_staged, ids, other_writer).await?;
+            let (listed, _, _) = list_step(state, staging, remote, newest_staged, ids).await?;
             Ok(Some(listed))
         }
         (UploadPlan::Upload(key), Some(sending)) => {
@@ -336,8 +334,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             };
             let stores = (staging, remote);
             let flight = (in_flight, budget);
-            let how = (mode, other_writer);
-            put_step(reach, stores, sending, newest_staged, flight, how).await
+            put_step(reach, stores, sending, newest_staged, flight, mode).await
         }
         // No witness: the file is refused unread, as a lost one is.
         (UploadPlan::Upload(_), None) => Err(fail(state, Fault::StagedLost)),
@@ -375,15 +372,13 @@ pub(crate) fn inventory_fault<R: Role>(err: &InventoryError) -> Fault {
 
 /// The uploader's listing of every level, what it showed of which levels 1 to 8 are
 /// empty (the boot keeps that for maintenance, `EmptyLevels`), and the listing itself (the
-/// boot judges its staged copies against it, [`staged_replaced`]). `other_writer` is the
-/// configured response to another writer: one that continues past it checks nothing.
+/// boot judges its staged copies against it, [`staged_replaced`]).
 pub(crate) async fn list_step<L: Role, S: Role>(
     state: UploadState,
     staging: &L,
     remote: &S,
     newest_staged: Option<Txid>,
     (vouched, own): (Option<Txid>, Option<Txid>),
-    other_writer: OtherWriter,
 ) -> Result<(Uploaded, EmptyLevels, Inventory), UploadFailed> {
     let starts = Level::ALL.map(ListAt::first);
     let inventory = Inventory::load_from(remote, &starts)
@@ -403,11 +398,9 @@ pub(crate) async fn list_step<L: Role, S: Role>(
         Some(tail) if newest > confirmed => {
             let listed = listed_tail(&inventory, tail);
             let verdict = match listed {
-                Some(info) => {
-                    judge_tail((staging, remote), info.key, info.size, (other_writer, own))
-                        .await
-                        .map_err(|fault| fail(state, fault))?
-                }
+                Some(info) => judge_tail((staging, remote), info.key, info.size, own)
+                    .await
+                    .map_err(|fault| fail(state, fault))?,
                 // The newest transaction is in a higher level only: nothing
                 // at level 0 to read back.
                 None => TailVerdict::Sound,
@@ -560,7 +553,7 @@ async fn judge_tail<L: Role, S: Role>(
     (staging, remote): (&L, &S),
     key: FileKey,
     size: u64,
-    (other_writer, own): (OtherWriter, Option<Txid>),
+    own: Option<Txid>,
 ) -> Result<TailVerdict, Fault> {
     let tail = key.range().max();
     let after = key.range().min().prev().map(TxidRange::single);
@@ -577,11 +570,7 @@ async fn judge_tail<L: Role, S: Role>(
     if bridged {
         return Ok(TailVerdict::Bridged);
     }
-    let judged = match other_writer {
-        OtherWriter::Stop => page.files.first(),
-        OtherWriter::ContinueAndInterleaveHistories => None,
-    };
-    if let Some(bridge) = judged.filter(|staged| {
+    if let Some(bridge) = page.files.first().filter(|staged| {
         key.range().min() == tail
             && staged.key.range().max() == tail
             && staged.key.range().min() < tail
@@ -1160,7 +1149,7 @@ async fn put_step<L: Role, S: Role>(
     mut sending: Box<Sending>,
     newest_staged: Option<Txid>,
     (in_flight, budget): (&mut InFlight, &mut u64),
-    (guard, other_writer): (WriteMode, OtherWriter),
+    guard: WriteMode,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
     let token = sending.token;
@@ -1178,14 +1167,7 @@ async fn put_step<L: Role, S: Role>(
     match outcome {
         Err(PutError::Taken) => {
             let stores = (staging, remote);
-            taken(
-                reach,
-                stores,
-                (&token, newest_staged),
-                in_flight,
-                other_writer,
-            )
-            .await
+            taken(reach, stores, (&token, newest_staged), in_flight).await
         }
         outcome => settle_put(state, token.key(), outcome).map(Some),
     }
@@ -1229,7 +1211,6 @@ async fn taken<L: Role, S: Role>(
     (staging, remote): (&L, &S),
     (token, newest_staged): (&Witnessed, Option<Txid>),
     in_flight: &mut InFlight,
-    other_writer: OtherWriter,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
     let key = token.key();
@@ -1277,7 +1258,6 @@ async fn taken<L: Role, S: Role>(
         remote,
         bound,
         (reach.vouched(), own_bound(reach)),
-        other_writer,
     )
     .await?;
     // The bucket just refused the key as taken, yet the listing ends below it: a listing that

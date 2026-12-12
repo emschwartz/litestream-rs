@@ -384,11 +384,7 @@ impl EventSink for DbEvents {
                 "the replica refused the sweep of leftover uploads at start (needs s3:ListBucketMultipartUploads and s3:AbortMultipartUpload); replication continues, and open multipart uploads a killed process left stay until a bucket lifecycle rule or an operator removes them",
                 vec![],
             ),
-            Event::Panicked { rebuilt } => (
-                LogLevel::Error,
-                "replicator panicked",
-                vec![("rebuilt", (*rebuilt).into())],
-            ),
+            Event::Panicked => (LogLevel::Error, "replicator panicked", vec![]),
             Event::Stopped(cause) => (LogLevel::Error, "replication stopped", stop_fields(*cause)),
             Event::ConnectionsStillOpen { open } => (
                 LogLevel::Warn,

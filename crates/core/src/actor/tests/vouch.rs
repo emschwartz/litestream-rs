@@ -7,7 +7,7 @@ use crate::TakeoverRecord;
 use crate::actor::boot::{BootGate, BootStep};
 
 fn go_like_actor() -> Actor {
-    Actor::new(go_like())
+    Actor::new(cfg())
 }
 
 /// A replica caught up through commit 3 (transaction 5, after the first
@@ -188,25 +188,6 @@ fn a_takeover_does_not_cover_a_foreign_file_above_it() {
         "{seen:?}"
     );
     assert_eq!(actor.refused_through(), Some(tx(6)));
-}
-
-/// The Go-compatible opt-out checks nothing: the boot snapshots above the
-/// foreign file.
-#[test]
-fn continuing_past_another_writer_skips_the_gate() {
-    let mut rig = three();
-    super::second_writer::put_foreign(&rig, 6);
-    let mut config = go_like();
-    config.responses.other_writer = crate::OtherWriter::ContinueAndInterleaveHistories;
-    let mut actor = Actor::new(config);
-    let boot = rig.tick(&mut actor, T0 + 2);
-    assert!(
-        matches!(
-            booted(&boot),
-            Some(Some(SnapshotCause::BehindRemote { .. }))
-        ),
-        "{boot:?}"
-    );
 }
 
 /// The engine drops its own staged files the replica holds (the newest
@@ -409,7 +390,7 @@ fn a_snapshot_on_an_id_a_running_drop_vouched_for_gives_way_to_the_replicas_copy
 #[test]
 fn a_short_upload_at_a_vouched_id_stands_and_restores_refuse_it_until_the_next_snapshot() {
     let day: i64 = 86_400_000;
-    let (mut rig, mut actor, mut now) = own_upload_unconfirmed_then_dropped_under(super::go_like());
+    let (mut rig, mut actor, mut now) = own_upload_unconfirmed_then_dropped_under(super::cfg());
     let four = FileKey::staged(tx(6));
     // The fixture's own failed delete is spent first.
     drop(block_on(rig.remote.inner.delete(&[four])));
@@ -513,7 +494,7 @@ fn maintenance_after_a_running_drop_waits_for_the_listing_that_confirms_its_uplo
 /// for another writer.
 #[test]
 fn maintenance_before_the_snapshot_takes_an_id_a_running_drop_vouched_for_as_its_own() {
-    let (mut rig, mut actor, now) = own_upload_unconfirmed_then_dropped_under(super::go_like());
+    let (mut rig, mut actor, now) = own_upload_unconfirmed_then_dropped_under(super::cfg());
     let four = FileKey::staged(tx(6));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let mut bytes = block_on(rig.remote.inner.read(&four, 0, all)).unwrap();
@@ -567,7 +548,7 @@ fn maintenance_before_the_snapshot_takes_an_id_a_running_drop_vouched_for_as_its
 #[test]
 fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(super::go_like());
+    let mut actor = Actor::new(super::cfg());
     rig.settle(&mut actor, T0);
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
@@ -627,7 +608,7 @@ fn a_running_drop_vouches_for_no_id_the_engine_never_sent() {
 #[test]
 fn a_running_drop_vouches_for_no_id_whose_put_failed_before_its_commit() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(super::go_like());
+    let mut actor = Actor::new(super::cfg());
     rig.settle(&mut actor, T0);
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
@@ -881,7 +862,10 @@ fn a_new_meta_directory_over_a_resized_database_stops_for_the_page_size() {
     super::resize(&mut rig, super::big());
     let mut actor = Actor::new(cfg());
     let seen = rig.follow(&mut actor, T0 + 2, 20);
-    assert_eq!(seen.last(), Some(&super::page_size_changed()), "{seen:?}");
+    assert!(
+        seen.last().is_some_and(super::page_size_changed),
+        "{seen:?}"
+    );
 }
 
 /// A checkpoint by another connection lands while the boot reads the replica: the local reads
@@ -1197,17 +1181,17 @@ fn a_new_meta_directory_under_an_empty_wal_index_reads_the_database_file() {
 #[test]
 fn the_gate_vouches_for_the_lower_of_staging_and_the_replica() {
     let empty = MemStore::default();
-    let held = |n| Takeover::Vouch(Some(TakeoverRecord::through(tx(n))));
+    let held = |n| Some(TakeoverRecord::through(tx(n)));
     let cases = [
-        (Takeover::Vouch(None), Some(2), None, Ok(())),
+        (None, Some(2), None, Ok(())),
         (
-            Takeover::Vouch(None),
+            None,
             Some(2),
             Some(5),
             Err(BootStep::Vouch(TakeoverRecord::through(tx(2)))),
         ),
         (
-            Takeover::Vouch(None),
+            None,
             Some(5),
             Some(2),
             Err(BootStep::Vouch(TakeoverRecord::through(tx(2)))),
@@ -1220,8 +1204,7 @@ fn the_gate_vouches_for_the_lower_of_staging_and_the_replica() {
             Some(3),
             Err(BootStep::Vouch(TakeoverRecord::through(tx(3)))),
         ),
-        (Takeover::Vouch(None), None, Some(5), Ok(())),
-        (Takeover::Off, Some(2), Some(5), Ok(())),
+        (None, None, Some(5), Ok(())),
     ];
     for (takeover, local, tip, want) in cases {
         let gate = BootGate {
@@ -1244,7 +1227,7 @@ fn a_drop_above_the_next_id_vouches_through_the_newest_listed_key() {
     let listed = MemStore::default();
     super::witness::put_l0(&listed, 5, b"read wrong");
     let gate = BootGate {
-        takeover: Takeover::Vouch(None),
+        takeover: None,
         local: Some(tx(6)),
         listed: Some(tx(5)),
     };
@@ -1429,13 +1412,11 @@ fn a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_los
 fn the_gate_holds_the_newer_of_staging_and_the_takeover_record() {
     let record = Some(TakeoverRecord::through(tx(6)));
     let cases = [
-        (Takeover::Off, None, None),
-        (Takeover::Off, Some(4), Some(4)),
-        (Takeover::Vouch(None), None, None),
-        (Takeover::Vouch(None), Some(4), Some(4)),
-        (Takeover::Vouch(record), None, Some(6)),
-        (Takeover::Vouch(record), Some(4), Some(6)),
-        (Takeover::Vouch(record), Some(9), Some(9)),
+        (None, None, None),
+        (None, Some(4), Some(4)),
+        (record, None, Some(6)),
+        (record, Some(4), Some(6)),
+        (record, Some(9), Some(9)),
     ];
     for (takeover, local, want) in cases {
         let gate = BootGate {

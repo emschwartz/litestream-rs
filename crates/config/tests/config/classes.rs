@@ -3,7 +3,6 @@
 //! secrets kept out of every message.
 
 use lsr_config::{Expand, GoConfig, KeyClass, ProblemKind, ReplicaKind, WarningKind};
-use lsr_core::{OtherWriter, Response, Responses};
 use proptest::prelude::*;
 
 use crate::common::{TestEnv, config, parse, problem_at, refused, warnings_at};
@@ -278,29 +277,20 @@ fn retention_enabled_is_honoured() {
 
 #[test]
 fn rust_settings_live_under_one_key() {
-    let config = config(
-        "litestream-rs:\n  responses:\n    credentials: stop\n    other-writer: continue-and-interleave-histories\n",
-    );
-    let rust = config.rust();
-    let responses = rust.responses();
-    assert_eq!(responses.credentials, Response::Stop);
-    assert_eq!(responses.wal_corrupt, Responses::GO_LIKE.wal_corrupt);
-    assert_eq!(
-        responses.other_writer,
-        OtherWriter::ContinueAndInterleaveHistories
-    );
     let problems =
-        refused("litestream-rs:\n  app-autocheckpoin: off\n  responses:\n    bug: maybe\n");
+        refused("litestream-rs:\n  app-autocheckpoin: off\n  responses:\n    bug: stop\n");
     assert_eq!(
         problem_at(&problems, "litestream-rs.app-autocheckpoin"),
         ProblemKind::Unknown {
             suggestion: Some("app-autocheckpoint")
         }
     );
-    assert!(matches!(
-        problem_at(&problems, "litestream-rs.responses.bug"),
-        ProblemKind::UnsupportedValue { .. }
-    ));
+    // The per-cause `responses` knobs are gone (docs/decisions/D610.md): a config that still
+    // sets them is refused at load, naming the key.
+    assert_eq!(
+        problem_at(&problems, "litestream-rs.responses"),
+        ProblemKind::Unknown { suggestion: None }
+    );
 }
 
 const SECRET_KEYS: &[&str] = &[

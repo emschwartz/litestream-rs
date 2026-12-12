@@ -89,8 +89,7 @@
 //!
 //! Go takes no lock, so a Go process on the same meta directory is not refused; nor is a
 //! second writer on the bucket prefix (`start` makes no store call). Either is caught when the
-//! replica shows files above everything this engine staged, which stops the replicator by
-//! default (`Responses::GO_LIKE`, `other_writer: Stop`). A restart stops again while the
+//! replica shows files above everything this engine staged, which stops the replicator. A restart stops again while the
 //! other writer's files are on the replica, since the boot refuses replica files nothing local
 //! vouches for. It replicates once an operator has done one of three things:
 //!
@@ -207,10 +206,10 @@ pub use lsr_core::{
     AppCheckpoint, AppCheckpoints, AsOfInside, CallTotals, CheckpointConfig, CheckpointMode, Clock,
     Degraded, DegradedCause, Denied, Depth, Entropy, Event as EngineEvent, Fault, FileFault,
     FileKey, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfReplicationStops,
-    InventoryError, L0Retention, Maintenance, NoPlan, OtherWriter, PlanOutcome, Report, Response,
-    Responses, RestoreError as EngineRestoreError, RestoreOptions, RestoreTarget, Restored,
-    RootRefusal, Severity, SinkOp, SnapshotCause, SnapshotCauseKind, SnapshotCounts, Stall,
-    StopCause, StoreError, Task, Trip, Unfinished, VerifyError, WhyBlocked, WorkCounts,
+    InventoryError, L0Retention, Maintenance, NoPlan, PlanOutcome, Report,
+    RestoreError as EngineRestoreError, RestoreOptions, RestoreTarget, Restored, RootRefusal,
+    Severity, SinkOp, SnapshotCause, SnapshotCauseKind, SnapshotCounts, Stall, StopCause,
+    StoreError, Task, Trip, Unfinished, VerifyError, WhyBlocked, WorkCounts,
 };
 pub use lsr_ltx::{DbChecksum, Timestamp, Txid};
 pub use lsr_sqlite::{ConnectionSetup, Refusal, SetupError, ffi};

@@ -64,17 +64,16 @@
 //! a crash that the next boot recovers from.
 //!
 //! A persistent fault, and a recovery verdict that names a stop cause, goes
-//! to the configured [`Responses`] (`crate::fault` has the rules). Under
-//! `KeepTrying` the task that failed is degraded: each retry that fails ends
+//! to [`DegradedCause::action`] (`crate::fault` has the rules). Unless it is another writer,
+//! the task that failed is degraded: each retry that fails ends
 //! its tick with [`Event::Degraded`], the wait doubles up to
 //! [`crate::MAX_BACKOFF`], the other tasks run, and the task's next success
 //! clears it. A failed retention delete degrades maintenance; sync and upload
 //! go on. While any task is degraded, retention pins the newest transaction
 //! the replica held when the first one began (`maintain::retain`), and the
-//! kept restore point goes once every task has recovered. A bug, and another writer whose
-//! response is to continue, rebuild the actor and boot again after the wait;
-//! a replica that went backwards is listed again. Under `Stop` the actor
-//! stops, as every persistent fault did before.
+//! kept restore point goes once every task has recovered. A bug rebuilds the actor and boots
+//! again after the wait; a replica that went backwards is listed again. Another writer stops
+//! the actor.
 //!
 //! The actor is two halves (`parts`): what a rebuild keeps (the
 //! configuration, what was asked of it, what it reports) and the engine a
@@ -115,7 +114,7 @@ use std::time::Duration;
 use lsr_ltx::{PageSize, Timestamp, Txid};
 use lsr_wal::{CommittedEnd, OpenError, Salts, WalReader};
 
-use boot::{Takeover, boot_wal_of, notice_refused_input, step_of};
+use boot::{boot_wal_of, notice_refused_input, step_of};
 use clock::EngineClock;
 pub use once::{FinalSnapshot, FinalSnapshotFailure};
 pub use once_retention::FinalRetention;
@@ -136,8 +135,8 @@ use crate::created_at::{ResolvedCreatedAt, resolve_knowing};
 use crate::env::Clock;
 use crate::fault::role::{Replica, Role, Staging};
 use crate::fault::{
-    Action, Backoff, Clamped, DegradedCause, Fault, Next, OtherWriter, Policy, Responses,
-    STALLED_AFTER, SnapshotCause, SnapshotCounts, Stall, StopCause, backoff_wait, policy,
+    Action, Backoff, Clamped, DegradedCause, Fault, Next, Policy, STALLED_AFTER, SnapshotCause,
+    SnapshotCounts, Stall, StopCause, backoff_wait, policy,
 };
 use crate::identity::{self, ByCounter, Check, Identity};
 
@@ -240,8 +239,6 @@ pub struct ActorConfig {
     /// ([`Actor::shutdown_deadline`]); [`Actor::begin_shutdown`] takes the
     /// deadline itself.
     pub shutdown_grace: Duration,
-    /// What each persistent failure does: keep trying, or stop.
-    pub responses: Responses,
 }
 
 /// What a maintenance tick did.
@@ -392,7 +389,7 @@ pub enum Event {
     },
     /// A maintenance listing shows a level 0 to 8 file this process put under the same key at
     /// another length: another writer put over it ([`Fault::OwnFileReplaced`], a stop for
-    /// another writer under the default responses). Never a tick's event: handed to
+    /// another writer). Never a tick's event: handed to
     /// [`Env::notice`] before the tick reports the fault, so the log names the file.
     Replaced {
         /// The file put over.
@@ -1213,9 +1210,9 @@ impl Actor {
         }
     }
 
-    /// What the configured response makes of a persistent cause: a stop, or
+    /// What a persistent cause makes of the engine ([`DegradedCause::action`]): a stop, or
     /// a degraded task that waits `backoff` (the doubling one, or a stalled
-    /// fault's own). The only place `Responses` is read.
+    /// fault's own).
     fn persistent(
         &mut self,
         waiter: Waiter,
@@ -1223,7 +1220,7 @@ impl Actor {
         backoff: Backoff,
         now: Timestamp,
     ) -> Tick {
-        let action = self.kept.cfg.responses.action(cause);
+        let action = cause.action();
         if let (Action::Stop, Some(stop)) = (action, cause.stop()) {
             return self.stop(stop);
         }
@@ -1321,17 +1318,9 @@ impl Actor {
         Tick::Stopped(cause)
     }
 
-    /// The takeover a boot may build on (`crate::takeover`): `Off` when the
-    /// configuration continues past another writer, which checks nothing, so
-    /// the boot takes the replica as it is.
-    const fn boot_takeover(&self) -> Takeover {
-        if matches!(
-            self.kept.cfg.responses.other_writer,
-            OtherWriter::ContinueAndInterleaveHistories
-        ) {
-            return Takeover::Off;
-        }
-        Takeover::Vouch(self.kept.takeovers.held())
+    /// The takeover a boot may build on (`crate::takeover`).
+    const fn boot_takeover(&self) -> Option<TakeoverRecord> {
+        self.kept.takeovers.held()
     }
 
     fn ran(&self, event: Event, now: Timestamp) -> Tick {
@@ -1396,8 +1385,7 @@ impl Actor {
 
     /// The takeover a running task needs before it deletes staged files the
     /// replica may hold: through the staged position, or `cap` if that is
-    /// lower, unless one held already covers it or the configuration checks
-    /// nothing at boot. A staged file this engine sent a put for may be on the
+    /// lower, unless one held already covers it. A staged file this engine sent a put for may be on the
     /// replica unconfirmed (an upload whose answer was lost; a tail a listing
     /// judged torn is the id in doubt, which a drop keeps), so the record reaches `ReplicaReach::own_reach`, and no further:
     /// an id past it is not its own on the replica, and a record that vouched
@@ -1409,9 +1397,6 @@ impl Actor {
         cap: Option<Txid>,
         now: Timestamp,
     ) -> Option<Tick> {
-        if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories {
-            return None;
-        }
         let through = self
             .engine
             .reach
@@ -1541,14 +1526,11 @@ impl Actor {
     /// bridge of a process before it that lands first is taken as its own earlier upload and
     /// not another writer's (`ReplicaReach::burn`), and a takeover record through them
     /// keeps that across a restart (`docs/decisions/D425.md`). The record is asked for once,
-    /// before anything is staged; `None` once it is held, or when the configuration checks
-    /// nothing.
+    /// before anything is staged; `None` once it is held,
     fn vouch_bridge(&mut self, now: Timestamp) -> Option<Tick> {
         let through = self.engine.reach.bridge_through(self.snapshot_after())?;
         self.engine.reach.burn(through);
-        if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories
-            || self.kept.takeovers.covers(through)
-        {
+        if self.kept.takeovers.covers(through) {
             return None;
         }
         Some(self.want_takeover(Task::Sync, TakeoverRecord::through(through), now))

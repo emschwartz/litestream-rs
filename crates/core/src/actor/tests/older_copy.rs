@@ -56,7 +56,7 @@ fn redeployed_with(two: Vec<u8>) -> Rig {
 }
 
 fn stops(rig: &mut Rig) {
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
         seen.last(),
@@ -68,7 +68,7 @@ fn stops(rig: &mut Rig) {
 }
 
 fn carries_on(rig: &mut Rig) {
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let seen = rig.follow(&mut actor, T0 + 2, 50);
     assert!(
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
@@ -142,7 +142,7 @@ fn a_replica_whose_page_is_not_the_counter_gives_no_evidence() {
 #[test]
 fn a_takeover_record_short_of_the_replica_still_stops() {
     let mut rig = redeployed();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     actor.remember_takeover(TakeoverRecord::through(tx(4)));
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
@@ -205,7 +205,7 @@ fn boot(rig: &mut Rig, actor: &mut Actor) -> Tick {
 #[test]
 fn an_older_copy_with_the_working_folder_kept_stops() {
     let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let (reads, lists) = (rig.remote.reads.lock().unwrap().len(), rig.remote.lists());
     let tick = boot(&mut rig, &mut actor);
     assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
@@ -235,7 +235,7 @@ fn an_older_copy_kept_stops_when_only_the_replica_holds_the_counter() {
         .collect();
     assert!(!pruned.is_empty());
     block_on(rig.staging.inner.delete(&pruned)).unwrap();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let (reads, lists) = (rig.remote.reads.lock().unwrap().len(), rig.remote.lists());
     let tick = boot(&mut rig, &mut actor);
     assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
@@ -256,7 +256,7 @@ fn a_kept_start_over_a_new_wal_generation_checks_the_counter_too() {
         let mut rig = kept_until_down(counter_page(PS, local), vec![0x44; PS.bytes()]);
         rig.wal.force_restart();
         rig.wal.append_tx(&[(pg(6), vec![0x66; PS.bytes()])], nz(6));
-        let mut actor = Actor::new(go_like());
+        let mut actor = Actor::new(cfg());
         let tick = boot(&mut rig, &mut actor);
         if stops {
             assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
@@ -281,7 +281,7 @@ fn a_kept_start_over_a_new_wal_generation_checks_the_counter_too() {
 fn the_applications_last_close_with_the_working_folder_kept_carries_on() {
     for local in [TIP_SEQ, TIP_SEQ + 1] {
         let mut rig = kept_with(counter_page(PS, local), vec![0x44; PS.bytes()]);
-        let mut actor = Actor::new(go_like());
+        let mut actor = Actor::new(cfg());
         let tick = boot(&mut rig, &mut actor);
         assert_eq!(
             tick,
@@ -301,7 +301,7 @@ fn the_applications_last_close_with_the_working_folder_kept_carries_on() {
 #[test]
 fn trust_local_answers_the_stop_for_an_older_copy_kept() {
     let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     actor.remember_takeover(TakeoverRecord::through(tx(6)));
     let tick = boot(&mut rig, &mut actor);
     assert!(
@@ -324,7 +324,7 @@ fn trust_local_answers_the_stop_for_an_older_copy_kept() {
 fn a_kept_start_with_no_local_counter_carries_on_and_says_so() {
     let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
     rig.db.write_page(pg(1), &vec![1; PS.bytes()]);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let tick = boot(&mut rig, &mut actor);
     assert!(!matches!(tick, Tick::Stopped(_)), "{tick:?}");
     assert_eq!(rig.uncompared, [tx(6)]);
@@ -336,7 +336,7 @@ fn a_kept_start_with_no_local_counter_carries_on_and_says_so() {
 #[test]
 fn an_older_copy_one_bump_behind_with_the_working_folder_kept_stops() {
     let mut rig = kept_with(counter_page(PS, TIP_SEQ - 1), vec![3; PS.bytes()]);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     assert_eq!(
         boot(&mut rig, &mut actor),
         Tick::Stopped(StopCause::OtherWriter)
@@ -352,7 +352,7 @@ fn a_lying_disk_that_loses_the_bump_frame_is_a_rewind_not_an_older_copy() {
     let mut rig = kept_until_down(counter_page(PS, TIP_SEQ - 1), vec![3; PS.bytes()]);
     let frames = rig.wal.committed().unwrap().end().offset().frame_index();
     rig.wal.lose_frames_from(frames - 2);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let tick = boot(&mut rig, &mut actor);
     assert!(
         matches!(

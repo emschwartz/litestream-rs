@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 24fc0c13d..9ad47fe49 100644
+index 27f9d2f9e..93cd76ec9 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -3678,7 +3678,7 @@ async fn boot_listing<L: Role, R: Role>(
+@@ -188,7 +188,7 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
      denied: &mut bool,
-     takeover: Takeover,
+     takeover: Option<TakeoverRecord>,
  ) -> Result<Listed, BootStep> {
 -    remove_scratch(staging, remote, denied).await?;
 +
