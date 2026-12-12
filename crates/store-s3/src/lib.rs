@@ -1,11 +1,11 @@
 //! ObjectStore on an S3-compatible bucket.
 //!
-//! Two halves. The sans-IO half is configuration, credentials that cannot print, the
-//! credential chain that finds them (explicit values, the environment, the AWS shared files;
-//! see the `chain` module for what it does not cover), signed requests as data, response
+//! Two halves. The sans-IO half is configuration, credentials that cannot print, signed
+//! requests as data, response
 //! parsers and the error classification: pure and testable without a network. The I/O half is
 //! the [`S3Store`] itself (the `store`, `list`, `upload` and `multipart` modules) over a
-//! [`Transport`], and the HTTP client, [`ReqwestTransport`].
+//! [`Transport`], the HTTP client, [`ReqwestTransport`], and the [`CredentialChain`] that
+//! finds credentials the caller does not hand over, through aws-config's providers.
 //!
 //! The store's futures run on Tokio: the client is reqwest, a part of an upload is a task on
 //! the runtime that polls the store, and its bounds are that runtime's timers. An application
@@ -44,8 +44,8 @@ mod upload;
 
 pub use ca::CaFile;
 pub use chain::{
-    CredentialChain, CredentialError, EnvGap, FileOutcome, MetadataLook, Resolved, Source,
-    SourceError, Tried,
+    CredentialChain, CredentialError, FETCH_DEADLINE, MAX_SHARED_FILE_BYTES, Metadata, Resolved,
+    Source,
 };
 pub use classify::{
     S3Code, classify, classify_delete_failures, classify_transport, error_in_ok_body,

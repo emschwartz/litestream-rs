@@ -217,8 +217,7 @@ fn config_for(url: &Url, ca_file: Option<crate::CaFile>) -> crate::S3Config {
 }
 
 /// Go's `ca-file`: the client built for a configuration with a CA file trusts its CA; the
-/// client built for one without it, and the credential sources' client, which never reads one
-/// (`ReqwestTransport::for_credentials`), refuse it.
+/// client built for one without it refuses it.
 #[test]
 fn the_clients_built_for_a_configuration_trust_its_ca_file() {
     let pki = Pki::new();
@@ -232,12 +231,6 @@ fn the_clients_built_for_a_configuration_trust_its_ca_file() {
         get(&client(&without), &url),
         Err(TransportError::Tls),
         "without it"
-    );
-    let credentials = crate::ReqwestTransport::for_credentials(DEADLINE).expect("transport");
-    assert_eq!(
-        get(&credentials, &url),
-        Err(TransportError::Tls),
-        "credentials"
     );
 }
 

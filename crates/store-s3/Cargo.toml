@@ -16,6 +16,13 @@ native-tls = ["dep:native-tls", "reqwest/native-tls"]
 [dependencies]
 lsr-core.workspace = true
 lsr-ltx.workspace = true
+aws-config.workspace = true
+aws-credential-types.workspace = true
+aws-runtime.workspace = true
+aws-sdk-sso.workspace = true
+aws-sdk-sts.workspace = true
+aws-smithy-runtime-api.workspace = true
+aws-types.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
@@ -56,6 +63,7 @@ lsr-core = { workspace = true, features = ["testing"] }
 lsr-store-s3 = { workspace = true, features = ["testing"] }
 proptest = { workspace = true, features = ["default"] }
 tempfile.workspace = true
+aws-smithy-types.workspace = true
 lsr-wal.workspace = true
 lsr-store-fs.workspace = true
 

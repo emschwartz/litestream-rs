@@ -75,7 +75,8 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
-    /// An unsigned request, for the credential sources (STS, container, instance metadata).
+    /// An unsigned request: one a test server read, or one a transport test sends.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn new(
         method: Method,
         url: Url,

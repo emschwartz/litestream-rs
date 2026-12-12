@@ -181,18 +181,19 @@ impl S3Store<ReqwestTransport> {
     /// [`ConfigError`] when the endpoint cannot address the bucket.
     pub fn deferred(config: S3Config, chain: crate::CredentialChain) -> Result<Self, ConfigError> {
         let transport = ReqwestTransport::for_config(&config)?;
-        Self::deferred_over(config, chain, transport, SystemClock)
+        let source: Arc<dyn CredentialSource> = Arc::new(crate::chain::Deferred(chain));
+        Self::deferred_over(config, source, transport, SystemClock)
     }
 }
 
 impl<T: Transport> S3Store<T> {
-    /// [`S3Store::deferred`] over any transport and clock.
+    /// [`S3Store::deferred`] over any source, transport and clock.
     ///
     /// # Errors
     /// [`ConfigError`] when the endpoint cannot address the bucket.
     pub fn deferred_over(
         config: S3Config,
-        chain: crate::CredentialChain,
+        source: Arc<dyn CredentialSource>,
         transport: T,
         clock: impl Clock + 'static,
     ) -> Result<Self, ConfigError> {
@@ -201,13 +202,7 @@ impl<T: Transport> S3Store<T> {
             S3Credentials::new(String::new(), crate::SecretString::new(String::new())),
             Timestamp::from_unix_millis(0),
         );
-        Self::refreshing(
-            config,
-            placeholder,
-            Some(Arc::new(crate::chain::Deferred(chain))),
-            transport,
-            clock,
-        )
+        Self::refreshing(config, placeholder, Some(source), transport, clock)
     }
 
     /// A store over `transport` (for example a [`ReqwestTransport`] over the application's own

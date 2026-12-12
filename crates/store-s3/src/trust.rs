@@ -18,7 +18,8 @@
 //! - **macOS and Windows.** The client asks the operating system's verifier with the file's
 //!   certificates as extra roots, as Go does there (`docs/decisions/D545.md`).
 //!
-//! The credential sources' client (`chain.rs`) never reads a CA file, as Go's does not.
+//! aws-config's client, which the credential sources use (`chain.rs`), trusts the system's
+//! roots and never reads a CA file, as Go's does not.
 //!
 //! The roots are loaded each time a client is built, which is once per store.
 //! An application that passes its own `reqwest::Client` keeps whatever that
