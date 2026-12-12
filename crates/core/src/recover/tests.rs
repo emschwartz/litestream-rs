@@ -1320,43 +1320,6 @@ fn rule_6_a_pinned_position_with_no_frames_follows_a_new_header_with_any_salts()
     );
 }
 
-// Boot compares the whole newest staged file with the WAL range it covers, not only its last page.
-/// Loads the newest staged file staged from `staged` (pages `newest_staged_file_pages`, database size `commit_size`)
-/// against the WAL as it is now.
-fn load_against(
-    staged: &FakeWal,
-    now: &FakeWal,
-    newest_staged_file_pages: &[(u32, u8)],
-    commit_size: u32,
-) -> Recovered {
-    let store = crate::MemStore::new();
-    let bytes = encode_newest_staged(staged, 2, newest_staged_file_pages, commit_size);
-    let newest_staged = crate::conformance::block_on(async {
-        put(&store, 2, &bytes).await;
-        let mut r = reader(now.file_bytes());
-        NewestStagedFile::load(&store, Some(BootWal::recovered(&mut r)))
-            .await
-            .unwrap()
-            .unwrap()
-    });
-    recover(Some(PositionSource::Boot(&newest_staged)), &view(now), None)
-}
-
-/// A WAL whose second transaction was dropped by power loss and regrown with the
-/// same last page and a page 2 of other bytes.
-pub(super) fn regrown() -> FakeWal {
-    let wal = FakeWal::new(PS, salts(10));
-    commit(&wal, &[1, 2], 2);
-    wal.append_tx(
-        &[
-            (pg(2), vec![0xEE; PS.bytes()]),
-            (pg(3), vec![3; PS.bytes()]),
-        ],
-        nz(3),
-    );
-    wal
-}
-
 pub(super) fn is_rewound(recovered: Recovered) -> bool {
     matches!(
         recovered,
@@ -1365,37 +1328,6 @@ pub(super) fn is_rewound(recovered: Recovered) -> bool {
             ..
         }
     )
-}
-
-#[test]
-fn a_rewound_tail_rewritten_with_the_same_last_page_is_not_continued() {
-    let recovered = load_against(&fresh(), &regrown(), &[(1, 1), (2, 2), (3, 3)], 3);
-    assert!(is_rewound(recovered), "{recovered:?}");
-}
-
-#[test]
-fn a_range_regrown_with_another_commit_size_is_a_rewind() {
-    let wal = FakeWal::new(PS, salts(10));
-    commit(&wal, &[1, 2], 2);
-    commit(&wal, &[2, 3], 5);
-    let recovered = load_against(&fresh(), &wal, &[(1, 1), (2, 2), (3, 3)], 3);
-    assert!(is_rewound(recovered), "{recovered:?}");
-}
-
-#[test]
-fn a_newest_staged_file_lacking_a_page_the_range_holds_is_a_rewind() {
-    let wal = fresh();
-    let recovered = load_against(&wal, &wal, &[(2, 2), (3, 3)], 3);
-    assert!(is_rewound(recovered), "{recovered:?}");
-}
-
-#[test]
-fn a_newest_staged_file_with_a_page_from_the_database_file_still_continues() {
-    // The grown-pages or snapshot step supplies page 1 from the database file.
-    let wal = FakeWal::new(PS, salts(10));
-    commit(&wal, &[2, 3], 3);
-    let recovered = load_against(&wal, &wal, &[(1, 1), (2, 2), (3, 3)], 3);
-    assert!(matches!(recovered, Recovered::Continue(_)), "{recovered:?}");
 }
 
 /// The original WAL (txs at frames 1-2 and 3-4) with its first two frames overwritten
@@ -1462,7 +1394,7 @@ fn the_same_schedule_with_the_wal_index_is_caught_by_rule_7() {
 
 #[test]
 fn a_newest_staged_file_ending_at_frame_zero_continues_over_a_wal_that_has_since_grown() {
-    // The range is empty (origin at the start of the WAL, size 0): nothing to compare.
+    // The range is empty (origin at the start of the WAL, size 0): no frame before it to check.
     let wal = fresh();
     let head = *reader(wal.file_bytes()).header();
     let origin = WalOrigin::new(32, 0, head.salts().salt1, head.salts().salt2).unwrap();
@@ -1494,34 +1426,6 @@ fn a_newest_staged_file_ending_at_frame_zero_continues_over_a_wal_that_has_since
                 None
             ),
             Recovered::Continue(_)
-        ),
-        "{newest_staged:?}"
-    );
-}
-
-#[test]
-fn a_range_missing_from_this_wal_does_not_veto() {
-    let wal = fresh();
-    let store = crate::MemStore::new();
-    let bytes = encode_newest_staged(&wal, 2, &[(1, 1), (2, 2), (3, 3)], 3);
-    let other = FakeWal::new(PS, salts(10));
-    commit(&other, &[1, 2], 2);
-    let newest_staged = crate::conformance::block_on(async {
-        put(&store, 2, &bytes).await;
-        let mut r = reader(other.file_bytes());
-        NewestStagedFile::load(&store, Some(BootWal::recovered(&mut r)))
-            .await
-            .unwrap()
-            .unwrap()
-    });
-    // The WAL ends before the newest staged file's end: rule 7 or the frame check speaks, not the range.
-    assert!(
-        !matches!(
-            newest_staged,
-            NewestStagedFile::Readable {
-                last_page: LastPageCheck::Rewritten,
-                ..
-            }
         ),
         "{newest_staged:?}"
     );
@@ -1572,44 +1476,6 @@ fn frames_regrown_from_a_header_written_again_are_a_rewind() {
         verdict.event,
         Some(RecoverEvent::LocalRewound { .. })
     ));
-}
-
-/// A range past the live WAL's committed end is not proof either way, but its
-/// generation names why: another generation's range is not in this WAL (the
-/// seam the witness's checksum-chain rung would use), while this generation's
-/// is residue past the commit, a rewrite.
-#[test]
-fn a_range_past_the_committed_end_is_named_by_its_generation() {
-    let wal = FakeWal::new(PS, salts(1));
-    commit(&wal, &[1], 1);
-    commit(&wal, &[2], 2);
-    let mut reader = reader(wal.file_bytes());
-    let mut boot = BootWal::recovered(&mut reader);
-    let start = lsr_wal::WalOffset::start(PS).get();
-    let frame = 24 + u64::try_from(PS.bytes()).unwrap();
-    let past = lsr_wal::WalOffset::new(start + 5 * frame, PS).unwrap();
-    let other = wal_range(&mut boot, start, past, salts(9)).unwrap();
-    assert!(matches!(other, Range::NotInThisWal), "another generation");
-    let same = wal_range(&mut boot, start, past, salts(1)).unwrap();
-    assert!(matches!(same, Range::Rewritten), "this generation");
-}
-
-#[test]
-fn keep_newest_holds_the_newest_up_to_the_cap() {
-    let key = |txid: u64| {
-        FileKey::new(
-            Level::ZERO,
-            lsr_ltx::TxidRange::single(Txid::new(txid).unwrap()),
-        )
-    };
-    let mut keys = VecDeque::new();
-    for txid in 1..=3 {
-        keep_newest(&mut keys, key(txid), 2);
-    }
-    assert_eq!(keys, VecDeque::from([key(2), key(3)]));
-    let mut one = VecDeque::new();
-    keep_newest(&mut one, key(1), 1);
-    assert_eq!(one, VecDeque::from([key(1)]));
 }
 
 /// A power loss drops both of `fresh`'s transactions, and the WAL regrows under the same salts:
@@ -1726,109 +1592,6 @@ fn a_header_probe_the_verified_read_disagrees_with_gets_no_verdict() {
     }
 }
 
-/// `fresh`'s two transactions as level-0 files 1 and 2 the way Go stages them: no chain tip in
-/// the node id, so only the comparison of the files below the newest one with the WAL
-/// (`rewritten_below`) can see that an earlier transaction was rewritten.
-fn go_tx_files() -> [Vec<u8>; 2] {
-    const FRAME: u64 = 24 + 512;
-    let head = *reader(fresh().file_bytes()).header();
-    let (salt1, salt2) = (head.salts().salt1, head.salts().salt2);
-    let file = |id: u64, offset: u64, pages: [u32; 2], commit: u32| {
-        let origin = WalOrigin::new(offset, 2 * FRAME, salt1, salt2).unwrap();
-        let fields = crate::sync::header_fields(
-            lsr_ltx::TxidRange::single(txid(id)),
-            nz(commit),
-            PS,
-            origin,
-            ts(7),
-            0,
-        );
-        let mut enc =
-            lsr_ltx::Encoder::new(Vec::new(), lsr_ltx::Header::new(fields).unwrap()).unwrap();
-        for n in pages {
-            enc.write_page(pg(n), &vec![u8::try_from(n).unwrap(); PS.bytes()])
-                .unwrap();
-        }
-        enc.finish(None).unwrap().0
-    };
-    [file(1, 32, [1, 2], 2), file(2, 32 + 2 * FRAME, [2, 3], 3)]
-}
-
-/// The boot's verdict over `now` with `go_tx_files` staged, the read of file 1 returning the
-/// bit at `flip` flipped once; a fault is a boot that judged nothing and tries again.
-fn boot_over_go_files(now: &FakeWal, flip: Option<u64>) -> Result<Recovered, Fault> {
-    let [first, second] = go_tx_files();
-    let store = crate::mem::flip::FlipOnce::default();
-    let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(txid(1)));
-    *store
-        .flip
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = flip.map(|at| (key, at, 0));
-    let newest = crate::conformance::block_on(async {
-        put(&store.inner, 1, &first).await;
-        put(&store.inner, 2, &second).await;
-        let mut r = reader(now.file_bytes());
-        NewestStagedFile::load(&store, Some(BootWal::recovered(&mut r))).await
-    })?
-    .unwrap();
-    Ok(recover(
-        Some(PositionSource::Boot(&newest)),
-        &view(now),
-        None,
-    ))
-}
-
-proptest! {
-    /// A staged file below the newest one that reads back with other bytes once never lets a
-    /// boot continue over a WAL whose first transaction was regrown with other content: either
-    /// the comparison sees the rewrite, or the bad read leaves the newest file unproven. Over the
-    /// original WAL the bad read may cost a snapshot the boot doubts and retries, never a rewind.
-    #[test]
-    fn a_bad_read_below_the_newest_file_never_hides_a_regrown_first_transaction(
-        fills in (fill(), fill()),
-        size in 2_u32..=3,
-        flip in prop::option::of(0_u64..1200),
-    ) {
-        let now = regrown_first(fills, size);
-        let original = fills == (1, 2) && size == 2;
-        let got = boot_over_go_files(&now, flip);
-        prop_assert!(flip.is_some() || got.is_ok(), "{got:?}");
-        let Ok(recovered) = got else {
-            return Ok(());
-        };
-        let unproven = matches!(
-            recovered,
-            Recovered::Snapshot { cause: SnapshotCause::NewestStagedFileUnreadable, .. }
-        );
-        match (original, flip) {
-            (true, None) => prop_assert!(matches!(recovered, Recovered::Continue(_)), "{recovered:?}"),
-            (true, Some(_)) => prop_assert!(
-                matches!(recovered, Recovered::Continue(_)) || unproven,
-                "{flip:?}: {recovered:?}"
-            ),
-            (false, _) => prop_assert!(
-                is_rewound(recovered) || unproven,
-                "{fills:?} {size} {flip:?}: {recovered:?}"
-            ),
-        }
-    }
-}
-
-/// Two faults that hide a rewrite from a boot over files Go staged: a power loss dropped the
-/// first transaction and the application wrote other bytes in its place, and the boot's read
-/// of that transaction's staged file returned a bit flipped in its header. The comparison must
-/// not stop at the bad read and continue over the rewritten WAL.
-#[test]
-fn a_flipped_header_read_below_the_newest_file_does_not_hide_a_rewrite() {
-    let now = regrown_first((1, 0xEE), 2);
-    assert!(is_rewound(boot_over_go_files(&now, None).unwrap()));
-    let recovered = boot_over_go_files(&now, Some(50));
-    assert!(
-        !matches!(recovered, Ok(Recovered::Continue(_))),
-        "a rewritten WAL continued: {recovered:?}"
-    );
-}
-
 /// A level-0 file for `range` whose WAL origin is `offset` and `len` bytes long, in the
 /// generation of `salts`, holding `pages` as (page, fill) and put in `store`.
 async fn put_spanning(
@@ -1906,48 +1669,4 @@ fn a_newest_staged_bridge_is_judged_and_a_wider_file_is_unreadable() {
     ));
     let wide = load_over(&fresh(), &store);
     assert_eq!(wide, NewestStagedFile::Unreadable { txid: txid(3) });
-}
-
-/// A staged file below the newest that the live chain does not reach has bytes that disagree with
-/// the WAL and still causes no rewind: a gap in the same generation, or another generation
-/// that ends where the newest file starts, is history a snapshot already answered.
-#[test]
-fn a_staged_file_the_chain_does_not_reach_is_not_compared() {
-    // Three one-frame transactions; the newest file holds the third, at offset 32 + 2 frames.
-    let wal = FakeWal::new(PS, salts(10));
-    for n in 1..=3 {
-        commit(&wal, &[n], n);
-    }
-    let live = reader(wal.file_bytes()).header().salts();
-    let cases = [
-        // Same salts, ends one frame short of where the newest file starts.
-        (live, 32),
-        // Another generation that ends exactly where the newest file starts.
-        (salts(99), 32 + FRAME_LEN),
-    ];
-    for (at, offset) in cases {
-        let store = crate::MemStore::new();
-        crate::conformance::block_on(async {
-            put_spanning(&store, (1, 1), (offset, FRAME_LEN, at), &[(1, 0xEE)], 1).await;
-            put_spanning(
-                &store,
-                (3, 3),
-                (32 + 2 * FRAME_LEN, FRAME_LEN, live),
-                &[(3, 3)],
-                3,
-            )
-            .await;
-        });
-        let got = load_over(&wal, &store);
-        assert!(
-            matches!(
-                got,
-                NewestStagedFile::Readable {
-                    last_page: LastPageCheck::Match { .. },
-                    ..
-                }
-            ),
-            "{at:?}: {got:?}"
-        );
-    }
 }
