@@ -20,7 +20,6 @@ use crate::store::WriteMode;
 use crate::store::{Flight, Listing, PageLimit, ReadLen, Rest, StoreError, StoreOp, Upload};
 
 mod after_delete;
-mod ahead;
 mod older_copy;
 mod steady;
 
@@ -152,10 +151,6 @@ struct Counting {
     /// A WAL whose read-lock hold the next upload begun moves, as a checkpoint
     /// by another connection would mid-step.
     moves_epoch: Arc<std::sync::Mutex<Option<FakeWal>>>,
-    /// A WAL whose epoch the next read that finds a key above level 0 moves:
-    /// a checkpoint by another connection that lands while a restore reads the
-    /// replica's compacted files (a boot's probes above level 0 find nothing).
-    moves_epoch_on_read: Arc<std::sync::Mutex<Option<FakeWal>>>,
     /// A WAL the application commits a transaction to (page 1 filled with the byte)
     /// as the next upload begins: a commit that lands after a sync step read
     /// the committed end.
@@ -409,7 +404,6 @@ impl ObjectStore for Counting {
         len: ReadLen,
     ) -> impl Future<Output = Result<Vec<u8>, StoreError>> + Send {
         let cut = self.request(Request::Get, key.level());
-        let moves = (key.level() != Level::ZERO).then(|| self.moves_epoch_on_read.clone());
         if offset == 0 {
             self.reads.lock().unwrap().push(*key);
         }
@@ -439,9 +433,6 @@ impl ObjectStore for Counting {
             let got = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             tally.fetch_add(got, Ordering::SeqCst);
             log.lock().unwrap().push((logged, offset, got));
-            if let Some(wal) = moves.and_then(|armed| armed.lock().unwrap().take()) {
-                wal.set_epoch(wal.epoch().next());
-            }
             if let Some(other) = other {
                 bytes = other;
             }
@@ -588,10 +579,6 @@ struct Rig {
     /// The takeover record a driver would keep in the meta directory: what an
     /// actor asked for ([`Actor::takeover_wanted`]), handed back at once.
     takeover: Option<crate::TakeoverRecord>,
-    /// Boots that said they compare the database with the replica before deciding
-    /// ([`Event::CheckingIdentity`], told through [`Env::notice`]), each with the replica
-    /// transaction it named.
-    announced: Vec<Txid>,
     /// Whole-database copies that said they may not fit ([`Event::StagingShort`], told through
     /// [`Env::notice`]): the bytes the copy can take and the bytes free.
     short: Vec<(u64, u64)>,
@@ -599,7 +586,7 @@ struct Rig {
     /// ([`Event::Replaced`], told through [`Env::notice`]): the key, the length put and the
     /// length listed.
     replaced: Vec<(FileKey, u64, u64)>,
-    /// Boots that kept their working folder and could not compare the replicator's counter
+    /// Boots that could not compare the replicator's counter
     /// ([`Event::CounterUncompared`], told through [`Env::notice`]): the tip each named.
     uncompared: Vec<Txid>,
 }
@@ -627,7 +614,6 @@ impl Rig {
             staging: Counting::default(),
             remote: Counting::default(),
             takeover: None,
-            announced: Vec::new(),
             short: Vec::new(),
             replaced: Vec::new(),
             uncompared: Vec::new(),
@@ -641,7 +627,6 @@ impl Rig {
     }
 
     fn tick(&mut self, actor: &mut Actor, now: i64) -> Tick {
-        let announced = &mut self.announced;
         let short = &mut self.short;
         let replaced = &mut self.replaced;
         let uncompared = &mut self.uncompared;
@@ -653,9 +638,6 @@ impl Rig {
             remote: &self.remote,
             clock: &FakeClock::new(ts(now)),
             notice: &mut |event| {
-                if let Event::CheckingIdentity { tip } = event {
-                    announced.push(*tip);
-                }
                 if let Event::StagingShort { needed, free } = event {
                     short.push((*needed, *free));
                 }

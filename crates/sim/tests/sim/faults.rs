@@ -264,11 +264,6 @@ fn older_copy_on_a_new_host() {
 }
 
 #[test]
-fn older_copy_with_the_working_folder_kept() {
-    run(scenario::older_copy_with_the_working_folder_kept);
-}
-
-#[test]
 fn older_copy_taken_after_the_last_counter_bump() {
     run(scenario::older_copy_taken_after_the_last_counter_bump);
 }
@@ -421,16 +416,6 @@ fn writes_held_while_the_boot_is_pending() {
 #[test]
 fn writes_allowed_before_the_boot_snapshot() {
     run(scenario::writes_allowed_before_the_boot_snapshot);
-}
-
-#[test]
-fn writes_held_while_the_boot_checks_identity() {
-    run(scenario::writes_held_while_the_boot_checks_identity);
-}
-
-#[test]
-fn an_identity_check_runs_in_the_tick_that_lists() {
-    run(scenario::an_identity_check_runs_in_the_tick_that_lists);
 }
 
 #[test]

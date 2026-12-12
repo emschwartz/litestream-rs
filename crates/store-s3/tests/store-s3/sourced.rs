@@ -282,16 +282,21 @@ struct Streamed {
 }
 
 impl Transport for Streams {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         self.fake.send(request)
     }
 
-    fn send_streamed(&self, streamed: StreamedRequest<'_>) -> Result<HttpResponse, TransportError> {
-        let (len, own_body) = (streamed.len(), !streamed.request().body().is_empty());
-        let empty = streamed.is_empty();
-        let whole = streamed.into_buffered()?;
-        self.note(&whole, len, own_body, empty);
-        self.fake.send(whole)
+    fn send_streamed<'a>(
+        &'a self,
+        streamed: StreamedRequest<'a>,
+    ) -> BoxFuture<'a, Result<HttpResponse, TransportError>> {
+        Box::pin(async move {
+            let (len, own_body) = (streamed.len(), !streamed.request().body().is_empty());
+            let empty = streamed.is_empty();
+            let whole = streamed.into_buffered().await?;
+            self.note(&whole, len, own_body, empty);
+            self.fake.send(whole).await
+        })
     }
 }
 

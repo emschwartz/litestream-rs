@@ -434,6 +434,9 @@ impl Replicator {
                 shared.update(|state| state.health.writes = Writes::Blocked(why));
             }
         }
+        // Built here, so a runtime that cannot start fails the start as a thread would.
+        let tokio =
+            crate::exec::runtime().map_err(|err| StartError::Thread { kind: err.kind() })?;
         let worker = Worker::new(
             Arc::clone(shared),
             sqlite,
@@ -443,6 +446,7 @@ impl Replicator {
             store,
             config,
             runtime,
+            tokio,
             events,
             meta_lock,
             takeover,

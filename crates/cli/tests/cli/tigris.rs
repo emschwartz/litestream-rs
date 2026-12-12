@@ -48,7 +48,7 @@ use lsr_compat::{
     GoRestore, GoVersion, PageDigest, Replicator, Step, Target, Workload, go_binary, hash_pages,
     integrity_check, real_now_ms, restore_with_go, rfc3339_millis, wait_until,
 };
-use lsr_core::conformance::block_on;
+use lsr_core::BoxFuture;
 use lsr_core::needs::{Resource, must};
 use lsr_core::{
     Depth, FileInfo, Inventory, Level, ObjectStore, PageLimit, PlanOutcome, ReadLen, RestoreError,
@@ -57,10 +57,19 @@ use lsr_core::{
 use lsr_ltx::{HEADER_LEN, Header};
 use lsr_replica::local::FileSink;
 use lsr_store_s3::{
-    HttpRequest, HttpResponse, Method, OpenUpload, RequestBuilder, S3Config, S3Credentials,
-    S3Store, SecretString, SystemClock, Transport, TransportError, UreqTransport, abandon_upload,
+    HttpRequest, HttpResponse, Method, OpenUpload, RequestBuilder, ReqwestTransport, S3Config,
+    S3Credentials, S3Store, SecretString, SystemClock, Transport, TransportError, abandon_upload,
     abort_upload, open_uploads,
 };
+
+/// Runs `future` over a runtime of its own, as `lsr` runs its commands: the real client needs
+/// one.
+fn block_on<F: std::future::Future + Send>(future: F) -> F::Output
+where
+    F::Output: Send,
+{
+    lsr_replica::block_on(future).expect("a runtime")
+}
 
 /// The replica must reach this many files before the targets are restored.
 const MIN_FILES: usize = 300;
@@ -168,12 +177,12 @@ impl Counts {
 }
 
 struct Counting {
-    inner: UreqTransport,
+    inner: ReqwestTransport,
     counts: Arc<Counts>,
 }
 
 impl Transport for Counting {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         let listing = request
             .url()
             .query()
@@ -188,13 +197,13 @@ impl Transport for Counting {
         self.inner.send(request)
     }
 
-    /// Batches run concurrently against the real server, each request counted.
-    fn send_many(
-        &self,
-        requests: Vec<HttpRequest>,
-        limit: std::num::NonZeroUsize,
-    ) -> Vec<Result<HttpResponse, TransportError>> {
-        lsr_store_s3::send_on_threads(self, requests, limit)
+    fn pause(&self, wait: std::time::Duration) -> BoxFuture<'_, ()> {
+        self.inner.pause(wait)
+    }
+
+    /// Parts run on the client's runtime, as the shipped store runs them.
+    fn spawn(&self, task: lsr_store_s3::Task) {
+        self.inner.spawn(task);
     }
 }
 
@@ -223,7 +232,7 @@ impl Bucket {
         let config = self.config();
         let counts = Arc::new(Counts::default());
         let transport = Counting {
-            inner: UreqTransport::new(config.deadline()).expect("a TLS provider"),
+            inner: ReqwestTransport::new(config.deadline()).expect("a TLS provider"),
             counts: Arc::clone(&counts),
         };
         let credentials =
@@ -784,7 +793,7 @@ fn delete_all(b: &Bucket) -> (usize, usize) {
 /// the store's own raw builder and upload listing (lsr-store-s3's `testing` feature).
 struct Raw {
     builder: RequestBuilder,
-    transport: UreqTransport,
+    transport: ReqwestTransport,
 }
 
 impl Raw {
@@ -793,30 +802,40 @@ impl Raw {
         let credentials = S3Credentials::new(b.access.clone(), SecretString::new(b.secret.clone()));
         Self {
             builder: RequestBuilder::new(&config, &credentials).expect("builder"),
-            transport: UreqTransport::new(config.deadline()).expect("a TLS provider"),
+            transport: ReqwestTransport::new(config.deadline()).expect("a TLS provider"),
         }
     }
 
     /// Every multipart upload open under `prefix`.
     fn uploads(&self, prefix: &str) -> Vec<OpenUpload> {
-        open_uploads(&self.transport, &self.builder, &SystemClock, prefix)
-            .unwrap_or_else(|e| panic!("listing the uploads under {prefix}: {e}"))
+        block_on(open_uploads(
+            &self.transport,
+            &self.builder,
+            &SystemClock,
+            prefix,
+        ))
+        .unwrap_or_else(|e| panic!("listing the uploads under {prefix}: {e}"))
     }
 
     fn abort(&self, upload: &OpenUpload) {
-        abort_upload(&self.transport, &self.builder, &SystemClock, upload)
-            .unwrap_or_else(|e| panic!("aborting an upload of {}: {e}", upload.key));
+        block_on(abort_upload(
+            &self.transport,
+            &self.builder,
+            &SystemClock,
+            upload,
+        ))
+        .unwrap_or_else(|e| panic!("aborting an upload of {}: {e}", upload.key));
     }
 
     /// Starts an upload of `key`, sends its first part and leaves it open.
     fn abandon(&self, key: &str) {
-        abandon_upload(
+        block_on(abandon_upload(
             &self.transport,
             &self.builder,
             &SystemClock,
             key,
             vec![7; 1024],
-        )
+        ))
         .unwrap_or_else(|e| panic!("leaving an upload of {key} open: {e}"));
     }
 }

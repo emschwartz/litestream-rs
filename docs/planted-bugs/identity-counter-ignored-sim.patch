@@ -1,16 +1,11 @@
-diff --git a/crates/core/src/identity.rs b/crates/core/src/identity.rs
-index 3da6b86ad..594372b04 100644
 --- a/crates/core/src/identity.rs
 +++ b/crates/core/src/identity.rs
-@@ -316,7 +316,10 @@ pub(crate) fn local_against_replica<W: WalSource, P: PageSource>(
-     // replica's. A counter either side cannot read says nothing.
-     let theirs = image.kept.as_deref().and_then(counter::value);
-     let older = match (image.counter, theirs) {
--        (Some((_, mine)), Some(theirs)) => mine < theirs,
-+        (Some((_, mine)), Some(theirs)) => {
-+            let _ = (mine, theirs);
-+            false
-+        }
-         (Some(_) | None, Some(_) | None) => false,
-     };
-     Ok(if older {
+@@ -111,7 +111,7 @@
+     Ok(match (mine, theirs.as_deref().and_then(counter::value)) {
+         (Mine::NoTable, _) => ByCounter::Missing,
+         (Mine::Unread, _) | (Mine::Found(..), None) => ByCounter::Unknown,
+-        (Mine::Found(_, mine), Some(theirs)) if mine < theirs => ByCounter::Older,
++        (Mine::Found(_, mine), Some(theirs)) if { let _ = (mine, theirs); false } => ByCounter::Older,
+         (Mine::Found(..), Some(_)) => ByCounter::NotOlder,
+     })
+ }

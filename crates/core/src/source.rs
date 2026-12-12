@@ -185,8 +185,7 @@ pub trait WalSource {
     /// When the database was last written: the later of the database file's and the WAL
     /// file's modified times, the WAL's counted only while it holds a frame (SQLite creates an
     /// empty WAL when a connection opens it, which writes nothing). `None` when the platform
-    /// gives no modified time. A boot with a brand-new meta directory compares it with the
-    /// replica's newest file (`crate::identity`).
+    /// gives no modified time. The replicator reports its progress against it.
     ///
     /// # Errors
     /// [`SourceError`] when a stat fails.

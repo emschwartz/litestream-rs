@@ -471,19 +471,12 @@ const SSO_KEYS: [&str; 5] = [
 /// The HTTP client the remote sources use by default: a short deadline, since a host
 /// without the instance metadata service should fail fast.
 fn default_http() -> Option<remote::Http> {
-    #[cfg(feature = "ureq")]
-    {
-        let transport: Arc<dyn Transport> =
-            Arc::new(crate::UreqTransport::new(std::time::Duration::from_secs(5)).ok()?);
-        Some(remote::Http {
-            transport,
-            clock: Arc::new(crate::SystemClock),
-        })
-    }
-    #[cfg(not(feature = "ureq"))]
-    {
-        None
-    }
+    let transport: Arc<dyn Transport> =
+        Arc::new(crate::ReqwestTransport::for_credentials(std::time::Duration::from_secs(5)).ok()?);
+    Some(remote::Http {
+        transport,
+        clock: Arc::new(crate::SystemClock),
+    })
 }
 
 fn not_built(what: &'static str) -> CredentialError {

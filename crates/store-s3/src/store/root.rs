@@ -111,15 +111,19 @@ impl Root {
 }
 
 impl<T: Transport> Inner<T> {
-    /// Settles a bare bucket's layout before the first request is built; a no-op after.
-    pub(crate) fn settle(&self, op: StoreOp) -> Result<(), StoreError> {
-        let mut root = self.root.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*root {
-            Root::Settled(_) => return Ok(()),
-            Root::DropsSlash(_) => return Err(DROPS_SLASH),
-            Root::Unsettled(_) => {}
+    /// Settles a bare bucket's layout before the first request is built; a no-op after. One
+    /// request looks at a time; the others wait for its answer.
+    pub(crate) async fn settle(&self, op: StoreOp) -> Result<(), StoreError> {
+        if self.settled()? {
+            return Ok(());
         }
-        match self.find_root(op) {
+        let _looking = self.settling.lock().await;
+        if self.settled()? {
+            return Ok(());
+        }
+        let found = self.find_root(op).await;
+        let mut root = self.root.lock().unwrap_or_else(PoisonError::into_inner);
+        match found {
             Ok(found) => {
                 self.signer.settle(found.clone());
                 *root = Root::Settled(found);
@@ -130,6 +134,15 @@ impl<T: Transport> Inner<T> {
                 Err(DROPS_SLASH)
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// Whether the layout is settled; the refusal that was remembered, if one was.
+    fn settled(&self) -> Result<bool, StoreError> {
+        match &*self.root.lock().unwrap_or_else(PoisonError::into_inner) {
+            Root::Settled(_) => Ok(true),
+            Root::DropsSlash(_) => Err(DROPS_SLASH),
+            Root::Unsettled(_) => Ok(false),
         }
     }
 
@@ -144,10 +157,10 @@ impl<T: Transport> Inner<T> {
 
     /// Three LISTs, where Go before v0.5.19 makes none. They guard against its defect: it never looks,
     /// so it starts a second replica beside one kept under another layout (D383).
-    fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
-        let slash = self.look_under(op, RootLayout::Slash)? == Held::Replica;
-        let clean = self.look_under(op, RootLayout::Clean)? == Held::Replica;
-        let dot = self.look_under(op, RootLayout::Dot)?;
+    async fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
+        let slash = self.look_under(op, RootLayout::Slash).await? == Held::Replica;
+        let clean = self.look_under(op, RootLayout::Clean).await? == Held::Replica;
+        let dot = self.look_under(op, RootLayout::Dot).await?;
         let why = match (slash, clean, dot == Held::Replica) {
             (false, false, false) if dot == Held::NoDotNames => return Err(DROPS_SLASH),
             (true | false, false, false) => return Ok(Prefix::default_root()),
@@ -163,9 +176,11 @@ impl<T: Transport> Inner<T> {
 
     /// Reads the first key in any level folder of `root`. A store that takes no name with a `.`
     /// segment holds none under `./`; the same answer for another layout is an error.
-    fn look_under(&self, op: StoreOp, root: RootLayout) -> Result<Held, StoreError> {
+    async fn look_under(&self, op: StoreOp, root: RootLayout) -> Result<Held, StoreError> {
         let dir = root.dir();
-        let response = self.look(op, &format!("{dir}000"), None, PageLimit::ONE)?;
+        let response = self
+            .look(op, &format!("{dir}000"), None, PageLimit::ONE)
+            .await?;
         if root == RootLayout::Dot && refuses_dot_names(&response) {
             return Ok(Held::NoDotNames);
         }
@@ -173,16 +188,16 @@ impl<T: Transport> Inner<T> {
         match first_key(&response).map_err(|err| err.into_store(op, None))? {
             None => Ok(Held::Nothing),
             Some(key) if is_ltx_key(&key, dir) => Ok(Held::Replica),
-            Some(_stray) => self.scan_levels(op, root),
+            Some(_stray) => self.scan_levels(op, root).await,
         }
     }
 
     /// Go's per-level scan: the first level folder with an LTX file decides. Unlike Go, which
     /// reads a folder to its end, a folder is read for [`LOOK_PAGES`] pages; one fuller than
     /// that is undecided, which is an error and never "empty".
-    fn scan_levels(&self, op: StoreOp, root: RootLayout) -> Result<Held, StoreError> {
+    async fn scan_levels(&self, op: StoreOp, root: RootLayout) -> Result<Held, StoreError> {
         for level in Level::ALL {
-            match self.read_folder(op, root, level)? {
+            match self.read_folder(op, root, level).await? {
                 Folder::Holds => return Ok(Held::Replica),
                 Folder::Empty => {}
                 Folder::Undecided => {
@@ -196,7 +211,7 @@ impl<T: Transport> Inner<T> {
     }
 
     /// Reads one level folder's pages: `Empty` only when its last page said there is no more.
-    fn read_folder(
+    async fn read_folder(
         &self,
         op: StoreOp,
         root: RootLayout,
@@ -205,7 +220,9 @@ impl<T: Transport> Inner<T> {
         let lead = format!("{}{:04x}/", root.dir(), level.get());
         let mut token: Option<String> = None;
         for _ in 0..LOOK_PAGES {
-            let response = self.look(op, &lead, token.as_deref(), PageLimit::MAX)?;
+            let response = self
+                .look(op, &lead, token.as_deref(), PageLimit::MAX)
+                .await?;
             classify(op, None, None, &response)?;
             let page =
                 parse_list_lead(&response, &lead, level).map_err(|err| err.into_store(op, None))?;
@@ -221,7 +238,7 @@ impl<T: Transport> Inner<T> {
     }
 
     /// One LIST, its answer not yet judged, built without `settle`, which is waiting on it.
-    fn look(
+    async fn look(
         &self,
         op: StoreOp,
         lead: &str,
@@ -234,7 +251,7 @@ impl<T: Transport> Inner<T> {
             .builder(op, now)?
             .list_lead(now, lead, (None, token), limit)
             .map_err(|err| request_error(op, err))?;
-        self.send(op, request)
+        self.send(op, request).await
     }
 }
 
