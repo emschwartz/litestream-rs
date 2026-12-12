@@ -7,4 +7,4 @@ tests = [
   "maintain::tests::a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing",
   "upload::tests::slices::a_create_only_send_begun_before_the_refusal_is_sent_again_by_replacing",
 ]
-unaided = 50
+unaided = 280
