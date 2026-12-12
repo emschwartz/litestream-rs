@@ -1,16 +1,12 @@
 //! Every level-0 file the replica takes is bytes an engine staged.
 //!
-//! The engine may upload a staged file only when it staged those bytes
-//! itself, or when a boot read them whole from the staging directory and
-//! checked them (see the module doc of `crates/core/src/witness.rs`). The
-//! judge restates the part ground truth can check: a level-0 put is
-//! byte-equal to a file some engine incarnation staged (the staging
-//! recorder's digest, over its whole history). A staging backup put back with
-//! other bytes, or a staged file replaced by another while the engine runs,
-//! is bytes no engine staged. A file replaced while the engine is down passes
-//! the boot's checks by design (`docs/decisions/D175.md`), and the draws never
-//! make one: a flipped byte that would leave another encoding of the same file
-//! is moved to the next byte (`World::flip_newest_staged`).
+//! The engine uploads the staged files it finds, verified whole on the read that sends them
+//! (`docs/decisions/D602.md`). The judge restates the part ground truth can check: a level-0 put
+//! is byte-equal to a file that went through staging at some point (the staging recorder's
+//! digest, over its whole history, which holds a backup put back and an engine's own stagings).
+//! Bytes that never were in staging are bytes no engine staged. A flipped byte that would leave
+//! another encoding of the same file is moved to the next byte (`World::flip_newest_staged`),
+//! so no draw makes a file that verifies and differs from every staged one.
 
 use lsr_core::{ObjectStore, ReadLen, conformance::block_on};
 

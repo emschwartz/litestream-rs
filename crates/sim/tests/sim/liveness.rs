@@ -276,19 +276,21 @@ fn a_tail_commit_waits_out_a_failed_boot_listings_wait() {
         op: StoreOp::List,
         kind,
     };
+    // The staging listings are counted from the first tick, and each upload step lists staging
+    // once (`docs/decisions/D602.md`), which moved the boot's listings two later.
     let ops = [
         Op::Tick,
-        list_fault(Target::Staging, 1, transient(ErrorKind::StorageFull)),
+        list_fault(Target::Staging, 3, transient(ErrorKind::StorageFull)),
         list_fault(
             Target::Staging,
-            3,
+            5,
             StoreError::Denied {
                 op: StoreOp::List,
                 why: Denied::Permission,
             },
         ),
-        list_fault(Target::Staging, 0, transient(ErrorKind::Other)),
-        list_fault(Target::Staging, 2, transient(ErrorKind::QuotaExceeded)),
+        list_fault(Target::Staging, 2, transient(ErrorKind::Other)),
+        list_fault(Target::Staging, 4, transient(ErrorKind::QuotaExceeded)),
         list_fault(
             Target::Remote,
             0,
