@@ -573,6 +573,11 @@ struct Runner {
     /// staged at least what it confirmed: until then, a boot may find the
     /// replica ahead of staging with no other writer, and refuse.
     staging_disturbed: bool,
+    /// The largest staged file an outside edit removed while this engine ran, in bytes: the
+    /// engine may hold it open part-way through a send, and a drain then sends the rest of a
+    /// file that staging no longer lists. Zero from each boot, which starts with no send, and from
+    /// each finished upload, which ends the one send there is.
+    unstaged_open: u64,
     /// The tip of the running process's boot refusal ([`Actor::refused_through`]) once it was
     /// judged, in the tick that made it. A stopped engine reports the same refusal on every later
     /// tick while the replica moves on under it (its own put, answered as lost, lands over the
@@ -839,6 +844,7 @@ impl Runner {
             taken_through: None,
             handed_through: None,
             staging_disturbed: false,
+            unstaged_open: 0,
             refusal_judged: None,
             damaged_staged: Vec::new(),
             staged_high: None,
@@ -1685,6 +1691,9 @@ impl Runner {
         self.note_wait(event);
         // A boot makes the replica the engine's doing again: an excuse for a late put's older
         // content lapses (docs/decisions/D460.md), as it does at any write the recorder logs.
+        if matches!(event, Event::Booted { .. } | Event::Uploaded(_)) {
+            self.unstaged_open = 0;
+        }
         if matches!(event, Event::Booted { .. }) {
             self.w.history.withdraw_excuse_to();
             self.excused_to_from = None;
@@ -2288,12 +2297,15 @@ impl Runner {
     }
 
     /// The slices of new bytes one drain may send before it sends a bridge ([`slices_to_drain`]).
+    /// The files it may send are those staging lists and the one an outside edit took from
+    /// under a send ([`Self::unstaged_open`]).
     fn drain_slices(&self) -> Result<u64, Violation> {
         let staged = self
             .w
             .staged_files()
             .map_err(|err| bug_fault(format!("the drain could not list staging: {err}")))?;
-        let sizes: Vec<u64> = staged.iter().map(|file| file.size).collect();
+        let open = (self.unstaged_open > 0).then_some(self.unstaged_open);
+        let sizes: Vec<u64> = staged.iter().map(|file| file.size).chain(open).collect();
         Ok(slices_to_drain(
             self.limits().slice_bytes,
             self.page_len(),
@@ -3671,6 +3683,11 @@ impl Runner {
         if op != MetaOp::Save {
             self.staging_disturbed = true;
         }
+        let listed = |w: &World| {
+            w.staged_files()
+                .map_err(|err| bug_fault(format!("the run could not list staging: {err}")))
+        };
+        let before = listed(&self.w)?;
         let newest = match op {
             MetaOp::FlipNewestByte | MetaOp::TruncateNewest | MetaOp::DeleteNewest => {
                 self.w.newest_staged()
@@ -3739,6 +3756,16 @@ impl Runner {
                 bytes.truncate(half);
             }),
         };
+        // A file the edit took (or put back at another size) may be the one a send holds open.
+        let after = listed(&self.w)?;
+        let removed = (before.iter())
+            .filter(|file| {
+                !after
+                    .iter()
+                    .any(|kept| kept.key == file.key && kept.size == file.size)
+            })
+            .map(|file| file.size);
+        self.unstaged_open = removed.fold(self.unstaged_open, u64::max);
         if op == MetaOp::DeleteNewest
             && matches!(done, Ok(true))
             && let Some(key) = newest
