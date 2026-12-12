@@ -92,7 +92,6 @@ const fn outlasts_success(cause: DegradedCause) -> bool {
         | DegradedCause::WalSyncFailed
         | DegradedCause::PageSizeChanged { .. }
         | DegradedCause::Bug
-        | DegradedCause::PendingCapReached
         | DegradedCause::ReplicaHole
         | DegradedCause::Stalled(_) => false,
     }

@@ -163,7 +163,7 @@ use crate::upload::{
     drop_staged_from, inventory_fault, plan_upload, staged_past, upload_step,
 };
 use crate::verify::LivePages;
-use crate::witness::{Bad, Base, Scan, Witnessed, scan, still_holds};
+use crate::witness::{Bad, Base, Scan, scan};
 
 /// What one tick may touch, lent for that tick only.
 pub struct Env<'a, W, P, C, L, R> {
@@ -254,10 +254,6 @@ pub enum MaintainedEvent {
         held: Option<RetentionHold>,
     },
 }
-
-/// The most files one tick stages: a sync step's one, then a checkpoint's
-/// seal and the new generation it follows (a TRUNCATE stages one of its two).
-const MOST_STAGED_PER_TICK: usize = 3;
 
 /// What a tick did. Times in an event are engine time, which runs ahead of
 /// the wall clock for a while after it steps back (`clock`).
@@ -457,10 +453,6 @@ enum Stepped {
     Resnapshot(SnapshotCause),
     /// Recovery names a stop cause; the configured response decides.
     Stop(StopCause),
-    /// Nothing was staged: the pending files hold as many tokens as allowed
-    /// (`crate::witness::MAX_WITNESSED`). The position holds, the WAL keeps
-    /// the frames, and staging resumes once uploads let tokens go.
-    Held,
 }
 
 /// The replication engine for one database.
@@ -720,19 +712,6 @@ impl Actor {
                 retries: blocked.count.get(),
             });
         }
-        // Staging held at the cap is a report too: the WAL keeps the commits, and it ends when
-        // uploads drain the backlog below the cap (`docs/decisions/D403.md`).
-        if task == Task::Sync
-            && own.is_none()
-            && let Some(since) = self.engine.held_at_cap
-            && !self.staging_has_room()
-        {
-            return Some(Degraded {
-                cause: DegradedCause::PendingCapReached,
-                since,
-                retries: 1,
-            });
-        }
         // A hole in the replica's history is a report too: replication goes on, and nothing
         // repairs it but the next snapshot (`docs/decisions/D423.md`).
         if task == Task::Maintenance
@@ -810,12 +789,6 @@ impl Actor {
                 self.engine.course.pending()
             }
         }
-    }
-
-    /// Whether a tick may stage: every file it can stage (`MOST_STAGED_PER_TICK`)
-    /// would get a token.
-    fn staging_has_room(&self) -> bool {
-        self.engine.witnesses.has_room(MOST_STAGED_PER_TICK)
     }
 
     /// The last sync stopped at the cap: more is committed.
@@ -1436,11 +1409,7 @@ impl Actor {
     }
 
     fn uploads_idle(&self) -> bool {
-        plan_upload(
-            &self.engine.reach.state(),
-            self.staged(),
-            &self.engine.witnesses,
-        ) == UploadPlan::Idle
+        plan_upload(&self.engine.reach.state(), self.staged()) == UploadPlan::Idle
     }
 
     /// The newest transaction anything has, or had: a snapshot follows it.
@@ -1507,7 +1476,6 @@ impl Actor {
 
     fn set_upload(&mut self, state: UploadState) {
         self.engine.reach.answered(state);
-        self.engine.witnesses.confirmed(state.confirmed());
     }
 
     /// The checkpoint the policy wants now, when its task and the sync task
@@ -1558,7 +1526,6 @@ impl Actor {
     /// change it does not know of is the caller's to wake on.
     fn ready_work(&self, now: Timestamp) -> bool {
         let sync = self.kept.tasks.ready(Task::Sync, now)
-            && self.staging_has_room()
             && (self.pending().is_some()
                 || self.more_wal()
                 || self.cap_due()

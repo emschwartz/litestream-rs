@@ -50,7 +50,6 @@ impl Actor {
         }
         self.kept.tasks.get_mut(Task::Prune).succeed();
         self.engine.pruned = Some(through);
-        self.engine.sent.pruned_through(through);
         if keys.is_empty() {
             return None;
         }
@@ -206,15 +205,9 @@ impl Actor {
         created_at_read: u64,
     ) -> Tick {
         let outcome = if let Some((inputs, level)) = job.merge() {
-            let sent = &self.engine.sent;
             // Boxed, as the merge's slices are below: a merge's futures are the deepest the
             // replicator thread polls (`lsr_replica::stack`).
-            let begun = Box::pin(Merging::begin(
-                inputs,
-                level,
-                (env.staging, env.remote),
-                sent,
-            ));
+            let begun = Box::pin(Merging::begin(inputs, level, (env.staging, env.remote)));
             match begun.await {
                 Ok(merging) => {
                     let sliced = Sliced::Merge(merging);

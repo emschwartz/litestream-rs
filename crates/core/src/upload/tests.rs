@@ -47,15 +47,14 @@ async fn upload_tick<L: ObjectStore, S: ObjectStore>(
     let mut put = 0_u32;
     loop {
         let full = config.files_per_tick.is_some_and(|cap| put >= cap.get());
-        if full && plan_upload(&state, newest_staged, &Witnesses::new()) != UploadPlan::Idle {
+        if full && plan_upload(&state, newest_staged) != UploadPlan::Idle {
             return Ok(Ticked {
                 state,
                 put,
                 next: Next::Now,
             });
         }
-        let witnesses = Witnesses::trust_all(staging);
-        let step = upload_next(state, staging, remote, newest_staged, &witnesses).await?;
+        let step = upload_next(state, staging, remote, newest_staged).await?;
         state = step.state;
         match step.did {
             Did::Nothing => {
@@ -505,33 +504,24 @@ impl Upload for ProbeUpload {
     }
 }
 
-/// One step, with a witness for every file staged now.
+/// One step.
 fn next<L: ObjectStore, S: ObjectStore>(
     state: UploadState,
     staging: &L,
     remote: &S,
     position: u64,
 ) -> Result<Uploaded, UploadFailed> {
-    let witnesses = Witnesses::trust_all(staging);
-    next_with(state, staging, remote, position, &witnesses)
+    next_with(state, staging, remote, position)
 }
 
-/// One step with the given witnesses, taken before a fault was armed or a
-/// probe that counts reads was put in front of staging.
+/// One step, over a staging store a probe that counts reads may stand in front of.
 fn next_with<L: ObjectStore, S: ObjectStore>(
     state: UploadState,
     staging: &L,
     remote: &S,
     position: u64,
-    witnesses: &Witnesses,
 ) -> Result<Uploaded, UploadFailed> {
-    block_on(upload_next(
-        state,
-        staging,
-        remote,
-        Txid::new(position),
-        witnesses,
-    ))
+    block_on(upload_next(state, staging, remote, Txid::new(position)))
 }
 
 fn failure(result: Result<Uploaded, UploadFailed>) -> UploadFailed {
@@ -542,43 +532,37 @@ fn failure(result: Result<Uploaded, UploadFailed>) -> UploadFailed {
 fn plan_lists_before_anything_when_the_replica_is_not_known() {
     let position = Some(txid(5));
     assert_eq!(
-        plan_upload(&UploadState::Unknown, position, &Witnesses::new()),
+        plan_upload(&UploadState::Unknown, position),
         UploadPlan::List
     );
     let after_error = UploadState::ListFirst {
         confirmed: Some(txid(2)),
     };
-    assert_eq!(
-        plan_upload(&after_error, position, &Witnesses::new()),
-        UploadPlan::List
-    );
+    assert_eq!(plan_upload(&after_error, position), UploadPlan::List);
 }
 
 #[test]
 fn plan_uploads_the_next_transaction_until_the_position() {
     let at = |c| UploadState::At(c);
     assert_eq!(
-        plan_upload(&at(None), Some(txid(3)), &Witnesses::new()),
+        plan_upload(&at(None), Some(txid(3))),
         UploadPlan::Upload(key(1))
     );
     assert_eq!(
-        plan_upload(&at(Some(txid(2))), Some(txid(3)), &Witnesses::new()),
+        plan_upload(&at(Some(txid(2))), Some(txid(3))),
         UploadPlan::Upload(key(3))
     );
     assert_eq!(
-        plan_upload(&at(Some(txid(3))), Some(txid(3)), &Witnesses::new()),
+        plan_upload(&at(Some(txid(3))), Some(txid(3))),
         UploadPlan::Idle
     );
     assert_eq!(
-        plan_upload(&at(Some(txid(4))), Some(txid(3)), &Witnesses::new()),
+        plan_upload(&at(Some(txid(4))), Some(txid(3))),
         UploadPlan::Idle
     );
+    assert_eq!(plan_upload(&at(None), None), UploadPlan::Idle);
     assert_eq!(
-        plan_upload(&at(None), None, &Witnesses::new()),
-        UploadPlan::Idle
-    );
-    assert_eq!(
-        plan_upload(&at(Some(Txid::MAX)), Some(Txid::MAX), &Witnesses::new()),
+        plan_upload(&at(Some(Txid::MAX)), Some(Txid::MAX)),
         UploadPlan::Idle
     );
 }
@@ -717,7 +701,7 @@ fn a_checksum_mismatch_writes_the_key_again_without_trusting_a_listing() {
     assert_eq!(failed.fault, Fault::UploadChecksumMismatch);
     assert_eq!(failed.state, UploadState::At(None));
     assert_eq!(
-        plan_upload(&failed.state, Txid::new(1), &Witnesses::new()),
+        plan_upload(&failed.state, Txid::new(1)),
         UploadPlan::Upload(key(1))
     );
     let put = next(failed.state, &staging, &remote, 1).unwrap();
@@ -818,9 +802,8 @@ fn errors_before_the_commit_leave_the_state_and_cost_no_listing() {
     remote.log().write_fail.push_back(transient());
     let failed = failure(next(state, &staging, &remote, 1));
     assert_eq!(failed.state, state);
-    let witnesses = Witnesses::trust_all(&staging);
     staging.inject_failure(StoreOp::Read, transient());
-    let failed = failure(next_with(state, &staging, &remote, 1, &witnesses));
+    let failed = failure(next_with(state, &staging, &remote, 1));
     assert_eq!((failed.state, failed.fault), (state, Fault::LocalIo));
     assert_eq!(remote.log().lists, 0);
     assert!(files(&remote.inner).is_empty());
@@ -921,12 +904,11 @@ fn a_staged_file_larger_than_one_chunk_is_streamed_whole() {
     let quarter_mib = 256 * 1024;
     assert!(bytes.len() > quarter_mib * 2);
     put_bytes(&staging, key(1), &bytes);
-    let witnesses = Witnesses::trust_all(&staging);
     let staging = Probe {
         inner: staging,
         log: Arc::default(),
     };
-    let put = next_with(UploadState::At(None), &staging, &remote, 1, &witnesses).unwrap();
+    let put = next_with(UploadState::At(None), &staging, &remote, 1).unwrap();
     assert!(matches!(put.did, Did::Put(_)));
     assert_eq!(read_all(&remote, &key(1)), bytes);
     // Read a quarter mebibyte at a time: few round trips, bounded memory.
@@ -1249,56 +1231,47 @@ fn a_verifying_listed_key_unlike_the_staged_file_is_never_written_over() {
     assert_eq!(read_all(&remote.inner, &key(2)), theirs);
 }
 
-/// A file reaches the replica only with its witness: with none, it is
-/// refused unread, as a lost file is, and nothing begins on the replica.
+/// With no staged file at the next id the step is refused as a lost file, and nothing begins on
+/// the replica.
 #[test]
-fn a_staged_file_without_a_witness_is_refused_unread() {
+fn no_staged_file_at_the_next_id_is_refused_as_lost() {
     let (staging, remote) = (MemStore::new(), Probe::default());
-    stage(&staging, 1);
     let state = UploadState::At(None);
-    let none = Witnesses::new();
     let failed = failure(block_on(upload_next(
         state,
         &staging,
         &remote,
         Some(txid(1)),
-        &none,
     )));
     assert_eq!(failed.fault, Fault::StagedLost);
     assert_eq!(failed.state, state);
     assert!(remote.log().begins.is_empty());
 }
 
-/// The witness binds the bytes, not the name: a staged file replaced after
-/// it was witnessed by another whole, valid file under the same key (a
-/// staging backup put back under a running engine) is refused on the
-/// upload's own read, and the upload it began is aborted unpublished.
+/// A staged file replaced by another whole, valid file under the same key (a staging backup put
+/// back under a running engine) goes up as found, as Go sends what it finds (D602). One that
+/// does not verify on the upload's own read is refused and the upload it began is aborted
+/// unpublished.
 #[test]
-fn a_staged_file_replaced_after_its_witness_is_refused_and_leaves_nothing_visible() {
+fn a_staged_file_replaced_by_another_valid_one_is_sent_and_a_damaged_one_is_refused() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     stage(&staging, 1);
-    let witnesses = Witnesses::trust_all(&staging);
-    put_bytes(&staging, key(1), &encode_pages(1, 77));
+    let mut damaged = encode_pages(1, 77);
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    put_bytes(&staging, key(1), &damaged);
     let state = UploadState::At(None);
     let failed = failure(block_on(upload_next(
         state,
         &staging,
         &remote,
         Some(txid(1)),
-        &witnesses,
     )));
     assert_eq!(failed.fault, Fault::StagedLost);
     assert_eq!(failed.state, state);
     assert!(files(&remote.inner).is_empty());
-    assert_eq!(remote.log().aborts, 1);
-    put_bytes(&staging, key(1), &encode(1));
-    let put = block_on(upload_next(
-        state,
-        &staging,
-        &remote,
-        Some(txid(1)),
-        &witnesses,
-    ));
+    put_bytes(&staging, key(1), &encode_pages(1, 77));
+    let put = block_on(upload_next(state, &staging, &remote, Some(txid(1))));
     assert!(matches!(put.map(|up| up.did), Ok(Did::Put(_))));
 }
 
@@ -1455,50 +1428,6 @@ fn a_staging_listing_whose_cursor_never_advances_is_a_fault_not_a_loop() {
     assert_eq!(got, Err(Fault::LocalIo));
 }
 
-/// The file checksum covers an LTX file's decompressed content, not its LZ4
-/// framing, and an LZ4 block is one of many encodings of its page: a changed
-/// match offset can copy equal bytes from elsewhere and decode to the same
-/// page, so the decoder cannot see it (lsr_ltx's frame docs call it aliasing).
-/// A zero page with one other byte aliases: its second run of zeros may copy
-/// from many offsets in the first. A staged file read with such a change (a
-/// bad read, or bytes replaced) is not the file this engine staged: the upload
-/// refuses it rather than publish other bytes.
-#[test]
-fn a_staged_file_whose_bytes_differ_but_still_verify_is_refused() {
-    let header = Header::new(HeaderFields {
-        tracked: false,
-        page_size: ps(),
-        commit: 1,
-        txids: TxidRange::single(txid(1)),
-        timestamp: created_at(1),
-        pre_apply: None,
-        wal: None,
-        node_id: 0,
-    })
-    .unwrap();
-    let mut page = vec![0; ps().bytes()];
-    page[100] = 0x55;
-    let mut encoder = Encoder::new(Vec::new(), header).unwrap();
-    encoder
-        .write_page(PageNo::new(1, ps()).unwrap(), &page)
-        .unwrap();
-    let bytes = encoder.finish(None).unwrap().0;
-    let silent = (0..bytes.len()).find_map(|at| {
-        let mut changed = bytes.clone();
-        changed[at] ^= 1;
-        Witnessed::of_bytes(key(1), &changed).map(|_| changed)
-    });
-    let changed = silent.expect("a byte change the decoder does not see");
-    let (staging, remote) = (MemStore::new(), Probe::default());
-    put_bytes(&staging, key(1), &bytes);
-    let witnesses = Witnesses::trust_all(&staging);
-    put_bytes(&staging, key(1), &changed);
-    let state = UploadState::At(None);
-    let failed = failure(next_with(state, &staging, &remote, 1, &witnesses));
-    assert_eq!(failed.fault, Fault::StagedLost);
-    assert!(files(&remote.inner).is_empty());
-}
-
 // ---------------------------------------------------------------- the bucket refuses
 
 /// Every upload the uploader makes is of a key it takes to be free, so it asks
@@ -1612,10 +1541,9 @@ fn one_torn_read_of_the_staged_copy_confirms_no_differing_replica_object() {
     let (staging, remote) = (Probe::default(), MemStore::new());
     put_bytes(&staging.inner, key(1), &encode(1));
     put_bytes(&remote, key(1), &encode_pages(1, 200));
-    let witnesses = Witnesses::trust_all(&staging);
     // The first read of the whole staged copy is its own verification.
     staging.log().flip_read = Some((key(1), 0));
-    let listed = next_with(UploadState::Unknown, &staging, &remote, 1, &witnesses).unwrap();
+    let listed = next_with(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.did, Did::Diverged { confirmed: txid(1) });
 }
 
@@ -1840,11 +1768,10 @@ fn one_torn_read_after_a_refusal_confirms_no_other_object() {
     put_bytes(&staging.inner, key(1), &encode(1));
     let theirs = encode_pages(1, 200);
     put_bytes(&remote, key(1), &theirs);
-    let witnesses = Witnesses::trust_all(&staging);
     // The upload's own read of the staged copy is its first read of the whole object; the
     // second, its verification after the refusal, is the one torn.
     staging.log().flip_read = Some((key(1), 1));
-    let failed = next_with(UploadState::At(None), &staging, &remote, 1, &witnesses)
+    let failed = next_with(UploadState::At(None), &staging, &remote, 1)
         .expect_err("a torn staged read confirmed the replica's object");
     assert_eq!(failed.fault, Fault::StagedLost);
     assert_eq!(read_all(&remote, &key(1)), theirs);
@@ -1958,7 +1885,6 @@ fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
     let earlier = encode_bridge_filled(1, 7);
     put_bytes(&remote, bridge_key(1), &earlier);
     put_bytes(&remote, key(3), &encode(3));
-    let witnesses = Witnesses::trust_all(&staging);
     let doubt = Some(txid(3));
     let mut reach = ReplicaReach::booted(UploadState::At(None), doubt, Some(txid(4)));
     assert_eq!(reach.own_through(Some(txid(2))), doubt);
@@ -1967,7 +1893,7 @@ fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
         &mut reach,
         (&Staging(&staging), &Replica(&remote)),
         Some(txid(2)),
-        (&witnesses, WriteMode::New),
+        WriteMode::New,
         (&mut InFlight::default(), &mut budget),
     ));
     let uploaded = step
@@ -1989,7 +1915,6 @@ fn a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id() {
     stage(&staging, 2);
     put_bytes(&remote, key(1), &encode_pages(1, 200));
     put_bytes(&remote, key(2), b"short");
-    let witnesses = Witnesses::trust_all(&staging);
     let mut reach = ReplicaReach::at(UploadState::At(None));
     reach.burn(txid(2));
     let mut budget = SLICE.get();
@@ -1997,7 +1922,7 @@ fn a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id() {
         &mut reach,
         (&Staging(&staging), &Replica(&remote)),
         Some(txid(2)),
-        (&witnesses, WriteMode::New),
+        WriteMode::New,
         (&mut InFlight::default(), &mut budget),
     ));
     let uploaded = step.expect("the relist ended").expect("the step ended");
@@ -2130,15 +2055,14 @@ fn a_staged_copy_at_an_unsent_id_does_not_confirm_another_writers_object() {
         }
         put_bytes(&staging, key(3), &staged_3);
         put_bytes(&remote, key(3), &encode_pages(3, 200));
-        let witnesses = Witnesses::trust_all(&staging);
         let confirmed = UploadState::ListFirst {
             confirmed: Some(txid(2)),
         };
-        let failed = failure(next_with(confirmed, &staging, &remote, 3, &witnesses));
+        let failed = failure(next_with(confirmed, &staging, &remote, 3));
         assert_eq!(failed.fault, Fault::RemoteAheadOfLocal);
         // With nothing known of the replica, as an uploader run outside an engine, the object
         // is judged by the bytes alone, as before.
-        let listed = next_with(UploadState::Unknown, &staging, &remote, 3, &witnesses).unwrap();
+        let listed = next_with(UploadState::Unknown, &staging, &remote, 3).unwrap();
         assert_eq!(listed.state, UploadState::At(Some(txid(3))));
     }
 }

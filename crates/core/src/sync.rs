@@ -26,8 +26,8 @@ use std::cmp::Ordering;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use lsr_ltx::{
-    DbChecksum, EncodeError, Encoder, FileChecksum, Header, HeaderFields, PageChecksum, PageNo,
-    PageSize, Timestamp, Trailer, Txid, TxidRange, WalOrigin,
+    DbChecksum, EncodeError, Encoder, Header, HeaderFields, PageChecksum, PageNo, PageSize,
+    Timestamp, Trailer, Txid, TxidRange, WalOrigin,
 };
 use lsr_wal::{
     FrameCursor, FrameRef, PageMap, ReadPageError, ScanLimit, TxOutcome, WalError, WalReader,
@@ -40,8 +40,7 @@ use crate::layout::{FileInfo, FileKey, Level};
 use crate::position::{Continuity, LastPage, Position, ReachedEnd, ReadLockHold};
 use crate::publish::Writer;
 use crate::source::{CommittedRead, PageSource, WalSource};
-use crate::store::{ObjectStore, Seeing, StoreError, Upload, WriteMode};
-use crate::witness::Witnessed;
+use crate::store::{ObjectStore, StoreError, Upload, WriteMode};
 
 /// Go's default cap on the WAL bytes one file covers (`db.go:33-40`).
 const DEFAULT_CAP: u64 = 64 << 20;
@@ -135,8 +134,6 @@ pub enum Synced {
     Wrote {
         /// The staged file.
         file: FileInfo,
-        /// Its token for the uploader: this process wrote those bytes.
-        witness: Witnessed,
         /// Where the step stopped.
         end: StepEnd,
         /// How many WAL transactions the file covers (0 for a snapshot of a
@@ -577,12 +574,6 @@ fn unscanned<R: Read + Seek>(wal: &mut WalReader<R>, start: &Start) -> Result<Sc
     })
 }
 
-struct Filled {
-    last: Option<LastPage>,
-    bytes: Seeing,
-    checksum: FileChecksum,
-}
-
 /// Where [`fill`] writes a file's bytes: a [`Writer`], which alone can publish
 /// them, or a test's recorder.
 trait FileSink {
@@ -602,9 +593,8 @@ async fn fill<R: Read + Seek, P: PageSource, U: FileSink>(
     wal: &mut WalReader<R>,
     db: &mut P,
     map_store: fn(&StoreError) -> Fault,
-) -> Result<Filled, Fault> {
+) -> Result<Option<LastPage>, Fault> {
     let mut filling = Filling::new(header, plan)?;
-    let mut bytes = Seeing::new();
     while !filling.whole() {
         filling.encode(plan, wal, db)?;
         let out = filling.out();
@@ -612,15 +602,10 @@ async fn fill<R: Read + Seek, P: PageSource, U: FileSink>(
         // the one `whole` reads: either failing would spin this loop forever.
         crate::invariant!(!out.is_empty(), BugSite::Encode);
         upload.write(out).await.map_err(|err| map_store(&err))?;
-        bytes.add(out);
         out.clear();
         crate::invariant!(filling.out().is_empty(), BugSite::Encode);
     }
-    Ok(Filled {
-        last: filling.last,
-        bytes,
-        checksum: filling.checksum.ok_or_else(|| BugSite::Encode.hit())?,
-    })
+    Ok(filling.last)
 }
 
 /// An LTX file's bytes waiting to be handed over: the encoder's buffer while it encodes, then
@@ -683,7 +668,6 @@ pub(crate) struct Filling {
     /// The next page to encode; `u32::MAX` once every page of the plan is.
     next: u32,
     last: Option<LastPage>,
-    checksum: Option<FileChecksum>,
 }
 
 impl Filling {
@@ -703,7 +687,6 @@ impl Filling {
             buf: Outbound::new(Encoder::new(out, header).map_err(|_err| BugSite::Encode.hit())?),
             next: 1,
             last: None,
-            checksum: None,
         })
     }
 
@@ -769,21 +752,18 @@ impl Filling {
                 return Ok(());
             }
         }
-        let trailer = (self
+        (self
             .buf
             .finish(None)
             .map_err(|_err| BugSite::Encode.hit())?)
         .ok_or_else(|| BugSite::Encode.hit())?;
-        self.checksum = Some(trailer.file_checksum());
         Ok(())
     }
 }
 
 /// Writes one file into `store`; the upload is aborted when anything before the
 /// commit fails. The store's role says which store it is: the staging directory
-/// and the replica read the same error differently ([`Role`]). The
-/// [`Witnessed`] token is minted from the bytes written and the encoder's own
-/// trailer: this process made the file.
+/// and the replica read the same error differently ([`Role`]).
 pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Role>(
     store: &L,
     key: &FileKey,
@@ -791,7 +771,7 @@ pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Role>(
     plan: &Plan<'_>,
     wal: &mut WalReader<R>,
     db: &mut P,
-) -> Result<(FileInfo, Option<LastPage>, Witnessed), Fault> {
+) -> Result<(FileInfo, Option<LastPage>), Fault> {
     let map_store: fn(&StoreError) -> Fault = L::fault;
     // A staged file replaces a torn one under its key, and a snapshot (level 9)
     // shares its key with Go's snapshot of the same transaction: both replace.
@@ -805,19 +785,13 @@ pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Role>(
     .await
     .map_err(|err| map_store(&err))?;
     match fill(&mut upload, header, plan, wal, db, map_store).await {
-        Ok(filled) => {
+        Ok(last) => {
             let file = upload
                 .commit()
                 .await
                 .map_err(|err| map_store(err.error()))?
                 .info();
-            let token = Witnessed::made_here(
-                *key,
-                filled.bytes,
-                filled.checksum,
-                header.fields().timestamp,
-            );
-            Ok((file, filled.last, token))
+            Ok((file, last))
         }
         Err(fault) => {
             // The write already failed; a failed abort changes nothing the retry relies on.
@@ -917,7 +891,7 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
     let plan = Plan::new(&scanned.map, start.prev_commit(), commit, page_size);
     let header = created_at(&start, &scanned, wal, commit, now)?;
     let key = FileKey::new(Level::ZERO, header.txids());
-    let (file, last_written, witness) = stage(staging, &key, header, &plan, wal, db).await?;
+    let (file, last_written) = stage(staging, &key, header, &plan, wal, db).await?;
     let last_page = match (scanned.last_frame, last_written) {
         (Some(frame), _) => LastPage::of_frame(&frame),
         (None, Some(page)) => page,
@@ -936,7 +910,6 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
     let end = ended(position, reset, stopped_short, epoch);
     Ok(Synced::Wrote {
         file,
-        witness,
         end,
         txs: scanned.txs,
     })
@@ -969,7 +942,7 @@ async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
     let fields = header_fields(txids, commit, page_size, origin, timestamp, tip);
     let header = Header::new(fields).map_err(|_err| BugSite::Encode.hit())?;
     let key = FileKey::new(Level::ZERO, txids);
-    let (file, _last, witness) = stage(staging, &key, header, &plan, wal, db).await?;
+    let (file, _last) = stage(staging, &key, header, &plan, wal, db).await?;
     let position = Position::new(
         start.txid,
         cursor,
@@ -980,7 +953,6 @@ async fn stage_cap<R: Read + Seek, P: PageSource, L: Role>(
     );
     Ok(Synced::Wrote {
         file,
-        witness,
         end: StepEnd::Through(ReachedEnd::new(position, committed.epoch())),
         txs: 0,
     })

@@ -125,7 +125,6 @@ impl Actor {
                 }
                 Err(self.ran(Event::Resnapshot(cause), now))
             }
-            Ok(Stepped::Held) => Ok((0, None)),
             Ok(Stepped::Stop(cause)) => Err(self.verdict(Task::Sync, cause, now)),
             Err(fault) => Err(self.fault(Task::Sync, fault, now)),
         }
@@ -158,14 +157,6 @@ impl Actor {
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
     ) -> Result<Stepped, Fault> {
-        if !self.staging_has_room() {
-            // Marked as a step cut short, so the sync runs again when room
-            // frees up: no new WAL change may come to wake it.
-            self.engine.course.set_tail(Tail::More);
-            self.engine.held_at_cap.get_or_insert(now);
-            return Ok(Stepped::Held);
-        }
-        self.engine.held_at_cap = None;
         let (mut reader, committed, len) = match self.open_wal(env)? {
             Ok(opened) => opened,
             Err(verdict) => return Ok(verdict),
@@ -389,12 +380,8 @@ impl Actor {
                     proof: None,
                 };
             }
-            Synced::Wrote {
-                end, txs, witness, ..
-            } => {
-                let key = witness.key();
-                let cap = Cap::after(&key);
-                self.engine.witnesses.insert(witness);
+            Synced::Wrote { file, end, txs } => {
+                let cap = Cap::after(&file.key);
                 // With a cause pending, the step that wrote was the snapshot.
                 if let Some(cause) = self.pending() {
                     self.kept.snapshot_asked = false;
@@ -429,14 +416,11 @@ impl Actor {
     /// are uploaded from the position it left, whose transaction is the
     /// newest of them, so a fault after the seal cannot leave one behind.
     pub(super) fn took(&mut self, staged: Staged) -> Position {
-        for token in staged.witnesses() {
-            self.engine.witnesses.insert(*token);
-        }
         let position = staged.position();
         let tail = self.engine.course.tail();
         // A checkpoint's steps stage only what the WAL holds, never a bridge: a file of theirs
         // after one ends at an id of its own, as the cap would.
-        let cap = (!staged.witnesses().is_empty()).then_some(Cap::Settled);
+        let cap = (!staged.files().is_empty()).then_some(Cap::Settled);
         self.engine.course.moved(position, tail, false, cap);
         position
     }

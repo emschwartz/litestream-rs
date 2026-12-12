@@ -116,7 +116,7 @@ fn the_boot_pass_judges_the_first_staged_file_without_listing_them_all() {
     ))
     .unwrap();
     assert_eq!(found.bad, Some((key(1), Bad::Unreadable)));
-    assert!(found.tokens.is_empty());
+    assert_eq!(found.through, None);
     assert_eq!(staging.pages(), 1);
 }
 

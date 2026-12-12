@@ -40,7 +40,6 @@ use crate::snapshot::Snapshotting;
 use crate::source::CommittedRead;
 use crate::store::Denied;
 use crate::upload::InFlight;
-use crate::witness::{Sent, Witnesses};
 
 /// Whether the actor was asked to stop, which no rebuild forgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,15 +552,6 @@ pub(super) struct Engine {
     /// What the last snapshot step read, when the wal-index was reset ahead of the WAL header
     /// then; `None` after a snapshot under any other read.
     pub(super) snapshot_read: Option<ResetRead>,
-    /// The uploader's tokens for the pending staged files (`crate::witness`):
-    /// held in memory only, so a new engine witnesses again at boot.
-    pub(super) witnesses: Witnesses,
-    /// When the sync step was first held because the pending files hold as many tokens as
-    /// allowed, until a step stages again: health reports the hold from then (D403).
-    pub(super) held_at_cap: Option<Timestamp>,
-    /// The tokens of the staged files this engine put on the replica and has not pruned:
-    /// what a level-1 compaction knows of the replica's copies without reading them.
-    pub(super) sent: Sent,
     /// The created-at times of the files this engine put, as the store answered: what
     /// retention ages them by without asking again.
     pub(super) known: Known,
@@ -682,9 +672,6 @@ impl Engine {
             maintain: Maintain::default(),
             pruned: None,
             snapshot_read: None,
-            witnesses: Witnesses::new(),
-            held_at_cap: None,
-            sent: Sent::default(),
             known: Known::default(),
             synced_at: None,
             sync_due: None,

@@ -64,7 +64,7 @@ impl Actor {
         if self.booted() {
             self.kept.listed = true;
             self.kept.refused_at_boot = None;
-            self.kept.unreplicated_since = self.engine.witnesses.oldest_stamp();
+            self.kept.unreplicated_since = self.engine.in_flight.oldest();
         }
     }
 
