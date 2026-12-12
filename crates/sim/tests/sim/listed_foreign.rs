@@ -36,7 +36,7 @@ fn a_boot_that_found_no_older_counter_may_build_above_a_foreign_file() {
         Op::EnvFault(EnvFault::WipeStaging),
         Op::WalDamage {
             op: WalOp::RegrowSameSalts(0),
-            ticks: 1,
+            ticks: 0,
         },
         Op::StoreFault {
             target: Target::Remote,

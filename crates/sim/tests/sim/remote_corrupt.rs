@@ -95,7 +95,7 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
-            ahead: 2,
+            ahead: 1,
             shape: FaultShape::CorruptPublish,
         },
         Op::SecondWriter { ticks: 1 },
