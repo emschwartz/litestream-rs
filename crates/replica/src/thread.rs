@@ -584,7 +584,6 @@ impl Worker {
             | EngineEvent::Degraded { .. }
             | EngineEvent::Retrying { .. }
             | EngineEvent::WritesHeld { .. }
-            | EngineEvent::StagingShort { .. }
             | EngineEvent::Replaced { .. }
             | EngineEvent::CorruptInput { .. }
             | EngineEvent::Clamped(_) => false,
@@ -656,7 +655,6 @@ impl Worker {
             | EngineEvent::WritesHeld { .. }
             | EngineEvent::CheckpointDeferred { .. }
             | EngineEvent::TakeoverWanted(_)
-            | EngineEvent::StagingShort { .. }
             | EngineEvent::Replaced { .. } | EngineEvent::CorruptInput { .. }
             | EngineEvent::CounterUncompared { .. } => {}
         }

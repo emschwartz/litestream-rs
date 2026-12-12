@@ -23,6 +23,7 @@ mod drain_foreign;
 #[cfg(test)]
 mod drain_report;
 #[cfg(test)]
+mod drain_staged;
 mod dropped_created_at;
 #[cfg(test)]
 mod empty_replica_boot;

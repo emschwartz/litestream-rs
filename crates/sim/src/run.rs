@@ -570,6 +570,11 @@ struct Runner {
     /// staged at least what it confirmed: until then, a boot may find the
     /// replica ahead of staging with no other writer, and refuse.
     staging_disturbed: bool,
+    /// The largest staged file an outside edit removed while this engine ran, in bytes: the
+    /// engine may hold it open part-way through a send, and a drain then sends the rest of a
+    /// file that staging no longer lists. Zero from each boot, which starts with no send, and from
+    /// each finished upload, which ends the one send there is.
+    unstaged_open: u64,
     /// The tip of the running process's boot refusal ([`Actor::refused_through`]) once it was
     /// judged, in the tick that made it. A stopped engine reports the same refusal on every later
     /// tick while the replica moves on under it (its own put, answered as lost, lands over the
@@ -839,6 +844,7 @@ impl Runner {
 
             handed_through: None,
             staging_disturbed: false,
+            unstaged_open: 0,
             refusal_judged: None,
             damaged_staged: Vec::new(),
             staged_high: None,
@@ -1693,6 +1699,9 @@ impl Runner {
         self.note_wait(event);
         // A boot makes the replica the engine's doing again: an excuse for a late put's older
         // content lapses (docs/decisions/D460.md), as it does at any write the recorder logs.
+        if matches!(event, Event::Booted { .. } | Event::Uploaded(_)) {
+            self.unstaged_open = 0;
+        }
         if matches!(event, Event::Booted { .. }) {
             self.w.history.withdraw_excuse_to();
             self.excused_to_from = None;
@@ -1764,7 +1773,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => Ok(Step::Ran),
         }
@@ -1814,7 +1822,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => return Ok(()),
         };
@@ -1878,7 +1885,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => {}
         }
@@ -2221,7 +2227,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. } | Event::CorruptInput { .. }
             | Event::Retrying { .. }
             | Event::WritesHeld { .. }
@@ -2307,12 +2312,15 @@ impl Runner {
     }
 
     /// The slices of new bytes one drain may send ([`slices_to_drain`]).
+    /// The files it may send are those staging lists and the one an outside edit took from
+    /// under a send ([`Self::unstaged_open`]).
     fn drain_slices(&self) -> Result<u64, Violation> {
         let staged = self
             .w
             .staged_files()
             .map_err(|err| bug_fault(format!("the drain could not list staging: {err}")))?;
-        let sizes: Vec<u64> = staged.iter().map(|file| file.size).collect();
+        let open = (self.unstaged_open > 0).then_some(self.unstaged_open);
+        let sizes: Vec<u64> = staged.iter().map(|file| file.size).chain(open).collect();
         Ok(slices_to_drain(
             self.limits().slice_bytes,
             self.page_len(),
@@ -2701,90 +2709,19 @@ impl Runner {
             .any(|info| damaged.contains(&info.key))
     }
 
-    /// Whether `cause` is maintenance's `RemoteCorrupt` over a chain that holds the other writer's
-    /// files: the tick's merge named the input it could not take (`Event::CorruptInput`), that
-    /// key is still on the replica, and it or a level-0 key above it holds the file the other
-    /// writer put there, at its length. Under responses that continue past another writer the
-    /// engine takes that writer's file at its own ids as its own (`docs/decisions/D520.md`) and
-    /// puts its next file above it; merging the two,
-    /// maintenance can find a page that survives a shrink, or a regrow that skips one, and refuse
-    /// the set: a true report of a chain no database was (`docs/decisions/D439.md`). The key a
-    /// merge names need not be the culprit: a page that survives a shrink names the older file,
-    /// which may be the engine's own below the other writer's shrink (`docs/decisions/D459.md`),
-    /// or the other writer's below a shrink of the engine's. So every level-0 file of the engine's
-    /// from the named key up, the named one included, must hold the commit the model says it was
-    /// staged from, and the other writer's file is the only input left to blame. That file must
-    /// also have shrunk the database below a page the named file holds, any of its pages and not
-    /// only its highest, as the store's bytes show: an input of the other writer's that shrank
-    /// nothing cannot have caused the refusal. The merge's newest input, the engine's, must owe
-    /// no copy of that page (`Self::newest_owes_no_copy`, `docs/decisions/D500.md`).
-    /// A chain with no
-    /// file of the other writer's, or another task's `RemoteCorrupt`, excuses nothing. Each
-    /// excuse is counted.
+    /// Whether `cause` is maintenance's `RemoteCorrupt` over a level-1 or higher file the other
+    /// writer compacted: the tick's merge named the input it could not take
+    /// (`Event::CorruptInput`) and [`Self::foreign_compaction_refused`] proves the refusal
+    /// true from the store's bytes. A level-0 file of the other writer's is no excuse: the
+    /// engine stops at another writer's files, so no merge runs over one. Another task's
+    /// `RemoteCorrupt` excuses nothing. Each excuse is counted.
     fn foreign_input_refused(&self, cause: DegradedCause) -> bool {
         let maintenance = self
             .actor
             .degraded(Task::Maintenance)
             .is_some_and(|degraded| degraded.cause == DegradedCause::RemoteCorrupt);
         let judged = cause == DegradedCause::RemoteCorrupt && maintenance;
-        // Read from the store's own bytes, never the engine's word: the named file's highest
-        // page, and each input's commit size.
-        let decode = |key: &FileKey| {
-            crate::world::read_all(&self.w.remote_raw, key)
-                .ok()
-                .and_then(|bytes| crate::world::decoded(&bytes))
-        };
-        let foreign = self.corrupt_input.is_some_and(|key| {
-            let stored = self.w.remote_raw.stored();
-            // Every page the named file holds may be the one that survives, not only its
-            // highest: a later input can rewrite the top page and leave a lower one stranded
-            // (`docs/decisions/D500.md`).
-            let held: Vec<u32> = decode(&key).map_or_else(Vec::new, |file| {
-                file.pages.iter().map(|(pgno, _)| pgno.get()).collect()
-            });
-            let newest = (self.corrupt_reads.iter())
-                .filter(|read| read.level() == lsr_core::Level::ZERO)
-                .max_by_key(|read| read.range().max())
-                .copied();
-            key.level() == lsr_core::Level::ZERO
-                && stored.iter().any(|info| info.key == key)
-                // One of the other writer's files among the refused merge's inputs shrank the
-                // database below a page the named file holds: the shrink a surviving page breaks.
-                && stored.iter().any(|info| {
-                    info.key.level() == lsr_core::Level::ZERO
-                        && info.key.range().min() >= key.range().min()
-                        && self.corrupt_reads.contains(&info.key)
-                        && self.w.go.stands(&info.key, info.size)
-                        && held.iter().any(|&page| {
-                            decode(&info.key).is_some_and(|file| file.fields.commit < page)
-                                // And the database grew back past the page by the merge's
-                                // newest input, whose commit is the output's: a merge refuses a
-                                // surviving page only while the output's commit still holds it.
-                                && newest.is_some_and(|newest| {
-                                    newest.range().min() > info.key.range().max()
-                                        && decode(&newest)
-                                            .is_some_and(|file| file.fields.commit >= page)
-                                })
-                                // And no level-0 input above the named file holds the page: a
-                                // merge takes the newest copy, so one rewritten above the shrink
-                                // never survives, and one held between the named file and the
-                                // shrink is the copy the merge would have named.
-                                && !self.corrupt_reads.iter().any(|above| {
-                                    above.level() == lsr_core::Level::ZERO
-                                        && above.range().min() > key.range().max()
-                                        && decode(above).is_some_and(|file| {
-                                            file.pages.iter().any(|(pgno, _)| pgno.get() == page)
-                                        })
-                                })
-                                // And the engine's own commits left the page as it was across
-                                // the other writer's files: one the engine changed there belongs
-                                // in an engine file above the shrink, and its absence is the
-                                // engine's defect, not the other writer's.
-                                && self.newest_owes_no_copy(page, newest)
-                        })
-                })
-                && self.engine_files_hold_from(key)
-        }) || self
+        let foreign = self
             .corrupt_input
             .is_some_and(|key| self.foreign_compaction_refused(key));
         if judged && self.corrupt_input.is_some() {
@@ -2859,22 +2796,6 @@ impl Runner {
         })
     }
 
-    /// Whether the merge's `newest` input, a file of the engine's, owed no copy of `page`: the
-    /// model's database holds it alike at the commit staged as that file and at the one staged
-    /// under the id just below it, the engine's own even where the other writer's file took the
-    /// id. A page the file's own commits changed belongs in it, and its absence is the engine's
-    /// defect, not the other writer's.
-    fn newest_owes_no_copy(&self, page: u32, newest: Option<FileKey>) -> bool {
-        let Some(newest) = newest else {
-            return false;
-        };
-        let Some(info) = (self.w.remote_raw.stored().into_iter()).find(|info| info.key == newest)
-        else {
-            return false;
-        };
-        !self.w.go.stands(&newest, info.size) && self.owes_no_copy(page, newest)
-    }
-
     /// Whether the engine's file `key` owed no copy of `page`: the model's database holds it
     /// alike at the commit staged as that file and at the one staged under the id just below it,
     /// the engine's own even where the other writer's file took the id. A page the file's own
@@ -2891,34 +2812,6 @@ impl Runner {
             (Some(before), Some(after)) => before.page(page) == after.page(page),
             (None, _) | (_, None) => false,
         }
-    }
-
-    /// Whether every level-0 file on the replica from `named` up that the other writer did not
-    /// put, `named` included, decodes whole and holds, in its commit size and each of its pages,
-    /// the commit the model says it was staged from: the engine's files that a merge refusal may
-    /// in truth be about.
-    fn engine_files_hold_from(&self, named: FileKey) -> bool {
-        self.w.remote_raw.stored().iter().all(|info| {
-            let key = info.key;
-            if key.level() != lsr_core::Level::ZERO
-                || key.range().min() < named.range().min()
-                || self.w.go.stands(&key, info.size)
-            {
-                return true;
-            }
-            let Ok(bytes) = crate::world::read_all(&self.w.remote_raw, &key) else {
-                return false;
-            };
-            let image = self.staged_image(key, &bytes);
-            let (Some(file), Some(image)) = (crate::world::decoded(&bytes), image) else {
-                return false;
-            };
-            file.fields.commit == image.db_size()
-                && file
-                    .pages
-                    .iter()
-                    .all(|(pgno, page)| image.page(pgno.get()).is_some_and(|held| **held == *page))
-        })
     }
 
     /// The database the model says the engine's level-0 file `key` was staged from: the model's
@@ -3679,6 +3572,11 @@ impl Runner {
         if op != MetaOp::Save {
             self.staging_disturbed = true;
         }
+        let listed = |w: &World| {
+            w.staged_files()
+                .map_err(|err| bug_fault(format!("the run could not list staging: {err}")))
+        };
+        let before = listed(&self.w)?;
         let newest = match op {
             MetaOp::FlipNewestByte | MetaOp::TruncateNewest | MetaOp::DeleteNewest => {
                 self.w.newest_staged()
@@ -3744,6 +3642,16 @@ impl Runner {
                 bytes.truncate(half);
             }),
         };
+        // A file the edit took (or put back at another size) may be the one a send holds open.
+        let after = listed(&self.w)?;
+        let removed = (before.iter())
+            .filter(|file| {
+                !after
+                    .iter()
+                    .any(|kept| kept.key == file.key && kept.size == file.size)
+            })
+            .map(|file| file.size);
+        self.unstaged_open = removed.fold(self.unstaged_open, u64::max);
         if op == MetaOp::DeleteNewest
             && matches!(done, Ok(true))
             && let Some(key) = newest
@@ -4619,7 +4527,6 @@ fn capped(
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
         | Event::CounterUncompared { .. }
-        | Event::StagingShort { .. }
         | Event::Replaced { .. }
         | Event::CorruptInput { .. } => return Ok(()),
     };
