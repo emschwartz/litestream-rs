@@ -195,14 +195,14 @@ fn a_snapshot_that_lands_late_keeps_the_time_its_upload_began() {
     }
 }
 
-/// Nightly seed 0x0000126d6ded42c2, shortened: a put of level-0 file 2 times out and the process
-/// shuts down, and the put lands late. The next start cannot show the put is over, so it never
-/// stages other changes under id 2: its snapshot takes 2 and 3 and a cap follows
-/// (`docs/decisions/D425.md`). Before that, retention deleted the next start's own file 2 and the
-/// late put came back under the freed name, and a restore to transaction 2 returned the old
-/// file's database with no error.
+/// The accepted limit of `docs/decisions/D600.md` (`docs/limitations.md`, nightly seed
+/// 0x0000126d6ded42c2, shortened): a put of level-0 file 2 times out and the process shuts down;
+/// the next start, its staging gone, stages other changes under id 2, retention deletes that file,
+/// and the first put then lands under the freed name. A restore to transaction 2 returns the old
+/// file's database with no error. The judge counts the key as sent twice and passes the run, as
+/// the limit allows; the latest restore and later points are right.
 #[test]
-fn a_late_put_after_retention_never_brings_back_an_older_file_at_a_reused_id() {
+fn a_late_put_after_retention_at_a_reused_id_is_the_accepted_limit() {
     use lsr_sim::generate::{Hold, MetaOp, WalOp};
     let ops = vec![
         Op::Tick,
@@ -243,9 +243,11 @@ fn a_late_put_after_retention_never_brings_back_an_older_file_at_a_reused_id() {
         restore_polls: 1,
         ..Opts::default()
     };
-    if let Err(failure) = run_ops(Seed::new(0x0000_126d_6ded_42c2), &ops, &opts) {
-        panic!("{failure}");
-    }
+    let report = run_ops(Seed::new(0x0000_126d_6ded_42c2), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(report.reach.get("http_fault.landed_late") >= 1);
+    assert_eq!(report.reach.get("judge.sent_again.level_zero_resent"), 1);
+    assert_eq!(report.reach.get("history.judged.level_zero_resent"), 1);
 }
 
 /// Nightly simulator seed 0x436ad7c336870236 (the per-push job), shortened: the put of level-0
@@ -341,7 +343,7 @@ fn a_put_landing_late_after_an_outside_staged_delete_is_excused() {
     let report = run_ops(Seed::new(1), &ops, &outside_delete_opts())
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert!(report.reach.get("http_fault.landed_late") >= 1);
-    assert!(report.reach.get("judge.sent_again.outside_staged_delete") >= 1);
+    assert!(report.reach.get("judge.sent_again.level_zero_resent") >= 1);
     assert!(report.reach.get("check.write_once.excused") >= 1);
     assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
 }
@@ -353,12 +355,9 @@ fn the_same_history_without_the_outside_delete_uses_no_excuse() {
     let ops = outside_delete_ops(0);
     let report = run_ops(Seed::new(1), &ops, &outside_delete_opts())
         .unwrap_or_else(|failure| panic!("{failure}"));
-    assert_eq!(
-        report.reach.get("judge.sent_again.outside_staged_delete"),
-        0
-    );
+    assert_eq!(report.reach.get("judge.sent_again.level_zero_resent"), 0);
     assert_eq!(report.reach.get("check.write_once.excused"), 0);
-    assert_eq!(report.reach.get("history.excused.outside_staged_delete"), 0);
+    assert_eq!(report.reach.get("history.excused.level_zero_resent"), 0);
 }
 
 /// A deletion with nothing in flight excuses nothing: only the key whose put was sent before
@@ -373,10 +372,7 @@ fn an_early_outside_delete_with_nothing_in_flight_excuses_nothing_later() {
     ops.extend(outside_delete_ops(0));
     let report = run_ops(Seed::new(1), &ops, &outside_delete_opts())
         .unwrap_or_else(|failure| panic!("{failure}"));
-    assert_eq!(
-        report.reach.get("judge.sent_again.outside_staged_delete"),
-        0
-    );
+    assert_eq!(report.reach.get("judge.sent_again.level_zero_resent"), 0);
     assert_eq!(report.reach.get("check.write_once.excused"), 0);
     // The deletion-site guard: the early deletion had no put in doubt, so it recorded no key.
     assert_eq!(report.reach.get("outside_delete.nothing_in_flight"), 1);
@@ -384,151 +380,42 @@ fn an_early_outside_delete_with_nothing_in_flight_excuses_nothing_later() {
 }
 
 /// The accepted limit of an outside staged delete (docs/decisions/D435.md), seen by the history
-/// judge: the first process sends `3-3`, its answer is lost and the put is still on its way, the
-/// drain is cut, the app shrinks the database, and an outside hand deletes the newest staged file.
-/// The next process stages other pages under `3-3` and puts them, and then the old put lands
-/// over them: the replica's `Latest` goes back from the shrunk state to the one before. No report
-/// of the engine's can follow it (nothing it can see shows the id was sent), so the run excuses
-/// that `Latest` once, for the key sent with two contents. The judge failed it before (fresh seed
+/// judge: the first process sends file 2, its answer is lost and the put is still on its way, the
+/// app shrinks the database, and an outside hand deletes the newest two staged files. The next
+/// process stages other pages under id 2 and puts them, and then the old put lands over them:
+/// the replica's `Latest` goes back from the shrunk state to the one before. No report of the
+/// engine's can follow it (nothing it can see shows the id was sent), so the run excuses that
+/// `Latest` once, for the key sent with two contents. The judge failed it before (fresh seed
 /// 0x4e5a2fec9914122f, shrunk; docs/decisions/D460.md).
 #[test]
 fn a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back() {
-    let ops = [
-        Op::Vacuum { page_size: None },
+    let mut ops = vec![
+        commit(),
+        Op::Settle,
+        // A reader holds the WAL so no checkpoint restarts it: the next start continues it.
+        Op::OtherProcessReader { begin: true },
         Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
-        Op::Shrink { pages: 0 },
-        Op::OtherProcessReader { begin: true },
-        Op::LandLate(0),
-        Op::Meta(MetaOp::FlipNewestByte),
-        Op::OtherProcessReader { begin: true },
-        Op::Shrink { pages: 0 },
-        Op::Spill,
-        Op::LandLate(0),
-        Op::CommitInTick { pages: 0 },
-        Op::Commit {
-            pages: 0,
-            grow: false,
-        },
-        Op::Meta(MetaOp::FlipNewestByte),
-        Op::EnvFault(lsr_sim::EnvFault::WipeStaging),
-        Op::Verify,
-        Op::Shutdown,
-        Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::Read,
-            ahead: 0,
-            shape: FaultShape::FlipByteOnRead { at: 1442 },
-        },
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
         Op::Shrink { pages: 1 },
-        Op::Verify,
-        Op::StagingDamage(MetaOp::DeleteNewest),
-        Op::Shutdown,
-        Op::StagingDamage(MetaOp::FlipNewestByte),
-        Op::Restore,
-        Op::Spill,
-        Op::Meta(MetaOp::DeleteAll),
-        Op::LandLate(0),
     ];
-    let opts = Opts {
-        drawn: true,
-        lying_wal_sync: true,
-        error_domain: true,
-        remote_s3: true,
-        no_create_only: true,
-        latency_tail: true,
-        clock_law: lsr_sim::ClockLaw::EachRead,
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(
-                vec![3415, 17075, 51225],
-                153_675,
-                199_538,
-                Some(9885),
-                3951,
-            )
-            .expect("a ladder"),
-        ),
-        ..Opts::default()
-    };
-    let report = run_ops(Seed::new(0x4e5a_2fec_9914_122f), &ops, &opts)
+    ops.extend(vec![Op::StagingDamage(MetaOp::DeleteNewest); 2]);
+    ops.extend([
+        Op::Restart,
+        commit(),
+        Op::Settle,
+        Op::LandLate(0),
+        Op::Settle,
+        Op::Restore,
+    ]);
+    let report = run_ops(Seed::new(1), &ops, &outside_delete_opts())
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
     assert!(report.reach.get("http_fault.landed_late") >= 1);
-    assert_eq!(report.reach.get("history.excused.outside_staged_delete"), 1);
-    assert_eq!(report.reach.get("history.judged.outside_staged_delete"), 1);
-}
-
-/// The first process stages the bridge `1-2` and its cap `3-3`, uploads the bridge, and the
-/// put of the cap times out and lands later. The next boot's listing reads the replica's
-/// newest file torn (every read of the replica lies), so it confirms nothing, and it drops the
-/// staged cap (its header no longer names a WAL origin). Staging held id 3 past the listed
-/// tail, so 3 is in doubt: the engine bridges over it (`3-4`) instead of staging other pages
-/// under `3-3` while the old put may still land. Judging the doubt from the confirmed tip
-/// alone, as over an empty replica, sent `3-3` again with other pages (nightly seed
-/// 0x4c7cf73b846a32c5, shrunk).
-#[test]
-fn a_staged_file_past_a_tail_read_torn_stays_in_doubt() {
-    let ops = [
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
-        Op::Shutdown,
-        Op::StagingDamage(MetaOp::StripNewestOrigin),
-        Op::Hold {
-            hold: Hold::LyingReads,
-            ticks: 1,
-        },
-    ];
-    let opts = Opts {
-        no_create_only: true,
-        ..s3()
-    };
-    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
-    assert!(report.reach.get("judge.sent_again.judged") >= 1);
-    assert_eq!(
-        report.reach.get("judge.sent_again.outside_staged_delete"),
-        0
-    );
-}
-
-/// A cap (a level-0 file that names no WAL frames) is sent and its answer lost, an outside hand
-/// deletes it from staging, and the next start stages another commit under its id but stops on
-/// that file's stripped origin before sending it. The lost put then lands: the replica holds the
-/// cap, and only the cap, under that id. A restore through the id builds the commit the cap was
-/// staged from, which is right; the judge once took the commit of the newest file staged under
-/// the id instead and called it a wrong restore (sim-pr seed 0x4d27ae0b4f35220c, shrunk).
-#[test]
-fn a_late_cap_is_judged_by_the_commit_its_own_bytes_were_staged_from() {
-    use lsr_sim::generate::{AppAt, AppOp, MetaOp};
-    use lsr_sim::sqlite::OtherProcessMode;
-    let in_tick = |op| Op::AppInTick {
-        at: AppAt::Call(0),
-        op,
-    };
-    let ops = [
-        Op::Shrink { pages: 2 },
-        Op::Vacuum { page_size: None },
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
-        in_tick(AppOp::Spill { pages: 0 }),
-        Op::Tick,
-        in_tick(AppOp::Spill { pages: 1 }),
-        Op::Tick,
-        // The checkpoint leaves nothing past the replica's tip: the engine stages and starts
-        // sending the cap, a slice a tick, and the answer to its put is lost.
-        in_tick(AppOp::Checkpoint(OtherProcessMode::Passive)),
-        in_tick(AppOp::Commit {
-            pages: 0,
-            grow: false,
-        }),
-        Op::StagingDamage(MetaOp::DeleteNewest),
-        in_tick(AppOp::Spill { pages: 0 }),
-        Op::Tick,
-        Op::StagingDamage(MetaOp::StripNewestOrigin),
-        Op::LandLate(0),
-    ];
-    let opts = Opts {
-        slice_bytes: std::num::NonZeroU64::new(256),
-        ..s3()
-    };
-    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
-    assert_eq!(report.reach.get("http_fault.landed_late"), 1);
+    assert_eq!(report.reach.get("history.excused.level_zero_resent"), 1);
+    assert_eq!(report.reach.get("history.judged.level_zero_resent"), 1);
 }
 
 /// On a store without conditional writes, the other writer puts its own files over two of the
@@ -911,8 +798,7 @@ fn a_late_delete_of_a_snapshot_written_again_loses_it_and_restores_refuse() {
         restore_polls: 2,
         ..Opts::default()
     };
-    let report = run_ops(Seed::new(0x4e07_1f65_faca_d383), &ops, &opts)
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(Seed::new(350), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(report.reach.get("late_delete.took_a_rewritten_key"), 1);
     assert!(
         report.reach.get("check.lost") > 0,

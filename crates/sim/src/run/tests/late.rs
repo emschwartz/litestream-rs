@@ -354,20 +354,14 @@ fn a_late_compaction_output_is_judged_by_the_level_it_was_planned_from() {
     }
 }
 
-/// Process 1's first file is the bridge `0000/1-2` and its cap `0000/3-3` (docs/decisions/D431.md);
-/// the cap's put, its first single put, is kept to land late. Staging is wiped and process 1
-/// dies. Process 2 boots with nothing staged, bridges `3-4` over the id a put may still take,
-/// and the late `3-3` lands beside its bridge: nothing stops (it failed so on the old code, whose
-/// late put was of the first file `1-1`). With one more restart, process 2
-/// stages its bridge and dies before it uploads it, and process 3 boots from that staging: the
-/// late put lands beside process 3's bridge, and nothing stops either. Before every first file was
-/// a bridge, a process 2 over an empty replica staged `1-1` with other bytes and a late put of
-/// process 1's `1-1` stopped it for another writer, a stop the simulator had to excuse
-/// (docs/decisions/D399.md, removed).
+/// Process 1's upload of 0000/1-1 is kept to land late. Staging is wiped and process 1 dies;
+/// process 2 boots with nothing staged and stages its own 1-1, then process 1's upload lands.
+/// Nothing process 2 can read tells that object from another writer's, so its stop for another
+/// writer is expected. A late upload of the running process's own excuses no such stop.
 #[test]
-fn a_late_put_of_an_earlier_process_stops_no_later_process() {
+fn a_stop_over_an_earlier_process_late_upload_is_expected() {
     use lsr_store_s3::{Fault, Shape};
-    for restarts in [1, 2] {
+    for earlier in [true, false] {
         let mut runner = Runner::configured(
             Seed::new(1),
             &Opts {
@@ -376,79 +370,84 @@ fn a_late_put_of_an_earlier_process_stops_no_later_process() {
             },
         );
         let wire = wire(&runner);
-        wire.push(Fault::LandsLate { on: Shape::Put });
-        for _ in 0..20 {
-            if wire.late() == 1 {
-                break;
-            }
-            apply_all(&mut runner, &[Op::Tick]);
+        let late = || wire.push(Fault::LandsLate { on: Shape::Put });
+        apply_all(&mut runner, &[Op::Tick]);
+        if earlier {
+            late();
+            apply_all(&mut runner, &[commit_op(), Op::Tick, Op::Tick]);
         }
-        assert_eq!(
-            wire.late(),
-            1,
-            "{restarts}: {:?}",
-            runner.w.remote_raw.stored()
-        );
         let wipe = [Op::Meta(MetaOp::DeleteAll), Op::Crash(CrashKind::Process)];
         apply_all(&mut runner, &wipe);
         apply_all(&mut runner, &[Op::Tick]);
-        if restarts == 2 {
-            apply_all(&mut runner, &[Op::Crash(CrashKind::Process), Op::Tick]);
+        assert_eq!(
+            runner.staging_lost_at,
+            Some(runner.processes),
+            "process 2 booted with nothing staged"
+        );
+        if !earlier {
+            late();
+            apply_all(&mut runner, &[commit_op(), Op::Tick, Op::Tick]);
         }
+        assert_eq!(wire.late(), 1);
         assert!(runner.land_late(0).unwrap());
-        for _ in 0..20 {
-            if let Step::Stopped(cause) = runner.step(None).unwrap().0 {
-                panic!("{restarts}: stopped {cause:?}");
-            }
+        if earlier {
+            let stop = (0..20).find_map(|_| match runner.step(None).unwrap().0 {
+                Step::Stopped(cause) => Some(cause),
+                Step::Ran | Step::Degraded(_) | Step::Drained(_) | Step::Crashed => None,
+            });
+            assert_eq!(stop, Some(StopCause::OtherWriter));
         }
-        runner
-            .finish()
-            .unwrap_or_else(|v| panic!("{restarts}: {v}"));
+        assert_eq!(runner.stop_expected(StopCause::OtherWriter), earlier);
     }
 }
 
-/// Process 1 put 0000/1-1 and its put of 0000/2-2 is kept to land late; staging is wiped and
-/// process 1 dies. Process 2 boots over the replica's 1-1 with nothing staged, so the id after
-/// it may still be taken by process 1's put: it bridges that id (0000/2-3) instead of staging
-/// its own 2-2, and the late 2-2 lands beside the bridge, which reaches past it, so nothing
-/// stops for another writer and the run passes (docs/decisions/D425.md). Before the bridge,
-/// process 2 staged 2-2 with other bytes and the late put stopped it.
+/// As [`a_stop_over_an_earlier_process_late_upload_is_expected`], with one more restart: process
+/// 2 boots with nothing staged and stages its own 1-1, then dies before it uploads it. Process 3
+/// boots from that staging, so its boot says nothing was lost, yet it holds no copy of process
+/// 1's upload either. When that upload lands, process 3's stop for another writer is expected.
 #[test]
-fn a_late_put_of_a_dead_process_lands_beside_the_next_process_bridge() {
+fn a_stop_over_a_late_upload_older_than_the_staging_the_process_booted_from_is_expected() {
     use lsr_store_s3::{Fault, Shape};
-    let starts = [vec![Op::Shutdown], vec![Op::Tick, Op::Tick, Op::Tick]];
-    for start in starts {
-        for after_boot in 0..4 {
-            let mut runner = Runner::configured(
-                Seed::new(1),
-                &Opts {
-                    remote_s3: true,
-                    ..Opts::default()
-                },
-            );
-            let wire = wire(&runner);
-            apply_all(&mut runner, &start);
-            apply_all(&mut runner, &[Op::Tick]);
-            wire.push(Fault::LandsLate { on: Shape::Put });
-            apply_all(&mut runner, &[commit_op(), Op::Tick, Op::Tick]);
-            let wipe = [Op::Meta(MetaOp::DeleteAll), Op::Crash(CrashKind::Process)];
-            apply_all(&mut runner, &wipe);
-            apply_all(&mut runner, &[Op::Tick]);
-            for _ in 0..after_boot {
-                apply_all(&mut runner, &[Op::Tick]);
-            }
-            assert_eq!(wire.late(), 1, "{start:?} {after_boot}");
-            assert!(runner.land_late(0).unwrap());
-            for _ in 0..20 {
-                if let Step::Stopped(cause) = runner.step(None).unwrap().0 {
-                    panic!("{start:?} {after_boot}: stopped {cause:?}");
-                }
-            }
-            runner
-                .finish()
-                .unwrap_or_else(|v| panic!("{start:?} {after_boot}: {v}"));
-        }
-    }
+    let mut runner = Runner::configured(
+        Seed::new(1),
+        &Opts {
+            remote_s3: true,
+            ..Opts::default()
+        },
+    );
+    let wire = wire(&runner);
+    apply_all(&mut runner, &[Op::Tick]);
+    wire.push(Fault::LandsLate { on: Shape::Put });
+    apply_all(&mut runner, &[commit_op(), Op::Tick, Op::Tick]);
+    let wipe = [Op::Meta(MetaOp::DeleteAll), Op::Crash(CrashKind::Process)];
+    apply_all(&mut runner, &wipe);
+    apply_all(&mut runner, &[Op::Tick]);
+    let lost = runner.staging_lost_at;
+    assert_eq!(
+        lost,
+        Some(runner.processes),
+        "process 2 booted with nothing staged"
+    );
+    // Process 2 stages its snapshot, and dies before it uploads it.
+    apply_all(&mut runner, &[Op::Tick]);
+    assert!(
+        runner.w.remote_raw.stored().is_empty(),
+        "process 2 uploaded nothing"
+    );
+    apply_all(&mut runner, &[Op::Crash(CrashKind::Process), Op::Tick]);
+    assert_eq!(
+        runner.staging_lost_at, lost,
+        "process 3 booted from process 2's staging"
+    );
+    assert!(runner.processes > lost.unwrap());
+    assert_eq!(wire.late(), 1);
+    assert!(runner.land_late(0).unwrap());
+    let stop = (0..20).find_map(|_| match runner.step(None).unwrap().0 {
+        Step::Stopped(cause) => Some(cause),
+        Step::Ran | Step::Degraded(_) | Step::Drained(_) | Step::Crashed => None,
+    });
+    assert_eq!(stop, Some(StopCause::OtherWriter));
+    assert!(runner.stop_expected(StopCause::OtherWriter));
 }
 
 /// A delete that lands late after its key was put again takes the new copy. When the engine

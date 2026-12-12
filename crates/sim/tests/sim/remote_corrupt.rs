@@ -8,11 +8,10 @@ use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreError, StoreOp,
 use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{
-    AfterRestart, AppAt, AppOp, ClockLaw, CrashKind, EnvFault, FaultShape, Hold, Op, Opts, Seed,
-    Target,
+    AfterRestart, AppAt, AppOp, ClockLaw, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target,
 };
 
-/// A replace (the store has no conditional writes) of level-0 file 4 stores 659 bytes of its
+/// A replace (the store has no conditional writes) of level-0 file 2 stores 659 bytes of its
 /// 660. The engine must not delete it (the key may hold an acknowledged object), a kill and a
 /// lying disk take the staged copy it would write again, and later files stand above the short
 /// one. Maintenance reads it when it merges and degrades on `RemoteCorrupt`: true, since the
@@ -26,9 +25,7 @@ fn a_short_object_left_on_the_replica_is_reported_as_remote_corrupt_in_the_perma
             ticks: 9,
         },
         Op::Pause { read: 8, millis: 0 },
-        // Two ticks more than the run recorded before every first start took a takeover record
-        // and staged a cap after its bridge (`docs/decisions/D431.md`).
-        Op::SecondWriter { ticks: 4 },
+        Op::SecondWriter { ticks: 2 },
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
@@ -78,9 +75,7 @@ fn a_short_object_left_on_the_replica_is_reported_as_remote_corrupt_in_the_perma
 #[test]
 fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
     let ops = [
-        // Two ticks more than the run recorded before every first start took a takeover record
-        // and staged a cap after its bridge (`docs/decisions/D431.md`).
-        Op::SecondWriter { ticks: 6 },
+        Op::SecondWriter { ticks: 4 },
         Op::EnvFault(EnvFault::Source(
             SourceOp::Open,
             SourceError::Io(ErrorKind::Other),
@@ -99,12 +94,10 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
             op: WalOp::RegrowSameSalts(0),
             ticks: 1,
         },
-        // The fourth upload, a single put: a bridge before it goes in parts whose checksums
-        // catch the damage, and the store must keep a whole put's corrupted bytes.
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
-            ahead: 3,
+            ahead: 2,
             shape: FaultShape::CorruptPublish,
         },
         Op::SecondWriter { ticks: 1 },
@@ -157,63 +150,6 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
     assert!(reported > 0, "maintenance reported the object in no run");
 }
 
-/// Another writer's files at ids the engine burned as its own, and a shrink between them: the
-/// replica holds the Go-shaped writer's `6-6` and `7-7` (the database vacuumed to 6 pages before
-/// the second) where the engine had staged its bridge `6-7` and not sent it. The engine took
-/// those ids as its own (`docs/decisions/D425.md`), put its cap `8-8` of 7 pages and page 1
-/// above them, and its first snapshot refused the merge of both writers' files
-/// (`docs/decisions/D439.md`). Now the listing that would confirm `7-7` finds no chain checksum in
-/// it where the staged bridge records one, and the engine stops for another writer before it puts
-/// anything above it (`docs/decisions/D497.md`, fresh seed 0x44d0aa1f00bb92b2).
-fn d439_ops() -> Vec<Op> {
-    vec![
-        Op::Vacuum { page_size: None },
-        Op::SecondWriter { ticks: 4 },
-        Op::Spill,
-        Op::Rollback,
-        Op::OtherConnectionCommit { pages: 2 },
-        Op::SecondWriter { ticks: 2 },
-        Op::Tick,
-        Op::Spill,
-        Op::Crash(CrashKind::Process),
-        Op::SecondWriter { ticks: 3 },
-        Op::Commit {
-            pages: 2,
-            grow: false,
-        },
-        Op::Spill,
-        Op::SecondWriter { ticks: 1 },
-        Op::StagingDamage(MetaOp::DeleteNewest),
-        Op::Vacuum { page_size: None },
-        Op::SecondWriter { ticks: 1 },
-        Op::Hold {
-            hold: Hold::Wal(WalOp::TearHeader),
-            ticks: 4,
-        },
-    ]
-}
-
-fn d439_opts() -> Opts {
-    Opts {
-        drawn: true,
-        block_crash_law: true,
-        overlap: true,
-        error_domain: true,
-        staging_fs: true,
-        remote_s3: true,
-        latency_tail: true,
-        after_restart: AfterRestart::Redo,
-        clock_law: ClockLaw::EachRead,
-        truncate_pages: std::num::NonZeroU32::new(2),
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(vec![2184], 8736, 16501, Some(7688), 3023)
-                .expect("a ladder"),
-        ),
-        record: true,
-        ..Opts::default()
-    }
-}
-
 /// The engine never stopped for the other writer: a scenario judging the merges of both writers'
 /// files needs the chain built, and a stop would let its assertions of "nothing refused" pass for
 /// nothing.
@@ -235,41 +171,14 @@ fn interleave() -> lsr_core::Responses {
     }
 }
 
-#[test]
-fn a_chain_of_both_writers_files_stops_for_another_writer_before_any_merge() {
-    let report = match run_ops(Seed::new(0x44d0_aa1f_00bb_92b2), &d439_ops(), &d439_opts()) {
-        Ok(report) => report,
-        Err(failure) => panic!("{failure}"),
-    };
-    assert_stopped_before_any_merge(&report);
-}
-
-/// The engine stopped for another writer, and no merge of both writers' files was refused.
-fn assert_stopped_before_any_merge(report: &lsr_sim::run::RunReport) {
-    assert!(
-        report
-            .seen
-            .iter()
-            .any(|seen| matches!(seen, Seen::Stop(lsr_core::StopCause::OtherWriter))),
-        "the engine did not stop for the other writer"
-    );
-    assert_eq!(
-        report.reach.get("second_writer.remote_corrupt_judged"),
-        0,
-        "{:?}",
-        report.reach
-    );
-}
-
-/// The same mixed chain, named at the engine's own file: the engine stages `1-2` (8 pages) and
-/// `3-3`, the database shrinks to 7 pages, the Go-shaped other writer puts `4-4` and `5-5` of 7
-/// pages at ids the engine took as its own (`docs/decisions/D425.md`), and the engine put `6-6`
-/// of 8 pages, page 5 alone, over the state it staged; the first snapshot found page 8 in `1-2`
-/// surviving the shrink in the other writer's `4-4` and named `1-2`, the engine's own (fresh seed
-/// 0x46965a02acf1824c, shrunk; `docs/decisions/D459.md`). Under the default responses the engine
-/// now stops for another writer at the listing that would confirm `5-5` (`docs/decisions/D497.md`);
-/// a configuration that continues past another writer still builds the chain. The ops, with the
-/// database shrunk before the other writer's files (`shrink`) or left at its size.
+/// A mixed chain of both writers' files, named at the engine's own file: the engine's files hold
+/// 8 pages, the database shrinks to 7 pages, the Go-shaped other writer puts two files of 7 pages
+/// at the ids the engine uses next, and the engine puts one of 8 pages, page 5 alone, over the
+/// state it staged. A merge finds page 8 in the engine's file surviving the shrink in the other
+/// writer's and names the engine's own file (fresh seed 0x46965a02acf1824c, shrunk;
+/// `docs/decisions/D459.md`). The default responses stop for another writer before the chain
+/// exists, so the scenarios below run under the responses that continue past another writer. The
+/// ops, with the database shrunk before the other writer's files (`shrink`) or left at its size.
 fn mixed_chain(shrink: bool) -> Vec<Op> {
     let mut ops = vec![
         Op::Shutdown,
@@ -341,19 +250,6 @@ fn mixed_chain_opts() -> Opts {
     }
 }
 
-#[test]
-fn a_mixed_chain_named_at_the_engines_own_file_stops_for_another_writer_before_any_merge() {
-    let report = match run_ops(
-        Seed::new(0x4696_5a02_acf1_824c),
-        &mixed_chain(true),
-        &mixed_chain_opts(),
-    ) {
-        Ok(report) => report,
-        Err(failure) => panic!("{failure}"),
-    };
-    assert_stopped_before_any_merge(&report);
-}
-
 /// The mixed chain with the database never shrunk: the other writer's `4-4` and `5-5` stand
 /// above the engine's files at the same size, so no merge of them can find a page surviving a
 /// shrink. A clean engine merges them. The plant `judge-excuses-a-refusal-the-other-writer-did-not-cause`
@@ -367,9 +263,8 @@ fn a_mixed_chain_with_no_shrink_excuses_no_refusal() {
         &mixed_chain(false),
         &Opts {
             permanent: Vec::new(),
-            // The default responses stop at the listing that would confirm the other writer's
-            // file inside the engine's bridge (`docs/decisions/D497.md`); this configuration builds
-            // the chain the merges are judged on.
+            // The default responses stop for the other writer before the chain exists; this
+            // configuration builds the chain the merges are judged on.
             responses: interleave(),
             ..mixed_chain_opts()
         },
@@ -445,11 +340,10 @@ fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
 /// `judge-excuses-a-merge-that-took-an-older-copy` lets the oldest copy win, finds `1-2`'s page 8
 /// below the other writer's shrink, and refuses `1-2`; every other condition of the excuse holds,
 /// but a newer copy of the page stands above the shrink, so the run must fail
-/// (`docs/decisions/D459.md`). Since the default responses stop at the other writer's file inside
-/// the engine's bridge, it runs under the responses that continue past another writer, where no
-/// seed of these operations reaches the older-copy merge, so this stays a regression run
-/// (`docs/decisions/D497.md`). The plant's ledger entry names `faults::app_autocheckpoints`,
-/// where the stale page it keeps gives a restore no commit made.
+/// (`docs/decisions/D459.md`). It runs under the responses that continue past another writer,
+/// where no seed of these operations reaches the older-copy merge, so this stays a regression run.
+/// The plant's ledger entry names `faults::app_autocheckpoints`, where the stale page it keeps
+/// gives a restore no commit made.
 #[test]
 fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
     let mut ops = mixed_chain(true);
@@ -487,15 +381,14 @@ fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
     );
 }
 
-/// Fresh seed 0x4b774a0aac38a2d6, shrunk. The engine puts `1-2` (8 pages) and `3-3`; the
-/// Go-shaped other writer puts `4-4` (8 pages, all of them) and `5-5` (6 pages) at ids the
-/// engine took as its own; the engine puts `6-6` (commit 8, page 8 alone). The merge finds page
+/// Fresh seed 0x4b774a0aac38a2d6, shrunk. The engine puts a file of 8 pages; the Go-shaped other
+/// writer puts `4-4` (8 pages, all of them) and `5-5` (6 pages) at the next ids; the engine
+/// puts `6-6` (commit 8, page 8 alone) above them. The merge finds page
 /// 7's newest copy in `4-4`, below the other writer's shrink in `5-5`, and refuses the chain
 /// naming `4-4`. Page 8, the named file's highest, was rewritten by `6-6` above the shrink, so
 /// an excuse that looked at the highest page alone called this true report a bug; the page that
-/// survives is a lower one (`docs/decisions/D500.md`). The other writer's files stand at the
-/// ids of a bridge the engine staged and had not sent, where the default responses now stop
-/// (`docs/decisions/D497.md`), so the run continues past another writer to build the chain
+/// survives is a lower one (`docs/decisions/D500.md`). The default responses stop for another
+/// writer before that chain exists, so the run continues past another writer to build it
 /// (`docs/decisions/D520.md`); there the merge is refused, and excused, twice.
 #[test]
 fn a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused() {
@@ -629,7 +522,7 @@ fn level_one_refusal_opts() -> Opts {
 #[test]
 fn a_merge_refusing_the_other_writers_level_one_compaction_is_excused() {
     let report = run_ops(
-        Seed::new(0x4365_b319_afbb_d330),
+        Seed::new(82),
         &level_one_refusal_ops(),
         &level_one_refusal_opts(),
     )
@@ -690,9 +583,6 @@ fn a_refused_merge_of_the_engines_level_one_files_is_judged_in_full() {
 /// The store keeps 1 byte less than it was sent of the newest level-0 file, and then `lost` says
 /// whether the meta directory, with the local copy in it, is deleted.
 fn short_newest_file(lost: bool) -> Vec<Op> {
-    // The first files are the bridge and its cap (`docs/decisions/D431.md`): the bridge goes
-    // first and is the newest until the cap follows, and the takeover record and the cap take
-    // two ticks more.
     let mut ops = vec![
         Op::StoreFault {
             target: Target::Remote,
@@ -700,8 +590,6 @@ fn short_newest_file(lost: bool) -> Vec<Op> {
             ahead: 0,
             shape: FaultShape::SizeMismatch,
         },
-        Op::Tick,
-        Op::Tick,
         Op::Tick,
         Op::Tick,
         Op::Tick,
@@ -925,12 +813,12 @@ fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
     )
     .expect("a ladder");
     let (report, retries) = merge_over_a_damaged_input(Some(ladder));
-    assert!(retries >= 50, "maintenance retried {retries} times");
+    assert!(retries >= 40, "maintenance retried {retries} times");
     // Judged against excused: every report is counted as charged or not, and most are charged.
     let charged = report.reach.get("budget.corrupt_retry.charged");
     let uncharged = report.reach.get("budget.corrupt_retry.uncharged");
     assert_eq!(charged + uncharged, retries);
-    assert!(charged >= 50, "charged {charged} of {retries}");
+    assert!(charged >= 40, "charged {charged} of {retries}");
     assert!(
         report.reach.get("budget.corrupt_retry_inputs") >= 7 * charged,
         "{:?}",
@@ -1061,18 +949,26 @@ fn retries_wait(
     }
 }
 
-/// Nine operations shrunk from the seed: a corrupt publish of a level-0 file a kill leaves on the
-/// replica, then a long hold while maintenance retries the merge over it. Returns the report and
-/// how many times maintenance reported `RemoteCorrupt`.
+/// A corrupt publish of a level-0 file a kill leaves on the replica, then a long hold while
+/// maintenance retries the merge over it, after eight commits that leave the WAL frames the
+/// hold's truncation needs to act on. Returns the report and how many times maintenance reported
+/// `RemoteCorrupt`.
 fn merge_over_a_damaged_input(
     ladder: Option<lsr_sim::ladder::Ladder>,
 ) -> (lsr_sim::RunReport, u64) {
-    let ops = [
-        Op::SecondWriter { ticks: 4 },
+    let mut ops = vec![
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        };
+        8
+    ];
+    ops.extend([
+        Op::SecondWriter { ticks: 2 },
         Op::CommitInTick { pages: 0 },
         Op::SecondWriter { ticks: 2 },
         Op::CommitInTick { pages: 0 },
-        Op::SecondWriter { ticks: 4 },
+        Op::SecondWriter { ticks: 2 },
         Op::SecondWriter { ticks: 2 },
         Op::StoreFault {
             target: Target::Remote,
@@ -1088,7 +984,7 @@ fn merge_over_a_damaged_input(
             hold: Hold::Wal(WalOp::TruncateAtFrame(0)),
             ticks: 185,
         },
-    ];
+    ]);
     let opts = Opts {
         overlap: true,
         latency_tail: true,

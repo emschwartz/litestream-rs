@@ -108,12 +108,10 @@ fn a_run_without_a_judge_counts_no_judgement() {
     reason = "a failure is reported once, at the end of a run"
 )]
 fn tainted(seed: u64, judge: GoJudge) -> Result<lsr_sim::RunReport, lsr_sim::Failure> {
-    let mut ops = vec![
+    let ops = [
         Op::WalDamage {
             op: WalOp::TruncateAtFrame(0),
-            // Two ticks more than before a first start took a takeover record and staged a cap
-            // after its bridge (`docs/decisions/D431.md`).
-            ticks: 6,
+            ticks: 4,
         },
         Op::SecondWriter { ticks: 1 },
         Op::EnvFault(EnvFault::WipeStaging),
@@ -127,12 +125,6 @@ fn tainted(seed: u64, judge: GoJudge) -> Result<lsr_sim::RunReport, lsr_sim::Fai
             shape: FaultShape::Hang,
         },
     ];
-    // The restart after the hang bridges past the other writer's files and the level-0
-    // retention after it removes them only once the read-back audit has come round:
-    // half a minute later and a run of ticks.
-    ops.extend(std::iter::repeat_n(Op::Tick, 6));
-    ops.push(Op::ClockJump(30_000));
-    ops.extend(std::iter::repeat_n(Op::Tick, 14));
     let opts = Opts {
         go: Some(judge),
         drawn: true,

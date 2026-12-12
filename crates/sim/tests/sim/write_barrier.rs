@@ -22,8 +22,6 @@ fn a_commit_after_the_checkpoint_counted_its_backlog_is_all_the_barrier_may_add(
         }));
         ops.extend([
             Op::OtherProcessReader { begin: false },
-            // The first tick after the commits only notes the takeover record.
-            Op::Tick,
             Op::AppInTick {
                 at: AppAt::Before(SourceOp::BeginBarrier),
                 op: AppOp::Commit {
@@ -69,8 +67,6 @@ fn a_commit_between_the_sync_and_the_checkpoints_count_is_moved_with_the_backlog
         }));
         ops.extend([
             Op::OtherProcessReader { begin: false },
-            // The first tick after the commits only notes the takeover record.
-            Op::Tick,
             Op::AppInTick {
                 at: AppAt::Before(kind),
                 op: AppOp::Commit {

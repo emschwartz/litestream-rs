@@ -33,8 +33,8 @@ pub const REQUIRED: &[&str] = &[
     // RetentionCutsRestores (ledger: compacted-file-deleted-early)
     "check.deletes.compacted",
     // KeySentWithOtherPages: the keys the law holds (a put of them was answered with a failure
-    // that may still land), apart from those an outside deletion of staging excused
-    // (judge.sent_again.outside_staged_delete, below).
+    // that may still land), apart from the level-0 keys a later process or an outside deletion
+    // of staging excused (judge.sent_again.level_zero_resent, below).
     "judge.sent_again.judged",
     // KeyRewritten: repeat puts of a key compared, apart from the excused keys
     // (check.write_once.excused, below).
@@ -230,7 +230,7 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "second_writer.remote_corrupt_excused",
-        "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the ids a bridge burned, responses that continue past another writer (the default ones stop there, docs/decisions/D497.md) and a shrink between the two writers' files (docs/decisions/D439.md), or a level-1 compaction of the other writer's that shrank below a page no later input rewrote (docs/decisions/D530.md); the scenarios `remote_corrupt::a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused` and `remote_corrupt::a_merge_refusing_the_other_writers_level_one_compaction_is_excused` hold it",
+        "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the engine's own ids, responses that continue past another writer (the default ones stop there, docs/decisions/D497.md) and a shrink between the two writers' files (docs/decisions/D439.md), or a level-1 compaction of the other writer's that shrank below a page no later input rewrote (docs/decisions/D530.md); the scenarios `remote_corrupt::a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused` and `remote_corrupt::a_merge_refusing_the_other_writers_level_one_compaction_is_excused` hold it",
     ),
     (
         "second_writer.remote_corrupt_judged",
@@ -254,7 +254,7 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "check.paths.excused",
-        "chains left unjudged because a file on them holds the older content of a key an outside deletion of staging excused (docs/decisions/D435.md); rare, and `oracle::tests::a_chain_is_excused_only_where_its_file_holds_the_older_content` holds it",
+        "chains left unjudged because a file on them holds the older content of a level-0 key sent again while a put of it was in doubt (docs/decisions/D600.md); rare, and `oracle::tests::a_chain_is_excused_only_where_its_file_holds_the_older_content` holds it",
     ),
     (
         "outside_delete.in_doubt",
@@ -262,27 +262,27 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "outside_delete.nothing_in_flight",
-        "an outside deletion of the newest staged file with no put of it in doubt, which excuses nothing",
+        "an outside deletion of the newest staged file with no put of it in doubt, which leaves no key two contents",
     ),
     (
         "check.write_once.excused",
-        "repeat puts with other bytes under a key an outside deletion of staging excused (docs/decisions/D435.md): it needs a put in doubt, then that deletion, then a reuse; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
+        "repeat puts with other bytes under a level-0 key sent again while a put of it was in doubt (docs/decisions/D600.md): it needs a put in doubt, then a drop, a lost staging directory or an outside deletion, then a reuse; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
     ),
     (
-        "judge.sent_again.outside_staged_delete",
-        "a key sent again with other pages after an outside hand deleted the newest staged file whose put was in doubt, the accepted limit of docs/decisions/D435.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
+        "judge.sent_again.level_zero_resent",
+        "a level-0 key a later process, or the same one after an outside deletion of staging, sent again with other pages while an earlier put of it was in doubt, the accepted limit of docs/decisions/D435.md and D600.md; `late::a_put_landing_late_after_an_outside_staged_delete_is_excused` holds it, and a random run draws it rarely",
     ),
     (
         "tail.first_commit_waits_announced",
         "a tail whose first commit begins inside a retry wait the sync or upload task announced before the tail (docs/decisions/D461.md): it needs a fault that fires in the final drain or idle with a long backoff; `liveness::a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail` holds it",
     ),
     (
-        "history.judged.outside_staged_delete",
-        "a late put landing over a key sent again after an outside deletion of staging, judged for the excuse of docs/decisions/D460.md whatever the verdict; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it",
+        "history.judged.level_zero_resent",
+        "a late put landing over a level-0 key sent again while a put of it was in doubt, judged for the excuse of docs/decisions/D460.md and D600.md whatever the verdict; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it",
     ),
     (
-        "history.excused.outside_staged_delete",
-        "a put in doubt that an outside deletion of staging left landing over the other content sent since under its key (docs/decisions/D460.md): it needs the deletion, a reuse and then the landing; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it, and a random run draws it rarely",
+        "history.excused.level_zero_resent",
+        "a level-0 put in doubt landing over the other content sent since under its key (docs/decisions/D460.md, D600.md): it needs the doubt, a reuse and then the landing; `late::a_late_put_over_a_reused_key_after_an_outside_staged_delete_takes_latest_back` holds it, and a random run draws it rarely",
     ),
     (
         "judge.sent_again.merged",

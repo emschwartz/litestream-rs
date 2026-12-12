@@ -69,7 +69,7 @@ fn slices_of(bytes: u64, slice: u64) -> u64 {
 /// file, one per slice of it and one more. On top come the WAL the drain still has to stage
 /// (each frame's page at LZ4's worst, with room for its LTX header, and one more slice per frame,
 /// as each frame may end a file), and a snapshot of the whole database, which a drain may have
-/// to write. A drain that sends a bridge is owed [`bridge_cap_slices`] more.
+/// to write.
 fn slices_to_drain(slice: u64, page: u64, db_pages: u64, frames: u64, staged: &[u64]) -> u64 {
     let db = ltx_bytes_at_most(db_pages, page);
     let wal = frames.saturating_mul(lz4_bytes_at_most(page).saturating_add(64));
@@ -81,34 +81,20 @@ fn slices_to_drain(slice: u64, page: u64, db_pages: u64, frames: u64, staged: &[
         .fold(frames, u64::saturating_add)
 }
 
-/// The slices of the one-page cap that follows a bridge (docs/decisions/D424.md, D431.md): a
-/// drain is owed them once it has sent a bridge, and only then.
-fn bridge_cap_slices(slice: u64, page: u64) -> u64 {
-    slices_of(ltx_bytes_at_most(1, page), slice).saturating_add(1)
-}
-
-/// Of the level-0 keys in `stored` that end at `tip`, the one a boot reads back (the one that
-/// starts first, so a bridge when there is one, docs/decisions/D431.md, as the engine's
+/// The single-id level-0 key for `tip` in `stored`, the one a boot reads back (as the engine's
 /// `listed_tail` picks it), when `damaged` names it and `torn` says its stored bytes do not
 /// decode whole; `None` otherwise. The store's record alone is not enough: it keeps a key it
-/// damaged once after a whole write over it and after the key is gone, and it names a single-id
-/// file under a sound bridge that ends at the same id (docs/decisions/D478.md).
+/// damaged once after a whole write over it and after the key is gone (docs/decisions/D478.md).
 fn torn_tip(
     tip: Txid,
     stored: &[FileKey],
     damaged: &[FileKey],
     torn: impl Fn(&FileKey) -> bool,
 ) -> Option<FileKey> {
-    let tail = (stored.iter().copied())
-        .filter(|key| key.level() == lsr_core::Level::ZERO && key.range().max() == tip)
-        .min_by_key(|key| key.range().min())?;
-    (damaged.contains(&tail) && torn(&tail)).then_some(tail)
+    let tail = FileKey::staged(tip);
+    (stored.contains(&tail) && damaged.contains(&tail) && torn(&tail)).then_some(tail)
 }
 
-/// Whether `key` is a bridge: a level-0 file of two ids.
-fn is_bridge(key: &FileKey) -> bool {
-    key.level() == lsr_core::Level::ZERO && key.range().min().next() == Some(key.range().max())
-}
 /// Times one drain may be asked again. Each restart boots and settles, so a drain that never
 /// ends would take the tick limit far too long to reach.
 const DRAIN_RESTARTS: u64 = 100;
@@ -548,6 +534,19 @@ struct Runner {
     /// Each level-0 key a request an earlier process sent put when it landed late, with the
     /// digest it put there ([`Self::own_late_stop`]).
     own_late: Vec<(FileKey, u64)>,
+    /// The newest process that booted without staged copies of what earlier processes put: its
+    /// boot cause says staging was empty, damaged, or held files the WAL could not vouch for.
+    /// Kept across restarts: a later process that boots from the staging that process left holds
+    /// no copies of what the processes before it put either (docs/decisions/D407.md).
+    staging_lost_at: Option<u32>,
+    /// Level-0 keys a late request put after this process booted, sent by a process older than
+    /// the newest boot without staged copies (`Self::staging_lost_at`).
+    /// Nothing this process can read tells such a file from another writer's
+    /// (`run::create_only`, docs/decisions/D399.md).
+    late_from_earlier: Vec<FileKey>,
+    /// The running process stopped for another writer while such a late file stood
+    /// (`run::create_only`): the stop is right, and it stays right while the engine stays stopped.
+    late_stop_excused: bool,
     responses: Responses,
     /// Whether retention deletes, for the running engine and the next boot.
     retention: RetentionMode,
@@ -567,9 +566,7 @@ struct Runner {
     takeover: Option<lsr_core::TakeoverRecord>,
     /// The takeover record saved with [`Runner::saved`].
     saved_takeover: Option<lsr_core::TakeoverRecord>,
-    /// The newest id this process took as its own through a takeover record, the ones a
-    /// bridge burns among them: kept for the process's life, whatever becomes of the record.
-    taken_through: Option<lsr_ltx::Txid>,
+
     /// The newest replica transaction the engine was handed as its own, whoever put the files, as
     /// the run read the replica below the engine: at the operator's `lsr trust-local`, or at a
     /// boot ([`Self::note_boot_handed`]).
@@ -842,6 +839,9 @@ impl Runner {
             late_landed: Vec::new(),
             processes: 0,
             own_late: Vec::new(),
+            staging_lost_at: None,
+            late_from_earlier: Vec::new(),
+            late_stop_excused: false,
             responses: Responses::GO_LIKE,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -850,7 +850,7 @@ impl Runner {
             saved_notes: Vec::new(),
             takeover: None,
             saved_takeover: None,
-            taken_through: None,
+
             handed_through: None,
             staging_disturbed: false,
             refusal_judged: None,
@@ -915,6 +915,7 @@ impl Runner {
     fn reboot(&mut self) {
         self.note_late_sent();
         self.processes = self.processes.saturating_add(1);
+        self.w.remote_recorder.process_began();
         // The old process's in-flight upload dies with it, polled or not, and the new one knows
         // none of the old one's failures (docs/BEHAVIOR.md BOOT-21, UP-15; a drain cut by its
         // deadline aborts the send unpolled, RUN-24): a refusal still carried is lost with it,
@@ -935,6 +936,8 @@ impl Runner {
         self.announced = Announced::default();
         self.announcing = Announced::default();
         self.engine_known.forget();
+        self.late_from_earlier.clear();
+        self.late_stop_excused = false;
         self.level_zero_begun_at_boot = self.w.remote_recorder.level_zero_begun();
         self.create_only_refused_at_boot = self.w.remote_recorder.counts().create_only_refused;
         self.go_watch = false;
@@ -976,7 +979,7 @@ impl Runner {
         if let Some(record) = self.takeover {
             self.actor.remember_takeover(record);
         }
-        self.taken_through = self.takeover.map(|record| record.txid());
+
         self.unwatched = true;
         self.degraded = [false; 5];
         self.latest = None;
@@ -1377,7 +1380,7 @@ impl Runner {
         self.note_boot(booting, remote0.lists);
         self.judge_stores()?;
         self.judge_unguarded()?;
-        self.judge_burned_ids()?;
+        self.judge_sent_again()?;
         let crashed = matches!(ended, TickEnd::Crashed { .. });
         self.forcings_mid_tick(hits0, crashed)?;
         self.report.ticks = self.report.ticks.saturating_add(1);
@@ -1495,7 +1498,7 @@ impl Runner {
             return;
         };
         self.report.reach.bump("takeover.wanted");
-        self.taken_through = self.taken_through.max(Some(wanted.txid()));
+
         let held = self.takeover.filter(|held| held.txid() > wanted.txid());
         self.takeover = Some(held.unwrap_or(wanted));
         self.actor.remember_takeover(wanted);
@@ -1570,8 +1573,7 @@ impl Runner {
         // refused tip is gone (an operation), and the boot refuses that by design.
         let read =
             |err: lsr_core::StoreError| bug_fault(format!("reading the stores failed: {err}"));
-        // The key that ends at the tip, which holds two ids when it is a bridge
-        // (docs/decisions/D431.md).
+        // The key that ends at the tip, which may hold more than one id when Go wrote it.
         let key = self
             .w
             .remote_level_zero()
@@ -1645,6 +1647,12 @@ impl Runner {
         self.report.reach.bump(format!("stop.{}", variant(&cause)));
         if cause == StopCause::OtherWriter {
             self.w.taint.signal();
+            if !self.late_stop_excused && self.late_from_earlier_stands() {
+                self.late_stop_excused = true;
+                self.report
+                    .reach
+                    .bump("stop.other_writer.late_from_earlier");
+            }
         }
         if stop_reports_loss(cause) {
             self.w.history.signal();
@@ -1880,6 +1888,17 @@ impl Runner {
     }
 
     fn note_event(&mut self, event: &Event) {
+        if let Event::Booted { cause } = event {
+            use lsr_core::SnapshotCause::{
+                FirstSync, NewestStagedFileUnreadable, StagedUnverified,
+            };
+            if matches!(
+                cause,
+                Some(FirstSync | NewestStagedFileUnreadable | StagedUnverified { .. })
+            ) {
+                self.staging_lost_at = Some(self.processes);
+            }
+        }
         let reach = &mut self.report.reach;
         reach.bump(format!("event.{}", variant(event)));
         match event {
@@ -2320,8 +2339,8 @@ impl Runner {
         })
     }
 
-    /// The replica's newest level-0 key as a boot reads it back (of the keys that end at the
-    /// replica's newest id, the one that starts first, so a bridge when there is one), when the
+    /// The replica's newest level-0 key as a boot reads it back (the single-id key at the
+    /// replica's newest id), when the
     /// store damaged it and its stored bytes still do not decode whole; `None` otherwise. The
     /// store's record alone keeps a key it damaged once even after a whole write over it.
     fn damaged_tip_key(&self) -> Option<FileKey> {
@@ -2353,7 +2372,7 @@ impl Runner {
         staged
     }
 
-    /// The slices of new bytes one drain may send before it sends a bridge ([`slices_to_drain`]).
+    /// The slices of new bytes one drain may send ([`slices_to_drain`]).
     fn drain_slices(&self) -> Result<u64, Violation> {
         let staged = self
             .w
@@ -2389,7 +2408,7 @@ impl Runner {
         // slice that sends bytes again (a retry from the start, or a tick that sent nothing)
         // counts as a tick, so an upload that never finishes still fails the run.
         let (mut ticks, mut slices, mut reached) = (0_u32, 0_u64, 0_u64);
-        let (mut slice_cap, mut capped) = (self.drain_slices()?, false);
+        let mut slice_cap = self.drain_slices()?;
         while ticks < DRAIN_TICKS {
             let (step, stats) = self.step(None)?;
             match stats.event {
@@ -2398,15 +2417,7 @@ impl Runner {
                     within(Bound::DrainSlices, slices, slice_cap)?;
                 }
                 // Only a finished file starts the next; a listing is no progress through one.
-                // A bridge owes its cap's slices, once a drain.
-                Some(Event::Uploaded(
-                    lsr_core::Did::Put(lsr_core::FileInfo { key, .. })
-                    | lsr_core::Did::AlreadyPut(key),
-                )) => {
-                    if !capped && is_bridge(&key) {
-                        let cap = bridge_cap_slices(self.limits().slice_bytes, self.page_len());
-                        (slice_cap, capped) = (slice_cap.saturating_add(cap), true);
-                    }
+                Some(Event::Uploaded(lsr_core::Did::Put(_) | lsr_core::Did::AlreadyPut(_))) => {
                     (ticks, reached) = (ticks.saturating_add(1), 0);
                 }
                 _ => ticks = ticks.saturating_add(1),
@@ -2446,7 +2457,7 @@ impl Runner {
                     let pace = self.backlog_pace();
                     self.settle(Self::drainable, pace)?;
                     // The new engine sends the backlog that is staged now from its start.
-                    (slices, slice_cap, capped, reached) = (0, self.drain_slices()?, false, 0);
+                    (slices, slice_cap, reached) = (0, self.drain_slices()?, 0);
                     owed = self.staged_past_damaged_tip();
                     if !owed.is_empty() {
                         self.report.reach.bump("drain.damaged_tip");
@@ -2734,6 +2745,7 @@ impl Runner {
         // is real damage in the replica, as a corrupted publish is.
         self.allow_stop
             || (cause == StopCause::RemoteCorrupt && self.remote_damage_stands())
+            || (cause == StopCause::OtherWriter && self.late_stop_excused)
             || self
                 .expected
                 .iter()
@@ -2758,8 +2770,9 @@ impl Runner {
     /// Whether `cause` is maintenance's `RemoteCorrupt` over a chain that holds the other writer's
     /// files: the tick's merge named the input it could not take (`Event::CorruptInput`), that
     /// key is still on the replica, and it or a level-0 key above it holds the file the other
-    /// writer put there, at its length. The engine takes another writer's file at an id it burned
-    /// as its own (`docs/decisions/D425.md`) and puts its next file above it; merging the two,
+    /// writer put there, at its length. Under responses that continue past another writer the
+    /// engine takes that writer's file at its own ids as its own (`docs/decisions/D497.md`) and
+    /// puts its next file above it; merging the two,
     /// maintenance can find a page that survives a shrink, or a regrow that skips one, and refuse
     /// the set: a true report of a chain no database was (`docs/decisions/D439.md`). The key a
     /// merge names need not be the culprit: a page that survives a shrink names the older file,
@@ -3126,8 +3139,7 @@ impl Runner {
     /// tick owes only that it put nothing on the replica, and the next whole listing owes the
     /// stop. Responses that continue past another writer owe no stop at all: the engine
     /// checks nothing there by configuration and takes that writer's files at its own ids as its
-    /// own (`docs/decisions/D497.md`), and a bridge it burns there asks for no takeover record, so the ids this deadline counts as the engine's would miss them
-    /// (`docs/decisions/D520.md`).
+    /// own (`docs/decisions/D497.md`, `docs/decisions/D520.md`).
     fn judge_go_owed(
         &mut self,
         step: &Step,
@@ -3195,9 +3207,8 @@ impl Runner {
     /// own at an id the engine already holds, and a put whose answer was lost may hold its id on
     /// the replica after a drop has emptied staging below it: docs/decisions/D400.md), or over a
     /// key the engine remembers putting at another length. What this process sent is read at
-    /// the store, below the engine; the ids a bridge burned, from the takeover records this
-    /// process held, and the confirmed tip, from the engine, each no further than the run's own
-    /// record allows (docs/decisions/D550.md).
+    /// the store, below the engine; the confirmed tip, from the engine, no further than the
+    /// run's own record allows (docs/decisions/D550.md).
     fn go_owed(
         &self,
         shown: &[(lsr_core::FileKey, u64)],
@@ -3208,17 +3219,13 @@ impl Runner {
             .w
             .remote_recorder
             .newest_level_zero_begun(self.level_zero_begun_at_boot);
-        // A bridge's ids are the engine's own from before it is staged, through the takeover
-        // record it asks for: another writer's file at one goes unseen until the cap after the
-        // bridge meets that writer's next id (docs/decisions/D425.md). The record is the
-        // engine's word, the belief under test, so it excuses no further than this run's own
-        // record allows: a bridge's two ids past what any of the engine's processes began a put
-        // of, or what it was handed (`Self::handed_through`). The confirmed tip is the same
-        // belief: a drop that vouched further would otherwise have the engine confirm, and the
-        // judge excuse, the file it should stop for (docs/decisions/D550.md).
+        // The confirmed tip is the engine's word, the belief under test, so it excuses no
+        // further than this run's own record allows: what any of the engine's processes began a
+        // put of, or what it was handed (`Self::handed_through`). A drop that vouched further
+        // would otherwise have the engine confirm, and the judge excuse, the file it should stop
+        // for (docs/decisions/D550.md).
         let begun = self.w.remote_recorder.newest_level_zero_begun(0);
-        let allowed = two_past(begun.max(self.handed_through));
-        let claimed = self.actor.replicated().max(self.taken_through).min(allowed);
+        let claimed = self.actor.replicated().min(begun.max(self.handed_through));
         let ours = self.actor.staged().max(sent).max(claimed);
         Ok(held.files().iter().find_map(|info| {
             if !self.w.go.stands(&info.key, info.size) || !shown.contains(&(info.key, info.size)) {
@@ -3597,7 +3604,7 @@ impl Runner {
         let older = crate::oracle::older_held(
             &self.w.remote_raw,
             &crate::oracle::replica_files(&self.w.remote_raw),
-            &self.w.sent_twice_outside(),
+            &self.w.sent_twice(),
         )?;
         self.w.history.older_held(older);
         self.w.history.judge(
@@ -3739,7 +3746,6 @@ impl Runner {
             MetaOp::FlipNewestByte | MetaOp::TruncateNewest | MetaOp::DeleteNewest => {
                 self.w.newest_staged()
             }
-            MetaOp::FlipOldestByte => self.w.oldest_staged(),
             MetaOp::Save | MetaOp::Restore | MetaOp::StripNewestOrigin | MetaOp::DeleteAll => {
                 Ok(None)
             }
@@ -3780,7 +3786,6 @@ impl Runner {
             }
             MetaOp::DeleteNewest => w.delete_newest_staged().map_err(StagedEditError::from),
             MetaOp::FlipNewestByte => w.flip_newest_staged(),
-            MetaOp::FlipOldestByte => w.flip_oldest_staged(),
             MetaOp::StripNewestOrigin => w.strip_newest_origin(),
             MetaOp::DeleteAll => {
                 self.takeover = None;
@@ -4710,13 +4715,6 @@ fn capped(
         u64::try_from(wait).unwrap_or(0),
         millis(cap).saturating_add(slack),
     )
-}
-
-/// The second id past `id`, the second id of all when `id` is `None`: the end of a bridge
-/// placed after `id` (docs/decisions/D425.md).
-fn two_past(id: Option<lsr_ltx::Txid>) -> Option<lsr_ltx::Txid> {
-    id.map_or(Some(lsr_ltx::Txid::MIN), lsr_ltx::Txid::next)
-        .and_then(lsr_ltx::Txid::next)
 }
 
 /// Runs the history of `steps` operations that `seed` names.

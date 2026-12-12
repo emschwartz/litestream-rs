@@ -1399,7 +1399,7 @@ enum Beneath {
 /// refusal the store makes before publishing (a create-only condition met, or not supported:
 /// `lsr_core::StoreError`'s contract); with a bucket to ask, only while it holds the bytes or
 /// the request; without one, always. A put that cannot land is no content of its key, so a
-/// later put of other pages there races nothing (`docs/decisions/D425.md`).
+/// later put of other pages there races nothing.
 fn may_land(err: &StoreError, beneath: Option<Beneath>) -> bool {
     if matches!(
         err,
@@ -1474,6 +1474,11 @@ struct TapState {
     // (`pages_digest`), and the keys sent again with others after one, in order.
     doubted_pages: BTreeMap<FileKey, u64>,
     sent_other_pages: Vec<FileKey>,
+    // The process that sent each doubted key's first doubted put ([`RecorderLog::process_began`]),
+    // the process sending now, and the level-0 keys a later process sent again with other pages.
+    doubted_process: BTreeMap<FileKey, u64>,
+    process: u64,
+    resent_later: Vec<FileKey>,
     // What the bucket holds of each merge's inputs, asked at a send of a key above level 0 that
     // is put in doubt or sent again; the inputs at each doubted key's first doubted send; and
     // each such key sent again with other pages, with both sends' inputs, in order.
@@ -1482,13 +1487,6 @@ struct TapState {
     sent_again: Vec<SentAgain>,
     // Counts begun uploads and boot sweeps, so each knows which came first.
     seq: u64,
-    // Where the newest boot sweep of open uploads that succeeded came.
-    last_sweep: Option<u64>,
-    // Where each level-0 upload of more than one id began, by key and digest.
-    multi_sent: BTreeMap<(FileKey, u64), u64>,
-    // Level-0 files of more than one id that landed after a boot sweep that came after their
-    // upload began, in order.
-    after_sweep: Vec<FileKey>,
 }
 
 impl std::fmt::Debug for TapState {
@@ -1595,7 +1593,8 @@ impl RecorderLog {
     }
 
     /// The keys sent again with other pages after a put of them was answered with a failure
-    /// that may still have landed, in order (`docs/decisions/D425.md`).
+    /// that may still have landed, in order. At level 0 that is the accepted limit of
+    /// `docs/decisions/D600.md`.
     #[must_use]
     pub fn sent_other_pages(&self) -> Vec<FileKey> {
         lock(&self.state).sent_other_pages.clone()
@@ -1609,18 +1608,24 @@ impl RecorderLog {
         lock(&self.state).sent_again.clone()
     }
 
+    /// A new engine process starts sending: a level-0 key it sends with other pages than an
+    /// earlier process's doubted put is noted in [`Self::resent_later`].
+    pub fn process_began(&self) {
+        self.with(|s| s.process = s.process.saturating_add(1));
+    }
+
+    /// The level-0 keys among [`Self::sent_other_pages`] that a later process sent than the one
+    /// whose put of them was in doubt, in order: the accepted limit of `docs/decisions/D600.md`.
+    #[must_use]
+    pub fn resent_later(&self) -> Vec<FileKey> {
+        lock(&self.state).resent_later.clone()
+    }
+
     /// The keys a put of which was answered with a failure that may still land: a later put of
     /// the key with other pages is noted in [`Self::sent_other_pages`].
     #[must_use]
     pub fn doubted(&self) -> Vec<FileKey> {
         lock(&self.state).doubted_pages.keys().copied().collect()
-    }
-
-    /// The level-0 files of more than one id that landed after a boot sweep of a later
-    /// process: a bridge is sent in parts so that the sweep aborts it (`docs/decisions/D425.md`).
-    #[must_use]
-    pub fn landed_after_sweep(&self) -> Vec<FileKey> {
-        lock(&self.state).after_sweep.clone()
     }
 
     /// The next place among begun uploads and boot sweeps.
@@ -1809,12 +1814,6 @@ impl RecorderLog {
                         let digest = content_digest(&bytes);
                         let begun = s.unlanded.remove(&(key, digest)).unwrap_or(at);
                         s.landed_body(key, digest, || Some(Arc::new(bytes.clone())));
-                        if s.multi_sent
-                            .get(&(key, digest))
-                            .is_some_and(|began| s.last_sweep > Some(*began))
-                        {
-                            s.after_sweep.push(key);
-                        }
                         RecorderEvent::Put {
                             key,
                             mode,
@@ -2075,8 +2074,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     async fn remove_scratch(&self) -> Result<u64, StoreError> {
         let swept = self.inner.remove_scratch().await;
         if swept.is_ok() {
-            let seq = self.log.next_seq();
-            self.log.with(|s| s.last_sweep = Some(seq));
+            self.log.next_seq();
         }
         swept
     }
@@ -2404,17 +2402,9 @@ impl<S: ObjectStore> TapUpload<S> {
         let outcome = inner.commit().await;
         log.with(|s| {
             bump(&mut s.counts.commits);
-            if key.level() == Level::ZERO && key.range().min() < key.range().max() {
-                s.multi_sent.insert((key, digest), begun_seq);
-            }
             // A put answered with a failure may still land, any time, unless the store's own word
             // rules it out (`may_land`): a later put of the key with other pages races it, and
-            // either may be what the key holds. The engine's belief never excuses one. A
-            // bridge, a level-0 key of two ids, is the accepted exception: the next bridge over the
-            // same tip takes the same key by design, so a lost put of it never outranks a later
-            // process's files (`docs/decisions/D431.md`).
-            let bridge =
-                key.level() == Level::ZERO && key.range().min().next() == Some(key.range().max());
+            // either may be what the key holds. The engine's belief never excuses one.
             // A merge's output is the same pages only while its inputs are: the bucket's inputs
             // at each send say whether another hand changed them between.
             let inputs_now = |s: &TapState| {
@@ -2437,12 +2427,18 @@ impl<S: ObjectStore> TapUpload<S> {
                 (Ok(_) | Err(_), _) => None,
             };
             if let Some(pages) = pages {
-                if !bridge
-                    && s.doubted_pages
-                        .get(&key)
-                        .is_some_and(|first| *first != pages)
+                if s.doubted_pages
+                    .get(&key)
+                    .is_some_and(|first| *first != pages)
                 {
                     s.sent_other_pages.push(key);
+                    if !merged
+                        && s.doubted_process
+                            .get(&key)
+                            .is_some_and(|by| *by < s.process)
+                    {
+                        s.resent_later.push(key);
+                    }
                     if merged && let Some(first) = s.doubted_inputs.get(&key).cloned() {
                         let again = inputs_now(s);
                         let first_pages = s.doubted_pages.get(&key).copied().unwrap_or_default();
@@ -2466,6 +2462,7 @@ impl<S: ObjectStore> TapUpload<S> {
                         s.doubted_inputs.insert(key, first);
                     }
                     s.doubted_pages.entry(key).or_insert(pages);
+                    s.doubted_process.entry(key).or_insert(s.process);
                 }
             }
             // An object the store accepted is recorded. The recorder sits below `Faults`, so a

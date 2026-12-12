@@ -12,10 +12,11 @@
 //!
 //! It also keeps, for every request held to land late, what the runner saw when it was sent:
 //! the process, its report, and the replica's files. A late compaction output is judged against
-//! those files, the replica its process planned from. A dead process's late level-0 upload
-//! excuses no stop for another writer: no level-0 id a put may still land at is taken again with
-//! a single-id file (the bridge, `docs/decisions/D425.md` and `docs/decisions/D431.md`), so the
-//! excuse `docs/decisions/D399.md` made is gone. A late delete that takes a key the engine
+//! those files, the replica its process planned from. A dead process's late level-0 upload that
+//! lands after a boot without staged copies excuses the running process's stop for another
+//! writer (`docs/decisions/D399.md`, D407); one that lands at the id the running engine uploads
+//! next excuses it once, with a restart (`Runner::own_late_stop`, `docs/decisions/D491.md`). A
+//! late delete that takes a key the engine
 //! distrusted and wrote again since it was sent is the loss `docs/decisions/D388.md` accepts:
 //! the key's transactions no other file covers are lost, as after a rollback
 //! (`docs/decisions/D446.md`).
@@ -72,31 +73,32 @@ impl LateSent {
 /// What the excuses of keys sent again with other pages came to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Excused {
-    /// Keys an outside deletion of staging excused (`docs/decisions/D435.md`).
-    outside_delete: u64,
+    /// Level-0 keys a later process, or an outside deletion of staging, gave other content
+    /// while a put of them may still land ([`World::resent_keys`], `docs/decisions/D600.md`).
+    level_zero: u64,
     /// Keys above level 0 whose inputs another hand changed between the sends
     /// (`docs/decisions/D445.md`).
     foreign_input: u64,
 }
 
-/// Settles keys sent again with other pages: each is a violation unless it is one of the keys an
-/// outside hand deleted the staged file of, after its put was sent and answered with a failure
-/// that may still land (`World::staged_deleted`), and has not been sent a third content
-/// (`crowded`: the excuse is for two); or (`merged` given) a key above level 0 whose two sends
+/// Settles keys sent again with other pages: each is a violation unless it is a level-0 key of
+/// `resent` ([`World::resent_keys`]: an earlier process's put of it may still land, or an
+/// outside hand deleted its staged file) that has not been sent a third content (`crowded`: the
+/// excuse is for two); or (`merged` given) a key above level 0 whose two sends
 /// read inputs that differ, and only by keys another hand changed between them
 /// ([`inputs_replaced`]), on any store: the other writer replaces whatever the store's
 /// conditions (`docs/decisions/D448.md`). Returns how many each excused.
 fn excuse_sent_again(
     sent: &[FileKey],
-    deleted: &[FileKey],
+    resent: &[FileKey],
     crowded: &[FileKey],
     merged: Option<Merged<'_>>,
 ) -> Result<Excused, Violation> {
     let mut excused = Excused::default();
     let mut used = vec![false; merged.map_or(0, |(again, _)| again.len())];
     for key in sent {
-        if deleted.contains(key) && !crowded.contains(key) {
-            excused.outside_delete = excused.outside_delete.saturating_add(1);
+        if key.level() == Level::ZERO && resent.contains(key) && !crowded.contains(key) {
+            excused.level_zero = excused.level_zero.saturating_add(1);
             continue;
         }
         let foreign = merged.is_some_and(|(again, foreign)| {
@@ -174,23 +176,20 @@ impl Runner {
         self.judge_replaces(events.get(from..).unwrap_or_default(), reported)
     }
 
-    /// No key went out twice with other pages, and no level-0 file of more than one id landed
-    /// after a later process's boot sweep: the two ways an id whose put is in doubt could be
-    /// taken again (`docs/decisions/D425.md`). Both are read at the store, below the engine.
+    /// No key went out twice with other pages, read at the store, below the engine.
     ///
-    /// Two excuses. An outside hand's deletion of a newest staged file whose put was sent
-    /// before and may still land ([`World::staged_deleted`], `docs/decisions/D435.md`): the
-    /// engine then has no evidence that the id was ever sent. And, on any store, a key above
+    /// Two excuses. A level-0 key an earlier process's put of may still land, sent again by a
+    /// later process, or whose newest staged file an outside hand deleted
+    /// ([`World::resent_keys`], `docs/decisions/D435.md`, `docs/decisions/D600.md`): the engine
+    /// then has no evidence that the id was ever sent. And, on any store, a key above
     /// level 0 whose two sends merged inputs that differ only by keys another hand changed between
     /// them ([`World::foreign`], `docs/decisions/D445.md`, `docs/decisions/D448.md`). They cover
     /// those keys and nothing else. Judged keys are counted, the held keys the law watches apart from the excused
     /// ones; excused keys are counted apart.
-    pub(super) fn judge_burned_ids(&mut self) -> Result<(), Violation> {
+    pub(super) fn judge_sent_again(&mut self) -> Result<(), Violation> {
         let held = self.w.remote_recorder.doubted();
-        let watched = held
-            .iter()
-            .filter(|key| !self.w.staged_deleted.contains(key))
-            .count();
+        let resent = self.w.resent_keys();
+        let watched = held.iter().filter(|key| !resent.contains(key)).count();
         self.report.reach.add(
             "judge.sent_again.judged",
             u64::try_from(watched.saturating_sub(self.sent_again_judged)).unwrap_or(u64::MAX),
@@ -201,7 +200,7 @@ impl Runner {
         self.sent_again_settled = sent.len();
         let crowded: Vec<FileKey> = self
             .w
-            .sent_twice_outside()
+            .sent_twice()
             .into_iter()
             .filter(|s| s.contents.len() > 2)
             .map(|s| s.key)
@@ -218,21 +217,14 @@ impl Runner {
             "judge.sent_again.merged",
             u64::try_from(upper).unwrap_or(u64::MAX),
         );
-        let excused = excuse_sent_again(fresh, &self.w.staged_deleted, &crowded, merged)?;
-        self.report.reach.add(
-            "judge.sent_again.outside_staged_delete",
-            excused.outside_delete,
-        );
+        let excused = excuse_sent_again(fresh, &resent, &crowded, merged)?;
+        self.report
+            .reach
+            .add("judge.sent_again.level_zero_resent", excused.level_zero);
         self.report
             .reach
             .add("judge.sent_again.foreign_input", excused.foreign_input);
-        let log = &self.w.remote_recorder;
-        match log.landed_after_sweep().first() {
-            Some(key) => Err(Violation::BridgeLandedAfterSweep {
-                key: key.to_string(),
-            }),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Notes, for each request newly kept to land late, which process sent it, whether that
@@ -252,6 +244,20 @@ impl Runner {
             process: self.processes,
         };
         self.late_sent.resize(late, sent);
+    }
+
+    /// Whether a level-0 file a late request from an earlier process put still differs from
+    /// this process's staged copy, where a process after the sender booted without staged
+    /// copies of what earlier processes put (`Runner::staging_lost_at`): this one, or one
+    /// whose staging this one booted from. Its stop for another writer is then right: no
+    /// listing or read tells a dead process's request from another writer's file, and `lsr`
+    /// refuses to guess (Go would overwrite it). Both facts are the engine's own: a boot
+    /// cause, and the bytes it staged (docs/decisions/D399.md, D407.md).
+    pub(super) fn late_from_earlier_stands(&self) -> bool {
+        self.late_from_earlier.iter().any(|key| {
+            self.w.staged_level_zero().contains(key)
+                && self.w.staging_departs_from_remote(*key).unwrap_or(false)
+        })
     }
 
     /// A running engine that stopped for another writer over a file this database's own earlier
@@ -323,14 +329,15 @@ impl Runner {
                 u64::try_from(took).unwrap_or(u64::MAX),
             );
         }
-        // A put an outside hand left in doubt when it deleted the newest staged file
-        // (docs/decisions/D435.md) lands over the other content the engine sent since under the
-        // same key: the replica goes back to the older commit, which no report of the engine's
-        // can follow, as the accepted limit says (docs/decisions/D460.md). Only a key sent with
+        // A level-0 put left in doubt, by an earlier process or by an outside deletion of the
+        // newest staged file (docs/decisions/D435.md, D600.md), lands over the other content the
+        // engine sent since under the same key: the replica goes back to the older commit, which
+        // no report of the engine's can follow, as the accepted limit says
+        // (docs/decisions/D460.md). Only a key sent with
         // exactly two contents, the newest file on the replica, whose bytes the landing changed,
         // excuses the next `Latest`, and only onto the database of the commit the landed bytes
         // were staged from.
-        let twice = self.w.sent_twice_outside();
+        let twice = self.w.sent_twice();
         let now_held = self.w.remote_raw.landed();
         let stored = self.w.remote_raw.stored();
         let newest = stored.iter().map(|info| info.key.range().max()).max();
@@ -359,16 +366,12 @@ impl Runner {
             matches!(event, RecorderEvent::Put { key, .. } if twice.iter().any(|sent| sent.key == *key))
         });
         if judged {
-            self.report
-                .reach
-                .bump("history.judged.outside_staged_delete");
+            self.report.reach.bump("history.judged.level_zero_resent");
         }
         if let Some(to) = back_to {
             self.w.history.excuse_regression_to(to);
             self.excused_to_from = Some(self.w.remote_recorder.events().len());
-            self.report
-                .reach
-                .bump("history.excused.outside_staged_delete");
+            self.report.reach.bump("history.excused.level_zero_resent");
         }
         self.w.taint.landed_late(from..events.len());
         if sent
@@ -386,6 +389,15 @@ impl Runner {
                 ));
         }
         if let Some(sent) = sent {
+            let lost_since = self.staging_lost_at.is_some_and(|lost| lost > sent.process);
+            if lost_since && self.actor.booted() {
+                let landed = events.get(from..).unwrap_or_default();
+                self.late_from_earlier
+                    .extend(landed.iter().filter_map(|event| match event {
+                        RecorderEvent::Put { key, .. } if key.level() == Level::ZERO => Some(*key),
+                        RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
+                    }));
+            }
             self.late_landed.push((from..events.len(), sent));
         }
         self.unguarded_seen = events.len();
@@ -505,11 +517,11 @@ mod tests {
         assert!(replaced(&put(WriteMode::New)).is_none());
     }
 
-    /// A key is excused only when it is one of the deleted keys whose put was in doubt: the same
-    /// key with no deletion, an early deletion of another id (a reuse at a higher id long after,
-    /// with no deletion involved), or another level is a violation.
+    /// A key is excused only when it is a level-0 key resent across processes or deleted in
+    /// doubt: the same key with neither, an early deletion of another id (a reuse at a higher id
+    /// long after, with no deletion involved), or another level is a violation.
     #[test]
-    fn an_outside_staged_delete_excuses_only_the_keys_it_deleted_in_doubt() {
+    fn a_level_zero_resend_excuses_only_the_keys_resent_in_doubt() {
         let key = fkey(0, 4, 4);
         let violates = |sent: &[FileKey], deleted: &[FileKey], crowded: &[FileKey]| {
             matches!(
@@ -526,7 +538,7 @@ mod tests {
         assert!(violates(&[key], &[key], &[key]));
         let deleted = |n| {
             Ok(Excused {
-                outside_delete: n,
+                level_zero: n,
                 foreign_input: 0,
             })
         };
@@ -622,7 +634,7 @@ mod tests {
         assert_eq!(
             excuse_sent_again(&[key], &[], &[], merged),
             Ok(Excused {
-                outside_delete: 0,
+                level_zero: 0,
                 foreign_input: 1
             })
         );

@@ -375,7 +375,7 @@ impl Runner {
                 let older = crate::oracle::older_held(
                     &self.w.remote_raw,
                     &crate::oracle::replica_files(&self.w.remote_raw),
-                    &self.w.sent_twice_outside(),
+                    &self.w.sent_twice(),
                 )?;
                 self.w.history.judge_as_of(
                     &self.w.remote_raw,

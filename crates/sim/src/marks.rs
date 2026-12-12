@@ -198,8 +198,6 @@ classes! {
     // with the engine down (StagingDamage), never under a running engine.
     MetaDeleteNewest = "Meta.DeleteNewest", Undrawn;
     MetaFlipNewestByte = "Meta.FlipNewestByte", Once;
-    // Undrawn: a scenario's way to damage the first file while its cap waits behind it.
-    MetaFlipOldestByte = "Meta.FlipOldestByte", Undrawn;
     MetaTruncateNewest = "Meta.TruncateNewest", Undrawn;
     MetaStripNewestOrigin = "Meta.StripNewestOrigin", Undrawn;
     MetaDeleteAll = "Meta.DeleteAll", Once;
@@ -208,7 +206,6 @@ classes! {
     DamageRestore = "StagingDamage.Restore", Undrawn;
     DamageDeleteNewest = "StagingDamage.DeleteNewest", Once;
     DamageFlipNewestByte = "StagingDamage.FlipNewestByte", Once;
-    DamageFlipOldestByte = "StagingDamage.FlipOldestByte", Undrawn;
     DamageTruncateNewest = "StagingDamage.TruncateNewest", Once;
     DamageStripNewestOrigin = "StagingDamage.StripNewestOrigin", Once;
     // Undrawn: EnvFault.WipeStaging is the drawn form of this.
@@ -377,7 +374,6 @@ impl Class {
             MetaOp::Restore => Self::MetaRestore,
             MetaOp::DeleteNewest => Self::MetaDeleteNewest,
             MetaOp::FlipNewestByte => Self::MetaFlipNewestByte,
-            MetaOp::FlipOldestByte => Self::MetaFlipOldestByte,
             MetaOp::TruncateNewest => Self::MetaTruncateNewest,
             MetaOp::StripNewestOrigin => Self::MetaStripNewestOrigin,
             MetaOp::DeleteAll => Self::MetaDeleteAll,
@@ -390,7 +386,6 @@ impl Class {
             MetaOp::Restore => Self::DamageRestore,
             MetaOp::DeleteNewest => Self::DamageDeleteNewest,
             MetaOp::FlipNewestByte => Self::DamageFlipNewestByte,
-            MetaOp::FlipOldestByte => Self::DamageFlipOldestByte,
             MetaOp::TruncateNewest => Self::DamageTruncateNewest,
             MetaOp::StripNewestOrigin => Self::DamageStripNewestOrigin,
             MetaOp::DeleteAll => Self::DamageDeleteAll,

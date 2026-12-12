@@ -22,7 +22,6 @@ mod drain_backlog;
 mod drain_foreign;
 #[cfg(test)]
 mod drain_report;
-mod drain_staged;
 #[cfg(test)]
 mod dropped_created_at;
 #[cfg(test)]
@@ -83,7 +82,6 @@ mod remote_s3;
 mod replay;
 mod requests;
 #[cfg(test)]
-mod resent_bridge;
 #[cfg(test)]
 mod restore_during_ticks;
 #[cfg(test)]

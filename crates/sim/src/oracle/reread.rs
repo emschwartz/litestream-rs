@@ -71,7 +71,6 @@ const fn blames_replica(fault: &Fault) -> bool {
         | Fault::RemoteCorrupt
         | Fault::RootRefused(_)
         | Fault::RemoteAheadOfLocal
-        | Fault::BridgeIdTaken
         | Fault::OwnFileReplaced
         | Fault::RemoteRegressed
         | Fault::CreateOnlyUnsupported => true,

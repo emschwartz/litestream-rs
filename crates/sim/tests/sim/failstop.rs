@@ -324,9 +324,8 @@ fn a_checkpoint_file_that_changes_no_page_does_not_trip_after_a_day_long_step() 
         },
         Op::CommitInTick { pages: 3 },
     ];
-    // The commit's file lands (a first start sends its bridge and cap first, two ticks more);
-    // the idle checkpoint (the sixth tick after) stages its seal.
-    ops.extend(ticks(5));
+    // The commit's file lands; the idle checkpoint (the sixth tick after) stages its seal.
+    ops.extend(ticks(3));
     ops.push(down(StoreOp::Upload, timeout(StoreOp::Upload)));
     ops.extend(ticks(6));
     ops.push(Op::ClockJump(93_600_000));
@@ -340,19 +339,20 @@ fn a_checkpoint_file_that_changes_no_page_does_not_trip_after_a_day_long_step() 
     }
 }
 
-/// Every read of the replica lies after a day's clock step, over staged files no upload sent
-/// before it: whatever the engine trips on while the lie lasts, the judges accept it, however long
-/// the uploads were down before the step.
-///
-/// The excuse itself (an age trip while reads lie, on a replica the simulator sees whole, is
-/// excused and counted) is pinned by `lsr_sim::failstop`'s unit test
-/// `a_trip_while_reads_of_the_replica_lie_is_excused_and_counted`. No explicit history here
-/// reaches it any more: a first start's bridge and cap (`docs/decisions/D431.md`) give the
-/// engine a confirmed floor, so it reaches the excuse only where drawn faults and restarts happen
-/// to part its view of the replica from the simulator's, a run that a fixed seed would merely
-/// record.
+/// Every read of the replica lies, long after the engine's last upload and a day's clock step:
+/// the engine cannot confirm that upload landed and dates it by its stamp, so an age trip is
+/// right while the lie lasts, and the judge excuses it (and counts it) though the replica is whole.
 #[test]
-fn no_age_trip_while_every_read_of_the_replica_lies_is_judged_false() {
+fn an_age_trip_while_every_read_of_the_replica_lies_is_excused() {
+    let ops = [
+        Op::CommitInTick { pages: 3 },
+        Op::CommitInTick { pages: 3 },
+        Op::ClockJump(93_600_000),
+        Op::Hold {
+            hold: lsr_sim::Hold::LyingReads,
+            ticks: 37,
+        },
+    ];
     let opts = Opts {
         drawn: true,
         overlap: true,
@@ -361,27 +361,12 @@ fn no_age_trip_while_every_read_of_the_replica_lies_is_judged_false() {
         kill_after_fault: true,
         ..Opts::default()
     };
-    for down in [2, 5, 8, 12, 16] {
-        let ops = [
-            Op::CommitInTick { pages: 3 },
-            Op::CommitInTick { pages: 3 },
-            Op::Hold {
-                hold: lsr_sim::Hold::StoreDown(StoreOp::Upload),
-                ticks: down,
-            },
-            Op::ClockJump(93_600_000),
-            Op::Hold {
-                hold: lsr_sim::Hold::LyingReads,
-                ticks: 37,
-            },
-        ];
-        if let Err(failure) = run_ops(Seed::new(5), &ops, &opts) {
-            panic!(
-                "{down} ticks down: step {}: {}",
-                failure.step, failure.violation
-            );
-        }
-    }
+    let report = run_ops(Seed::new(5), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("step {}: {}", failure.step, failure.violation));
+    assert!(
+        report.reach.get("failstop.excused.lying_reads") > 0,
+        "no age trip was judged under the lie"
+    );
 }
 
 /// A trip the judge accepted holds until the commits it tripped on reach the replica, not until
@@ -925,39 +910,6 @@ fn an_operator_snapshot_under_a_reset_index_is_no_lag_across_a_long_pause() {
     }
 }
 
-/// A start after the newest staged file was deleted by hand continues from the replica's newest
-/// file and stages a bridge with nothing new: one page as the database already holds it. Its
-/// upload then fails past the bound (a store without conditional writes refuses the bridge's
-/// create-only put first), with every commit on the replica. The bridge holds no commit, so
-/// nothing trips: counted as a change while the page checksum table was still cold after the
-/// boot, it started the clock and tripped.
-#[test]
-fn a_bridge_with_nothing_new_is_no_lag_while_its_upload_fails() {
-    let ops = [
-        Op::Shutdown,
-        Op::StagingDamage(lsr_sim::generate::MetaOp::DeleteNewest),
-        Op::Tick,
-        Op::Tick,
-        Op::Tick,
-        Op::ClockJump(BOUND + SLACK),
-    ];
-    let opts = Opts {
-        no_create_only: true,
-        ..Opts::default()
-    };
-    match run_ops(Seed::new(0x51), &ops, &opts) {
-        Ok(report) => {
-            let trips: Vec<_> = report
-                .trips
-                .iter()
-                .filter(|(_, trip)| trip.is_some())
-                .collect();
-            assert!(trips.is_empty(), "{trips:?}");
-        }
-        Err(failure) => panic!("{failure}"),
-    }
-}
-
 /// A PASSIVE of the engine's own that restarts nothing (a reader holds the WAL) leaves its bump
 /// frame past the synced position; an operator's snapshot then stages it, and the store refuses
 /// every upload past the bound. The snapshot holds that frame and nothing the replica lacks, so
@@ -981,13 +933,13 @@ fn an_operator_snapshot_of_the_engines_own_frame_does_not_trip() {
 }
 
 /// A process stops after its own PASSIVE left the bump frame past the synced position, staging is
-/// wiped, and the next process continues from the replica in a bridge that stages that frame
+/// wiped, and the next process continues from the replica in a file that stages that frame
 /// over a page checksum table the boot left cold. The frame rewrites the page the position ended
-/// on byte for byte, so the bridge changes nothing: with its upload refused past the bound (a
+/// on byte for byte, so the file changes nothing: with its upload refused past the bound (a
 /// store without conditional writes), it must not trip (fresh swarm seed 0x4c6cf30fc49c70b2,
 /// shrunk).
 #[test]
-fn a_bridge_over_an_earlier_processs_bump_frame_does_not_trip() {
+fn a_file_over_an_earlier_processs_bump_frame_does_not_trip() {
     let ops = [
         Op::OtherProcessReader { begin: true },
         Op::Shrink { pages: 1 },
@@ -1078,10 +1030,13 @@ fn an_earlier_processs_bump_frame_met_at_boot_with_staging_down_is_excused() {
 /// (fresh swarm seed 0x4d441a4b13337006, shrunk).
 #[test]
 fn a_trip_on_the_first_of_an_earlier_lifes_two_bump_frames_is_excused() {
+    // The commit's file lands in four ticks; the idle checkpoint then stages its bump frame, five
+    // ticks into the outage, and the process restarts over it.
     let mut ops = vec![commit()];
-    ops.extend(ticks(6));
+    ops.extend(ticks(4));
+    ops.push(down(StoreOp::Upload, timeout(StoreOp::Upload)));
+    ops.extend(ticks(5));
     ops.extend([
-        down(StoreOp::Upload, timeout(StoreOp::Upload)),
         Op::Restart,
         Op::Tick,
         Op::ClockJump(61_000),
@@ -1104,11 +1059,13 @@ fn a_trip_on_the_first_of_an_earlier_lifes_two_bump_frames_is_excused() {
 
 /// The history of issue #366: the replica holds every commit, the store then refuses uploads,
 /// and the WAL file and the staging directory are both deleted (the wipe kills the process). The
-/// next boot finds no staged file and nothing past the replica, so it takes over at the replica's
-/// newest transaction and stages nothing it would date as a commit. A day's clock step with the
-/// store still down must not trip the age bound.
+/// next boot finds no staged file and nothing past the replica, and the checkpoint stages a file
+/// that holds no commit (the engine's own frame that restarts the new WAL) with nothing to place
+/// it by. A day's clock step with the store still down trips the age bound on that file's stamp,
+/// the accepted cost of docs/decisions/D227.md, and the judge excuses it as a staged file the
+/// boot cannot place (docs/decisions/D282.md): no other trip may come of it.
 #[test]
-fn deleting_the_wal_and_staging_over_a_whole_replica_never_trips_after_a_day_long_step() {
+fn deleting_the_wal_and_staging_over_a_whole_replica_trips_only_as_an_unplaced_file() {
     use lsr_sim::generate::EnvFault;
     let mut ops = vec![
         Op::Tick,
@@ -1124,7 +1081,26 @@ fn deleting_the_wal_and_staging_over_a_whole_replica_never_trips_after_a_day_lon
     ops.push(Op::ClockJump(93_600_000));
     ops.extend(ticks(6));
     let report = run(&ops);
-    assert_eq!(age_trips(&report), 0, "{:?}", report.trips);
+    let since: Vec<Timestamp> = report
+        .trips
+        .iter()
+        .filter_map(|(_, trip)| match trip {
+            Some(Trip::UnreplicatedTooLong { since }) => Some(*since),
+            Some(_) | None => None,
+        })
+        .collect();
+    // The pending file was staged at the first tick after the wipe, two minutes in.
+    assert_eq!(
+        since,
+        vec![Timestamp::from_unix_millis(EPOCH + 120_000)],
+        "{:?}",
+        report.trips
+    );
+    assert_eq!(
+        report.reach.get("failstop.excused.unplaced_file"),
+        1,
+        "the trip was not judged as the unplaced file's"
+    );
 }
 
 /// The same history with staging kept: after the WAL is deleted the checkpoint stages a file

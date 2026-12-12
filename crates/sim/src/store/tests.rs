@@ -619,8 +619,7 @@ async fn put_bytes<S: ObjectStore>(
 
 /// The canary of `Violation::KeySentWithOtherPages`: a put whose answer failed after the store
 /// took it, then a put of the key with other pages, is noted; the same pages again is not, and
-/// neither is a put after one the store answered, nor a bridge (a level-0 key of two ids) sent
-/// again over the same tip (`docs/decisions/D431.md`).
+/// neither is a put after one the store answered.
 #[test]
 fn a_key_sent_again_with_other_pages_after_a_failed_answer_is_noted() {
     let failing = || {
@@ -646,16 +645,6 @@ fn a_key_sent_again_with_other_pages_after_a_failed_answer_is_noted() {
         log.sent_other_pages().is_empty(),
         "the first put was answered"
     );
-    let bridge = fkey(0, 1, 2);
-    let recorder = Recorder::new(failing());
-    let log = recorder.log();
-    assert!(block_on(put_bytes(&recorder, bridge, &ltx(1, 2, 1, 1, None))).is_err());
-    drop(block_on(put_bytes(
-        &recorder,
-        bridge,
-        &ltx(1, 2, 1, 2, None),
-    )));
-    assert!(log.sent_other_pages().is_empty(), "a bridge sent again");
 }
 
 /// A key above level 0 sent again with other pages after a failed answer is noted with the
@@ -764,36 +753,6 @@ fn a_send_in_doubt_is_noted_with_the_inputs_as_it_began() {
     assert_ne!(last.first.inputs, last.again.inputs);
     assert!(last.first.merges_to(last.first_pages));
     assert!(last.again.merges_to(last.pages));
-}
-
-/// The canary of `Violation::BridgeLandedAfterSweep`: a level-0 upload of two ids sent before
-/// a boot sweep that lands after it is noted; one that lands before the sweep, or a single-id
-/// file, is not.
-#[test]
-fn a_two_id_level_zero_file_landing_after_a_later_sweep_is_noted() {
-    let recorder = Recorder::new(Faults::new(
-        MemStore::new(),
-        vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
-        1,
-    ));
-    let log = recorder.log();
-    let land = |key: FileKey, bytes: &[u8]| {
-        log.landed_late(vec![(key, Some((bytes.to_vec(), None, WriteMode::New)))]);
-    };
-    let bridge = ltx(2, 3, 1, 1, None);
-    assert!(block_on(put_bytes(&recorder, fkey(0, 2, 3), &bridge)).is_err());
-    land(fkey(0, 2, 3), &bridge);
-    assert!(
-        log.landed_after_sweep().is_empty(),
-        "landed before any sweep"
-    );
-    let single = ltx(4, 4, 1, 1, None);
-    drop(block_on(put_bytes(&recorder, fkey(0, 4, 4), &single)));
-    block_on(recorder.remove_scratch()).unwrap();
-    land(fkey(0, 4, 4), &single);
-    assert!(log.landed_after_sweep().is_empty(), "one id");
-    land(fkey(0, 2, 3), &bridge);
-    assert_eq!(log.landed_after_sweep(), vec![fkey(0, 2, 3)]);
 }
 
 /// A put that cannot land is no content of its key (`may_land`): a refusal the store makes before
