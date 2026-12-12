@@ -164,3 +164,36 @@ fn a_file_created_in_the_second_the_window_ends_may_go() {
         Err(Violation::RetentionTooEager { .. })
     ));
 }
+
+/// The same second's grace holds for the snapshot that bounds what restores still read: a
+/// snapshot created 900 ms inside the window, in the second the window begins, goes with a
+/// level-1 file below its end in one delete, and the newer snapshot is then the oldest kept one.
+/// The bound once read the raw created-at time and still counted the snapshot as kept, so the
+/// level-1 file seemed to lie under a promised restore (fresh seeds 0x4497a5cdf77841a5 and
+/// 0x4497a5cdf7784235).
+#[test]
+fn a_snapshot_deleted_in_the_second_the_window_ends_frees_the_files_below_it() {
+    let put_at = |level: u8, min: u64, max: u64, millis: i64| {
+        let mut event = put(level, min, max, 0);
+        if let RecorderEvent::Put { created_at, .. } = &mut event {
+            *created_at = Timestamp::from_unix_millis(millis);
+        }
+        event
+    };
+    let window = 24 * HOUR;
+    let high = 10 * window;
+    let boundary = high - window;
+    let events = vec![
+        put_at(9, 1, 5, boundary - 2 * HOUR),
+        put_at(1, 6, 8, boundary - HOUR),
+        put_at(9, 1, 10, boundary + 900),
+        put_at(9, 1, 20, boundary + HOUR),
+        RecorderEvent::Delete {
+            keys: vec![fkey(9, 1, 10), fkey(1, 6, 8)],
+            at: Timestamp::from_unix_millis(high),
+            high: Timestamp::from_unix_millis(high),
+        },
+    ];
+    let judged = deletes(events, WINDOWS, &[]).unwrap();
+    assert_eq!((judged.aged, judged.compacted), (1, 1));
+}

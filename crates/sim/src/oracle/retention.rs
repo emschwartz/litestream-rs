@@ -82,7 +82,11 @@ impl Snapshots {
     /// The last transaction that only restores no longer promised read, if any: the end of
     /// the last snapshot before the oldest kept one.
     fn unpromised_upto(&self, kept_after: Timestamp) -> Option<Txid> {
-        let in_window = self.held.iter().find(|(_, created)| **created > kept_after);
+        // Aged as the delete judge ages a snapshot: by its listed whole second.
+        let in_window = self
+            .held
+            .iter()
+            .find(|(_, created)| listed_floor(**created) > kept_after);
         let (kept, _) = in_window.or_else(|| self.held.last_key_value())?;
         self.ends.range(..*kept).next_back().copied()
     }
