@@ -13,8 +13,8 @@ use crate::store::{Upload, WriteMode};
 /// A plan that wants everything listed, as a pass right after a whole listing does.
 fn everything(config: &Maintenance) -> Plan {
     Plan {
-        active: compaction_levels(config).collect(),
         snapshot: true,
+        active: compaction_levels(config).collect(),
         retention: matches!(
             (config.retention(), config.l0_retention()),
             (RetentionMode::Enforce, L0Retention::After(_))
@@ -189,8 +189,6 @@ fn decided_asking(store: &MemStore, known: &Remembered, now: i64, retention: boo
             retention,
             ..everything(&cfg)
         },
-        at(now),
-        None,
     ))
     .unwrap();
     let state = MaintainState::default();
@@ -292,6 +290,19 @@ fn deleting(key: FileKey) -> Decided {
     }
 }
 
+/// Every level up to the top holds the one file, so no compaction level has anything to plan
+/// once the engine has confirmed transaction 1.
+fn nothing_to_compact() -> Inventory {
+    Inventory::from_files([
+        file(0, 1, 1, T0),
+        file(1, 1, 1, T0),
+        file(2, 1, 1, T0),
+        file(3, 1, 1, T0),
+        file(9, 1, 1, T0),
+    ])
+    .unwrap()
+}
+
 fn waiting() -> Decided {
     Decided {
         due: Due::Wait {
@@ -337,137 +348,6 @@ fn the_newest_file_of_every_level_to_eight_is_remembered_for_the_anchor() {
     assert_eq!(known.newest_txid(Level::new(7).unwrap()), Some(txid(1)));
 }
 
-/// A whole listing whose job is a compaction says nothing about when retention is next due, so
-/// the wake an earlier one found stands: the short passes still end at it.
-#[test]
-fn a_compaction_first_does_not_lose_the_retention_wake() {
-    let mut known = Remembered::default();
-    let inventory = Inventory::from_files([file(0, 1, 1, T0), file(9, 1, 1, T0)]).unwrap();
-    let waking = Decided {
-        retention_wake: Some(at(T0 + 5_000)),
-        ..waiting()
-    };
-    known.learn_full(&inventory, at(T0), &defaults(), &waking);
-    known.learn_full(&inventory, at(T0 + 1_000), &defaults(), &compacting());
-    assert!(known.short_ok(at(T0 + 4_999)));
-    assert!(
-        !known.short_ok(at(T0 + 5_000)),
-        "the wake was lost: a short pass runs past the time retention is due"
-    );
-}
-fn nothing_decided() -> ShortDecided {
-    ShortDecided {
-        due: Due::Wait {
-            until: None,
-            held: None,
-        },
-        settled_min: None,
-        until: None,
-        quiet: Vec::new(),
-        snapshot_quiet: None,
-        retention_decided: false,
-        retention_settled: false,
-        whole: false,
-    }
-}
-
-fn some_level_zero_and_one() -> Vec<FileInfo> {
-    vec![
-        file(0, 1, 1, T0),
-        file(0, 2, 2, T0 + 1_000),
-        file(1, 1, 1, T0),
-        file(1, 2, 2, T0 + 1_000),
-    ]
-}
-
-/// A listing carried over to the passes after this engine's own jobs keeps the time it was really
-/// made, and is never what a delete is decided from: a run of own compactions cannot keep a
-/// listing alive past [`CARRY_MAX_AGE_MILLIS`] (it held a level-1 file deleted 24 s earlier, and
-/// never showed a foreign level-0 file).
-#[test]
-fn a_carried_listing_keeps_its_real_age_and_never_decides_a_delete() {
-    let cfg = defaults();
-    let files = some_level_zero_and_one();
-    let store = store_of(&files);
-    let mut known = Remembered::default();
-    let browse = Plan {
-        active: vec![level(1)],
-        snapshot: false,
-        retention: false,
-    };
-    let output = file(1, 3, 3, T0 + 2_000);
-    let pass = |known: &Remembered, plan: &Plan, secs: i64| {
-        block_on(Tail::load(
-            &store,
-            known,
-            &cfg,
-            plan.clone(),
-            at(T0 + secs * 1_000),
-            None,
-        ))
-        .unwrap()
-    };
-    // A real listing, then another process deletes a level-1 file behind it.
-    let first = pass(&known, &browse, 1);
-    assert!(first.made_at == at(T0 + 1_000));
-    known.learn_short(&first, &cfg, &nothing_decided(), at(T0 + 1_000), None);
-    block_on(store.delete(&[files[3].key])).unwrap();
-    // Our own jobs' outputs: the next passes stand on the carried listing, while it is young.
-    known.note_output(output, &cfg, &MaintainState::default(), at(T0 + 2_000));
-    let second = pass(&known, &browse, 2);
-    assert!(
-        second.made_at == at(T0 + 1_000),
-        "carried, made at the first pass"
-    );
-    assert!(
-        second
-            .listed
-            .level(level(1))
-            .iter()
-            .any(|f| f.key == files[3].key)
-    );
-    known.learn_short(&second, &cfg, &nothing_decided(), at(T0 + 2_000), None);
-    known.note_output(
-        file(1, 4, 4, T0 + 4_000),
-        &cfg,
-        &MaintainState::default(),
-        at(T0 + 4_000),
-    );
-    let third = pass(&known, &browse, 4);
-    assert!(third.made_at == at(T0 + 1_000));
-    known.learn_short(&third, &cfg, &nothing_decided(), at(T0 + 4_000), None);
-    // Each hop was under 5 s after the last, but the listing is 6 s old: a real one, which shows
-    // the deletion.
-    known.note_output(
-        file(1, 5, 5, T0 + 7_000),
-        &cfg,
-        &MaintainState::default(),
-        at(T0 + 7_000),
-    );
-    let fourth = pass(&known, &browse, 7);
-    assert!(fourth.made_at == at(T0 + 7_000), "a real listing");
-    assert!(
-        !fourth
-            .listed
-            .level(level(1))
-            .iter()
-            .any(|f| f.key == files[3].key)
-    );
-    // A pass that may delete is never carried.
-    known.learn_short(&fourth, &cfg, &nothing_decided(), at(T0 + 7_000), None);
-    known.note_output(
-        file(1, 6, 6, T0 + 8_000),
-        &cfg,
-        &MaintainState::default(),
-        at(T0 + 8_000),
-    );
-    let deleting = Plan {
-        retention: true,
-        ..browse
-    };
-    assert!(pass(&known, &deleting, 8).made_at == at(T0 + 8_000));
-}
-
 /// A level-0 file no rule deletes is the first level-0 file at every whole listing; the cover
 /// cursor a short pass advanced past it stays, or the next retention check would list level 1
 /// from far behind it every 15 minutes.
@@ -507,21 +387,22 @@ fn a_whole_listing_keeps_the_cover_cursor_past_a_level_zero_file_that_stays() {
 fn a_remembered_file_above_the_top_leaves_level_zero_retention_to_whole_listings() {
     let cfg = defaults();
     let mut known = Remembered::default();
-    let plain = Inventory::from_files([file(0, 1, 1, T0), file(1, 1, 1, T0)]).unwrap();
+    let plain = nothing_to_compact();
     known.learn_full(&plain, at(T0), &cfg, &waiting());
     // Only the check interval has to pass: no compaction level has anything to plan.
-    for l in compaction_levels(&cfg) {
-        known.quiet.insert(l, at(T0 + 10_000_000));
-    }
     let later = at(T0 + 2 * 60_000);
-    assert!(known.plan(&cfg, later, None).retention);
+    assert!(
+        known
+            .plan(&cfg, &MaintainState::default(), later, Some(txid(1)))
+            .retention
+    );
     let above = Inventory::from_files([file(0, 1, 1, T0), file(5, 1, 1, T0)]).unwrap();
     known.learn_full(&above, at(T0), &cfg, &waiting());
-    // A whole listing forgets the quiet windows: set them again so only the record is in the way.
-    for l in compaction_levels(&cfg) {
-        known.quiet.insert(l, at(T0 + 10_000_000));
-    }
-    assert!(!known.plan(&cfg, later, None).retention);
+    assert!(
+        !known
+            .plan(&cfg, &MaintainState::default(), later, Some(txid(1)))
+            .retention
+    );
 }
 
 /// `l0-retention-check-interval` as set is the interval the check runs at; only the default is
@@ -535,14 +416,31 @@ fn a_configured_retention_check_interval_is_the_interval_the_check_runs_at() {
     assert_eq!(defaults().retention_check_every().millis(), 120_000);
     for (cfg, every) in [(set, 60_000), (defaults(), 120_000)] {
         let mut known = Remembered::default();
-        let inventory = Inventory::from_files([file(0, 1, 1, T0), file(9, 1, 1, T0)]).unwrap();
-        known.learn_full(&inventory, at(T0), &cfg, &waiting());
-        for l in compaction_levels(&cfg) {
-            known.quiet.insert(l, at(T0 + 10_000_000));
-        }
-        assert!(!known.plan(&cfg, at(T0 + every - 1), None).retention);
-        assert!(known.plan(&cfg, at(T0 + every), None).retention);
-        assert_eq!(known.next_wake(&cfg, at(T0 + 1)), Some(at(T0 + every)));
+        known.learn_full(&nothing_to_compact(), at(T0), &cfg, &waiting());
+        assert!(
+            !known
+                .plan(
+                    &cfg,
+                    &MaintainState::default(),
+                    at(T0 + every - 1),
+                    Some(txid(1))
+                )
+                .retention
+        );
+        assert!(
+            known
+                .plan(
+                    &cfg,
+                    &MaintainState::default(),
+                    at(T0 + every),
+                    Some(txid(1))
+                )
+                .retention
+        );
+        assert_eq!(
+            known.next_wake(&cfg, &MaintainState::default(), at(T0 + 1), Some(txid(1))),
+            Some(at(T0 + every))
+        );
     }
 }
 
@@ -557,13 +455,26 @@ fn a_configured_retention_check_interval_holds_while_compaction_is_due() {
         let mut known = Remembered::default();
         let inventory = Inventory::from_files([file(0, 1, 1, T0), file(9, 1, 1, T0)]).unwrap();
         known.learn_full(&inventory, at(T0), &cfg, &waiting());
-        let due = known.plan(&cfg, at(T0 + every), None);
+        let due = known.plan(&cfg, &MaintainState::default(), at(T0 + every), None);
         assert!(
             !due.active.is_empty(),
             "the scenario needs a compaction level with work"
         );
-        assert!(!known.plan(&cfg, at(T0 + behind_a_job - 1), None).retention);
-        assert!(known.plan(&cfg, at(T0 + behind_a_job), None).retention);
+        assert!(
+            !known
+                .plan(
+                    &cfg,
+                    &MaintainState::default(),
+                    at(T0 + behind_a_job - 1),
+                    None
+                )
+                .retention
+        );
+        assert!(
+            known
+                .plan(&cfg, &MaintainState::default(), at(T0 + behind_a_job), None)
+                .retention
+        );
     }
 }
 /// The wake a whole decision found is kept for the short passes to end at, and a compaction first
@@ -597,26 +508,6 @@ fn only_a_delete_above_level_zero_owes_a_whole_listing() {
     assert!(!known.short_ok(at(T0 + 1)));
 }
 
-/// A level whose window was seen closed is looked at again the instant the window opens.
-#[test]
-fn a_level_is_planned_again_the_instant_its_quiet_window_ends() {
-    let cfg = defaults();
-    let mut known = Remembered::default();
-    known.quiet.insert(level(1), at(T0 + 1_000));
-    assert!(
-        !known
-            .plan(&cfg, at(T0 + 999), None)
-            .active
-            .contains(&level(1))
-    );
-    assert!(
-        known
-            .plan(&cfg, at(T0 + 1_000), None)
-            .active
-            .contains(&level(1))
-    );
-}
-
 /// What a level could compact is what lies above its newest file: for level 1 what this engine
 /// uploaded, for the others what the level below holds.
 #[test]
@@ -625,7 +516,7 @@ fn a_level_above_one_is_compared_with_the_level_below_not_with_what_was_uploaded
     let mut known = Remembered::default();
     known.note(file(1, 1, 10, T0));
     known.note(file(2, 1, 10, T0));
-    let plan = known.plan(&cfg, at(T0 + 1), Some(txid(50)));
+    let plan = known.plan(&cfg, &MaintainState::default(), at(T0 + 1), Some(txid(50)));
     assert!(
         plan.active.contains(&level(1)),
         "uploads 11 to 50 are waiting"
@@ -636,147 +527,17 @@ fn a_level_above_one_is_compared_with_the_level_below_not_with_what_was_uploaded
     );
 }
 
-/// A wake at this very instant is not ahead of it: the quiet pass asks to be woken later.
+/// A wake at this very instant is not ahead of it: the idle pass asks to be woken later.
 #[test]
 fn the_next_wake_is_strictly_after_now() {
     let cfg = defaults();
     let mut known = Remembered::default();
     let inventory = Inventory::from_files([file(0, 1, 1, T0), file(9, 1, 1, T0)]).unwrap();
     known.learn_full(&inventory, at(T0), &cfg, &waiting());
-    known.quiet.insert(level(1), at(T0 + 1_000));
     assert_eq!(
-        known.next_wake(&cfg, at(T0 + 1_000)),
+        known.next_wake(&cfg, &MaintainState::default(), at(T0 + 1_000), None),
         Some(at(T0 + 120_000))
     );
-}
-
-/// A pass that asked for nothing has used up what the last job taught it: the pass after it lists
-/// for real, where a pass straight after the job stands on the listing before it.
-#[test]
-fn a_pass_that_asked_for_nothing_stops_standing_on_the_listing_before_it() {
-    let cfg = defaults();
-    let files = some_level_zero_and_one();
-    let store = store_of(&files);
-    let mut known = Remembered::default();
-    let browse = Plan {
-        active: vec![level(1)],
-        snapshot: false,
-        retention: false,
-    };
-    let pass = |known: &Remembered, secs: i64| {
-        block_on(Tail::load(
-            &store,
-            known,
-            &cfg,
-            browse.clone(),
-            at(T0 + secs * 1_000),
-            None,
-        ))
-        .unwrap()
-    };
-    let first = pass(&known, 1);
-    known.learn_short(&first, &cfg, &nothing_decided(), at(T0 + 1_000), None);
-    block_on(store.delete(&[files[3].key])).unwrap();
-    known.note_output(
-        file(1, 3, 3, T0 + 2_000),
-        &cfg,
-        &MaintainState::default(),
-        at(T0 + 2_000),
-    );
-    assert!(pass(&known, 2).made_at == at(T0 + 1_000), "carried");
-    known.settle();
-    let after = pass(&known, 2);
-    assert!(after.made_at == at(T0 + 2_000), "a real listing");
-    assert!(
-        !after
-            .listed
-            .level(level(1))
-            .iter()
-            .any(|f| f.key == files[3].key)
-    );
-}
-
-/// A carried listing stands in only for the pages it covers: a level it never listed is read from
-/// the store, and so is level 0 once an upload was confirmed since. The baseline is what had
-/// been confirmed when the level-0 files in the listing were listed.
-#[test]
-fn a_carried_listing_stands_in_only_for_the_pages_it_listed() {
-    let cfg = defaults();
-    let store = store_of(&[file(0, 1, 1, T0), file(1, 1, 1, T0), file(2, 1, 1, T0)]);
-    let mut known = Remembered::default();
-    let pass = |known: &Remembered, active: Vec<Level>, secs: i64, confirmed: u64| {
-        let plan = Plan {
-            active,
-            snapshot: false,
-            retention: false,
-        };
-        block_on(Tail::load(
-            &store,
-            known,
-            &cfg,
-            plan,
-            at(T0 + secs * 1_000),
-            Some(txid(confirmed)),
-        ))
-        .unwrap()
-    };
-    let first = pass(&known, vec![level(1)], 1, 1);
-    known.learn_short(
-        &first,
-        &cfg,
-        &nothing_decided(),
-        at(T0 + 1_000),
-        Some(txid(1)),
-    );
-    // Our own job's output; the next pass also plans level 2, which the carried listing never read.
-    known.note_output(
-        file(1, 2, 2, T0 + 1_500),
-        &cfg,
-        &MaintainState::default(),
-        at(T0 + 1_500),
-    );
-    let second = pass(&known, vec![level(1), level(2)], 2, 1);
-    assert!(
-        second.made_at == at(T0 + 1_000),
-        "the carried listing was used"
-    );
-    assert!(
-        second
-            .listed
-            .level(level(2))
-            .iter()
-            .any(|f| f.key == key(2, 1, 1)),
-        "level 2 was not read from the store"
-    );
-    assert_eq!(second.baseline(), Some(txid(1)));
-    // An upload confirmed since: level 0 is read again, and the baseline is the new confirmed.
-    known.learn_short(
-        &second,
-        &cfg,
-        &nothing_decided(),
-        at(T0 + 2_000),
-        Some(txid(1)),
-    );
-    put(&store, &file(0, 2, 2, T0 + 2_500));
-    known.note_output(
-        file(1, 3, 3, T0 + 2_500),
-        &cfg,
-        &MaintainState::default(),
-        at(T0 + 2_500),
-    );
-    let third = pass(&known, vec![level(1)], 3, 2);
-    assert!(
-        third.made_at == at(T0 + 1_000),
-        "still the carried listing for level 1"
-    );
-    assert!(
-        third
-            .listed
-            .level(Level::ZERO)
-            .iter()
-            .any(|f| f.key == key(0, 2, 2))
-    );
-    assert_eq!(third.baseline(), Some(txid(2)));
 }
 
 /// The retention anchor reads the newest file of every level 1 to 8, listed or only remembered.
@@ -787,11 +548,11 @@ fn the_newest_known_files_are_the_listed_and_the_remembered_ones_in_level_order(
     let mut known = Remembered::default();
     known.note(file(5, 1, 1, T0));
     let plan = Plan {
-        active: vec![level(1)],
         snapshot: false,
+        active: vec![level(1)],
         retention: false,
     };
-    let tail = block_on(Tail::load(&store, &known, &cfg, plan, at(T0 + 1_000), None)).unwrap();
+    let tail = block_on(Tail::load(&store, &known, &cfg, plan)).unwrap();
     let keys: Vec<FileKey> = tail.newest_known().iter().map(|f| f.key).collect();
     assert_eq!(keys, vec![key(1, 1, 1), key(5, 1, 1)]);
 }
@@ -805,11 +566,11 @@ fn the_listed_files_are_the_listing_only() {
     let mut known = Remembered::default();
     known.note(file(5, 1, 1, T0));
     let plan = Plan {
-        active: vec![level(1)],
         snapshot: false,
+        active: vec![level(1)],
         retention: false,
     };
-    let tail = block_on(Tail::load(&store, &known, &cfg, plan, at(T0 + 1_000), None)).unwrap();
+    let tail = block_on(Tail::load(&store, &known, &cfg, plan)).unwrap();
     let keys: Vec<FileKey> = tail.listed_files().iter().map(|f| f.key).collect();
     assert!(
         keys.contains(&key(0, 1, 1)) && keys.contains(&key(0, 2, 2)),
@@ -856,91 +617,6 @@ fn a_retention_decision_that_deletes_nothing_still_reports_that_it_ran() {
     assert!(matches!(got.due, Due::Wait { .. }), "{got:?}");
     assert!(got.retention_decided);
     assert_eq!(got.settled_min, Some(txid(30)));
-}
-
-/// Every output this engine confirmed since a carried listing was made is in the plan the
-/// next pass reads, not only the newest of its level. With only the newest, a level-1 window
-/// that produced two files (the second from a commit that landed while the first was built)
-/// showed level 2 the second alone: level 2 took it and never the first, and Go's compaction
-/// refuses to read across the hole that left.
-#[test]
-fn a_carried_listing_gains_every_output_confirmed_since_it_was_made() {
-    let cfg = defaults();
-    let store = store_of(&[file(0, 1, 1, T0), file(1, 1, 1, T0), file(2, 1, 1, T0)]);
-    let mut known = Remembered::default();
-    let pass = |known: &Remembered, active: Vec<Level>, millis: i64| {
-        let plan = Plan {
-            active,
-            snapshot: false,
-            retention: false,
-        };
-        block_on(Tail::load(&store, known, &cfg, plan, at(T0 + millis), None)).unwrap()
-    };
-    let first = pass(&known, vec![level(1), level(2)], 1_000);
-    known.learn_short(&first, &cfg, &nothing_decided(), at(T0 + 1_000), None);
-    // Two level-1 outputs, with the pass that planned the second between them.
-    known.note_output(
-        file(1, 2, 9, T0 + 1_100),
-        &cfg,
-        &MaintainState::default(),
-        at(T0 + 1_100),
-    );
-    let second = pass(&known, vec![level(1), level(2)], 1_200);
-    assert!(second.made_at == at(T0 + 1_000), "carried");
-    known.learn_short(&second, &cfg, &nothing_decided(), at(T0 + 1_200), None);
-    known.note_output(
-        file(1, 10, 10, T0 + 1_300),
-        &cfg,
-        &MaintainState::default(),
-        at(T0 + 1_300),
-    );
-    let third = pass(&known, vec![level(2)], 1_400);
-    assert!(third.made_at == at(T0 + 1_000), "carried");
-    let planned: Vec<FileKey> = third
-        .planning
-        .level(level(1))
-        .iter()
-        .map(|f| f.key)
-        .collect();
-    assert_eq!(planned, vec![key(1, 1, 1), key(1, 2, 9), key(1, 10, 10)]);
-}
-
-/// An output written over an object the carried listing showed under the same key makes the
-/// listing wrong about that key: it is dropped and the next pass lists.
-#[test]
-fn an_output_that_replaces_a_listed_object_ends_the_carried_listing() {
-    let cfg = defaults();
-    let store = store_of(&some_level_zero_and_one());
-    let mut known = Remembered::default();
-    let browse = Plan {
-        active: vec![level(1)],
-        snapshot: false,
-        retention: false,
-    };
-    let pass = |known: &Remembered, millis: i64| {
-        block_on(Tail::load(
-            &store,
-            known,
-            &cfg,
-            browse.clone(),
-            at(T0 + millis),
-            None,
-        ))
-        .unwrap()
-    };
-    let first = pass(&known, 1_000);
-    known.learn_short(&first, &cfg, &nothing_decided(), at(T0 + 1_000), None);
-    // The same key as a listed file, with another created-at time.
-    known.note_output(
-        file(1, 2, 2, T0 + 1_500),
-        &cfg,
-        &MaintainState::default(),
-        at(T0 + 1_500),
-    );
-    assert!(
-        pass(&known, 2_000).made_at == at(T0 + 2_000),
-        "a real listing"
-    );
 }
 
 #[test]
@@ -993,12 +669,12 @@ fn a_short_pass_that_meets_a_hole_decides_nothing_and_asks_for_a_whole_listing()
         file(2, 1, 10, old),
     ]);
     let plan = Plan {
-        active: vec![level(2)],
         snapshot: false,
+        active: vec![level(2)],
         retention: false,
     };
     let known = Remembered::default();
-    let tail = block_on(Tail::load(&store, &known, &cfg, plan, at(T0), None)).unwrap();
+    let tail = block_on(Tail::load(&store, &known, &cfg, plan)).unwrap();
     let state = MaintainState::default();
     let got = due_short(&tail, at(T0), &cfg, None, &state);
     assert!(got.whole);
@@ -1012,11 +688,11 @@ fn a_short_pass_that_meets_a_hole_decides_nothing_and_asks_for_a_whole_listing()
     // The same listing with the missing file is a job, and no whole listing.
     put(&store, &file(1, 11, 20, old));
     let plan = Plan {
-        active: vec![level(2)],
         snapshot: false,
+        active: vec![level(2)],
         retention: false,
     };
-    let tail = block_on(Tail::load(&store, &known, &cfg, plan, at(T0), None)).unwrap();
+    let tail = block_on(Tail::load(&store, &known, &cfg, plan)).unwrap();
     let got = due_short(&tail, at(T0), &cfg, None, &state);
     assert!(!got.whole);
     assert!(matches!(got.due, Due::Run(Job::Compact(_))));
