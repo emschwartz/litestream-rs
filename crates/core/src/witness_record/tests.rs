@@ -281,3 +281,31 @@ fn a_record_whose_pending_versions_do_not_fit_is_not_resized() {
     };
     assert!(record.resized(smaller).is_none());
 }
+
+fn capacity(slots: usize, chain: usize, unsettled: usize) -> super::Capacity {
+    super::Capacity {
+        slots: std::num::NonZeroUsize::new(slots).unwrap(),
+        chain: std::num::NonZeroUsize::new(chain).unwrap(),
+        unsettled: std::num::NonZeroUsize::new(unsettled).unwrap(),
+    }
+}
+
+/// A full chain or a full unsettled set resizes to a capacity that holds exactly as many, and
+/// not to one that holds one fewer, whatever the other parts fit.
+#[test]
+fn a_resize_keeps_a_chain_or_an_unsettled_set_only_where_it_fits() {
+    let mut chain = Record::new(4, 3, 2).unwrap();
+    for n in 1..=3 {
+        let cover = chain.append(version(1, n, n, n)).unwrap();
+        chain.acknowledged(Durable::assumed(cover));
+    }
+    assert!(chain.resized(capacity(8, 3, 2)).is_some());
+    assert!(chain.resized(capacity(8, 2, 2)).is_none());
+    let mut unsettled = Record::new(4, 3, 2).unwrap();
+    for n in 1..=2 {
+        let lost = unsettled.append(version(1, n, n, n)).unwrap();
+        unsettled.unanswered(Durable::assumed(lost), at(0));
+    }
+    assert!(unsettled.resized(capacity(8, 3, 2)).is_some());
+    assert!(unsettled.resized(capacity(8, 3, 1)).is_none());
+}
