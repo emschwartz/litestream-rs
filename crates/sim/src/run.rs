@@ -129,6 +129,10 @@ const SPIN_STEP: Duration = Duration::from_millis(50);
 const PART_STEP: Duration = Duration::from_millis(1);
 /// Idle ticks the idle property watches.
 const IDLE_TICKS: u32 = 100;
+
+/// Retention checks in a row, with nothing else between them, that end a drain whose budget is
+/// spent: the engine has only its periodic check left.
+const PERIODIC_CHECKS: u32 = 5;
 /// The WAL bytes a sync step stops at: small, so a step often splits a backlog.
 const SYNC_CAP: u64 = 1 << 14;
 /// Frames at which the engine truncates.
@@ -4107,6 +4111,10 @@ impl Runner {
         // for a part is part of the same sending (the store wakes a real driver when the part
         // lands), so it counts as a slice too (docs/decisions/D284.md).
         let (mut ticks, mut slices) = (0_u32, 0_u32);
+        // The ticks at the end that only waited: an engine that holds a level-0 file checks
+        // retention at every interval for good (`docs/decisions/D614.md`), so it never ends a
+        // tick idle. It has drained when the budget ends on such checks and nothing else.
+        let mut checks = 0_u32;
         let settle_ticks = self.settle_ticks();
         while ticks < settle_ticks && slices < DRAIN_TICKS {
             let spins = self.report.spins;
@@ -4120,12 +4128,24 @@ impl Runner {
             } else {
                 ticks = ticks.saturating_add(1);
             }
+            let waited = matches!(
+                stats.event,
+                Some(Event::Maintained {
+                    event: lsr_core::MaintainedEvent::Waiting { .. }
+                })
+            );
+            checks = if waited && self.report.spins == spins {
+                checks.saturating_add(1)
+            } else {
+                0
+            };
             if matches!(stats.event, Some(Event::Idle)) && self.report.spins == spins && self.quiet
             {
                 settled = true;
                 break;
             }
         }
+        settled |= checks >= PERIODIC_CHECKS;
         self.no_stall_left(&Task::ALL)?;
         within(Bound::DrainTicks, u64::from(!settled), 0)?;
         let limit = u64::from(TRUNCATE_PAGES)
