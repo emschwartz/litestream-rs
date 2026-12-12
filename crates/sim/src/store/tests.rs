@@ -625,6 +625,38 @@ fn a_key_sent_again_with_other_pages_after_a_failed_answer_is_noted() {
     );
 }
 
+/// A later process's resend of a doubted level-0 id with other pages is the accepted limit of
+/// docs/decisions/D600.md only when a boot between lost the staged copy; with staging intact
+/// it is not, and a process that itself sends the id with two contents never is.
+#[test]
+fn a_later_resend_is_excused_only_past_lost_staging_and_once_per_process() {
+    let key = fkey(0, 1, 1);
+    let run = |lost: bool, contents: &[u8]| {
+        let recorder = Recorder::new(Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        ));
+        let log = recorder.log();
+        assert!(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).is_err());
+        log.process_began();
+        if lost {
+            log.staging_lost();
+        }
+        for page in contents {
+            drop(block_on(put_bytes(
+                &recorder,
+                key,
+                &ltx(1, 1, 1, *page, None),
+            )));
+        }
+        log.resent_later()
+    };
+    assert_eq!(run(true, &[2]), vec![key]);
+    assert!(run(false, &[2]).is_empty(), "staging intact");
+    assert!(run(true, &[1, 2]).is_empty(), "one process, two contents");
+}
+
 /// A key above level 0 sent again with other pages after a failed answer is noted with the
 /// inputs the bucket held at each send, so the judge can tell a merge of other inputs from the
 /// engine's own other pages; unchanged inputs are noted as unchanged, a send is noted with the

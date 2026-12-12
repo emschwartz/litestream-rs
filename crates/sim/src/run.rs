@@ -1845,6 +1845,7 @@ impl Runner {
                 Some(FirstSync | NewestStagedFileUnreadable | StagedUnverified { .. })
             ) {
                 self.staging_lost_at = Some(self.processes);
+                self.w.remote_recorder.staging_lost();
             }
         }
         let reach = &mut self.report.reach;

@@ -1477,6 +1477,12 @@ struct TapState {
     doubted_process: BTreeMap<FileKey, u64>,
     process: u64,
     resent_later: Vec<FileKey>,
+    // The processes that booted without staged copies of what earlier ones put
+    // ([`RecorderLog::staging_lost`]); the pages each level-0 key was first sent with by the
+    // process that sent it last; and the keys one process sent with two contents.
+    staging_lost_in: BTreeSet<u64>,
+    first_sent: BTreeMap<FileKey, (u64, u64)>,
+    changed_within: BTreeSet<FileKey>,
     // What the bucket holds of each merge's inputs, asked at a send of a key above level 0 that
     // is put in doubt or sent again; the inputs at each doubted key's first doubted send; and
     // each such key sent again with other pages, with both sends' inputs, in order.
@@ -1498,6 +1504,32 @@ impl std::fmt::Debug for TapState {
 }
 
 impl TapState {
+    /// Whether a process after the one whose put of `key` was in doubt, up to the running one,
+    /// booted without staged copies of what the processes before it put.
+    fn lost_since_doubted(&self, key: FileKey) -> bool {
+        self.doubted_process.get(&key).is_some_and(|by| {
+            self.staging_lost_in
+                .range(by.saturating_add(1)..=self.process)
+                .next()
+                .is_some()
+        })
+    }
+
+    /// Notes that the running process sends level-0 `key` with `pages`: a second content from
+    /// the process that sent the first is the engine's own change, never a lost staging's.
+    fn note_level_zero_send(&mut self, key: FileKey, pages: u64) {
+        match self.first_sent.get(&key) {
+            Some((by, first)) if *by == self.process => {
+                if *first != pages {
+                    self.changed_within.insert(key);
+                }
+            }
+            Some(_) | None => {
+                self.first_sent.insert(key, (self.process, pages));
+            }
+        }
+    }
+
     /// Notes an object the bucket took: a level-0 object's bytes are kept until the key is deleted.
     fn landed_body(
         &mut self,
@@ -1612,11 +1644,26 @@ impl RecorderLog {
         self.with(|s| s.process = s.process.saturating_add(1));
     }
 
+    /// The running process booted without staged copies of what earlier processes put: a
+    /// later process's resend of their doubted ids is the accepted limit of
+    /// `docs/decisions/D600.md` only past such a boot.
+    pub fn staging_lost(&self) {
+        self.with(|s| {
+            let process = s.process;
+            s.staging_lost_in.insert(process);
+        });
+    }
+
     /// The level-0 keys among [`Self::sent_other_pages`] that a later process sent than the one
-    /// whose put of them was in doubt, in order: the accepted limit of `docs/decisions/D600.md`.
+    /// whose put of them was in doubt, with staging lost at a boot between, in order: the
+    /// accepted limit of `docs/decisions/D600.md`. A key one process sent with two contents is
+    /// never among them: no lost staging explains that.
     #[must_use]
     pub fn resent_later(&self) -> Vec<FileKey> {
-        lock(&self.state).resent_later.clone()
+        let s = lock(&self.state);
+        let mut keys = s.resent_later.clone();
+        keys.retain(|key| !s.changed_within.contains(key));
+        keys
     }
 
     /// The keys a put of which was answered with a failure that may still land: a later put of
@@ -2416,16 +2463,15 @@ impl<S: ObjectStore> TapUpload<S> {
                 (Ok(_) | Err(_), _) => None,
             };
             if let Some(pages) = pages {
+                if !merged {
+                    s.note_level_zero_send(key, pages);
+                }
                 if s.doubted_pages
                     .get(&key)
                     .is_some_and(|first| *first != pages)
                 {
                     s.sent_other_pages.push(key);
-                    if !merged
-                        && s.doubted_process
-                            .get(&key)
-                            .is_some_and(|by| *by < s.process)
-                    {
+                    if !merged && s.lost_since_doubted(key) {
                         s.resent_later.push(key);
                     }
                     if merged && let Some(first) = s.doubted_inputs.get(&key).cloned() {
