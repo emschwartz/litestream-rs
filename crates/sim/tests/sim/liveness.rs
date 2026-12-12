@@ -431,6 +431,9 @@ fn a_tail_commit_waits_out_a_wait_announced_after_a_failed_read_back() {
             shape: FaultShape::ChecksumMismatch,
         },
         Op::EnvFault(EnvFault::WipeStaging),
+        // One more tick after the wipe, so the wait the failed read-back
+        // announces must reach the tail commit.
+        Op::Tick,
         Op::WalDamage {
             op: WalOp::RegrowSameSalts(0),
             ticks: 1,
@@ -611,7 +614,7 @@ fn a_backlog_waits_out_a_boot_doubt_of_a_staged_file_a_power_loss_cut() {
         restore_polls: 3,
         ..Opts::default()
     };
-    let report = run_ops(Seed::new(4), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(Seed::new(7), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     // The circumstance, so the test cannot pass on a history that drifted off it.
     assert!(report.reach.get("hold.overlap.power_loss") > 0);
     assert!(report.reach.get("drain.backlog.excused_by_cut_staged") > 0);
