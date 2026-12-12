@@ -280,6 +280,36 @@ fn a_key_sent_twice_after_an_outside_staged_delete_may_hold_other_bytes() {
     assert_eq!(done.write_once_excused, 1);
 }
 
+/// A staged file deleted from outside after its put landed: its key may hold other bytes only
+/// when a read of it met a fault before the second put (docs/decisions/D613.md). No fault, a
+/// fault on another key, or one met after the second put leaves the rewrite judged.
+#[test]
+fn a_landed_key_put_again_is_excused_only_after_a_faulted_read_of_it() {
+    let f = fixture();
+    let before = f.recorder.len();
+    put(&f.store, 0, 3, 3, &ltx(3, 3, 1, 12, None));
+    let after = f.recorder.len();
+    let key = fkey(0, 3, 3);
+    let judge = |faulted: &[(usize, FileKey)]| {
+        let sent = sent_twice_after_faulted_read(&f.model, &f.recorder, &[key], faulted);
+        check_with(
+            &f.model,
+            &f.recorder,
+            &crate::remote::Bucket::Mem(f.raw.clone()),
+            &Acked::new(),
+            Ground {
+                sent_twice: &sent,
+                ..Ground::default()
+            },
+        )
+    };
+    for faulted in [vec![], vec![(before, fkey(0, 2, 2))], vec![(after, key)]] {
+        let got = judge(&faulted).unwrap_err();
+        assert!(matches!(got, Violation::KeyRewritten { .. }), "{got:?}");
+    }
+    assert_eq!(judge(&[(before, key)]).unwrap().write_once_excused, 1);
+}
+
 /// A compacted key put again with other pages: no transaction id changes commit, so only the
 /// write-once rule on keys sees it.
 #[test]

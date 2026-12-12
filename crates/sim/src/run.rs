@@ -1318,7 +1318,9 @@ impl Runner {
         self.denials_baseline();
         drop(self.w.remote_recorder.take_listed());
         drop(self.w.remote_recorder.take_whole_reads());
+        let faults0 = self.w.read_faults_baseline();
         let ended = self.run_one(plan);
+        self.w.note_read_faults(faults0);
         self.attempt_reads
             .extend(self.w.remote_recorder.take_whole_reads());
         let mut shown = self.w.remote_recorder.take_listed();
@@ -3726,12 +3728,14 @@ impl Runner {
             && matches!(done, Ok(true))
             && let Some(key) = newest
         {
-            // Only a key whose put was sent and may still land is excused later: a deletion with
-            // nothing in flight leaves no doubt to excuse (docs/decisions/D435.md).
+            // A key whose put was sent and may still land is excused later (docs/decisions/D435.md).
+            // One whose put landed is excused only if a read of the replica's copy comes back
+            // faulted before the key is put again (docs/decisions/D613.md).
             if self.w.remote_recorder.doubted().contains(&key) {
                 self.w.staged_deleted.push(key);
                 self.report.reach.bump("outside_delete.in_doubt");
             } else {
+                self.w.staged_deleted_landed.push(key);
                 self.report.reach.bump("outside_delete.nothing_in_flight");
             }
         }

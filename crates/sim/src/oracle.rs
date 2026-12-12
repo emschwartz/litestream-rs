@@ -977,6 +977,51 @@ pub(crate) fn put_commit(
         .or_else(|| model.find(salts, end, at))
 }
 
+/// The keys among `landed` (staged files deleted from outside after their put landed) that the
+/// recorder shows put with two contents, where a read of the key met a fault (`faulted`: the
+/// recorder's length when the tick that met it began, and the key) no later than the put of
+/// the second content. That is the overwrite `docs/decisions/D604.md` accepts: a start behind
+/// the replica takes the copy that read torn for its own and puts its file over it
+/// (`docs/decisions/D613.md`). A fault met only after the second put excuses nothing.
+pub(crate) fn sent_twice_after_faulted_read(
+    model: &Model,
+    recorder: &RecorderLog,
+    landed: &[FileKey],
+    faulted: &[(usize, FileKey)],
+) -> Vec<SentTwice> {
+    let events = recorder.events();
+    sent_twice_of(model, recorder, landed)
+        .into_iter()
+        .filter(|sent| {
+            second_content_at(&events, sent.key).is_some_and(|put| {
+                faulted
+                    .iter()
+                    .any(|(at, key)| *key == sent.key && *at <= put)
+            })
+        })
+        .collect()
+}
+
+/// The recorder position of the first put of `key` whose bytes differ from its first put's.
+fn second_content_at(events: &[RecorderEvent], key: FileKey) -> Option<usize> {
+    let mut first = None;
+    events
+        .iter()
+        .enumerate()
+        .find_map(|(at, event)| match event {
+            RecorderEvent::Put {
+                key: put, digest, ..
+            } if *put == key => match first {
+                None => {
+                    first = Some(*digest);
+                    None
+                }
+                Some(was) => (was != *digest).then_some(at),
+            },
+            RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
+        })
+}
+
 /// The keys among `deleted` that the recorder shows put with two contents, each with them.
 pub(crate) fn sent_twice_of(
     model: &Model,
