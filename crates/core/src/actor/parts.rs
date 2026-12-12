@@ -38,7 +38,6 @@ use crate::publish::Handoff;
 use crate::reach::{ReplicaReach, Takeovers};
 use crate::snapshot::Snapshotting;
 use crate::source::CommittedRead;
-use crate::store::Denied;
 use crate::upload::InFlight;
 use crate::witness::{Sent, Witnesses};
 
@@ -198,7 +197,7 @@ pub(super) struct Kept {
     /// keeps it: fail-stop's refusal at boot is about this process, not this engine.
     pub(super) listed: bool,
     /// The last boot failure before the first listing was the store refusing access.
-    pub(super) refused_at_boot: Option<Denied>,
+    pub(super) refused_at_boot: bool,
     /// When the current run of boot attempts that failed, none by a refusal, began (the first
     /// failure after the last refusal, or after the start). Only a run that outlasts
     /// `BOOT_UNDECIDED_BOUND` without a decision judges the boot and lets the application
@@ -244,7 +243,7 @@ impl Kept {
             refused_through: None,
             unreplicated_since: None,
             listed: false,
-            refused_at_boot: None,
+            refused_at_boot: false,
             boot_failing_since: None,
             boot_overdue: false,
             read_lock_violations: 0,

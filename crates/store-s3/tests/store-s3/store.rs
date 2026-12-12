@@ -16,7 +16,7 @@ mod cases {
     use lsr_core::WriteMode;
     use lsr_core::conformance::{Harness, block_on};
     use lsr_core::{
-        CorruptCause, CreatedAtSource, Denied, FileKey, Level, ListedTime, ObjectStore, PartNumber,
+        CorruptCause, CreatedAtSource, FileKey, Level, ListedTime, ObjectStore, PartNumber,
         ReadLen, RecordingSleeper, RetryPolicy, Retrying, SeededEntropy, StoreError, StoreOp,
         Upload,
     };
@@ -330,13 +330,13 @@ mod cases {
         h.wire
             .inner()
             .deny_delete(&object_key(config().prefix(), &kept));
-        assert_eq!(
+        assert!(matches!(
             block_on(h.store.delete(&[kept, gone])),
             Err(StoreError::Denied {
                 op: StoreOp::Delete,
-                why: Denied::Permission
+                ..
             })
-        );
+        ));
     }
 
     #[test]

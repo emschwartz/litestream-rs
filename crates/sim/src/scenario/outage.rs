@@ -6,7 +6,7 @@
 //! with the WAL damaged since the course staged from it; and one for a course that runs its own
 //! TRUNCATE.
 
-use lsr_core::{CheckpointMode, Denied, Event, StopCause, StoreError, StoreOp};
+use lsr_core::{CheckpointMode, Event, StopCause, StoreError, StoreOp};
 
 use super::{EventMatch, Expect, SETTLE, Scenario, build, commit, ticks};
 use crate::generate::{Op, RemoteOp, Target, WalOp};
@@ -316,7 +316,7 @@ pub fn store_returns_refusing() -> Scenario {
     let refusing = OPS.into_iter().map(|op| {
         let err = StoreError::Denied {
             op,
-            why: Denied::Credentials,
+            denial: lsr_core::Denial::said("denied"),
         };
         failing(op, err)
     });
@@ -330,7 +330,7 @@ pub fn store_returns_refusing() -> Scenario {
         "store_returns_refusing",
         vec![ops, vec![Op::Heal], ticks(SETTLE), vec![Op::Restore]],
         vec![
-            Expect::Stopped(StopCause::StoreDenied(Denied::Credentials)),
+            Expect::Stopped(StopCause::StoreDenied),
             Expect::Event(EventMatch::Booted(None)),
             Expect::Oracle,
         ],

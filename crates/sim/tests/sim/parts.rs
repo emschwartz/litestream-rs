@@ -464,7 +464,7 @@ mod scenarios {
             ahead,
             shape: lsr_sim::FaultShape::Error(lsr_core::StoreError::Denied {
                 op: lsr_core::StoreOp::Upload,
-                why: lsr_core::Denied::BucketMissing,
+                denial: lsr_core::Denial::said("denied"),
             }),
         }));
         let opts = Opts {

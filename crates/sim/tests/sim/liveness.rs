@@ -229,7 +229,7 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
             ahead: 1,
             shape: FaultShape::Error(lsr_core::StoreError::Denied {
                 op: StoreOp::Read,
-                why: lsr_core::Denied::Permission,
+                denial: lsr_core::Denial::said("denied"),
             }),
         },
     ];
@@ -248,7 +248,7 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
         permanent: vec![lsr_sim::run::Condition::StoreDown],
         ..Opts::default()
     };
-    let report = run_ops(Seed::new(4), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(Seed::new(11), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(report.reach.get("tail.first_commit_waits_announced"), 1);
     assert!(report.reach.get("liveness.judged") > 0);
 }
@@ -262,7 +262,7 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
 /// docs/decisions/D583.md).
 #[test]
 fn a_tail_commit_waits_out_a_failed_boot_listings_wait() {
-    use lsr_core::{Denied, StoreError};
+    use lsr_core::StoreError;
     use std::io::ErrorKind;
     let list_fault = |target, ahead, error| Op::StoreFault {
         target,
@@ -282,7 +282,7 @@ fn a_tail_commit_waits_out_a_failed_boot_listings_wait() {
             3,
             StoreError::Denied {
                 op: StoreOp::List,
-                why: Denied::Permission,
+                denial: lsr_core::Denial::said("denied"),
             },
         ),
         list_fault(Target::Staging, 0, transient(ErrorKind::Other)),
@@ -368,7 +368,7 @@ fn a_dead_process_wait_holds_no_commit_of_the_next_process() {
 /// over the limit 5448" (fresh seed 0x456fad57af322013, shrunk; docs/decisions/D580.md).
 #[test]
 fn a_tail_commit_waits_out_a_wait_announced_after_a_failed_read_back() {
-    use lsr_core::{Denied, SourceError, SourceOp, StoreError};
+    use lsr_core::{SourceError, SourceOp, StoreError};
     use lsr_sim::generate::WalOp;
     use std::time::Duration;
     let page = lsr_ltx::PageNo::new(2, lsr_ltx::PageSize::new(4096).expect("a page size"))
@@ -421,7 +421,7 @@ fn a_tail_commit_waits_out_a_wait_announced_after_a_failed_read_back() {
             ahead: 1,
             shape: FaultShape::Error(StoreError::Denied {
                 op: StoreOp::Read,
-                why: Denied::Credentials,
+                denial: lsr_core::Denial::said("denied"),
             }),
         },
         Op::Tick,
@@ -432,7 +432,7 @@ fn a_tail_commit_waits_out_a_wait_announced_after_a_failed_read_back() {
             ahead: 0,
             shape: FaultShape::Error(StoreError::Denied {
                 op: StoreOp::Upload,
-                why: Denied::Permission,
+                denial: lsr_core::Denial::said("denied"),
             }),
         },
         Op::StoreFault {
@@ -450,7 +450,7 @@ fn a_tail_commit_waits_out_a_wait_announced_after_a_failed_read_back() {
             ahead: 0,
             shape: FaultShape::Error(StoreError::Denied {
                 op: StoreOp::List,
-                why: Denied::BucketMissing,
+                denial: lsr_core::Denial::said("denied"),
             }),
         },
         Op::StoreFault {
@@ -459,7 +459,7 @@ fn a_tail_commit_waits_out_a_wait_announced_after_a_failed_read_back() {
             ahead: 1,
             shape: FaultShape::Error(StoreError::Denied {
                 op: StoreOp::Read,
-                why: Denied::Permission,
+                denial: lsr_core::Denial::said("denied"),
             }),
         },
         Op::StoreFault {

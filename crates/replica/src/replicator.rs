@@ -631,6 +631,7 @@ impl Replicator {
 fn snapshot(state: &State, died: bool, meters: &Meters) -> Health {
     let mut health = state.health.clone();
     health.counters.store = meters.read();
+    health.denial = meters.denial();
     if died {
         health.phase = Phase::Gone(Gone::ThreadDied);
     }

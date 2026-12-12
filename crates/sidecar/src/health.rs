@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use lsr_replica::{
-    AppNotice, DegradedCause, Denied, Gone, Health, Phase, Replicator, SnapshotCause,
+    AppNotice, DegradedCause, Denial, Gone, Health, Phase, Replicator, SnapshotCause,
     SnapshotCauseKind, Stall, StopCause, Task, Timestamp, lock,
 };
 
@@ -159,7 +159,7 @@ pub(crate) const fn task_name(task: Task) -> &'static str {
 #[must_use]
 pub(crate) const fn cause_name(cause: DegradedCause) -> &'static str {
     match cause {
-        DegradedCause::StoreDenied(why) => denied_name(why),
+        DegradedCause::StoreDenied => "denied",
         DegradedCause::StoreRefused => "store_refused",
         DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_) => "remote_corrupt",
         DegradedCause::OtherWriter => "other_writer",
@@ -177,13 +177,20 @@ pub(crate) const fn cause_name(cause: DegradedCause) -> &'static str {
     }
 }
 
-/// A degraded cause in full: the text of a refused bucket, which says what to do, else the cause
-/// with its numbers.
+/// A degraded cause in full: the text of a refused bucket, which says what to do; the store's
+/// error code for a refused request (`denial`, from `Health::denial`); else the cause with its
+/// numbers. A refusal's message stays out: `/healthz` answers without authentication, and a
+/// provider's message can name the account, the role and the bucket. The log carries it.
 #[must_use]
-pub(crate) fn cause_detail(cause: DegradedCause) -> String {
-    cause
-        .refusal()
-        .map_or_else(|| format!("{cause:?}"), |why| why.to_string())
+pub(crate) fn cause_detail(cause: DegradedCause, denial: Option<&Denial>) -> String {
+    match (cause, denial) {
+        (DegradedCause::StoreDenied, Some(denial)) => {
+            denial.code().unwrap_or("denied, no code given").to_owned()
+        }
+        _ => cause
+            .refusal()
+            .map_or_else(|| format!("{cause:?}"), |why| why.to_string()),
+    }
 }
 
 /// A stalled task's cause: the retried fault that kept failing.
@@ -206,18 +213,6 @@ pub(crate) const fn stall_name(stall: Stall) -> &'static str {
         Stall::WalChangedUnderRead => "wal_changed_under_read",
         Stall::NothingToSnapshot => "nothing_to_snapshot",
         Stall::ReadTxLost => "read_tx_lost",
-    }
-}
-
-/// An access refusal's name: what an operator must fix.
-#[must_use]
-pub(crate) const fn denied_name(why: Denied) -> &'static str {
-    match why {
-        Denied::Credentials => "credentials",
-        Denied::Permission => "permission_denied",
-        Denied::ClockSkew => "clock_skew",
-        Denied::BucketMissing => "bucket_missing",
-        Denied::Tls => "tls",
     }
 }
 
@@ -297,7 +292,10 @@ fn degraded_json(health: &Health) -> Value {
             let mut o = Object::new();
             o.text("task", task_name(*task));
             o.text("cause", cause_name(degraded.cause));
-            o.text("detail", &cause_detail(degraded.cause));
+            o.text(
+                "detail",
+                &cause_detail(degraded.cause, health.denial.as_ref()),
+            );
             o.text("since", &degraded.since.to_string());
             o.num("retries", degraded.retries);
             Some(o.end())
@@ -310,7 +308,8 @@ fn running_json(o: &mut Object, health: &Health) {
     match health.phase {
         Phase::Stopped(cause) => {
             o.text("stop_cause", stop_name(cause));
-            let detail = DegradedCause::of(cause).map(cause_detail);
+            let detail =
+                DegradedCause::of(cause).map(|cause| cause_detail(cause, health.denial.as_ref()));
             o.text(
                 "stop_detail",
                 &detail.unwrap_or_else(|| format!("{cause:?}")),
@@ -320,6 +319,13 @@ fn running_json(o: &mut Object, health: &Health) {
             o.raw("stop_cause", Value::Null);
         }
     }
+    o.maybe(
+        "denial_code",
+        health
+            .denial
+            .as_ref()
+            .and_then(|d| d.code().map(str::to_owned)),
+    );
     o.raw("degraded", degraded_json(health));
     o.maybe("synced_txid", health.synced.map(|(t, _)| t.to_string()));
     o.maybe("synced_at", health.synced.map(|(_, at)| at.to_string()));
@@ -431,9 +437,7 @@ mod tests {
         };
         assert!(!view(&health).down());
         health.fail_stop = lsr_replica::FailStop::Allowed {
-            trip: Some(lsr_replica::Trip::RefusedAtStart(
-                lsr_replica::Denied::Credentials,
-            )),
+            trip: Some(lsr_replica::Trip::RefusedAtStart),
         };
         assert!(view(&health).down(), "report and hold-start still say 503");
         let (up, body) = healthz(&[view(&health)], at);
@@ -503,22 +507,31 @@ mod tests {
         );
     }
 
-    /// Every kind of access refusal reports under a name of its own: one name for
-    /// all of them sent operators to rotate keys for a wrong clock or a missing bucket.
+    /// One name for every access refusal, and the store's own words beside it: the provider's
+    /// code and message reach `/healthz`, where they tell an operator which key, policy,
+    /// clock or bucket to look at (`docs/decisions/D611.md`).
     #[test]
-    fn each_access_refusal_has_its_own_name() {
-        let all = [
-            Denied::Credentials,
-            Denied::Permission,
-            Denied::ClockSkew,
-            Denied::BucketMissing,
-            Denied::Tls,
-        ];
-        let names: std::collections::BTreeSet<&str> = all
-            .into_iter()
-            .map(|why| cause_name(DegradedCause::StoreDenied(why)))
-            .collect();
-        assert_eq!(names.len(), all.len(), "{names:?}");
-        assert!(names.contains("credentials"));
+    fn a_refusal_names_one_cause_and_carries_the_stores_code_only() {
+        assert_eq!(cause_name(DegradedCause::StoreDenied), "denied");
+        let denial = Denial::new(Some("RequestTimeTooSkewed"), "The difference is too large");
+        assert_eq!(
+            cause_detail(DegradedCause::StoreDenied, Some(&denial)),
+            "RequestTimeTooSkewed"
+        );
+        let at = Timestamp::from_unix_millis(1_700_000_000_000);
+        let mut health = Health::new(at);
+        health.phase = Phase::Running;
+        health.denial = Some(denial);
+        let view = DbView {
+            path: PathBuf::from("/app.db"),
+            replica_type: "file",
+            state: DbState::Running(Box::new(health)),
+        };
+        let (_, body) = healthz(&[view], at);
+        assert!(
+            body.contains("\"denial_code\":\"RequestTimeTooSkewed\""),
+            "{body}"
+        );
+        assert!(!body.contains("The difference is too large"), "{body}");
     }
 }

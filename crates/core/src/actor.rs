@@ -152,7 +152,7 @@ use crate::recover::{
 };
 use crate::snapshot::{SnapshotFailed, Snapshotting, read_live};
 use crate::source::{CheckpointMode, Checkpointer, CommittedRead, PageSource, WalSource};
-use crate::store::{Denied, ObjectStore, PageLimit, StoreError, WriteMode};
+use crate::store::{ObjectStore, PageLimit, StoreError, WriteMode};
 use crate::sync::{Step, StepEnd, SyncConfig, Synced, sync_step, wal_barrier};
 use crate::takeover::TakeoverRecord;
 use crate::upload::{

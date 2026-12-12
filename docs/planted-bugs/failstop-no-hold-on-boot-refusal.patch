@@ -1,14 +1,14 @@
 diff --git a/crates/core/src/failstop.rs b/crates/core/src/failstop.rs
-index db15a4860..1f37a4048 100644
+index b3ac10a0e..9bbd28729 100644
 --- a/crates/core/src/failstop.rs
 +++ b/crates/core/src/failstop.rs
-@@ -132,7 +132,8 @@ pub const fn gate(mode: IfReplicationStops, released: bool, trip: Option<Trip>)
+@@ -131,7 +131,8 @@ pub const fn gate(mode: IfReplicationStops, released: bool, trip: Option<Trip>)
      };
      let holds = match (mode, trip) {
          (IfReplicationStops::Report, _) => false,
--        (IfReplicationStops::HoldStart, Trip::Stopped(_) | Trip::RefusedAtStart(_)) => !released,
+-        (IfReplicationStops::HoldStart, Trip::Stopped(_) | Trip::RefusedAtStart) => !released,
 +        (IfReplicationStops::HoldStart, Trip::Stopped(_)) => !released,
-+        (IfReplicationStops::HoldStart, Trip::RefusedAtStart(_)) => false,
++        (IfReplicationStops::HoldStart, Trip::RefusedAtStart) => false,
      };
      if holds {
          Gate::Held(trip)

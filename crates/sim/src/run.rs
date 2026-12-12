@@ -2185,7 +2185,7 @@ impl Runner {
             | Event::CheckpointDeferred { .. }
             | Event::Degraded {
                 task: Task::Maintenance,
-                cause: DegradedCause::StoreDenied(_) | DegradedCause::RemoteCorrupt,
+                cause: DegradedCause::StoreDenied | DegradedCause::RemoteCorrupt,
                 ..
             }
             // A reader keeps the TRUNCATE blocked, or holds its backlog copy back, and the
@@ -4196,7 +4196,7 @@ impl Runner {
             // A hole stands until the next snapshot, which may be a day away.
             DegradedCause::ReplicaHole => true,
             DegradedCause::Stalled(_)
-            | DegradedCause::StoreDenied(_)
+            | DegradedCause::StoreDenied
             | DegradedCause::StoreRefused
             | DegradedCause::RemoteCorrupt
             | DegradedCause::RootRefused(_)
@@ -4837,7 +4837,7 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         | DegradedCause::WalUnlinked
         | DegradedCause::WalSyncFailed
         | DegradedCause::ReplicaHole => true,
-        DegradedCause::StoreDenied(_)
+        DegradedCause::StoreDenied
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
         | DegradedCause::RootRefused(_)
@@ -4859,7 +4859,7 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
         | StopCause::WalTruncated
         | StopCause::WalUnlinked
         | StopCause::WalSyncFailed => true,
-        StopCause::StoreDenied(_)
+        StopCause::StoreDenied
         | StopCause::StoreRefused
         | StopCause::RemoteCorrupt
         | StopCause::RootRefused(_)

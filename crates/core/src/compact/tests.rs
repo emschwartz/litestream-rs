@@ -962,7 +962,7 @@ fn a_failed_upload_write_aborts_and_an_abort_failure_does_not_replace_the_error(
     dest.script().fail_write = Some((0, transient(StoreOp::Upload)));
     dest.script().abort_error = Some(StoreError::Denied {
         op: StoreOp::Upload,
-        why: crate::store::Denied::Credentials,
+        denial: crate::store::Denial::said("denied"),
     });
     let err = error_of(compact_infos(&source, &dest, &infos, 1));
     assert!(matches!(

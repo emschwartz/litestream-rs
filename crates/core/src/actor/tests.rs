@@ -173,6 +173,9 @@ struct Counting {
     /// What every `remove_scratch` answers instead of sweeping, while set: a store that
     /// refuses the boot's first call.
     scratch_error: Arc<std::sync::Mutex<Option<StoreError>>>,
+    /// What every `list` answers instead of listing, while set: a store that refuses the
+    /// replica's listing for good.
+    list_error: Arc<std::sync::Mutex<Option<StoreError>>>,
     /// `remove_scratch` calls made.
     scratch_calls: Arc<AtomicU32>,
     /// What an upload's next questions about its parts are answered, in order; with none
@@ -337,7 +340,9 @@ impl ObjectStore for Counting {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> impl Future<Output = Result<Listing, StoreError>> + Send {
-        let cut = self.request(Request::List, level);
+        let cut = self
+            .request(Request::List, level)
+            .or_else(|| self.list_error.lock().unwrap().clone());
         self.lists.fetch_add(1, Ordering::SeqCst);
         self.list_log.lock().unwrap().push((level, after));
         let cap = self.page_cap.load(Ordering::SeqCst);
@@ -2105,7 +2110,7 @@ fn store_errors(op: StoreOp) -> Vec<StoreError> {
         },
         StoreError::Denied {
             op,
-            why: crate::store::Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
         StoreError::Refused { op, status: 500 },
     ]
