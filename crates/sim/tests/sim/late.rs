@@ -247,6 +247,9 @@ fn a_late_put_after_retention_at_a_reused_id_is_the_accepted_limit() {
     assert!(report.reach.get("http_fault.landed_late") >= 1);
     assert_eq!(report.reach.get("judge.sent_again.level_zero_resent"), 1);
     assert_eq!(report.reach.get("history.judged.level_zero_resent"), 1);
+    // A restore made while the snapshot over id 2 replaced the level-0 files reads the other
+    // content, and is judged against either.
+    assert!(report.reach.get("restore.during.resent_key") >= 1);
 }
 
 /// Nightly simulator seed 0x436ad7c336870236 (the per-push job), shortened: the put of level-0
