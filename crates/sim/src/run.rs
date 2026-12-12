@@ -1905,10 +1905,6 @@ impl Runner {
                     self.w.history.signal();
                 }
             }
-            Event::Maintained {
-                event: lsr_core::MaintainedEvent::Repaired(key),
-                ..
-            } => self.w.repaired.push(*key),
             Event::Booted { cause: None }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }

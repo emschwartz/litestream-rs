@@ -146,8 +146,8 @@ type Checks<'a> = (&'a mut Option<Check>, u64);
 use crate::inventory::{EmptyLevels, Inventory};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::maintain::{
-    Due, Job, MAX_DELETE, MaintainError, Maintenance, Merging, Outcome, ReadBack, RetentionHold,
-    due_full, listing_after_upload, read_back, run_delete,
+    Due, Job, MAX_DELETE, MaintainError, Maintenance, Merging, Outcome, RetentionHold, due_full,
+    listing_after_upload, run_delete,
 };
 use crate::pages::{PageChecksumTable, Seeding, snapshot_clears};
 use crate::position::{Position, SyncedThrough, WalFileLen};
@@ -258,9 +258,6 @@ pub enum MaintainedEvent {
     Deleted(usize),
     /// An input vanished: the next tick lists and plans again.
     Replan,
-    /// The read-back after a boot found this file does not verify and deleted
-    /// it: the replica's other files still restore its last transaction.
-    Repaired(FileKey),
     /// Nothing is due.
     Waiting {
         /// Why deletions are refused, if they are.

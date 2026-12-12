@@ -22,7 +22,6 @@ use crate::store::{Flight, Listing, PageLimit, ReadLen, Rest, StoreError, StoreO
 mod after_delete;
 mod ahead;
 mod apart;
-mod audit;
 mod older_copy;
 mod steady;
 

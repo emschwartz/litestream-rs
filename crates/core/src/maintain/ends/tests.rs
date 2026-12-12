@@ -1,4 +1,4 @@
-//! The header-and-tail check of the boot read-back, one case per way a file fails it.
+//! The header-and-tail check, one case per way a file fails it.
 
 use lsr_ltx::{
     Encoder, HEADER_LEN, Header, HeaderFields, INDEX_TAIL_LEN, PageNo, PageSize, Timestamp, Txid,
@@ -8,8 +8,14 @@ use lsr_ltx::{
 use super::*;
 use crate::conformance::block_on;
 use crate::fault::role::Replica;
+use crate::layout::{FileInfo, Level};
 use crate::mem::MemStore;
 use crate::store::{ObjectStore, Upload, WriteMode};
+
+/// Whether `info`'s object passes the check.
+async fn ends_sound(remote: &Replica<'_, MemStore>, info: &FileInfo) -> Result<bool, Fault> {
+    Ok(sound_ends(remote, &info.key, info.size).await?.is_some())
+}
 
 fn range(min: u64, max: u64) -> TxidRange {
     TxidRange::new(Txid::new(min).unwrap(), Txid::new(max).unwrap()).unwrap()
@@ -163,15 +169,4 @@ fn an_object_shorter_than_listed_fails() {
         info.size += 10;
         assert!(!ends_sound(&Replica(&store), &info).await.unwrap());
     });
-}
-/// The file a start read is cover with those written above it since, and the ones below it, which
-/// no start has read, are not. A level with no file at the start has no such limit.
-#[test]
-fn the_file_that_was_read_is_cover_and_older_ones_are_not() {
-    use crate::maintain::tests::file;
-    let files = [file(1, 1, 4, 0), file(1, 5, 8, 0), file(1, 9, 12, 0)];
-    let level = files[0].key.level();
-    let read = super::ReadBackFrom([(level, files[1].key.range().min())].into());
-    assert_eq!(read.since(level, &files), &files[1..]);
-    assert_eq!(super::ReadBackFrom::default().since(level, &files), &files);
 }

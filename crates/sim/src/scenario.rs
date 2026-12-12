@@ -15,9 +15,7 @@
 //! engine stops). So one list of expectations states both behaviours, and the
 //! fault tests run each persistent fault's scenarios under both presets.
 
-use lsr_core::{
-    CheckpointMode, DegradedCause, Level, MaintainedEvent, Responses, SnapshotCause, StopCause,
-};
+use lsr_core::{CheckpointMode, DegradedCause, Level, Responses, SnapshotCause, StopCause};
 use lsr_ltx::PageSize;
 
 use crate::generate::{EnvFault, MetaOp, Op, RemoteOp, WalOp};
@@ -55,9 +53,6 @@ pub enum EventMatch {
     WritesHeld,
     /// The clock read earlier than the last time used and was clamped.
     Clamped,
-    /// The read-back after a boot deleted a file of this level that did not
-    /// verify.
-    Repaired(Level),
 }
 
 /// A judgment of a whole run that the expectations cannot make.
@@ -112,13 +107,6 @@ impl Expect {
                 Self::Event(EventMatch::CheckpointDeferred),
                 Seen::Event(Event::CheckpointDeferred { .. }),
             ) => true,
-            (
-                Self::Event(EventMatch::Repaired(want)),
-                Seen::Event(Event::Maintained {
-                    event: MaintainedEvent::Repaired(key),
-                    ..
-                }),
-            ) => key.level() == *want,
             (Self::Stopped(want), Seen::Stop(got)) => stops(responses, *want) && want == got,
             (Self::Stopped(want), Seen::Event(Event::Degraded { cause, .. })) => {
                 !stops(responses, *want) && Some(*want) == cause.stop()

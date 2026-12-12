@@ -709,8 +709,7 @@ enum Length {
 /// Whether the staged copy of `key` and the replica's object are the same file, judged by their
 /// ends (`docs/decisions/D405.md`): both `size` bytes long, with sound ends
 /// ([`crate::maintain::sound_ends`]) that are equal, header and tail, trailer and whole-file
-/// checksum among them. Copies that differ only in a body damaged behind equal ends pass;
-/// D272 accepts the same for the boot's read-back of every other level.
+/// checksum among them. Copies that differ only in a body damaged behind equal ends pass (D272).
 ///
 /// # Errors
 /// Either store's fault when a read fails.
