@@ -419,6 +419,16 @@ impl Scratch {
         self.witness_at(Timestamp::from_unix_millis(0))
     }
 
+    /// Whether `version` waits in a level-0 slot for a proof.
+    pub(crate) fn waits(&self, version: Version) -> bool {
+        self.log.as_ref().is_some_and(|log| {
+            log.record
+                .pending
+                .iter()
+                .any(|held| held.version == version)
+        })
+    }
+
     /// The record and its file at `now` on the engine's clock.
     pub(crate) fn witness_at(&mut self, now: Timestamp) -> Witness<'_> {
         Witness::new(&mut self.log, &mut self.file, now)
@@ -506,12 +516,13 @@ impl<'a> Witness<'a> {
         }
     }
 
-    /// As [`RecordLog::read_back`], for a listing made now, with the engine's age bound: whether
-    /// the record proved `seen` its own.
-    pub(crate) fn read_back(&mut self, seen: Verified) -> bool {
+    /// As [`RecordLog::read_back`], for a listing made now, with the engine's age bound. Whether
+    /// it proved `seen` changes no decision yet: the listing's own judges decide.
+    pub(crate) fn read_back(&mut self, seen: Verified) {
         let now = self.now;
-        self.log()
-            .is_ok_and(|log| log.read_back(seen, now, AGE_BOUND).is_ok())
+        if let Ok(log) = self.log() {
+            let _judged = log.read_back(seen, now, AGE_BOUND);
+        }
     }
 
     /// As [`RecordLog::prove`], for a read whose answer the caller does not act on yet.

@@ -880,7 +880,7 @@ pub(crate) async fn settle_listed<S: Role>(
         let version = Version::new(key, read.bytes_read(), summary.trailer().file_checksum());
         // An object the record cannot prove changes no decision here: the listing's own judges
         // of the tail and of replaced files decide what it is, as they did before the record.
-        let _own = witness.read_back(crate::witness_record::Verified::decoded(version));
+        witness.read_back(crate::witness_record::Verified::decoded(version));
     }
     Ok(())
 }
