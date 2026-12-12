@@ -1,5 +1,5 @@
 //! Go and Rust on one S3 bucket: a local MinIO, with Go's AWS SDK on one side and Rust's
-//! S3 store (the rusty-s3 signer over ureq) on the other. Every other compat check uses a
+//! S3 store (the rusty-s3 signer over reqwest) on the other. Every other compat check uses a
 //! directory replica; these run the same harness over S3 ([`AppFixture::create_on_s3`]), so they
 //! also cover request signing, key encoding (the run prefix holds a space, `+` and `=`),
 //! listing across pages (the harness lists two files a page), multipart uploads (a database

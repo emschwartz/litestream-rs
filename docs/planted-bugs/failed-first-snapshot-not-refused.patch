@@ -1,9 +1,9 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 313b8ef4f..6f899aa19 100644
+index a7b44fe5d..3669305b7 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -439,7 +439,6 @@ impl Actor {
-                 }
+@@ -436,7 +436,6 @@ impl Actor {
+             Outcome::Failed(err) => {
                  let fault = Fault::from_maintain(&err);
                  state.record_snapshot(now, Some(&fault));
 -                state.refuse_seed();

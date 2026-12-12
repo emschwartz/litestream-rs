@@ -60,7 +60,7 @@ impl std::fmt::Debug for Http {
 
 impl Http {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, crate::transport::TransportError> {
-        self.transport.send(request)
+        crate::transport::block(self.transport.send(request))
     }
 
     fn now(&self) -> Timestamp {

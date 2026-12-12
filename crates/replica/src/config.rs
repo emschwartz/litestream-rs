@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lsr_core::{
-    ActorConfig, CheckpointConfig, IfReplicationStops, Maintenance, Responses,
-    SQLITE_AUTOCHECKPOINT, SyncConfig, UploadConfig,
+    ActorConfig, CheckpointConfig, IfReplicationStops, Maintenance, SQLITE_AUTOCHECKPOINT,
+    SyncConfig, UploadConfig,
 };
 
 /// A duration that is never zero.
@@ -93,9 +93,6 @@ pub struct Config {
     pub maintenance: Maintenance,
     /// Bytes per sync step and files per upload tick.
     pub sync_limits: SyncLimits,
-    /// What each persistent failure does. Default [`Responses::GO_LIKE`]: keep trying,
-    /// stop on another writer.
-    pub responses: Responses,
     /// How long a drop may drain (Go's shutdown sync timeout, 30 s, `db.go:36`).
     pub shutdown_grace: Duration,
     /// The `wal_autocheckpoint` the application's connections run, in frames, or `None` when every
@@ -140,7 +137,6 @@ impl Default for Config {
             checkpoint: CheckpointConfig::default(),
             maintenance: Maintenance::go_default(),
             sync_limits: SyncLimits::default(),
-            responses: Responses::GO_LIKE,
             shutdown_grace: Duration::from_secs(30),
             app_autocheckpoint: Some(SQLITE_AUTOCHECKPOINT),
             verify_interval: None,
@@ -190,7 +186,6 @@ impl Config {
             maintenance: self.maintenance.clone(),
             retry_interval: self.retry_interval.get(),
             shutdown_grace: self.shutdown_grace,
-            responses: self.responses,
         }
     }
 }

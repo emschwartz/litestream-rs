@@ -71,7 +71,7 @@ fn page_one_at(store: &Counting, n: u64) -> u8 {
 /// (ids 3 to 6, the first a snapshot), and goes quiet past level-0 retention.
 fn cut_off_past_retention(cut: Cut) -> Failover {
     let mut a = Rig::new();
-    let mut host_a = Actor::new(go_like());
+    let mut host_a = Actor::new(cfg());
     a.settle(&mut host_a, T0);
     a.commit(2);
     a.settle(&mut host_a, T0 + 10);
@@ -121,7 +121,7 @@ fn cut_off_past_retention(cut: Cut) -> Failover {
     b.db.write_page(pg(1), &vec![2; PS.bytes()]);
     let restored_through = crate::TakeoverRecord::through(Txid::new(2).unwrap());
     b.takeover = Some(restored_through);
-    let mut host_b = Actor::new(go_like());
+    let mut host_b = Actor::new(cfg());
     host_b.remember_takeover(restored_through);
     let mut seen_b = Vec::new();
     // Each commit settles at its own time, more than level-0 retention after the one before, so

@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 47b8b5de5..e223a3ee8 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2151,7 +2151,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
+index e0078f0d7..309ce8251 100644
+--- a/crates/core/src/actor/sync.rs
++++ b/crates/core/src/actor/sync.rs
+@@ -209,7 +209,7 @@ impl Actor {
                      Stepped::Resnapshot(SnapshotCause::LocalRewound { .. })
                  ) && wal_moved(&mut *env.wal, len, judged)?
                  {

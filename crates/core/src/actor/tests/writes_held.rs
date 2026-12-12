@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn a_boot_held_by_the_hosts_writes_waits_and_stays_unjudged() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.wal.inject(SourceOp::Len, SourceError::WritesHeld);
     let held = rig.tick(&mut actor, T0);
     let until = ts(T0 + 1_000);
@@ -23,7 +23,7 @@ fn a_boot_held_by_the_hosts_writes_waits_and_stays_unjudged() {
 #[test]
 fn a_hold_after_the_boot_waits_one_retry_interval() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     assert!(actor.boot_judged());
     rig.commit(2);

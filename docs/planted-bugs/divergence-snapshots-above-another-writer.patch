@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index d7c53aa13..d4d41428c 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2690,7 +2690,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
+index af8238667..62cf8d316 100644
+--- a/crates/core/src/actor/upload.rs
++++ b/crates/core/src/actor/upload.rs
+@@ -233,7 +233,7 @@ impl Actor {
          // (docs/decisions/D495.md).
          let vouched = self.engine.reach.vouches(from) || self.kept.takeovers.covers(from);
          let ours = match token {

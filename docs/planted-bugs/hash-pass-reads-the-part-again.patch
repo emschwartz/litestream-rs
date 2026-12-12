@@ -1,8 +1,8 @@
 diff --git a/crates/store-s3/src/again.rs b/crates/store-s3/src/again.rs
-index c888d3dc8..655c4dae0 100644
+index 3c3a1429f..6314e4afd 100644
 --- a/crates/store-s3/src/again.rs
 +++ b/crates/store-s3/src/again.rs
-@@ -171,7 +171,13 @@ impl Sealed {
+@@ -163,7 +163,15 @@ impl Sealed {
      }
  
      /// The SHA-256 of the part as first handed over.
@@ -11,7 +11,9 @@ index c888d3dc8..655c4dae0 100644
 +        let stop = AtomicBool::new(false);
 +        let mut offset = self.0.offset;
 +        for was in &self.0.cells {
-+            drop(cell(&mut *self.0.reader, offset, was, &stop));
++            let mut read = std::pin::pin!(cell(&mut *self.0.reader, offset, was, &stop));
++            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
++            while read.as_mut().poll(&mut cx).is_pending() {}
 +            offset = offset.saturating_add(was.len());
 +        }
          PayloadHash::from_hasher(self.0.hash.clone())

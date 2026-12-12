@@ -15,11 +15,8 @@
 //! - **Linux and the BSDs.** The system's roots and the file's. With no system roots, the
 //!   file's alone, as Go's empty system pool plus the file; Mozilla's are the fallback only
 //!   when there is no file.
-//! - **macOS and Windows.** The reqwest client asks the operating system's verifier with the
-//!   file's certificates as extra roots, as Go does there. ureq takes that verifier or a list of
-//!   roots, never both, so its client refuses a CA file
-//!   (`ConfigError::CaFileWithPlatformVerifier`) rather than drop the verifier's own checks,
-//!   such as revocation (`docs/decisions/D545.md`).
+//! - **macOS and Windows.** The client asks the operating system's verifier with the file's
+//!   certificates as extra roots, as Go does there (`docs/decisions/D545.md`).
 //!
 //! The credential sources' client (`chain.rs`) never reads a CA file, as Go's does not.
 //!
@@ -49,13 +46,6 @@ pub(crate) enum Roots {
     Platform,
     /// The operating system's verifier, and a CA file's certificates besides: at least one.
     #[cfg(not(all(unix, not(target_vendor = "apple"))))]
-    #[cfg_attr(
-        not(any(feature = "reqwest", test)),
-        expect(
-            dead_code,
-            reason = "only the reqwest client hands the certificates to the verifier; ureq refuses a CA file here"
-        )
-    )]
     PlatformAnd(Vec<CertificateDer<'static>>),
 }
 
@@ -107,12 +97,10 @@ pub(crate) fn crypto_provider() -> Result<Arc<CryptoProvider>, ConfigError> {
         .ok_or(ConfigError::NoTlsProvider)
 }
 
-/// The rustls configuration for a reqwest client the store builds, on `provider`,
-/// the one ureq gets too.
+/// The rustls configuration for a client the store builds, on `provider`.
 ///
 /// # Errors
 /// When the protocol versions or the platform verifier cannot be set up.
-#[cfg(feature = "reqwest")]
 pub(crate) fn rustls_config(
     roots: Roots,
     provider: Arc<CryptoProvider>,

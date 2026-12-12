@@ -39,23 +39,13 @@ impl From<Fault> for BootStep {
     }
 }
 
-/// Whether a boot needs replica files above the local position vouched for
-/// (`crate::takeover`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Takeover {
-    /// No: the configuration continues past another writer.
-    Off,
-    /// The live WAL's word, or this takeover record covering them.
-    Vouch(Option<TakeoverRecord>),
-}
-
 /// What a boot needs before it builds on replica files above the local
 /// position: the newest staged transaction before the boot dropped any of
 /// its own staged files (a drop of this engine's own files never makes the
 /// replica's foreign).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BootGate {
-    pub(super) takeover: Takeover,
+    pub(super) takeover: Option<TakeoverRecord>,
     pub(super) local: Option<Txid>,
     /// The replica's newest level-0 id the boot's listing showed, confirmed or judged torn.
     pub(super) listed: Option<Txid>,
@@ -79,9 +69,7 @@ impl BootGate {
         remote: &R,
         tip: Option<Txid>,
     ) -> Result<(), BootStep> {
-        let Takeover::Vouch(record) = self.takeover else {
-            return Ok(());
-        };
+        let record = self.takeover;
         let covers = |txid: Txid| record.is_some_and(|record| record.covers(txid));
         let Some(local) = self.local.filter(|local| !covers(*local)) else {
             return Ok(());
@@ -113,16 +101,13 @@ impl BootGate {
     /// replica's state (`crate::identity`); either is a record of this engine's past, and the
     /// gate's own rules judge with it (`docs/decisions/D176.md`).
     const fn fresh(self) -> bool {
-        self.local.is_none() && matches!(self.takeover, Takeover::Vouch(None))
+        self.local.is_none() && self.takeover.is_none()
     }
 
     /// Whether replica files through `tip` that the WAL did not vouch for
     /// stop the boot.
     fn refuses(self, tip: Txid) -> bool {
-        match self.takeover {
-            Takeover::Off => false,
-            Takeover::Vouch(record) => !record.is_some_and(|record| record.covers(tip)),
-        }
+        !self.takeover.is_some_and(|record| record.covers(tip))
     }
 }
 
@@ -179,7 +164,7 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
     staging: &L,
     remote: &R,
     denied: &mut bool,
-    takeover: Takeover,
+    takeover: Option<TakeoverRecord>,
 ) -> Result<Listed, BootStep> {
     remove_scratch(staging, remote, denied).await?;
     // Where staging stood before this boot dropped anything of its own: the
@@ -257,8 +242,6 @@ pub(super) struct BootStaged {
     pub(super) tokens: Vec<Witnessed>,
     /// The files the pass read, for recovery.
     pub(super) scanned: Scanned,
-    /// The page checksum table, from the same reads.
-    pub(super) seeding: Seeding,
 }
 
 /// Judges the staged files against the listed replica: drops the ones that diverged from it,
@@ -313,7 +296,6 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         tokens,
         bad,
         scanned,
-        seeding,
     } = scan(
         staging,
         Base::Replica(remote, tip),
@@ -361,7 +343,6 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         refused,
         tokens,
         scanned,
-        seeding,
     })
 }
 
@@ -376,29 +357,6 @@ pub(super) fn boot_wal_of<R>(
 pub(super) struct Judged {
     pub(super) staged: BootStaged,
     pub(super) booted: Booted,
-}
-
-/// The page table a boot starts with, from the reads its pass made (`seeding`). Only a boot
-/// that continues keeps the table, truncated to the newest staged file's size: a snapshot
-/// records every page it reads.
-pub(super) fn boot_seed(course: &Course, seeding: Seeding) -> PageChecksumTable {
-    let mut table = seeding.finish();
-    match course {
-        Course::At {
-            position,
-            snapshot: None,
-            ..
-        } => {
-            table.truncate(position.commit());
-            table
-        }
-        Course::At {
-            snapshot: Some(_), ..
-        }
-        | Course::Snapshot { .. }
-        | Course::Local(_)
-        | Course::Unbooted => PageChecksumTable::new(),
-    }
 }
 
 /// The pass over the staged files and recovery. Both judge the WAL on one wal-index read and
@@ -656,10 +614,6 @@ pub(super) fn boot_course(
     asked: Option<SnapshotCause>,
     staged: Option<Txid>,
 ) -> Course {
-    // A snapshot the boot needs answers an operator's request made before
-    // it: every cause a boot finds clears the table of page checksums
-    // (`snapshot_clears`), which a requested snapshot alone would trust.
-    debug_assert!(cause.as_ref().is_none_or(snapshot_clears), "{cause:?}");
     let pending = cause.or(asked);
     match (from, pending) {
         (Ok(position), snapshot) => Course::At {
@@ -868,7 +822,6 @@ impl Actor {
                     dropped,
                     refused,
                     tokens,
-                    seeding,
                     scanned: _,
                 },
             booted:
@@ -904,13 +857,11 @@ impl Actor {
         let cause = boot_cause(dropped, refused, from.err());
         let staged = newest_staged.map(|newest_staged| newest_staged.txid());
         let course = boot_course(from, cause, self.kept.asked(), staged);
-        let pages = boot_seed(&course, seeding);
         // Every step succeeded: the engine is assigned whole.
         self.engine = Engine {
             reach: ReplicaReach::booted(upload, gate.listed),
             course,
             page_size,
-            pages,
             checkpoint: CheckpointState::boot(now),
             witnesses: tokens.into_iter().collect(),
             maintain: state::Maintain {

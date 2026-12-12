@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::common::*;
+use lsr_core::BoxFuture;
 use lsr_core::WriteMode;
 use lsr_core::conformance::{Failure, Harness, block_on};
 use lsr_core::{FakeClock, FileKey, Level, ObjectStore, PageLimit, StoreError, Upload};
@@ -17,12 +18,12 @@ use lsr_store_s3::{
 pub struct Shared(pub Arc<FaultTransport<FakeS3>>);
 
 impl Transport for Shared {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         self.0.send(request)
     }
 
-    fn pause(&self, wait: std::time::Duration) {
-        self.0.pause(wait);
+    fn pause(&self, wait: std::time::Duration) -> BoxFuture<'_, ()> {
+        self.0.pause(wait)
     }
 }
 

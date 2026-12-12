@@ -51,7 +51,7 @@ fn until_staged(rig: &mut Rig, actor: &mut Actor, now: i64) {
 fn a_copy_that_may_not_fit_is_reported_and_still_runs() {
     let mut rig = Rig::new();
     rig.staging.inner.set_free_bytes(Some(just_short()));
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let degraded = settle_watching(&mut rig, &mut actor, T0);
     assert_eq!(rig.short, vec![(copy(), just_short())]);
     assert!(degraded, "the sync task was never reported degraded");
@@ -76,7 +76,7 @@ fn a_copy_that_may_not_fit_is_reported_and_still_runs() {
 fn the_report_is_the_local_disk_full_stall_dated_from_the_copy() {
     let mut rig = Rig::new();
     rig.staging.inner.set_free_bytes(Some(0));
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     until_staged(&mut rig, &mut actor, T0);
     let Some(degraded) = actor.degraded(Task::Sync) else {
         panic!("not degraded: {:?}", rig.short);
@@ -92,7 +92,7 @@ fn the_report_is_the_local_disk_full_stall_dated_from_the_copy() {
 fn a_copy_that_fits_exactly_is_not_reported() {
     let mut rig = Rig::new();
     rig.staging.inner.set_free_bytes(Some(copy()));
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let degraded = settle_watching(&mut rig, &mut actor, T0);
     assert!(rig.short.is_empty(), "{:?}", rig.short);
     assert!(!degraded);
@@ -103,7 +103,7 @@ fn a_copy_that_fits_exactly_is_not_reported() {
 fn a_staging_store_that_cannot_say_reports_nothing() {
     let mut rig = Rig::new();
     rig.staging.inner.set_free_bytes(None);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let degraded = settle_watching(&mut rig, &mut actor, T0);
     assert!(rig.short.is_empty());
     assert!(!degraded);
@@ -113,7 +113,7 @@ fn a_staging_store_that_cannot_say_reports_nothing() {
 #[test]
 fn a_step_that_stages_only_commits_is_not_checked() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     settle_watching(&mut rig, &mut actor, T0);
     rig.staging.inner.set_free_bytes(Some(0));
     rig.commit(2);
@@ -127,7 +127,7 @@ fn a_step_that_stages_only_commits_is_not_checked() {
 fn a_later_copy_that_fits_ends_the_report() {
     let mut rig = Rig::new();
     rig.staging.inner.set_free_bytes(Some(0));
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     until_staged(&mut rig, &mut actor, T0);
     assert!(actor.degraded(Task::Sync).is_some());
     rig.staging.inner.set_free_bytes(Some(copy()));

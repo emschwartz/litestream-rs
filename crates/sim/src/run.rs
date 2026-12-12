@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use lsr_core::{
     Actor, ActorConfig, AppCheckpoints, CheckpointConfig, Clock, DegradedCause, Entropy, Env,
-    Event, Fault, FileKey, MAX_BACKOFF, Maintenance, Next, Responses, RetentionMode, SeededEntropy,
-    StopCause, SyncConfig, Task, Tick, UploadConfig,
+    Event, Fault, FileKey, MAX_BACKOFF, Maintenance, Next, RetentionMode, SeededEntropy, StopCause,
+    SyncConfig, Task, Tick, UploadConfig,
 };
 use lsr_ltx::{PageNo, PageSize, Timestamp, Txid};
 use lsr_wal::{Salts, WalOffset};
@@ -273,8 +273,6 @@ pub struct Opts {
     /// run's ticks, and a task it keeps degraded ends a drain or the idle
     /// check, without being a bug.
     pub allow_stop: bool,
-    /// What each persistent fault does; the default keeps trying.
-    pub responses: Responses,
     /// Whether the engine's retention deletes, from the first boot; the
     /// default enforces it, as Go does.
     pub retention: RetentionMode,
@@ -388,7 +386,6 @@ pub fn actor_config() -> ActorConfig {
         maintenance: Maintenance::go_default(),
         retry_interval: Duration::from_secs(1),
         shutdown_grace: Duration::from_secs(10),
-        responses: Responses::GO_LIKE,
     }
 }
 
@@ -546,7 +543,6 @@ struct Runner {
     /// The running process stopped for another writer while such a late file stood
     /// (`run::create_only`): the stop is right, and it stays right while the engine stays stopped.
     late_stop_excused: bool,
-    responses: Responses,
     /// Whether retention deletes, for the running engine and the next boot.
     retention: RetentionMode,
     /// Which tasks the current engine reported degraded after its last tick.
@@ -739,7 +735,6 @@ impl Runner {
         runner.trace = opts.trace;
         runner.record = opts.record;
         runner.allow_stop = opts.allow_stop;
-        runner.responses = opts.responses;
         runner.retention = opts.retention;
         runner.judges = opts.judges;
         runner.go.clone_from(&opts.go);
@@ -831,7 +826,6 @@ impl Runner {
             staging_lost_at: None,
             late_from_earlier: Vec::new(),
             late_stop_excused: false,
-            responses: Responses::GO_LIKE,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
             latest: None,
@@ -942,7 +936,6 @@ impl Runner {
             s3.process_ending();
         }
         self.actor = Actor::new(ActorConfig {
-            responses: self.responses,
             maintenance: self.maintenance.clone().with_retention(self.retention),
             checkpoint: CheckpointConfig {
                 truncate_pages: self.truncate_pages.or(base.checkpoint.truncate_pages),
@@ -3087,9 +3080,7 @@ impl Runner {
     /// owes only that it merged and deleted nothing (it may have seen part of the whole), and a tick that found files this engine confirmed gone relists before it plans
     /// anything. A staging fault may fail the tick's step before it judged what it listed: that
     /// tick owes only that it put nothing on the replica, and the next whole listing owes the
-    /// stop. Responses that continue past another writer owe no stop at all: the engine
-    /// checks nothing there by configuration and takes that writer's files at its own ids as its
-    /// own (`docs/decisions/D520.md`).
+    /// stop.
     fn judge_go_owed(
         &mut self,
         step: &Step,
@@ -3102,12 +3093,7 @@ impl Runner {
             step,
             Step::Stopped(_) | Step::Crashed | Step::Degraded(DegradedCause::RemoteRegressed)
         );
-        if !self.go_watch
-            || booting
-            || skipped
-            || self.remote_read_faults() != read_faults
-            || !crate::scenario::stops(&self.responses, StopCause::OtherWriter)
-        {
+        if !self.go_watch || booting || skipped || self.remote_read_faults() != read_faults {
             return Ok(());
         }
         let failed_locally = staging_fired
@@ -3447,11 +3433,6 @@ impl Runner {
             EnvFault::EmptyDatabase => self.w.sqlite.empty_database_once(),
             EnvFault::TruncateFails => self.w.sqlite.fail_next_truncate(),
             EnvFault::DriverWritesNothing => self.w.sqlite.driver_writes_nothing_once(),
-            EnvFault::FlipDatabasePage(pgno) => {
-                let flipped = self.w.sqlite.flip_db_page(pgno);
-                self.scenario_bool("FlipDatabasePage", flipped)?;
-                self.w.adopt_local_state();
-            }
         }
         Ok(())
     }
@@ -4236,7 +4217,6 @@ impl Runner {
             | DegradedCause::WalUnlinked
             | DegradedCause::WalSyncFailed
             | DegradedCause::PageSizeChanged { .. }
-            | DegradedCause::DatabasePageMismatch { .. }
             | DegradedCause::ConditionalWritesUnsupported
             | DegradedCause::Bug => true,
         }
@@ -4874,7 +4854,6 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         | DegradedCause::RemoteCorrupt
         | DegradedCause::RootRefused(_)
         | DegradedCause::PageSizeChanged { .. }
-        | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
         | DegradedCause::Bug
         | DegradedCause::PendingCapReached
@@ -4897,7 +4876,6 @@ const fn stop_reports_loss(cause: StopCause) -> bool {
         | StopCause::RemoteCorrupt
         | StopCause::RootRefused(_)
         | StopCause::PageSizeChanged { .. }
-        | StopCause::DatabasePageMismatch { .. }
         | StopCause::ConditionalWritesUnsupported
         | StopCause::Shutdown
         | StopCause::Bug => false,

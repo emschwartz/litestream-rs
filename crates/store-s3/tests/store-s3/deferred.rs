@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
+use lsr_core::BoxFuture;
 use lsr_core::conformance::block_on;
 use lsr_core::{FakeClock, Level, ObjectStore, StoreError, StoreOp};
 use lsr_store_s3::{
@@ -29,8 +30,8 @@ struct Metadata {
     asked: AtomicUsize,
 }
 
-impl Transport for Metadata {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+impl Metadata {
+    fn answer(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         let answer = |status, headers: Vec<(String, String)>, body: &str| {
             Ok(HttpResponse::new(
@@ -60,11 +61,17 @@ impl Transport for Metadata {
     }
 }
 
+impl Transport for Metadata {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        Box::pin(std::future::ready(self.answer(request)))
+    }
+}
+
 /// The bucket's side, counting what it is sent.
 struct Bucket(Arc<FaultTransport<FakeS3>>);
 
 impl Transport for Bucket {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         self.0.send(request)
     }
 }

@@ -1,7 +1,7 @@
 //! Reading one LTX object from a store, in bounded chunks, through one decoder.
 //!
 //! Every reader of whole files goes through [`LtxRead`]: restore, compaction,
-//! verify, the newest staged file's recovery check and the page table's seeding.
+//! verify, the newest staged file's recovery check.
 //! It owns three rules:
 //! - The listed size is advisory: only the decoder knows where a file ends.
 //! - A chunk shorter than asked is the end of the object (the read contract

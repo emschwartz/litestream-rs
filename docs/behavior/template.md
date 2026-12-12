@@ -44,7 +44,7 @@ Each guarantee is stated as something an outside observer can check, the conditi
 | Guarantee | Open on main | Counted against it |
 |---|---|---|
 | G0 a restore of the latest state succeeds and is not older than what health reported | Yes | UP-11 (unseen case), MAINT-11, D2 (accepted) |
-| G1 a successful restore is a committed state | Hazards, none with a test that fails on main in the gate | BOOT-19 (accepted, as Go does it, D173), BOOT-18 (a lagging listing, cut by D173), RUN-12 under the default response |
+| G1 a successful restore is a committed state | Hazards, none with a test that fails on main in the gate | BOOT-19 (accepted, as Go does it, D173), BOOT-18 (a lagging listing, cut by D173) |
 | G2 latest does not go backwards unreported | None shown on main | The exceptions' signals can be missing after a bucket rollback (D17, CHK-4) |
 | G3 as-of returns nothing begun after the instant | None since #98 | Checked by the simulator's per-read clock since C7 was fixed (RUN-25, RUN-26) |
 | G4 lag | No tested bound | N1 |
@@ -58,7 +58,7 @@ Version 0.0.0: these are what the code is built to deliver.
 |---|---|---|---|
 | A1 | An fsync that returns success made the bytes durable | Assumed | A power loss can rewind the database below the replica. Detected in part (BOOT-9); see G2 |
 | A2 | SQLite's file locks and shared memory work on this filesystem | Assumed. No self-test | The read-lock proofs (RUN-7, CKPT-1) prove nothing. **unknown** on NFS, virtiofs, gRPC-FUSE |
-| A3 | Only SQLite writes the database file and the WAL | Partly checked | A foreign write to the WAL is caught by frame checksums (RUN-4). A foreign write to a database page is caught only if the engine has seen that page before (RUN-12) |
+| A3 | Only SQLite writes the database file and the WAL | Partly checked | A foreign write to the WAL is caught by frame checksums (RUN-4). A foreign write to a database page is not caught: the page is replicated as the file holds it, as Go does |
 | A4 | One replicator process writes to a replica prefix, and one process uses a staging directory | Staging: enforced for engines of this port on one host with the meta directory on a local filesystem, by an exclusive lock on `<meta>/lsr-lock` (CFG-36, WORLD-1), which the library refuses at once and `lsr replicate` waits for; not across NFS, SMB or FUSE mounts, and not against a Go process. Prefix: not enforced | A second writer on the prefix is detected from a listing, late (UP-10, UP-14), and at boot whenever its files are above this database's position and neither the live WAL nor a takeover record vouches for them (BOOT-22). Two processes on one staging directory outside the lock's reach are not detected (WORLD-1) |
 | A5 | The store returns the bytes it acknowledged, or bytes that fail to decode | Checked per file | The SHA-256 of every body signed into its request and checked by the store, and a full LTX decode on every read. A different valid file under the same key is not caught (L1) |
 | A6 | Every listing shows every object the bucket holds. This covers the engine's listings and the one listing a restore makes | **Unsupported where false**: a store whose listings lag is outside the supported set (D173), and the consistency probe (release bar R9) is the gate | Engine side: a transaction id can be reused for other content (BOOT-18). Restore side: an older state can be returned as "latest" with exit 0 (WORLD-4) |
@@ -75,11 +75,9 @@ Version 0.0.0: these are what the code is built to deliver.
 
 **Counted against G1.**
 - BOOT-19: across a restart after a bucket rollback, one transaction id is put twice with different bytes. Not defended: Go does not notice a rollback either, and the next snapshot makes the replica whole (`docs/decisions/D173.md`). No restore has been shown wrong from it.
-- RUN-12: under the default response a page no commit wrote is shipped. Deliberate, reported while it lasts, and still a restore that is not a committed state.
 - WORLD-1 is suspected, not shown.
 
 **Qualifiers.**
-- A database-file page is trusted on its first read after the page table was emptied (`core/src/pages.rs`, "What it cannot check").
 - "Committed" includes commits the local database later lost to a lying disk (G2).
 
 **Engine-level evidence.**
@@ -202,7 +200,7 @@ The simulator can inject exactly these: `Op` (commit, spill, vacuum, shrink, oth
 | Disk full | In | RUN-14 | sim `disk_full_on_staging` | Never escalates past "retrying" |
 | Read error (EIO) on the WAL or database | In | RUN-13 | sim `eio_on_wal_read`; LazyFS dead-mount restores (`scripts/lazyfs.py`): a torn fault kills the filesystem under the running engine and the replica is restored meanwhile | |
 | A disk that reports fsync success and keeps nothing | Out for prevention (no software can make it durable), in for detection | BOOT-9: detected only while the regrown WAL differs from what was staged | sim `power_loss_wal_rewind` (`Op::LyingWalSync`); plant `wal-barrier`; sim `a_power_loss_on_a_lying_disk_leaves_the_replica_restorable_while_it_lies` (a power loss inside a lying-disk hold, restores judged while the disk still lies) | No software can make such a disk durable. The replica is then ahead of the database (G2) |
-| Bit rot in the database file | Partly | RUN-12 for a page the engine has seen, except in the snapshot after a TRUNCATE (CKPT-4). A page never seen is replicated as found | sim `db_page_flipped_under_sync` | A scrubber is not built |
+| Bit rot in the database file | No | Every page is replicated as the file holds it, as Go does (decisions/D601.md) | replica `a_page_changed_in_the_file_is_replicated_as_found` | A scrubber is not built |
 | Bit rot in a staged file | In | BOOT-5, RUN-16 | sim `staged_byte_flip_before_upload`, `newest_staged_file_byte_flip` | |
 | A local course's slot damaged, or the staging directory copied aside while a course runs | Not modelled | By reasoning: slot files that do not read whole or do not chain begin and continue no course (BOOT-26, BOOT-29), and a boot moves them up and judges them as any pending file (BOOT-27) | None: the simulator's staging damage and its saved copy touch level 0 only | **untested** |
 | Torn write inside a block (old 512e disks) | Out. Reason: 4Kn and 512e-with-atomic-sector drives are the norm; SQLite's own WAL checksums catch a torn frame | n/a | n/a | The block law has no sub-block tear, so this is asserted, not shown |
@@ -296,7 +294,7 @@ Five tasks keep separate retry waits and degraded states: sync, checkpoint, uplo
 
 | Signal | Where | Meaning |
 |---|---|---|
-| `Health.degraded[task]`, `/healthz` `degraded[]`, `lsr_degraded{task,cause}` | `replica/src/health.rs`, `sidecar/src/health.rs` | A persistent cause the task keeps retrying. Cause names: `credentials`, `permission_denied`, `clock_skew`, `bucket_missing`, `tls`, `store_refused`, `remote_corrupt`, `other_writer`, `remote_regressed`, `wal_corrupt`, `wal_truncated`, `wal_unlinked`, `wal_sync_failed`, `page_size_changed`, `database_page_mismatch`, `bug`; `pending_cap_reached` while staging is held at the cap on pending files (RUN-18); `replica_hole` on the maintenance task while the replica has a hole after its newest snapshot (MAINT-11); and for a stall (a retried fault that failed 8 times in a row), the fault's name: `store_transient`, `store_throttled`, `remote_object_missing`, `upload_ambiguous`, `upload_checksum_mismatch`, `staged_lost`, `local_disk_full`, `local_io`, `local_fsync_failed`, `sqlite_busy`, `readers_held`, `wal_moved`, `wal_index_inconsistent`, `wal_changed_under_read`, `nothing_to_snapshot`, `read_tx_lost` (`cause_name`, `stall_name` in `sidecar/src/health.rs`) |
+| `Health.degraded[task]`, `/healthz` `degraded[]`, `lsr_degraded{task,cause}` | `replica/src/health.rs`, `sidecar/src/health.rs` | A persistent cause the task keeps retrying. Cause names: `credentials`, `permission_denied`, `clock_skew`, `bucket_missing`, `tls`, `store_refused`, `remote_corrupt`, `other_writer`, `remote_regressed`, `wal_corrupt`, `wal_truncated`, `wal_unlinked`, `wal_sync_failed`, `page_size_changed`, `bug`; `pending_cap_reached` while staging is held at the cap on pending files (RUN-18); `replica_hole` on the maintenance task while the replica has a hole after its newest snapshot (MAINT-11); and for a stall (a retried fault that failed 8 times in a row), the fault's name: `store_transient`, `store_throttled`, `remote_object_missing`, `upload_ambiguous`, `upload_checksum_mismatch`, `staged_lost`, `local_disk_full`, `local_io`, `local_fsync_failed`, `sqlite_busy`, `readers_held`, `wal_moved`, `wal_index_inconsistent`, `wal_changed_under_read`, `nothing_to_snapshot`, `read_tx_lost` (`cause_name`, `stall_name` in `sidecar/src/health.rs`) |
 | `Health.phase`, `lsr_db_state`, `lsr_stopped`, `/healthz` status | `sidecar/src/health.rs` | 200 while booting, running, draining, degraded or waiting for a file. 503 once any database stopped, failed to start, or lost its thread |
 | `lsr_retries_total`, log line "retrying" | `sidecar/src/logging.rs` | A fault whose policy is to retry, for its first 7 failures in a row on one task. From the 8th the task is degraded as a stall (row above) and stays so until it succeeds. No retried fault stops the engine |
 | `lsr_resnapshot_pending{cause}`, log "snapshot required", boot log `cause=` | `sidecar/src/health.rs` | The next file is a snapshot, and why |
@@ -345,31 +343,29 @@ Every policy written "retry" below also stalls: from the 8th failure in a row on
 | `WalCorruptBelowCommitted` | persistent: `WalCorrupt` | RUN-4 |
 | `WalTruncatedBelowCommitted` | persistent: `WalTruncated` | RUN-5 |
 | `WalUnlinked` | persistent: `WalUnlinked` | RUN-6 |
-| `DatabasePageMismatch` | persistent: `DatabasePageMismatch` | RUN-12 |
 | `ShutdownDeadline` | stop: `Shutdown`, not configurable | RUN-24 |
 | `Bug` | persistent: `Bug` | RUN-20 |
 
-### Persistent causes and their configured responses
+### Persistent causes and what the engine does about each
 
 <!-- enum: PersistentCause -->
 
-`Responses` (`core/src/fault.rs`) has one field per cause but `Stalled`, which is not configurable. `GO_LIKE` is the default: keep trying on every cause, stop on another writer. `STRICT` stops on every cause. Evidence that each preset routes every cause as it says: sim `under_strict_every_persistent_scenario_stops_with_its_cause`, `under_go_like_every_persistent_scenario_degrades_and_the_oracle_holds`. Most of those scenarios inject one error; they show routing (D), not behaviour under a lasting cause.
+What the engine does about a cause is fixed (`DegradedCause::action`, `core/src/fault.rs`, `docs/decisions/D610.md`): it keeps trying on every cause but `OtherWriter`, which stops it. `Stalled` is a report, never a stop. Evidence that each cause routes as it says: core `only_another_writer_stops_and_each_cause_has_its_action`, sim `every_persistent_scenario_degrades_and_the_oracle_holds`. Most of those scenarios inject one error; they show routing (D), not behaviour under a lasting cause.
 
-| `PersistentCause` | Default | What "keep trying" does (`action`, `fault.rs`) | Clears when |
+| `PersistentCause` | Response | What it does (`action`, `fault.rs`) | Clears when |
 |---|---|---|---|
-| `StoreDenied(Denied)` | keep trying | Retries the same step. One response per kind: `credentials`, `permission_denied`, `clock_skew`, `bucket_missing`, `tls` | The step succeeds |
+| `StoreDenied(Denied)` | keep trying | Retries the same step. The kind (`credentials`, `permission_denied`, `clock_skew`, `bucket_missing`, `tls`) is in the report | The step succeeds |
 | `StoreRefused` | keep trying | Retries the same step | The step succeeds |
 | `RemoteCorrupt` | keep trying | Retries the same step | The object verifies, or is repaired (MAINT-4) |
-| `OtherWriter` | **stop** | With `ContinueAndInterleaveHistories`: drops all engine state, boots again, and snapshots after the other writer's newest transaction | n/a under the default |
+| `OtherWriter` | **stop** | Stops the engine | n/a: a restart |
 | `RemoteRegressed` | keep trying | Lists the replica again, continues from what it holds now, and sends again the staged files it lacks. A regression seen again before the cause clears waits twice as long as the last, up to 5 minutes, and uploads wait with it (`docs/decisions/D317.md`) | A maintenance listing, taken once every staged file is confirmed, does not end below what the engine confirmed. An upload's success alone does not clear it |
 | `WalCorrupt` | keep trying | Rescans. Nothing is staged past the bad frame | The frame verifies, or the WAL starts a new generation |
 | `WalTruncated` | keep trying | Rescans | The WAL covers its committed end again, or a new generation |
 | `WalUnlinked` | keep trying | Retries | Never by itself: the file is gone. An operator restarts the application and the replicator |
-| `WalSyncFailed` | keep trying (`litestream-rs.responses.wal-sync-failed`) | The step that met it stages nothing. The next sync step runs the fsync again and remembers nothing, as Go would (RUN-3, `docs/decisions/D173.md`) | An fsync succeeds |
+| `WalSyncFailed` | keep trying | The step that met it stages nothing. The next sync step runs the fsync again and remembers nothing, as Go would (RUN-3, `docs/decisions/D173.md`) | An fsync succeeds |
 | `PageSizeChanged` | keep trying | Retries. Never writes the new page size | The page size returns, or a restart onto a new prefix |
-| `DatabasePageMismatch` | keep trying | Ships the page as the file holds it; stays degraded | A verified WAL frame rewrites the page, the page table is emptied by a snapshot, or an operator calls `accept_database_pages` |
 | `Bug` | keep trying | Drops all engine state and boots again after the wait | The fresh boot succeeds |
-| `Stalled(<fault>)` | keep trying, not configurable, never a stop | Retries on the fault's own wait. Raised at the 8th failure in a row of a retried fault on one task | The task's next success |
+| `Stalled(<fault>)` | keep trying, never a stop | Retries on the fault's own wait. Raised at the 8th failure in a row of a retried fault on one task | The task's next success |
 
 While any task is degraded, retention pins the newest transaction the replica held when the first degradation began, and keeps its whole restore chain (`core/src/actor.rs`, `maintain/retain.rs`).
 
@@ -469,22 +465,21 @@ Every `SnapshotCause` variant (`core/src/fault.rs`). A snapshot reads every page
 
 Every `StopCause` variant (`core/src/fault.rs`). A stopped engine does no I/O; every later tick returns the same cause (core `stop_is_terminal`). `/healthz` answers 503 and `lsr_stopped` is set. Nothing but a restart of the replicator clears a stop, and a restart forgets the stop (BOOT-21).
 
-Under the default responses only two causes stop the engine: `OtherWriter` and `Shutdown`. The other twelve stop only when configured to (`Responses::STRICT`, or one field set to `Stop`).
+Only two causes stop the engine: `OtherWriter` and `Shutdown`. The other twelve never do (`docs/decisions/D610.md`).
 
-| `StopCause` | Stops by default? | Why continuing is unsafe | What the operator does |
+| `StopCause` | Stops the engine? | Why continuing is unsafe | What the operator does |
 |---|---|---|---|
 | `OtherWriter` | **Yes** | Two writers on one prefix give one transaction id two contents, and each one's retention can delete the other's files. Continuing would damage a history this engine does not own | Find the other replicator. Stop one. If this database is the right one, run `lsr trust-local <db> --replica <url>` (or remove the other's files) and start again. If the replica is the right one, restore from it with `lsr restore`. A restart alone stops again (BOOT-21, BOOT-22) |
-| `Shutdown` | **Yes**, not configurable | A drain's deadline passed. The caller asked for an end | Nothing. The next start replicates what was left; the stop reported how much |
-| `StoreDenied(Denied)` | No | Not unsafe. Stopping makes an access failure loud for an orchestrator | Fix what the kind names (the keys, the policy, the host clock, the bucket name, the TLS trust); restart |
+| `Shutdown` | **Yes** | A drain's deadline passed. The caller asked for an end | Nothing. The next start replicates what was left; the stop reported how much |
+| `StoreDenied(Denied)` | No | Not unsafe. Health says so | Fix what the kind names (the keys, the policy, the host clock, the bucket name, the TLS trust); restart |
 | `StoreRefused` | No | Not unsafe | Read the status in the log; fix the request's cause; restart |
 | `RemoteCorrupt` | No | Building on a corrupt object would make files that depend on it | Remove or replace the object named in the log; restart. A snapshot follows if the chain is broken |
 | `RemoteRegressed` | No | The replica lost files it had confirmed. Continuing accepts that loss and may reuse the vacated range | Decide whether the rollback was intended. Restart to continue from what the replica holds |
 | `WalCorrupt` | No | Nothing past the bad frame can be trusted | Run `PRAGMA integrity_check`; checkpoint from the application so the WAL restarts; restart. A snapshot follows |
 | `WalTruncated` | No | Same | Same |
 | `WalUnlinked` | No | The file the engine reads is no longer the database's WAL | Restart the application's connections and the replicator |
-| `WalSyncFailed` | No | The frames the failed sync covered may never reach the disk | None required: the engine runs the fsync again and goes on, and a power loss before one succeeds makes the next boot snapshot. Under `STRICT` the stop happens once; restart |
+| `WalSyncFailed` | No | The frames the failed sync covered may never reach the disk | None required: the engine runs the fsync again and goes on, and a power loss before one succeeds makes the next boot snapshot. |
 | `PageSizeChanged` | No | A replica prefix holds one page size, in this port and in Go | Point the replicator at a new prefix. The old prefix keeps every state up to the change |
-| `DatabasePageMismatch` | No | The database file holds bytes no WAL frame wrote. Shipping them replicates possible corruption | Inspect the page named in `/healthz`. Then either repair the database, or accept it (`accept_database_pages`) |
 | `Bug` | No | The engine's own state contradicted itself | Report it with the `BugSite` from the log. A restart boots from disk and bucket |
 
 Three other ways replication ends that are not a `StopCause`:
@@ -600,7 +595,6 @@ Part of the rows-as-data scheme is built. The tables of section 3 are rendered f
 - **Detected by** lists every cited test. A row has D only if at least one is listed.
 - **Recovered by** lists only cited tests from the simulator, the Go compat harness, the history rig or the real-SQLite crash tests, because only those judge a restore on content. A core, cli, local, replica, config or store unit test never earns R. Where the test's circumstance is narrower than the row's (one injected error for "credentials revoked"), R is earned for the narrow case and the Notes say what is not shown.
 - **Survived by** lists a test only when its fault is still in place at the judged restore, by reading its operation list or its hold (`sim/src/run/hold.rs`). Fifteen rows. In some the engine has stopped staging, so S means "what was uploaded before still restores"; the Notes of each row say how long the fault lasted and what stays unshown. No row has S under an object that stays rotten on the replica (reads that keep returning other bytes do have one).
-- A restore judged against a model that adopted the damage earns neither S nor R (RUN-12). Since C8 was fixed, such a restore fails the run (CHK-6).
 - **No-test mark** is filled when none of the three is, or for the half of a row that has no test.
 
 ### 7.2 How the tables map to the data file
@@ -646,7 +640,7 @@ It does not find the circumstance nobody wrote down. The way to close the world 
 
 - Read again at 50fb763. G3's violation is closed by #98. G2 has no violation shown on main; what remains is id reuse across a restart, moved under G1 with its ignored expected-fail test.
 - Every citation is now a repository path, a test, a commit, or a PR or issue number. Five scratchpad reports are no longer cited and the figures that depended on them are cut.
-- Evidence split into one column per mark, by the rule in 7.1. Corrected: RUN-12 (S removed), RUN-7, UP-1, CKPT-1, RUN-11 (R or S removed), UP-2 (S, not R), RUN-4 (R from the healed scenario only), MAINT-3, CFG-7, CFG-4; UP-4, UP-5, RUN-14, RUN-15, UP-12, UP-10 and BOOT-14 gain R for the narrow case their test shows, so the same test shape earns the same mark everywhere.
+- Evidence split into one column per mark, by the rule in 7.1. Corrected: RUN-7, UP-1, CKPT-1, RUN-11 (R or S removed), UP-2 (S, not R), RUN-4 (R from the healed scenario only), MAINT-3, CFG-7, CFG-4; UP-4, UP-5, RUN-14, RUN-15, UP-12, UP-10 and BOOT-14 gain R for the narrow case their test shows, so the same test shape earns the same mark everywhere.
 - G0 (a restore succeeds and is not older than health reported) and G7 (health is not clean while replication is halted) added, with UP-11, MAINT-11, D2, D12 and N1 counted against them. G1 no longer treats a lagging listing or a rolled-back bucket as an assumption.
 - C8 added. U4 restated. WORLD-32 to WORLD-40 added. Line numbers removed.
 

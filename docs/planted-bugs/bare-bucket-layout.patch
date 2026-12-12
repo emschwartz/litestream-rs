@@ -1,14 +1,12 @@
-diff --git a/crates/store-s3/src/store/root.rs b/crates/store-s3/src/store/root.rs
-index 6ad8075e9..134e90166 100644
 --- a/crates/store-s3/src/store/root.rs
 +++ b/crates/store-s3/src/store/root.rs
-@@ -145,6 +145,9 @@ impl<T: Transport> Inner<T> {
+@@ -158,6 +158,9 @@
      /// Three LISTs, where Go before v0.5.19 makes none. They guard against its defect: it never looks,
      /// so it starts a second replica beside one kept under another layout (D383).
-     fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
+     async fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
 +        if true {
 +            return Ok(Prefix::default_root());
 +        }
-         let slash = self.look_under(op, RootLayout::Slash)? == Held::Replica;
-         let clean = self.look_under(op, RootLayout::Clean)? == Held::Replica;
-         let dot = self.look_under(op, RootLayout::Dot)?;
+         let slash = self.look_under(op, RootLayout::Slash).await? == Held::Replica;
+         let clean = self.look_under(op, RootLayout::Clean).await? == Held::Replica;
+         let dot = self.look_under(op, RootLayout::Dot).await?;

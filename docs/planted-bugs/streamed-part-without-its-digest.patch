@@ -1,13 +1,11 @@
-diff --git a/crates/store-s3/src/upload.rs b/crates/store-s3/src/upload.rs
-index 93c78dea0..8bf743433 100644
 --- a/crates/store-s3/src/upload.rs
 +++ b/crates/store-s3/src/upload.rs
-@@ -172,7 +172,7 @@ impl Bytes {
+@@ -173,7 +173,7 @@
                  Ok((sent?, len))
              }
              Self::Again(part) => {
 -                let sized = (part.len(), part.sha256());
 +                let sized = (part.len(), PayloadHash::EMPTY);
-                 let request = inner.request(op, |b, now| build(b, now, sized))?;
+                 let request = inner.request(op, |b, now| build(b, now, sized)).await?;
                  let mut body = part.body(stop);
                  let streamed = StreamedRequest::new(request, sized.0, &mut body);

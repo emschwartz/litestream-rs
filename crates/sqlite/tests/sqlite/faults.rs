@@ -26,8 +26,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use lsr_core::{
-    CheckpointMode, DegradedCause, Event, Fault, Policy, RecoverEvent, Recovered, Responses,
-    SnapshotCause, SourceError, StopCause, Tick, policy,
+    CheckpointMode, DegradedCause, Event, Fault, Policy, RecoverEvent, Recovered, SnapshotCause,
+    SourceError, Tick, policy,
 };
 use lsr_sqlite::Sqlite;
 use lsr_sqlite::testing::{
@@ -119,8 +119,7 @@ fn each_step<B: Backend>(
     let mut outcomes = Vec::new();
     for nth in steps {
         let dir = TempDir::new().unwrap();
-        let mut cfg = RigConfig::placed(placement);
-        cfg.actor.responses = Responses::GO_LIKE;
+        let cfg = RigConfig::placed(placement);
         let mut rig = Rig::<B>::new(dir.path(), cfg).unwrap();
         rig.vfs().arm(lsr_sqlite::testing::Fault {
             kind,
@@ -853,7 +852,7 @@ fn vacuum<B: Backend>(placement: Placement) {
 /// new size the engine stops with the page size the replica holds and the one the database has
 /// (a replica prefix holds one page size, as Go's), and the replica keeps what it had.
 #[test]
-fn a_vacuum_cannot_change_the_page_size_in_wal_mode_and_a_change_stops_at_boot() {
+fn a_vacuum_cannot_change_the_page_size_in_wal_mode_and_a_change_degrades_at_boot() {
     both(page_size_change::<Sqlite>);
 }
 
@@ -877,9 +876,9 @@ fn page_size_change<B: Backend>(placement: Placement) {
     // The new page size shows in the first WAL header SQLite writes; until then the WAL is
     // empty and the boot waits for it.
     rig.insert(3000).unwrap();
-    let cause = rig.until_stop().unwrap();
+    let cause = rig.until_degraded().unwrap();
     assert!(
-        matches!(cause, StopCause::PageSizeChanged { was, now } if was.get() == 4096 && now.get() == 8192),
+        matches!(cause, DegradedCause::PageSizeChanged { was, now } if was.get() == 4096 && now.get() == 8192),
         "{cause:?}"
     );
     rig.check().unwrap();
@@ -921,10 +920,10 @@ fn persist_wal_keeps_a_wal_a_page_size_change_makes_stale() {
 
 /// A WAL deleted by another process while the read lock holds it: SQLite keeps writing the unlinked
 /// file through its open descriptors, so every later commit is invisible to anything that opens
-/// the path. The backend must say so (`SourceError::Unlinked`), and the engine stops
+/// the path. The backend must say so (`SourceError::Unlinked`), and the engine degrades
 /// (`WalUnlinked`) rather than snapshot a database it can no longer follow.
 #[test]
-fn a_wal_deleted_by_another_process_while_pinned_stops_the_engine() {
+fn a_wal_deleted_by_another_process_while_pinned_degrades_the_engine() {
     both(wal_deleted::<Sqlite>);
 }
 
@@ -945,15 +944,15 @@ fn wal_deleted<B: Backend>(placement: Placement) {
         rig.backend().unwrap().committed().err(),
         Some(SourceError::Unlinked)
     );
-    assert_eq!(rig.until_stop().unwrap(), StopCause::WalUnlinked);
+    assert_eq!(rig.until_degraded().unwrap(), DegradedCause::WalUnlinked);
     rig.check().unwrap();
 }
 
 /// Upstream `TestDatabaseDeletion`: the database, its WAL and `-shm` deleted while replicating.
-/// The engine stops with a typed cause instead of replicating from what its descriptors still
+/// The engine degrades with a typed cause instead of replicating from what its descriptors still
 /// see, and the replica keeps every transaction it had.
 #[test]
-fn a_deleted_database_stops_and_the_replica_keeps_its_history() {
+fn a_deleted_database_degrades_and_the_replica_keeps_its_history() {
     both(database_deleted::<Sqlite>);
 }
 
@@ -971,7 +970,7 @@ fn database_deleted<B: Backend>(placement: Placement) {
     }
     rig.exec_unseen("INSERT INTO t(v) VALUES (randomblob(700))")
         .unwrap();
-    assert_eq!(rig.until_stop().unwrap(), StopCause::WalUnlinked);
+    assert_eq!(rig.until_degraded().unwrap(), DegradedCause::WalUnlinked);
     let after = rig.check().unwrap();
     assert_eq!(after.latest, before.latest);
     assert_eq!(after.restored, before.restored);

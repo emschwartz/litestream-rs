@@ -1,12 +1,13 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1800,7 +1800,7 @@
-     fn sync_held_until(&self, now: Timestamp) -> Option<Timestamp> {
+diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
+index e0078f0d7..ee0a51a36 100644
+--- a/crates/core/src/actor/sync.rs
++++ b/crates/core/src/actor/sync.rs
+@@ -76,7 +76,7 @@ impl Actor {
+     pub(super) fn sync_held_until(&self, now: Timestamp) -> Option<Timestamp> {
          let last = self.engine.synced_at?;
          let due = last.checked_add(self.kept.cfg.sync_interval)?;
 -        (self.running() && now < due).then_some(due)
 +        (self.running() && now < due && false).then_some(due)
      }
  
-     fn caught_up(&self) -> bool {
+     pub(super) fn caught_up(&self) -> bool {

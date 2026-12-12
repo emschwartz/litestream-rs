@@ -170,27 +170,5 @@ Generated from `crates/config/src/keys.rs` by `crates/config/src/keys/table.rs`;
 | Key | What it does |
 | --- | --- |
 | `app-autocheckpoint` | `Config.app_autocheckpoint`: the `wal_autocheckpoint` the application's connections run, in frames (`0` or `off` for none; SQLite's 1000 when unset). It decides nothing: health uses it to tell when the application's own checkpoints cannot run. |
-| `responses` | A section; its keys are below. |
 | `if-replication-stops` | `Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report` or `hold-start` (the default) (docs/running.md). |
 | `snapshot-read-limit` | `Config.snapshot_read_limit`: the most bytes a second read from the database file for a whole-database read (the first copy, a level-9 snapshot, the scheduled verify); unset, as fast as the disk allows (docs/running.md). |
-
-## `litestream-rs.responses`
-
-| Key | What it does |
-| --- | --- |
-| `credentials` | `Config.responses.credentials`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `permission-denied` | `Config.responses.permission_denied`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `clock-skew` | `Config.responses.clock_skew`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `bucket-missing` | `Config.responses.bucket_missing`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `tls` | `Config.responses.tls`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `store-refused` | `Config.responses.store_refused`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `remote-corrupt` | `Config.responses.remote_corrupt`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `remote-regressed` | `Config.responses.remote_regressed`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `wal-corrupt` | `Config.responses.wal_corrupt`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `wal-truncated` | `Config.responses.wal_truncated`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `wal-unlinked` | `Config.responses.wal_unlinked`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `wal-sync-failed` | `Config.responses.wal_sync_failed`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `page-size-changed` | `Config.responses.page_size_changed`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `conditional-writes-unsupported` | `Config.responses.conditional_writes_unsupported`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `bug` | `Config.responses.bug`: what this failure does when it persists, `keep-trying` (the default) or `stop`. |
-| `other-writer` | `Config.responses.other_writer`: what this failure does when it persists, `stop` (the default) or `continue-and-interleave-histories`. |

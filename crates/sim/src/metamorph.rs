@@ -110,7 +110,6 @@ pub const fn repeatable(op: &Op) -> bool {
             | EnvFault::UnlinkWal
             | EnvFault::EmptyDatabase
             | EnvFault::TruncateFails
-            | EnvFault::FlipDatabasePage(_)
             | EnvFault::DriverWritesNothing => false,
         },
         Op::Meta(step) => match step {

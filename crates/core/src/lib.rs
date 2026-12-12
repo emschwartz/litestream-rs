@@ -42,7 +42,6 @@ mod maintain;
 mod mem;
 #[cfg(any(test, feature = "testing"))]
 pub mod needs;
-mod pages;
 mod plan;
 mod position;
 mod publish;
@@ -96,9 +95,9 @@ pub use failstop::{
 #[doc(hidden)]
 pub use fault::reporting_bugs;
 pub use fault::{
-    Backoff, BugSite, Clamped, DegradedCause, Fault, MAX_BACKOFF, Next, OtherWriter, Policy,
-    Response, Responses, STALLED_AFTER, SnapshotCause, SnapshotCauseKind, SnapshotCounts, Stall,
-    StopCause, VERIFY, backoff_wait, policy, retry_wait,
+    Backoff, BugSite, Clamped, DegradedCause, Fault, MAX_BACKOFF, Next, Policy, STALLED_AFTER,
+    SnapshotCause, SnapshotCauseKind, SnapshotCounts, Stall, StopCause, VERIFY, backoff_wait,
+    policy, retry_wait,
 };
 pub use inventory::{Inventory, InventoryError, is_snapshot_start};
 pub use layout::{
@@ -112,7 +111,6 @@ pub use maintain::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use mem::{MemStore, MemUpload};
-pub use pages::{Mismatch, PageChecksumTable};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use plan::plan_reference;

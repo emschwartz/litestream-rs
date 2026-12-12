@@ -24,7 +24,7 @@ use lsr_replica::StartOptions;
 use lsr_replica::{
     AppCheckpoint, AppCheckpoints, AppNotice, ChannelSink, CheckpointConfig, Config, DegradedCause,
     Depth, DynStore, Event, EventReceiver, EventSink, Gone, IfMissing, Phase, Readiness,
-    Replicator, Responses, SetupError, StartError, StopCause, StopOutcome, Task, Unfinished,
+    Replicator, SetupError, StartError, StopCause, StopOutcome, Task, Unfinished,
     restore_if_missing, verify,
 };
 use rusqlite::Connection;
@@ -321,7 +321,7 @@ fn a_sink_given_at_start_sees_the_first_boot() {
     site.assert_restores(&*store);
 }
 
-/// A boot the store refuses is degraded and keeps trying (the default responses); once the
+/// A boot the store refuses is degraded and keeps trying; once the
 /// store takes the credentials again, the next retry boots.
 #[test]
 fn a_refused_boot_is_degraded_and_recovers() {
@@ -690,47 +690,10 @@ fn dropping_the_last_handle_drains_and_closes() {
     site.assert_restores(&*site.store());
 }
 
-/// Under the strict responses a refusing store stops the replicator: health, the boot wait and
-/// the stop all name the cause.
+/// A database page changed in the file without a WAL frame is replicated as the file holds
+/// it, as Go does: nothing degrades, and the replica restores to the file's bytes.
 #[test]
-fn a_stopped_replicator_reports_its_cause() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    faulty.refuse.store(true, Ordering::SeqCst);
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, clock) = fake();
-    let strict = Config {
-        responses: Responses::STRICT,
-        ..config()
-    };
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: strict,
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        booted(&replicator),
-        Readiness::Stopped(StopCause::StoreDenied(lsr_core::Denied::Credentials))
-    );
-    assert_eq!(
-        replicator.health().phase,
-        Phase::Stopped(StopCause::StoreDenied(lsr_core::Denied::Credentials))
-    );
-    assert_eq!(
-        stopped(&replicator, &clock),
-        StopOutcome::Stopped(StopCause::StoreDenied(lsr_core::Denied::Credentials))
-    );
-}
-
-/// A database page changed in the file without a WAL frame degrades syncing; the operator's
-/// acceptance of the file as it is ends the degradation.
-#[test]
-fn accepting_the_database_pages_ends_a_page_mismatch() {
+fn a_page_changed_in_the_file_is_replicated_as_found() {
     use std::os::unix::fs::FileExt as _;
     let site = Site::new();
     site.commit(20);
@@ -748,7 +711,7 @@ fn accepting_the_database_pages_ends_a_page_mismatch() {
         },
     )
     .unwrap();
-    wait(&replicator, caught_up);
+    let before = wait(&replicator, caught_up);
     // Page 3 lives in the database file alone: the WAL is empty since the checkpoint.
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -756,14 +719,10 @@ fn accepting_the_database_pages_ends_a_page_mismatch() {
         .unwrap();
     file.write_all_at(&[0xEE; 4096], 2 * 4096).unwrap();
     replicator.request_snapshot();
-    let mismatched = |h: &lsr_replica::Health| {
-        h.task(Task::Sync)
-            .is_some_and(|d| matches!(d.cause, DegradedCause::DatabasePageMismatch { .. }))
-    };
-    wait(&replicator, mismatched);
-    replicator.accept_database_pages();
-    replicator.request_snapshot();
-    wait(&replicator, |h| h.task(Task::Sync).is_none());
+    let after = wait(&replicator, |h| {
+        caught_up(h) && h.counters.syncs > before.counters.syncs
+    });
+    assert_eq!(after.task(Task::Sync), None);
     assert!(matches!(
         stopped(&replicator, &clock),
         StopOutcome::Drained { .. }
@@ -798,10 +757,6 @@ fn request_snapshot_stages_a_snapshot_and_events_report_it() {
         "{seen:?}"
     );
     assert_eq!(events.dropped(), 0);
-    // An operator's acceptance of the database pages changes nothing on a healthy database.
-    replicator.accept_database_pages();
-    let health = wait(&replicator, caught_up);
-    assert_eq!(health.task(Task::Sync), None);
     assert!(matches!(
         stopped(&replicator, &clock),
         StopOutcome::Drained { .. }
@@ -1099,34 +1054,6 @@ fn a_panic_rebuilds_the_engine_and_replication_continues() {
         StopOutcome::Drained { .. }
     ));
     site.assert_restores(&*site.store());
-}
-
-#[test]
-fn a_panic_under_strict_responses_stops_with_bug() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    faulty.panics.store(1, Ordering::SeqCst);
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, clock) = fake();
-    let strict = Config {
-        responses: Responses::STRICT,
-        ..config()
-    };
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: strict,
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(booted(&replicator), Readiness::Stopped(StopCause::Bug));
-    assert_eq!(
-        stopped(&replicator, &clock),
-        StopOutcome::Stopped(StopCause::Bug)
-    );
 }
 
 /// A checkpoint the application ran behind the replicator's back is counted and reported.

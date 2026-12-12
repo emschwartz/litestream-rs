@@ -1,8 +1,7 @@
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 43c6939..6471676 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -901,7 +901,8 @@ impl Actor {
+@@ -854,7 +854,8 @@
                  return self.verdict(task, cause, now);
              }
          };
@@ -11,4 +10,4 @@ index 43c6939..6471676 100644
 +            boot_cause(dropped, refused, from.err()).or(Some(SnapshotCause::LastPageMismatch));
          let staged = newest_staged.map(|newest_staged| newest_staged.txid());
          let course = boot_course(from, cause, self.kept.asked(), staged);
-         let pages = boot_seed(&course, seeding);
+         // Every step succeeded: the engine is assigned whole.

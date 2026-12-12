@@ -15,8 +15,8 @@ use std::time::Duration;
 use common::{Site, config, fake, moved_until, stopped, wait};
 use lsr_replica::StartOptions;
 use lsr_replica::{
-    Config, DegradedCause, DynStore, Health, NonZeroDuration, Phase, Replicator, Response,
-    Responses, SnapshotCause, StopCause, StopFuture, StopOutcome, Task, Unfinished,
+    Config, DegradedCause, DynStore, Health, NonZeroDuration, Phase, Replicator, SnapshotCause,
+    StopFuture, StopOutcome, Task, Unfinished,
 };
 use rusqlite::Connection;
 
@@ -154,7 +154,7 @@ fn a_deadline_report_after_a_panic_counts_the_staged_files_past_the_replica() {
     clock.advance(retry);
     wait(&replicator, |h| h.counters.panics == 1);
     let meta = config().meta_dir_for(&site.db).unwrap();
-    let listed = lsr_replica::block_on(lsr_store_fs::FsStore::new(&meta).list(
+    let listed = lsr_core::conformance::block_on(lsr_store_fs::FsStore::new(&meta).list(
         Level::ZERO,
         None,
         PageLimit::MAX,
@@ -176,7 +176,7 @@ fn a_deadline_report_after_a_panic_counts_the_staged_files_past_the_replica() {
     let staging = lsr_store_fs::FsStore::new(&meta);
     for n in 1_000_000..1_000_000 + extra {
         let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(n).unwrap()));
-        lsr_replica::block_on(async {
+        lsr_core::conformance::block_on(async {
             let mut up = staging
                 .begin_upload(&key, Timestamp::from_unix_millis(0), WriteMode::Replace)
                 .await
@@ -564,43 +564,4 @@ fn a_database_deleted_after_a_panic_is_degraded_and_not_reopened() {
         replicator.stop(Duration::ZERO).wait().outcome,
         StopOutcome::DeadlineReached(_)
     ));
-}
-
-/// Under `wal_unlinked: Stop` the replaced database stops the replicator with that cause.
-#[test]
-fn a_database_replaced_after_a_panic_stops_when_configured_to() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    faulty.panics.store(1, Ordering::SeqCst);
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, clock) = fake();
-    let stopping = Config {
-        responses: Responses {
-            wal_unlinked: Response::Stop,
-            ..Responses::GO_LIKE
-        },
-        ..config()
-    };
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: stopping,
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    wait(&replicator, |h| h.counters.panics == 1);
-    let replaced = replace(&site);
-    clock.advance(POLL);
-    let health = wait(&replicator, |h| {
-        matches!(h.phase, Phase::Stopped(_) | Phase::Running)
-    });
-    assert_eq!(health.phase, Phase::Stopped(StopCause::WalUnlinked));
-    assert!(!has_replicator_tables(&replaced));
-    assert_eq!(
-        stopped(&replicator, &clock),
-        StopOutcome::Stopped(StopCause::WalUnlinked)
-    );
 }

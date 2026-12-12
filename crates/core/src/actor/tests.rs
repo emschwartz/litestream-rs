@@ -755,15 +755,6 @@ fn cfg() -> ActorConfig {
         maintenance: Maintenance::go_default(),
         retry_interval: Duration::from_secs(1),
         shutdown_grace: Duration::from_secs(10),
-        responses: Responses::STRICT,
-    }
-}
-
-/// [`cfg`] with the default responses: keep trying, stop on another writer.
-fn go_like() -> ActorConfig {
-    ActorConfig {
-        responses: Responses::GO_LIKE,
-        ..cfg()
     }
 }
 
@@ -1161,32 +1152,18 @@ fn throttle_retry_after_honored() {
 #[test]
 fn stop_is_terminal() {
     let (mut rig, mut actor) = caught_up();
-    rig.remote.inner.inject_failure(
-        StoreOp::Upload,
-        StoreError::Denied {
-            op: StoreOp::Upload,
-            why: crate::store::Denied::Credentials,
-        },
-    );
-    rig.commit(2);
-    rig.tick(&mut actor, T0 + 10);
+    let stop = Tick::Stopped(StopCause::OtherWriter);
     assert_eq!(
-        rig.tick(&mut actor, T0 + 10),
-        Tick::Stopped(StopCause::StoreDenied(crate::store::Denied::Credentials))
+        actor.fault(Task::Upload, Fault::RemoteAheadOfLocal, ts(T0 + 10)),
+        stop
     );
     let io = rig.io();
     rig.commit(3);
     for at in [T0 + 10, T0 + 100_000] {
-        assert_eq!(
-            rig.tick(&mut actor, at),
-            Tick::Stopped(StopCause::StoreDenied(crate::store::Denied::Credentials))
-        );
+        assert_eq!(rig.tick(&mut actor, at), stop);
     }
     assert_eq!(rig.io(), io, "a stopped actor does no I/O");
-    assert_eq!(
-        actor.phase(),
-        Phase::Stopped(StopCause::StoreDenied(crate::store::Denied::Credentials))
-    );
+    assert_eq!(actor.phase(), Phase::Stopped(StopCause::OtherWriter));
 }
 
 fn big() -> PageSize {
@@ -1214,11 +1191,17 @@ fn resize(rig: &mut Rig, size: PageSize) {
         .append_tx(&[(page(1), vec![9; size.bytes()])], nz(3));
 }
 
-fn page_size_changed() -> Tick {
-    Tick::Stopped(StopCause::PageSizeChanged {
-        was: PS,
-        now: big(),
-    })
+/// Whether `tick` degrades a task by `cause`.
+fn degraded_by(tick: &Tick, cause: DegradedCause) -> bool {
+    matches!(event(tick), Some(Event::Degraded { cause: got, .. }) if *got == cause)
+}
+
+fn page_size_changed(tick: &Tick) -> bool {
+    matches!(
+        event(tick),
+        Some(Event::Degraded { cause, .. })
+            if *cause == DegradedCause::PageSizeChanged { was: PS, now: big() }
+    )
 }
 
 /// Every key at every level of both stores.
@@ -1254,7 +1237,7 @@ fn a_page_size_change_stops_at_boot_before_anything_is_staged() {
     let before = everything(&rig);
     resize(&mut rig, big());
     let mut actor = Actor::new(cfg());
-    assert_eq!(rig.tick(&mut actor, T0 + 10), page_size_changed());
+    assert!(page_size_changed(&rig.tick(&mut actor, T0 + 10)));
     assert_eq!(everything(&rig), before);
 }
 
@@ -1265,7 +1248,7 @@ fn with_staging_gone_the_replica_names_the_page_size() {
     let before = everything(&rig);
     resize(&mut rig, big());
     let mut actor = Actor::new(cfg());
-    assert_eq!(rig.tick(&mut actor, T0 + 10), page_size_changed());
+    assert!(page_size_changed(&rig.tick(&mut actor, T0 + 10)));
     assert_eq!(everything(&rig), before);
 }
 
@@ -1310,7 +1293,7 @@ fn a_newest_replica_header_that_does_not_decode_still_names_the_page_size() {
             .all(|tick| !matches!(event(tick), Some(Event::Uploaded(_)))),
         "{ticks:?}"
     );
-    assert_eq!(ticks.last(), Some(&page_size_changed()), "{ticks:?}");
+    assert!(ticks.last().is_some_and(page_size_changed), "{ticks:?}");
     assert_eq!(everything(&rig).1, before.1, "nothing reaches the replica");
 }
 
@@ -1333,7 +1316,7 @@ fn a_replica_ahead_of_staging_names_the_page_size() {
     resize(&mut rig, big());
     let mut actor = Actor::new(cfg());
     let ticks = rig.follow(&mut actor, T0 + 20, 50);
-    assert_eq!(ticks.last(), Some(&page_size_changed()), "{ticks:?}");
+    assert!(ticks.last().is_some_and(page_size_changed), "{ticks:?}");
     assert_eq!(everything(&rig).1, before.1, "nothing reaches the replica");
 }
 
@@ -1439,7 +1422,7 @@ fn a_failed_drop_after_a_divergence_takes_no_snapshot_at_the_diverged_id() {
 
 /// BOOT-21 and BOOT-22 (D9 in `docs/BEHAVIOR.md`). A running engine whose ambiguous commit makes
 /// it list the replica finds another writer's file above its own newest staged file and stops on
-/// `OtherWriter`, the one stop the default responses make. A restart must not forget the stop:
+/// `OtherWriter`, the one stop the engine makes. A restart must not forget the stop:
 /// a boot that took the other writer's file as history it is behind (`behind_remote`)
 /// would snapshot after it and interleave two databases in one history. The boot refuses replica
 /// files nothing vouches for (`crate::takeover`), so the restart stops again.
@@ -1511,7 +1494,7 @@ fn a_wal_that_returns_at_another_page_size_stops_before_staging() {
     let before = everything(&rig);
     resize(&mut rig, big());
     let ticks = rig.follow(&mut actor, T0 + 20, 50);
-    assert_eq!(ticks.last(), Some(&page_size_changed()), "{ticks:?}");
+    assert!(ticks.last().is_some_and(page_size_changed), "{ticks:?}");
     assert_eq!(everything(&rig), before);
 }
 
@@ -2060,7 +2043,7 @@ fn routed(seen: &[Tick]) -> usize {
             matches!(t, Tick::Stopped(_))
                 || matches!(
                     event(t),
-                    Some(Event::Retrying { .. } | Event::Resnapshot(_))
+                    Some(Event::Retrying { .. } | Event::Degraded { .. } | Event::Resnapshot(_))
                 )
         })
         .count()
@@ -2968,7 +2951,6 @@ mod once;
 mod once_retention;
 mod one_off;
 mod own_checkpoint;
-mod pages;
 mod rejected_snapshot;
 mod requested_snapshot_after_restart;
 mod retry_after_hang;
@@ -2979,6 +2961,7 @@ mod sliced_compaction;
 mod sliced_snapshot;
 mod staging_space;
 mod stamp;
+mod sync_forced;
 mod tasks;
 mod vouch;
 mod wal_barrier;

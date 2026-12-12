@@ -505,7 +505,6 @@ impl S3Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RustSettings {
     pub(crate) app_autocheckpoint: Option<std::num::NonZeroU32>,
-    pub(crate) responses: lsr_core::Responses,
     pub(crate) if_replication_stops: lsr_replica::IfReplicationStops,
     pub(crate) snapshot_read_limit: Option<std::num::NonZeroU64>,
 }
@@ -517,11 +516,6 @@ impl RustSettings {
     #[must_use]
     pub fn app_autocheckpoint(self) -> Option<std::num::NonZeroU32> {
         self.app_autocheckpoint
-    }
-    /// `responses`.
-    #[must_use]
-    pub fn responses(self) -> lsr_core::Responses {
-        self.responses
     }
     /// `if-replication-stops`: `report` or `hold-start` (the default).
     #[must_use]

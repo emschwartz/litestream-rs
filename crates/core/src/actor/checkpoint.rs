@@ -1,6 +1,6 @@
 //! The checkpoint a sync step's decision asked for, and the wait after the write lock was busy.
-//! They are apart from `actor.rs` because they run one task, whose state is the checkpoint gate
-//! and the page checksum table, and share nothing else with the rest of the tick.
+//! They are apart from `actor.rs` because they run one task, whose state is the checkpoint gate,
+//! and share nothing else with the rest of the tick.
 
 use super::*;
 
@@ -25,7 +25,6 @@ impl Actor {
             mode,
             &mut *env.wal,
             &mut *env.db,
-            &mut self.engine.pages,
             &mut *env.ck,
             env.staging,
             &self.kept.cfg.checkpoint,

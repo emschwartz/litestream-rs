@@ -31,7 +31,6 @@ use thiserror::Error;
 use crate::fault::role::Role;
 use crate::fault::{BugSite, Fault};
 use crate::layout::{FileInfo, FileKey};
-use crate::pages::PageChecksumTable;
 use crate::position::{Continuity, ReadLockHold, SyncedThrough};
 use crate::publish::{Handoff, Open, Writer};
 use crate::source::{CommittedRead, PageSource, SourceError, WalSource};
@@ -56,7 +55,6 @@ pub struct SnapshotFailed {
 ///
 /// `proof` is borrowed: the checkpoint that follows needs it. `now` is clamped
 /// to the proof's timestamp so a snapshot never predates the file it covers.
-/// Every page taken from the database file is checked against `pages` first.
 ///
 /// # Errors
 /// [`SnapshotFailed`]. Retrying the same call is safe: the key is the same and
@@ -65,16 +63,12 @@ pub(crate) async fn write_snapshot<W: WalSource, P: PageSource, S: Role>(
     proof: &SyncedThrough,
     wal: &mut W,
     db: &mut P,
-    pages: &mut PageChecksumTable,
     remote: &S,
     now: Timestamp,
 ) -> Result<FileInfo, SnapshotFailed> {
-    let mut snapshot = Snapshotting::begin(proof, wal, remote, now, false).await?;
+    let mut snapshot = Snapshotting::begin(proof, wal, remote, now).await?;
     let key = snapshot.key();
-    match snapshot
-        .slice::<_, _, S>((wal, db, pages), u64::MAX, true)
-        .await
-    {
+    match snapshot.slice::<_, _, S>((wal, db), u64::MAX, true).await {
         Ok(Some(info)) => Ok(info),
         Ok(None) => {
             snapshot.abort().await;
@@ -146,9 +140,7 @@ fn whole<W: WalSource>(proof: &SyncedThrough, wal: &mut W) -> Result<Whole, Faul
 /// past its read mark into the database file: the mark is at or below the synced end, whose
 /// frames the page map holds and which win over the file. Each slice first reads the
 /// wal-index again (a torn read is read again, up to [`TORN_READS`] reads): another hold of the read transaction, another WAL generation or a
-/// backfill past the synced end ends the snapshot before it reads a page, and so does the
-/// table's pin let go (a snapshot step emptied it). A database-file page is checked against
-/// the table as it stood when the snapshot began ([`PageChecksumTable::pin`]).
+/// backfill past the synced end ends the snapshot before it reads a page.
 #[derive(Debug)]
 pub(crate) struct Snapshotting {
     key: FileKey,
@@ -163,13 +155,11 @@ pub(crate) struct Snapshotting {
     filling: Filling,
     open: Option<Open>,
     pub(crate) handoff: Handoff,
-    pinned: bool,
 }
 
 impl Snapshotting {
     /// Begins the level-9 file for `proof`'s transaction: reads the WAL's page map up to the
-    /// synced end and opens the upload. `pinned`: the caller pinned `pages` and syncs between
-    /// the slices.
+    /// synced end and opens the upload.
     ///
     /// # Errors
     /// [`SnapshotFailed`]; nothing was written.
@@ -178,7 +168,6 @@ impl Snapshotting {
         wal: &mut W,
         remote: &S,
         now: Timestamp,
-        pinned: bool,
     ) -> Result<Self, SnapshotFailed> {
         let key = FileKey::snapshot(proof.position().txid());
         let failed = |fault| SnapshotFailed { fault, key };
@@ -218,7 +207,6 @@ impl Snapshotting {
             filling,
             open: Some(open),
             handoff: Handoff::default(),
-            pinned,
         })
     }
 
@@ -237,12 +225,12 @@ impl Snapshotting {
     /// The fault; the caller aborts the upload ([`Self::abort`]).
     pub(crate) async fn slice<W: WalSource, P: PageSource, S: Role>(
         &mut self,
-        (wal, db, pages): (&mut W, &mut P, &mut PageChecksumTable),
+        (wal, db): (&mut W, &mut P),
         budget: u64,
         patient: bool,
     ) -> Result<Option<FileInfo>, Fault> {
         self.handoff.begin_slice();
-        self.holds(wal, pages)?;
+        self.holds(wal)?;
         let mut reader = self.reader(wal)?;
         let plan = Plan::new(&self.map, None, self.commit, self.page_size);
         // Zero once the budget is spent: a loop on a nonzero count cannot be left spinning on a
@@ -260,15 +248,13 @@ impl Snapshotting {
             if !clear.await.map_err(|err| S::fault(&err))? {
                 break;
             }
-            self.filling
-                .encode(&plan, &mut reader, db, pages, self.pinned)?;
+            self.filling.encode(&plan, &mut reader, db)?;
             let sent = self.handoff.send(open, self.filling.out(), room);
             left = sent.await.map_err(|err| S::fault(&err))?;
             // A pass hands over a byte, and all that waits while room is left: else the loop spins.
             let drained = left.is_none() || self.filling.out().is_empty();
             crate::invariant!(left != Some(room) && drained, BugSite::Encode);
         }
-        pages.pin_past(self.filling.next());
         if !self.filling.whole() {
             return Ok(None);
         }
@@ -276,7 +262,7 @@ impl Snapshotting {
         if !clear.await.map_err(|err| S::fault(&err))? {
             return Ok(None);
         }
-        self.holds(wal, pages)?;
+        self.holds(wal)?;
         let open = self
             .open
             .take()
@@ -295,14 +281,14 @@ impl Snapshotting {
 
     /// Whether the read the snapshot began under still holds: the same hold of the read
     /// transaction, the same WAL generation, nothing copied into the database file past the
-    /// synced end, and, for a snapshot the engine syncs beside, the table's pin.
-    fn holds<W: WalSource>(&self, wal: &mut W, pages: &PageChecksumTable) -> Result<(), Fault> {
+    /// synced end.
+    fn holds<W: WalSource>(&self, wal: &mut W) -> Result<(), Fault> {
         let committed = committed_untorn(wal)?;
         if committed.epoch() != self.epoch {
             return Err(Fault::ReadTxLost);
         }
         let moved = committed.end().salts() != self.salts || committed.backfilled() > self.frames;
-        if moved || (self.pinned && !pages.pinned()) {
+        if moved {
             return Err(Fault::WalMoved);
         }
         Ok(())
@@ -324,8 +310,7 @@ impl Snapshotting {
 ///
 /// It reads what [`write_snapshot`] reads, under the same proof and the same argument, and
 /// opens nothing: a WAL page's checksum is the one its frame was verified with on the scan,
-/// so only the pages the database file supplies are read, each checked against `pages`
-/// first, as a snapshot checks them.
+/// so only the pages the database file supplies are read.
 ///
 /// # Errors
 /// The [`Fault`] a snapshot would meet on the same read.
@@ -333,7 +318,6 @@ pub(crate) fn read_live<W: WalSource, P: PageSource>(
     proof: &SyncedThrough,
     wal: &mut W,
     db: &mut P,
-    pages: &mut PageChecksumTable,
 ) -> Result<LivePages, Fault> {
     let Whole {
         map,
@@ -349,11 +333,6 @@ pub(crate) fn read_live<W: WalSource, P: PageSource>(
             PageFrom::Wal(frame) => frame.digest(),
             PageFrom::Db(pgno) => {
                 db.read_page(pgno, &mut buf).map_err(Fault::from_source)?;
-                pages
-                    .check(pgno, &buf)
-                    .map_err(|mismatch| Fault::DatabasePageMismatch {
-                        pgno: mismatch.pgno,
-                    })?;
                 PageChecksum::of(pgno, &buf)
             }
         };

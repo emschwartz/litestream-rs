@@ -664,7 +664,6 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
         | DegradedCause::WalUnlinked
         | DegradedCause::WalSyncFailed
         | DegradedCause::PageSizeChanged { .. }
-        | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
         // The count of pending staged files, whatever kept them from going up.
         | DegradedCause::PendingCapReached
@@ -896,7 +895,6 @@ impl OtherFailures {
                 | EngineFault::WalCorruptBelowCommitted
                 | EngineFault::WalTruncatedBelowCommitted
                 | EngineFault::WalUnlinked
-                | EngineFault::DatabasePageMismatch { .. }
                 | EngineFault::ShutdownDeadline
                 | EngineFault::Bug(_) => false,
             },
@@ -934,7 +932,6 @@ impl OtherFailures {
                 | DegradedCause::WalUnlinked
                 | DegradedCause::WalSyncFailed
                 | DegradedCause::PageSizeChanged { .. }
-                | DegradedCause::DatabasePageMismatch { .. }
                 | DegradedCause::PendingCapReached
                 | DegradedCause::ReplicaHole
                 | DegradedCause::Bug => false,

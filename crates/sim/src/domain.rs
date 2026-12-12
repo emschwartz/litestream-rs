@@ -407,7 +407,7 @@ pub fn possible_store(target: Target, op: StoreOp, err: StoreError) -> StoreErro
     }
 }
 
-/// The stop a source error legitimately causes under the default responses, if any: written
+/// The stop a source error legitimately causes, if any: written
 /// from the engine's contract (BEHAVIOR's stop conditions), not taken from its policy.
 #[must_use]
 pub const fn source_stop(err: SourceError) -> Option<StopCause> {

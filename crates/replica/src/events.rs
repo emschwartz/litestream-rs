@@ -28,12 +28,9 @@ pub enum Event {
         /// Every observation so far.
         total: u64,
     },
-    /// The thread caught a panic. Under `Responses::bug = KeepTrying` the engine is rebuilt
-    /// from nothing and boots again after the wait; under `Stop` the replicator stops.
-    Panicked {
-        /// Whether the engine was rebuilt (else it stopped).
-        rebuilt: bool,
-    },
+    /// The thread caught a panic: the engine is rebuilt from nothing and boots again after
+    /// the wait.
+    Panicked,
     /// The boot refused to replicate: the replica holds transactions through `through` that
     /// this database has no record of writing, which neither the live WAL nor a takeover
     /// record vouches for (`lsr_core::TakeoverRecord`). `Stopped(OtherWriter)` follows.
@@ -220,28 +217,20 @@ mod tests {
     #[test]
     fn a_full_channel_drops_the_oldest_and_counts_it() {
         let (mut sink, rx) = ChannelSink::new(NonZeroUsize::new(2).unwrap());
-        for total in 1..=3 {
-            sink.event(&Event::Panicked {
-                rebuilt: total == 2,
-            });
+        for _ in 1..=3 {
+            sink.event(&Event::Panicked);
         }
         assert_eq!(rx.dropped(), 1);
-        assert_eq!(
-            rx.drain(),
-            [
-                Event::Panicked { rebuilt: true },
-                Event::Panicked { rebuilt: false }
-            ]
-        );
+        assert_eq!(rx.drain(), [Event::Panicked, Event::Panicked]);
         assert_eq!(rx.try_recv(), None);
     }
 
     #[test]
     fn recv_ends_when_the_sink_is_gone() {
         let (mut sink, rx) = ChannelSink::new(NonZeroUsize::new(4).unwrap());
-        sink.event(&Event::Panicked { rebuilt: true });
+        sink.event(&Event::Panicked);
         drop(sink);
-        assert_eq!(rx.recv(), Some(Event::Panicked { rebuilt: true }));
+        assert_eq!(rx.recv(), Some(Event::Panicked));
         assert_eq!(rx.recv(), None);
     }
 }

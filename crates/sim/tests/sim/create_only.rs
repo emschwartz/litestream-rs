@@ -1,8 +1,8 @@
-//! A replica store without conditional writes (`docs/decisions.md` D79), under the responses
-//! that keep trying: uploads go on as replacing writes, and the runner's judge
+//! A replica store without conditional writes (`docs/decisions.md` D79), under the engine's
+//! default of keeping trying: uploads go on as replacing writes, and the runner's judge
 //! (`crates/sim/src/run/create_only.rs`) requires the standing cause on every one of them.
 
-use lsr_core::{Denied, Responses, StoreError, StoreOp};
+use lsr_core::{Denied, StoreError, StoreOp};
 use lsr_sim::generate::{Op, RemoteOp};
 use lsr_sim::run::run_ops;
 use lsr_sim::{AfterRestart, ClockLaw, FaultShape, Opts, OtherProcessMode, Seed, Target};
@@ -50,10 +50,7 @@ fn every_replace_on_a_store_without_create_only_writes_is_reported() {
     let ops = ops();
     let mut replaced = 0;
     for seed in 1..=8 {
-        let opts = Opts {
-            responses: Responses::GO_LIKE,
-            ..Opts::default()
-        };
+        let opts = Opts::default();
         let report =
             run_ops(Seed::new(seed), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
         replaced += report.reach.get("remote.replaced_unguarded");
@@ -84,7 +81,6 @@ fn a_refused_upload_goes_out_again_with_no_wait_for_the_failures_before_it() {
         ops.extend([Op::ClockJump(wait), Op::Tick, Op::Tick, Op::Tick]);
     }
     let opts = Opts {
-        responses: Responses::GO_LIKE,
         trace: true,
         ..Opts::default()
     };

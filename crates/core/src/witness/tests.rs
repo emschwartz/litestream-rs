@@ -291,7 +291,7 @@ fn witnessed(scan: &Scan) -> Vec<u64> {
 }
 
 /// Files that each start where the one before ended get a token apiece, oldest first, and
-/// every one is kept for recovery and seeds the page table.
+/// every one is kept for recovery.
 #[test]
 fn pending_files_that_chain_are_all_witnessed() {
     let staging = holding(&[(1, span(0, 1, 5)), (2, span(1, 2, 5)), (3, span(3, 1, 5))]);
@@ -300,7 +300,6 @@ fn pending_files_that_chain_are_all_witnessed() {
     assert_eq!(witnessed(&found), vec![1, 2, 3]);
     let kept: Vec<u64> = found.scanned.keys().map(|txid| txid.get()).collect();
     assert_eq!(kept, vec![1, 2, 3]);
-    assert_eq!(found.seeding.finish().len(), 1);
 }
 
 /// The key is part of what a read verifies: a whole, valid file for another transaction
@@ -426,4 +425,15 @@ fn with_no_replica_the_files_after_the_oldest_must_follow_it() {
     let found = pass_from_oldest(&staging);
     assert_eq!(found.bad, Some((key(3), Bad::Unreadable)));
     assert!(pass_from_oldest(&MemStore::new()).scanned.is_empty());
+}
+
+#[test]
+fn a_staging_listing_whose_cursor_never_advances_is_a_fault_not_a_loop() {
+    let staging = crate::stuck::StuckListing::new(MemStore::new());
+    let got = block_on(scan(
+        &Staging(&staging),
+        Base::Replica(&Replica(&MemStore::new()), None),
+        None::<crate::recover::BootWal<'_, Cursor<Vec<u8>>>>,
+    ));
+    assert_eq!(got.err(), Some(crate::fault::Fault::LocalIo));
 }

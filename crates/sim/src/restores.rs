@@ -23,6 +23,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use lsr_core::conformance::block_on;
 use lsr_core::{
@@ -35,7 +36,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::model::{CommitId, CommitRec};
 use crate::oracle::{Violation, bug_fault};
-use crate::remote::Bucket;
+use crate::remote::{Bucket, Frozen, FrozenLevel};
 
 /// What a restore built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +105,9 @@ struct State {
     before: HashMap<Key, Answer>,
     /// Each commit's image digest: a commit's image never changes.
     images: HashMap<CommitId, Digest>,
+    /// The replica's listing for the sweep under way, which nothing writes to: every restore of
+    /// the sweep lists from it instead of reading the replica's keys again.
+    frozen: Option<Rc<[FrozenLevel]>>,
     /// Restores run, and answers reused.
     ran: u64,
     reused: u64,
@@ -126,10 +130,12 @@ impl Restores {
         let mut state = self.state.borrow_mut();
         state.before = std::mem::take(&mut state.asked);
         state.prefixes.clear();
+        state.frozen = None;
         // A listing that fails reuses nothing: every restore runs and meets the failure itself.
         let Ok(listed) = block_on(Inventory::load(remote)) else {
             return;
         };
+        state.frozen = remote.freeze().map(Rc::from);
         let mut files: Vec<_> = listed.files().iter().collect();
         files.sort_by_key(|file| (file.key.range().max(), file.key));
         let landed = remote.landed();
@@ -152,7 +158,9 @@ impl Restores {
 
     /// The sweep ended: the store may change from now on.
     pub fn end(&self) {
-        self.state.borrow_mut().prefixes.clear();
+        let mut state = self.state.borrow_mut();
+        state.prefixes.clear();
+        state.frozen = None;
     }
 
     /// Restores `target` from `remote`, or gives the answer a restore of the same chain over
@@ -178,7 +186,11 @@ impl Restores {
                 Answer::Unusable { key, why } => Err(Refused::Unusable { key, why }),
             });
         }
-        let done = run(remote, target)?;
+        let frozen = self.state.borrow().frozen.clone();
+        let done = match &frozen {
+            Some(levels) => run(&Frozen::new(remote, levels), target)?,
+            None => run(remote, target)?,
+        };
         let mut state = self.state.borrow_mut();
         state.ran = state.ran.saturating_add(1);
         let answer = match done {

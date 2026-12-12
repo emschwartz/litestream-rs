@@ -567,6 +567,7 @@ dependencies = [
  "lsr-store-fs",
  "percent-encoding",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

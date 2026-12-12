@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 7b4535a10..1d762f9d5 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2573,7 +2573,8 @@ impl Actor {
+diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
+index af8238667..998f1340f 100644
+--- a/crates/core/src/actor/upload.rs
++++ b/crates/core/src/actor/upload.rs
+@@ -181,7 +181,8 @@ impl Actor {
          if let (Fault::StagedLost, UploadPlan::Upload(key)) = (failed.fault, plan)
              && self.kept.suspect_staged.replace(key) == Some(key)
          {

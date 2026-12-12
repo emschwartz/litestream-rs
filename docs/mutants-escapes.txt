@@ -19,10 +19,6 @@ replace > with >= in extend
 replace > with >= in AsOfPlanner.*::expected_after
 # core plan.rs Sweep::next: `sweep_order` includes the key, unique per file, so `<` vs `<=` never meets a tie.
 replace < with <= in <impl Iterator for Sweep<'a>>::next
-# core pages.rs Seeding::add: a quiet mark at or below the confirmed transaction is trimmed before use (`observe_lag`), so `>` vs `>=` at it cannot be told apart.
-replace > with >= in Seeding::add
-# core actor/lag.rs observe_lag: a quiet mark equal to the replicated transaction is outside the range `only_quiet_pending` reads, so keeping it changes nothing.
-replace > with >= in Actor::observe_lag
 # core store.rs on_page: an unrecognized name never equals a key name, so `>` and `>=` at the cursor agree.
 replace > with >= in on_page
 # core store.rs ObjectStore::batch_width: the default already returns one.
@@ -69,8 +65,6 @@ replace > with >= in Worker::count
 replace Scheduled::kept_restore_point -> Option<Txid> with None
 # replica stack.rs spawn: the test-only half-stack gate doubled instead of halved still passes every suite; it only loses the headroom margin.
 replace / with \* in spawn
-# core pages.rs PageChecksumTable::truncate: at keep == top nothing is held above keep, so cutting or not leaves the same slots; only a spare chunk of zeros stays allocated.
-replace < with <= in PageChecksumTable::truncate
 # core maintain/short.rs Remembered::starts: the above-top level is read only when plan.active holds it, and plan() builds active from levels at or below the top.
 replace < with <= in Remembered::starts
 # core maintain/short.rs lowest: None on the first iteration makes the at > 0 check redundant.

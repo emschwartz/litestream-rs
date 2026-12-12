@@ -9,9 +9,8 @@
 //!
 //! A panic inside a tick is caught here and never leaves the thread. The engine and its
 //! SQLite connections are dropped, since the panic may have unwound through either; under
-//! `Responses::bug = KeepTrying` a fresh engine boots again after the retry wait (doubling, at
-//! most once per wait), with the connections reopened, and under `Stop` the replicator stops
-//! with `StopCause::Bug`. A panic outside that catch ends the thread; its exit guard then
+//! a fresh engine boots again after the retry wait (doubling, at
+//! most once per wait), with the connections reopened. A panic outside that catch ends the thread; its exit guard then
 //! reports `Gone::ThreadDied` to every waiter.
 //!
 //! What a fresh engine must not forget is the engine's own to keep: the fresh one is built
@@ -50,8 +49,8 @@ use std::sync::Arc;
 
 use lsr_core::{
     Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent,
-    Phase as EnginePhase, Response, StopCause, TakeoverRecord, Task, Tick, Unfinished, WalSource,
-    WhyBlocked, blocks_writes, retry_wait, staged_past,
+    Phase as EnginePhase, StopCause, TakeoverRecord, Task, Tick, Unfinished, WalSource, WhyBlocked,
+    blocks_writes, retry_wait, staged_past,
 };
 use lsr_ltx::{Timestamp, Txid};
 use lsr_sqlite::{DatabaseFile, Sqlite, WriteGate};
@@ -59,7 +58,7 @@ use lsr_store_fs::FsStore;
 
 use crate::config::Config;
 use crate::events::{Event, EventSink, TrustRecordUnusable};
-use crate::exec::{block_on, block_on_tick};
+use crate::exec::waking;
 use crate::health::{Counters, FailStop, Gone, Phase, StopOutcome, Writes};
 use crate::meta::{MetaLock, remove_takeover, write_takeover};
 use crate::pace::Paced;
@@ -200,12 +199,11 @@ pub(crate) struct Worker {
     actor: Actor,
     config: Config,
     runtime: Runtime,
+    /// What the stores run on (`crate::exec`): the tick is polled inside it.
+    tokio: tokio::runtime::Runtime,
     sink: Option<Box<dyn EventSink>>,
     next_poll: Timestamp,
     rebuilt: Option<Rebuilt>,
-    /// The thread itself stopped the replicator: a panic under `Responses::bug = Stop`, or a
-    /// replaced database under `Responses::wal_unlinked = Stop`.
-    stopped: Option<StopCause>,
     /// The earliest stop asked for: every wait of this thread is capped at it.
     stop: Option<Timestamp>,
     progress: Progress,
@@ -260,6 +258,7 @@ impl Worker {
         store: Arc<dyn DynStore>,
         config: Config,
         runtime: Runtime,
+        tokio: tokio::runtime::Runtime,
         events: Option<Box<dyn EventSink>>,
         meta_lock: MetaLock,
         takeover: Result<Option<TakeoverRecord>, TrustRecordUnusable>,
@@ -273,7 +272,8 @@ impl Worker {
                 Arc::clone(&shared.meters),
                 Arc::clone(&runtime.clock),
             );
-            Scheduled::new(every.get(), store, Arc::clone(&runtime.park), now)
+            let handle = tokio.handle().clone();
+            Scheduled::new(every.get(), store, Arc::clone(&runtime.park), handle, now)
         });
         let remote = Metered::new(
             store,
@@ -296,9 +296,9 @@ impl Worker {
             next_poll: later(now, config.poll_interval.get()),
             config,
             runtime,
+            tokio,
             sink: events,
             rebuilt: None,
-            stopped: None,
             stop: None,
             progress: Progress::default(),
             seen: Seen::default(),
@@ -391,9 +391,6 @@ impl Worker {
         if commands.final_snapshot {
             actor.request_final_snapshot();
         }
-        if commands.accept_pages {
-            actor.accept_database_pages();
-        }
         if let Some(sink) = commands.sink {
             self.sink = Some(sink);
         }
@@ -442,9 +439,6 @@ impl Worker {
     fn turn(&mut self, now: Timestamp) -> Turn {
         self.follow_clock(now);
         self.sync_gate(now);
-        if let Some(cause) = self.stopped {
-            return self.stopped(cause);
-        }
         if let Some(rebuilt) = self.rebuilt {
             // No engine runs to see the deadline pass: it ends here.
             if self.stop.is_some_and(|deadline| now >= deadline) {
@@ -544,7 +538,8 @@ impl Worker {
             clock: self.runtime.clock.as_ref(),
             notice: &mut notice,
         };
-        Ok(block_on_tick(self.actor.tick(env, now), &self.runtime.park))
+        let tick = waking(self.actor.tick(env, now), &self.runtime.park);
+        Ok(self.tokio.block_on(tick))
     }
 
     fn after(&mut self, tick: Tick, now: Timestamp) -> Turn {
@@ -720,17 +715,11 @@ impl Worker {
     }
 
     /// A caught panic: drop the engine and the connections it may have unwound through, then
-    /// rebuild after the wait, or stop, as the configured response says.
+    /// rebuild after the wait.
     fn panicked(&mut self, now: Timestamp) -> Turn {
         self.seen.counters.panics = self.seen.counters.panics.saturating_add(1);
         self.sqlite = None;
-        let rebuild = self.config.responses.bug == Response::KeepTrying;
-        self.emit(&Event::Panicked { rebuilt: rebuild });
-        if !rebuild {
-            self.stopped = Some(StopCause::Bug);
-            self.observe(now);
-            return self.stopped(StopCause::Bug);
-        }
+        self.emit(&Event::Panicked);
         // The dropped engine's reports and what was asked of it go to the fresh one.
         self.actor = self.actor.rebuilt();
         let until = self.schedule_rebuild(DegradedCause::Bug, now);
@@ -758,17 +747,12 @@ impl Worker {
     }
 
     /// The connections were not reopened after a panic: wait and try again, or, for a file
-    /// that is not the registered one, take `WalUnlinked`'s configured response.
+    /// that is not the registered one, wait and rebuild as a replaced database does.
     fn reopen_failed(&mut self, reopen: Reopen, now: Timestamp) -> Turn {
         let cause = match reopen {
             Reopen::Failed => self.rebuilt.map_or(DegradedCause::Bug, |was| was.cause),
             Reopen::Replaced => DegradedCause::WalUnlinked,
         };
-        if let Some(cause) = cause.stop().filter(|_| self.config.responses.stops(cause)) {
-            self.stopped = Some(cause);
-            self.observe(now);
-            return self.stopped(cause);
-        }
         let until = self.schedule_rebuild(cause, now);
         let replaced = match reopen {
             Reopen::Replaced => true,
@@ -867,13 +851,9 @@ impl Worker {
     }
 
     /// Fail-stop's trip and gate now (`lsr_core::failstop`), and whether the application's
-    /// writes are to be held. A stop this thread made itself (a panic or a replaced database
-    /// under a stop response) trips as an engine stop does.
+    /// writes are to be held.
     fn fail_stop(&mut self) -> FailStop {
-        let trip = match self.stopped {
-            Some(cause) => lsr_core::trip(Some(cause), None),
-            None => self.actor.trip(),
-        };
+        let trip = self.actor.trip();
         let judged = self.actor.boot_judged() || trip.is_some();
         let gate = self
             .app_gate
@@ -967,7 +947,9 @@ impl Worker {
     fn counted_high(&self) -> Unfinished {
         let kept = self.progress.left;
         let confirmed = self.progress.replicated.map(|(txid, _)| txid);
-        let staged = block_on(staged_past(&self.staging, confirmed, |_| ()));
+        let staged = self
+            .tokio
+            .block_on(staged_past(&self.staging, confirmed, |_| ()));
         Unfinished {
             unsynced_wal_bytes: raised(kept.unsynced_wal_bytes, self.wal_len()),
             staged_not_uploaded: raised(kept.staged_not_uploaded, staged),
@@ -1011,9 +993,6 @@ impl Worker {
     }
 
     fn phase(&self) -> Phase {
-        if let Some(cause) = self.stopped {
-            return Phase::Stopped(cause);
-        }
         match self.actor.phase() {
             EnginePhase::Boot => Phase::Booting,
             EnginePhase::Running => Phase::Running,

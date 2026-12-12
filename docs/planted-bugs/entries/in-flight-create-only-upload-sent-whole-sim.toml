@@ -7,4 +7,4 @@ package = "lsr-sim"
 patch = "in-flight-create-only-upload-sent-whole"
 test_bin = "sim"
 tests = ["create_only::an_upload_in_flight_at_the_first_refusal_sends_nothing_the_store_refuses"]
-unaided = 50
+unaided = 280

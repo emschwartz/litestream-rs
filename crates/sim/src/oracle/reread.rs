@@ -91,7 +91,6 @@ const fn blames_replica(fault: &Fault) -> bool {
         | Fault::WalCorruptBelowCommitted
         | Fault::WalTruncatedBelowCommitted
         | Fault::WalUnlinked
-        | Fault::DatabasePageMismatch { .. }
         | Fault::ShutdownDeadline
         | Fault::Bug(_) => false,
     }

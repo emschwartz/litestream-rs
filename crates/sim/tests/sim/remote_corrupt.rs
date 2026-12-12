@@ -5,11 +5,11 @@
 use std::io::ErrorKind;
 
 use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreError, StoreOp, Task};
-use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, WalOp};
+use lsr_sim::generate::{MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{AfterRestart, ClockLaw, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target};
 
-/// A replace (the store has no conditional writes) of level-0 file 2 stores 659 bytes of its
+/// A replace (the store has no conditional writes) of level-0 file 4 stores 659 bytes of its
 /// 660. The engine must not delete it (the key may hold an acknowledged object), a kill and a
 /// lying disk take the staged copy it would write again, and later files stand above the short
 /// one. Maintenance reads it when it merges and degrades on `RemoteCorrupt`: true, since the
@@ -146,237 +146,6 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
         }
     }
     assert!(reported > 0, "maintenance reported the object in no run");
-}
-
-/// The engine never stopped for the other writer: a scenario judging the merges of both writers'
-/// files needs the chain built, and a stop would let its assertions of "nothing refused" pass for
-/// nothing.
-fn assert_built_on_the_other_writer(report: &lsr_sim::run::RunReport) {
-    assert!(
-        !report
-            .seen
-            .iter()
-            .any(|seen| matches!(seen, Seen::Stop(lsr_core::StopCause::OtherWriter))),
-        "the engine stopped for the other writer before the chain was built"
-    );
-}
-
-/// The responses that continue past another writer: the engine builds on its files.
-fn interleave() -> lsr_core::Responses {
-    lsr_core::Responses {
-        other_writer: lsr_core::OtherWriter::ContinueAndInterleaveHistories,
-        ..lsr_core::Responses::GO_LIKE
-    }
-}
-
-/// A mixed chain of both writers' files, named at the engine's own file: the engine's files hold
-/// 8 pages, the database shrinks to 7 pages, the Go-shaped other writer puts two files of 7 pages
-/// at the ids the engine uses next, and the engine puts one of 8 pages, page 5 alone, over the
-/// state it staged. A merge finds page 8 in the engine's file surviving the shrink in the other
-/// writer's and names the engine's own file (fresh seed 0x46965a02acf1824c, shrunk;
-/// `docs/decisions/D459.md`). The default responses stop for another writer before the chain
-/// exists, so the scenarios below run under the responses that continue past another writer. The
-/// ops, with the database shrunk before the other writer's files (`shrink`) or left at its size.
-fn mixed_chain(shrink: bool) -> Vec<Op> {
-    let mut ops = vec![
-        Op::Shutdown,
-        Op::StoreFault {
-            target: Target::Staging,
-            op: StoreOp::Upload,
-            ahead: 0,
-            shape: FaultShape::Error(StoreError::ScratchExhausted {
-                key: lsr_core::FileKey::snapshot(lsr_ltx::Txid::MIN),
-            }),
-        },
-        Op::StagingDamage(MetaOp::DeleteNewest),
-        Op::Tick,
-        Op::HttpFault(HttpFault::BodyMismatch(HttpShape::List)),
-        Op::CommitInTick { pages: 2 },
-        Op::CommitInTick { pages: 3 },
-        Op::CommitInTick { pages: 0 },
-        Op::Tick,
-        Op::CommitInTick { pages: 1 },
-        Op::Shrink { pages: 1 },
-        Op::Meta(MetaOp::FlipNewestByte),
-        Op::SecondWriter { ticks: 1 },
-        Op::SecondWriter { ticks: 1 },
-        Op::CommitInTick { pages: 0 },
-        Op::CommitInTick { pages: 0 },
-        Op::CommitInTick { pages: 0 },
-        Op::WalDamage {
-            op: WalOp::TearHeader,
-            ticks: 1,
-        },
-        Op::WalDamage {
-            op: WalOp::RegrowWithoutCommitMarks(0),
-            ticks: 1,
-        },
-    ];
-    if !shrink {
-        ops.retain(|op| !matches!(op, Op::Shrink { .. }));
-        // Time for the merges into level 1 and the snapshot, while the run judges each tick.
-        ops.push(Op::ClockJump(31_000));
-        ops.extend(std::iter::repeat_n(Op::Tick, 8));
-    }
-    ops
-}
-
-fn mixed_chain_opts() -> Opts {
-    Opts {
-        drawn: true,
-        block_crash_law: true,
-        error_domain: true,
-        staging_fs: true,
-        remote_s3: true,
-        no_create_only: true,
-        clock_law: ClockLaw::EachRead,
-        truncate_pages: std::num::NonZeroU32::new(6),
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(
-                vec![3072, 12288, 36864],
-                73728,
-                113_073,
-                Some(22426),
-                2951,
-            )
-            .expect("a ladder"),
-        ),
-        permanent: vec![Condition::DeletesDenied, Condition::ReadersHeld],
-        restore_polls: 3,
-        record: true,
-        ..Opts::default()
-    }
-}
-
-/// The mixed chain with the database never shrunk: the other writer's `4-4` and `5-5` stand
-/// above the engine's files at the same size, so no merge of them can find a page surviving a
-/// shrink. A clean engine merges them. The plant `judge-excuses-a-refusal-the-other-writer-did-not-cause`
-/// makes the merge's shrink check refuse a page at the commit size, naming the engine's `1-2`
-/// while the other writer's files are among the inputs; none of them shrank, so the refusal is
-/// the engine's and the run must fail (`docs/decisions/D459.md`).
-#[test]
-fn a_mixed_chain_with_no_shrink_excuses_no_refusal() {
-    let report = run_ops(
-        Seed::new(0x4696_5a02_acf1_824c),
-        &mixed_chain(false),
-        &Opts {
-            permanent: Vec::new(),
-            // The default responses stop for the other writer before the chain exists; this
-            // configuration builds the chain the merges are judged on.
-            responses: interleave(),
-            ..mixed_chain_opts()
-        },
-    )
-    .unwrap_or_else(|failure| panic!("{failure}"));
-    assert_built_on_the_other_writer(&report);
-    // The other writer's files stood and the snapshot merged them; nothing was refused.
-    assert_eq!(
-        report.reach.get("second_writer.put"),
-        2,
-        "{:?}",
-        report.reach
-    );
-    assert!(report.reach.get("put.level.9") > 0, "{:?}", report.reach);
-    assert_eq!(
-        report.reach.get("second_writer.remote_corrupt_judged"),
-        0,
-        "{:?}",
-        report.reach
-    );
-}
-
-/// The shrunk mixed chain cut after the other writer's files: the engine staged `1-2` at 8
-/// pages, the database shrank to 7, and the other writer's `4-4` and `5-5` hold 7 pages; no
-/// later file grows the database back. A merge skips page 8 of `1-2` as above the output's
-/// commit, so a clean engine refuses nothing. The plant
-/// `judge-excuses-a-surviving-page-the-database-never-regrew-to` checks the shrink before that
-/// bound and refuses `1-2`; the other writer did shrink below its top page, but nothing grew back
-/// past it, so the refusal is the engine's and the run must fail (`docs/decisions/D459.md`).
-#[test]
-fn a_shrunk_mixed_chain_that_never_regrows_excuses_no_refusal() {
-    let mut ops = mixed_chain(true);
-    let last_other = ops
-        .iter()
-        .rposition(|op| matches!(op, Op::SecondWriter { .. }))
-        .expect("the other writer's ops");
-    ops.truncate(last_other + 1);
-    ops.push(Op::ClockJump(31_000));
-    ops.extend(std::iter::repeat_n(Op::Tick, 8));
-    let report = run_ops(
-        Seed::new(0x4696_5a02_acf1_824c),
-        &ops,
-        &Opts {
-            permanent: Vec::new(),
-            // As `a_mixed_chain_with_no_shrink_excuses_no_refusal`: the default responses stop
-            // before the chain exists.
-            responses: interleave(),
-            ..mixed_chain_opts()
-        },
-    )
-    .unwrap_or_else(|failure| panic!("{failure}"));
-    assert_built_on_the_other_writer(&report);
-    // The other writer's files stood, the snapshot merged the chain, and nothing was refused.
-    assert_eq!(
-        report.reach.get("second_writer.put"),
-        2,
-        "{:?}",
-        report.reach
-    );
-    assert!(report.reach.get("put.level.9") > 0, "{:?}", report.reach);
-    assert_eq!(
-        report.reach.get("second_writer.remote_corrupt_judged"),
-        0,
-        "{:?}",
-        report.reach
-    );
-}
-
-/// The shrunk mixed chain with the engine's `6-6` holding page 8 at commit 8: the engine
-/// stages `1-2` at 8 pages and `6-6` over page 8 again before the database shrinks to 7, and
-/// the other writer's `4-4` and `5-5` hold 7 pages between them. A merge takes the newest copy
-/// of page 8, `6-6`'s, which no later shrink is below, so a clean engine refuses nothing. The plant
-/// `judge-excuses-a-merge-that-took-an-older-copy` lets the oldest copy win, finds `1-2`'s page 8
-/// below the other writer's shrink, and refuses `1-2`; every other condition of the excuse holds,
-/// but a newer copy of the page stands above the shrink, so the run must fail
-/// (`docs/decisions/D459.md`). It runs under the responses that continue past another writer,
-/// where no seed of these operations reaches the older-copy merge, so this stays a regression run.
-/// The plant's ledger entry names `faults::app_autocheckpoints`, where the stale page it keeps
-/// gives a restore no commit made.
-#[test]
-fn a_mixed_chain_whose_page_is_rewritten_above_the_shrink_excuses_no_refusal() {
-    let mut ops = mixed_chain(true);
-    let shrink = ops
-        .iter()
-        .position(|op| matches!(op, Op::Shrink { .. }))
-        .expect("the shrink");
-    // The commit before the shrink writes 8 random pages: with this seed, page 8 among them.
-    if let Some(op) = shrink.checked_sub(1).and_then(|at| ops.get_mut(at)) {
-        *op = Op::CommitInTick { pages: 8 };
-    }
-    let report = run_ops(
-        Seed::new(0x4696_5a02_acf1_824c),
-        &ops,
-        &Opts {
-            // As `a_mixed_chain_with_no_shrink_excuses_no_refusal`: the default responses stop
-            // before the chain exists.
-            responses: interleave(),
-            ..mixed_chain_opts()
-        },
-    )
-    .unwrap_or_else(|failure| panic!("{failure}"));
-    assert_built_on_the_other_writer(&report);
-    assert_eq!(
-        report.reach.get("second_writer.put"),
-        2,
-        "{:?}",
-        report.reach
-    );
-    assert_eq!(
-        report.reach.get("second_writer.remote_corrupt_judged"),
-        0,
-        "{:?}",
-        report.reach
-    );
 }
 
 /// The other writer's level-1 compaction named by a merge into level 2 (fresh seed
@@ -1067,5 +836,105 @@ fn an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered() {
         report.reach.get("recovery_over_damage.judged") >= 1,
         "{:?}",
         report.reach
+    );
+}
+
+/// A compaction output the store took one byte short (it holds the size it reports) is deleted
+/// once; that delete fails, so the output stays listed and the level writes over it on its retry
+/// (`docs/decisions/D612.md`). Retention runs while the level backs off, and restores in the
+/// meantime stop with a typed refusal or answer from the files below it; none returns another
+/// database. The oracle judges every restore, and rests on the store's own record of the short
+/// object.
+#[test]
+fn a_short_compaction_output_whose_delete_failed_stays_listed_and_restores_are_judged() {
+    let mut scenario = lsr_sim::scenario::corrupt_l1_publish_then_power_loss();
+    let at = scenario
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::PowerLoss))
+        .unwrap();
+    scenario.ops.truncate(at);
+    for op in &mut scenario.ops {
+        if let Op::StoreFault { shape, .. } = op
+            && matches!(shape, FaultShape::CorruptPublish)
+        {
+            *shape = FaultShape::SizeMismatch;
+        }
+    }
+    // Past the level-0 retention, with the level still waiting out its failed merge.
+    for _ in 0..3 {
+        scenario.ops.push(Op::ClockJump(20_000));
+        scenario.ops.extend(std::iter::repeat_n(Op::Tick, 4));
+    }
+    scenario.ops.push(Op::Restore);
+    let opts = Opts {
+        record: true,
+        ladder: lsr_sim::ladder::Ladder::new(
+            vec![30_000],
+            3_600_000,
+            3_600_000,
+            Some(10_000),
+            5_000,
+        ),
+        ..Opts::default()
+    };
+    let report =
+        run_ops(scenario.seed, &scenario.ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let [short] = report.remote_damaged[..] else {
+        panic!("the store damaged {:?}", report.remote_damaged);
+    };
+    assert_eq!(short.level().get(), 1, "{short}");
+    assert!(
+        report.reach.get("check.asof.refused") > 0,
+        "no restore was refused over the short output"
+    );
+}
+
+/// The same for a snapshot: the store took it one byte short, its one delete failed, and a day
+/// later the next snapshot is written under a later key, so nothing replaces it. Restores stop
+/// with a typed refusal, never a shorter history, and the judge rests on the store's own record
+/// of the short object.
+#[test]
+fn a_short_snapshot_whose_delete_failed_stays_listed_and_restores_refuse() {
+    let commit = |pages| Op::Commit { pages, grow: false };
+    let mut ops = vec![commit(3)];
+    ops.extend(std::iter::repeat_n(Op::Tick, 3));
+    ops.extend([
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Delete,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::Delete,
+                kind: ErrorKind::ConnectionReset,
+            }),
+        },
+        Op::Tick,
+        commit(2),
+    ]);
+    ops.extend(std::iter::repeat_n(Op::Tick, 4));
+    ops.push(Op::ClockJump(86_400_000));
+    ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    ops.push(commit(2));
+    ops.extend(std::iter::repeat_n(Op::Tick, 8));
+    ops.push(Op::Restore);
+    let opts = Opts {
+        record: true,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let [short] = report.remote_damaged[..] else {
+        panic!("the store damaged {:?}", report.remote_damaged);
+    };
+    assert_eq!(short.level().get(), 9, "{short}");
+    assert!(
+        report.reach.get("check.asof.refused") > 0,
+        "no restore was refused over the short snapshot"
     );
 }

@@ -41,7 +41,6 @@ pub(crate) enum Section {
     Replica,
     Age,
     Rust,
-    Responses,
 }
 
 /// What Go reads a key's value as.
@@ -322,49 +321,8 @@ const AGE: &[Key] = &[
 /// same file still starts Go and rolling back is a binary swap.
 const RUST: &[Key] = &[
     key("app-autocheckpoint", Str, Implemented),
-    key("responses", Map(Section::Responses), Implemented),
     key("if-replication-stops", Str, Implemented),
     key("snapshot-read-limit", Bytes, Implemented),
-];
-
-/// One per field of the replicator's responses.
-#[cfg(test)]
-pub(crate) const RESPONSE_KEYS: &[&str] = &[
-    "credentials",
-    "permission-denied",
-    "clock-skew",
-    "bucket-missing",
-    "tls",
-    "store-refused",
-    "remote-corrupt",
-    "remote-regressed",
-    "wal-corrupt",
-    "wal-truncated",
-    "wal-unlinked",
-    "wal-sync-failed",
-    "page-size-changed",
-    "conditional-writes-unsupported",
-    "bug",
-    "other-writer",
-];
-
-const RESPONSES: &[Key] = &[
-    key("credentials", Str, Implemented),
-    key("permission-denied", Str, Implemented),
-    key("clock-skew", Str, Implemented),
-    key("bucket-missing", Str, Implemented),
-    key("tls", Str, Implemented),
-    key("store-refused", Str, Implemented),
-    key("remote-corrupt", Str, Implemented),
-    key("remote-regressed", Str, Implemented),
-    key("wal-corrupt", Str, Implemented),
-    key("wal-truncated", Str, Implemented),
-    key("wal-unlinked", Str, Implemented),
-    key("wal-sync-failed", Str, Implemented),
-    key("page-size-changed", Str, Implemented),
-    key("conditional-writes-unsupported", Str, Implemented),
-    key("bug", Str, Implemented),
-    key("other-writer", Str, Implemented),
 ];
 
 fn tables(section: Section) -> [&'static [Key]; 2] {
@@ -380,7 +338,6 @@ fn tables(section: Section) -> [&'static [Key]; 2] {
         Section::Db => [DB, &[]],
         Section::Age => [AGE, &[]],
         Section::Rust => [RUST, &[]],
-        Section::Responses => [RESPONSES, &[]],
     }
 }
 
@@ -447,7 +404,6 @@ pub(crate) const SECTIONS: &[Section] = &[
     Section::Replica,
     Section::Age,
     Section::Rust,
-    Section::Responses,
 ];
 
 /// The keys of a section, for tests.
@@ -471,12 +427,6 @@ mod tests {
         assert_eq!(suggest(Section::Snapshot, "intervall"), Some("interval"));
         assert_eq!(suggest(Section::Top, "definitely-not-a-setting"), None);
         assert_eq!(suggest(Section::Db, "Path"), Some("path"));
-    }
-
-    #[test]
-    fn response_keys_are_the_responses_table() {
-        let table: Vec<&str> = RESPONSES.iter().map(|k| k.name).collect();
-        assert_eq!(table, RESPONSE_KEYS);
     }
 
     #[test]

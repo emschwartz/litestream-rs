@@ -1,8 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index ae163c8..1aaf1d3 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1522,10 +1522,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
+--- a/crates/core/src/actor/sync.rs
++++ b/crates/core/src/actor/sync.rs
+@@ -30,10 +30,7 @@
          // compaction) would else stage the commits made since the last as a file of their own.
          // A drain steps again over a failed step: it does not finish while one stands
          // (`drain::finished`), and a step with nothing new is what clears it.
