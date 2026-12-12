@@ -524,7 +524,8 @@ fn throttle_waits(report: &RunReport) -> Result<(), String> {
                 ..
             }) => {
                 let at = began.ok_or("a retry with no tick before it")?;
-                let at = lsr_ltx::Timestamp::from_unix_millis(at.unix_millis().saturating_add(lead));
+                let at =
+                    lsr_ltx::Timestamp::from_unix_millis(at.unix_millis().saturating_add(lead));
                 let wait = backoff_wait(
                     Backoff::After(*named),
                     std::num::NonZeroU32::MIN,
