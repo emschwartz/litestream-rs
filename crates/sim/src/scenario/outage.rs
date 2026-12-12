@@ -338,3 +338,50 @@ pub fn store_returns_refusing() -> Scenario {
     s.check = Some(short_wal_and_no_snapshot);
     s
 }
+
+/// The course begins behind the replica (docs/decisions/D604.md): the replica holds a
+/// transaction past staging's newest file because an outside step deleted that file, and the
+/// engine restarts while the store is down and stages the course at level 0 over transaction
+/// ids the replica already holds. The boot that lists the replica finds files above staging
+/// that nothing vouches for and stops for another writer, as for any staged files (BOOT-28);
+/// the course's files are not hidden in a slot of their own.
+#[must_use]
+pub fn store_returns_after_a_course_began_behind_the_replica() -> Scenario {
+    let mut ops = vec![commit(3, false)];
+    ops.extend(ticks(FIRST));
+    ops.extend([commit(2, false), Op::Tick, Op::Tick]);
+    ops.extend(store_down());
+    ops.push(Op::StagingDamage(crate::generate::MetaOp::DeleteNewest));
+    for _ in 0..ROUNDS {
+        ops.extend([commit(2, false), Op::Tick]);
+    }
+    let mut s = build(
+        "store_returns_after_a_course_began_behind_the_replica",
+        vec![ops, vec![Op::Heal], ticks(SETTLE)],
+        vec![Expect::Stopped(StopCause::OtherWriter)],
+    );
+    s.check = Some(course_then_other_writer_stop);
+    s
+}
+
+/// A course staged while the store was down, and the engine stopped for another writer only
+/// after it, at the boot that listed the replica (the run then resolves the stop as for any).
+fn course_then_other_writer_stop(report: &RunReport) -> Result<(), String> {
+    if report.reach.get(LOCAL_COURSE) == 0 {
+        return Err("no course began".to_owned());
+    }
+    let course = report
+        .seen
+        .iter()
+        .position(|seen| matches!(seen, Seen::Event(Event::Synced { .. })))
+        .ok_or("the course staged nothing")?;
+    let stop = report
+        .seen
+        .iter()
+        .position(|seen| matches!(seen, Seen::Stop(StopCause::OtherWriter)))
+        .ok_or("the engine never stopped for another writer")?;
+    if stop < course {
+        return Err("the stop came before the course staged".to_owned());
+    }
+    Ok(())
+}
