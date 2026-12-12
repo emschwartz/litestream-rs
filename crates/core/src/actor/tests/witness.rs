@@ -174,9 +174,9 @@ fn a_boot_after_a_confirmed_upload_reads_each_pending_staged_file_once() {
     assert_eq!(again, vec![1, 1]);
     let size: u64 = staged.iter().map(|info| info.size).sum();
     assert_eq!(rig.staging.read_bytes() - before, size);
-    // The listing verifies the replica's newest file, the pass reads it for its link and
-    // the seed reads its header: none of them a read of staging.
-    assert_eq!(rig.remote.reads_of(&tail) - tail_reads, 3);
+    // The listing verifies the replica's newest file and the pass reads it for its link:
+    // neither is a read of staging.
+    assert_eq!(rig.remote.reads_of(&tail) - tail_reads, 2);
 }
 
 /// A pending file that is torn, with a whole file after it, is never uploaded: the boot

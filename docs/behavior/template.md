@@ -417,7 +417,7 @@ The compat tests are `#[ignore]` in the gate and run by `just compat`, which CI 
 
 ### Fail-stop
 
-`if-replication-stops` (`report`, `hold-start` by default, `stop-app`) and `max-unreplicated-age`. Three things trip it and nothing else; what a trip does depends on the mode and on whether the application was released yet. The library refuses commits through a commit hook; `-exec` holds or stops the child; plain sidecar answers 503.
+`if-replication-stops` (`report`, or `hold-start` by default). Two things trip it and nothing else, an unsafe stop and the store's refusal at boot; what a trip does depends on the mode and on whether the application was released yet. The replicator holds the database's write lock; `-exec` does not start the child; plain sidecar answers 503. A commit that waits long for the replica trips nothing (decision D603).
 
 <!-- rows: Fail-stop -->
 

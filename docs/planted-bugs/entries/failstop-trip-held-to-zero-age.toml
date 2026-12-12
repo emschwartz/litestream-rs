@@ -1,7 +1,0 @@
-name = "failstop-trip-held-to-zero-age"
-fix = "143c17132"
-package = "lsr-core"
-tests = [
-    "failstop::tests::a_trip_for_age_clears_once_its_commits_land",
-]
-unaided_miss = "Fail-stop needs an outage or doubt held past the age bound with the write gate in play, a scenario longer than the swarm's draw; only the named failstop scenarios and lag tests reach it."

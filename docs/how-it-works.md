@@ -86,9 +86,10 @@ Separately, `if-replication-stops` decides what a stopped or stuck replicator do
 |---|---|---|
 | `report` | Writes are never held. This is what Go does | Report only |
 | `hold-start` (default) | Writes are held until the start is judged, and stay held if the start stops or the store refuses it (wrong credentials, a missing permission). Best effort: attempts that keep failing any other way for 15 seconds release them | Report only |
-| `stop-app` | As `hold-start` | Writes are also held when replication stops, or when a commit has waited longer than `max-unreplicated-age` (10 minutes by default) and a fresh attempt fails |
 
-"Held" means the replicator keeps SQLite's write lock, so every write, from any process, fails with "database is locked". Reads go on. Under `lsr replicate -exec` the application is also not started, or is stopped. A store that is down holds writes at start for 15 seconds of failed attempts and then releases them; a store that hangs holds them for the request deadline (60 seconds) as well ([decisions/D207.md](decisions/D207.md)). A refusal holds them until the store accepts.
+A commit that waits long for the replica holds nothing: health and metrics report it (`unreplicated_since`, `lsr_unreplicated_since_timestamp_seconds`, the degraded state). The older `stop-app` value, which held a running application, was removed ([decisions/D603.md](decisions/D603.md)).
+
+"Held" means the replicator keeps SQLite's write lock, so every write, from any process, fails with "database is locked". Reads go on. Under `lsr replicate -exec` the application is also not started. A store that is down holds writes at start for 15 seconds of failed attempts and then releases them; a store that hangs holds them for the request deadline (60 seconds) as well ([decisions/D207.md](decisions/D207.md)). A refusal holds them until the store accepts.
 
 The hold at start ends once the replica is listed and the start is decided. A first snapshot, when one is needed, is taken after that, with writes allowed. The one long hold is a start with no working folder, which compares the database with the replica before it lets writes through.
 

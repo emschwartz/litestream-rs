@@ -159,7 +159,6 @@ pub const REQUIRED: &[&str] = &[
     "permanent.disk_full.judged",
     "permanent.readers_held.judged",
     "permanent.requests_fail.judged",
-    "permanent.tripped.cleared",
     "permanent.uploads_hang.judged",
 ];
 

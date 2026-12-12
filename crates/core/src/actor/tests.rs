@@ -756,7 +756,6 @@ fn cfg() -> ActorConfig {
         retry_interval: Duration::from_secs(1),
         shutdown_grace: Duration::from_secs(10),
         responses: Responses::STRICT,
-        max_unreplicated_age: crate::failstop::MaxUnreplicatedAge::DEFAULT,
     }
 }
 

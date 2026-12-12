@@ -1,21 +1,21 @@
 diff --git a/crates/core/src/actor/lag.rs b/crates/core/src/actor/lag.rs
-index 0000000..0000000 100644
+index 46ed0b829..113f1c15a 100644
 --- a/crates/core/src/actor/lag.rs
 +++ b/crates/core/src/actor/lag.rs
-@@ -120,7 +120,6 @@ impl Actor {
+@@ -63,7 +63,6 @@ impl Actor {
          self.kept.boot_overdue = self.boot_overdue_at().is_some_and(|at| now >= at);
          if self.booted() {
              self.kept.listed = true;
 -            self.kept.refused_at_boot = None;
-         } else {
-             // Nothing to judge until a boot says what the replica holds; a rebuilt engine
-             // keeps the clock it had, untouched.
-@@ -296,7 +295,7 @@ impl Actor {
+             self.kept.unreplicated_since = self.engine.witnesses.oldest_stamp();
+         }
+     }
+@@ -88,7 +87,7 @@ impl Actor {
              super::Phase::Stopped(cause) => Some(cause),
              super::Phase::Boot | super::Phase::Running | super::Phase::Draining { .. } => None,
          };
 -        let refused = self.kept.refused_at_boot.filter(|_| !self.kept.listed);
 +        let refused = self.kept.refused_at_boot;
-         trip(stopped, refused, self.kept.lag.tripped())
+         trip(stopped, refused)
      }
  

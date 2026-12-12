@@ -1,9 +1,0 @@
-name = "failstop-own-frame-snapshot-is-lag-sim"
-patch = "failstop-own-frame-snapshot-is-lag"
-fix = "claude/failstop-unrepl"
-package = "lsr-sim"
-test_bin = "sim"
-tests = [
-    "failstop::an_operator_snapshot_of_the_engines_own_frame_does_not_trip",
-]
-unaided_miss = "Needs the engine's own PASSIVE to leave its bump frame unsynced, an operator snapshot right after, and the store refusing uploads past the age bound: fresh swarm seed 0x42598fefb0c5d1ee found it once, at 44 steps with a hold and HTTP faults."

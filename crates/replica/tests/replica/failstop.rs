@@ -20,12 +20,12 @@ use std::time::Duration;
 use lsr_core::Denied;
 use lsr_replica::StartOptions;
 use lsr_replica::{
-    CheckpointConfig, Config, DynStore, Event, EventSink, Gate, IfReplicationStops, Phase,
-    Readiness, Replicator, Response, Responses, StopCause, Task, Trip, WhyBlocked, Writes,
+    Config, DynStore, Event, EventSink, Gate, IfReplicationStops, Phase, Readiness, Replicator,
+    Response, Responses, StopCause, Trip, WhyBlocked, Writes,
 };
 use rusqlite::Connection;
 
-use crate::common::{self, PATIENCE, Site, config, fake, moved_until, wait};
+use crate::common::{self, PATIENCE, Site, config, fake, wait};
 
 const POLL: Duration = Duration::from_secs(1);
 
@@ -491,62 +491,6 @@ fn a_stop_found_before_the_decision_still_holds_the_start() {
     assert!(locked(&err), "{err}");
 }
 
-/// A stop only the boot snapshot can find comes after the release, and is handled as any later
-/// stop: health says the replicator stopped and why, and under `stop-app` writes are blocked
-/// again, with the stop's own reason.
-#[test]
-fn a_stop_the_boot_snapshot_finds_blocks_writes_again_under_stop_app() {
-    let site = Site::new();
-    resize(&site, false);
-    let (runtime, _clock) = fake();
-    let gates = Gates::default();
-    let replicator = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: resize_stops(IfReplicationStops::StopApp),
-            runtime: Some(runtime),
-            events: Some(Box::new(gates.clone())),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(block_on(replicator.ready(PATIENCE)), Readiness::Ready);
-    let trip = Trip::Stopped(StopCause::PageSizeChanged {
-        was: lsr_ltx::PageSize::new(4096).unwrap(),
-        now: lsr_ltx::PageSize::new(8192).unwrap(),
-    });
-    let health = wait(&replicator, |h| {
-        h.writes == Writes::Blocked(WhyBlocked::Tripped(trip))
-    });
-    assert!(
-        matches!(
-            health.phase,
-            Phase::Stopped(StopCause::PageSizeChanged { .. })
-        ),
-        "{health:?}"
-    );
-    gates.wait_for(|events| {
-        events.contains(&Event::WritesBlocked {
-            why: WhyBlocked::Tripped(trip),
-        })
-    });
-    assert_eq!(
-        gates.changes(),
-        vec![
-            Event::WritesBlocked {
-                why: WhyBlocked::Booting
-            },
-            Event::WritesAllowed,
-            Event::WritesBlocked {
-                why: WhyBlocked::Tripped(trip)
-            },
-        ]
-    );
-    let err = insert(&probe(&site)).unwrap_err();
-    assert!(locked(&err), "{err}");
-}
-
 /// Under `report` writes are never held, not even while the boot is pending, though health
 /// says why it tripped.
 #[test]
@@ -582,70 +526,16 @@ fn report_never_blocks_a_write() {
 }
 
 /// A replicator that started cleanly and then stops for an unsafe cause: `hold-start` has
-/// released the application and only reports; `stop-app` blocks every writer at once.
+/// released the application and only reports, so no writer is blocked.
 #[test]
-fn an_unsafe_stop_while_running_blocks_writes_only_under_stop_app() {
-    for (mode, blocks) in [
-        (IfReplicationStops::HoldStart, false),
-        (IfReplicationStops::StopApp, true),
-    ] {
-        let site = Site::new();
-        let faulty = site.faulty();
-        let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-        let (runtime, clock) = fake();
-        let strict = Config {
-            responses: Responses::STRICT,
-            if_replication_stops: mode,
-            ..config()
-        };
-        let replicator = Replicator::start(
-            &site.db,
-            store,
-            StartOptions {
-                config: strict,
-                runtime: Some(runtime),
-                ..StartOptions::default()
-            },
-        )
-        .unwrap();
-        let probe = probe(&site);
-        wait(&replicator, |h| h.fail_stop.gate() == Gate::Allowed);
-        // A commit to upload, made before the store refuses: once it does, a stop can hold
-        // writes at any moment.
-        insert(&probe).unwrap();
-        faulty.refuse.store(true, Ordering::SeqCst);
-        clock.advance(POLL);
-        let stopped = wait(&replicator, |h| matches!(h.phase, Phase::Stopped(_)));
-        let trip = Trip::Stopped(StopCause::StoreDenied(Denied::Credentials));
-        assert_eq!(stopped.fail_stop.trip(), Some(trip));
-        let health = wait(&replicator, |h| {
-            h.writes != Writes::Blocking(WhyBlocked::Tripped(trip))
-        });
-        let held = health.writes == Writes::Blocked(WhyBlocked::Tripped(trip));
-        assert_eq!(held, blocks, "{mode:?}: {:?}", health.writes);
-        let result = insert(&probe);
-        assert_eq!(
-            result.as_ref().is_err_and(locked),
-            blocks,
-            "{mode:?}: {result:?}"
-        );
-    }
-}
-
-/// A panic that stops the replicator under `stop-app` (`bug: stop`) keeps writes blocked: the
-/// lock is the thread's own, not the engine's, and outlives it.
-#[test]
-fn a_panic_that_stops_the_replicator_keeps_writes_blocked_under_stop_app() {
+fn an_unsafe_stop_while_running_never_blocks_writes() {
     let site = Site::new();
     let faulty = site.faulty();
     let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
     let (runtime, clock) = fake();
     let strict = Config {
-        responses: Responses {
-            bug: Response::Stop,
-            ..Responses::GO_LIKE
-        },
-        if_replication_stops: IfReplicationStops::StopApp,
+        responses: Responses::STRICT,
+        if_replication_stops: IfReplicationStops::HoldStart,
         ..config()
     };
     let replicator = Replicator::start(
@@ -659,75 +549,16 @@ fn a_panic_that_stops_the_replicator_keeps_writes_blocked_under_stop_app() {
     )
     .unwrap();
     let probe = probe(&site);
-    wait(&replicator, |h| h.writes == Writes::Allowed);
+    wait(&replicator, |h| h.fail_stop.gate() == Gate::Allowed);
+    // A commit to upload, made before the store refuses.
     insert(&probe).unwrap();
-    faulty.panic_always.store(true, Ordering::SeqCst);
+    faulty.refuse.store(true, Ordering::SeqCst);
     clock.advance(POLL);
-    let health = wait(&replicator, |h| {
-        matches!(
-            h.writes,
-            Writes::Blocked(WhyBlocked::Tripped(Trip::Stopped(StopCause::Bug)))
-        )
-    });
-    assert!(health.counters.panics >= 1, "{health:?}");
-    let err = insert(&probe).unwrap_err();
-    assert!(locked(&err), "{err}");
-}
-
-/// While writes are held the engine's checkpoint waits: no checkpoint task degraded and no
-/// checkpoint counted, only the engine's `WritesHeld` event. Once writes go through it checkpoints.
-#[test]
-fn a_checkpoint_waits_while_writes_are_held_and_runs_after() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    faulty.fail_uploads.store(true, Ordering::SeqCst);
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, clock) = fake();
-    // The first checkpoint comes due 20 minutes in, after the trip at 10, while writes are held.
-    let stop_app = Config {
-        if_replication_stops: IfReplicationStops::StopApp,
-        checkpoint: CheckpointConfig {
-            interval: Some(Duration::from_secs(20 * 60)),
-            min_pages: None,
-            ..CheckpointConfig::default()
-        },
-        ..config()
-    };
-    let gates = Gates::default();
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: stop_app,
-            runtime: Some(runtime),
-            events: Some(Box::new(gates.clone())),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    wait(&replicator, |h| h.writes == Writes::Allowed);
-    site.commit(2);
-    let held = moved_until(&replicator, &clock, (POLL * 30, 120), |h| {
-        matches!(
-            h.writes,
-            Writes::Blocked(WhyBlocked::Tripped(Trip::UnreplicatedTooLong { .. }))
-        )
-    });
-    let checkpoints = held.counters.checkpoints;
-    let waited = moved_until(&replicator, &clock, (POLL * 30, 120), |_| {
-        gates.any(|e| matches!(e, Event::Engine(lsr_core::Event::WritesHeld { .. })))
-    });
-    assert!(waited.task(Task::Checkpoint).is_none(), "{waited:?}");
-    assert_eq!(waited.counters.checkpoints, checkpoints);
-
-    faulty.fail_uploads.store(false, Ordering::SeqCst);
-    moved_until(&replicator, &clock, (POLL * 30, 120), |h| {
-        h.writes == Writes::Allowed
-    });
-    site.commit(1);
-    moved_until(&replicator, &clock, (POLL * 30, 120), |h| {
-        h.counters.checkpoints > checkpoints
-    });
+    let stopped = wait(&replicator, |h| matches!(h.phase, Phase::Stopped(_)));
+    let trip = Trip::Stopped(StopCause::StoreDenied(Denied::Credentials));
+    assert_eq!(stopped.fail_stop.trip(), Some(trip));
+    assert_eq!(stopped.writes, Writes::Allowed);
+    insert(&probe).unwrap();
 }
 
 /// Health's lag survives a restart: a commit staged and never uploaded keeps its age when the

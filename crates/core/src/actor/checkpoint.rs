@@ -74,14 +74,6 @@ impl Actor {
             | CheckpointOutcome::Restarted
             | CheckpointOutcome::Truncated => false,
         };
-        if mode == CheckpointMode::Passive
-            && matches!(
-                done.outcome,
-                CheckpointOutcome::Busy | CheckpointOutcome::NotRestarted
-            )
-        {
-            self.note_own_frame(after.map(|read| read.end()));
-        }
         self.ran(Event::Checkpointed { mode, busy }, now)
     }
 

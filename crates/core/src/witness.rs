@@ -234,14 +234,10 @@ impl Witnesses {
         self.by_txid.retain(|txid, _| *txid < from);
     }
 
-    /// The stamp of the oldest pending staged file whose last id `but` does not pick, if any
-    /// is held.
+    /// The stamp of the oldest pending staged file, if any is held.
     #[must_use]
-    pub fn oldest_stamp_but(&self, but: impl Fn(Txid) -> bool) -> Option<Timestamp> {
-        self.by_txid
-            .iter()
-            .find(|(txid, _)| !but(**txid))
-            .map(|(_, token)| token.stamp())
+    pub fn oldest_stamp(&self) -> Option<Timestamp> {
+        self.by_txid.values().next().map(|token| token.stamp())
     }
 
     /// How many tokens are held.
@@ -366,7 +362,7 @@ pub(crate) struct Scan {
     pub(crate) bad: Option<(FileKey, Bad)>,
     /// Every file read, as recovery sees it against the WAL.
     pub(crate) scanned: Scanned,
-    /// The page checksum table and the quiet files those reads give.
+    /// The page checksum table those reads give.
     pub(crate) seeding: Seeding,
 }
 
@@ -420,7 +416,7 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
         tokens: Vec::new(),
         bad: None,
         scanned: Scanned::new(),
-        seeding: Seeding::from(confirmed),
+        seeding: Seeding::new(),
     };
     let mut expect = confirmed.map_or(Some(Txid::MIN), Txid::next);
     // Where the file before sits in its WAL. The replica's newest file is asked of the
@@ -481,7 +477,7 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
             }
             linked |= Some(info.key.range().max()) == confirmed;
             prev = link;
-            scan.seeding.add(&info.key, &header, &read.pages);
+            scan.seeding.add(&header, &read.pages);
             scan.scanned
                 .insert(info.key.range().max(), (header, read.view));
         }

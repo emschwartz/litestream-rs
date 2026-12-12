@@ -207,10 +207,10 @@ pub use lsr_core::{
     AppCheckpoint, AppCheckpoints, AsOfInside, CallTotals, CheckpointConfig, CheckpointMode, Clock,
     Degraded, DegradedCause, Denied, Depth, Entropy, Event as EngineEvent, Fault, FileFault,
     FileKey, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfReplicationStops,
-    InventoryError, L0Retention, Maintenance, MaxUnreplicatedAge, NoPlan, OtherWriter, PlanOutcome,
-    Report, Response, Responses, RestoreError as EngineRestoreError, RestoreOptions, RestoreTarget,
-    Restored, RootRefusal, Severity, SinkOp, SnapshotCause, SnapshotCauseKind, SnapshotCounts,
-    Stall, StopCause, StoreError, Task, Trip, Unfinished, VerifyError, WhyBlocked, WorkCounts,
+    InventoryError, L0Retention, Maintenance, NoPlan, OtherWriter, PlanOutcome, Report, Response,
+    Responses, RestoreError as EngineRestoreError, RestoreOptions, RestoreTarget, Restored,
+    RootRefusal, Severity, SinkOp, SnapshotCause, SnapshotCauseKind, SnapshotCounts, Stall,
+    StopCause, StoreError, Task, Trip, Unfinished, VerifyError, WhyBlocked, WorkCounts,
 };
 pub use lsr_ltx::{DbChecksum, Timestamp, Txid};
 pub use lsr_sqlite::{ConnectionSetup, Refusal, SetupError, ffi};

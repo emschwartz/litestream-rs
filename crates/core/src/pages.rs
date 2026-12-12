@@ -53,13 +53,9 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use lsr_ltx::{Header, PageChecksum, PageNo, PageSize, Txid, TxidRange};
+use lsr_ltx::{Header, PageChecksum, PageNo, PageSize};
 
-use crate::failstop::QuietFiles;
-use crate::fault::role::Role;
-use crate::fault::{Fault, SnapshotCause};
-use crate::layout::FileKey;
-use crate::recover::read_header;
+use crate::fault::SnapshotCause;
 
 /// A database-file page whose bytes are not the ones the table holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,146 +380,35 @@ pub(crate) const fn snapshot_clears(cause: &SnapshotCause) -> bool {
 }
 
 /// The table a boot that continues starts from, built as the boot's one pass over the staged
-/// files (`crate::witness::scan`) reads them: every page of every staged level-0 file from
-/// `from` on, oldest first so the newest wins. The boot truncates it to the newest staged
+/// files (`crate::witness::scan`) reads them: every page of every staged level-0 file the pass
+/// verified, oldest first so the newest wins. The boot truncates it to the newest staged
 /// file's size.
-///
-/// `from` is the replica's newest transaction: boot vouched for its staged
-/// copy (compared with the replica's object) and for every pending file
-/// after it (witnessed on the same read, `crate::witness`). An older
-/// staged file nothing vouched for may have been put back or replaced, and
-/// seeding from it would report the database file damaged at a page it
-/// never wrote; its pages are left to be learnt again.
 #[derive(Debug)]
 pub(crate) struct Seeding {
-    seeded: Seeded,
-    from: Option<Txid>,
-    prev: Option<SeedRead>,
+    table: PageChecksumTable,
 }
 
 impl Seeding {
     /// Nothing read yet.
-    pub(crate) const fn from(from: Option<Txid>) -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
-            seeded: Seeded {
-                table: PageChecksumTable::new(),
-                quiet: QuietFiles::new(),
-                unplaced: None,
-            },
-            from,
-            prev: None,
+            table: PageChecksumTable::new(),
         }
     }
 
-    /// Takes in the next staged file, `key`, which verified whole on the read that gave its
-    /// `header` and `pages`.
-    pub(crate) fn add(&mut self, key: &FileKey, header: &Header, pages: &[(PageNo, PageChecksum)]) {
-        let table = &mut self.seeded.table;
-        table.fit(header.page_size());
-        let commit = header.fields().commit;
-        let changes = self.prev.map(|prev| prev.commit) != Some(commit)
-            || pages
-                .iter()
-                .any(|(pgno, digest)| table.get(*pgno) != Some(*digest));
+    /// Takes in the next staged file, which verified whole on the read that gave its `header`
+    /// and `pages`.
+    pub(crate) fn add(&mut self, header: &Header, pages: &[(PageNo, PageChecksum)]) {
+        self.table.fit(header.page_size());
         for (pgno, digest) in pages {
-            table.record(*pgno, *digest);
+            self.table.record(*pgno, *digest);
         }
-        let read = SeedRead {
-            commit,
-            wal_end: wal_end(header),
-        };
-        let pending = self.from.is_none_or(|from| key.range().min() > from);
-        // A file whose WAL span ends where the one before it ended holds no frame the
-        // replica's newest does not (a snapshot taken for a doubt on a quiet WAL), though
-        // it rewrites pages the table never saw.
-        let nothing_new =
-            read.wal_end.is_some() && self.prev.is_some_and(|prev| prev.wal_end == read.wal_end);
-        if pending && (!changes || nothing_new) {
-            self.seeded.quiet.insert(key.range());
-        } else if pending
-            && self.prev.is_none()
-            && self.from.is_some()
-            && let Some(end) = read.wal_end
-        {
-            self.seeded.unplaced = Some((key.range(), end));
-        }
-        self.prev = Some(read);
     }
 
     /// What the files taken in so far give.
-    pub(crate) fn finish(self) -> Seeded {
-        self.seeded
+    pub(crate) fn finish(self) -> PageChecksumTable {
+        self.table
     }
-}
-
-/// What a boot's seeding found: the table, and the pending staged files that change no page of
-/// the state the files before them left (`crate::failstop`: they hold no commit of the
-/// application's, only the engine's own writes).
-#[derive(Debug)]
-pub(crate) struct Seeded {
-    /// The page checksum table.
-    pub(crate) table: PageChecksumTable,
-    /// The pending files that change nothing, each by its range of ids.
-    pub(crate) quiet: QuietFiles,
-    /// The first pending file when no staged file stands before it (the replica's newest file
-    /// was pruned from staging, or staging was lost): its range of ids and where its WAL span
-    /// ends. Nothing local says what it follows, so [`Seeded::place`] asks the replica.
-    pub(crate) unplaced: Option<(TxidRange, WalEnd)>,
-}
-
-/// Where a file's WAL span ends: the salts and the byte offset.
-type WalEnd = ((u32, u32), u64);
-
-/// Where the WAL span in `header` ends, when it has one.
-fn wal_end(header: &Header) -> Option<WalEnd> {
-    let wal = header.fields().wal?;
-    Some((wal.salts(), wal.offset().checked_add(wal.size())?))
-}
-
-impl Seeded {
-    /// Marks the unplaced file quiet when its WAL span ends where the replica's newest file
-    /// `tip` ends: it reads no frame past what the replica holds, the same rule that marks a
-    /// file quiet after a staged one (a snapshot taken for a doubt on a quiet WAL, or after the
-    /// database was found equal to the replica). Without it a restart loses that knowledge
-    /// and dates the file from its stamp as a commit. A span that ends elsewhere, or a header
-    /// with none, or a newest file the replica does not hold, leaves the file counted: it may
-    /// hold a commit.
-    ///
-    /// # Errors
-    /// The replica's fault when the newest file's header cannot be read, other than that it is
-    /// missing.
-    pub(crate) async fn place<R: Role>(
-        &mut self,
-        remote: &R,
-        tip: Option<Txid>,
-    ) -> Result<(), Fault> {
-        let (Some((range, end)), Some(tip)) = (self.unplaced.take(), tip) else {
-            return Ok(());
-        };
-        let key = FileKey::staged(tip);
-        let header = match read_header(remote, &key, R::fault).await {
-            Ok(header) => header,
-            // The tip the engine believes the replica holds is not there (an upload whose
-            // answer was lost, a bucket rolled back): the boot lists the replica and decides
-            // from that, and the file stays counted, as with any span that ends elsewhere.
-            // Failing the boot instead would retry the same read for as long as the belief
-            // lasts.
-            Err(Fault::RemoteObjectMissing) => return Ok(()),
-            Err(fault) => return Err(fault),
-        };
-        if header.as_ref().and_then(wal_end) == Some(end) {
-            self.quiet.insert(range);
-        }
-        Ok(())
-    }
-}
-
-/// One seeded file: its database size and where its frames end.
-#[derive(Clone, Copy, Debug)]
-struct SeedRead {
-    commit: u32,
-    /// Where in the WAL the file's frames end.
-    wal_end: Option<WalEnd>,
 }
 
 #[cfg(test)]

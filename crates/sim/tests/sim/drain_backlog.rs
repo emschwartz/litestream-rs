@@ -122,7 +122,6 @@ fn the_backlog_sent_before_a_drain_is_asked_again_is_judged_in_time() {
         let opts = Opts {
             clock_law: ClockLaw::EachRead,
             remote_s3: true,
-            no_create_only: true,
             remote_parts: Parts::new(64, 2),
             slice_bytes: NonZeroU64::new(1024),
             ..Opts::default()

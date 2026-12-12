@@ -532,11 +532,7 @@ fn a_boot_seed_from_the_staged_files_is_the_table_the_steps_built() {
     let (mut rig, position) = recorded();
     commit(&rig.wal, &[1, 3], 3);
     let next = position_of(rig.step_at(Step::Incremental(position)).unwrap());
-    let mut seeded = block_on(boot_pass(&rig.store))
-        .unwrap()
-        .seeding
-        .finish()
-        .table;
+    let mut seeded = block_on(boot_pass(&rig.store)).unwrap().seeding.finish();
     seeded.truncate(next.commit());
     assert_eq!(seeded, rig.pages);
 }
@@ -573,7 +569,7 @@ fn a_staged_file_that_does_not_verify_ends_the_pass_and_seeds_nothing() {
     let found = block_on(boot_pass(&rig.store)).unwrap();
     assert_eq!(found.bad, Some((first, crate::witness::Bad::Unreadable)));
     assert!(found.tokens.is_empty());
-    assert!(found.seeding.finish().table.is_empty());
+    assert!(found.seeding.finish().is_empty());
 }
 
 // A wal-index reset ahead of the WAL header (#26).
@@ -803,67 +799,6 @@ fn a_bridge_with_nothing_new_is_one_page_under_two_ids() {
     assert_eq!(header.commit(), 2);
     assert_eq!(header.fields().wal.unwrap().size(), 0);
     assert_eq!(fills(pages).len(), 1);
-}
-
-/// A bridge or cap with nothing new, staged while the page checksum table holds no page (as a
-/// boot over a lost newest staged file leaves it), changes nothing: its one page is the page
-/// the position ended on, byte for byte. Counted as a change, the fail-stop clock would date it
-/// as a commit the replica lacks and trip over a replica that holds every commit.
-#[test]
-fn a_bridge_or_cap_with_nothing_new_changes_nothing_over_a_cold_page_table() {
-    let staged = |step: fn(Position) -> Step| {
-        let mut rig = Rig::new();
-        commit(&rig.wal, &[1, 2], 2);
-        let position = position_of(rig.snapshot(1000));
-        rig.pages.clear();
-        rig.step(step(position), &capped(1), 2000).unwrap()
-    };
-    for (name, synced) in [("bridge", staged(Step::Bridge)), ("cap", staged(Step::Cap))] {
-        assert!(
-            matches!(
-                synced,
-                Synced::Wrote {
-                    txs: 0,
-                    changes: false,
-                    ..
-                }
-            ),
-            "{name}: {synced:?}"
-        );
-    }
-}
-
-/// A frame that rewrites the page its position ended on byte for byte (as the engine's own
-/// frame after a checkpoint rewrites page 1) changes nothing, over a page checksum table a boot
-/// or a snapshot left cold, in an incremental step and in a bridge. A frame with other bytes,
-/// or of another page the table does not hold, may change the database.
-#[test]
-fn a_frame_rewriting_the_page_its_position_ended_on_changes_nothing_over_a_cold_page_table() {
-    let staged = |bridge: bool, page: u32, fill: u8| {
-        let mut rig = Rig::new();
-        commit(&rig.wal, &[1, 2], 2);
-        let position = position_of(rig.snapshot(1000));
-        rig.pages.clear();
-        rig.wal
-            .append_tx(&[(pg(page), vec![fill; PS.bytes()])], nz(2));
-        let step = if bridge {
-            Step::Bridge(position)
-        } else {
-            Step::Incremental(position)
-        };
-        match rig.step(step, &capped(1), 2000).unwrap() {
-            Synced::Wrote { txs, changes, .. } => {
-                assert_eq!(txs, 1);
-                changes
-            }
-            other @ (Synced::Idle(_) | Synced::IndexReset) => panic!("{other:?}"),
-        }
-    };
-    for bridge in [false, true] {
-        assert!(!staged(bridge, 2, 2), "bridge {bridge}: the same bytes");
-        assert!(staged(bridge, 2, 9), "bridge {bridge}: other bytes");
-        assert!(staged(bridge, 1, 1), "bridge {bridge}: another page");
-    }
 }
 
 #[test]

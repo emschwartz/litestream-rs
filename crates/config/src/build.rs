@@ -17,7 +17,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use lsr_core::{OtherWriter, Response, Responses};
-use lsr_replica::{IfReplicationStops, MaxUnreplicatedAge};
+use lsr_replica::IfReplicationStops;
 
 use crate::config::{
     DbConfig, DbSource, DirSource, GoConfig, LogFormat, LogLevel, Logging, ReplicaConfig,
@@ -537,7 +537,6 @@ fn rust_settings(fields: Option<&Fields>, walk: &mut Walk) -> RustSettings {
         app_autocheckpoint: app_autocheckpoint(fields, walk),
         responses,
         if_replication_stops: if_replication_stops(fields, walk),
-        max_unreplicated_age: max_unreplicated_age(fields, walk),
         snapshot_read_limit: snapshot_read_limit(fields, walk),
     }
 }
@@ -565,24 +564,8 @@ fn if_replication_stops(fields: Option<&Fields>, walk: &mut Walk) -> IfReplicati
     let table = [
         ("report", IfReplicationStops::Report),
         ("hold-start", IfReplicationStops::HoldStart),
-        ("stop-app", IfReplicationStops::StopApp),
     ];
     choice(fields, "if-replication-stops", &table, walk).unwrap_or(IfReplicationStops::HoldStart)
-}
-
-/// `max-unreplicated-age` (decision D22): 10 minutes when absent; below 5 minutes is refused,
-/// so one retry at the backoff cap always fits inside it.
-fn max_unreplicated_age(fields: Option<&Fields>, walk: &mut Walk) -> MaxUnreplicatedAge {
-    let name = "max-unreplicated-age";
-    let Some((fields, value)) = fields.and_then(|f| Some((f, f.duration(name, walk)?))) else {
-        return MaxUnreplicatedAge::DEFAULT;
-    };
-    if let Some(bound) = value.to_std().and_then(MaxUnreplicatedAge::new) {
-        return bound;
-    }
-    let allowed = "a duration of at least 5m".to_owned();
-    unsupported(fields, name, value.to_string(), allowed, walk);
-    MaxUnreplicatedAge::DEFAULT
 }
 
 /// `app-autocheckpoint`: frames, or `0` and `off` for none; SQLite's 1000 when absent.

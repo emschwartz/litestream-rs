@@ -22,7 +22,6 @@ use lsr_wal::{CommittedEnd, Salts};
 
 use super::ActorConfig;
 use super::clock::EngineClock;
-use super::lag::OwnFrame;
 use super::local::{LocalAt, LocalTry};
 use super::once::FinalSnapshot;
 use super::once_retention::FinalRetention;
@@ -31,7 +30,6 @@ use crate::app::AppCheckpointObserver;
 use crate::checkpoint::CheckpointState;
 use crate::counts::WorkCounts;
 use crate::created_at::Known;
-use crate::failstop::{Lag, QuietFiles, WalMark};
 use crate::fault::{Next, SnapshotCause, SnapshotCounts, StopCause};
 use crate::identity::Check;
 use crate::layout::FileKey;
@@ -194,9 +192,10 @@ pub(super) struct Kept {
     /// The replica's newest transaction when a boot refused to build on files
     /// nothing vouched for: what the stop reports.
     pub(super) refused_through: Option<Txid>,
-    /// The fail-stop clock (`crate::failstop`): reports, kept across boots so a rebuild does not
-    /// restart it.
-    pub(super) lag: Lag,
+    /// The stamp of the oldest staged file the replica lacked at the last booted tick: the
+    /// unreplicated-since gauge. Kept across rebuilds, so a rebuilt engine that has not booted
+    /// yet does not report the lag as gone.
+    pub(super) unreplicated_since: Option<Timestamp>,
     /// Whether any engine of this process has booted, so listed the replica once. A rebuild
     /// keeps it: fail-stop's refusal at boot is about this process, not this engine.
     pub(super) listed: bool,
@@ -210,17 +209,6 @@ pub(super) struct Kept {
     /// The run above has outlasted the bound and the last failure was not a refusal, as of
     /// the last tick: the boot is judged without having decided.
     pub(super) boot_overdue: bool,
-    /// Pending staged files that hold no commit of the application's: a file that changes no
-    /// page, or a snapshot for a doubt alone staged while nothing was off the replica. They are
-    /// not lag (`actor::lag`). At most one per pending file, so bounded by the witness tokens.
-    pub(super) quiet: QuietFiles,
-    /// Where the WAL ended when a snapshot owed for a doubt alone was first observed, with
-    /// every staged file on the replica: frames up to it are not lag (`actor::lag`).
-    pub(super) doubt_baseline: Option<WalMark>,
-    /// Where the synced position and the WAL ended just after a PASSIVE checkpoint of the
-    /// engine's own that restarted nothing: the frames between are the engine's bump frame, no
-    /// commit of the application's, so they are not lag (`actor::lag`).
-    pub(super) own_frame: Option<OwnFrame>,
     /// Recoveries that found a commit abandoned after the read lock was taken: a report,
     /// kept across rebuilds, since the snapshot that follows names only the generation change.
     pub(super) read_lock_violations: u64,
@@ -256,14 +244,11 @@ impl Kept {
             final_retention: FinalRetention::NotAsked,
             takeovers: Takeovers::default(),
             refused_through: None,
-            lag: Lag::default(),
+            unreplicated_since: None,
             listed: false,
             refused_at_boot: None,
             boot_failing_since: None,
             boot_overdue: false,
-            quiet: QuietFiles::new(),
-            doubt_baseline: None,
-            own_frame: None,
             read_lock_violations: 0,
             scratch_sweep_denied: false,
             staging_short: None,
@@ -294,14 +279,11 @@ impl Kept {
             final_retention,
             takeovers,
             refused_through,
-            lag,
+            unreplicated_since,
             listed,
             refused_at_boot,
             boot_failing_since,
             boot_overdue,
-            quiet: _,
-            doubt_baseline: _,
-            own_frame,
             read_lock_violations,
             scratch_sweep_denied,
             staging_short,
@@ -327,17 +309,11 @@ impl Kept {
             final_retention: final_retention.clone(),
             takeovers: takeovers.rebuilt(),
             refused_through: *refused_through,
-            lag: *lag,
+            unreplicated_since: *unreplicated_since,
             listed: *listed,
             refused_at_boot: *refused_at_boot,
             boot_failing_since: *boot_failing_since,
             boot_overdue: *boot_overdue,
-            // Beliefs about staged files: the rebuilt engine's boot judges them again.
-            quiet: QuietFiles::new(),
-            doubt_baseline: None,
-            // A fact about the WAL, not a belief about staged files: it holds while the
-            // rebuilt engine's synced position is where it was noted (`actor::lag`).
-            own_frame: *own_frame,
             read_lock_violations: *read_lock_violations,
             scratch_sweep_denied: *scratch_sweep_denied,
             staging_short: *staging_short,
