@@ -47,7 +47,6 @@ use lsr_ltx::{PageSize, Timestamp, Txid};
 use lsr_wal::{PageMapError, ReadPageError, WalError, WalOffset};
 
 use crate::compact::CompactError;
-use crate::created_at::ResolveError;
 use crate::maintain::MaintainError;
 use crate::source::SourceError;
 use crate::store::{CorruptCause, Denied, ListingStalled, RootRefusal, StoreError};
@@ -200,8 +199,6 @@ pub enum BugSite {
     /// A short maintenance pass planned a compaction whose output would not start at the
     /// transaction after the newest file of its level: the level would gain a hole.
     CompactionLeavesAHole,
-    /// A file's created-at time was asked for twice in one resolve.
-    CreatedAtRepeated,
     /// A WAL page was read back into a buffer of the wrong size.
     WalPageRead,
     /// The page map was fed out of the order one scan produces.
@@ -1019,15 +1016,6 @@ impl Fault {
             | Self::CreateOnlyUnsupported
             | Self::ShutdownDeadline
             | Self::Bug(_) => false,
-        }
-    }
-
-    /// An error resolving a file's created-at time.
-    #[must_use]
-    pub(crate) fn from_created_at(err: &ResolveError) -> Self {
-        match err {
-            ResolveError::Store(err) => Self::from_remote(err),
-            ResolveError::Repeated { .. } => Self::Bug(BugSite::CreatedAtRepeated),
         }
     }
 

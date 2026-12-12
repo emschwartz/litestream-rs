@@ -318,12 +318,10 @@ impl Runner {
             reported.extend(DegradedCause::of(*cause));
         }
         // A task standing degraded on the WAL or the database says nothing of a request the
-        // store refused in this tick: a read-ahead HEAD (maintenance's created-at reads) the
-        // engine drops by design is not a failure the engine owed a report of.
+        // store refused in this tick.
         //
         // A degradation that stood unchanged since before the tick (the same cause, the same
-        // count of failures) is no failure of this tick's requests: a later tick that only reads
-        // ahead must still be allowed to drop its refused HEAD while an earlier, unrelated
+        // count of failures) is no failure of this tick's requests: an earlier, unrelated
         // refusal keeps a task degraded.
         let failed = fresh_causes(&self.degraded_before, |task| self.actor.degraded(task))
             .into_iter()
@@ -342,10 +340,6 @@ impl Runner {
                     ..
                 }) if !says_nothing_of_requests(*cause)
             );
-        if owed.may_drop && !failed {
-            self.report.reach.bump("http_fault.denial_read_ahead");
-            return Ok(());
-        }
         // A part's request is sent while the upload goes on: its refusal reaches the engine when
         // the upload is next polled, which this tick has not done when it ended with the upload
         // still sending or in another task's step. The refusal stays owed.
@@ -579,18 +573,6 @@ impl Runner {
         if deletes_refused {
             kinds.push(Denied::Permission);
         }
-        // A HEAD may be a created-at time read ahead, whose failure is dropped by design (see
-        // `lsr_core::created_at`): it may go unreported, never misreported.
-        let may_drop = !deletes_refused
-            && denials.iter().all(|fault| {
-                matches!(
-                    fault,
-                    Fault::Status {
-                        on: Shape::Head,
-                        ..
-                    }
-                )
-            });
         // Another fault met in the same tick may be the one the engine reports: it reports the
         // first failure a step meets, and which request fails first is not the judge's to pin.
         let masked =
@@ -624,7 +606,6 @@ impl Runner {
             refused_parts,
             sweep: swept,
             kinds,
-            may_drop,
             masked,
         })
     }
@@ -1038,7 +1019,6 @@ struct Owed {
     /// Permission refusals of the boot's sweep of open uploads.
     sweep: usize,
     kinds: Vec<Denied>,
-    may_drop: bool,
     masked: bool,
     /// Every refusal was of a part request, whose answer the engine meets at its next poll.
     parts_only: bool,
@@ -1146,7 +1126,6 @@ mod tests {
         );
         let snapshot_put = ran(Event::Maintained {
             event: lsr_core::MaintainedEvent::Snapshot(info(9, 1, 3)),
-            created_at_read: 0,
         });
         assert!(matches!(
             carried_end(&snapshot_put, &job_part, false, false, &none),
@@ -1154,7 +1133,6 @@ mod tests {
         ));
         let other_snapshot = ran(Event::Maintained {
             event: lsr_core::MaintainedEvent::Snapshot(info(9, 1, 9)),
-            created_at_read: 0,
         });
         assert_eq!(
             carried_end(&other_snapshot, &job_part, false, false, &none),

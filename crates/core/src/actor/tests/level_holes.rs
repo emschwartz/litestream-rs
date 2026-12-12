@@ -357,7 +357,7 @@ fn act_on_short(rig: &mut Rig, actor: &mut Actor, due: Due, now: i64) -> Tick {
         clock: &FakeClock::new(ts(now)),
         notice: &mut |_| {},
     };
-    block_on(actor.act_on(&mut env, due, Some(None), 0, ts(now)))
+    block_on(actor.act_on(&mut env, due, Some(None), ts(now)))
 }
 
 /// The check before the write: a short pass's compaction that would not start right after

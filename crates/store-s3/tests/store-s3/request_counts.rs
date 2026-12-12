@@ -1,8 +1,8 @@
 //! Request counts over a writer-shaped replica of 10^4 files.
 //!
 //! The fixture is committed through the store into FakeS3, which lists
-//! LastModified only, so every exact created-at time an operation needs is a HEAD and the
-//! wire shows it. Layout: 9000 transactions, one per second; level 1 holds one
+//! LastModified only (set to each file's created-at time), so every exact created-at time a
+//! restore needs is a HEAD and the wire shows it; maintenance reads the listed times. Layout: 9000 transactions, one per second; level 1 holds one
 //! file per transaction, level 2 files of 15, level 3 files of 100, level 0 the
 //! newest 300, and eight snapshots (every 1000 transactions, recorded as created 5 s after
 //! their last). Nothing here asserts a wall-clock time. The table that
@@ -30,13 +30,13 @@ pub(crate) mod cases {
     use lsr_core::{
         ContiguousChain, Depth, Did, Due, FakeClock, FileKey, Inventory, Job, L0Retention, Level,
         MaintainState, Maintenance, MemSink, MemStore, NewestStagedFile, ObjectStore, PlanOutcome,
-        ResolvedCreatedAt, RestoreError, RestoreTarget, Restored, Upload, UploadState, Witnesses,
-        due, plan_reference, resolve, restore, upload_next, verify,
+        RestoreError, RestoreTarget, Restored, Upload, UploadState, Witnesses, due, plan_reference,
+        restore, upload_next, verify,
     };
     use lsr_ltx::{Encoder, Header, HeaderFields, PageNo, PageSize, Timestamp, Txid, TxidRange};
     use lsr_store_s3::{
         FakeS3, FaultTransport, HttpRequest, HttpResponse, S3Store, Shape, Transport,
-        TransportError,
+        TransportError, object_key,
     };
 
     pub(crate) const EPOCH_MS: i64 = 1_700_000_000_000;
@@ -146,6 +146,11 @@ pub(crate) mod cases {
                     up.write(&ltx_bytes(min, max, at)).await.unwrap();
                     up.commit().await.unwrap();
                 });
+                // A bucket lists the time of the upload, which for a writer's file is
+                // about its created-at time: retention ages by it.
+                rig.wire
+                    .inner()
+                    .set_last_modified(&object_key(config().prefix(), &key), at);
             }
             rig
         }
@@ -474,39 +479,23 @@ pub(crate) mod cases {
         ]
     }
 
-    /// What a tick's HEAD bound is made of: non-empty levels, S, and the level-0 deletes.
-    fn tick_bound(deleted_level_zero: usize) -> usize {
-        let planned = layout();
-        let levels: BTreeSet<u8> = planned.iter().map(|f| f.0).collect();
-        let s = planned.iter().filter(|f| f.1 == 1).count();
-        levels.len() + s + deleted_level_zero + 1
-    }
-
     fn tick_row(rig: &Rig, what: &str, config: &Maintenance) -> (Row, Due) {
         let store = rig.store();
         let now = Timestamp::from_unix_millis(now_ms());
-        let (resolved, counts) = rig.counted(|| {
+        let (due, counts) = rig.counted(|| {
             block_on(async {
                 let inventory = Inventory::load(&store).await.unwrap();
                 let state = MaintainState::default();
-                let mut step = |resolved: &ResolvedCreatedAt| {
-                    due(&inventory, now, config, Some(txid(TXNS)), &state, resolved)
-                };
-                resolve(&store, &mut step).await.unwrap()
+                due(&inventory, now, config, Some(txid(TXNS)), &state)
             })
         });
-        assert_eq!(
-            counts.head,
-            usize::try_from(resolved.created_at_read).unwrap(),
-            "{what}"
-        );
         let row = Row {
             what: what.to_owned(),
             counts,
             per_file_heads: FILES,
-            note: format!("{} created-at times read", resolved.created_at_read),
+            note: "listed times, no created-at time read".to_owned(),
         };
-        (row, resolved.value)
+        (row, due)
     }
 
     pub(crate) fn retention_config(l0: L0Retention) -> Maintenance {
@@ -536,11 +525,7 @@ pub(crate) mod cases {
             matches!(nothing, Due::Wait { held: None, .. }),
             "{nothing:?}"
         );
-        assert!(
-            idle.counts.head <= tick_bound(0),
-            "{} HEADs",
-            idle.counts.head
-        );
+        assert_eq!(idle.counts.head, 0, "HEADs");
         let after_five = L0Retention::After(Duration::from_secs(300));
         let (job, planned) = tick_row(
             rig,
@@ -548,12 +533,7 @@ pub(crate) mod cases {
             &retention_config(after_five),
         );
         let gone = deletes(&planned);
-        let level_zero = gone.iter().filter(|k| k.level() == Level::ZERO).count();
-        assert!(
-            job.counts.head <= tick_bound(level_zero),
-            "{} HEADs",
-            job.counts.head
-        );
+        assert_eq!(job.counts.head, 0, "HEADs");
         let after_one = L0Retention::After(Duration::from_secs(1));
         let (job_l0, planned) = tick_row(
             rig,
@@ -565,11 +545,7 @@ pub(crate) mod cases {
             .filter(|k| k.level() == Level::ZERO)
             .count();
         assert!(level_zero > 0, "the aggressive schedule deletes level 0");
-        assert!(
-            job_l0.counts.head <= tick_bound(level_zero),
-            "{} HEADs",
-            job_l0.counts.head
-        );
+        assert_eq!(job_l0.counts.head, 0, "HEADs");
         let note = |row: Row, n: usize| Row {
             note: format!("{}; {n} level-0 deletes", row.note),
             ..row
@@ -682,7 +658,7 @@ pub(crate) mod cases {
     }
 
     #[test]
-    fn maintenance_tick_heads_are_bounded() {
+    fn maintenance_tick_sends_no_head() {
         let rig = Rig::build();
         tick_rows(&rig).iter().for_each(Row::print);
     }

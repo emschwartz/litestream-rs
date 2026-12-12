@@ -23,7 +23,6 @@
 use lsr_ltx::Timestamp;
 
 use super::{Actor, Env, MaintainedEvent, Tick};
-use crate::created_at::{ResolvedCreatedAt, resolve_knowing};
 use crate::fault::Fault;
 use crate::fault::role::Role;
 use crate::inventory::Inventory;
@@ -134,20 +133,13 @@ impl Actor {
             .maintain
             .state
             .set_kept_restore_point(self.kept.kept_restore_point());
-        let decided = {
-            let (cfg, state) = (&self.kept.cfg.maintenance, &self.engine.maintain.state);
-            let mut step = |resolved: &ResolvedCreatedAt| {
-                once_retention(&inventory, now, cfg, published, state, resolved)
-            };
-            resolve_knowing(env.remote, &mut self.engine.known, &mut step).await
-        };
-        let decided = match decided {
-            Ok(decided) => decided.value,
-            Err(err) => {
-                let fault = Fault::from_created_at(&err);
-                return Some(self.retention_ended(FinalRetention::Failed { deleted, fault }));
-            }
-        };
+        let decided = once_retention(
+            &inventory,
+            now,
+            &self.kept.cfg.maintenance,
+            published,
+            &self.engine.maintain.state,
+        );
         Some(match decided {
             None => self.retention_ended(FinalRetention::Off),
             Some(OnceRetention::Done) => self.retention_ended(FinalRetention::Done { deleted }),
@@ -187,7 +179,7 @@ impl Actor {
                     deleted: deleted.saturating_add(count64),
                     repeated,
                 };
-                self.ran_maintained(MaintainedEvent::Deleted(count), 0, now)
+                self.ran_maintained(MaintainedEvent::Deleted(count), now)
             }
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
@@ -203,6 +195,6 @@ impl Actor {
     }
 
     fn retention_waiting(&mut self, held: Option<RetentionHold>, now: Timestamp) -> Tick {
-        self.ran_maintained(MaintainedEvent::Waiting { held }, 0, now)
+        self.ran_maintained(MaintainedEvent::Waiting { held }, now)
     }
 }

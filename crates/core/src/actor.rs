@@ -131,7 +131,6 @@ use crate::checkpoint::{
 };
 use crate::compact::CompactError;
 use crate::counts::{Counted, WorkCounts};
-use crate::created_at::{ResolvedCreatedAt, resolve_knowing};
 use crate::env::Clock;
 use crate::fault::role::{Replica, Role, Staging};
 use crate::fault::{
@@ -304,9 +303,6 @@ pub enum Event {
     Maintained {
         /// What it did.
         event: MaintainedEvent,
-        /// How many created-at times the decision read from the replica (zero when the
-        /// listing carried them, or when the step did not consult the planner).
-        created_at_read: u64,
     },
     /// Nothing was ready.
     Idle,
@@ -1306,14 +1302,8 @@ impl Actor {
         }
     }
 
-    fn ran_maintained(&self, event: MaintainedEvent, created_at_read: u64, now: Timestamp) -> Tick {
-        self.ran(
-            Event::Maintained {
-                event,
-                created_at_read,
-            },
-            now,
-        )
+    fn ran_maintained(&self, event: MaintainedEvent, now: Timestamp) -> Tick {
+        self.ran(Event::Maintained { event }, now)
     }
 
     /// Asks the driver for `record` before `task` deletes staged files. Asked
