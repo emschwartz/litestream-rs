@@ -21,8 +21,6 @@ use crate::store::{Flight, Listing, PageLimit, ReadLen, Rest, StoreError, StoreO
 
 mod after_delete;
 mod ahead;
-mod apart;
-mod audit;
 mod older_copy;
 mod steady;
 
@@ -758,7 +756,6 @@ fn cfg() -> ActorConfig {
         retry_interval: Duration::from_secs(1),
         shutdown_grace: Duration::from_secs(10),
         responses: Responses::STRICT,
-        max_unreplicated_age: crate::failstop::MaxUnreplicatedAge::DEFAULT,
     }
 }
 
@@ -2206,7 +2203,6 @@ fn job_match_is_exhaustive() {
     actor_sources(&src.join("actor"), &mut files);
     for known in [
         "actor.rs",
-        "apart.rs",
         "boot.rs",
         "checkpoint.rs",
         "clock.rs",
@@ -3007,6 +3003,7 @@ mod sliced_compaction;
 mod sliced_snapshot;
 mod staging_space;
 mod stamp;
+mod sync_forced;
 mod tasks;
 mod vouch;
 mod wal_barrier;

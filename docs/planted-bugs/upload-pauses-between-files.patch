@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 62a646d2a..c1d3a2c56 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2400,6 +2400,12 @@ impl Actor {
+diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
+index af8238667..d72e2bc77 100644
+--- a/crates/core/src/actor/upload.rs
++++ b/crates/core/src/actor/upload.rs
+@@ -144,6 +144,12 @@ impl Actor {
          if self.engine.in_flight.sent().is_some() || self.engine.sliced.is_some() {
              self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
          }

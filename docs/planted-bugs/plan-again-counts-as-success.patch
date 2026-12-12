@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..6f587c5f1 100644
+index 313b8ef4f..0c336f61e 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -314,10 +314,7 @@ impl Actor {
+@@ -272,10 +272,7 @@ impl Actor {
                  }
                  MaintainedEvent::Deleted(count)
              }
@@ -13,8 +13,8 @@ index 2bf0f6a71..6f587c5f1 100644
 +            Outcome::Replan { .. } => MaintainedEvent::Replan,
              Outcome::Failed(err) => {
                  let fault = Fault::from_maintain(&err);
-                 self.owe_read_back(fault);
-@@ -473,6 +470,7 @@ impl Actor {
+                 // Running a merge over a damaged input again reads every input again; Go does
+@@ -430,6 +427,7 @@ impl Actor {
              // The listing changed under the job; the next listing is what to plan from.
              Outcome::Replan { .. } | Outcome::Deleted { .. } => {
                  self.engine.maintain.remembered.owe_full();

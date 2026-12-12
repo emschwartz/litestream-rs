@@ -888,7 +888,7 @@ fn a_late_delete_of_a_snapshot_written_again_loses_it_and_restores_refuse() {
         },
         Op::Hold {
             hold: Hold::Wal(WalOp::RegrowWithoutCommitMarks(14_424_460_643_001_811_185)),
-            ticks: 54,
+            ticks: 60,
         },
         Op::LandLate(2),
     ];

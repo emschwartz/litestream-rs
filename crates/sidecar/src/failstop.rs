@@ -9,12 +9,11 @@
 //! (`lsr_replica::Health::writes`): every writer, in any process, gets SQLite's "database is
 //! locked", and the log says `writes blocked` and later `writes allowed`
 //! (`docs/decisions/D192.md`). A trip also makes `/healthz` 503, and the daemon stays up (an
-//! exit would invite a restart that fixes nothing). So a plain sidecar may use `stop-app`.
+//! exit would invite a restart that fixes nothing).
 //!
 //! **`-exec`** ([`crate::supervise`]): the child starts once every database's gate is open; a
-//! held gate keeps it from starting, and the daemon stays up answering 503. Under `stop-app` a
-//! gate held while the child runs stops it: SIGTERM, the shutdown grace, SIGKILL, one last
-//! drain, then the CLI's own exit code (decision D19).
+//! held gate keeps it from starting, and the daemon stays up answering 503. Once the child runs,
+//! a trip only reports (`docs/decisions/D603.md`).
 
 use lsr_config::LogLevel;
 use lsr_replica::{Gate, Trip, WhyBlocked};
@@ -26,7 +25,6 @@ use crate::health::stop_name;
 pub(crate) const fn trip_name(trip: Trip) -> &'static str {
     match trip {
         Trip::Stopped(cause) => stop_name(cause),
-        Trip::UnreplicatedTooLong { .. } => "unreplicated_too_long",
         Trip::RefusedAtStart(_) => "refused_at_start",
     }
 }
@@ -72,6 +70,3 @@ pub(crate) const WRITES_ALLOWED: &str = "writes allowed";
 
 /// The log line when a held gate keeps the `-exec` child from starting.
 pub(crate) const START_REFUSED: &str = "start refused";
-
-/// The log line when a held gate stops the running `-exec` child.
-pub(crate) const APP_STOPPED: &str = "app stopped";

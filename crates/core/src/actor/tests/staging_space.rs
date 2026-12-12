@@ -4,7 +4,6 @@
 //! staging disk has less free space than the copy can take, and stages the copy.
 
 use super::*;
-use crate::actor::apart::Apart;
 
 /// What a copy of the rig's three pages can take.
 fn copy() -> u64 {
@@ -136,12 +135,4 @@ fn a_later_copy_that_fits_ends_the_report() {
     rig.commit(2);
     until_staged(&mut rig, &mut actor, T0 + 1);
     assert_eq!(actor.degraded(Task::Sync), None);
-}
-/// A course's view of the staging store answers for the store under it, whatever it says.
-#[test]
-fn a_local_course_view_forwards_the_free_space() {
-    let store = MemStore::new();
-    assert_eq!(Apart::over(&store, None).free_bytes(), None);
-    store.set_free_bytes(Some(7));
-    assert_eq!(Apart::over(&store, None).free_bytes(), Some(7));
 }

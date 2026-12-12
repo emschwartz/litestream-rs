@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 62a646d2a..13737544c 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2397,9 +2397,6 @@ impl Actor {
+diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
+index af8238667..220aa8b18 100644
+--- a/crates/core/src/actor/upload.rs
++++ b/crates/core/src/actor/upload.rs
+@@ -141,9 +141,6 @@ impl Actor {
          // the file it began goes first next tick: without the count, a backlog of such files
          // keeps the WAL step from its turn until the last of them is up. A file put whole beside
          // a job part-way is followed by the job's slices, so it counts with them.

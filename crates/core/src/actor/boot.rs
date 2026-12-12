@@ -297,7 +297,7 @@ pub(super) struct BootStaged {
     pub(super) tokens: Vec<Witnessed>,
     /// The files the pass read, for recovery.
     pub(super) scanned: Scanned,
-    /// The page checksum table and the quiet files, from the same reads.
+    /// The page checksum table, from the same reads.
     pub(super) seeding: Seeding,
 }
 
@@ -419,27 +419,19 @@ pub(super) struct Judged {
     pub(super) booted: Booted,
 }
 
-/// The page table and the quiet files a boot starts with, from the reads its pass made
-/// (`seeding`). Only a boot that continues keeps the table, truncated to the newest staged
-/// file's size: a snapshot records every page it reads. The quiet files are kept for every
-/// course: a pending file that holds no commit stays no commit when this boot takes a snapshot
-/// of its own, and dated by its stamp it would trip the age bound after a long pause.
-pub(super) async fn boot_seed<R: Role>(
-    remote: &R,
-    course: &Course,
-    confirmed: Option<Txid>,
-    seeding: Seeding,
-) -> Result<(PageChecksumTable, crate::failstop::QuietFiles), Fault> {
-    let mut seeded = seeding.finish();
-    seeded.place(remote, confirmed).await?;
-    let table = match course {
+/// The page table a boot starts with, from the reads its pass made (`seeding`). Only a boot
+/// that continues keeps the table, truncated to the newest staged file's size: a snapshot
+/// records every page it reads.
+pub(super) fn boot_seed(course: &Course, seeding: Seeding) -> PageChecksumTable {
+    let mut table = seeding.finish();
+    match course {
         Course::At {
             position,
             snapshot: None,
             ..
         } => {
-            seeded.table.truncate(position.commit());
-            seeded.table
+            table.truncate(position.commit());
+            table
         }
         Course::At {
             snapshot: Some(_), ..
@@ -447,8 +439,7 @@ pub(super) async fn boot_seed<R: Role>(
         | Course::Snapshot { .. }
         | Course::Local(_)
         | Course::Unbooted => PageChecksumTable::new(),
-    };
-    Ok((table, seeded.quiet))
+    }
 }
 
 /// The pass over the staged files and recovery. Both judge the WAL on one wal-index read and
@@ -913,14 +904,15 @@ impl Actor {
         self.end_sliced().await;
         let mut in_flight = std::mem::take(&mut self.engine.in_flight);
         let unsent = in_flight.stop().await;
-        let mut listed = match self.boot_listed(env, takeover, &unsent).await {
+        let denied = &mut self.kept.scratch_sweep_denied;
+        let mut listed = match boot_listing(env.staging, env.remote, denied, takeover).await {
             Ok(listed) => listed,
             Err(step) => {
                 let tick = self.boot_step(step, took(), now);
                 return self.or_local(env, tick, now).await;
             }
         };
-        // After the listing: it may have ended a local course, whose attempts wait elsewhere.
+        // A local course's attempts wait on the upload task, not the sync task.
         let task = self.boot_task();
         let empty = std::mem::take(&mut listed.empty);
         let (gate, bridge) = (listed.gate, listed.bridge);
@@ -978,12 +970,7 @@ impl Actor {
             Cap::Settled
         };
         let course = boot_course(from, cause, self.kept.asked(), staged, cap);
-        let (pages, quiet) = match boot_seed(env.remote, &course, upload.confirmed(), seeding).await
-        {
-            Ok(seeded) => seeded,
-            Err(fault) => return self.boot_failed(fault, took(), now),
-        };
-        self.quiet_at_boot(quiet);
+        let pages = boot_seed(&course, seeding);
         let doubt = gate.doubt(upload.confirmed());
         // Every step succeeded: the engine is assigned whole.
         self.engine = Engine {

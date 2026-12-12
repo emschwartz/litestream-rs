@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 623ec828c..62957de8b 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1767,9 +1767,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
+index e0078f0d7..876a1d038 100644
+--- a/crates/core/src/actor/sync.rs
++++ b/crates/core/src/actor/sync.rs
+@@ -214,9 +214,7 @@ impl Actor {
                  return Ok(verdict);
              }
          };

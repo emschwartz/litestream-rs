@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index d7c53aa13..5af3fb090 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2683,12 +2683,8 @@ impl Actor {
+diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
+index af8238667..b36a1b5f5 100644
+--- a/crates/core/src/actor/upload.rs
++++ b/crates/core/src/actor/upload.rs
+@@ -226,12 +226,8 @@ impl Actor {
          // An id one of this engine's own drops vouched for holds its own
          // earlier upload on the replica (one whose answer was lost), not
          // another writer's: that object stands, and the staged file that

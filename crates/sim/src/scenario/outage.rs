@@ -6,10 +6,10 @@
 //! with the WAL damaged since the course staged from it; and one for a course that runs its own
 //! TRUNCATE.
 
-use lsr_core::{CheckpointMode, Denied, Event, SnapshotCause, StopCause, StoreError, StoreOp};
+use lsr_core::{CheckpointMode, Denied, Event, StopCause, StoreError, StoreOp};
 
 use super::{EventMatch, Expect, FIRST, SETTLE, Scenario, build, commit, ticks};
-use crate::generate::{Hold, MetaOp, Op, RemoteOp, Target, WalOp};
+use crate::generate::{Op, RemoteOp, Target, WalOp};
 use crate::run::{RunReport, Seen};
 use crate::store::FaultShape;
 
@@ -22,25 +22,6 @@ const ROUNDS: u32 = 40;
 pub const OUTAGE_WAL_FRAMES: u32 = 32;
 
 const LOCAL_COURSE: &str = "boot.local_course";
-const STAGED_APART: &str = "staged.apart";
-const MOVED_UP: &str = "staged.moved_up";
-const APART_GIVEN_UP: &str = "staged.apart_given_up";
-
-/// The checks read every file the course staged as staged where the slot took it, and none
-/// was given up: each was moved up to level 0.
-fn every_course_file_moved_up(report: &RunReport) -> Result<(), String> {
-    let (staged, moved, given_up) = (
-        report.reach.get(STAGED_APART),
-        report.reach.get(MOVED_UP),
-        report.reach.get(APART_GIVEN_UP),
-    );
-    if staged == 0 || moved != staged || given_up != 0 {
-        return Err(format!(
-            "of {staged} files staged apart, {moved} moved up and {given_up} were given up"
-        ));
-    }
-    Ok(())
-}
 
 const OPS: [StoreOp; 4] = [
     StoreOp::List,
@@ -114,40 +95,6 @@ pub fn store_down_across_a_restart() -> Scenario {
     s
 }
 
-/// Rounds in [`a_long_course_moves_up_in_one_boot`]: the course stages one small file a
-/// commit, so this many hold more bytes than one sync may stage in a tick.
-const LONG_ROUNDS: u32 = 160;
-
-/// [`store_down_across_a_restart`] with an outage long enough that the course's files hold
-/// more bytes than one tick's sync may stage. The boot that lists the replica moves every one
-/// of them up to level 0 in its own tick (BOOT-27), which writes their bytes again; that is
-/// a move, staging nothing new, and the tick's bound on staged bytes must not take it for
-/// staging (`docs/decisions/D451.md`).
-#[must_use]
-pub fn a_long_course_moves_up_in_one_boot() -> Scenario {
-    let mut s = build(
-        "a_long_course_moves_up_in_one_boot",
-        vec![
-            restarted_while_down_for(LONG_ROUNDS),
-            vec![Op::Heal],
-            ticks(SETTLE),
-            vec![Op::Restore],
-        ],
-        vec![Expect::Event(EventMatch::Booted(None)), Expect::Oracle],
-    );
-    s.check = Some(moved_up_past_the_tick_bound);
-    s
-}
-
-/// [`every_course_file_moved_up`], in a tick whose staged bytes the move took past the bound.
-fn moved_up_past_the_tick_bound(report: &RunReport) -> Result<(), String> {
-    every_course_file_moved_up(report)?;
-    if report.reach.get("staged.moved_up_over_tick_bound") == 0 {
-        return Err("no move up wrote more than one tick may stage".to_owned());
-    }
-    Ok(())
-}
-
 fn while_down(report: &RunReport) -> Result<&[Seen], String> {
     let seen = &report.seen;
     let down = seen
@@ -218,52 +165,33 @@ fn short_wal_and_no_snapshot(report: &RunReport) -> Result<(), String> {
             report.max_wal_frames
         ));
     }
-    ran_from_local_state(report)?;
-    every_course_file_moved_up(report)
+    ran_from_local_state(report)
 }
 
 /// The WAL is truncated and regrown under its old salts while the store is still down,
 /// after a local course staged from it, and then the store answers. The course's files were
-/// cut from the WAL as it was, each from frames that were durable then. Moved up by the boot
-/// they no longer match the WAL, and the boot takes a snapshot, which the damage forces.
+/// cut from the WAL as it was, each from frames that were durable then. They no longer match
+/// the WAL, and the boot takes a snapshot, which the damage forces.
 #[must_use]
 pub fn store_returns_after_the_wal_was_regrown() -> Scenario {
     wal_damaged_as_the_store_returns(
         "store_returns_after_the_wal_was_regrown",
         WalOp::RegrowSameSalts(7),
-        false,
     )
 }
 
-/// The WAL's header is torn as the store answers, and the first delete in staging fails: the
-/// boot's move of the course's files stops after its first copy, and a later boot takes the
-/// snapshot the torn header forces.
+/// The WAL's header is torn as the store answers, and a later boot takes the snapshot the
+/// torn header forces.
 #[must_use]
 pub fn store_returns_after_the_wal_lost_its_header() -> Scenario {
     wal_damaged_as_the_store_returns(
         "store_returns_after_the_wal_lost_its_header",
         WalOp::TearHeader,
-        true,
     )
 }
 
-fn wal_damaged_as_the_store_returns(
-    name: &'static str,
-    damage: WalOp,
-    stop_the_move: bool,
-) -> Scenario {
+fn wal_damaged_as_the_store_returns(name: &'static str, damage: WalOp) -> Scenario {
     let mut ops = restarted_while_down();
-    if stop_the_move {
-        ops.push(Op::StoreFault {
-            target: Target::Staging,
-            op: StoreOp::Delete,
-            ahead: 0,
-            shape: FaultShape::Error(StoreError::Transient {
-                op: StoreOp::Delete,
-                kind: std::io::ErrorKind::ConnectionReset,
-            }),
-        });
-    }
     ops.push(Op::Heal);
     ops.push(Op::WalDamage {
         op: damage,
@@ -274,12 +202,7 @@ fn wal_damaged_as_the_store_returns(
         vec![ops, ticks(SETTLE), vec![Op::Restore]],
         vec![Expect::Oracle],
     );
-    s.check = Some(|report| {
-        if report.reach.get(STAGED_APART) == 0 || report.reach.get(MOVED_UP) == 0 {
-            return Err("no file of a course was staged apart and moved up".to_owned());
-        }
-        Ok(())
-    });
+    s.check = Some(ran_from_local_state);
     s
 }
 
@@ -287,7 +210,7 @@ fn wal_damaged_as_the_store_returns(
 /// restart, so the course's PASSIVE checkpoints cannot restart it and it passes the TRUNCATE
 /// threshold; the reader ends, and the course's TRUNCATE empties the WAL and follows it into
 /// the new generation without a snapshot, as a booted engine's does (docs/decisions/D263.md):
-/// the course goes on, and every file it staged moves up.
+/// the course goes on.
 #[must_use]
 pub fn store_down_and_the_course_truncates() -> Scenario {
     let mut ops = vec![commit(3, false)];
@@ -325,7 +248,7 @@ pub fn store_down_and_the_course_truncates() -> Scenario {
         if !truncated {
             return Err("no TRUNCATE finished while the store was down".to_owned());
         }
-        every_course_file_moved_up(report)
+        Ok(())
     });
     s
 }
@@ -413,64 +336,5 @@ pub fn store_returns_refusing() -> Scenario {
         ],
     );
     s.check = Some(short_wal_and_no_snapshot);
-    s
-}
-
-/// Staging fell behind the replica (its newest file deleted) before a restart with the store
-/// down, so the course staged files at transactions the replica already held; the process
-/// was killed again; and when the store answered, reads of the replica lied for a while.
-/// An upload that found one of the course's files under the unreadable newest replica file's
-/// key would write it over that file: one transaction with two contents. The course's files
-/// are kept apart from level 0, so no upload sees them, and the boot that lists the replica
-/// deletes them for numbering transactions the replica holds.
-#[must_use]
-pub fn store_returns_unreadable_after_staging_fell_behind() -> Scenario {
-    let mut ops = vec![commit(3, false)];
-    ops.extend(ticks(FIRST));
-    ops.extend([commit(2, false), Op::Tick, Op::Tick]);
-    ops.push(Op::StagingDamage(MetaOp::DeleteNewest));
-    ops.extend(store_down());
-    ops.push(Op::Restart);
-    for _ in 0..ROUNDS {
-        ops.extend([commit(2, false), Op::Tick]);
-    }
-    ops.push(Op::Restart);
-    for _ in 0..ROUNDS {
-        ops.extend([commit(2, false), Op::Tick]);
-    }
-    ops.push(Op::Heal);
-    ops.push(Op::Hold {
-        hold: Hold::LyingReads,
-        ticks: 12,
-    });
-    let mut s = build(
-        "store_returns_unreadable_after_staging_fell_behind",
-        vec![ops, ticks(SETTLE), vec![Op::Restore]],
-        vec![Expect::Oracle],
-    );
-    s.check = Some(|report| {
-        if report.reach.get(LOCAL_COURSE) == 0 {
-            return Err("the engine never staged from local state".to_owned());
-        }
-        // The boot found level 0 as the damage left it, behind the replica: the course's
-        // files were not there to hide it.
-        let behind = |seen: &Seen| {
-            matches!(
-                seen,
-                Seen::Event(Event::Booted {
-                    cause: Some(SnapshotCause::BehindRemote { .. })
-                })
-            )
-        };
-        if !report.seen.iter().any(behind) {
-            return Err("no boot found staging behind the replica".to_owned());
-        }
-        // The checks counted the course's deleted files as staged files given up, which the
-        // damage to staging forces.
-        if report.reach.get(APART_GIVEN_UP) == 0 || report.reach.get(MOVED_UP) != 0 {
-            return Err("the course's files were not all given up".to_owned());
-        }
-        Ok(())
-    });
     s
 }

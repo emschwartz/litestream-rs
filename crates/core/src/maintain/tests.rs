@@ -2564,9 +2564,9 @@ fn an_output_joined_from_another_number_of_parts_is_deleted_by_the_executor() {
 }
 
 /// An output the store refused against its checksum is never deleted by the executor, whole or
-/// by part, in either mode (`docs/decisions/D280.md`): the actor's read-back judges it.
+/// by part, in either mode (`docs/decisions/D280.md`).
 #[test]
-fn an_output_refused_against_its_checksum_is_left_for_the_read_back() {
+fn an_output_refused_against_its_checksum_is_not_deleted() {
     let whole_object = StoreError::Corrupt {
         key: None,
         cause: crate::store::CorruptCause::ChecksumMismatch { part: None },

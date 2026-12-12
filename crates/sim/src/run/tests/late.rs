@@ -457,7 +457,7 @@ fn a_late_put_of_a_dead_process_lands_beside_the_next_process_bridge() {
 }
 
 /// A delete that lands late after its key was put again takes the new copy. When the engine
-/// distrusted the key (here a file it repaired) before the delete was sent, that is the loss
+/// distrusted the key (here a commit the store reported failed) before the delete was sent, that is the loss
 /// `docs/decisions/D388.md` accepts: the key's transactions no other file covers are lost, so a
 /// restore that needs them may refuse. A key distrusted only after the send, or never, is judged
 /// in full: nothing is lost.
@@ -469,7 +469,7 @@ fn a_late_delete_loses_only_a_key_distrusted_before_it_was_sent_and_put_again() 
         let key = level_key(1, 900, 901);
         put_file(&runner, key);
         if before {
-            runner.w.repaired.push(key);
+            runner.w.remote_recorder.note_rejected(key);
         }
         wire(&runner).push(Fault::LandsLate {
             on: Shape::DeleteObjects,
@@ -477,7 +477,7 @@ fn a_late_delete_loses_only_a_key_distrusted_before_it_was_sent_and_put_again() 
         lsr_core::conformance::block_on(runner.w.remote.delete(&[key])).unwrap_err();
         runner.note_late_sent();
         if after {
-            runner.w.repaired.push(key);
+            runner.w.remote_recorder.note_rejected(key);
         }
         lsr_core::conformance::block_on(runner.w.remote.delete(&[key])).unwrap();
         put_file(&runner, key);

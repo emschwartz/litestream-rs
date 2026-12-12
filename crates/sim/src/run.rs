@@ -403,7 +403,6 @@ pub fn actor_config() -> ActorConfig {
         retry_interval: Duration::from_secs(1),
         shutdown_grace: Duration::from_secs(10),
         responses: Responses::GO_LIKE,
-        max_unreplicated_age: lsr_core::MaxUnreplicatedAge::DEFAULT,
     }
 }
 
@@ -633,14 +632,6 @@ struct Runner {
     /// The sum of every clock step so far: the simulator's time with them taken out is the
     /// clock's reading less this.
     jumped: i64,
-    /// The replica recorder's length when the fail-stop judge last restored `Latest`.
-    fail_stop_seen: usize,
-    /// The level-0 files staging held when this process started.
-    staged_at_start: Vec<lsr_core::FileKey>,
-    /// The digest of the model's newest image as the fail-stop judge last took it.
-    fail_stop_image: lsr_history::Digest,
-    /// How many commits the model held when the fail-stop judge last looked.
-    fail_stop_commits: usize,
     /// The clock when the operation being applied began: what the judge dates its commits by.
     op_began: Timestamp,
     /// Replica recorder events already judged by [`judge_put`].
@@ -786,8 +777,6 @@ impl Runner {
         let mut w = World::over(seed, sqlite.make(seed, page_size, first_pages));
         w.start_driver();
         let start = w.clock.now();
-        let image = crate::history::image_digest(&w.model.newest_image());
-        let commits = w.model.commits().len();
         Self {
             w,
             actor: Actor::new(actor_config()),
@@ -868,16 +857,11 @@ impl Runner {
             kill_armed: false,
             expected_sizes: Vec::new(),
             booted: false,
-            // The database's first content is on no replica yet.
-            fail_stop: FailStopJudge::starting(start, image),
+            fail_stop: FailStopJudge::default(),
             write_gate: write_gate::WriteGate::default(),
             leaked: None,
-            fail_stop_image: image,
-            fail_stop_commits: commits,
             op_began: start,
             jumped: 0,
-            fail_stop_seen: 0,
-            staged_at_start: Vec::new(),
             permanent: Vec::new(),
             permanent_seen: Vec::new(),
             after_permanent: false,
@@ -944,7 +928,6 @@ impl Runner {
         self.corrupt.process_started();
         self.attempt_reads = crate::store::Reads::default();
         self.damage_found.clear();
-        self.staged_at_start = self.w.staged_level_zero();
         self.booted = false;
         self.refusal_judged = None;
         self.w.start_driver();
@@ -957,7 +940,6 @@ impl Runner {
         }
         self.actor = Actor::new(ActorConfig {
             responses: self.responses,
-            max_unreplicated_age: lsr_core::MaxUnreplicatedAge::DEFAULT,
             maintenance: self.maintenance.clone().with_retention(self.retention),
             checkpoint: CheckpointConfig {
                 truncate_pages: self.truncate_pages.or(base.checkpoint.truncate_pages),
@@ -1085,8 +1067,7 @@ impl Runner {
         at: usize,
     ) {
         let raw = self.w.staging_recorder.events();
-        let (events, _) = crate::slot::as_staged(&raw, self.staging_seen);
-        for (index, event) in events.iter().enumerate().skip(self.staging_seen) {
+        for (index, event) in raw.iter().enumerate().skip(self.staging_seen) {
             let newest_commit = match in_tick {
                 Some((commit, from)) if index >= from => Some(commit),
                 Some(_) | None => began,
@@ -1136,7 +1117,7 @@ impl Runner {
                 self.report.seen.push(Seen::Snapshot(key.range().max()));
             }
         }
-        self.staging_seen = events.len();
+        self.staging_seen = raw.len();
     }
 
     fn follow(&self, next: Next) {
@@ -1169,8 +1150,6 @@ impl Runner {
         self.report.reach.bump(format!("crash.{}", variant(&kind)));
         self.report.crashes = self.report.crashes.saturating_add(1);
         if kind == CrashKind::Power {
-            self.fail_stop
-                .power_lost(self.w.newest_staged_commit().map(|(commit, _)| commit));
             self.report.power_losses = self.report.power_losses.saturating_add(1);
             self.spilled.clear();
             self.readers.clear();
@@ -1235,21 +1214,10 @@ impl Runner {
     /// Every file this tick staged from the WAL holds frames that are durable: the
     /// engine's sync before staging, which a disk only fails to honour when it lies (that
     /// scenario says so) or after an earlier failed sync of the same generation. A file is
-    /// staged where it is first written, at level 0 or in a local course's slot; its move up
-    /// from the slot stages nothing ([`crate::slot`]).
+    /// staged where it is first written.
     fn judge_staged_durable(&mut self) -> Result<(), Violation> {
         let raw = self.w.staging_recorder.events();
-        let (events, slot) = crate::slot::as_staged(&raw, self.staging_seen);
-        for (key, n) in [
-            ("staged.apart", slot.staged),
-            ("staged.moved_up", slot.moved_up),
-            ("staged.apart_given_up", slot.given_up),
-        ] {
-            if n > 0 {
-                self.report.reach.add(key, n);
-            }
-        }
-        for event in events.iter().skip(self.staging_seen) {
+        for event in raw.iter().skip(self.staging_seen) {
             if let crate::RecorderEvent::Put {
                 key,
                 header: Some(_),
@@ -1364,9 +1332,6 @@ impl Runner {
         // The fault layer fails a listing above the recorder, which then never sees it.
         shown.failed |= op_faults(&self.w.remote_faults, lsr_core::StoreOp::List) > list_faults0;
         let shown = (shown, at);
-        // Where the tick's own reads ended: past its start by what it stalled (a hung call, a
-        // pause) and, under the each-read law, by its steps.
-        let settled = self.now();
         self.charge(remote0, staging0);
         self.note_gray(hung0, began);
         self.judge_barrier(&ended)?;
@@ -1387,7 +1352,7 @@ impl Runner {
             self.keep_writes();
         }
         self.note_snapshots(newest_commit, in_tick, at);
-        self.judge_fail_stop((began, settled), fired0, &ended)?;
+        self.judge_fail_stop(began, fired0)?;
         self.judge_denials(&ended)?;
         self.note_tick(began, remote0);
         if self.trace {
@@ -1439,16 +1404,6 @@ impl Runner {
                 .remote_level_peaks(at)
                 .map_err(|e| bug_fault(e.to_string()))?;
             limits.list_calls = crate::resources::list_calls(peaks);
-        }
-        // A boot that moves a local course's files up to level 0 writes their bytes again, a
-        // copy of what was staged before: each file's bytes once (docs/decisions/D451.md).
-        if stats.staging.written_bytes > limits.staged_bytes {
-            let raw = self.w.staging_recorder.events();
-            let (_, slot) = crate::slot::as_staged(&raw, staged_at);
-            if slot.moved_up_bytes > 0 {
-                self.report.reach.bump("staged.moved_up_over_tick_bound");
-            }
-            limits.staged_bytes = limits.staged_bytes.saturating_add(slot.moved_up_bytes);
         }
         per_tick(&stats, limits)?;
         self.judge_tick_cost(&stats, (at, staged_at))?;
@@ -1905,10 +1860,6 @@ impl Runner {
                     self.w.history.signal();
                 }
             }
-            Event::Maintained {
-                event: lsr_core::MaintainedEvent::Repaired(key),
-                ..
-            } => self.w.repaired.push(*key),
             Event::Booted { cause: None }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
@@ -1962,14 +1913,13 @@ impl Runner {
             return Ok(());
         }
         let raw = self.w.staging_recorder.events();
-        let (staging, _) = crate::slot::as_staged(&raw, raw.len());
         let remote = self.w.remote_recorder.events();
         let world = crate::forcing::WithEngine {
             world: &self.w,
             staged: self.actor.staged().map(lsr_ltx::Txid::get),
         };
         self.forcings.after_tick(
-            (&staging, &remote),
+            (&raw, &remote),
             &world,
             snapshots,
             ended,
@@ -3557,7 +3507,6 @@ impl Runner {
         if let Some(leaked) = self.leaked.take() {
             return Err(leaked);
         }
-        self.fail_stop_commits(false);
         self.after_restart();
         self.recovery_agrees()?;
         if self.judges.history && self.w.history.draw() {
@@ -3943,7 +3892,6 @@ impl Runner {
     /// Applies `op`, telling the forcing checks what it did by itself and
     /// how it left the WAL's header.
     fn apply(&mut self, op: &Op) -> Result<(), Violation> {
-        self.fail_stop_outside(op);
         self.forcings.note_op(op);
         self.forcings.see_wal(
             self.w.sqlite.wal_header_salts(),

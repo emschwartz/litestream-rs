@@ -507,7 +507,6 @@ pub struct RustSettings {
     pub(crate) app_autocheckpoint: Option<std::num::NonZeroU32>,
     pub(crate) responses: lsr_core::Responses,
     pub(crate) if_replication_stops: lsr_replica::IfReplicationStops,
-    pub(crate) max_unreplicated_age: lsr_replica::MaxUnreplicatedAge,
     pub(crate) snapshot_read_limit: Option<std::num::NonZeroU64>,
 }
 
@@ -524,15 +523,10 @@ impl RustSettings {
     pub fn responses(self) -> lsr_core::Responses {
         self.responses
     }
-    /// `if-replication-stops`: `report`, `hold-start` (the default) or `stop-app`.
+    /// `if-replication-stops`: `report` or `hold-start` (the default).
     #[must_use]
     pub fn if_replication_stops(self) -> lsr_replica::IfReplicationStops {
         self.if_replication_stops
-    }
-    /// `max-unreplicated-age`: 10 minutes when absent, at least 5.
-    #[must_use]
-    pub fn max_unreplicated_age(self) -> lsr_replica::MaxUnreplicatedAge {
-        self.max_unreplicated_age
     }
     /// `snapshot-read-limit`: the most bytes a second the engine reads from the database file
     /// for a whole-database read (the boot copy, a level-9 snapshot, the scheduled verify), as a

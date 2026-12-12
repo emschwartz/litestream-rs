@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index c4e30e4cf..b18452033 100644
+index 32819eb80..30b7ef81b 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1106,7 +1106,12 @@ impl Actor {
+@@ -1132,7 +1132,12 @@ impl Actor {
      fn fault(&mut self, waiter: impl Into<Waiter>, fault: Fault, now: Timestamp) -> Tick {
          // What the engine remembers of the replica may be what the fault is about.
          self.engine.maintain.remembered.forget();
@@ -13,6 +13,6 @@ index c4e30e4cf..b18452033 100644
 +            }
 +            other => other,
 +        };
-         self.lag_failed(waiter, Some(fault), now);
+         self.note_attempt_failed(waiter, Some(fault), now);
          match policy(&fault) {
              Policy::Retry(backoff) => {

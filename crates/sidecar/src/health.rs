@@ -418,8 +418,8 @@ mod tests {
         );
     }
 
-    /// A fail-stop trip is 503 whatever the phase and the mode: a database still running, its
-    /// commit off the replica too long, is down; the same database untripped is up.
+    /// A fail-stop trip is 503 whatever the phase and the mode: a database still running that
+    /// the store refused at start is down; the same database untripped is up.
     #[test]
     fn a_trip_is_503_while_the_database_runs() {
         let at = Timestamp::from_unix_millis(1_700_000_000_000);
@@ -432,15 +432,14 @@ mod tests {
         };
         assert!(!view(&health).down());
         health.fail_stop = lsr_replica::FailStop::Allowed {
-            trip: Some(lsr_replica::Trip::UnreplicatedTooLong { since: at }),
+            trip: Some(lsr_replica::Trip::RefusedAtStart(
+                lsr_replica::Denied::Credentials,
+            )),
         };
         assert!(view(&health).down(), "report and hold-start still say 503");
         let (up, body) = healthz(&[view(&health)], at);
         assert!(!up);
-        assert!(
-            body.contains("\"held_by\":\"unreplicated_too_long\""),
-            "{body}"
-        );
+        assert!(body.contains("\"held_by\":\"refused_at_start\""), "{body}");
         assert!(body.contains("\"app\":\"allowed\""), "{body}");
     }
 

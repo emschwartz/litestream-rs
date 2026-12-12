@@ -324,7 +324,6 @@ const RUST: &[Key] = &[
     key("app-autocheckpoint", Str, Implemented),
     key("responses", Map(Section::Responses), Implemented),
     key("if-replication-stops", Str, Implemented),
-    key("max-unreplicated-age", Duration, Implemented),
     key("snapshot-read-limit", Bytes, Implemented),
 ];
 

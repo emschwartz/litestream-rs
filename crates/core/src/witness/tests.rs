@@ -300,7 +300,7 @@ fn pending_files_that_chain_are_all_witnessed() {
     assert_eq!(witnessed(&found), vec![1, 2, 3]);
     let kept: Vec<u64> = found.scanned.keys().map(|txid| txid.get()).collect();
     assert_eq!(kept, vec![1, 2, 3]);
-    assert_eq!(found.seeding.finish().table.len(), 1);
+    assert_eq!(found.seeding.finish().len(), 1);
 }
 
 /// The key is part of what a read verifies: a whole, valid file for another transaction

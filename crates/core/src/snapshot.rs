@@ -42,7 +42,7 @@ use crate::verify::LivePages;
 /// A snapshot that was not written. Nothing of this attempt is visible under `key`, unless
 /// the store took the commit at another size (`UploadAmbiguous`): the caller deletes the key
 /// then. After a checksum refusal (`UploadChecksumMismatch`) the key may hold this attempt's
-/// bytes or an earlier one's, so nothing is deleted and the caller owes a read-back.
+/// bytes or an earlier one's, so nothing is deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error("snapshot {key} failed: {fault:?}")]
 pub struct SnapshotFailed {

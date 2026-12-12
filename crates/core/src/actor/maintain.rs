@@ -127,11 +127,6 @@ impl Actor {
             return Some(tick);
         }
         self.listing_confirmed();
-        if self.engine.maintain.read_back_owed
-            && let Some(tick) = self.read_back_unit(env.remote, &inventory, now).await
-        {
-            return Some(tick);
-        }
         let published = self.engine.reach.confirmed();
         let cut = self
             .engine
@@ -201,42 +196,6 @@ impl Actor {
         if matches!(self.engine.reach.state(), UploadState::At(_)) && self.uploads_idle() {
             self.kept.tasks.get_mut(Task::Upload).listing_confirms();
         }
-    }
-
-    /// The read-back a boot owes (see `maintain::audit`). `None` when every
-    /// newest file is sound: the same listing then plans the next job.
-    async fn read_back_unit<R: Role>(
-        &mut self,
-        remote: &R,
-        inventory: &Inventory,
-        now: Timestamp,
-    ) -> Option<Tick> {
-        let (key, covered) = match read_back(remote, inventory).await {
-            Ok(ReadBack::Sound(from)) => {
-                self.engine.maintain.state.note_read_back(from);
-                self.engine.maintain.read_back_owed = false;
-                self.engine.maintain.suspect = None;
-                return None;
-            }
-            Ok(ReadBack::Rotten { key, covered }) => (key, covered),
-            Err(fault) => return Some(self.fault(Task::Maintenance, fault, now)),
-        };
-        // One failed read says nothing about the bytes: act only when a read on
-        // a later tick fails too.
-        if self.engine.maintain.suspect.replace(key) != Some(key) {
-            return Some(self.list_again_later(now));
-        }
-        self.engine.maintain.suspect = None;
-        if !covered {
-            return Some(self.fault(Task::Maintenance, Fault::RemoteCorrupt, now));
-        }
-        if let Err(err) = crate::publish::remove_one(remote, key, Why::RottenCovered).await {
-            return Some(self.fault(Task::Maintenance, R::fault(&err), now));
-        }
-        // The listing no longer holds: the next tick lists and reads back again.
-        self.engine.maintain.stale = true;
-        self.maintained(now);
-        Some(self.ran_maintained(MaintainedEvent::Repaired(key), 0, now))
     }
 
     pub(super) async fn run_job<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
@@ -319,7 +278,6 @@ impl Actor {
             }
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
-                self.owe_read_back(fault);
                 // Running a merge over a damaged input again reads every input again; Go does
                 // so once a level interval (its compaction monitor waits for the next one after
                 // a failure), and the doubling wait alone came sooner (docs/decisions/D458.md).
@@ -482,7 +440,6 @@ impl Actor {
                 let fault = Fault::from_maintain(&err);
                 state.record_snapshot(now, Some(&fault));
                 state.refuse_seed();
-                self.owe_read_back(fault);
                 let waiter = self.job_waiter(job, now);
                 self.fault(waiter, fault, now)
             }
@@ -672,19 +629,7 @@ impl Actor {
         {
             self.engine.maintain.state.distrust_snapshot(key);
         }
-        self.owe_read_back(fault);
         let waiter = self.job_waiter(job, now);
         self.fault(waiter, fault, now)
-    }
-
-    /// A compaction output or snapshot the store refused against its checksum deletes nothing
-    /// (`docs/decisions/D280.md`): S3 checks the body before the key, so the key may hold an
-    /// earlier attempt's file, sound, or this attempt's, damaged by a store that took it first.
-    /// The next listing reads back the header and tail of the newest file of each level before
-    /// anything is planned from it, as after a boot, and removes one whose header or tail fails.
-    pub(super) fn owe_read_back(&mut self, fault: Fault) {
-        if fault == Fault::UploadChecksumMismatch {
-            self.engine.maintain.read_back_owed = true;
-        }
     }
 }
