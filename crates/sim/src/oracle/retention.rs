@@ -74,7 +74,8 @@ pub struct DeletesJudged {
 struct Snapshots {
     /// Where each ever taken ends.
     ends: BTreeSet<Txid>,
-    /// The created-at time of each not deleted since.
+    /// The created-at time of each not deleted since, as a listing gives it: the engine ages a
+    /// snapshot from that second, never from the millisecond it was put.
     held: BTreeMap<Txid, Timestamp>,
 }
 
@@ -111,7 +112,9 @@ pub fn deletes(
                 created.insert(key, created_at);
                 if key.level().is_snapshot() {
                     snapshots.ends.insert(key.range().max());
-                    snapshots.held.insert(key.range().max(), created_at);
+                    snapshots
+                        .held
+                        .insert(key.range().max(), listed_floor(created_at));
                 }
             }
             RecorderEvent::Delete { keys, high, .. } => {

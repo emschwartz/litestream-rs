@@ -164,3 +164,51 @@ fn a_file_created_in_the_second_the_window_ends_may_go() {
         Err(Violation::RetentionTooEager { .. })
     ));
 }
+
+/// A listing gives a file the second it was created in, and the engine ages it by that time:
+/// a snapshot put 600 ms into a second is aged from the second's start. The files below it go
+/// when the window counts from there, and the judge agrees (a fresh simulator seed failed on it
+/// by 270 ms, `docs/decisions/D614.md`).
+#[test]
+fn a_snapshot_is_aged_from_the_second_a_listing_gives_it() {
+    let millis = |ms: i64| Timestamp::from_unix_millis(ms);
+    let put_at = |level, min, max, ms| RecorderEvent::Put {
+        key: fkey(level, min, max),
+        mode: WriteMode::New,
+        header: None,
+        origin: None,
+        created_at: millis(ms),
+        size: 0,
+        digest: 0,
+        begun: millis(ms),
+        at: millis(ms),
+        high: millis(ms),
+    };
+    let windows = Windows {
+        snapshots: Duration::from_millis(60_400),
+        level_zero: None,
+    };
+    let delete_at_160_9 = |keys: &[FileKey]| RecorderEvent::Delete {
+        keys: keys.to_vec(),
+        at: millis(160_900),
+        high: millis(160_900),
+    };
+    let mut events = vec![
+        put_at(9, 1, 10, 0),
+        put_at(1, 11, 15, 1_000),
+        put_at(9, 1, 20, 100_600),
+        put_at(1, 21, 25, 100_700),
+        put_at(9, 1, 30, 200_000),
+    ];
+    // At 160.9 s the window reaches back to 100.5 s. The snapshot ending at 20 was put at
+    // 100.6 s but counts from 100.0 s, so it is outside the window, the one ending at 30 is the
+    // oldest kept, and the files up to 20 are free; 21 to 25 are not.
+    let mut freed = events.clone();
+    freed.push(delete_at_160_9(&[fkey(1, 11, 15)]));
+    deletes(freed, windows, &[]).unwrap();
+    events.push(delete_at_160_9(&[fkey(1, 21, 25)]));
+    assert!(matches!(
+        deletes(events, windows, &[]),
+        Err(Violation::RetentionCutsRestores { .. })
+    ));
+}
