@@ -61,7 +61,7 @@ impl Actor {
     /// The newest staged transaction a prune may delete through, when it is
     /// past what was pruned: confirmed at the replica, compacted into its
     /// level 1 (compaction reads staged inputs first), and below the newest staged file
-    /// (boot's rule 9 compares the whole newest staged file with the WAL). `None` before the
+    /// (boot's rule 9 checks the newest staged file against the WAL). `None` before the
     /// first maintenance listing.
     pub(super) fn prune_bound(&self) -> Option<Txid> {
         let below_newest_staged_file = self.staged()?.prev()?;
