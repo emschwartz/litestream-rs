@@ -460,6 +460,14 @@ def dangling_fixes(bugs: list[dict], main: str = MAIN, cwd: Path = ROOT) -> list
             and git("merge-base", "--is-ancestor", b["fix"], main, cwd=cwd, check=False).returncode != 0]
 
 
+def missing_patches(bugs: list[dict], patches: Path = PATCHES) -> list[str]:
+    """`entry: patch` for each entry whose patch file is gone. A change that deletes a patch
+    must delete its entry too, or every later pull request whose diff reaches the entry's tests
+    fails planted-bugs-diff as STALE (51c0d33ff left two such entries behind)."""
+    return [f"{b['name']}: {b.get('patch', b['name'])}.patch" for b in bugs
+            if not (patches / f"{b.get('patch', b['name'])}.patch").is_file()]
+
+
 def missing_tests(bugs: list[dict]) -> list[str]:
     """`entry: test` for each named test that no `fn` defines."""
     return [f"{b['name']}: {t}" for b in bugs for t in test_files(b)[1]]
@@ -532,15 +540,20 @@ def main() -> int:
         unjudged = unaided_problems(bugs)
         for line in unjudged:
             print(f"planted-bugs: unaided field: {line}", file=sys.stderr)
+        patchless = missing_patches(bugs)
+        for line in patchless:
+            print(f"planted-bugs: no patch file for {line} (delete the entry with its patch)",
+                  file=sys.stderr)
         dangling = dangling_fixes(bugs)
         for line in dangling:
             print(f"planted-bugs: fix is not on {MAIN} (use the squash commit on main, or a "
                   f"claude/<branch> name until it lands): {line}", file=sys.stderr)
-        if not gone and not unjudged and not dangling:
+        if not gone and not unjudged and not dangling and not patchless:
             print(f"planted-bugs: every named test of {len(bugs)} entries is defined, "
+                  "every entry's patch file exists, "
                   "every swarm-reachable plant has its unaided budget or miss, "
                   f"every commit a fix names is on {MAIN}")
-        return 1 if gone or unjudged or dangling else 0
+        return 1 if gone or unjudged or dangling or patchless else 0
     unknown = [n for n in opts.only if n not in names]
     if unknown:
         print(f"planted-bugs: no such entry: {unknown}", file=sys.stderr)
