@@ -924,6 +924,8 @@ impl Runner {
         self.damage_found.clear();
         self.booted = false;
         self.refusal_judged = None;
+        // Reads from here on are the new process's engine's (`docs/decisions/D613.md`).
+        self.w.remote_faults.begin_life();
         self.w.start_driver();
         let base = actor_config();
         self.app_before = self.app_seen();
@@ -3736,7 +3738,7 @@ impl Runner {
                 let landed = crate::oracle::LandedDelete {
                     key,
                     at: self.w.remote_recorder.len(),
-                    flips: self.w.remote_faults.flips_at().len(),
+                    reads: self.w.remote_faults.reads_at().len(),
                 };
                 self.w.staged_deleted_landed.push(landed);
                 self.report.reach.bump("outside_delete.nothing_in_flight");

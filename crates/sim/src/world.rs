@@ -1908,7 +1908,7 @@ impl World {
             &self.model,
             &self.remote_recorder,
             &landed,
-            &self.remote_faults.flips_at(),
+            &self.remote_faults.reads_at(),
         ));
         twice
     }

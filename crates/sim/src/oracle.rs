@@ -985,21 +985,21 @@ pub struct LandedDelete {
     pub key: FileKey,
     /// The replica recorder's length.
     pub at: usize,
-    /// The flipped reads the fault layer had counted ([`crate::store::FaultHandle::flips_at`]).
-    pub flips: usize,
+    /// The reads the fault layer had kept ([`crate::store::FaultHandle::reads_at`]).
+    pub reads: usize,
 }
 
 /// The keys of `landed` put again as `docs/decisions/D604.md` accepts: the put of the key's
-/// second content is the first put the replica took since the deletion, and at least two reads
-/// of the key returned flipped bytes after the deletion and before that put. `flips` holds every
-/// flipped read in order, each with the recorder's length when it returned. D604's tail judge
-/// takes a copy that "reads torn on two reads" for its own torn upload and puts the local
-/// course's file over it before anything else it uploads (`docs/decisions/D613.md`).
+/// second content is the first put the replica took since the deletion, and between the
+/// deletion and that put two reads of the key in a row came back flipped, both read by one
+/// process's engine. `reads` holds the replica reads the fault layer kept, in order. D604's
+/// tail judge takes a copy that "reads torn on two reads" for its own torn upload and puts the
+/// local course's file over it before anything else it uploads (`docs/decisions/D613.md`).
 pub(crate) fn sent_twice_after_torn_reads(
     model: &Model,
     recorder: &RecorderLog,
     landed: &[LandedDelete],
-    flips: &[(usize, FileKey)],
+    reads: &[crate::store::ReadSeen],
 ) -> Vec<SentTwice> {
     let events = recorder.events();
     let keys: Vec<FileKey> = landed.iter().map(|deleted| deleted.key).collect();
@@ -1011,15 +1011,22 @@ pub(crate) fn sent_twice_after_torn_reads(
             };
             landed
                 .iter()
-                .filter(|deleted| deleted.key == sent.key && deleted.at <= put)
+                .filter(|deleted| deleted.key == sent.key)
                 .any(|deleted| {
                     let first = (events.iter().enumerate().skip(deleted.at))
                         .find(|(_, event)| matches!(event, RecorderEvent::Put { .. }))
                         .map(|(at, _)| at);
-                    let torn = (flips.iter().skip(deleted.flips))
-                        .filter(|(at, flipped)| *flipped == sent.key && *at <= put)
-                        .count();
-                    first == Some(put) && torn >= TORN_READS
+                    let of_key: Vec<&crate::store::ReadSeen> = (reads.iter().skip(deleted.reads))
+                        .filter(|read| read.key == sent.key && read.at <= put)
+                        .collect();
+                    let torn = of_key.windows(TORN_READS).any(|run| {
+                        run.iter().all(|read| read.flipped)
+                            && run.windows(2).all(|pair| match pair {
+                                [one, next] => one.life == next.life,
+                                _ => true,
+                            })
+                    });
+                    first == Some(put) && torn
                 })
         })
         .collect()

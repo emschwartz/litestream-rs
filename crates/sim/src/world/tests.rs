@@ -506,6 +506,10 @@ enum Reput {
     TornAfter,
     /// Reads stay honest, and the store keeps the second put one byte short.
     KeptShort,
+    /// One read comes back flipped, a new process starts, and one more comes back flipped.
+    TornAcrossLives,
+    /// A read comes back flipped, an honest one follows, then another flipped one.
+    HonestBetween,
 }
 
 /// The keys [`World::sent_twice_outside`] excuses after key 3 is put, deleted from staging with
@@ -518,24 +522,36 @@ fn torn_reput(deleted: bool, how: Reput) -> Vec<FileKey> {
         w.staged_deleted_landed.push(crate::oracle::LandedDelete {
             key,
             at: w.remote_recorder.len(),
-            flips: w.remote_faults.flips_at().len(),
+            reads: w.remote_faults.reads_at().len(),
         });
     }
-    let torn = |w: &World| {
-        let len = lsr_core::ReadLen::new(1 << 16).unwrap();
-        for ahead in 0..2 {
+    let read = |w: &World, flipped: bool| {
+        if flipped {
             let shape = FaultShape::FlipByteOnRead { at: 8 };
-            w.remote_faults.push_in(StoreOp::Read, ahead, shape);
+            w.remote_faults.push_in(StoreOp::Read, 0, shape);
         }
-        for _ in 0..2 {
-            block_on(w.remote.read(&key, 0, len)).unwrap();
-        }
+        let len = lsr_core::ReadLen::new(1 << 16).unwrap();
+        block_on(w.remote.read(&key, 0, len)).unwrap();
+    };
+    let torn = |w: &World| {
+        read(w, true);
+        read(w, true);
     };
     match how {
         Reput::TornFirst => torn(&w),
         Reput::KeptShort => w
             .remote_faults
             .push_in(StoreOp::Upload, 0, FaultShape::SizeMismatch),
+        Reput::TornAcrossLives => {
+            read(&w, true);
+            w.remote_faults.begin_life();
+            read(&w, true);
+        }
+        Reput::HonestBetween => {
+            read(&w, true);
+            read(&w, false);
+            read(&w, true);
+        }
         Reput::TornAfter => {}
     }
     put(&w.remote, &key, &crate::testkit::ltx(3, 3, 1, 2, None));
@@ -573,4 +589,17 @@ fn torn_reads_after_the_second_put_excuse_nothing() {
 #[test]
 fn upload_damage_without_a_torn_read_excuses_nothing() {
     assert!(torn_reput(true, Reput::KeptShort).is_empty());
+}
+/// D604's two torn reads are one engine's: one torn read before a restart and one after it
+/// excuse nothing, as a boot that replaced on one read, failed its put and was killed, then did
+/// the same again would show.
+#[test]
+fn one_torn_read_in_each_of_two_processes_excuses_nothing() {
+    assert!(torn_reput(true, Reput::TornAcrossLives).is_empty());
+}
+
+/// Two torn reads with an honest read of the key between them are no two-read judgment.
+#[test]
+fn torn_reads_with_an_honest_read_between_excuse_nothing() {
+    assert!(torn_reput(true, Reput::HonestBetween).is_empty());
 }

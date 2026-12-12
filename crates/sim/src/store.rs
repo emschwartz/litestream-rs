@@ -170,8 +170,11 @@ struct FaultState {
     kept_then_removed: Vec<FileKey>,
     // Objects a flipped byte reached on a read, once per such read.
     flipped: Vec<FileKey>,
-    // The same reads, each with the length of `positions` when it returned, when that is set.
-    flips_at: Vec<(usize, FileKey)>,
+    // With `positions` set: every flipped read, and every honest read of a key a read came back
+    // flipped for before, in order.
+    reads_at: Vec<ReadSeen>,
+    // Which process's engine is reading ([`FaultHandle::begin_life`]).
+    life: u32,
     // The recorder whose length places each flipped read ([`Faults::positioned_by`]).
     positions: Option<RecorderLog>,
     // Reads, listings and created-at times one batch may hold.
@@ -192,11 +195,21 @@ pub fn timed_out(op: StoreOp) -> StoreError {
 }
 
 impl FaultState {
-    /// Notes a read of `key` that a flipped byte reached.
-    fn note_flip(&mut self, key: FileKey) {
-        self.flipped.push(key);
-        if let Some(log) = &self.positions {
-            self.flips_at.push((log.len(), key));
+    /// Notes a read of `key` that returned, `flipped` when a flipped byte reached it.
+    fn note_read(&mut self, key: FileKey, flipped: bool) {
+        if flipped {
+            self.flipped.push(key);
+        }
+        let Some(log) = &self.positions else {
+            return;
+        };
+        if flipped || self.flipped.contains(&key) {
+            self.reads_at.push(ReadSeen {
+                at: log.len(),
+                key,
+                life: self.life,
+                flipped,
+            });
         }
     }
 
@@ -286,6 +299,19 @@ impl FaultState {
         }
         Verdict::Pass
     }
+}
+
+/// A read of the replica that returned, as [`FaultHandle::reads_at`] keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadSeen {
+    /// The recorder's length when the read returned: it came after that many events.
+    pub at: usize,
+    /// The object read.
+    pub key: FileKey,
+    /// The process whose engine read it ([`FaultHandle::begin_life`]).
+    pub life: u32,
+    /// Whether a flipped byte reached it.
+    pub flipped: bool,
 }
 
 /// Schedules faults after the wrapper is built, and reads its call counts.
@@ -427,12 +453,18 @@ impl FaultHandle {
         lock(&self.state).flipped.clone()
     }
 
-    /// The reads [`Self::flipped`] lists, each with the length of the recorder
-    /// [`Faults::positioned_by`] named when the read returned: a read placed at `n` came after
-    /// the recorder's first `n` events and before the rest.
+    /// The reads [`Self::flipped`] lists and every honest read of a key one of them reached
+    /// before it, in order, once [`Faults::positioned_by`] named a recorder.
     #[must_use]
-    pub fn flips_at(&self) -> Vec<(usize, FileKey)> {
-        lock(&self.state).flips_at.clone()
+    pub fn reads_at(&self) -> Vec<ReadSeen> {
+        lock(&self.state).reads_at.clone()
+    }
+
+    /// Notes that a new process's engine reads from here on: [`ReadSeen::life`] tells reads of
+    /// one engine from another's.
+    pub fn begin_life(&self) {
+        let mut state = lock(&self.state);
+        state.life = state.life.saturating_add(1);
     }
 
     /// Lets a batch of `kind` hold `width` items. Callers then take their
@@ -562,7 +594,8 @@ impl<S> Faults<S> {
             deleting: Vec::new(),
             kept_then_removed: Vec::new(),
             flipped: Vec::new(),
-            flips_at: Vec::new(),
+            reads_at: Vec::new(),
+            life: 0,
             positions: None,
             rejected: Vec::new(),
             widths: [NonZeroUsize::MIN; 3],
@@ -578,8 +611,7 @@ impl<S> Faults<S> {
         }
     }
 
-    /// Places each flipped read by the length of `log` when it returned
-    /// ([`FaultHandle::flips_at`]).
+    /// Places each read [`FaultHandle::reads_at`] keeps by the length of `log` when it returned.
     #[must_use]
     pub fn positioned_by(self, log: RecorderLog) -> Self {
         lock(&self.state).positions = Some(log);
@@ -681,11 +713,8 @@ impl Opened for FaultsOpened {
                 return Err(err.clone());
             }
             let mut bytes = self.inner.read(offset, len).await?;
-            if let Verdict::Flip(at) = verdict
-                && flip(&mut bytes, offset, at)
-            {
-                lock(&self.state).note_flip(self.key);
-            }
+            let flipped = matches!(verdict, Verdict::Flip(at) if flip(&mut bytes, offset, at));
+            lock(&self.state).note_read(self.key, flipped);
             Ok(bytes)
         })
     }
@@ -724,11 +753,8 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
             return Err(err.clone());
         }
         let mut bytes = self.inner.read(key, offset, len).await?;
-        if let Verdict::Flip(at) = verdict
-            && flip(&mut bytes, offset, at)
-        {
-            lock(&self.state).note_flip(*key);
-        }
+        let flipped = matches!(verdict, Verdict::Flip(at) if flip(&mut bytes, offset, at));
+        lock(&self.state).note_read(*key, flipped);
         Ok(bytes)
     }
 
@@ -763,11 +789,8 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
             return Err(err.clone());
         }
         let (mut bytes, created_at) = self.inner.read_with_created_at(file, len).await?;
-        if let Verdict::Flip(at) = verdict
-            && flip(&mut bytes, 0, at)
-        {
-            lock(&self.state).note_flip(file.key);
-        }
+        let flipped = matches!(verdict, Verdict::Flip(at) if flip(&mut bytes, 0, at));
+        lock(&self.state).note_read(file.key, flipped);
         Ok((bytes, created_at))
     }
 
