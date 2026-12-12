@@ -282,8 +282,6 @@ pub(crate) enum Remember<'a> {
     /// A boot's drop: the takeover record its gate asked for first keeps it, and the engine the
     /// boot builds starts from that record.
     Record,
-    /// A local course's drop: nothing staged on it was ever uploaded.
-    NothingSent,
 }
 
 impl Remember<'_> {
@@ -292,7 +290,7 @@ impl Remember<'_> {
         match self {
             Self::Ledger(reach, vouch) if done => reach.dropped(vouch),
             Self::Ledger(reach, vouch) => reach.drop_failed(vouch.from),
-            Self::Record | Self::NothingSent => {}
+            Self::Record => {}
         }
     }
 }

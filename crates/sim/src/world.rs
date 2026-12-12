@@ -988,32 +988,26 @@ impl World {
             .is_some_and(|(commit, _)| self.model.cut_by(commit, usize::MAX))
     }
 
-    /// The staged files that hold commits: level 0's, and those a local course keeps in its slot
-    /// (`crate::slot`), oldest first and each transaction once.
+    /// The staged files, oldest first.
     ///
     /// # Errors
     /// The store's error when it cannot list.
-    pub fn staged_and_slot(&self) -> Result<Vec<FileKey>, StoreError> {
-        use lsr_core::Level;
-        let mut files = std::collections::BTreeMap::new();
-        for level in Level::ALL {
-            if level == Level::ZERO || level.get() == crate::slot::LEVEL {
-                for info in block_on(crate::store::list_whole(&self.staging_raw, level))?.files {
-                    files.entry(info.key.range().max()).or_insert(info.key);
-                }
-            }
-        }
-        Ok(files.into_values().collect())
+    pub fn staged_keys(&self) -> Result<Vec<FileKey>, StoreError> {
+        let page = block_on(crate::store::list_whole(
+            &self.staging_raw,
+            lsr_core::Level::ZERO,
+        ))?;
+        Ok(page.files.into_iter().map(|info| info.key).collect())
     }
 
-    /// The commit the newest file holds that is staged, in a local course's slot or at level 0 of
+    /// The commit the newest file holds that is staged, at level 0 of
     /// the replica, and the WAL end its header names. The replica's copy stands for a staged one
     /// of the same transaction, which may be damaged or gone. Where both hold the transaction,
     /// the newer commit of the two counts: the replica may hold an earlier upload of the id whose
     /// answer was lost, and staging the file the engine made of it again since.
     #[must_use]
     pub fn newest_commit_held(&self) -> Option<(CommitId, Option<crate::model::WalEnd>)> {
-        let staged = self.staged_and_slot().ok()?.last().copied();
+        let staged = self.staged_keys().ok()?.last().copied();
         let sent = self.remote_level_zero().ok()?.last().map(|info| info.key);
         let held = |key: FileKey, bytes: Vec<u8>| {
             let origin = crate::store::wal_end(&bytes);

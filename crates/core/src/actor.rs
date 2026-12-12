@@ -93,7 +93,6 @@
 //! checkpoints it did not run and infers the application's automatic checkpoints that
 //! cannot run ([`Actor::app_checkpoints`]). The count changes no decision.
 
-mod apart;
 mod boot;
 mod checkpoint;
 mod clock;
@@ -114,7 +113,7 @@ use std::time::Duration;
 use lsr_ltx::{PageSize, Timestamp, Txid};
 use lsr_wal::{CommittedEnd, OpenError, Salts, WalReader};
 
-use boot::{BootStep, Listed, Takeover, boot_listing, boot_wal_of, notice_refused_input, step_of};
+use boot::{Takeover, boot_wal_of, notice_refused_input, step_of};
 use clock::EngineClock;
 pub use once::{FinalSnapshot, FinalSnapshotFailure};
 pub use once_retention::FinalRetention;

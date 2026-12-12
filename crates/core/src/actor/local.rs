@@ -26,47 +26,26 @@
 //!
 //! # Where the course's files are kept
 //!
-//! Every level-0 file a boot finds in staging is taken to be above the replica's newest
-//! file, or to be this engine's own copy of it: files are staged only after a boot listed the
-//! replica. An upload leans on that when the replica's newest file does not read: it takes
-//! the object for its own, cut short, and writes the staged file over it. A course stages
-//! with no listing. When staging was behind the replica as the course began (its newest files
-//! deleted, an old copy of the directory put back), its files number transactions the
-//! replica already holds, with other content, and nothing in the files says so.
-//!
-//! So where a file is kept says what made it. A course writes its files in a slot of their
-//! own ([`Level::LOCAL_COURSE`], which staging uses for nothing else) and sees staging
-//! through [`Apart`]: level 0 through the newest file there as it began (its base), and
-//! above that the slot. No boot, upload or prune reads the slot, in this process or a later
-//! one. The boot that lists the replica settles it first (`Actor::boot_listed`): with the
-//! replica's newest transaction at or below the newest level-0 file, every file in the slot is
-//! above the replica, and is moved up to level 0 to be judged as any pending file is; with
-//! the replica past it, the slot's files are deleted, and the boot decides as if no course
-//! had run. On disk the slot is the directory `ltx/8` in the meta directory, beside the
-//! `ltx/0` Go and every build of this engine stage in. Neither Go nor an older build reads
-//! it, so one that runs after a course stages over the same transactions at level 0; the
-//! settling boot sees level 0 past the slot's oldest file and deletes the slot.
+//! At level 0, as Go keeps them and as a booted engine does. A course stages with no listing,
+//! so when staging was behind the replica as the course began (its newest files deleted, an
+//! old copy of the directory put back), its files number transactions the replica already
+//! holds, with other content. That case is out of scope (`docs/decisions/D435.md`): the boot
+//! that lists the replica judges the files as it judges any staged files, finds replica files
+//! above its own staging that nothing vouches for, and stops for another writer, loudly
+//! (`docs/decisions/D604.md`).
 
-use lsr_ltx::{Timestamp, Txid};
+use lsr_ltx::Timestamp;
 
-use super::apart::{Apart, raise_course};
 use super::parts::{Course, Engine, Stop, Tail};
-use super::{
-    Actor, BootStep, Env, Event, Listed, Takeover, Task, Tick, Waits, boot_listing, boot_wal_of,
-    open_reader, wal_view,
-};
+use super::{Actor, Env, Event, Task, Tick, Waits, boot_wal_of, open_reader, wal_view};
 use crate::checkpoint::CheckpointState;
 use crate::fault::role::Role;
 use crate::fault::{Fault, Next};
-use crate::layout::{FileKey, Level};
+use crate::layout::FileKey;
 use crate::position::Position;
-use crate::reach::Remember;
-use crate::recover::{
-    NewestStagedFile, PositionSource, Recovered, newest_level_zero, recover_traced,
-};
+use crate::recover::{NewestStagedFile, PositionSource, Recovered, recover_traced};
 use crate::source::{Checkpointer, PageSource, WalSource};
-use crate::store::{PageLimit, exists};
-use crate::upload::{Unsent, drop_staged_from};
+use crate::store::exists;
 use crate::witness::{Base, Witnessed, scan};
 
 /// Whether this process may still try the local course.
@@ -76,21 +55,6 @@ pub(super) enum LocalTry {
     Open,
     /// Staging and the WAL were judged once, whatever the answer.
     Spent,
-}
-
-fn lend<'e, W, P, C, L, R>(
-    env: &'e mut Env<'_, W, P, C, L, R>,
-    staging: &'e Apart<'e, L>,
-) -> Env<'e, W, P, C, Apart<'e, L>, R> {
-    Env {
-        wal: &mut *env.wal,
-        db: &mut *env.db,
-        ck: &mut *env.ck,
-        staging,
-        remote: env.remote,
-        clock: env.clock,
-        notice: &mut *env.notice,
-    }
 }
 
 /// Proof that staging and the WAL agree, as of the reads that made it: every staged level-0
@@ -110,8 +74,6 @@ struct Agreed {
 pub(super) struct LocalAt {
     position: Position,
     tail: Tail,
-    /// The newest level-0 file under the course's own ([`Apart`]).
-    base: Option<Txid>,
 }
 
 impl LocalAt {
@@ -125,30 +87,16 @@ impl LocalAt {
 
     /// The course after a step left it at `position`.
     pub(super) const fn moved(self, position: Position, tail: Tail) -> Self {
-        Self {
-            position,
-            tail,
-            base: self.base,
-        }
-    }
-
-    /// The course after a boot moved its files up to level 0: the file it stands at is the
-    /// newest there.
-    const fn raised(self) -> Self {
-        Self {
-            base: Some(self.position.txid()),
-            ..self
-        }
+        Self { position, tail }
     }
 }
 
 impl Course {
-    /// The local course `agreed` proves, over level 0 through `base`.
-    const fn local(agreed: &Agreed, base: Option<Txid>) -> Self {
+    /// The local course `agreed` proves.
+    const fn local(agreed: &Agreed) -> Self {
         Self::Local(LocalAt {
             position: agreed.position,
             tail: Tail::Synced,
-            base,
         })
     }
 }
@@ -245,11 +193,7 @@ impl Actor {
         R: Role,
     {
         match self.engine.course {
-            Course::Local(at) => {
-                let staging = Apart::over(env.staging, at.base);
-                let mut env = lend(env, &staging);
-                self.wal_unit(&mut env, now, self.checkpoints()).await
-            }
+            Course::Local(_) => self.wal_unit(env, now, self.checkpoints()).await,
             Course::Unbooted | Course::Snapshot { .. } | Course::At { .. } => None,
         }
     }
@@ -281,13 +225,7 @@ impl Actor {
             | Tick::DeadlineReached(_)) => return other,
         };
         // A read that failed judges nothing: the next failed attempt asks again.
-        let Ok(base) = newest_level_zero(env.staging).await else {
-            return Tick::Ran { event, next };
-        };
-        let base = base.map(|info| info.key.range().max());
-        // With the slot's files: a course an earlier process began goes on from them.
-        let staging = Apart::over(env.staging, base);
-        let Ok(agreed) = agree::<W, _, R>(env.wal, &staging).await else {
+        let Ok(agreed) = agree::<W, _, R>(env.wal, env.staging).await else {
             return Tick::Ran { event, next };
         };
         self.kept.local = LocalTry::Spent;
@@ -295,7 +233,7 @@ impl Actor {
             return Tick::Ran { event, next };
         };
         self.engine = Engine {
-            course: Course::local(&agreed, base),
+            course: Course::local(&agreed),
             checkpoint: CheckpointState::boot(now),
             witnesses: agreed.tokens.into_iter().collect(),
             ..Engine::fresh()
@@ -306,79 +244,6 @@ impl Actor {
             event: handed(event, Task::Sync, Task::Upload),
             next: Next::Now,
         }
-    }
-
-    /// The boot's listing ([`boot_listing`]), with the files a local course left in its slot
-    /// settled before anything is made of it (the module docs say why they are kept apart).
-    /// The slot is looked at on every boot whose listing answers, whatever this process
-    /// knows: the course may have been an earlier process's. The listing stands whatever
-    /// became of the slot: what it decided is about keys the replica holds, and files that
-    /// moved up are all above those.
-    pub(super) async fn boot_listed<W, P, C, L, R>(
-        &mut self,
-        env: &mut Env<'_, W, P, C, L, R>,
-        takeover: Takeover,
-        unsent: &Unsent<'_>,
-    ) -> Result<Listed, BootStep>
-    where
-        L: Role,
-        R: Role,
-    {
-        let denied = &mut self.kept.scratch_sweep_denied;
-        let listed = boot_listing(env.staging, env.remote, denied, takeover).await?;
-        self.settle_course(env.staging, listed.upload.confirmed(), unsent)
-            .await?;
-        Ok(listed)
-    }
-
-    /// Settles the files in the course's slot, if it holds any, against the replica as
-    /// the boot just listed it: `held` is its newest transaction at any level (the listing
-    /// is not made again, a request Go's boot does not make). At or below the newest
-    /// level-0 staged file: every file in the slot is above the replica, as a file staged
-    /// after a boot is, and moves up to level 0. Past it: the slot's files number
-    /// transactions the replica holds, so they are deleted and a course in progress ends.
-    ///
-    /// They are deleted too when level 0 ends past the slot's oldest file. A course writes
-    /// above level 0 and a move copies the oldest first, so neither leaves that: a build that
-    /// does not know the slot (an older one, or Go) staged from where the course began, and
-    /// moving the slot up would put the course's files over its files.
-    ///
-    /// Called once the boot's own listing answered, so a boot that cannot reach the replica
-    /// leaves staging as it found it.
-    pub(super) async fn settle_course<L: Role>(
-        &mut self,
-        staging: &L,
-        held: Option<Txid>,
-        unsent: &Unsent<'_>,
-    ) -> Result<(), Fault> {
-        let slot = staging
-            .list(Level::LOCAL_COURSE, None, PageLimit::ONE)
-            .await
-            .map_err(|err| L::fault(&err))?;
-        let Some(oldest) = slot.files.first().map(|info| info.key.range().max()) else {
-            return Ok(());
-        };
-        let base = newest_level_zero(staging)
-            .await?
-            .map(|info| info.key.range().max());
-        if held > base || base > Some(oldest) {
-            drop_staged_from(
-                &Apart::over(staging, None),
-                Txid::MIN,
-                unsent,
-                Remember::NothingSent,
-            )
-            .await?;
-            if matches!(self.engine.course, Course::Local(_)) {
-                self.leave_local();
-            }
-            return Ok(());
-        }
-        raise_course(staging, unsent).await?;
-        if let Course::Local(at) = self.engine.course {
-            self.engine.course = Course::Local(at.raised());
-        }
-        Ok(())
     }
 
     /// `tick`, the end of a boot attempt. One that deleted staged files before it failed (a
@@ -397,8 +262,7 @@ impl Actor {
             return tick;
         };
         let key = FileKey::staged(at.position().txid());
-        let staging = Apart::over(env.staging, at.base);
-        if matches!(exists(&staging, &key).await, Ok(true)) {
+        if matches!(exists(env.staging, &key).await, Ok(true)) {
             // The attempt had its turn ahead of the course's own steps.
             self.engine.syncs_ahead = 0;
             return tick;

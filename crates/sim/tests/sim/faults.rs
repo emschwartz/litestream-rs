@@ -475,11 +475,6 @@ fn store_down_across_a_restart() {
 }
 
 #[test]
-fn a_long_course_moves_up_in_one_boot() {
-    run(scenario::a_long_course_moves_up_in_one_boot);
-}
-
-#[test]
 fn store_down_and_the_course_truncates() {
     run(scenario::store_down_and_the_course_truncates);
 }
@@ -507,11 +502,6 @@ fn store_returns_after_the_wal_was_regrown() {
 #[test]
 fn store_returns_after_the_wal_lost_its_header() {
     run(scenario::store_returns_after_the_wal_lost_its_header);
-}
-
-#[test]
-fn store_returns_unreadable_after_staging_fell_behind() {
-    run(scenario::store_returns_unreadable_after_staging_fell_behind);
 }
 
 #[test]
