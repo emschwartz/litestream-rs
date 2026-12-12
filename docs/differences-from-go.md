@@ -37,7 +37,7 @@ The replicator saves each batch of changes in its working folder (the folder whe
 
 - **The working folder is put back from a backup that does not match the database**, for example one taken before the database was rolled back or replaced. The files waiting in that folder are uploaded, although they belong to the other history. A restore of the newest state is still right. A restore to a point in time that those files cover returns the other history's data.
 - **A waiting file is altered on purpose so that it still passes the checks.** It is uploaded.
-- **The power fails on a disk that loses data it had reported as written.** The database can come back without its last changes while files that hold them are still waiting. Those files are uploaded, so the replica holds changes the database lost. If the application then writes different changes over the same part of the WAL, that is noticed only while the local copy of the uploaded file still exists, about 30 seconds after its upload. After that it is not noticed.
+- **The power fails on a disk that loses data it had reported as written.** The database can come back without its last changes while files that hold them are still waiting. Those files are uploaded, so the replica holds changes the database lost. If the application then writes different changes over the same part of the WAL, litestream-rs notices it when the newest file it staged records the WAL's checksum chain (every file litestream-rs writes does) and takes a snapshot ([decisions/D449.md](decisions/D449.md)); with a file written by Go or an older version it compares only the last page, as Go does ([decisions/D607.md](decisions/D607.md)). Go does not notice.
 
 ## Different: litestream-rs stops or refuses, Go carries on
 
