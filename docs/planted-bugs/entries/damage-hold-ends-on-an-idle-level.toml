@@ -1,6 +1,6 @@
-# A level held over a damaged input is released whenever a whole listing plans nothing for it,
-# though a level also plans nothing while its source waits behind a failed merge: the hold
-# ends with the damaged input still standing (docs/decisions/D458.md).
+# A level held over a damaged input is released by any whole listing, though a level also plans
+# nothing while its source waits behind a failed merge: the hold ends with the damaged input
+# still standing (docs/decisions/D458.md).
 name = "damage-hold-ends-on-an-idle-level"
 fix = "plant"
 package = "lsr-core"

@@ -1,14 +1,13 @@
-diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index b24ef8666..3c72d0139 100644
---- a/crates/core/src/maintain.rs
-+++ b/crates/core/src/maintain.rs
-@@ -638,6 +638,9 @@ fn decide(
-     }
-     for level in levels {
-         let step = plan_level(inventory, now, config, *level, state, resolved, View::Whole)?;
-+        if matches!(step, Step::Idle) {
-+            state.settle_damage(&Inventory::default(), true);
-+        }
-         if let Some(job) = absorb(step, &mut until) {
-             return Ok(Decided::job(job, gate));
+diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
+index 40d2d4800..5e2e98644 100644
+--- a/crates/core/src/maintain/state.rs
++++ b/crates/core/src/maintain/state.rs
+@@ -328,7 +328,7 @@ impl MaintainState {
+                     .level(input.level())
+                     .iter()
+                     .any(|f| f.key == input);
+-            if covered || gone {
++            if covered || gone || whole {
+                 *retry = retry.released();
+             }
          }

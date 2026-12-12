@@ -1431,7 +1431,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestStore_CompactDB" = { counterpart = "lsr-core::maintain::tests::level_one_goes_before_level_two_and_both_before_the_snapshot" }
 "TestStore_CompactDB/DBNotReady" = { counterpart = "lsr-core::maintain::tests::an_empty_replica_with_nothing_published_has_nothing_to_do" }
 "TestStore_CompactDB/L1" = { counterpart = "lsr-core::maintain::tests::level_one_compacts_the_whole_source_when_the_destination_is_empty" }
-"TestStore_CompactDB/L1NoProgress" = { counterpart = ["lsr-core::maintain::tests::a_level_with_nothing_above_its_destination_is_idle_with_no_wake_time", "lsr-core::maintain::tests::schedule_reads_only_lasts_with_work"] }
+"TestStore_CompactDB/L1NoProgress" = { counterpart = ["lsr-core::maintain::tests::a_level_with_nothing_above_its_destination_is_idle_with_no_wake_time"] }
 "TestStore_CompactDB/Snapshot" = { counterpart = "lsr-core::maintain::tests::a_first_snapshot_is_due_at_once" }
 "TestStore_CompactDB/SnapshotNoProgress" = { counterpart = "lsr-core::maintain::tests::an_idle_database_writes_no_snapshot_however_old_the_last_one" }
 "TestStore_Integration" = { counterpart = ["lsr-sim::sim::fixed_seeds::fixed::seeds_1_to_8", "lsr-compat::compat::live_source::live_sync_chain_restores"] }

@@ -125,3 +125,42 @@ fn an_exempt_key_excuses_no_other() {
     after(delete(&[bad, early], 60), &[bad]).unwrap_err();
     assert_eq!(early.range().max(), txid(30));
 }
+
+/// A bucket lists whole seconds, so a file the engine aged by its listed time may be a
+/// second younger by its created-at time than the window says: a snapshot created 900 ms
+/// inside the window, in the second the window begins, may go; one in the next second may not.
+#[test]
+fn a_file_created_in_the_second_the_window_ends_may_go() {
+    let snapshot = |created_at: i64| {
+        let mut event = put(9, 1, 5, 0);
+        if let RecorderEvent::Put {
+            created_at: time, ..
+        } = &mut event
+        {
+            *time = Timestamp::from_unix_millis(created_at);
+        }
+        event
+    };
+    let window = 24 * HOUR;
+    let high = 10 * window;
+    let judged = |created_at: i64| {
+        let delete = RecorderEvent::Delete {
+            keys: vec![fkey(9, 1, 5)],
+            at: Timestamp::from_unix_millis(high),
+            high: Timestamp::from_unix_millis(high),
+        };
+        deletes(vec![snapshot(created_at), delete], WINDOWS, &[])
+    };
+    let boundary = high - window;
+    assert_eq!(
+        judged(boundary + 900),
+        Ok(DeletesJudged {
+            aged: 1,
+            compacted: 0
+        })
+    );
+    assert!(matches!(
+        judged(boundary + 1_000),
+        Err(Violation::RetentionTooEager { .. })
+    ));
+}

@@ -1,19 +1,19 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index b8b4d0644..67e99f22e 100644
+index f0965c748..52d395082 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -731,8 +731,12 @@ fn plan_level(
+@@ -714,8 +714,12 @@ fn plan_level(
      ) else {
-         return Ok(Step::Idle);
+         return Step::Idle;
      };
 -    if let Some(retry) = state.backing_off_until(dst, now) {
--        return Ok(Step::Wait(retry));
+-        return Step::Wait(retry);
 +    let late = std::time::Duration::from_secs(if state.held_over_damage() { 270 } else { 0 });
 +    if let Some(retry) = now
 +        .checked_sub(late)
 +        .and_then(|then| state.backing_off_until(dst, then))
 +    {
-+        return Ok(Step::Wait(retry.saturating_add(late)));
++        return Step::Wait(retry.saturating_add(late));
      }
      let dst_files = inventory.level(dst);
      let dst_last = dst_files.last();

@@ -1,13 +1,13 @@
-diff --git a/crates/core/src/created_at.rs b/crates/core/src/created_at.rs
-index 21c5975be..3fedcbb82 100644
---- a/crates/core/src/created_at.rs
-+++ b/crates/core/src/created_at.rs
-@@ -75,7 +75,7 @@ impl Known {
-         if info.created_at().is_none() {
-             return;
-         }
+diff --git a/crates/core/src/known.rs b/crates/core/src/known.rs
+index 62163818a..fa34885a9 100644
+--- a/crates/core/src/known.rs
++++ b/crates/core/src/known.rs
+@@ -39,7 +39,7 @@ impl Known {
+ 
+     /// Remembers `info`, the store's answer to a put of this process.
+     pub(crate) fn put(&mut self, info: FileInfo) {
 -        let cap = Self::cap(info.key.level());
 +        let cap = if info.key.level() == Level::ZERO { MAX_KNOWN } else { 1 };
          let files = self.levels.entry(info.key.level()).or_default();
-         files.insert(info.key.range().max(), info);
+         files.insert(info.key.range().max(), (info.key, info.size));
          while files.len() > cap {

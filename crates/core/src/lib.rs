@@ -35,6 +35,7 @@ mod failstop;
 mod fault;
 mod identity;
 mod inventory;
+mod known;
 mod layout;
 mod ltx_read;
 mod maintain;

@@ -868,7 +868,6 @@ fn a_compaction_that_finds_an_input_gone_owes_a_whole_listing() {
     let tick = Tick::Ran {
         event: Event::Maintained {
             event: MaintainedEvent::Replan,
-            created_at_read: 0,
         },
         next: Next::Now,
     };

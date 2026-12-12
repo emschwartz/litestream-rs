@@ -330,12 +330,9 @@ fn as_of_created_at_reads_go_side_by_side() {
     }
 }
 
-// A level-0 retention tick: list every level, read the created-at times the
-// decision needs (the 300 level-0 files, among others), then delete the
-// chosen keys. DeleteObjects takes 1000 keys, so a job is one request.
-// Depth: the listing's, plus the HEAD waves (ceil(HEADs / width), with slack
-// for batches the decision cuts short), plus the delete. A serial tick is
-// every request in a row (331 here).
+// A level-0 retention tick: list every level, then delete the chosen keys. The listing's
+// times decide, so no HEAD is sent. DeleteObjects takes 1000 keys, so a job is one request.
+// Depth: the listing's, plus the delete. A serial tick is every request in a row.
 #[test]
 fn level_zero_retention_tick_is_shallow() {
     let rig = Rig::build();
@@ -346,11 +343,9 @@ fn level_zero_retention_tick_is_shallow() {
         block_on(async {
             let inventory = Inventory::load(&store).await.unwrap();
             let state = MaintainState::default();
-            let mut step = |resolved: &lsr_core::ResolvedCreatedAt| {
-                due(&inventory, now, &config, Some(txid(TXNS)), &state, resolved)
-            };
-            let resolved = resolve(&store, &mut step).await.unwrap();
-            let Due::Run(Job::Delete(job)) = resolved.value else {
+            let Due::Run(Job::Delete(job)) =
+                due(&inventory, now, &config, Some(txid(TXNS)), &state)
+            else {
                 panic!("expected a delete job");
             };
             let outcome = run_delete(&job, &store).await;
@@ -365,7 +360,8 @@ fn level_zero_retention_tick_is_shallow() {
     );
     assert_eq!(tally.list, 19, "one LIST per page");
     let slack = 8;
-    let depth = 10 + waves(tally.head, HEAD_WIDTH) + slack + tally.delete;
+    assert_eq!(tally.head, 0, "no created-at time is read");
+    let depth = 10 + slack + tally.delete;
     assert!(
         tally.rounds <= depth,
         "{} round trips, bound {depth} ({tally:?})",
