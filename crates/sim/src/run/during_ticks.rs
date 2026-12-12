@@ -369,7 +369,9 @@ impl Runner {
                     self.report.reach.bump("restore.during.late_file");
                 } else if self.stamps_straddle(at, restored.reached().max(*began)) {
                     self.report.reach.bump("restore.during.backwards_stamps");
-                } else if self.resent_key_changed_since(active.began) {
+                } else if self
+                    .resent_key_changed_since(active.began, restored.reached().max(*began))
+                {
                     self.report.reach.bump("restore.during.resent_key");
                 } else {
                     return Err(fault(DuringFault::Differs));
@@ -420,21 +422,18 @@ impl Runner {
 }
 
 impl Runner {
-    /// Whether, since the recorder held `began` events, a level-0 or snapshot file was put whose
-    /// created-at time is before `instant`, the only files `AsOf` admits
-    /// (docs/decisions/D476.md). Such a file is an upload that waited in staging, or a snapshot
-    /// stamped when it began, so an `AsOf` made before it landed may give an older state than one
-    /// made after. A compaction's output carries no commit the replica lacked, so it is not counted.
     /// Whether, since the recorder's length `began`, the replica changed a file over a
     /// level-0 key that may hold either of two contents ([`World::resent_keys`], the accepted
     /// limit of `docs/decisions/D600.md`): a put or delete of the key, or a put of a file whose
-    /// range covers it (a compaction or snapshot made from the other content). An `AsOf`
+    /// range covers it (a compaction or snapshot made from the other content). Only a key at or
+    /// below `through`, the furthest the restore reached or was expected to, counts: an `AsOf`
     /// restore through that id may then read the other content, and the judge below still
     /// holds the result to a committed state, with either content.
     ///
     /// [`World::resent_keys`]: crate::world::World::resent_keys
-    fn resent_key_changed_since(&self, began: usize) -> bool {
-        let resent = self.w.resent_keys();
+    fn resent_key_changed_since(&self, began: usize, through: Txid) -> bool {
+        let mut resent = self.w.resent_keys();
+        resent.retain(|r| r.range().min() <= through);
         let covers = |key: &FileKey| {
             resent.iter().any(|r| {
                 key.range().min() <= r.range().max() && r.range().min() <= key.range().max()
@@ -451,6 +450,11 @@ impl Runner {
             })
     }
 
+    /// Whether, since the recorder held `began` events, a level-0 or snapshot file was put whose
+    /// created-at time is before `instant`, the only files `AsOf` admits
+    /// (docs/decisions/D476.md). Such a file is an upload that waited in staging, or a snapshot
+    /// stamped when it began, so an `AsOf` made before it landed may give an older state than one
+    /// made after. A compaction's output carries no commit the replica lacked, so it is not counted.
     fn commit_arrived_stamped_before(&self, began: usize, instant: Timestamp) -> bool {
         self.w
             .remote_recorder
