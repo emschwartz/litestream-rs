@@ -16,7 +16,11 @@
 # 100 s alone and timed out on macOS CI. The fault VFS now skips sleeps while that reader is open
 # (FaultVfs::skip_sleeps), and the test takes 14 s in a parallel run of the matrices. It is also above the 60 s `PATIENCE` of the cli and replica
 # tests (their own bounded wait fails first, with its own message) and far below every CI job's
-# `timeout-minutes`. The overrides below are for the tests that only run from a recipe, each
+# `timeout-minutes`. The fault matrices that took 30 s alone (the read and sync errors) are one test
+# per file kind and placement (`matrix_tests!` in crates/sqlite/tests/sqlite/faults.rs): a full run
+# on a 4-core CI runner took the sync one past 180 s once (its read-error sibling took 150 s in the
+# same run), from load; 64 runs alone and in parallel never stalled. The overrides below are for the
+# tests that only run from a recipe, each
 # below the timeout of the job that runs it.
 
 [profile.default]

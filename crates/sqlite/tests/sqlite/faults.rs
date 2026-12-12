@@ -169,17 +169,38 @@ fn each_step_both<B: Backend>(kind: FileKind, op: Op, effect: Effect) -> Vec<Out
         .collect()
 }
 
+/// Defines one test per file kind and placement for a matrix of `each_step`. The read and sync
+/// matrices are the slowest tests in the suite (30 s alone, five times that on a loaded CI
+/// runner), and one test per matrix had no margin under nextest's per-test limit
+/// (`.config/nextest.toml`). The cases are the same; each test runs a quarter of them.
+macro_rules! matrix_tests {
+    ($($name:ident: $kind:expr, $placement:expr => $case:ident;)*) => {$(
+        #[test]
+        fn $name() {
+            $case($kind, $placement);
+        }
+    )*};
+}
+
 /// A read error on the database file (the engine's page reads, SQLite's own) or on the WAL
 /// (SQLite's checkpoint reads it; the engine reads the WAL with its own descriptor).
-#[test]
-fn a_read_error_at_each_step_of_a_cycle_is_retried_and_loses_nothing() {
-    for kind in [FileKind::Main, FileKind::Wal] {
-        let outcomes = each_step_both::<Sqlite>(kind, Op::Read, Effect::Error(Op::Read.error()));
-        assert!(
-            outcomes.iter().all(|o| !o.faults.is_empty()),
-            "every step's read is the engine's to see: {outcomes:?}"
-        );
-    }
+fn read_error_matrix(kind: FileKind, placement: Placement) {
+    let outcomes = each_step::<Sqlite>(placement, kind, Op::Read, Effect::Error(Op::Read.error()));
+    assert!(
+        outcomes.iter().all(|o| !o.faults.is_empty()),
+        "every step's read is the engine's to see: {outcomes:?}"
+    );
+}
+
+matrix_tests! {
+    a_read_error_on_the_database_at_each_step_of_a_cycle_in_process_is_retried_and_loses_nothing:
+        FileKind::Main, Placement::InProcess => read_error_matrix;
+    a_read_error_on_the_database_at_each_step_of_a_cycle_in_a_child_is_retried_and_loses_nothing:
+        FileKind::Main, Placement::SeparateProcess => read_error_matrix;
+    a_read_error_on_the_wal_at_each_step_of_a_cycle_in_process_is_retried_and_loses_nothing:
+        FileKind::Wal, Placement::InProcess => read_error_matrix;
+    a_read_error_on_the_wal_at_each_step_of_a_cycle_in_a_child_is_retried_and_loses_nothing:
+        FileKind::Wal, Placement::SeparateProcess => read_error_matrix;
 }
 
 /// A write error: SQLite's backfill of the database file, and the WAL frames of the engine's
@@ -213,27 +234,35 @@ fn a_short_write_at_each_step_of_a_cycle_is_disk_full_and_loses_nothing() {
 /// with `WalSyncFailed`, nothing of that WAL generation is staged until a sync succeeds, and the
 /// next try goes on, as Go does (`docs/decisions/D173.md`). Under the strict responses it would
 /// stop.
-#[test]
-fn a_sync_error_at_each_step_of_a_cycle_is_retried_and_loses_nothing() {
-    for kind in [FileKind::Main, FileKind::Wal] {
-        let outcomes = each_step_both::<Sqlite>(kind, Op::Sync, Effect::Error(Op::Sync.error()));
+fn sync_error_matrix(kind: FileKind, placement: Placement) {
+    let outcomes = each_step::<Sqlite>(placement, kind, Op::Sync, Effect::Error(Op::Sync.error()));
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| match (o.faults.first(), o.degraded.first()) {
+                (Some(Fault::LocalIo), None) => true,
+                (_, Some(DegradedCause::WalSyncFailed)) => kind == FileKind::Wal,
+                (Some(_) | None, _) => false,
+            }),
+        "{outcomes:?}"
+    );
+    if kind == FileKind::Wal {
         assert!(
-            outcomes
-                .iter()
-                .all(|o| match (o.faults.first(), o.degraded.first()) {
-                    (Some(Fault::LocalIo), None) => true,
-                    (_, Some(DegradedCause::WalSyncFailed)) => kind == FileKind::Wal,
-                    (Some(_) | None, _) => false,
-                }),
-            "{outcomes:?}"
+            outcomes.iter().any(|o| !o.degraded.is_empty()),
+            "the engine syncs the WAL in a cycle: {outcomes:?}"
         );
-        if kind == FileKind::Wal {
-            assert!(
-                outcomes.iter().any(|o| !o.degraded.is_empty()),
-                "the engine syncs the WAL in a cycle: {outcomes:?}"
-            );
-        }
     }
+}
+
+matrix_tests! {
+    a_sync_error_on_the_database_at_each_step_of_a_cycle_in_process_is_retried_and_loses_nothing:
+        FileKind::Main, Placement::InProcess => sync_error_matrix;
+    a_sync_error_on_the_database_at_each_step_of_a_cycle_in_a_child_is_retried_and_loses_nothing:
+        FileKind::Main, Placement::SeparateProcess => sync_error_matrix;
+    a_sync_error_on_the_wal_at_each_step_of_a_cycle_in_process_is_retried_and_loses_nothing:
+        FileKind::Wal, Placement::InProcess => sync_error_matrix;
+    a_sync_error_on_the_wal_at_each_step_of_a_cycle_in_a_child_is_retried_and_loses_nothing:
+        FileKind::Wal, Placement::SeparateProcess => sync_error_matrix;
 }
 
 /// The engine's checkpoint waits sleep through the VFS its connection opened the database with,
