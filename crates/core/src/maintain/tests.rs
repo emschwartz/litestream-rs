@@ -1264,40 +1264,6 @@ fn a_fill_that_waits_leaves_the_other_levels_to_compact() {
     assert_eq!(compact_job(&job).output_key(), key(1, 31, 33));
 }
 
-/// A rejected output is never an input, of a fill as of any compaction, and a level that holds
-/// one gains nothing before its delete: while the fill's level or one below holds one, the
-/// hole is neither closed nor planned past.
-#[test]
-fn a_fill_waits_for_the_delete_of_a_rejected_output_at_or_below_its_level() {
-    let files = inv(level_two_with_a_hole(T0 - 100_000));
-    let reject = |dst: u8, inputs: Vec<FileInfo>| {
-        let job = CompactJob::new(CompactionInputs::new(inputs).unwrap(), level(dst)).unwrap();
-        let mut state = MaintainState::default();
-        let failed = Outcome::Failed(MaintainError::OutputDistrusted {
-            key: job.output_key(),
-            source: CompactError::Dest(delete_fails()),
-        });
-        state.record(at(T0), &Job::Compact(job), &failed);
-        state
-    };
-    let fill = plan_fill(&files, at(T0), level(3), &MaintainState::default());
-    assert_eq!(compaction(fill.unwrap()).output_key(), key(2, 11, 20));
-    // In the level the fill reads.
-    let below = reject(1, l0_run(31, 33, T0));
-    assert_eq!(
-        plan_fill(&files, at(T0), level(3), &below),
-        Some(Step::Idle)
-    );
-    assert_eq!(level_step(&files, T0, 3, &below, View::Whole), Step::Idle);
-    // In the level the fill writes: the delete goes first.
-    let own = reject(2, level_one(&[(31, 40)]));
-    assert_eq!(plan_fill(&files, at(T0), level(3), &own), Some(Step::Idle));
-    // In the level above, which the fill neither reads nor writes.
-    let above = reject(3, vec![file(2, 31, 40, T0)]);
-    let fill = plan_fill(&files, at(T0), level(3), &above);
-    assert_eq!(compaction(fill.unwrap()).output_key(), key(2, 11, 20));
-}
-
 /// A fill that keeps failing waits out its own level's backoff: it is neither planned again at
 /// once nor given up for a compaction past the hole.
 #[test]
@@ -1560,10 +1526,10 @@ pub(super) fn lazy_due(
 ) -> (Due, Vec<FileKey>) {
     let store = lazy_store(files);
     let listing = load(&store);
-    let mut state = MaintainState::default();
+    let state = MaintainState::default();
     let mut asked = Vec::new();
     let mut step = |resolved: &ResolvedCreatedAt| {
-        let got = super::due(&listing, at(now), cfg, published, &mut state, resolved);
+        let got = super::due(&listing, at(now), cfg, published, &state, resolved);
         if let Resolve::Need(file) = &got {
             asked.push(file.first().key);
         }
@@ -2331,97 +2297,6 @@ fn run_delete_counts_tolerates_gone_keys_and_maps_a_store_error() {
 
 const REVIEW_DAY: i64 = 86_400_000;
 
-/// Rewrites `out` at half its length, as a store that acknowledged a short commit holds it.
-fn truncate_to_half(replica: &MemStore, out: &FileKey) {
-    block_on(async {
-        let whole = replica
-            .read(
-                out,
-                0,
-                crate::store::ReadLen::new(crate::store::ReadLen::MAX_RAW).unwrap(),
-            )
-            .await
-            .unwrap();
-        let created = load(replica).level(level(1))[0].created_at().unwrap().at();
-        let mut up = replica
-            .begin_upload(out, created, WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(&whole[..whole.len() / 2]).await.unwrap();
-        up.commit().await.unwrap();
-    });
-}
-
-/// A Retrying destination whose post-commit delete failed leaves a short
-/// object listed under the output key ("removed: false": compact.rs says the
-/// caller must not trust a listing of it). The next plan trusts it anyway:
-/// level 1 counts as done and retention deletes the inputs it "covers", so the
-/// only copy of transactions 2 to 4 is an object that does not decode.
-#[test]
-fn review_a_short_compaction_output_left_by_a_failed_commit_does_not_license_deleting_its_inputs() {
-    let (local, replica) = (MemStore::new(), MemStore::new());
-    // A snapshot this window, so no snapshot job is due today.
-    put(&replica, 9, 1, T0 + 1);
-    for n in 2..=5u64 {
-        let created = T0 + i64::try_from(n).unwrap() * 600_000;
-        put(&local, 0, n, created);
-        put(&replica, 0, n, created);
-    }
-    let cfg = Maintenance::new(
-        vec![secs(30)],
-        secs(24 * 3600),
-        secs(24 * 3600),
-        L0Retention::After(secs(300)),
-    )
-    .unwrap();
-    let now = at(T0 + 2 * 3_600_000);
-    let mut state = MaintainState::default();
-    let due = due_state(&load(&replica), now, &cfg, None, &mut state);
-    let Due::Run(Job::Compact(job)) = due else {
-        panic!("expected the level-1 job, got {due:?}")
-    };
-    let out = job.output_key();
-    replica.inject_failure_after_publish(StoreError::Corrupt {
-        key: Some(out),
-        cause: crate::store::CorruptCause::CommitSizeMismatch {
-            wrote: 1,
-            stored: 0,
-            removed: false,
-        },
-    });
-    // The executor's delete of the rejected output fails too.
-    replica.inject_failure(
-        StoreOp::Delete,
-        StoreError::Transient {
-            op: StoreOp::Delete,
-            kind: std::io::ErrorKind::TimedOut,
-        },
-    );
-    let ran = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
-    assert!(matches!(ran, Outcome::Failed(_)), "{ran:?}");
-    state.record(now, &Job::Compact(job.clone()), &ran);
-    // What the store holds after a size mismatch it could not remove.
-    truncate_to_half(&replica, &out);
-    let inputs: Vec<FileKey> = job.inputs().files().iter().map(|f| f.key).collect();
-    for _ in 0..10 {
-        match due_state(&load(&replica), now, &cfg, None, &mut state) {
-            Due::Run(Job::Delete(d)) => {
-                let doomed: Vec<&FileKey> =
-                    d.keys().iter().filter(|k| inputs.contains(k)).collect();
-                assert!(
-                    doomed.is_empty(),
-                    "deletes {doomed:?}, covered only by {out}, which the store holds short"
-                );
-                block_on(run_delete(&d, &replica));
-            }
-            Due::Run(Job::Compact(c)) => {
-                block_on(run_compact(&c, &Staging(&local), &Replica(&replica)));
-            }
-            Due::Run(Job::Snapshot(_)) | Due::Wait { .. } => break,
-        }
-    }
-}
-
 /// Go runs each level and the snapshot on their own tickers, so one failing
 /// level never stops a snapshot. Here `due` returns the first ready job, and a
 /// level-1 job whose local input does not decode is ready again on every
@@ -2631,97 +2506,6 @@ fn a_create_only_output_refused_before_its_key_never_deletes_the_output_there() 
         "{again:?}"
     );
     assert_eq!(whole(&replica, &job.output_key()), held);
-}
-
-#[test]
-fn a_distrusted_output_holds_retention_until_deleted() {
-    let (local, replica, mut state, job) = rejected_setup();
-    replica.inject_failure_after_publish(corrupt_output_error(false));
-    replica.inject_failure(StoreOp::Delete, delete_fails());
-    let ran = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
-    assert!(
-        matches!(ran, Outcome::Failed(MaintainError::OutputDistrusted { .. })),
-        "{ran:?}"
-    );
-    let now = at(T0 + 3_600_000);
-    state.record(now, &Job::Compact(job.clone()), &ran);
-    let out = job.output_key();
-    // The level's delete is the next job once its backoff has passed.
-    let later = at(T0 + 3_700_000);
-    let Due::Run(Job::Delete(delete)) =
-        due_state(&load(&replica), later, &defaults(), None, &mut state)
-    else {
-        panic!("expected the output's delete")
-    };
-    assert_eq!(delete.keys(), [out]);
-    // While it is listed, retention holds (level 1 is backing off, so it is reached).
-    let held = due_state(
-        &load(&replica),
-        at(T0 + 3_605_000),
-        &defaults(),
-        None,
-        &mut state,
-    );
-    assert!(
-        matches!(&held, Due::Wait { held: Some(RetentionHold::OutputDistrusted { key }), .. } if *key == out),
-        "{held:?}"
-    );
-    let done = block_on(run_delete(&delete, &replica));
-    state.record(later, &Job::Delete(delete), &done);
-    let after = due_state(&load(&replica), later, &defaults(), None, &mut state);
-    assert!(
-        !matches!(
-            after,
-            Due::Wait {
-                held: Some(RetentionHold::OutputDistrusted { .. }),
-                ..
-            }
-        ),
-        "{after:?}"
-    );
-}
-
-/// A level holding a distrusted output, after the delete that should remove it.
-fn distrusted_setup() -> (MemStore, MaintainState, DeleteJob, Timestamp) {
-    let (local, replica, mut state, job) = rejected_setup();
-    replica.inject_failure_after_publish(corrupt_output_error(false));
-    replica.inject_failure(StoreOp::Delete, delete_fails());
-    let ran = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
-    state.record(at(T0 + 3_600_000), &Job::Compact(job), &ran);
-    let later = at(T0 + 3_700_000);
-    let Due::Run(Job::Delete(delete)) =
-        due_state(&load(&replica), later, &defaults(), None, &mut state)
-    else {
-        panic!("expected the output's delete")
-    };
-    (replica, state, delete, later)
-}
-
-/// A failed delete of a distrusted output backs its level off, as a failed
-/// compaction does: the second failure at the level waits twenty seconds.
-#[test]
-fn a_failed_delete_of_a_distrusted_output_backs_its_level_off() {
-    let (_replica, mut state, delete, later) = distrusted_setup();
-    let job = Job::Delete(delete);
-    let failed = Outcome::Failed(MaintainError::Delete(delete_fails()));
-    state.record(later, &job, &failed);
-    assert_eq!(
-        state.retry_at(&job, later),
-        Some(at(T0 + 3_700_000 + 20_000))
-    );
-}
-
-/// A distrusted output that is gone from the listing, however it went, is
-/// forgotten: its delete is not planned again.
-#[test]
-fn a_distrusted_output_gone_from_the_listing_is_forgotten() {
-    let (replica, mut state, delete, later) = distrusted_setup();
-    block_on(replica.delete(delete.keys())).unwrap();
-    let after = due_state(&load(&replica), later, &defaults(), None, &mut state);
-    assert!(
-        !matches!(&after, Due::Run(Job::Delete(job)) if job.keys() == delete.keys()),
-        "{after:?}"
-    );
 }
 
 fn level_one_run(due: &Due) -> Option<(u64, u64)> {
@@ -3095,7 +2879,7 @@ fn gate_of(config: &Maintenance, published: Option<Txid>) -> Gate {
         at(T0 + 1_000),
         config,
         published,
-        &mut MaintainState::default(),
+        &MaintainState::default(),
         &ResolvedCreatedAt::default(),
     ) {
         Resolve::Done(decided) => decided.gate,
@@ -3113,16 +2897,6 @@ fn a_whole_decision_reports_whether_its_listing_passed_the_retention_gate() {
     assert_eq!(gate_of(&enforcing, Some(txid(2))), Gate::Held);
     let off = defaults().with_retention(RetentionMode::Off);
     assert_eq!(gate_of(&off, Some(txid(2))), Gate::Clear);
-}
-
-#[test]
-fn an_output_that_could_not_be_deleted_is_reported_as_distrusted_until_it_is_forgotten() {
-    let mut state = MaintainState::default();
-    assert!(!state.has_distrusted());
-    state.distrust_snapshot(key(9, 1, 5));
-    assert!(state.has_distrusted());
-    state.forget_unlisted(|_| false);
-    assert!(!state.has_distrusted());
 }
 
 /// The next window opens after an output created inside the current one, and not after one
@@ -3201,7 +2975,7 @@ fn a_staged_copy_bad_at_its_end_starts_the_merge_again_from_the_replica() {
 
 /// A hold over a damaged input ends only on what a listing shows of that input, never on the
 /// level planning nothing for another reason (`docs/decisions/D458.md`): here level 1 waits out
-/// a distrusted output, so level 2 has no inputs it may read, while the damaged one stands.
+/// a failed merge, so level 2 has no inputs it may read, while the damaged one stands.
 #[test]
 fn a_hold_over_a_damaged_input_ends_only_on_what_a_listing_shows() {
     let damaged = key(1, 5, 5);
@@ -3218,12 +2992,9 @@ fn a_hold_over_a_damaged_input_ends_only_on_what_a_listing_shows() {
         file(2, 1, 4, T0),
     ]);
     let mut state = held();
-    let distrusted = CompactJob::new(inputs(&[file(0, 6, 6, T0)]), level(1)).unwrap();
-    let failed = Outcome::Failed(MaintainError::OutputDistrusted {
-        key: key(1, 6, 6),
-        source: CompactError::Dest(delete_fails()),
-    });
-    state.record(at(T0 + 299_000), &Job::Compact(distrusted), &failed);
+    let one = CompactJob::new(inputs(&[file(0, 6, 6, T0)]), level(1)).unwrap();
+    let failed = Outcome::Failed(MaintainError::Compact(CompactError::Dest(delete_fails())));
+    state.record(at(T0 + 299_000), &Job::Compact(one), &failed);
     drop(due_state(
         &listed,
         at(T0 + 300_000),
@@ -3284,46 +3055,11 @@ fn a_transient_failure_of_a_held_level_keeps_its_hold() {
     assert!(state.held_over_damage(), "the input still stands");
 }
 
-/// A held level whose merge wrote an output the store kept at the wrong size, and whose delete of
-/// that output then succeeds, is still held: the delete says nothing of the damaged input, which
-/// the level's next merge reads again (`docs/decisions/D458.md`). The level is free to merge at
-/// once, as it is after any such delete.
-#[test]
-fn deleting_a_distrusted_output_keeps_the_hold_over_a_damaged_input() {
-    let damaged = key(1, 5, 5);
-    let mut state = MaintainState::default();
-    fail_a_compaction_at(&mut state, 2, vec![file(1, 5, 5, T0)]);
-    state.hold_over_damage(level(2), at(T0 + 300_000), Some(damaged));
-    let job = CompactJob::new(inputs(&[file(1, 5, 5, T0)]), level(2)).unwrap();
-    let output = key(2, 1, 5);
-    let failed = Outcome::Failed(MaintainError::OutputDistrusted {
-        key: output,
-        source: CompactError::Dest(delete_fails()),
-    });
-    state.record(at(T0 + 100_000), &Job::Compact(job), &failed);
-    let delete = Job::Delete(DeleteJob::new(vec![output]).unwrap());
-    let now = at(T0 + 101_000);
-    state.record(now, &delete, &Outcome::Deleted { count: 1 });
-    assert!(state.held_over_damage(), "the damaged input still stands");
-    assert_eq!(
-        state.backing_off_until(level(2), now),
-        None,
-        "free to merge at once"
-    );
-    assert_eq!(state.distrusted_at(level(2)), None);
-    state.settle_damage(&inv(vec![file(1, 5, 5, T0), file(2, 1, 4, T0)]), true);
-    assert!(state.held_over_damage(), "the input still stands");
-    state.settle_damage(&inv(vec![file(1, 5, 5, T0), file(2, 1, 5, T0)]), true);
-    assert!(!state.held_over_damage(), "a level-2 file now covers it");
-}
-
 /// What can happen to a level held over a damaged input without ending the hold.
 #[derive(Clone, Debug)]
 enum Keeps {
     /// A transient failure of the held level's merge.
     Fails,
-    /// A merge whose output the store kept at the wrong size, and the delete of that output.
-    DistrustedOutput,
     /// A failure at level 1 and at the snapshot's slot, and a merge into level 1 that worked.
     OtherLevels,
     /// A merge that found its inputs gone, and a delete of other files that failed.
@@ -3335,7 +3071,6 @@ enum Keeps {
 fn keeps() -> impl Strategy<Value = Keeps> {
     prop_oneof![
         Just(Keeps::Fails),
-        Just(Keeps::DistrustedOutput),
         Just(Keeps::OtherLevels),
         Just(Keeps::Nothing),
         Just(Keeps::ListingsThatSettleNothing),
@@ -3367,18 +3102,8 @@ proptest! {
         let mut now = T0;
         for (step, wait) in steps {
             now += wait;
-            let output = key(2, 1, 5);
             match step {
                 Keeps::Fails => state.record(at(now), &merge(), &failed()),
-                Keeps::DistrustedOutput => {
-                    let distrusted = Outcome::Failed(MaintainError::OutputDistrusted {
-                        key: output,
-                        source: CompactError::Dest(delete_fails()),
-                    });
-                    state.record(at(now), &merge(), &distrusted);
-                    let delete = Job::Delete(DeleteJob::new(vec![output]).unwrap());
-                    state.record(at(now), &delete, &Outcome::Deleted { count: 1 });
-                }
                 Keeps::OtherLevels => {
                     let one = CompactJob::new(inputs(&[file(0, 6, 6, T0)]), level(1)).unwrap();
                     state.record(at(now), &Job::Compact(one.clone()), &failed());

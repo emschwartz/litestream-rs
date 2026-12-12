@@ -12,16 +12,12 @@
 //! A [`Policy::Persistent`] fault is one that waiting alone is not expected to
 //! fix: the store refusing access, a corrupt object, a damaged WAL, a failed
 //! WAL sync, another writer.
-//! What happens then is configuration, one field of [`Responses`] per
-//! [`DegradedCause`] (`docs/PLAN.md`, the degraded-state section). [`Response::KeepTrying`]
-//! puts the task that failed in a degraded state: it retries with the doubling
-//! wait, capped at [`MAX_BACKOFF`] as Go's sync loop is, the other tasks keep
-//! running, and every retry that fails is reported. [`Response::Stop`] stops
-//! the whole engine for a person.
-//! [`Responses::GO_LIKE`] (the default) keeps trying everywhere except on
-//! another writer; [`Responses::STRICT`] stops on every cause.
+//! What happens then is fixed (`docs/decisions/D610.md`). Another writer stops the whole
+//! engine for a person. Every other cause puts the task that failed in a degraded state: it
+//! retries with the doubling wait, capped at [`MAX_BACKOFF`] as Go's sync loop is, the other
+//! tasks keep running, and every retry that fails is reported.
 //!
-//! What keeping trying never does, whatever the configuration, follows from
+//! What keeping trying never does follows from
 //! the code rather than from a check of the response: the engine has one
 //! replica and never writes anywhere else; a WAL frame reaches a staged file
 //! only from a scan that verified it; and every snapshot first scans the whole
@@ -492,7 +488,7 @@ pub enum StopCause {
 }
 
 /// A failure that waiting alone is not expected to fix. The configured
-/// [`Responses`] say whether the engine keeps trying or stops.
+/// Another writer stops the engine; every other cause keeps trying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DegradedCause {
     /// The store refuses access, or could not be reached securely; the kind
@@ -701,182 +697,39 @@ impl DegradedCause {
     }
 }
 
-/// What the engine does about one [`DegradedCause`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Response {
-    /// The task that failed is degraded and retries with the capped doubling
-    /// wait; the other tasks keep running.
-    KeepTrying,
-    /// The engine stops until a person restarts it.
-    Stop,
-}
-
-/// What the engine does when the replica holds another writer's files.
-/// Its own type: continuing damages the history, so it cannot be set by
-/// copying another cause's [`Response`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OtherWriter {
-    /// The engine stops: no upload, no compaction, no delete.
-    Stop,
-    /// The engine boots again and snapshots after the other writer's newest
-    /// transaction, so the replica's one history interleaves two databases,
-    /// and retention may delete the other writer's files.
-    ContinueAndInterleaveHistories,
-}
-
-/// The response to each persistent cause: one named field per cause, never a
-/// map, so a new cause does not build until every preset names its response.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Responses {
-    /// The store does not accept the credentials.
-    pub credentials: Response,
-    /// A policy refuses a request the credentials are accepted for.
-    pub permission_denied: Response,
-    /// The host clock is too far from the store's.
-    pub clock_skew: Response,
-    /// The bucket does not exist.
-    pub bucket_missing: Response,
-    /// The TLS handshake or certificate check failed.
-    pub tls: Response,
-    /// The store refuses a request outright.
-    pub store_refused: Response,
-    /// A replica object is corrupt.
-    pub remote_corrupt: Response,
-    /// The replica went backwards. Keeping trying lists the replica again and
-    /// continues from what it now holds.
-    pub remote_regressed: Response,
-    /// A committed WAL frame is corrupt. Keeping trying rescans: nothing is
-    /// staged until the frame verifies or the WAL starts a new generation.
-    pub wal_corrupt: Response,
-    /// The WAL is truncated below its committed end.
-    pub wal_truncated: Response,
-    /// The WAL file was deleted.
-    pub wal_unlinked: Response,
-    /// The engine's fsync of the WAL failed. Keeping trying (the default, as Go, which never
-    /// syncs the WAL) reports `wal_sync_failed` and syncs again on the next try: nothing is
-    /// staged from frames the failed sync covered until a sync succeeds, and nothing is
-    /// remembered across a restart (`docs/decisions/D173.md`).
-    pub wal_sync_failed: Response,
-    /// The database's page size is not the replica's. Keeping trying never
-    /// writes the new size: the way out is a restart onto a new prefix.
-    pub page_size_changed: Response,
-    /// A database-file page differs from the page checksum table. Keeping
-    /// trying ships the page as the file holds it (the database the application
-    /// serves), keeps the task degraded and retention pinned until a verified
-    /// WAL frame rewrites the page or an operator accepts it.
-    pub database_page_mismatch: Response,
-    /// The replica's store cannot make a create-only write. Keeping trying uploads by replacing,
-    /// as Go does, with the upload task degraded until the process restarts (D79).
-    pub conditional_writes_unsupported: Response,
-    /// A condition the code rules out happened. Keeping trying rebuilds the
-    /// engine and boots again after the wait; it never continues from the
-    /// state the failure left.
-    pub bug: Response,
-    /// Another writer replicates into this replica.
-    pub other_writer: OtherWriter,
-}
-
-impl Responses {
-    /// Go's behaviour (the default): keep trying on every cause, stop on
-    /// another writer.
-    pub const GO_LIKE: Self = Self::all(Response::KeepTrying);
-
-    /// Stop on every cause.
-    pub const STRICT: Self = Self::all(Response::Stop);
-
-    /// `response` for every cause but the other writer, which always stops; the one place
-    /// that names every field, so a new cause does not build until it is named.
-    const fn all(response: Response) -> Self {
-        Self {
-            credentials: response,
-            permission_denied: response,
-            clock_skew: response,
-            bucket_missing: response,
-            tls: response,
-            store_refused: response,
-            remote_corrupt: response,
-            remote_regressed: response,
-            wal_corrupt: response,
-            wal_truncated: response,
-            wal_unlinked: response,
-            wal_sync_failed: response,
-            page_size_changed: response,
-            database_page_mismatch: response,
-            conditional_writes_unsupported: response,
-            bug: response,
-            other_writer: OtherWriter::Stop,
-        }
-    }
-
-    /// Whether `cause` stops the engine. A stall never does.
+impl DegradedCause {
+    /// Whether this cause stops the engine: only another writer does. Every other cause keeps
+    /// trying in a degraded state, as Go does (`docs/decisions/D610.md`).
     #[must_use]
-    pub const fn stops(&self, cause: DegradedCause) -> bool {
-        match self.action(cause) {
-            Action::Stop => true,
-            Action::Retry | Action::Relist | Action::Rebuild => false,
-        }
+    pub const fn stops(self) -> bool {
+        matches!(self.action(), Action::Stop)
     }
 
-    /// The response to one kind of access refusal.
-    const fn denied(&self, why: Denied) -> Response {
-        match why {
-            Denied::Credentials => self.credentials,
-            Denied::Permission => self.permission_denied,
-            Denied::ClockSkew => self.clock_skew,
-            Denied::BucketMissing => self.bucket_missing,
-            Denied::Tls => self.tls,
-        }
-    }
-
-    /// What the actor does about `cause`.
-    pub(crate) const fn action(&self, cause: DegradedCause) -> Action {
-        let response = match cause {
-            DegradedCause::StoreDenied(why) => self.denied(why),
-            DegradedCause::StoreRefused => self.store_refused,
-            DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_) => self.remote_corrupt,
-            DegradedCause::WalCorrupt => self.wal_corrupt,
-            DegradedCause::WalTruncated => self.wal_truncated,
-            DegradedCause::WalUnlinked => self.wal_unlinked,
-            DegradedCause::WalSyncFailed => self.wal_sync_failed,
-            DegradedCause::PageSizeChanged { .. } => self.page_size_changed,
-            DegradedCause::DatabasePageMismatch { .. } => self.database_page_mismatch,
-            DegradedCause::ConditionalWritesUnsupported => self.conditional_writes_unsupported,
-            DegradedCause::Stalled(_)
-            | DegradedCause::PendingCapReached
-            | DegradedCause::ReplicaHole => return Action::Retry,
-            DegradedCause::RemoteRegressed => {
-                return match self.remote_regressed {
-                    Response::KeepTrying => Action::Relist,
-                    Response::Stop => Action::Stop,
-                };
-            }
-            DegradedCause::Bug => {
-                return match self.bug {
-                    Response::KeepTrying => Action::Rebuild,
-                    Response::Stop => Action::Stop,
-                };
-            }
-            DegradedCause::OtherWriter => {
-                return match self.other_writer {
-                    OtherWriter::ContinueAndInterleaveHistories => Action::Rebuild,
-                    OtherWriter::Stop => Action::Stop,
-                };
-            }
-        };
-        match response {
-            Response::KeepTrying => Action::Retry,
-            Response::Stop => Action::Stop,
+    /// What the actor does about this cause.
+    pub(crate) const fn action(self) -> Action {
+        match self {
+            Self::StoreDenied(_)
+            | Self::StoreRefused
+            | Self::RemoteCorrupt
+            | Self::RootRefused(_)
+            | Self::WalCorrupt
+            | Self::WalTruncated
+            | Self::WalUnlinked
+            | Self::WalSyncFailed
+            | Self::PageSizeChanged { .. }
+            | Self::DatabasePageMismatch { .. }
+            | Self::ConditionalWritesUnsupported
+            | Self::Stalled(_)
+            | Self::PendingCapReached
+            | Self::ReplicaHole => Action::Retry,
+            Self::RemoteRegressed => Action::Relist,
+            Self::Bug => Action::Rebuild,
+            Self::OtherWriter => Action::Stop,
         }
     }
 }
 
-impl Default for Responses {
-    fn default() -> Self {
-        Self::GO_LIKE
-    }
-}
-
-/// What the actor does about a persistent cause, from its [`Response`].
+/// What the actor does about a persistent cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     /// Degrade the task and retry the same step after the wait.
@@ -906,8 +759,8 @@ pub enum Backoff {
 pub enum Policy {
     /// Try again after a wait.
     Retry(Backoff),
-    /// Keep trying in a degraded state, or stop: the configured [`Responses`]
-    /// for this cause decide.
+    /// Keep trying in a degraded state, or stop: [`DegradedCause::stops`]
+    /// says which.
     Persistent(DegradedCause),
     /// Stop: a drain's deadline passed with work left. Not configurable.
     Shutdown,
@@ -1206,9 +1059,7 @@ impl Fault {
     #[must_use]
     pub(crate) fn from_maintain(err: &MaintainError) -> Self {
         match err {
-            MaintainError::Compact(err) | MaintainError::OutputDistrusted { source: err, .. } => {
-                Self::from_compact(err)
-            }
+            MaintainError::Compact(err) => Self::from_compact(err),
             MaintainError::Delete(err) => Self::from_remote(err),
         }
     }

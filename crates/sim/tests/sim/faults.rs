@@ -1,7 +1,7 @@
 //! One scenario per fault: each drives the engine into that fault and checks
 //! what was seen, with the oracle judging the replica.
 
-use lsr_core::{Event, Responses, StopCause};
+use lsr_core::{Event, StopCause};
 use lsr_sim::Op;
 use lsr_sim::run::Seen;
 use lsr_sim::scenario::{
@@ -44,7 +44,7 @@ fn every_fault_has_a_scenario_or_a_reason() {
 }
 
 /// The scenarios of every fault whose policy can stop the engine or degrade
-/// a task, the end of a drain included (it stops under every response).
+/// a task, the end of a drain included.
 fn persistent_scenarios() -> Vec<(FaultKind, fn() -> Scenario)> {
     FaultKind::ALL
         .into_iter()
@@ -53,28 +53,7 @@ fn persistent_scenarios() -> Vec<(FaultKind, fn() -> Scenario)> {
         .collect()
 }
 
-/// Under the strict responses every persistent fault's scenario stops the
-/// engine with its cause.
-#[test]
-fn under_strict_every_persistent_scenario_stops_with_its_cause() {
-    for (kind, make) in persistent_scenarios() {
-        let scenario = make().under(Responses::STRICT);
-        assert!(!scenario.keeps_trying(), "{}", scenario.name);
-        let report = run_scenario(&scenario);
-        let report = report.unwrap_or_else(|why| panic!("{why}"));
-        let want = stop_of(kind).unwrap();
-        assert!(
-            report.seen.iter().any(|seen| matches!(
-                seen,
-                Seen::Stop(cause) if std::mem::discriminant(cause) == std::mem::discriminant(&want)
-            )),
-            "{} did not stop with {want:?}",
-            scenario.name
-        );
-    }
-}
-
-/// Under the default responses every persistent fault but another writer
+/// Every persistent fault but another writer
 /// (and the end of a drain) degrades a task instead, the oracle holds, and
 /// no engine stops (a drain may end at its deadline while the task is
 /// degraded). A scenario whose fault clears expects the task to
@@ -82,12 +61,12 @@ fn under_strict_every_persistent_scenario_stops_with_its_cause() {
 /// simulator cannot undo (a WAL cut short or unlinked stays so, and a page
 /// size change clears only through a restart).
 #[test]
-fn under_go_like_every_persistent_scenario_degrades_and_the_oracle_holds() {
+fn every_persistent_scenario_degrades_and_the_oracle_holds() {
     let mut recovers = std::collections::BTreeSet::new();
     for (kind, make) in persistent_scenarios() {
-        let scenario = make().under(Responses::GO_LIKE);
+        let scenario = make();
         let report = run_scenario(&scenario).unwrap_or_else(|why| panic!("{why}"));
-        let Some(cause) = persistent_of(kind).filter(|c| !Responses::GO_LIKE.stops(*c)) else {
+        let Some(cause) = persistent_of(kind).filter(|c| !c.stops()) else {
             continue;
         };
         assert!(scenario.keeps_trying(), "{}", scenario.name);
@@ -135,11 +114,11 @@ fn under_go_like_every_persistent_scenario_degrades_and_the_oracle_holds() {
     }
 }
 
-/// Another writer stops the engine under the default responses too, and
+/// Another writer stops the engine, and
 /// the cause stays: no later tick uploads or maintains.
 #[test]
-fn under_go_like_a_second_writer_stops_uploads_and_maintenance() {
-    let scenario = scenario::second_writer_mid_run().under(Responses::GO_LIKE);
+fn a_second_writer_stops_uploads_and_maintenance() {
+    let scenario = scenario::second_writer_mid_run();
     assert!(!scenario.keeps_trying());
     let report = run_scenario(&scenario).unwrap_or_else(|why| panic!("{why}"));
     assert!(report.seen.contains(&Seen::Stop(StopCause::OtherWriter)));

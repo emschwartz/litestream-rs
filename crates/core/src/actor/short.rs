@@ -14,11 +14,10 @@ pub(super) struct ShortPass {
 impl Actor {
     /// Whether the next maintenance pass may list a tail instead of the whole replica: the
     /// remembered newest files are valid and recent enough, and nothing needs a whole view
-    /// (a pinned restore point, a distrusted output).
+    /// (a pinned restore point).
     pub(super) fn short_pass_ok(&self, now: Timestamp) -> bool {
         let maintain = &self.engine.maintain;
         maintain.remembered.short_ok(now)
-            && !maintain.state.has_distrusted()
             && self.kept.kept_restore_point().is_none()
             && !self.doubt_open()
     }

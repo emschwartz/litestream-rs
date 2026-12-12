@@ -47,7 +47,7 @@ fn first_trip(seen: &[(i64, Option<Trip>)]) -> Option<i64> {
 #[test]
 fn a_refusal_at_boot_trips_until_the_first_listing() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.remote.inner.inject_failure(
         StoreOp::List,
         StoreError::Denied {
@@ -73,7 +73,7 @@ fn a_refusal_at_boot_trips_until_the_first_listing() {
 #[test]
 fn a_refused_scratch_sweep_does_not_hold_the_boot() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     *rig.remote.scratch_error.lock().unwrap() = Some(StoreError::Denied {
         op: StoreOp::Upload,
         why: Denied::Permission,
@@ -95,7 +95,7 @@ fn a_refused_scratch_sweep_does_not_hold_the_boot() {
 #[test]
 fn a_refused_scratch_sweep_is_not_asked_again() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     *rig.remote.scratch_error.lock().unwrap() = Some(StoreError::Denied {
         op: StoreOp::Upload,
         why: Denied::Permission,
@@ -126,7 +126,7 @@ fn only_a_permission_refusal_of_the_scratch_sweep_is_skipped() {
         },
     ] {
         let mut rig = Rig::new();
-        let mut actor = Actor::new(go_like());
+        let mut actor = Actor::new(cfg());
         *rig.remote.scratch_error.lock().unwrap() = Some(err.clone());
         let boot = rig.tick(&mut actor, T0);
         assert!(
@@ -141,7 +141,7 @@ fn only_a_permission_refusal_of_the_scratch_sweep_is_skipped() {
 #[test]
 fn a_timeout_at_boot_is_no_refusal() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.remote
         .inner
         .inject_failure(StoreOp::List, transient(StoreOp::List));
@@ -159,7 +159,7 @@ fn a_timeout_at_boot_is_no_refusal() {
 #[test]
 fn a_store_down_for_the_bound_judges_the_boot() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     for _ in 0..1_000 {
         rig.remote
             .inner
@@ -179,7 +179,7 @@ fn a_store_down_for_the_bound_judges_the_boot() {
 #[test]
 fn a_failing_boot_wakes_at_the_bound() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     for _ in 0..1_000 {
         rig.remote
             .inner
@@ -200,7 +200,7 @@ fn a_failing_boot_wakes_at_the_bound() {
 #[test]
 fn a_refusal_restarts_the_bound() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let bound = i64::try_from(BOOT_UNDECIDED_BOUND.as_millis()).unwrap();
     rig.remote
         .inner
@@ -237,7 +237,7 @@ fn a_refusal_restarts_the_bound() {
 #[test]
 fn the_bound_runs_only_while_unlisted_and_unrefused() {
     let since = Some(ts(T0));
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     actor.kept.boot_failing_since = since;
     assert!(actor.boot_overdue_at().is_some(), "a run of failures is on");
     actor.kept.listed = true;
@@ -253,11 +253,11 @@ fn the_bound_runs_only_while_unlisted_and_unrefused() {
 #[test]
 fn a_local_failure_before_the_listing_does_not_release_a_start_another_writer_stops() {
     let mut rig = Rig::new();
-    let mut first_run = Actor::new(go_like());
+    let mut first_run = Actor::new(cfg());
     rig.settle(&mut first_run, T0);
     let ours = first_run.staged().max(first_run.engine.reach.confirmed());
     super::second_writer::put_foreign(&rig, ours.unwrap().next().unwrap().get());
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.staging
         .inner
         .inject_failure(StoreOp::List, transient(StoreOp::List));
@@ -287,7 +287,7 @@ fn a_local_failure_before_the_listing_does_not_release_a_start_another_writer_st
 fn a_refusal_after_the_first_listing_trips_nothing() {
     let (mut rig, mut actor) = {
         let mut rig = Rig::new();
-        let mut actor = Actor::new(go_like());
+        let mut actor = Actor::new(cfg());
         rig.settle(&mut actor, T0);
         (rig, actor)
     };
@@ -315,20 +315,9 @@ fn a_refusal_after_the_first_listing_trips_nothing() {
 /// A stop trips at once; the end of a drain does not.
 #[test]
 fn an_unsafe_stop_trips_and_a_drain_does_not() {
-    let (mut rig, mut actor) = caught_up();
-    rig.remote.inner.inject_failure(
-        StoreOp::Upload,
-        StoreError::Denied {
-            op: StoreOp::Upload,
-            why: Denied::Credentials,
-        },
-    );
-    rig.commit(2);
-    rig.settle(&mut actor, T0 + 10);
-    assert_eq!(
-        actor.trip(),
-        Some(Trip::Stopped(StopCause::StoreDenied(Denied::Credentials)))
-    );
+    let (_rig, mut actor) = caught_up();
+    actor.fault(Task::Upload, Fault::RemoteAheadOfLocal, ts(T0 + 10));
+    assert_eq!(actor.trip(), Some(Trip::Stopped(StopCause::OtherWriter)));
 
     let (mut rig, mut actor) = caught_up();
     remote_down(&rig, 1_000);
@@ -349,7 +338,7 @@ fn an_unsafe_stop_trips_and_a_drain_does_not() {
 #[test]
 fn a_boot_is_judged_once_it_decides_not_once_its_snapshot_is_staged() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0);
     assert!(
         matches!(
@@ -370,7 +359,7 @@ fn a_boot_is_judged_once_it_decides_not_once_its_snapshot_is_staged() {
 #[test]
 fn a_failed_boot_snapshot_judges_the_boot_and_an_earlier_timeout_does_not() {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.remote
         .inner
         .inject_failure(StoreOp::List, transient(StoreOp::List));

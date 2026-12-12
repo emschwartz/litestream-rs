@@ -496,3 +496,59 @@ fn a_late_delete_loses_only_a_key_distrusted_before_it_was_sent_and_put_again() 
         }
     }
 }
+
+/// A delete that lands late takes the copy of a snapshot the engine distrusted before the delete
+/// was sent and wrote again, after retention took the level-0 files it covered. The replica then
+/// holds nothing for those transactions, and a restore finds no latest state: the judge accepts
+/// that as the loss `docs/decisions/D388.md` accepts, because the store's own record shows the key
+/// distrusted and put again. A key never distrusted is no loss, and the same restore is a
+/// violation (`latest is None but 3 was acknowledged`).
+#[test]
+fn a_restore_after_a_late_delete_of_a_rewritten_key_is_judged_by_the_loss() {
+    use lsr_store_s3::{Fault, Shape};
+    for distrusted in [true, false] {
+        let mut runner = s3_runner(Opts::default());
+        let held = runner.w.remote_raw.stored();
+        let key = held
+            .iter()
+            .find(|f| f.key.level().get() == 9)
+            .expect("the replica holds a snapshot")
+            .key;
+        let covered: Vec<_> = (held.iter().map(|f| f.key))
+            .filter(|k| k.level().get() == 0)
+            .collect();
+        let bytes = crate::world::read_all(&runner.w.remote, &key).unwrap();
+        if distrusted {
+            runner.w.remote_recorder.note_rejected(key);
+        }
+        wire(&runner).push(Fault::LandsLate {
+            on: Shape::DeleteObjects,
+        });
+        lsr_core::conformance::block_on(runner.w.remote.delete(&[key])).unwrap_err();
+        runner.note_late_sent();
+        lsr_core::conformance::block_on(async {
+            runner.w.remote.delete(&[key]).await.unwrap();
+            let at = Timestamp::from_unix_millis(1_700_000_000_000);
+            let mut up = runner
+                .w
+                .remote
+                .begin_upload(&key, at, lsr_core::WriteMode::New)
+                .await
+                .unwrap();
+            up.write(&bytes).await.unwrap();
+            up.commit().await.unwrap();
+            runner.w.remote.delete(&covered).await.unwrap();
+        });
+        assert!(runner.land_late(0).unwrap());
+        let lost: Vec<u64> = runner.w.lost.iter().map(|txid| txid.get()).collect();
+        let restored = runner.apply(&Op::Restore);
+        if distrusted {
+            assert_eq!(lost, vec![1, 2, 3]);
+            restored.unwrap_or_else(|v| panic!("{v}"));
+        } else {
+            assert!(lost.is_empty());
+            let violation = restored.unwrap_err().to_string();
+            assert!(violation.contains("was acknowledged"), "{violation}");
+        }
+    }
+}

@@ -29,7 +29,7 @@ fn checkpointing() -> ActorConfig {
             min_pages: NonZeroU32::new(2),
             truncate_pages: None,
         },
-        ..go_like()
+        ..cfg()
     }
 }
 
@@ -171,7 +171,7 @@ fn a_courses_truncate_takes_no_snapshot() {
             min_pages: None,
             truncate_pages: NonZeroU32::new(2),
         },
-        ..go_like()
+        ..cfg()
     };
     let (mut rig, mut actor, at) = restarted_down(cfg);
     let counted = actor.snapshots().total();
@@ -216,7 +216,7 @@ fn the_course_begins_at_the_bound_and_not_before() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let start = T0 + 1_000;
     run(&mut rig, &mut actor, start, start + bound() - 1);
     assert!(!is_local(&actor));
@@ -251,7 +251,7 @@ fn the_tick_that_begins_the_course_names_the_upload_task_as_waiting() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let start = T0 + 1_000;
     run(&mut rig, &mut actor, start, start + bound() - 1);
     let tick = rig.tick(&mut actor, start + bound());
@@ -270,7 +270,7 @@ fn the_tick_that_begins_the_course_names_the_upload_task_as_waiting() {
 /// and is the local steps'.
 #[test]
 fn boot_attempts_wait_on_the_upload_task_while_the_course_runs() {
-    let (mut rig, mut actor, at) = restarted_down(go_like());
+    let (mut rig, mut actor, at) = restarted_down(cfg());
     assert!(is_local(&actor));
     let (sync, upload) = (
         *actor.kept.tasks.get(Task::Sync),
@@ -310,7 +310,7 @@ fn boot_attempts_wait_on_the_upload_task_while_the_course_runs() {
 /// listing, read or upload.
 #[test]
 fn nothing_is_uploaded_before_a_boot_lists_the_replica() {
-    let (mut rig, mut actor, at) = restarted_down(go_like());
+    let (mut rig, mut actor, at) = restarted_down(cfg());
     assert!(is_local(&actor));
     let calls = rig.remote.calls();
     let mut seen = Vec::new();
@@ -359,7 +359,7 @@ fn staging_that_does_not_read_whole_begins_no_course() {
     let (mut rig, _) = staged_across_a_wal_restart();
     tear(&rig, 5, truncated);
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let start = T0 + 1_000;
     rig.commit(6);
     run(&mut rig, &mut actor, start, start + bound());
@@ -397,7 +397,7 @@ fn staged_files_that_do_not_chain_begin_no_course() {
         &super::witness::relabelled(&base, 5),
     );
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     run(&mut rig, &mut actor, T0 + 1_000, T0 + 1_000 + bound());
     assert!(!is_local(&actor));
     assert_eq!(actor.kept.local, LocalTry::Spent);
@@ -413,7 +413,7 @@ fn a_wal_that_does_not_continue_staging_begins_no_course() {
     rig.wal.force_restart();
     rig.commit(4);
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     run(&mut rig, &mut actor, T0 + 1_000, T0 + 1_000 + bound());
     assert!(!is_local(&actor));
     assert_eq!(actor.kept.local, LocalTry::Spent);
@@ -426,7 +426,7 @@ fn a_wal_that_does_not_continue_staging_begins_no_course() {
 fn empty_staging_begins_no_course() {
     let mut rig = Rig::new();
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     run(&mut rig, &mut actor, T0, T0 + bound());
     assert!(!is_local(&actor));
     assert_eq!(actor.kept.local, LocalTry::Spent);
@@ -440,7 +440,7 @@ fn a_failed_read_during_the_try_leaves_it_open() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let start = T0 + 1_000;
     run(&mut rig, &mut actor, start, start + bound() - 1);
     rig.staging
@@ -464,7 +464,7 @@ fn a_drain_begins_no_course() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let start = T0 + 1_000;
     actor.begin_shutdown(ts(start + 3 * bound()));
     let seen = run(&mut rig, &mut actor, start, start + 2 * bound());
@@ -477,7 +477,7 @@ fn a_drain_begins_no_course() {
 /// is uploaded.
 #[test]
 fn the_boot_after_the_course_stops_for_another_writer() {
-    let (mut rig, mut actor, at) = restarted_down(go_like());
+    let (mut rig, mut actor, at) = restarted_down(cfg());
     for n in 4..7_u8 {
         rig.commit(n);
         rig.settle(&mut actor, at + i64::from(n));
@@ -527,7 +527,7 @@ fn local_past_three() -> (Rig, Actor, i64) {
     assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4), (5, 5)]);
     assert_eq!(staged(&rig), vec![4, 5, 6, 7]);
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let at = (T0 + 1_000).saturating_add(bound());
     run(&mut rig, &mut actor, T0 + 1_000, at);
     assert!(is_local(&actor));
@@ -590,7 +590,7 @@ fn the_boot_after_the_course_snapshots_over_a_replica_rolled_back_past_staging()
 /// course goes on staging. When the refusal heals, the boot continues with no snapshot.
 #[test]
 fn a_refusal_during_the_course_holds_the_start_and_keeps_the_course() {
-    let (mut rig, mut actor, at) = restarted_down(go_like());
+    let (mut rig, mut actor, at) = restarted_down(cfg());
     assert!(actor.boot_judged());
     *rig.remote.scratch_error.lock().unwrap() = Some(StoreError::Denied {
         op: StoreOp::List,
@@ -631,7 +631,7 @@ fn a_refusal_during_the_course_holds_the_start_and_keeps_the_course() {
 /// boot that lists the replica takes the snapshot.
 #[test]
 fn a_step_that_needs_a_snapshot_ends_the_course() {
-    let (mut rig, mut actor, at) = restarted_down(go_like());
+    let (mut rig, mut actor, at) = restarted_down(cfg());
     let failures = actor.kept.tasks.get(Task::Upload).failures();
     // Two restarts: one is what the course's own checkpoint leaves, and is followed.
     rig.wal.force_restart();
@@ -666,7 +666,7 @@ fn a_step_that_needs_a_snapshot_ends_the_course() {
 /// naming a file that is gone: the course ends rather than stage across the hole.
 #[test]
 fn a_failed_attempt_that_left_the_newest_staged_file_gone_ends_the_course() {
-    let (mut rig, mut actor, _) = restarted_down(go_like());
+    let (mut rig, mut actor, _) = restarted_down(cfg());
     let upload = *actor.kept.tasks.get(Task::Upload);
     let due = upload.until().unwrap().unix_millis();
     let tick = rig.tick(&mut actor, due);
@@ -709,7 +709,7 @@ fn a_failed_attempt_that_left_the_newest_staged_file_gone_ends_the_course() {
 /// the sync task.
 #[test]
 fn a_rebuild_ends_the_course() {
-    let (_rig, mut actor, _) = restarted_down(go_like());
+    let (_rig, mut actor, _) = restarted_down(cfg());
     let failures = actor.kept.tasks.get(Task::Upload).failures();
     actor.rebuild();
     assert!(matches!(actor.engine.course, Course::Unbooted));
@@ -722,7 +722,7 @@ fn a_rebuild_ends_the_course() {
 /// the run of failed boot attempts is not restarted or extended by it.
 #[test]
 fn a_failed_local_step_is_no_boot_failure() {
-    let (mut rig, mut actor, at) = restarted_down(go_like());
+    let (mut rig, mut actor, at) = restarted_down(cfg());
     let since = actor.kept.boot_failing_since;
     let upload = *actor.kept.tasks.get(Task::Upload);
     actor.kept.boot_failing_since = None;
@@ -746,7 +746,7 @@ fn a_failed_local_step_is_no_boot_failure() {
 /// An operator's request for a snapshot waits for the boot: the course takes none.
 #[test]
 fn a_requested_snapshot_waits_for_the_boot() {
-    let (mut rig, mut actor, at) = restarted_down(go_like());
+    let (mut rig, mut actor, at) = restarted_down(cfg());
     actor.request_snapshot();
     assert_eq!(actor.pending_snapshot(), None);
     rig.commit(4);
@@ -815,7 +815,7 @@ fn a_deadline_in_a_local_course_counts_the_files_it_staged() {
 /// staged files, as a booted engine's pending files do.
 #[test]
 fn the_courses_files_count_toward_the_cap_on_staged_files() {
-    let (mut rig, mut actor, at) = restarted_down(go_like());
+    let (mut rig, mut actor, at) = restarted_down(cfg());
     assert_eq!(actor.engine.witnesses.len(), 1, "file 3, after the oldest");
     rig.commit(4);
     rig.settle(&mut actor, at.saturating_add(1));
@@ -826,7 +826,7 @@ fn the_courses_files_count_toward_the_cap_on_staged_files() {
 /// replica's newest id: it owes no cap at any step.
 #[test]
 fn a_local_course_owes_no_cap() {
-    let (mut rig, mut actor, at) = restarted_down(go_like());
+    let (mut rig, mut actor, at) = restarted_down(cfg());
     assert!(is_local(&actor) && !cap_owed(&actor));
     for n in 4..8 {
         rig.commit(n);
@@ -840,7 +840,7 @@ fn a_local_course_owes_no_cap() {
 /// files have.
 #[test]
 fn a_wal_at_another_page_size_is_reported_by_the_course() {
-    let (mut rig, mut actor, at) = just_begun(go_like());
+    let (mut rig, mut actor, at) = just_begun(cfg());
     let before = staged(&rig);
     resize(&mut rig, big());
     let tick = rig.tick(&mut actor, at);
@@ -867,7 +867,7 @@ fn the_course_wakes_for_its_checkpoint_schedule() {
             min_pages: None,
             truncate_pages: None,
         },
-        ..go_like()
+        ..cfg()
     };
     let (mut rig, mut actor, at) = just_begun(cfg);
     rig.commit(4);
@@ -901,7 +901,7 @@ fn the_course_wakes_for_its_checkpoint_schedule() {
 /// goes first, so an application that never stops writing does not hide the store's return.
 #[test]
 fn a_due_boot_attempt_waits_its_turn_behind_the_courses_steps() {
-    let (mut rig, mut actor, _) = restarted_down(go_like());
+    let (mut rig, mut actor, _) = restarted_down(cfg());
     let due = actor
         .kept
         .tasks
@@ -975,7 +975,7 @@ fn staging_behind() -> Rig {
 fn course_begun_behind() -> (Rig, Actor, i64) {
     let mut rig = staging_behind();
     down(&rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let at = (T0 + 1_000).saturating_add(bound());
     rig.commit(4);
     run(&mut rig, &mut actor, T0 + 1_000, at);

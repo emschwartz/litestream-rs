@@ -81,7 +81,7 @@ fn bill(rig: &Rig, from: usize) -> BTreeMap<(Request, u8), usize> {
 fn paced() -> ActorConfig {
     ActorConfig {
         sync_interval: Duration::from_millis(1000),
-        ..go_like()
+        ..cfg()
     }
 }
 
@@ -211,7 +211,7 @@ fn a_steady_writer_stages_one_file_per_poll_interval() {
     let bill = two_steady_minutes(paced());
     let puts = bill.get(&(Request::Put, 0)).copied().unwrap_or(0);
     assert!((118..=121).contains(&puts), "{bill:?}");
-    let unpaced = two_steady_minutes(go_like());
+    let unpaced = two_steady_minutes(cfg());
     let puts = unpaced.get(&(Request::Put, 0)).copied().unwrap_or(0);
     assert!(puts > 150, "{unpaced:?}");
 }

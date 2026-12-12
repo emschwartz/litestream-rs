@@ -670,61 +670,42 @@ fn an_old_engine_journal_file_is_ignored() {
 }
 
 /// The WAL deleted under the daemon: a task degrades (200, in both outputs with its cause
-/// and task), or, with the response set to stop, the database stops (503, `lsr_stopped`).
+/// and task).
 #[test]
-fn health_is_200_while_degraded_and_503_once_stopped() {
-    for stop in [false, true] {
-        let responses = if stop {
-            "litestream-rs:\n  responses:\n    wal-unlinked: stop\n"
-        } else {
-            ""
-        };
-        let extra = format!("addr: 127.0.0.1:0\nshutdown-sync-timeout: 100ms\n{responses}");
-        let setup = setup(&extra, "    monitor-interval: 20ms\n");
-        let app = database(&setup.db);
-        write(&app, 5);
-        drop(app);
-        let mut command = lsr();
-        command.args(["replicate", "-config"]).arg(&setup.config);
-        let mut daemon = Daemon::spawn(command);
-        let addr = bound(&mut daemon);
-        daemon.wait_for(&["msg=\"initialized db\""]);
-        assert_eq!(fetch(addr, "/healthz").0, 200);
-        std::fs::remove_file(format!("{}-wal", setup.db.display())).unwrap();
-        let db = setup.db.display().to_string();
-        if stop {
-            daemon.wait_for(&["msg=\"replication stopped\"", "WalUnlinked"]);
-            let (status, body) = until(addr, "/healthz", |status, _| status == 503);
-            let health: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(status, 503);
-            assert_eq!(health["status"], "down");
-            assert_eq!(health["down"], serde_json::json!([db]));
-            assert_eq!(health["dbs"][0]["stop_cause"], "wal_unlinked");
-            let (_, text) = fetch(addr, "/metrics");
-            let (_, samples) = parse_metrics(&text);
-            let labels = [("db", db.as_str()), ("cause", "wal_unlinked")];
-            assert!((one(&samples, "lsr_stopped", &labels).value - 1.0).abs() < f64::EPSILON);
-        } else {
-            daemon.wait_for(&["msg=\"replication degraded\"", "WalUnlinked"]);
-            let (status, body) = until(addr, "/healthz", |_, body| body.contains("wal_unlinked"));
-            assert_eq!(status, 200, "{body}");
-            let health: serde_json::Value = serde_json::from_str(&body).unwrap();
-            let degraded = &health["dbs"][0]["degraded"][0];
-            assert_eq!(degraded["cause"], "wal_unlinked");
-            let task = degraded["task"].as_str().unwrap().to_owned();
-            let (_, text) = fetch(addr, "/metrics");
-            let (_, samples) = parse_metrics(&text);
-            let labels = [
-                ("db", db.as_str()),
-                ("task", &task),
-                ("cause", "wal_unlinked"),
-            ];
-            assert!((one(&samples, "lsr_degraded", &labels).value - 1.0).abs() < f64::EPSILON);
-        }
-        daemon.signal("TERM");
-        let (status, out) = daemon.finish();
-        assert_ne!(status.code(), Some(0), "{out:#?}");
-    }
+fn health_is_200_while_degraded() {
+    let setup = setup(
+        "addr: 127.0.0.1:0\nshutdown-sync-timeout: 100ms\n",
+        "    monitor-interval: 20ms\n",
+    );
+    let app = database(&setup.db);
+    write(&app, 5);
+    drop(app);
+    let mut command = lsr();
+    command.args(["replicate", "-config"]).arg(&setup.config);
+    let mut daemon = Daemon::spawn(command);
+    let addr = bound(&mut daemon);
+    daemon.wait_for(&["msg=\"initialized db\""]);
+    assert_eq!(fetch(addr, "/healthz").0, 200);
+    std::fs::remove_file(format!("{}-wal", setup.db.display())).unwrap();
+    let db = setup.db.display().to_string();
+    daemon.wait_for(&["msg=\"replication degraded\"", "WalUnlinked"]);
+    let (status, body) = until(addr, "/healthz", |_, body| body.contains("wal_unlinked"));
+    assert_eq!(status, 200, "{body}");
+    let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let degraded = &health["dbs"][0]["degraded"][0];
+    assert_eq!(degraded["cause"], "wal_unlinked");
+    let task = degraded["task"].as_str().unwrap().to_owned();
+    let (_, text) = fetch(addr, "/metrics");
+    let (_, samples) = parse_metrics(&text);
+    let labels = [
+        ("db", db.as_str()),
+        ("task", &task),
+        ("cause", "wal_unlinked"),
+    ];
+    assert!((one(&samples, "lsr_degraded", &labels).value - 1.0).abs() < f64::EPSILON);
+    daemon.signal("TERM");
+    let (status, out) = daemon.finish();
+    assert_ne!(status.code(), Some(0), "{out:#?}");
 }
 
 /// A connection past the bound is answered 503 while every place is held. The server takes
@@ -832,80 +813,6 @@ fn stop_app_is_refused() {
     assert_ne!(out.status.code(), Some(0), "{out:?}");
 }
 
-/// A plain sidecar under `hold-start` whose boot stops for an unsafe cause blocks every
-/// writer: the log says `writes blocked` and why (at INFO while the start decides, at WARN for
-/// the trip), and a write that waits for no lock gets
-/// "database is locked".
-#[test]
-fn a_plain_sidecar_blocks_writes_when_the_boot_stops() {
-    let extra = "addr: 127.0.0.1:0\nshutdown-sync-timeout: 100ms\n\
-                 litestream-rs:\n  if-replication-stops: hold-start\n  responses:\n    \
-                 page-size-changed: stop\n";
-    let setup = setup(extra, "    monitor-interval: 20ms\n");
-    let _wal = change_the_page_size(&setup);
-    let mut command = lsr();
-    command.args(["replicate", "-config"]).arg(&setup.config);
-    let mut daemon = Daemon::spawn(command);
-    // Every start holds writes while it decides, at INFO; a trip holds them at WARN.
-    daemon.wait_for(&["level=INFO", "msg=\"writes blocked\"", "held_by=booting"]);
-    daemon.wait_for(&[
-        "level=WARN",
-        "msg=\"writes blocked\"",
-        "held_by=page_size_changed",
-    ]);
-    let writer = rusqlite::Connection::open(&setup.db).unwrap();
-    writer.busy_timeout(std::time::Duration::ZERO).unwrap();
-    let err = writer.execute_batch("CREATE TABLE blocked(x)").unwrap_err();
-    assert_eq!(
-        err.sqlite_error().map(|e| e.code),
-        Some(rusqlite::ErrorCode::DatabaseBusy),
-        "{err}"
-    );
-    daemon.signal("TERM");
-    daemon.finish();
-}
-
-/// Replicates `setup`'s database at 4096-byte pages, then rewrites the database at 8192: the
-/// next boot finds the replica's page size is not the database's, before it decides how to
-/// start, from the WAL the returned connection keeps open (SQLite deletes it at the last close,
-/// and a boot with no WAL would meet the new size only in its snapshot, after the release).
-///
-/// The first daemon runs on a config of its own with the default shutdown deadline, not the
-/// test's: its drain must upload the file it just staged, and a short deadline the test sets
-/// for its own daemon would make that a race under load.
-fn change_the_page_size(setup: &Setup) -> rusqlite::Connection {
-    let app = database(&setup.db);
-    write(&app, 5);
-    drop(app);
-    let first = setup.dir.path().join("first.yml");
-    std::fs::write(
-        &first,
-        format!(
-            "dbs:\n  - path: {}\n    replica:\n      path: {}\n",
-            setup.db.display(),
-            setup.replica.display()
-        ),
-    )
-    .unwrap();
-    let mut command = lsr();
-    command.args(["replicate", "-config"]).arg(&first);
-    let mut daemon = Daemon::spawn(command);
-    daemon.wait_for(&["msg=\"initialized db\""]);
-    daemon.signal("TERM");
-    let (status, out) = daemon.finish();
-    assert_eq!(status.code(), Some(0), "{out:#?}");
-    let app = rusqlite::Connection::open(&setup.db).unwrap();
-    app.execute_batch(
-        "PRAGMA journal_mode = DELETE; PRAGMA page_size = 8192; VACUUM; PRAGMA journal_mode = WAL;",
-    )
-    .unwrap();
-    drop(app);
-    // A WAL at the new size, which boot reads while this connection keeps it.
-    let app = database(&setup.db);
-    write(&app, 1);
-    app
-}
-
 /// The `-exec` child starts once the boot has decided how to start, before its snapshot is
 /// staged (`docs/decisions/D201.md`). The test holds the database's write lock over a WAL with no
 /// header, so the first snapshot cannot be taken (it must write once to give the WAL a header);
@@ -959,49 +866,4 @@ fn ltx_files(dir: &Path) -> usize {
             }
         })
         .sum()
-}
-
-/// Under `hold-start` (the default), an unsafe stop at boot keeps the `-exec` child from
-/// starting: the daemon stays up answering 503, says why, and a signal ends it with the
-/// code of its own.
-#[test]
-fn an_unsafe_stop_at_boot_holds_the_child() {
-    let extra = "addr: 127.0.0.1:0\nshutdown-sync-timeout: 100ms\n\
-                 litestream-rs:\n  responses:\n    page-size-changed: stop\n";
-    let setup = setup(extra, "    monitor-interval: 20ms\n");
-    let _wal = change_the_page_size(&setup);
-    let mut daemon = Daemon::spawn(with_child(&setup, "exit", 0));
-    let addr = bound(&mut daemon);
-    daemon.wait_for(&["msg=\"start refused\"", "why=page_size_changed"]);
-    let (status, body) = until(addr, "/healthz", |status, _| status == 503);
-    assert_eq!(status, 503, "{body}");
-    let health: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(health["dbs"][0]["held_by"], "page_size_changed");
-    assert_eq!(health["dbs"][0]["app"], "held");
-    daemon.signal("TERM");
-    let (status, out) = daemon.finish();
-    assert_eq!(status.code(), Some(4), "{out:#?}");
-    assert!(!out.iter().any(|l| l.starts_with("child:")), "{out:#?}");
-}
-
-/// An unsafe stop while the child runs only reports: the child is not stopped, and `/healthz`
-/// says 503 (`docs/decisions/D603.md`).
-#[test]
-fn an_unsafe_stop_while_running_never_stops_the_child() {
-    let extra = "addr: 127.0.0.1:0\nshutdown-sync-timeout: 1s\nlitestream-rs:\n  \
-                 if-replication-stops: hold-start\n  responses:\n    wal-unlinked: stop\n";
-    let setup = setup(extra, "    monitor-interval: 20ms\n");
-    let app = database(&setup.db);
-    write(&app, 5);
-    drop(app);
-    let mut daemon = Daemon::spawn(with_child(&setup, "signal", 0));
-    let addr = bound(&mut daemon);
-    daemon.wait_for(&["child: ready"]);
-    std::fs::remove_file(format!("{}-wal", setup.db.display())).unwrap();
-    daemon.wait_for(&["msg=\"replication stopped\"", "WalUnlinked"]);
-    until(addr, "/healthz", |status, _| status == 503);
-    daemon.signal("TERM");
-    let (status, out) = daemon.finish();
-    assert!(!out.iter().any(|l| l.contains("app stopped")), "{out:#?}");
-    assert_ne!(status.code(), Some(4), "{out:#?}");
 }

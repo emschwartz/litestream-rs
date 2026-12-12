@@ -1887,7 +1887,6 @@ fn a_tail_that_fails_two_reads_beside_a_vouched_id_is_not_written_over() {
             &Replica(&remote),
             Some(txid(2)),
             (vouched, Some(Txid::MAX)),
-            OtherWriter::Stop,
         ))
         .unwrap()
         .0
@@ -1968,7 +1967,7 @@ fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
         &mut reach,
         (&Staging(&staging), &Replica(&remote)),
         Some(txid(2)),
-        (&witnesses, WriteMode::New, OtherWriter::Stop),
+        (&witnesses, WriteMode::New),
         (&mut InFlight::default(), &mut budget),
     ));
     let uploaded = step
@@ -1998,7 +1997,7 @@ fn a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id() {
         &mut reach,
         (&Staging(&staging), &Replica(&remote)),
         Some(txid(2)),
-        (&witnesses, WriteMode::New, OtherWriter::Stop),
+        (&witnesses, WriteMode::New),
         (&mut InFlight::default(), &mut budget),
     ));
     let uploaded = step.expect("the relist ended").expect("the step ended");
@@ -2033,7 +2032,7 @@ fn a_torn_bridge_at_the_tail_is_confirmed_below_its_first_id() {
 #[test]
 fn a_foreign_file_at_a_staged_bridge_second_id_is_another_writer() {
     const CHAIN: u64 = 0x0102_0304_0506_0708;
-    let judged = |theirs_at_3: Vec<u8>, other_writer| {
+    let list = |theirs_at_3: Vec<u8>| {
         let (staging, remote) = (MemStore::new(), MemStore::new());
         stage(&staging, 1);
         put_bytes(&staging, bridge_key(2), &encode_bridge_claiming(2, CHAIN));
@@ -2046,12 +2045,10 @@ fn a_foreign_file_at_a_staged_bridge_second_id_is_another_writer() {
             &Replica(&remote),
             Some(txid(3)),
             (Some(txid(3)), Some(Txid::MAX)),
-            other_writer,
         ))
         .map(|(listed, _, _)| listed.state)
         .map_err(|failed| failed.fault)
     };
-    let list = |theirs_at_3| judged(theirs_at_3, OtherWriter::Stop);
     // Go writes no node id.
     assert_eq!(list(encode_pages(3, 201)), Err(Fault::BridgeIdTaken));
     // Another chain at the same end.
@@ -2062,14 +2059,6 @@ fn a_foreign_file_at_a_staged_bridge_second_id_is_another_writer() {
     // The chain the bridge records: the same frames, this engine's own.
     assert_eq!(
         list(encode_file_claiming(3, 201, CHAIN)),
-        Ok(UploadState::At(Some(txid(3))))
-    );
-    // A configuration that continues past another writer checks nothing.
-    assert_eq!(
-        judged(
-            encode_pages(3, 201),
-            OtherWriter::ContinueAndInterleaveHistories
-        ),
         Ok(UploadState::At(Some(txid(3))))
     );
 }
@@ -2098,7 +2087,6 @@ fn a_staged_bridge_whose_header_does_not_read_is_not_compared() {
         &Replica(&remote),
         Some(txid(3)),
         (Some(txid(3)), Some(Txid::MAX)),
-        OtherWriter::Stop,
     ))
     .map(|(listed, _, _)| listed.state)
     .map_err(|failed| failed.fault);
@@ -2176,7 +2164,6 @@ fn a_torn_staged_copy_at_the_own_bound_does_not_stop_the_listing() {
             &Replica(&remote),
             Some(txid(3)),
             (None, Some(txid(own))),
-            OtherWriter::Stop,
         ))
         .map(|(listed, _, _)| listed.state)
         .map_err(|failed| failed.fault)

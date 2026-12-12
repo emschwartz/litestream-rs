@@ -133,7 +133,7 @@ fn a_commit_that_failed_before_publishing_reaches_nothing() {
     let mut ended = None;
     for _ in 0..1000 {
         let mut budget = SLICE.get();
-        let with = (&witnesses, WriteMode::New, OtherWriter::Stop);
+        let with = (&witnesses, WriteMode::New);
         let flight = (&mut in_flight, &mut budget);
         match block_on(upload_step(&mut reach, stores, Some(txid(1)), with, flight)) {
             Ok(None) => {}

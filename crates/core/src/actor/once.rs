@@ -140,12 +140,11 @@ impl Actor {
                 self.snapshot_written(info, now, 0)
             }
             Err(failed) => {
-                if failed.fault.leaves_bad_snapshot()
-                    && crate::publish::remove_one(env.remote, failed.key, Why::RejectedSnapshot)
-                        .await
-                        .is_err()
-                {
-                    self.engine.maintain.state.distrust_snapshot(failed.key);
+                if failed.fault.leaves_bad_snapshot() {
+                    drop(
+                        crate::publish::remove_one(env.remote, failed.key, Why::RejectedSnapshot)
+                            .await,
+                    );
                 }
                 self.kept.final_snapshot =
                     FinalSnapshot::Failed(FinalSnapshotFailure::Fault(failed.fault));

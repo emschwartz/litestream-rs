@@ -223,7 +223,6 @@ pub const fn noted_by_opts(opts: &crate::run::Opts) -> &'static [Forcing] {
         judges: _,
         drawn: _,
         // The engine's own configuration.
-        responses: _,
         retention: _,
         switch_retention: _,
         // A law for what a power loss keeps acts only at a power loss, which notes

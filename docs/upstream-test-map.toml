@@ -1535,7 +1535,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestRestore_S3ConnectionDrop" = { counterpart = ["lsr-store-s3::store-s3::faults::cases::a_truncated_get_is_transient_never_a_short_read", "lsr-store-s3::store-s3::faults::cases::connection_reset_is_transient_and_tls_failure_is_named_tls"] }
 
 ["litestream/tests/integration/scenario_test.go"]
-"TestDatabaseDeletion" = { counterpart = ["lsr-sqlite::sqlite::faults::a_deleted_database_stops_and_the_replica_keeps_its_history", "lsr-sqlite::sqlite::faults::a_wal_deleted_by_another_process_while_pinned_stops_the_engine"] }
+"TestDatabaseDeletion" = { counterpart = ["lsr-sqlite::sqlite::faults::a_deleted_database_degrades_and_the_replica_keeps_its_history", "lsr-sqlite::sqlite::faults::a_wal_deleted_by_another_process_while_pinned_degrades_the_engine"] }
 "TestDatabaseIntegrity" = { counterpart = "lsr-compat::compat::live_source::live_sync_chain_restores" }
 "TestFreshStart" = { counterpart = "lsr-core::recover::tests::rule_1_no_newest_staged_file_is_a_first_sync" }
 

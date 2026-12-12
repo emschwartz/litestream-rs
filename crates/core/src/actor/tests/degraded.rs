@@ -24,9 +24,9 @@ fn refused(op: StoreOp) -> StoreError {
     StoreError::Refused { op, status: 403 }
 }
 
-fn caught_up_go_like() -> (Rig, Actor) {
+fn caught_up_cfg() -> (Rig, Actor) {
     let mut rig = Rig::new();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     (rig, actor)
 }
@@ -38,12 +38,12 @@ fn newest_replica_file(rig: &Rig) -> Option<u64> {
         .max()
 }
 
-/// The counterpart of `stop_is_terminal`: under the default responses the
+/// The counterpart of `stop_is_terminal`: the
 /// upload task is degraded, sync goes on, and the next upload that succeeds
 /// clears it.
 #[test]
 fn revoked_credentials_degrade_the_upload_task_until_an_upload_succeeds() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     rig.remote.inner.inject_failure(StoreOp::Upload, auth());
     rig.commit(2);
     assert_eq!(
@@ -86,7 +86,7 @@ fn revoked_credentials_degrade_the_upload_task_until_an_upload_succeeds() {
 /// retry interval to five minutes and no further, and every one is reported.
 #[test]
 fn the_degraded_backoff_doubles_to_the_cap_and_no_further() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     for _ in 0..16 {
         rig.remote
             .inner
@@ -119,7 +119,7 @@ fn the_degraded_backoff_doubles_to_the_cap_and_no_further() {
 /// keep syncing and uploading meanwhile.
 #[test]
 fn a_refused_retention_delete_leaves_sync_and_upload_running() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     let errors = [refused(StoreOp::Delete), refused(StoreOp::Delete)];
     for n in 2..=4 {
         rig.commit(n);
@@ -162,7 +162,7 @@ fn a_refused_retention_delete_leaves_sync_and_upload_running() {
 /// replica held when it began; the kept restore point goes once every task has recovered.
 #[test]
 fn a_degraded_lane_pins_the_replicas_newest_transaction_until_it_recovers() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     let held = newest_replica_file(&rig).map(|n| lsr_ltx::Txid::new(n).unwrap());
     rig.remote.inner.inject_failure(StoreOp::Upload, auth());
     rig.commit(2);
@@ -193,7 +193,7 @@ fn a_degraded_lane_pins_the_replicas_newest_transaction_until_it_recovers() {
 #[test]
 fn a_listing_put_off_leaves_maintenance_degraded_and_the_restore_point_kept() {
     const DAY: i64 = 86_400_000;
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     rig.settle(&mut actor, T0 + 60_000);
     // Another task's trouble keeps this restore point first; it ends once maintenance fails.
@@ -294,7 +294,7 @@ fn a_listing_put_off_leaves_maintenance_degraded_and_the_restore_point_kept() {
 /// A put-off listing leaves a healthy task healthy, with no failure counted.
 #[test]
 fn a_listing_put_off_does_not_degrade_a_healthy_task() {
-    let (_rig, mut actor) = caught_up_go_like();
+    let (_rig, mut actor) = caught_up_cfg();
     actor.list_again_later(ts(T0 + 10));
     assert_eq!(actor.degraded(Task::Maintenance), None);
     assert_eq!(actor.kept.tasks.get(Task::Maintenance).failures(), 0);
@@ -307,7 +307,7 @@ fn a_listing_put_off_does_not_degrade_a_healthy_task() {
 #[test]
 fn a_job_to_plan_again_leaves_maintenance_degraded() {
     use crate::maintain::{DeleteJob, Job, Outcome};
-    let (_rig, mut actor) = caught_up_go_like();
+    let (_rig, mut actor) = caught_up_cfg();
     actor.fault(Task::Maintenance, Fault::RemoteCorrupt, ts(T0 + 10));
     let was = actor.degraded(Task::Maintenance);
     assert!(was.is_some());
@@ -323,7 +323,7 @@ fn a_job_to_plan_again_leaves_maintenance_degraded() {
 /// boots again after the wait, and replication goes on.
 #[test]
 fn a_bug_rebuilds_the_actor_and_boots_again_after_the_wait() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     let failed = actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
     let Some((task, cause, until)) = degraded(&failed) else {
         panic!("{failed:?}");
@@ -348,18 +348,11 @@ fn a_bug_rebuilds_the_actor_and_boots_again_after_the_wait() {
     assert_eq!(newest_replica_file(&rig), Some(4));
 }
 
-#[test]
-fn a_bug_stops_under_strict() {
-    let (_rig, mut actor) = caught_up();
-    let tick = actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
-    assert_eq!(tick, Tick::Stopped(StopCause::Bug));
-}
-
 /// Another writer stops uploads and maintenance under the default
 /// responses, and the cause stays.
 #[test]
 fn a_second_writer_stops_the_engine_by_default() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     let tick = actor.fault(Task::Upload, Fault::RemoteAheadOfLocal, ts(T0 + 10));
     assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
     let io = rig.io();
@@ -373,34 +366,11 @@ fn a_second_writer_stops_the_engine_by_default() {
     assert_eq!(rig.io(), io, "no upload, no maintenance, no sync");
 }
 
-/// Continuing past another writer is a rebuild: the next boot takes the
-/// replica as it is.
-#[test]
-fn continuing_past_a_second_writer_boots_again() {
-    let mut rig = Rig::new();
-    let mut config = go_like();
-    config.responses.other_writer = crate::OtherWriter::ContinueAndInterleaveHistories;
-    let mut actor = Actor::new(config);
-    rig.settle(&mut actor, T0);
-    let tick = actor.fault(Task::Upload, Fault::RemoteAheadOfLocal, ts(T0 + 10));
-    assert_eq!(
-        degraded(&tick).map(|(task, cause, _)| (task, cause)),
-        Some((Task::Sync, DegradedCause::OtherWriter))
-    );
-    let seen = rig.follow(&mut actor, T0 + 10, 20);
-    assert!(
-        seen.iter()
-            .any(|t| matches!(event(t), Some(Event::Booted { .. }))),
-        "{seen:?}"
-    );
-    assert_eq!(actor.degraded(Task::Sync), None);
-}
-
 /// A replica that went backwards is listed again and taken as it now is:
 /// the uploads go on from what it holds.
 #[test]
 fn a_regressed_replica_is_listed_again_and_uploads_go_on() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     rig.commit(2);
     rig.settle(&mut actor, T0 + 10);
     let newest_staged = newest_replica_file(&rig).unwrap();
@@ -421,14 +391,14 @@ fn a_regressed_replica_is_listed_again_and_uploads_go_on() {
     assert_eq!(actor.degraded(Task::Upload), None);
 }
 
-/// Under the default responses a page-size change keeps the boot degraded:
+/// A page-size change keeps the boot degraded:
 /// it retries, and never stages or publishes a file of the new size.
 #[test]
 fn a_page_size_change_keeps_the_boot_degraded_and_stages_nothing() {
     let (mut rig, _) = caught_up();
     let before = everything(&rig);
     resize(&mut rig, big());
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let seen = rig.follow(&mut actor, T0 + 10, 30);
     let changed = DegradedCause::PageSizeChanged {
         was: PS,
@@ -457,7 +427,7 @@ fn last_page_byte(rig: &Rig) -> usize {
 /// frame verifies again the task recovers and the snapshot runs.
 #[test]
 fn a_corrupt_committed_frame_is_never_staged_nor_snapshotted_past() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     let before = staged(&rig);
     rig.commit(2);
     let at = last_page_byte(&rig);
@@ -489,7 +459,7 @@ fn a_corrupt_committed_frame_is_never_staged_nor_snapshotted_past() {
 fn a_drain_whose_boot_stays_degraded_ends_at_its_deadline() {
     let (mut rig, _) = caught_up();
     resize(&mut rig, big());
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
     let seen = rig.follow(&mut actor, T0 + 10, 50);
     assert!(seen.iter().any(|t| degraded(t).is_some()), "{seen:?}");
@@ -520,7 +490,7 @@ fn boot_again(rig: &mut Rig, actor: &mut Actor, now: i64) -> i64 {
 /// rebuilt engine reads them again.
 #[test]
 fn a_rebuild_reads_again_the_live_pages_nobody_took() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     actor.read_live_pages();
     rig.settle(&mut actor, T0 + 1);
     // Read, and waiting to be taken, as the rebuild comes.
@@ -538,7 +508,7 @@ fn a_rebuild_reads_again_the_live_pages_nobody_took() {
 /// A request not yet served survives a rebuild too.
 #[test]
 fn a_rebuild_keeps_a_request_for_live_pages() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     actor.read_live_pages();
     actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
     let now = boot_again(&mut rig, &mut actor, T0 + 10);
@@ -550,7 +520,7 @@ fn a_rebuild_keeps_a_request_for_live_pages() {
 /// snapshot was staged still owes it.
 #[test]
 fn a_rebuild_keeps_an_operators_snapshot_request() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     actor.request_snapshot();
     actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
     assert_eq!(
@@ -568,7 +538,7 @@ fn a_rebuild_keeps_an_operators_snapshot_request() {
 /// took its place in the engine.
 #[test]
 fn a_rebuild_keeps_a_snapshot_request_made_behind_another_cause() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     rig.commit(2);
     rig.tick(&mut actor, T0 + 1);
     tear(&rig, 4, truncated);
@@ -594,7 +564,7 @@ fn a_rebuild_keeps_a_snapshot_request_made_behind_another_cause() {
 /// and a success once no level waits clears it.
 #[test]
 fn a_degraded_maintenance_job_counts_its_retries() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     let mut now = T0 + 60_000;
     rig.commit(2);
     rig.settle(&mut actor, T0 + 1);
@@ -630,7 +600,7 @@ fn a_degraded_maintenance_job_counts_its_retries() {
 /// everything it reported.
 #[test]
 fn a_rebuilt_actor_keeps_what_was_asked_and_reported_and_boots_again() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     let held = newest_replica_file(&rig).map(|n| lsr_ltx::Txid::new(n).unwrap());
     rig.remote.inner.inject_failure(StoreOp::Upload, auth());
     rig.commit(2);
@@ -673,7 +643,7 @@ fn a_rebuilt_actor_keeps_what_was_asked_and_reported_and_boots_again() {
 /// The engine's own rebuild shows in `booted`, so a driver need not track it.
 #[test]
 fn booted_follows_the_engines_own_rebuild() {
-    let (mut rig, mut actor) = caught_up_go_like();
+    let (mut rig, mut actor) = caught_up_cfg();
     assert!(actor.booted());
     actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
     assert!(!actor.booted());

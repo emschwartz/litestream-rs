@@ -60,11 +60,7 @@ impl Actor {
                 &self.engine.witnesses,
             );
             let bound = self.upload_bound(plan);
-            let with = (
-                &self.engine.witnesses,
-                self.guard(),
-                self.kept.cfg.responses.other_writer,
-            );
+            let with = (&self.engine.witnesses, self.guard());
             let uploaded = upload_step(
                 &mut self.engine.reach,
                 (env.staging, env.remote),

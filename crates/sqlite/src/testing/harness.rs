@@ -37,7 +37,7 @@ use lsr_core::conformance::block_on;
 use lsr_core::{
     Actor, ActorConfig, CheckpointConfig, CheckpointMode, Checkpointer, Clock, DegradedCause, Env,
     Event, FakeClock, Fault, FileInfo, Inventory, L0Retention, Maintenance, MemStore, Next,
-    ObjectStore, PageSource, ReadLen, Responses, StopCause, StoreError, SyncConfig, Tick, Upload,
+    ObjectStore, PageSource, ReadLen, StopCause, StoreError, SyncConfig, Tick, Upload,
     UploadConfig, WalSource,
 };
 use lsr_ltx::{PageNo, PageSize, Timestamp, Txid};
@@ -209,8 +209,7 @@ impl RigConfig {
 /// The actor configuration of the suite: small checkpoint thresholds so a short workload runs
 /// a PASSIVE and a TRUNCATE, no time trigger (checkpoints follow the workload, not the fake
 /// clock), and compaction on, with every level-0 file and snapshot kept for a day so the oracle
-/// can restore every transaction the run made. Every persistent fault stops the engine
-/// (`Responses::STRICT`), so a case can name the cause it stops with.
+/// can restore every transaction the run made.
 #[must_use]
 pub fn rig_actor_config() -> ActorConfig {
     let secs = Duration::from_secs;
@@ -236,7 +235,6 @@ pub fn rig_actor_config() -> ActorConfig {
         maintenance,
         retry_interval: Duration::from_secs(1),
         shutdown_grace: secs(30),
-        responses: Responses::STRICT,
     }
 }
 
@@ -982,14 +980,19 @@ impl<B: Backend> Rig<B> {
         self.cycle_with(Self::settle)
     }
 
-    /// Ticks until the actor stops, and returns why.
+    /// Ticks until a task is degraded, and returns the cause.
     ///
     /// # Errors
-    /// [`RigError::Unsettled`] when it settles or keeps running instead.
-    pub fn until_stop(&mut self) -> Result<StopCause, RigError> {
+    /// [`RigError::Unsettled`] when nothing degrades, [`RigError::Stopped`] when the actor stops.
+    pub fn until_degraded(&mut self) -> Result<DegradedCause, RigError> {
         for _ in 0..SETTLE_TICKS {
-            if let Tick::Stopped(cause) = self.tick()? {
-                return Ok(cause);
+            match self.tick()? {
+                Tick::Ran {
+                    event: Event::Degraded { cause, .. },
+                    ..
+                } => return Ok(cause),
+                Tick::Stopped(cause) => return Err(RigError::Stopped(cause)),
+                Tick::Ran { .. } | Tick::Drained { .. } | Tick::DeadlineReached(_) => {}
             }
         }
         Err(RigError::Unsettled(SETTLE_TICKS))

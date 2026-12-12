@@ -1,7 +1,7 @@
 //! The maintenance planner and its executor.
 //!
 //! [`due`] is a function of a listing, an instant, a schedule and a small
-//! [`MaintainState`] (backoff, distrusted outputs and the windows this engine's
+//! [`MaintainState`] (backoff and the windows this engine's
 //! own compactions closed; see `state`). A fresh state plans from the listing alone,
 //! so a restarted process reading the same listing plans the same job. It
 //! returns one job; the caller runs it, records the outcome, lists again and
@@ -19,10 +19,7 @@
 //!
 //! Order: compaction of level 1, then 2, up to the top level, then the
 //! snapshot. Lower levels first so a higher level compacts what the one below
-//! just produced. A level holding a distrusted output (one the store rejected
-//! and that could not be removed) plans that key's delete before anything else;
-//! so does the snapshot, whose rejected file would otherwise stay listed as
-//! the base of every restore between it and the next one.
+//! just produced.
 //!
 //! A level compacts when its destination's newest file was not created inside
 //! the current window (`go_truncate(now, interval)`) and this engine has not
@@ -386,13 +383,6 @@ pub enum RetentionHold {
         /// Why; never a plan.
         outcome: PlanOutcome,
     },
-    /// A compaction output the store rejected and that could not be deleted:
-    /// until it is gone the listing holds a file that may not decode.
-    #[error("{key} was rejected by the store and is still listed")]
-    OutputDistrusted {
-        /// The output.
-        key: FileKey,
-    },
     /// A snapshot or level-0 file with no usable created-at time.
     #[error("{key} has no creation time")]
     NoCreatedAt {
@@ -545,15 +535,14 @@ pub(crate) enum View {
 ///
 /// A created-at time the listing does not carry is asked for through [`Resolve::Need`];
 /// the caller resolves it and calls again from the start, so everything here is
-/// restartable. Writes to the state only to forget distrusted keys the listing
-/// no longer holds, which is idempotent.
+/// restartable.
 #[must_use]
 pub fn due(
     inventory: &Inventory,
     now: Timestamp,
     config: &Maintenance,
     published: Option<Txid>,
-    state: &mut MaintainState,
+    state: &MaintainState,
     resolved: &ResolvedCreatedAt,
 ) -> Resolve<Due> {
     match due_full(inventory, now, config, published, state, resolved) {
@@ -570,7 +559,7 @@ pub(crate) fn due_full(
     now: Timestamp,
     config: &Maintenance,
     published: Option<Txid>,
-    state: &mut MaintainState,
+    state: &MaintainState,
     resolved: &ResolvedCreatedAt,
 ) -> Resolve<Decided> {
     decide(inventory, now, config, published, state, resolved).into()
@@ -603,14 +592,13 @@ fn decide(
     now: Timestamp,
     config: &Maintenance,
     published: Option<Txid>,
-    state: &mut MaintainState,
+    state: &MaintainState,
     resolved: &ResolvedCreatedAt,
 ) -> Result<Decided, Need> {
-    state.forget_unlisted(|key| inventory.level(key.level()).iter().any(|f| f.key == *key));
     // What the short listings that follow rely on: asked of every whole listing, so a job
     // that comes before retention does not leave it unknown.
     let gate = if config.retention() == RetentionMode::Off
-        || retain::gate_is_clear(inventory, published, state)
+        || retain::gate_is_clear(inventory, published)
     {
         Gate::Clear
     } else {
@@ -702,14 +690,9 @@ fn snapshot_step(
     state: &MaintainState,
     resolved: &ResolvedCreatedAt,
 ) -> Result<Step, Need> {
-    match (
-        state.backing_off_until(Level::SNAPSHOT, now),
-        state.distrusted_at(Level::SNAPSHOT),
-    ) {
-        (Some(retry), _) => Ok(Step::Wait(retry)),
-        // A rejected snapshot goes before the next one is written.
-        (None, Some(bad)) => Ok(delete_first(bad)),
-        (None, None) => plan_snapshot(inventory, now, config, published, state, resolved),
+    match state.backing_off_until(Level::SNAPSHOT, now) {
+        Some(retry) => Ok(Step::Wait(retry)),
+        None => plan_snapshot(inventory, now, config, published, state, resolved),
     }
 }
 
@@ -750,13 +733,6 @@ fn plan_level(
     };
     if let Some(retry) = state.backing_off_until(dst, now) {
         return Ok(Step::Wait(retry));
-    }
-    // A rejected output is never an input: its own level deletes it first.
-    if state.distrusted_at(src_level).is_some() {
-        return Ok(Step::Idle);
-    }
-    if let Some(bad) = state.distrusted_at(dst) {
-        return Ok(delete_first(bad));
     }
     let dst_files = inventory.level(dst);
     let dst_last = dst_files.last();
@@ -834,12 +810,6 @@ fn plan_fill(
     // starts at or below it and ends above holds the transactions between, and a fill would
     // be written under it.
     let hole = first_hole(dst_max, inventory.level(src_level).iter())?;
-    // A rejected output is never an input, and its level gains nothing before its delete.
-    // A fill may read or write any level up to the hole's, so the hole waits for the delete.
-    let rejected = |level: &Level| *level <= src_level && state.distrusted_at(*level).is_some();
-    if Level::ALL.iter().any(rejected) {
-        return Some(Step::Idle);
-    }
     let job = fill(inventory, src_level, hole)?;
     // The fill may start at a lower level than the hole's: it waits out the level it writes.
     Some(match state.backing_off_until(job.level(), now) {
@@ -902,10 +872,6 @@ fn fill(inventory: &Inventory, level: Level, hole: TxidRange) -> Option<CompactJ
         hole = TxidRange::new(hole.min(), end)?;
         level = below;
     }
-}
-
-fn delete_first(bad: FileKey) -> Step {
-    DeleteJob::new(vec![bad]).map_or(Step::Idle, |job| Step::Run(Job::Delete(job)))
 }
 
 fn contiguous_run<'a>(files: impl Iterator<Item = &'a FileInfo>) -> Vec<FileInfo> {
@@ -1008,17 +974,6 @@ pub enum MaintainError {
     /// visible; the next [`due`] on a fresh listing settles it.
     #[error("compaction: {0}")]
     Compact(#[source] CompactError),
-    /// The store rejected the output (size or checksum mismatch) and deleting
-    /// it failed too: it may be listed and undecodable. [`MaintainState`]
-    /// remembers the key.
-    #[error("compaction output {key} is corrupt and could not be removed: {source}")]
-    OutputDistrusted {
-        /// The output key.
-        key: FileKey,
-        /// The commit error.
-        #[source]
-        source: CompactError,
-    },
     /// The delete call failed.
     #[error("delete: {0}")]
     Delete(#[source] StoreError),
@@ -1423,14 +1378,12 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
     }
 }
 
+/// One delete of the rejected output, whose answer changes nothing: the job failed either way and
+/// is planned again, and a delete that fails leaves the key for the retry to write over
+/// (`docs/decisions/D612.md`).
 async fn remove_rejected<R: ObjectStore>(replica: &R, key: FileKey, err: StoreError) -> Outcome {
-    match crate::publish::remove_one(replica, key, crate::publish::Why::RejectedOutput).await {
-        Ok(()) => Outcome::Failed(MaintainError::Compact(CompactError::Dest(err))),
-        Err(_unremoved) => Outcome::Failed(MaintainError::OutputDistrusted {
-            key,
-            source: CompactError::Dest(err),
-        }),
-    }
+    drop(crate::publish::remove_one(replica, key, crate::publish::Why::RejectedOutput).await);
+    Outcome::Failed(MaintainError::Compact(CompactError::Dest(err)))
 }
 
 /// Runs one delete call. A key already gone is not an error.

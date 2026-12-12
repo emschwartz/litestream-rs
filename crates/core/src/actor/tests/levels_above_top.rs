@@ -31,7 +31,7 @@ fn lists_at(rig: &Rig, from: usize, level: u8) -> usize {
 fn a_first_start_lists_the_levels_above_the_top_once() {
     let mut rig = super::first_start::quiet();
     s3_like(&mut rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
     for level in [0, 1, 2, 3, 9] {
@@ -48,7 +48,7 @@ fn a_first_start_lists_the_levels_above_the_top_once() {
 fn a_level_above_the_top_that_holds_a_file_is_listed_by_every_whole_listing() {
     let mut rig = super::first_start::quiet();
     s3_like(&mut rig);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     let zero = Rig::files(&rig.remote, Level::ZERO);
     // The bridge and its cap (`docs/decisions/D431.md`).
@@ -59,7 +59,7 @@ fn a_level_above_the_top_that_holds_a_file_is_listed_by_every_whole_listing() {
     let stray = FileKey::new(Level::new(5).unwrap(), first.key.range());
     super::second_writer::put_whole(&rig.remote.inner, &stray, &bytes);
     let mark = rig.remote.requests_made();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0 + 1_000);
     let whole = lists_at(&rig, mark, 0);
     assert!(

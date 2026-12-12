@@ -307,7 +307,7 @@ fn run(scenario: &Scenario) {
         let commits = spy.seen().commits;
         let before = commits;
         let mut left = *budget;
-        let with = (&witnesses, guard, OtherWriter::Stop);
+        let with = (&witnesses, guard);
         let stepped = block_on(upload_step(
             &mut reach,
             stores,

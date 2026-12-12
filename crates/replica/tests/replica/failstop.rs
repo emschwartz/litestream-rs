@@ -21,7 +21,7 @@ use lsr_core::Denied;
 use lsr_replica::StartOptions;
 use lsr_replica::{
     Config, DynStore, Event, EventSink, Gate, IfReplicationStops, Phase, Readiness, Replicator,
-    Response, Responses, StopCause, Trip, WhyBlocked, Writes,
+    Trip, WhyBlocked, Writes,
 };
 use rusqlite::Connection;
 
@@ -101,10 +101,6 @@ impl Gates {
             .filter(|e| matches!(e, Event::WritesBlocked { .. } | Event::WritesAllowed))
             .cloned()
             .collect()
-    }
-
-    fn any(&self, want: impl Fn(&Event) -> bool) -> bool {
-        self.0.0.lock().unwrap().iter().any(want)
     }
 
     /// Every event kept so far.
@@ -400,97 +396,6 @@ fn a_start_over_a_new_meta_directory_names_the_identity_check_while_it_holds() {
     drop(replicator);
 }
 
-/// Replicates `site` at 4096-byte pages and stops, then rewrites the database at 8192. With
-/// `keep_wal` a commit leaves a WAL at the new size, which the next boot reads before it decides;
-/// without, the WAL has no header, the boot decides on a snapshot, and only the snapshot's step
-/// meets the new size.
-fn resize(site: &Site, keep_wal: bool) {
-    let (runtime, _clock) = fake();
-    site.commit(2);
-    let first = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: config(),
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    let stopped = first.stop(PATIENCE).wait().outcome;
-    assert!(
-        matches!(stopped, lsr_replica::StopOutcome::Drained { .. }),
-        "{stopped:?}"
-    );
-    drop(first);
-    site.app
-        .execute_batch(
-            "PRAGMA journal_mode = DELETE; PRAGMA page_size = 8192; VACUUM; PRAGMA journal_mode = WAL;",
-        )
-        .unwrap();
-    if keep_wal {
-        site.commit(1);
-    }
-}
-
-fn resize_stops(mode: IfReplicationStops) -> Config {
-    Config {
-        responses: Responses {
-            page_size_changed: Response::Stop,
-            ..Responses::GO_LIKE
-        },
-        if_replication_stops: mode,
-        ..config()
-    }
-}
-
-/// A stop the boot finds before it decides (here a WAL at a page size the replica does not
-/// hold) still holds the start: the boot answers the stop, and writes are never let through.
-#[test]
-fn a_stop_found_before_the_decision_still_holds_the_start() {
-    let site = Site::new();
-    resize(&site, true);
-    let (runtime, _clock) = fake();
-    let gates = Gates::default();
-    let replicator = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: resize_stops(IfReplicationStops::HoldStart),
-            runtime: Some(runtime),
-            events: Some(Box::new(gates.clone())),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    let trip = Trip::Stopped(StopCause::PageSizeChanged {
-        was: lsr_ltx::PageSize::new(4096).unwrap(),
-        now: lsr_ltx::PageSize::new(8192).unwrap(),
-    });
-    assert_eq!(
-        block_on(replicator.ready(PATIENCE)),
-        Readiness::Stopped(StopCause::PageSizeChanged {
-            was: lsr_ltx::PageSize::new(4096).unwrap(),
-            now: lsr_ltx::PageSize::new(8192).unwrap(),
-        })
-    );
-    wait(&replicator, |h| {
-        h.writes == Writes::Blocked(WhyBlocked::Tripped(trip))
-    });
-    gates.wait_for(|events| {
-        events.contains(&Event::WritesBlocked {
-            why: WhyBlocked::Tripped(trip),
-        })
-    });
-    assert!(
-        !gates.any(|e| matches!(e, Event::WritesAllowed)),
-        "{:?}",
-        gates.changes()
-    );
-    let err = insert(&probe(&site)).unwrap_err();
-    assert!(locked(&err), "{err}");
-}
-
 /// Under `report` writes are never held, not even while the boot is pending, though health
 /// says why it tripped.
 #[test]
@@ -522,42 +427,6 @@ fn report_never_blocks_a_write() {
     let tripped = wait(&replicator, |h| h.fail_stop.trip().is_some());
     assert_eq!(tripped.fail_stop.gate(), Gate::Allowed);
     assert_eq!(tripped.writes, Writes::Allowed);
-    insert(&probe).unwrap();
-}
-
-/// A replicator that started cleanly and then stops for an unsafe cause: `hold-start` has
-/// released the application and only reports, so no writer is blocked.
-#[test]
-fn an_unsafe_stop_while_running_never_blocks_writes() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, clock) = fake();
-    let strict = Config {
-        responses: Responses::STRICT,
-        if_replication_stops: IfReplicationStops::HoldStart,
-        ..config()
-    };
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: strict,
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    let probe = probe(&site);
-    wait(&replicator, |h| h.fail_stop.gate() == Gate::Allowed);
-    // A commit to upload, made before the store refuses.
-    insert(&probe).unwrap();
-    faulty.refuse.store(true, Ordering::SeqCst);
-    clock.advance(POLL);
-    let stopped = wait(&replicator, |h| matches!(h.phase, Phase::Stopped(_)));
-    let trip = Trip::Stopped(StopCause::StoreDenied(Denied::Credentials));
-    assert_eq!(stopped.fail_stop.trip(), Some(trip));
-    assert_eq!(stopped.writes, Writes::Allowed);
     insert(&probe).unwrap();
 }
 

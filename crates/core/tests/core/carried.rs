@@ -26,8 +26,8 @@ use lsr_core::conformance::block_on;
 use lsr_core::{
     Actor, ActorConfig, CheckpointConfig, CreatedAt, Env, Event, FakeCheckpointer, FakeClock,
     FakeWal, FileInfo, FileKey, Level, ListedTime, Listing, MaintainedEvent, Maintenance,
-    ObjectStore, PageLimit, PageSource, ReadLen, Responses, SourceError, StoreError, StoreOp, Tick,
-    Upload, UploadConfig, WriteMode, build_listing, file_name,
+    ObjectStore, PageLimit, PageSource, ReadLen, SourceError, StoreError, StoreOp, Tick, Upload,
+    UploadConfig, WriteMode, build_listing, file_name,
 };
 use lsr_ltx::{DbPages, PageNo, Timestamp, TxidRange};
 use lsr_wal::Salts;
@@ -264,7 +264,6 @@ impl Rig {
             maintenance: Maintenance::go_default(),
             retry_interval: Duration::from_secs(1),
             shutdown_grace: Duration::from_secs(10),
-            responses: Responses::GO_LIKE,
         };
         let reads = Arc::new(AtomicU64::new(0));
         Self {

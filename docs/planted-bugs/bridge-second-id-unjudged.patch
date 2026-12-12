@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 95b946992..a23307cb9 100644
+index fae1e56cb..5e1c9a3bc 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -544,7 +544,7 @@ async fn judge_tail<L: Role, S: Role>(
+@@ -570,7 +570,7 @@ async fn judge_tail<L: Role, S: Role>(
+     if bridged {
          return Ok(TailVerdict::Bridged);
      }
-     let judged = match other_writer {
--        OtherWriter::Stop => page.files.first(),
-+        OtherWriter::Stop => page.files.first().filter(|_| false),
-         OtherWriter::ContinueAndInterleaveHistories => None,
-     };
-     if let Some(bridge) = judged.filter(|staged| {
+-    if let Some(bridge) = page.files.first().filter(|staged| {
++    if let Some(bridge) = page.files.first().filter(|_| false).filter(|staged| {
+         key.range().min() == tail
+             && staged.key.range().max() == tail
+             && staged.key.range().min() < tail

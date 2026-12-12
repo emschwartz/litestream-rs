@@ -1,11 +1,10 @@
 diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
-index 72d9f3665..2b610bbe1 100644
 --- a/crates/sim/src/run.rs
 +++ b/crates/sim/src/run.rs
-@@ -940,7 +940,7 @@ impl Runner {
+@@ -933,7 +933,7 @@ impl Runner {
+             s3.process_ending();
          }
          self.actor = Actor::new(ActorConfig {
-             responses: self.responses,
 -            maintenance: self.maintenance.clone().with_retention(self.retention),
 +            maintenance: base.maintenance.clone().with_retention(self.retention),
              checkpoint: CheckpointConfig {

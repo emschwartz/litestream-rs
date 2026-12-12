@@ -126,7 +126,8 @@ fn with_staging_gone_a_replica_newest_staged_file_naming_another_transaction_sto
     });
     let seen = rig.follow(&mut actor, T0 + 2, 5);
     assert!(
-        seen.contains(&Tick::Stopped(StopCause::RemoteCorrupt)),
+        seen.iter()
+            .any(|tick| super::degraded_by(tick, DegradedCause::RemoteCorrupt)),
         "{seen:?}"
     );
 }
@@ -140,7 +141,10 @@ fn with_nothing_staged_a_replica_newest_staged_file_that_reads_badly_at_boot_sto
     rig.remote
         .other_bytes_on_read(newest_staged_file_key(), 2, vec![0x5a; 200]);
     let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(boot, Tick::Stopped(StopCause::RemoteCorrupt), "{boot:?}");
+    assert!(
+        super::degraded_by(&boot, DegradedCause::RemoteCorrupt),
+        "{boot:?}"
+    );
     assert_eq!(rig.remote.reads_of(&newest_staged_file_key()), 2);
 }
 

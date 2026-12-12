@@ -325,7 +325,7 @@ fn the_takeover_before_a_refused_copy_drop_covers_a_torn_looking_tail() {
     misplace_staged_tail(&rig);
     rig.wal.force_restart();
     rig.commit(4);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.tick(&mut actor, T0 + 2);
     rig.settle(&mut actor, T0 + 2);
     let record = rig.takeover.expect("a takeover was kept before the drop");
