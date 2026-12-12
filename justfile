@@ -2,7 +2,7 @@
 default: check
 
 # The land gate: format, lints, tests. A branch lands only when this is green.
-check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test checker-deltas-test sim-fresh
+check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test checker-deltas-test sqlx-lock-fresh sim-fresh
 
 fmt-check:
     cargo fmt --all -- --check
@@ -317,6 +317,12 @@ sqlite-system:
 # An application on sqlx's SQLite and lsr-replica in one build (`sqlx-check/`, outside the
 # workspace). Its lock holds sqlx 0.9.0, which needs libsqlite3-sys below 0.38, so lsr-sqlite links
 # 0.37, the oldest end of its range. Builds only; nothing runs.
+# The sqlx app's lock still matches the workspace it builds against, without building it: a
+# dependency added to an lsr crate it links must reach sqlx-check/Cargo.lock too, or the CI job
+# that builds it with --locked fails after a green local check.
+sqlx-lock-fresh:
+    cargo metadata --manifest-path sqlx-check/Cargo.toml --locked --format-version 1 > /dev/null
+
 sqlx-check:
     cargo build --manifest-path sqlx-check/Cargo.toml --locked
     cargo tree --manifest-path sqlx-check/Cargo.toml --locked -i libsqlite3-sys --depth 0
