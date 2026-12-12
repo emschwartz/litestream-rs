@@ -138,10 +138,7 @@ use crate::fault::{
     Action, Backoff, Clamped, DegradedCause, Fault, Next, Policy, STALLED_AFTER, SnapshotCause,
     SnapshotCounts, Stall, StopCause, backoff_wait, policy,
 };
-use crate::identity::{self, ByCounter, Check, Identity};
-
-/// Where the boot's identity check stands between ticks, and the bytes a tick may read.
-type Checks<'a> = (&'a mut Option<Check>, u64);
+use crate::identity::{self, ByCounter};
 use crate::inventory::{EmptyLevels, Inventory};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::maintain::{
@@ -190,7 +187,7 @@ pub struct Env<'a, W, P, C, L, R> {
     /// file: every transaction the file carries committed before it.
     pub clock: &'a dyn Clock,
     /// Told of long work inside the tick before it starts, so the driver can say what holds the
-    /// start while the tick runs ([`Event::CheckingIdentity`]); the tick goes on whatever it
+    /// start while the tick runs ([`Event::StagingShort`]); the tick goes on whatever it
     /// does. A notice changes nothing the engine decides or reads.
     pub notice: &'a mut dyn FnMut(&Event),
 }
@@ -272,10 +269,11 @@ pub enum Event {
         /// Why the first sync is a snapshot.
         cause: Option<SnapshotCause>,
     },
-    /// A start that kept its working folder found the WAL missing or in another generation, and
-    /// could not compare the replicator's counter with the replica's at `tip` (no counter in the
-    /// database, or none in the files it may read): it goes on as it would without the check
-    /// (`docs/decisions/D397.md`).
+    /// A start with a brand-new working folder found replica files through `tip` that nothing
+    /// local vouches for, and could not compare the replicator's counter with the replica's (it
+    /// cannot be read in the database, or the files the walk may read hold none): it snapshots
+    /// above `tip` as it would for a counter at or above the replica's
+    /// (`docs/decisions/D609.md`).
     CounterUncompared {
         /// The replica's newest transaction.
         tip: Txid,
@@ -365,17 +363,6 @@ pub enum Event {
     /// driver writes it, hands it back with [`Actor::remember_takeover`], and
     /// ticks again. Nothing else ran.
     TakeoverWanted(TakeoverRecord),
-    /// A boot with a brand-new meta directory found replica files through `tip` that nothing
-    /// local vouches for: before it decides, it restores the replica's state at `tip` and
-    /// compares it with the database, page by page (`crate::identity`), which takes about a
-    /// restore's time. The boot hands it to [`Env::notice`] as the check starts, in the tick
-    /// that begins it, and the start is held through it (`docs/decisions/D201.md`). It is also
-    /// the event of each later tick that reads the restore on, a tick's bytes at a time
-    /// (`docs/decisions/D267.md`); a driver says it once, at the notice.
-    CheckingIdentity {
-        /// The replica's newest transaction, the state compared.
-        tip: Txid,
-    },
     /// A whole-database copy is about to be staged and the staging disk has less free space than
     /// the copy can take. Never a tick's event: handed to [`Env::notice`] as the copy starts,
     /// which then runs as Go's would, until the disk fills if it does. While the copy may still
@@ -1395,13 +1382,6 @@ impl Actor {
             return None;
         }
         Some(self.want_takeover(task, TakeoverRecord::through(through), now))
-    }
-
-    /// Whether the boot's identity check is restoring the replica's state, across ticks: the
-    /// start is held for it as for the rest of the boot (`docs/decisions/D201.md`).
-    #[must_use]
-    pub fn checking_identity(&self) -> bool {
-        self.engine.identity.as_ref().is_some_and(Check::going)
     }
 
     const fn drained(&self) -> Tick {

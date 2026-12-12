@@ -10,7 +10,7 @@
 //! never let happen: a hold it took went away without a crash or a release of its own (checked
 //! after each tick that did not crash), and an application commit landed while it held.
 
-use lsr_core::{AppGate, IfReplicationStops, WhyBlocked, blocks_writes};
+use lsr_core::{AppGate, IfReplicationStops, blocks_writes};
 
 use super::Runner;
 use crate::oracle::Violation;
@@ -67,19 +67,6 @@ impl Runner {
                 false
             }
         };
-    }
-
-    /// The tick told of the identity check as it started (`checking`): writes held for the boot
-    /// were held for the check, as the replicator's thread names it while the tick runs.
-    pub(super) fn gate_saw_identity_check(&mut self, checking: bool) {
-        if checking {
-            self.report.reach.bump("boot.identity_checked");
-        }
-        if checking && self.write_gate.held {
-            self.report
-                .reach
-                .bump(format!("writes.blocked.{:?}", WhyBlocked::CheckingIdentity));
-        }
     }
 
     pub(super) const fn holding_writes(&self) -> bool {

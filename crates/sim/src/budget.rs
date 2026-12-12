@@ -39,9 +39,7 @@
 //!   such a file (`docs/decisions/D236.md`). Its inputs are the level-0 files no level-1 file
 //!   covers ([`Spent::boot_inputs`]). So replica reads are at most two per compaction input,
 //!   plus [`READS_PER_BOOT`] per boot, plus one per level-0 file pending at each boot, plus one per
-//!   fault that failed a call (each such failure is retried), plus the restore a boot with an
-//!   empty staging directory may make to compare the database with the replica
-//!   ([`Spent::restores`]), plus
+//!   fault that failed a call (each such failure is retried), plus
 //!   [`READS_PER_DEGRADED_RETRY`] per retry of a degraded task (a retry of a persistent
 //!   cause such as a page size change compares the replica's newest file again; the
 //!   doubling wait bounds how often), plus what one merge reads of each input of a compaction over
@@ -76,9 +74,6 @@ pub const READS_PER_BOOT: u64 = 24;
 /// the newest file it names.
 pub const READS_PER_DEGRADED_RETRY: u64 = 2;
 
-/// Reads of one replica file by a restore of the replica's state: a header and the body.
-pub const READS_PER_RESTORED_FILE: u64 = 2;
-
 /// What a run did besides its recorder's events.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Spent {
@@ -90,12 +85,6 @@ pub struct Spent {
     pub fault_hits: u64,
     /// Ticks that reported a task degraded: each is one retry.
     pub degraded_retries: u64,
-    /// The replica files a restore of its whole state could read, summed over every tick that
-    /// began unbooted with nothing staged. Such a boot may compare the database with the replica
-    /// (`docs/decisions/D170.md`), which restores the replica's latest state: each file is read
-    /// at most [`READS_PER_RESTORED_FILE`] times, and a boot that fails or stops makes the
-    /// comparison again at its next start.
-    pub restores: u64,
     /// The level-0 files on the replica that no level-1 file covers, summed over every tick that
     /// began unbooted: the inputs of the level-1 compaction the new process begins, each of whose
     /// trailers it may read once from the replica.
@@ -245,7 +234,6 @@ pub fn check(
                 .degraded_retries
                 .saturating_mul(READS_PER_DEGRADED_RETRY),
         )
-        .saturating_add(spent.restores.saturating_mul(READS_PER_RESTORED_FILE))
         .saturating_add(spent.corrupt_reads);
     within(Bound::ReadCalls, counts.reads, reads)?;
     let keys = u64::try_from(last.len()).unwrap_or(u64::MAX);
@@ -522,27 +510,6 @@ mod tests {
         ];
         let put_after: Vec<_> = start.iter().cloned().chain(after).collect();
         assert!(check(&put_after, counts, Spent::default(), &lost, &rejected, &[]).is_err());
-    }
-
-    /// A boot with nothing staged may restore the replica's state to compare it with the database
-    /// (D170): reads within the files it could read pass, one more fails.
-    #[test]
-    fn restores_for_an_identity_check_are_charged_per_file() {
-        let spent = Spent {
-            restores: 130,
-            ..Spent::default()
-        };
-        let allowed = READS_PER_BOOT + 130 * READS_PER_RESTORED_FILE;
-        let lost = BTreeSet::new();
-        let at = |reads| RecorderCounts {
-            reads,
-            ..RecorderCounts::default()
-        };
-        assert_eq!(
-            check(&[], at(allowed), spent, &lost, &BTreeSet::new(), &[]),
-            Ok(())
-        );
-        assert!(check(&[], at(allowed + 1), spent, &lost, &BTreeSet::new(), &[]).is_err());
     }
 
     /// Boots that fail one after another each read the replica. Reads within what they allow

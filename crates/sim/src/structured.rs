@@ -57,3 +57,18 @@ pub fn counter_page(size: PageSize, seq: u32) -> Vec<u8> {
     cell.extend(record);
     leaf(size, 0, &cell)
 }
+
+/// The counter a database laid out by [`schema_page`] and [`counter_page`] holds, read from the
+/// pages' own bytes: `None` when page 1 does not name `_litestream_seq` or page 2 is too short.
+/// The simulator's own record of what a boot's counter walk should find, never the engine's.
+#[must_use]
+pub fn counter_of(page_1: &[u8], page_2: &[u8]) -> Option<u32> {
+    let named = page_1
+        .windows(b"_litestream_seq".len())
+        .any(|window| window == b"_litestream_seq");
+    let tail = page_2
+        .len()
+        .checked_sub(4)
+        .and_then(|from| page_2.get(from..))?;
+    named.then(|| u32::from_be_bytes(<[u8; 4]>::try_from(tail).unwrap_or_default()))
+}
