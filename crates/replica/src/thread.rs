@@ -58,7 +58,7 @@ use lsr_store_fs::FsStore;
 
 use crate::config::Config;
 use crate::events::{Event, EventSink, TrustRecordUnusable};
-use crate::exec::{block_on, block_on_tick};
+use crate::exec::waking;
 use crate::health::{Counters, FailStop, Gone, Phase, StopOutcome, Writes};
 use crate::meta::{MetaLock, remove_takeover, write_takeover};
 use crate::pace::Paced;
@@ -199,6 +199,8 @@ pub(crate) struct Worker {
     actor: Actor,
     config: Config,
     runtime: Runtime,
+    /// What the stores run on (`crate::exec`): the tick is polled inside it.
+    tokio: tokio::runtime::Runtime,
     sink: Option<Box<dyn EventSink>>,
     next_poll: Timestamp,
     rebuilt: Option<Rebuilt>,
@@ -256,6 +258,7 @@ impl Worker {
         store: Arc<dyn DynStore>,
         config: Config,
         runtime: Runtime,
+        tokio: tokio::runtime::Runtime,
         events: Option<Box<dyn EventSink>>,
         meta_lock: MetaLock,
         takeover: Result<Option<TakeoverRecord>, TrustRecordUnusable>,
@@ -269,7 +272,8 @@ impl Worker {
                 Arc::clone(&shared.meters),
                 Arc::clone(&runtime.clock),
             );
-            Scheduled::new(every.get(), store, Arc::clone(&runtime.park), now)
+            let handle = tokio.handle().clone();
+            Scheduled::new(every.get(), store, Arc::clone(&runtime.park), handle, now)
         });
         let remote = Metered::new(
             store,
@@ -292,6 +296,7 @@ impl Worker {
             next_poll: later(now, config.poll_interval.get()),
             config,
             runtime,
+            tokio,
             sink: events,
             rebuilt: None,
             stop: None,
@@ -487,7 +492,7 @@ impl Worker {
     fn tick(&mut self, now: Timestamp) -> Result<Tick, Reopen> {
         let sqlite = self.connection()?;
         // Reads are paced only while the application's writes go through: a read that runs
-        // while the replicator holds them (the boot's identity check) would hold them longer.
+        // while the replicator holds them (the boot) would hold them longer.
         let limit = self
             .blocked
             .is_none()
@@ -501,28 +506,9 @@ impl Worker {
             self.shared.writes_held.clone(),
         );
         let (sink, sink_panics) = (&mut self.sink, &mut self.seen.counters.sink_panics);
-        let (shared, held) = (&self.shared, self.gate.is_held());
-        let booting = matches!(self.blocked, Some(WhyBlocked::Booting));
-        let (why, reported) = (&mut self.why, &mut self.reported);
-        // The identity check restores the replica's state and reads every local page, as long
-        // as a restore takes, inside this tick: health and the log name it as it starts.
+        // An event the engine tells mid-tick reaches the log as it happens, not at the tick's end.
         let mut notice = |event: &EngineEvent| {
             emit_to(sink, sink_panics, &Event::Engine(event.clone()));
-            if !(booting && matches!(event, EngineEvent::CheckingIdentity { .. })) {
-                return;
-            }
-            let checking = WhyBlocked::CheckingIdentity;
-            let writes = if held {
-                Writes::Blocked(checking)
-            } else {
-                Writes::Blocking(checking)
-            };
-            shared.update(|state| state.health.writes = writes);
-            if held {
-                *why = checking;
-                *reported = writes;
-                emit_to(sink, sink_panics, &Event::WritesBlocked { why: checking });
-            }
         };
         let env = Env {
             wal: &mut wal,
@@ -533,7 +519,8 @@ impl Worker {
             clock: self.runtime.clock.as_ref(),
             notice: &mut notice,
         };
-        Ok(block_on_tick(self.actor.tick(env, now), &self.runtime.park))
+        let tick = waking(self.actor.tick(env, now), &self.runtime.park);
+        Ok(self.tokio.block_on(tick))
     }
 
     fn after(&mut self, tick: Tick, now: Timestamp) -> Turn {
@@ -586,8 +573,7 @@ impl Worker {
             | EngineEvent::Sending { .. }
             | EngineEvent::Resnapshot(_)
             | EngineEvent::TakeoverWanted(_)
-            | EngineEvent::CounterUncompared { .. }
-            | EngineEvent::CheckingIdentity { .. } => true,
+            | EngineEvent::CounterUncompared { .. } => true,
             EngineEvent::Checkpointed { .. }
             | EngineEvent::CheckpointHeldBack { .. }
             | EngineEvent::CheckpointDeferred { .. }
@@ -669,8 +655,7 @@ impl Worker {
             | EngineEvent::TakeoverWanted(_)
             | EngineEvent::StagingShort { .. }
             | EngineEvent::Replaced { .. } | EngineEvent::CorruptInput { .. }
-            | EngineEvent::CounterUncompared { .. }
-            | EngineEvent::CheckingIdentity { .. } => {}
+            | EngineEvent::CounterUncompared { .. } => {}
         }
     }
 
@@ -853,11 +838,6 @@ impl Worker {
             .app_gate
             .judge(self.config.if_replication_stops, trip, judged);
         self.blocked = blocks_writes(self.config.if_replication_stops, gate);
-        // The identity check spans ticks once its restore takes more than one: the hold keeps
-        // naming it until the boot after it compares (`docs/decisions/D267.md`).
-        if self.blocked == Some(WhyBlocked::Booting) && self.actor.checking_identity() {
-            self.blocked = Some(WhyBlocked::CheckingIdentity);
-        }
         FailStop::of(trip, gate)
     }
 
@@ -869,9 +849,7 @@ impl Worker {
             self.why = why;
         }
         let hold = match self.blocked {
-            Some(WhyBlocked::Booting | WhyBlocked::CheckingIdentity | WhyBlocked::Tripped(_)) => {
-                true
-            }
+            Some(WhyBlocked::Booting | WhyBlocked::Tripped(_)) => true,
             None => false,
         };
         let kept = if hold {
@@ -941,7 +919,9 @@ impl Worker {
     fn counted_high(&self) -> Unfinished {
         let kept = self.progress.left;
         let confirmed = self.progress.replicated.map(|(txid, _)| txid);
-        let staged = block_on(staged_past(&self.staging, confirmed, |_| ()));
+        let staged = self
+            .tokio
+            .block_on(staged_past(&self.staging, confirmed, |_| ()));
         Unfinished {
             unsynced_wal_bytes: raised(kept.unsynced_wal_bytes, self.wal_len()),
             staged_not_uploaded: raised(kept.staged_not_uploaded, staged),

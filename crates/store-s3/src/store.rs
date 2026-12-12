@@ -1,29 +1,34 @@
 //! `S3Store`: the `ObjectStore` over any `Transport`.
 //!
-//! Every method is an `async` block around blocking sends and never yields, as
-//! `FsStore` does; the trait allows it. A request is built sans-IO by the
+//! Every method awaits its transport's futures: over the in-memory bucket they are ready at
+//! once, over the socket client they run on the runtime polling the store. A request is built
+//! sans-IO by the
 //! `RequestBuilder`, sent, then judged by `classify`, so what a status or code
 //! means is decided in one place. The store never retries a request, except that the thread
 //! sending a part of a multipart upload sends it again on a failure worth repeating
 //! (`upload.rs`).
 //!
 //! Batches: a call that needs several independent requests (the levels of a listing, a
-//! set of created-at times) builds them all, hands them to [`Transport::send_many`] with the
-//! limit of their kind, and judges each response alone, exactly as a single request. HEADs are
+//! set of created-at times) builds them all, sends them with at most the limit of their kind in
+//! flight, in order, and judges each response alone, exactly as a single request. HEADs are
 //! limited by `CREATION_TIME_CONCURRENCY`, listing pages by `READ_CONCURRENCY`. The parts of
-//! an upload are not a batch: they go through the lanes (`lanes.rs`), as many at once as the
-//! `concurrency` setting says (provider defaults in [`S3Config::concurrency`]). The same setting
-//! is how many spans of one object a restore reads at once ([`BatchKind::Spans`]): each span is
-//! one GET read ahead on a thread of its own (`store/stream.rs`).
+//! an upload are not a batch: each is a task of its own ([`Transport::spawn`]), as many at once
+//! as the `concurrency` setting says (provider defaults in [`S3Config::concurrency`]). The same
+//! setting is how many spans of one object a restore reads at once ([`BatchKind::Spans`]): each
+//! span is one GET read ahead by a task of its own (`store/stream.rs`).
 //!
 //! Deadlines: the transport bounds one request. A call that sends several (a
 //! listing, a large delete) also checks the `Clock` between them against four
 //! times the configured deadline and fails as `Transient` `TimedOut` past it.
 
+use std::future::poll_fn;
 use std::io;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt as _;
 
 use lsr_core::{
     BatchKind, Clock, CreatedAt, CreatedAtSource, FileInfo, FileKey, Level, ListAt, ListedTime,
@@ -37,22 +42,20 @@ use crate::classify::{
 };
 use crate::config::{CREATION_TIME_CONCURRENCY, ConfigError, PartSize, READ_CONCURRENCY, S3Config};
 use crate::credentials::S3Credentials;
-use crate::lanes::{self, Lanes};
 use crate::orphans::Orphans;
 use crate::request::{HttpRequest, MAX_DELETE_KEYS, Precondition, RequestBuilder, RequestError};
+use crate::reqwest_transport::ReqwestTransport;
 use crate::response::{Head, parse_created_at_header, parse_delete_failure_codes, parse_head};
 use crate::signer::Signer;
 use crate::source::{CredentialSource, Expiring};
 use crate::transport::{HttpResponse, StreamedRequest, Transport};
 use crate::upload::S3Upload;
-#[cfg(feature = "ureq")]
-use crate::ureq_transport::UreqTransport;
 
 mod root;
 mod stream;
 
 use root::Root;
-use stream::{Ahead, S3Stream};
+use stream::S3Stream;
 
 /// What the created-at times read so far found, for the event layer (this crate emits no
 /// events). A listing reads none; each [`ObjectStore::created_at`] and
@@ -76,14 +79,7 @@ pub struct WriteStats {
 }
 
 /// A replica on an S3-compatible bucket.
-#[cfg(feature = "ureq")]
-pub struct S3Store<T: Transport = UreqTransport> {
-    pub(crate) inner: Arc<Inner<T>>,
-}
-
-/// A replica on an S3-compatible bucket.
-#[cfg(not(feature = "ureq"))]
-pub struct S3Store<T: Transport> {
+pub struct S3Store<T: Transport = ReqwestTransport> {
     pub(crate) inner: Arc<Inner<T>>,
 }
 
@@ -104,16 +100,23 @@ pub(crate) struct Inner<T> {
     pub(crate) cell: u64,
     /// Where keys start; a bare bucket's layout is settled by the first request (`root.rs`).
     root: Mutex<Root>,
+    /// Held by the one request that looks for a bare bucket's layout, so others wait for its
+    /// answer instead of looking again.
+    settling: tokio::sync::Mutex<()>,
     deadline: Duration,
     stats: Mutex<ListStats>,
     writes: Mutex<WriteStats>,
     pub(crate) orphans: Orphans,
-    /// Where uploads send their parts (`lanes.rs`).
-    pub(crate) lanes: Arc<dyn Lanes>,
-    /// Parts started by any upload of this store that have not ended, and what wakes the
-    /// boot sweep when one does (`orphans.rs`).
-    pub(crate) parts: lanes::Mutex<usize>,
-    part_ended: lanes::Condvar,
+    /// Parts started by any upload of this store that have not ended, and who waits for
+    /// none to be left (the boot sweep, `orphans.rs`).
+    pub(crate) parts: Mutex<Parts>,
+}
+
+/// Parts started and not ended, store-wide, and the tasks waiting for none to be left.
+#[derive(Default)]
+pub(crate) struct Parts {
+    pub(crate) count: usize,
+    waiting: Vec<Waker>,
 }
 
 /// The wall clock, for a store that talks to a real bucket (signatures expire
@@ -137,15 +140,15 @@ impl Clock for SystemClock {
     }
 }
 
-#[cfg(feature = "ureq")]
-impl S3Store<UreqTransport> {
+impl S3Store<ReqwestTransport> {
     /// A store that talks to the configured endpoint over HTTP(S), signing
     /// with the wall clock.
     ///
     /// # Errors
-    /// [`ConfigError`] when the endpoint cannot address the bucket.
+    /// [`ConfigError`] when the endpoint cannot address the bucket or the HTTP client
+    /// cannot be built.
     pub fn new(config: S3Config, credentials: S3Credentials) -> Result<Self, ConfigError> {
-        let transport = UreqTransport::for_config(&config)?;
+        let transport = ReqwestTransport::for_config(&config)?;
         Self::over(config, credentials, transport)
     }
 
@@ -155,7 +158,7 @@ impl S3Store<UreqTransport> {
     /// # Errors
     /// [`ConfigError`] when the endpoint cannot address the bucket.
     pub fn resolved(config: S3Config, resolved: &crate::Resolved) -> Result<Self, ConfigError> {
-        let transport = UreqTransport::for_config(&config)?;
+        let transport = ReqwestTransport::for_config(&config)?;
         Self::refreshing(
             config,
             resolved.expiring(),
@@ -166,8 +169,7 @@ impl S3Store<UreqTransport> {
     }
 }
 
-#[cfg(feature = "ureq")]
-impl S3Store<UreqTransport> {
+impl S3Store<ReqwestTransport> {
     /// A store over HTTP(S) whose credentials are not in hand yet: the chain is resolved on the
     /// first request, and again by each request until it answers, as Go's SDK fetches
     /// credentials lazily per request. A request made while the chain fails fails as any
@@ -178,7 +180,7 @@ impl S3Store<UreqTransport> {
     /// # Errors
     /// [`ConfigError`] when the endpoint cannot address the bucket.
     pub fn deferred(config: S3Config, chain: crate::CredentialChain) -> Result<Self, ConfigError> {
-        let transport = UreqTransport::for_config(&config)?;
+        let transport = ReqwestTransport::for_config(&config)?;
         Self::deferred_over(config, chain, transport, SystemClock)
     }
 }
@@ -208,9 +210,8 @@ impl<T: Transport> S3Store<T> {
         )
     }
 
-    /// A store over `transport` (for example a
-    /// [`ReqwestTransport`](crate::ReqwestTransport) under the `reqwest`
-    /// feature), signing with the wall clock.
+    /// A store over `transport` (for example a [`ReqwestTransport`] over the application's own
+    /// client), signing with the wall clock.
     ///
     /// # Errors
     /// [`ConfigError`] when the endpoint cannot address the bucket.
@@ -256,19 +257,17 @@ impl<T: Transport> S3Store<T> {
         clock: impl Clock + 'static,
     ) -> Result<Self, ConfigError> {
         let signer = Signer::new(&config, current, source)?;
-        let lanes = transport.lanes(config.concurrency());
         Ok(Self {
             inner: Arc::new(Inner {
                 signer,
                 transport,
-                lanes,
-                parts: lanes::Mutex::new(0),
-                part_ended: lanes::Condvar::new(),
+                parts: Mutex::new(Parts::default()),
                 clock: Arc::new(clock),
                 part_size: config.part_size(),
                 concurrency: config.concurrency(),
                 cell: config.cell(),
                 root: Mutex::new(Root::new(config.prefix().clone())),
+                settling: tokio::sync::Mutex::new(()),
                 deadline: config.deadline(),
                 stats: Mutex::new(ListStats::default()),
                 writes: Mutex::new(WriteStats::default()),
@@ -283,8 +282,8 @@ impl<T: Transport> S3Store<T> {
     ///
     /// # Errors
     /// The error of the first abort that failed.
-    pub fn abort_orphans(&self) -> Result<usize, StoreError> {
-        self.inner.abort_orphans()
+    pub async fn abort_orphans(&self) -> Result<usize, StoreError> {
+        self.inner.abort_orphans().await
     }
 
     /// How many abandoned multipart uploads await an abort (at most 64).
@@ -295,10 +294,10 @@ impl<T: Transport> S3Store<T> {
 
     /// Waits until every part this store started has ended, as the boot sweep does first. A
     /// dropped upload's id reaches the orphan list only when its last part lets go, and over a
-    /// transport with threads that can be after the drop returns.
+    /// transport that spawns its parts that can be after the drop returns.
     #[cfg(any(test, feature = "testing"))]
-    pub fn wait_for_parts(&self) {
-        self.inner.parts_ended();
+    pub async fn wait_for_parts(&self) {
+        self.inner.parts_ended().await;
     }
 
     /// Forgets the abandoned uploads that await an abort, as a process that died has: the
@@ -338,17 +337,17 @@ impl<T: Transport> ObjectStore for S3Store<T> {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> Result<Listing, StoreError> {
-        self.inner.list(level, after, limit)
+        self.inner.list(level, after, limit).await
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        self.inner.read(key, offset, len)
+        self.inner.read(key, offset, len).await
     }
 
-    /// One GET for the span, sent at once and read ahead of the caller on a thread of its own,
+    /// One GET for the span, sent at once and read ahead of the caller by a task of its own,
     /// so the spans of one file download side by side.
     fn read_span(&self, key: FileKey, start: u64, end: u64) -> Box<dyn ReadStream + '_> {
-        Box::new(Ahead::spawn(Arc::clone(&self.inner), key, start, end))
+        stream::span(Arc::clone(&self.inner), key, start, end)
     }
 
     /// One GET for the rest of the object, its body read as the pieces are asked for.
@@ -370,7 +369,7 @@ impl<T: Transport> ObjectStore for S3Store<T> {
     }
 
     async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
-        self.inner.created_at(file)
+        self.inner.created_at(file).await
     }
 
     async fn read_with_created_at(
@@ -378,7 +377,7 @@ impl<T: Transport> ObjectStore for S3Store<T> {
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        self.inner.read_with_created_at(file, len)
+        self.inner.read_with_created_at(file, len).await
     }
 
     async fn begin_sized_upload(
@@ -391,18 +390,18 @@ impl<T: Transport> ObjectStore for S3Store<T> {
         // Planned first: an object no part size carries is refused with nothing sent.
         let upload = S3Upload::new(Arc::clone(&self.inner), *key, created_at, mode, len)?;
         // Best effort: a failed abort keeps its id listed for the next try.
-        match self.inner.abort_orphans() {
+        match self.inner.abort_orphans().await {
             Ok(_) | Err(_) => {}
         }
         Ok(upload)
     }
 
     async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
-        self.inner.delete(keys)
+        self.inner.delete(keys).await
     }
 
     async fn remove_scratch(&self) -> Result<u64, StoreError> {
-        self.inner.remove_scratch()
+        self.inner.remove_scratch().await
     }
 
     fn batch_width(&self, kind: BatchKind) -> NonZeroUsize {
@@ -414,11 +413,11 @@ impl<T: Transport> ObjectStore for S3Store<T> {
         pages: &[ListAt],
         limit: PageLimit,
     ) -> Vec<Result<Listing, StoreError>> {
-        self.inner.list_many(pages, limit)
+        self.inner.list_many(pages, limit).await
     }
 
     async fn created_at_many(&self, files: &[FileInfo]) -> Vec<Result<CreatedAt, StoreError>> {
-        self.inner.created_at_many(files)
+        self.inner.created_at_many(files).await
     }
 }
 
@@ -462,19 +461,28 @@ fn content_range_start(value: &str) -> Option<u64> {
 }
 
 impl<T> Inner<T> {
-    /// Counts a part handed to the lanes.
-    pub(crate) fn part_started(&self) {
-        let mut parts = lanes::lock(&self.parts);
-        *parts = parts.saturating_add(1);
+    pub(crate) fn parts(&self) -> MutexGuard<'_, Parts> {
+        self.parts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts a part that ended, however it did.
+    /// Counts a part handed to the transport.
+    pub(crate) fn part_started(&self) {
+        let mut parts = self.parts();
+        parts.count = parts.count.saturating_add(1);
+    }
+
+    /// Counts a part that ended, however it did, and wakes who waits for none to be left.
     pub(crate) fn part_ended(&self) {
-        {
-            let mut parts = lanes::lock(&self.parts);
-            *parts = parts.saturating_sub(1);
-        }
-        self.part_ended.notify_all();
+        let waiting = {
+            let mut parts = self.parts();
+            parts.count = parts.count.saturating_sub(1);
+            if parts.count == 0 {
+                std::mem::take(&mut parts.waiting)
+            } else {
+                Vec::new()
+            }
+        };
+        waiting.into_iter().for_each(Waker::wake);
     }
 }
 
@@ -503,12 +511,12 @@ impl<T: Transport> Inner<T> {
     }
 
     /// Builds a request signed with the current time.
-    pub(crate) fn request<R>(
+    pub(crate) async fn request<R>(
         &self,
         op: StoreOp,
         build: impl FnOnce(&RequestBuilder, Timestamp) -> Result<R, RequestError>,
     ) -> Result<R, StoreError> {
-        self.settle(op)?;
+        self.settle(op).await?;
         let now = self.now();
         let builder = self.signer.builder(op, now)?;
         build(&builder, now).map_err(|err| request_error(op, err))
@@ -516,29 +524,40 @@ impl<T: Transport> Inner<T> {
 
     /// Builds a request signed with the current time and sends it, whatever the status.
     /// The clock is read in `request`, just before the send.
-    pub(crate) fn call(
+    pub(crate) async fn call(
         &self,
         op: StoreOp,
         build: impl FnOnce(&RequestBuilder, Timestamp) -> Result<HttpRequest, RequestError>,
     ) -> Result<HttpResponse, StoreError> {
-        let request = self.request(op, build)?;
-        self.send(op, request)
+        let request = self.request(op, build).await?;
+        self.send(op, request).await
     }
 
     /// Sends and returns whatever came back, whatever the status.
-    pub(crate) fn send(
+    pub(crate) async fn send(
         &self,
         op: StoreOp,
         request: HttpRequest,
     ) -> Result<HttpResponse, StoreError> {
         self.transport
             .send(request)
+            .await
             .map_err(|err| classify_transport(op, &err))
     }
 
     /// Waits `wait` before a part is sent again (`Transport::pause`).
-    pub(crate) fn pause(&self, wait: Duration) {
-        self.transport.pause(wait);
+    pub(crate) async fn pause(&self, wait: Duration) {
+        self.transport.pause(wait).await;
+    }
+
+    /// Runs a part's work beside the caller (`Transport::spawn`).
+    pub(crate) fn spawn(&self, task: crate::transport::Task) {
+        self.transport.spawn(task);
+    }
+
+    /// Runs one started part on the caller when the transport has nothing else that will.
+    pub(crate) fn help(&self) -> bool {
+        self.transport.help()
     }
 
     /// How many requests of `kind` go out at once: the one answer both the planner
@@ -553,60 +572,68 @@ impl<T: Transport> Inner<T> {
 
     /// Sends a batch with at most `limit` requests in flight; one result per
     /// request, in order, whatever each status.
-    pub(crate) fn send_many(
+    pub(crate) async fn send_many(
         &self,
         op: StoreOp,
         limit: NonZeroUsize,
         requests: Vec<HttpRequest>,
     ) -> Vec<Result<HttpResponse, StoreError>> {
-        self.transport
-            .send_many(requests, limit)
-            .into_iter()
-            .map(|sent| sent.map_err(|err| classify_transport(op, &err)))
+        futures_util::stream::iter(requests)
+            .map(|request| self.send(op, request))
+            .buffered(limit.get())
             .collect()
+            .await
     }
 
     /// [`Self::send`] for a request whose body is read while it is sent.
-    pub(crate) fn send_streamed(
-        &self,
+    pub(crate) async fn send_streamed<'a>(
+        &'a self,
         op: StoreOp,
-        request: StreamedRequest<'_>,
+        request: StreamedRequest<'a>,
     ) -> Result<HttpResponse, StoreError> {
         self.transport
             .send_streamed(request)
+            .await
             .map_err(|err| classify_transport(op, &err))
     }
 
     /// Waits until no part of any upload of this store is started and not ended: after it,
-    /// with no upload alive, nothing of this store's is on the wire. Lanes with no thread
-    /// run the parts on this one.
-    pub(crate) fn parts_ended(&self) {
-        loop {
-            if *lanes::lock(&self.parts) == 0 {
-                return;
+    /// with no upload alive, nothing of this store's is on the wire. A transport whose parts
+    /// wait to be run runs them on this caller.
+    pub(crate) async fn parts_ended(&self) {
+        poll_fn(|cx| {
+            loop {
+                if self.parts().count == 0 {
+                    return Poll::Ready(());
+                }
+                if !self.help() {
+                    break;
+                }
             }
-            if self.lanes.help() {
-                continue;
+            let mut parts = self.parts();
+            if parts.count == 0 {
+                return Poll::Ready(());
             }
-            let parts = lanes::lock(&self.parts);
-            if *parts > 0 {
-                drop(
-                    self.part_ended
-                        .wait(parts)
-                        .unwrap_or_else(PoisonError::into_inner),
-                );
+            if !parts
+                .waiting
+                .iter()
+                .any(|waiting| waiting.will_wake(cx.waker()))
+            {
+                parts.waiting.push(cx.waker().clone());
             }
-        }
+            Poll::Pending
+        })
+        .await;
     }
 
     /// [`Self::call`], and turns a failure status into its [`StoreError`].
-    pub(crate) fn exec(
+    pub(crate) async fn exec(
         &self,
         op: StoreOp,
         key: Option<&FileKey>,
         build: impl FnOnce(&RequestBuilder, Timestamp) -> Result<HttpRequest, RequestError>,
     ) -> Result<HttpResponse, StoreError> {
-        let response = self.call(op, build)?;
+        let response = self.call(op, build).await?;
         classify(op, key, None, &response)?;
         Ok(response)
     }
@@ -642,22 +669,20 @@ impl<T: Transport> Inner<T> {
         });
     }
 
-    /// One request per item, sent as one batch. `build` makes an item's
-    /// request and what judging its answer needs; `judge` turns each response
-    /// into the item's result. An item whose request could not be built keeps
-    /// that error and is not sent.
-    pub(crate) fn batch<I, J, R>(
+    /// One request per item, sent as one batch. `built` holds each item's request and what
+    /// judging its answer needs; `judge` turns each response into the item's result. An item
+    /// whose request could not be built keeps that error and is not sent.
+    pub(crate) async fn batch<J, R>(
         &self,
         op: StoreOp,
         limit: NonZeroUsize,
-        items: impl IntoIterator<Item = I>,
-        mut build: impl FnMut(I) -> Result<(HttpRequest, J), StoreError>,
+        built: Vec<Result<(HttpRequest, J), StoreError>>,
         judge: impl Fn(J, HttpResponse) -> Result<R, StoreError>,
     ) -> Vec<Result<R, StoreError>> {
         let mut requests = Vec::new();
         let mut contexts = Vec::new();
-        for item in items {
-            match build(item) {
+        for item in built {
+            match item {
                 Ok((request, context)) => {
                     requests.push(request);
                     contexts.push(Ok(context));
@@ -665,7 +690,7 @@ impl<T: Transport> Inner<T> {
                 Err(err) => contexts.push(Err(err)),
             }
         }
-        let mut sent = self.send_many(op, limit, requests).into_iter();
+        let mut sent = self.send_many(op, limit, requests).await.into_iter();
         contexts
             .into_iter()
             .map(|context| {
@@ -676,25 +701,27 @@ impl<T: Transport> Inner<T> {
             .collect()
     }
 
-    fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
+    async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
         let op = StoreOp::Read;
-        let response = self.call(op, |b, now| b.get_range(now, key, offset, len))?;
+        let response = self
+            .call(op, |b, now| b.get_range(now, key, offset, len))
+            .await?;
         Self::range_body(key, offset, len, response)
     }
 
     /// One HEAD: the created-at time the object carries, else the `LastModified` the
     /// listing gave for it, checked against the size the caller saw. An
     /// unparseable created-at time is `Corrupt { BadCreatedAt }` here, not at listing time (a listing cannot see metadata).
-    fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
-        let result = self.head_created_at(file);
+    async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
+        let result = self.head_created_at(file).await;
         self.tally_created_at(&result);
         result
     }
 
-    fn head_created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
+    async fn head_created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
         let op = StoreOp::Read;
         let key = file.key;
-        let response = self.call(op, |b, now| b.head(now, &key))?;
+        let response = self.call(op, |b, now| b.head(now, &key)).await?;
         Self::judge_head(file, &response)
     }
 
@@ -710,15 +737,21 @@ impl<T: Transport> Inner<T> {
         created_at_from_head(op, &head, file.size, listed)
     }
 
-    fn created_at_many(&self, files: &[FileInfo]) -> Vec<Result<CreatedAt, StoreError>> {
+    async fn created_at_many(&self, files: &[FileInfo]) -> Vec<Result<CreatedAt, StoreError>> {
         let op = StoreOp::Read;
-        let results = self.batch(
-            op,
-            self.width(BatchKind::ResolvedCreatedAt),
-            files.iter(),
-            |file| Ok((self.request(op, |b, now| b.head(now, &file.key))?, file)),
-            |file, response| Self::judge_head(file, &response),
-        );
+        let mut built = Vec::with_capacity(files.len());
+        for file in files {
+            let request = self.request(op, |b, now| b.head(now, &file.key)).await;
+            built.push(request.map(|request| (request, file)));
+        }
+        let results = self
+            .batch(
+                op,
+                self.width(BatchKind::ResolvedCreatedAt),
+                built,
+                |file, response| Self::judge_head(file, &response),
+            )
+            .await;
         for result in &results {
             self.tally_created_at(result);
         }
@@ -727,14 +760,16 @@ impl<T: Transport> Inner<T> {
 
     /// The first bytes and the created-at time from one ranged GET, which carries the
     /// object's metadata; a response without it costs one HEAD more.
-    fn read_with_created_at(
+    async fn read_with_created_at(
         &self,
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
         let op = StoreOp::Read;
         let key = file.key;
-        let response = self.call(op, |b, now| b.get_range(now, &key, 0, len))?;
+        let response = self
+            .call(op, |b, now| b.get_range(now, &key, 0, len))
+            .await?;
         // The metadata is read before the body is taken out of the response, and judged after
         // the body's own errors.
         let carried = match response.status() {
@@ -756,7 +791,7 @@ impl<T: Transport> Inner<T> {
                 self.tally_created_at(&Ok(created_at));
                 Ok((bytes, created_at))
             }
-            None => Ok((bytes, self.created_at(file)?)),
+            None => Ok((bytes, self.created_at(file).await?)),
         }
     }
 
@@ -811,7 +846,7 @@ impl<T: Transport> Inner<T> {
     }
 
     /// Deletes in batches of `MAX_DELETE_KEYS`, in key order, naming each key once.
-    pub(crate) fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
+    pub(crate) async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
         let op = StoreOp::Delete;
         let mut sorted = keys.to_vec();
         sorted.sort();
@@ -819,7 +854,9 @@ impl<T: Transport> Inner<T> {
         let start = self.now();
         for batch in sorted.chunks(MAX_DELETE_KEYS) {
             self.within_budget(op, start)?;
-            let response = self.exec(op, None, |b, now| b.delete_objects(now, batch))?;
+            let response = self
+                .exec(op, None, |b, now| b.delete_objects(now, batch))
+                .await?;
             // A key that is already gone is not a failure; anything else is.
             let failed =
                 parse_delete_failure_codes(&response).map_err(|err| err.into_store(op, None))?;

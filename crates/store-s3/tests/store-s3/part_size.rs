@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use lsr_core::BoxFuture;
 use lsr_core::conformance::block_on;
 use lsr_core::{FakeClock, ObjectStore, StoreError, Upload, WriteMode};
 use lsr_ltx::Timestamp;
@@ -22,7 +23,7 @@ const TIB: u64 = 1024 * GIB;
 struct Seen(Arc<FaultTransport<FakeS3>>);
 
 impl Transport for Seen {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         self.0.send(request)
     }
 }

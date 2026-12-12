@@ -28,7 +28,7 @@ jobs:
 
   # Schedule exploration (`just shuttle`) needs its own build (RUSTFLAGS --cfg shuttle), so it is
   # not in `just check`. It runs here only when what it explores changed: the replica thread's
-  # command handshake and the S3 batch's scoped threads. Nightly runs 500000 schedules.
+  # command handshake. Nightly runs 500000 schedules.
   # Not a path-filtered workflow, which would leave a required check pending; the job
   # decides inside, so it always reports.
   shuttle:
@@ -42,7 +42,7 @@ jobs:
         run: |
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             echo "relevant=true" >> "$GITHUB_OUTPUT"
-          elif git diff --quiet "origin/$BASE_REF...HEAD" -- crates/store-s3 crates/replica Cargo.lock justfile rust-toolchain.toml; then
+          elif git diff --quiet "origin/$BASE_REF...HEAD" -- crates/replica Cargo.lock justfile rust-toolchain.toml; then
             echo "relevant=false" >> "$GITHUB_OUTPUT"
           else
             echo "relevant=true" >> "$GITHUB_OUTPUT"

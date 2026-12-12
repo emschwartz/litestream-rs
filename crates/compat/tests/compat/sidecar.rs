@@ -65,8 +65,6 @@ heartbeat-url: \"\"
 shutdown-sync-interval: 500ms
 litestream-rs:
   app-autocheckpoint: off
-  responses:
-    wal-unlinked: stop
 dbs:
 ",
         window = BEYOND_A_RUN,

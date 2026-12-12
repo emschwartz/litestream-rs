@@ -13,6 +13,7 @@ mod cases {
 
     use super::common::*;
     use super::rig::*;
+    use lsr_core::BoxFuture;
     use lsr_core::conformance::block_on;
     use lsr_core::{FakeClock, FileKey, Level, ListAt, Listing, ObjectStore, StoreError, StoreOp};
     use lsr_store_s3::{
@@ -40,12 +41,21 @@ mod cases {
     /// Answers each request with the next scripted response and counts them.
     struct Script(Mutex<VecDeque<HttpResponse>>);
 
-    impl Transport for Script {
-        fn send(&self, _request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    impl Script {
+        fn answer(&self, _request: HttpRequest) -> Result<HttpResponse, TransportError> {
             let mut queue = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             queue
                 .pop_front()
                 .ok_or(TransportError::Io(io::ErrorKind::UnexpectedEof))
+        }
+    }
+
+    impl Transport for Script {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            Box::pin(std::future::ready(self.answer(request)))
         }
     }
 

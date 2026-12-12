@@ -2,8 +2,8 @@
 //! variables and shared files, the store, and the retry layer around it.
 //!
 //! The store is wrapped once, in [`Retrying`] with the default policy; its sleeper
-//! blocks the thread, which is all a one-shot command needs and what the
-//! no-reactor `block_on` can drive. How many created-at times fell back to the object's
+//! blocks the thread, which is all a one-shot command needs: the command's future runs on
+//! the main thread (`lsr_replica::block_on`) while the runtime's worker drives the sockets. How many created-at times fell back to the object's
 //! `LastModified` is the store's own count (`S3Store::created_at_stats`), which counts a
 //! file once however many times a read of it was retried.
 
@@ -14,7 +14,7 @@ use std::time::Duration;
 use lsr_core::{RetryPolicy, Retrying, Sleeper};
 use lsr_replica::OsEntropy;
 use lsr_store_s3::{
-    CredentialChain, S3Config, S3Credentials, S3Store, SystemClock, Transport, UreqTransport,
+    CredentialChain, ReqwestTransport, S3Config, S3Credentials, S3Store, SystemClock, Transport,
 };
 
 use crate::run::CliError;
@@ -34,7 +34,7 @@ impl Sleeper for ThreadSleeper {
 }
 
 /// The store a command runs against for an S3 replica.
-pub type Remote<T = UreqTransport> = Retrying<S3Store<T>, ThreadSleeper, OsEntropy>;
+pub type Remote<T = ReqwestTransport> = Retrying<S3Store<T>, ThreadSleeper, OsEntropy>;
 
 /// Wraps a store in the retry layer.
 pub fn remote<T: Transport>(store: S3Store<T>) -> Remote<T> {
@@ -104,7 +104,7 @@ pub(crate) fn restore_remote<T: Transport>(
 fn resolved_store(
     config: S3Config,
     keys: Option<S3Credentials>,
-) -> Result<S3Store<UreqTransport>, CliError> {
+) -> Result<S3Store<ReqwestTransport>, CliError> {
     let chain = match keys {
         Some(keys) => CredentialChain::from_process().with_explicit(keys),
         None => CredentialChain::from_process(),

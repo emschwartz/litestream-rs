@@ -646,9 +646,6 @@ struct Runner {
     /// Boots that listed the replica and failed (each is tried again, and
     /// costs the replica a boot's reads).
     failed_boots: u32,
-    /// The replica files a restore could read, summed over the ticks that began unbooted with
-    /// nothing staged ([`budget::Spent::restores`]).
-    restore_files: u64,
     /// The level-0 files pending a level-1 compaction, summed over every tick that began unbooted
     /// (`crate::budget::Spent::boot_inputs`).
     boot_inputs: u64,
@@ -868,7 +865,6 @@ impl Runner {
             database_put_back: false,
             rate_active: false,
             failed_boots: 0,
-            restore_files: 0,
             boot_inputs: 0,
             corrupt: crate::budget::CorruptRetries::default(),
             attempt_reads: crate::store::Reads::default(),
@@ -1013,7 +1009,6 @@ impl Runner {
         self.w.high.note(now);
         self.marks.ticked();
         let actor = &mut self.actor;
-        let checking = std::cell::Cell::new(false);
         let corrupt = std::cell::Cell::new(None);
         let fut = async {
             let env = Env {
@@ -1024,9 +1019,6 @@ impl Runner {
                 remote: &remote,
                 clock: clock.as_ref(),
                 notice: &mut |event| {
-                    if let Event::CheckingIdentity { .. } = event {
-                        checking.set(true);
-                    }
                     if let Event::CorruptInput { key } = event {
                         corrupt.set(Some(*key));
                     }
@@ -1043,7 +1035,6 @@ impl Runner {
         } else {
             std::collections::BTreeSet::new()
         };
-        self.gate_saw_identity_check(checking.get());
         self.w.sim_clock.settle();
         self.app_in_tick_seen();
         ended
@@ -1303,11 +1294,6 @@ impl Runner {
         } else {
             // A boot's spare is for its own tick: nothing after it may spend what is left.
             self.spare = crate::cost::Spare::default();
-        }
-        if booting && self.w.staged_level_zero().is_empty() {
-            self.restore_files = self
-                .restore_files
-                .saturating_add(self.w.remote_file_count());
         }
         let held = self.holding_writes();
         self.forcings_before_tick();
@@ -1761,7 +1747,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => Ok(Step::Ran),
@@ -1812,7 +1797,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => return Ok(()),
@@ -1866,7 +1850,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => {}
@@ -2210,7 +2193,6 @@ impl Runner {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
             | Event::StagingShort { .. }
             | Event::Replaced { .. } | Event::CorruptInput { .. }
             | Event::Retrying { .. }
@@ -3188,6 +3170,9 @@ impl Runner {
     fn restart_while_stopped(&mut self) -> Result<bool, Violation> {
         self.restart(CrashKind::Process);
         for _ in 0..SETTLE_AFTER_RESTART {
+            // The simulator's own record of the folder this boot starts from: no staged file and
+            // no takeover record is a new working folder.
+            let new_folder = self.w.staged_level_zero().is_empty() && self.takeover.is_none();
             let (step, stats) = self.step(None)?;
             // A boot that took a level-0 file the other writer put past everything it staged
             // or confirmed as history built above another writer, unless the boot proved the
@@ -3201,7 +3186,7 @@ impl Runner {
                 self.w.go.stands(&info.key, info.size) && ours < Some(info.key.range().max())
             });
             if let Some(info) = theirs.filter(|_| matches!(stats.event, Some(Event::Booted { .. })))
-                && !self.local_is_replica()?
+                && !self.local_is_replica(new_folder)?
             {
                 return Err(Violation::OtherWriterMissed {
                     key: info.key.to_string(),
@@ -3225,22 +3210,35 @@ impl Runner {
         Ok(false)
     }
 
-    /// Whether the database the app sees holds, page for page, what a restore of the replica's
-    /// newest transaction builds. A boot with a brand-new meta directory builds above replica
-    /// files nothing local vouches for exactly when it proves this (`docs/decisions/D170.md`),
-    /// and then the replica holds nothing the database did not write, so no stop is owed
-    /// (`docs/decisions/D347.md`). The judge's earlier belief, that a foreign file past the
-    /// boot's empty staged position is always one the boot built above, ignored that proof.
-    fn local_is_replica(&self) -> Result<bool, Violation> {
-        let Ok((replica, _)) =
-            crate::history::restored_digest(&self.w.remote_raw, lsr_core::RestoreTarget::Latest)?
+    /// Whether a boot with a brand-new meta directory may build above the replica's files with
+    /// no stop owed: the database the app sees holds, page for page, what a restore of the
+    /// replica's newest transaction builds (then the replica holds nothing the database did not
+    /// write, `docs/decisions/D347.md`), or the boot's folder is new and its counter is at or above the counter in that
+    /// restore, the case a new working folder carries on from with a snapshot and a warning
+    /// (`docs/decisions/D609.md`). The counters are read from the pages the simulator holds,
+    /// never from the engine's event or belief.
+    fn local_is_replica(&mut self, new_folder: bool) -> Result<bool, Violation> {
+        let Ok((built, replica)) =
+            crate::restores::run(&self.w.remote_raw, lsr_core::RestoreTarget::Latest)?
         else {
             return Ok(false);
         };
         let image = self.w.sqlite.image();
         let size = self.w.sqlite.page_size().bytes();
         let page_size = u32::try_from(size).unwrap_or(u32::MAX);
-        Ok(replica == lsr_history::Digest::of_pages(page_size, image.chunks(size.max(1))))
+        if built.digest == lsr_history::Digest::of_pages(page_size, image.chunks(size.max(1))) {
+            return Ok(true);
+        }
+        let carries_on = counter_excuses(
+            &image,
+            size,
+            replica.page(1).zip(replica.page(2)).as_ref(),
+            new_folder,
+        );
+        if carries_on {
+            self.report.reach.bump("other_writer.counter_at_or_above");
+        }
+        Ok(carries_on)
     }
 
     fn remote_read_faults(&self) -> u32 {
@@ -4085,10 +4083,8 @@ impl Runner {
         // written after the boot goes a slice a tick, so its slices do not count against the
         // settle budget; the drain's tick cap bounds them. A tick that found its upload waiting
         // for a part is part of the same sending (the store wakes a real driver when the part
-        // lands), so it counts as a slice too (docs/decisions/D284.md). So does a tick of the
-        // boot's identity check, which reads the replica a tick's bytes at a time: the
-        // replica's size bounds it as a file's bounds its slices (docs/decisions/D510.md).
-        let (mut ticks, mut slices, mut checked) = (0_u32, 0_u32, 0_u64);
+        // lands), so it counts as a slice too (docs/decisions/D284.md).
+        let (mut ticks, mut slices) = (0_u32, 0_u32);
         let settle_ticks = self.settle_ticks();
         while ticks < settle_ticks && slices < DRAIN_TICKS {
             let spins = self.report.spins;
@@ -4097,19 +4093,7 @@ impl Runner {
                 return Ok(());
             }
             let part_wait = matches!(stats.event, Some(Event::Idle)) && self.actor.awaits_parts();
-            let checking = matches!(stats.event, Some(Event::CheckingIdentity { .. }));
-            if checking {
-                self.report.reach.bump("idle.identity_slices");
-                checked = checked.saturating_add(1);
-                within(
-                    Bound::IdentityCheckTicks,
-                    checked,
-                    self.identity_check_ticks(),
-                )?;
-            } else {
-                checked = 0;
-            }
-            if part_wait || checking || matches!(stats.event, Some(Event::Sending { .. })) {
+            if part_wait || matches!(stats.event, Some(Event::Sending { .. })) {
                 slices = slices.saturating_add(1);
             } else {
                 ticks = ticks.saturating_add(1);
@@ -4143,21 +4127,6 @@ impl Runner {
     /// has it check retention often, the checks it makes while level 0 ages and before the
     /// whole listing that settles what the short ones could not
     /// ([`WHOLE_LISTING_MILLIS`]). Go's defaults add 10.
-    /// The most ticks one identity check may take: each of its ticks reads a tick's bytes of
-    /// the replica or finishes a file, so the whole replica bounds it whatever chain it reads,
-    /// with a tick for the boot that begins it (`docs/decisions/D510.md`).
-    fn identity_check_ticks(&self) -> u64 {
-        let stored = self.w.remote_raw.stored();
-        let bytes = stored
-            .iter()
-            .fold(0_u64, |sum, info| sum.saturating_add(info.size));
-        let files = u64::try_from(stored.len()).unwrap_or(u64::MAX);
-        bytes
-            .div_ceil(self.limits().slice_bytes.max(1))
-            .saturating_add(files)
-            .saturating_add(1)
-    }
-
     fn settle_ticks(&self) -> u32 {
         let every = self.maintenance.retention_check_every().millis().max(1);
         let aging = match self.maintenance.l0_retention() {
@@ -4325,7 +4294,6 @@ impl Runner {
                 .saturating_add(u64::from(self.regressions)),
             fault_hits: hits(&self.w.remote_faults),
             degraded_retries: self.report.reach.get("event.Degraded"),
-            restores: self.restore_files,
             boot_inputs: self.boot_inputs,
             corrupt_reads: self.corrupt.reads(),
         };
@@ -4624,7 +4592,6 @@ fn capped(
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
         | Event::CounterUncompared { .. }
-        | Event::CheckingIdentity { .. }
         | Event::StagingShort { .. }
         | Event::Replaced { .. }
         | Event::CorruptInput { .. } => return Ok(()),
@@ -4977,6 +4944,26 @@ const fn still_imposed(stall: lsr_core::Stall) -> bool {
 
 mod remote_s3;
 mod staging_fs;
+/// Whether D609 lets a boot carry on above the replica's files, so no stop is owed: only over a
+/// new working folder, and then when the counter in the database image `local` (pages of `size`
+/// bytes) is at or above the restored replica's, or the replica's cannot be read (nothing to
+/// compare). A counter below, or no counter table in the database, stops. Both counters are
+/// read from the pages' own bytes.
+fn counter_excuses(
+    local: &[u8],
+    size: usize,
+    replica: Option<&(Vec<u8>, Vec<u8>)>,
+    new_folder: bool,
+) -> bool {
+    let mut pages = local.chunks(size.max(1));
+    let local = pages
+        .next()
+        .zip(pages.next())
+        .and_then(|(one, two)| crate::structured::counter_of(one, two));
+    let remote = replica.and_then(|(one, two)| crate::structured::counter_of(one, two));
+    new_folder && local.is_some_and(|local| remote.is_none_or(|remote| local >= remote))
+}
+
 #[cfg(test)]
 mod tests;
 

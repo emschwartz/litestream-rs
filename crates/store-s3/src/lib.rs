@@ -5,16 +5,15 @@
 //! see the `chain` module for what it does not cover), signed requests as data, response
 //! parsers and the error classification: pure and testable without a network. The I/O half is
 //! the [`S3Store`] itself (the `store`, `list`, `upload` and `multipart` modules) over a
-//! [`Transport`], the blocking HTTP clients (`ureq_transport`, `reqwest_transport`) and
-//! [`send_on_threads`], which runs a batch of independent requests at once.
+//! [`Transport`], and the HTTP client, [`ReqwestTransport`].
 //!
-//! The HTTP client is a feature: `ureq` (the default, no async runtime) or
-//! `reqwest`. An application that already builds reqwest depends on this crate with
-//! `default-features = false, features = ["reqwest"]`, so ureq and its copy of
-//! the TLS stack stay out of its build. Either client, when the store builds
-//! it, trusts the system's certificate authorities (the operating system's verifier on macOS and
-//! Windows), or Mozilla's when a Linux or BSD system has none, and the replica's own CA file
-//! ([`CaFile`], Go's `ca-file`) besides (the `trust` module).
+//! The store's futures run on Tokio: the client is reqwest, a part of an upload is a task on
+//! the runtime that polls the store, and its bounds are that runtime's timers. An application
+//! may hand the store its own `reqwest::Client` ([`ReqwestTransport::with_client`]). The
+//! client the store builds trusts the system's certificate authorities (the operating system's
+//! verifier on macOS and Windows), or Mozilla's when a Linux or BSD system has none, and the
+//! replica's own CA file ([`CaFile`], Go's `ca-file`) besides (the `trust` module). The
+//! in-memory bucket and the fault layer need no runtime: their futures are ready at once.
 
 mod again;
 mod ca;
@@ -26,13 +25,11 @@ mod credentials;
 mod fake;
 #[cfg(feature = "testing")]
 mod fault;
-mod lanes;
 mod list;
 mod multipart;
 mod orphans;
 mod part_plan;
 mod request;
-#[cfg(feature = "reqwest")]
 mod reqwest_transport;
 mod response;
 #[cfg(test)]
@@ -42,11 +39,8 @@ mod sigv4;
 mod source;
 mod store;
 mod transport;
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 mod trust;
 mod upload;
-#[cfg(feature = "ureq")]
-mod ureq_transport;
 
 pub use ca::CaFile;
 pub use chain::{
@@ -66,17 +60,13 @@ pub use credentials::{S3Credentials, SecretString};
 pub use fake::{FakeS3, ObjectHead};
 #[cfg(feature = "testing")]
 pub use fault::{Fault, FaultTransport, RequestShape, Shape};
-#[cfg(feature = "testing")]
-pub use lanes::Manual;
-pub use lanes::{Inline, Lanes, Sender, Task};
 pub use request::{
     HttpRequest, Method, Precondition, RequestBuilder, RequestError, UploadId, level_prefix,
     object_key,
 };
 #[cfg(feature = "testing")]
 pub use request::{OpenUpload, abandon_upload, abort_upload, open_uploads};
-#[cfg(feature = "reqwest")]
-pub use reqwest_transport::{ReqwestSetupError, ReqwestTransport};
+pub use reqwest_transport::ReqwestTransport;
 pub use response::{
     Head, ListPage, ListedFile, ResponseError, Unrecognized, parse_complete, parse_create,
     parse_delete_failure_codes, parse_head, parse_list,
@@ -86,9 +76,10 @@ pub use response::{parse_delete_failures, quoted_md5};
 pub use sigv4::PayloadHash;
 pub use source::{CredentialSource, Expiring, REFRESH_BEFORE};
 pub use store::{ListStats, S3Store, SystemClock, WriteStats};
+#[cfg(feature = "testing")]
+pub use transport::Manual;
 pub use transport::{
-    Body, HttpResponse, Opened, StreamedRequest, Transport, TransportError, send_on_threads,
+    Body, Chunks, HttpResponse, Opened, StreamedRequest, Task, Transport, TransportError,
+    run_inline,
 };
 pub use upload::S3Upload;
-#[cfg(feature = "ureq")]
-pub use ureq_transport::UreqTransport;

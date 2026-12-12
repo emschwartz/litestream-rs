@@ -27,7 +27,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lsr_core::Clock;
+use lsr_core::{BoxFuture, Clock};
 use lsr_ltx::Timestamp;
 use md5::{Digest as _, Md5};
 use percent_encoding::{AsciiSet, percent_decode_str, utf8_percent_encode};
@@ -500,8 +500,8 @@ impl FakeS3 {
 }
 
 impl Transport for FakeS3 {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        Ok(self.handle(&request))
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        Box::pin(std::future::ready(Ok(self.handle(&request))))
     }
 }
 

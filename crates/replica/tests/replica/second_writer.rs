@@ -10,9 +10,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::{Site, config, fake, stopped, wait};
+use lsr_core::conformance::block_on;
 use lsr_core::{FileKey, Level, ObjectStore, Upload, WriteMode};
 use lsr_ltx::{Encoder, Header, HeaderFields, PageNo, PageSize, Timestamp, Txid, TxidRange};
-use lsr_replica::{Config, Phase, Replicator, StartError, StopCause, StopOutcome, block_on};
+use lsr_replica::{Config, Phase, Replicator, StartError, StopCause, StopOutcome};
 use lsr_replica::{Restore, StartOptions};
 use lsr_store_fs::FsStore;
 

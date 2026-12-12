@@ -689,7 +689,6 @@ const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
         | Event::Resnapshot(_)
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
-        | Event::CheckingIdentity { .. }
         | Event::StagingShort { .. }
         | Event::Replaced { .. }
         | Event::CorruptInput { .. } => false,
