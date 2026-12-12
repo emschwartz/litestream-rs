@@ -4,7 +4,6 @@
 use super::*;
 use crate::actor::lag::BOOT_UNDECIDED_BOUND;
 use crate::failstop::Trip;
-use crate::store::Denied;
 
 const BOUND: i64 = 600_000;
 
@@ -52,7 +51,7 @@ fn a_refusal_at_boot_trips_until_the_first_listing() {
         StoreOp::List,
         StoreError::Denied {
             op: StoreOp::List,
-            why: Denied::ClockSkew,
+            denial: crate::store::Denial::said("denied"),
         },
     );
     assert!(
@@ -60,7 +59,7 @@ fn a_refusal_at_boot_trips_until_the_first_listing() {
         "nothing is judged before the first boot attempt"
     );
     rig.tick(&mut actor, T0);
-    assert_eq!(actor.trip(), Some(Trip::RefusedAtStart(Denied::ClockSkew)));
+    assert_eq!(actor.trip(), Some(Trip::RefusedAtStart));
     assert!(!actor.boot_judged(), "a refusal is no judgment");
     rig.settle(&mut actor, T0 + 600_000);
     assert!(actor.boot_judged());
@@ -76,7 +75,7 @@ fn a_refused_scratch_sweep_does_not_hold_the_boot() {
     let mut actor = Actor::new(cfg());
     *rig.remote.scratch_error.lock().unwrap() = Some(StoreError::Denied {
         op: StoreOp::Upload,
-        why: Denied::Permission,
+        denial: crate::store::Denial::said("denied"),
     });
     let boot = rig.tick(&mut actor, T0);
     assert!(
@@ -98,7 +97,7 @@ fn a_refused_scratch_sweep_is_not_asked_again() {
     let mut actor = Actor::new(cfg());
     *rig.remote.scratch_error.lock().unwrap() = Some(StoreError::Denied {
         op: StoreOp::Upload,
-        why: Denied::Permission,
+        denial: crate::store::Denial::said("denied"),
     });
     rig.tick(&mut actor, T0);
     let asked = rig.remote.scratch_calls.load(Ordering::SeqCst);
@@ -109,32 +108,26 @@ fn a_refused_scratch_sweep_is_not_asked_again() {
     assert_eq!(rig.remote.scratch_calls.load(Ordering::SeqCst), asked);
 }
 
-/// Only a policy's refusal of the sweep is skipped. The sweep failing for any other reason
-/// is the replica not answering, and the boot tries again; a refusal about the host or the
-/// credentials is a refusal at boot, as before.
+/// Only a refusal of the sweep is skipped, whatever the store said (the listing after it meets
+/// the same refusal). The sweep failing for any other reason is the replica not answering, and
+/// the boot tries again.
 #[test]
-fn only_a_permission_refusal_of_the_scratch_sweep_is_skipped() {
-    for err in [
-        transient(StoreOp::Upload),
-        StoreError::Denied {
-            op: StoreOp::Upload,
-            why: Denied::ClockSkew,
-        },
-        StoreError::Denied {
-            op: StoreOp::Upload,
-            why: Denied::Credentials,
-        },
+fn only_a_refusal_of_the_scratch_sweep_is_skipped() {
+    for (err, skipped) in [
+        (transient(StoreOp::Upload), false),
+        (
+            StoreError::Denied {
+                op: StoreOp::Upload,
+                denial: crate::store::Denial::said("denied"),
+            },
+            true,
+        ),
     ] {
         let mut rig = Rig::new();
         let mut actor = Actor::new(cfg());
         *rig.remote.scratch_error.lock().unwrap() = Some(err.clone());
         let boot = rig.tick(&mut actor, T0);
-        assert!(
-            !matches!(event(&boot), Some(Event::Booted { .. })),
-            "{err:?}: {boot:?}"
-        );
-        assert!(!actor.scratch_sweep_denied(), "{err:?}");
-        assert!(!actor.listed(), "{err:?}");
+        assert_eq!(actor.scratch_sweep_denied(), skipped, "{err:?}: {boot:?}");
     }
 }
 
@@ -210,7 +203,7 @@ fn a_refusal_restarts_the_bound() {
         StoreOp::List,
         StoreError::Denied {
             op: StoreOp::List,
-            why: Denied::Permission,
+            denial: crate::store::Denial::said("denied"),
         },
     );
     for _ in 0..1_000 {
@@ -243,7 +236,7 @@ fn the_bound_runs_only_while_unlisted_and_unrefused() {
     actor.kept.listed = true;
     assert!(actor.boot_overdue_at().is_none(), "listed ends it");
     actor.kept.listed = false;
-    actor.kept.refused_at_boot = Some(Denied::Permission);
+    actor.kept.refused_at_boot = true;
     assert!(actor.boot_overdue_at().is_none(), "a refusal ends it");
 }
 
@@ -296,7 +289,7 @@ fn a_refusal_after_the_first_listing_trips_nothing() {
             StoreOp::Upload,
             StoreError::Denied {
                 op: StoreOp::Upload,
-                why: Denied::Credentials,
+                denial: crate::store::Denial::said("denied"),
             },
         );
     }

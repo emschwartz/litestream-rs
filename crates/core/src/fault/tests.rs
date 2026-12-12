@@ -8,7 +8,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::layout::{FileKey, Level};
-use crate::store::{Denied, RootRefusal, StoreOp};
+use crate::store::{Denial, RootRefusal, StoreOp};
 use lsr_ltx::{Txid, TxidRange};
 
 fn ps() -> PageSize {
@@ -65,38 +65,16 @@ policy_is!(
     Fault::StoreThrottled { retry_after: None },
     doubling()
 );
-/// Every kind of access refusal is persistent under its own cause: they need
-/// different fixes, so one is never reported as another.
+/// Every access refusal is one persistent cause; the store's words say which fix it needs
+/// (`docs/decisions/D611.md`).
 #[test]
-fn store_denied_is_persistent_under_its_own_kind() {
-    for why in DENIED {
-        assert_eq!(
-            policy(&Fault::StoreDenied(why)),
-            persistent(DegradedCause::StoreDenied(why))
-        );
-    }
+fn store_denied_is_persistent() {
+    assert_eq!(
+        policy(&Fault::StoreDenied),
+        persistent(DegradedCause::StoreDenied)
+    );
 }
 
-const DENIED: [Denied; 5] = [
-    Denied::Credentials,
-    Denied::Permission,
-    Denied::ClockSkew,
-    Denied::BucketMissing,
-    Denied::Tls,
-];
-
-/// Ties [`DENIED`] to the enum: a new kind breaks this match first.
-#[test]
-fn every_denied_kind_is_listed() {
-    let listed = |why: Denied| match why {
-        Denied::Credentials
-        | Denied::Permission
-        | Denied::ClockSkew
-        | Denied::BucketMissing
-        | Denied::Tls => true,
-    };
-    assert!(DENIED.into_iter().all(listed));
-}
 policy_is!(
     remote_object_missing_retries,
     Fault::RemoteObjectMissing,
@@ -225,7 +203,7 @@ fn every_fault_has_a_named_policy_test() {
     let tested = |fault: &Fault| match fault {
         Fault::StoreTransient
         | Fault::StoreThrottled { .. }
-        | Fault::StoreDenied(_)
+        | Fault::StoreDenied
         | Fault::RemoteObjectMissing
         | Fault::UploadAmbiguous
         | Fault::UploadChecksumMismatch
@@ -262,13 +240,9 @@ fn every_fault_has_a_named_policy_test() {
 
 const DROPS_SLASH: RootRefusal = RootRefusal::DropsSlash;
 
-fn every_persistent_cause() -> [DegradedCause; 17] {
+fn every_persistent_cause() -> [DegradedCause; 13] {
     [
-        DegradedCause::StoreDenied(Denied::Credentials),
-        DegradedCause::StoreDenied(Denied::Permission),
-        DegradedCause::StoreDenied(Denied::ClockSkew),
-        DegradedCause::StoreDenied(Denied::BucketMissing),
-        DegradedCause::StoreDenied(Denied::Tls),
+        DegradedCause::StoreDenied,
         DegradedCause::StoreRefused,
         DegradedCause::RemoteCorrupt,
         DegradedCause::RootRefused(DROPS_SLASH),
@@ -291,13 +265,7 @@ fn every_persistent_cause() -> [DegradedCause; 17] {
 #[test]
 fn every_persistent_cause_is_listed() {
     let listed = |cause: DegradedCause| match cause {
-        DegradedCause::StoreDenied(
-            Denied::Credentials
-            | Denied::Permission
-            | Denied::ClockSkew
-            | Denied::BucketMissing
-            | Denied::Tls,
-        )
+        DegradedCause::StoreDenied
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
         | DegradedCause::RootRefused(_)
@@ -328,7 +296,7 @@ fn only_another_writer_stops_and_each_cause_has_its_action() {
             DegradedCause::OtherWriter => Action::Stop,
             DegradedCause::Bug => Action::Rebuild,
             DegradedCause::RemoteRegressed => Action::Relist,
-            DegradedCause::StoreDenied(_)
+            DegradedCause::StoreDenied
             | DegradedCause::StoreRefused
             | DegradedCause::RemoteCorrupt
             | DegradedCause::RootRefused(_)
@@ -360,15 +328,11 @@ fn a_persistent_cause_and_its_stop_cause_round_trip() {
 
 /// Every fault, pinned by the match in [`every_fault_has_a_named_policy_test`]'s spirit: the
 /// array's length breaks when a variant is added.
-pub(crate) fn every_fault() -> [Fault; 36] {
+pub(crate) fn every_fault() -> [Fault; 32] {
     [
         Fault::StoreTransient,
         Fault::StoreThrottled { retry_after: None },
-        Fault::StoreDenied(Denied::Credentials),
-        Fault::StoreDenied(Denied::Permission),
-        Fault::StoreDenied(Denied::ClockSkew),
-        Fault::StoreDenied(Denied::BucketMissing),
-        Fault::StoreDenied(Denied::Tls),
+        Fault::StoreDenied,
         Fault::RemoteObjectMissing,
         Fault::UploadAmbiguous,
         Fault::UploadChecksumMismatch,
@@ -471,13 +435,13 @@ fn from_remote_throttled_without_or_with_a_zero_wait_names_none() {
 }
 
 #[test]
-fn from_remote_keeps_the_kind_of_denial() {
-    for why in DENIED {
+fn from_remote_denial_is_one_fault_whatever_it_said() {
+    for words in [Denial::said(""), Denial::new(Some("NoSuchBucket"), "gone")] {
         let err = StoreError::Denied {
             op: StoreOp::Upload,
-            why,
+            denial: words,
         };
-        assert_eq!(store_fault(&err), Fault::StoreDenied(why));
+        assert_eq!(store_fault(&err), Fault::StoreDenied);
     }
 }
 
@@ -535,7 +499,7 @@ fn from_staging_names_the_local_fault_for_every_store_error() {
         (
             StoreError::Denied {
                 op: StoreOp::Read,
-                why: Denied::Credentials,
+                denial: crate::store::Denial::said("denied"),
             },
             Fault::LocalIo,
         ),
@@ -583,7 +547,7 @@ fn a_full_staging_disk_is_disk_full() {
 fn no_staging_error_is_blamed_on_the_replica() {
     let remote_only = [
         Fault::StoreTransient,
-        Fault::StoreDenied(Denied::Credentials),
+        Fault::StoreDenied,
         Fault::RemoteObjectMissing,
         Fault::UploadAmbiguous,
         Fault::UploadChecksumMismatch,
@@ -593,7 +557,7 @@ fn no_staging_error_is_blamed_on_the_replica() {
     let errs = [
         StoreError::Denied {
             op: StoreOp::Read,
-            why: Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
         StoreError::Refused {
             op: StoreOp::Read,

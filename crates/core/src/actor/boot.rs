@@ -154,10 +154,7 @@ async fn remove_scratch<L: Role, R: Role>(
     }
     match remote.remove_scratch().await {
         Ok(_) => Ok(()),
-        Err(StoreError::Denied {
-            why: Denied::Permission,
-            ..
-        }) => {
+        Err(StoreError::Denied { .. }) => {
             *denied = true;
             Ok(())
         }

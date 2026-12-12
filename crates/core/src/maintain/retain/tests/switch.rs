@@ -3,7 +3,7 @@
 //! resume under the usual rules; the kept restore point behaves as before either way.
 
 use super::*;
-use crate::maintain::tests::{due_state, lazy_due};
+use crate::maintain::tests::due_state;
 use crate::maintain::{RetentionMode, SnapshotJob};
 
 fn off(config: Maintenance) -> Maintenance {
@@ -50,22 +50,6 @@ fn with_retention_off_no_snapshot_compacted_or_level_zero_file_is_deleted() {
     assert_eq!(deleted(&enforced), expected_ladder_deletes());
     let got = due_on(ladder(), &off(one_level()), &mut MaintainState::default());
     assert_eq!(got, QUIET);
-}
-
-/// Off, retention reads no created-at time: on a listing that carries none, the
-/// ladder costs no created-at time request at all, where enforcing it reads several
-/// (Go skips only the delete call; reading created-at times for deletes that never
-/// happen buys nothing).
-#[test]
-fn with_retention_off_no_created_at_is_read_for_retention() {
-    let files = ladder();
-    let now = newest_created_at(&files);
-    let (enforced, asked) = lazy_due(&files, now, &one_level(), None);
-    assert_eq!(deleted(&enforced), expected_ladder_deletes());
-    assert!(!asked.is_empty());
-    let (got, asked) = lazy_due(&files, now, &off(one_level()), None);
-    assert_eq!(got, QUIET);
-    assert_eq!(asked, Vec::<FileKey>::new());
 }
 
 /// A kept restore point behaves the same whether retention was always on or was switched

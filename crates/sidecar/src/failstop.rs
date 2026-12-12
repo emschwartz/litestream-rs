@@ -25,7 +25,7 @@ use crate::health::stop_name;
 pub(crate) const fn trip_name(trip: Trip) -> &'static str {
     match trip {
         Trip::Stopped(cause) => stop_name(cause),
-        Trip::RefusedAtStart(_) => "refused_at_start",
+        Trip::RefusedAtStart => "refused_at_start",
     }
 }
 

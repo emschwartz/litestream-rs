@@ -158,7 +158,7 @@ fn a_refused_bucket_is_logged_with_its_whole_text() {
         );
         let cause = DegradedCause::RootRefused(why);
         assert_eq!(crate::health::cause_name(cause), "remote_corrupt");
-        assert_eq!(crate::health::cause_detail(cause), why.to_string());
+        assert_eq!(crate::health::cause_detail(cause, None), why.to_string());
     }
 }
 
@@ -332,10 +332,7 @@ fn a_compaction_and_a_snapshot_are_logged_as_go_logs_them() {
             Box::new(out.clone()),
         ));
         let mut events = DbEvents::new(Arc::clone(&log), Path::new("/data/app.db"));
-        events.event(&Event::Engine(EngineEvent::Maintained {
-            event,
-            created_at_read: 0,
-        }));
+        events.event(&Event::Engine(EngineEvent::Maintained { event }));
         String::from_utf8(out.0.lock().unwrap().clone()).unwrap()
     };
     let compacted = MaintainedEvent::Compacted(info(1, 2, 0x1a, 9693));

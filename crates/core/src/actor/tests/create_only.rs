@@ -111,7 +111,7 @@ fn the_cause_comes_back_after_another_fault_on_the_upload_task() {
         StoreOp::Upload,
         StoreError::Denied {
             op: StoreOp::Upload,
-            why: crate::store::Denied::Permission,
+            denial: crate::store::Denial::said("denied"),
         },
     );
     rig.commit(3);
@@ -119,7 +119,7 @@ fn the_cause_comes_back_after_another_fault_on_the_upload_task() {
     assert!(
         matches!(
             cause(&actor),
-            Some(DegradedCause::StoreDenied(_) | DegradedCause::ConditionalWritesUnsupported)
+            Some(DegradedCause::StoreDenied | DegradedCause::ConditionalWritesUnsupported)
         ),
         "{:?}",
         cause(&actor)

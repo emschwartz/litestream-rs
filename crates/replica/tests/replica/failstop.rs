@@ -17,7 +17,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use lsr_core::Denied;
 use lsr_replica::StartOptions;
 use lsr_replica::{
     Config, DynStore, Event, EventSink, Gate, IfReplicationStops, Phase, Readiness, Replicator,
@@ -148,7 +147,7 @@ fn a_refusal_at_boot_blocks_every_writer_until_the_first_listing() {
     replicator.app_connection(&site.app).unwrap();
     let raw = raw(&site, &replicator);
     let probe = probe(&site);
-    let refused = WhyBlocked::Tripped(Trip::RefusedAtStart(Denied::Credentials));
+    let refused = WhyBlocked::Tripped(Trip::RefusedAtStart);
     let held = wait(&replicator, |h| h.writes == Writes::Blocked(refused));
     assert!(matches!(held.fail_stop.gate(), Gate::Held(_)));
     assert!(replicator.connection_setup().writes_held());

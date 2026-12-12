@@ -266,20 +266,20 @@ The simulator can inject exactly these: `Op` (commit, spill, vacuum, shrink, oth
 | A commit that fails after the object became visible | In | UP-6 | sim `commit_fails_after_publish` |
 | The store acknowledges other bytes than were sent | In | UP-7, UP-8 | sim `size_mismatch_on_commit`, `etag_mismatch_on_put` |
 | An object rots in the bucket | In, for the files the engine reads | BOOT-14, MAINT-3, REST-5 | sim `remote_bitrot_on_list_read`, `corrupt_l0..l9_publish_then_power_loss` |
-| Credentials revoked, a policy refusing, a missing bucket, a failed TLS check | In | UP-4 | sim `creds_revoked_mid_run`, `permission_revoked_mid_run`, `bucket_deleted_mid_run`, `tls_fails_mid_run` |
+| Credentials revoked, a policy refusing, a missing bucket, a failed TLS check | In | UP-4 | sim `store_denies_upload_mid_run` |
 | Objects deleted by someone else (an operator, a lifecycle rule) | In for the newest files; for the middle, reported (`replica_hole`) and not repaired | UP-11, UP-12, MAINT-11 | sim `remote_file_deleted_externally`, `bucket_rolled_back` |
 | Bucket rolled back to an earlier version | Seen while running when a listing ends below what the engine confirmed. Not seen across a restart, as Go | UP-11, BOOT-19 | sim `bucket_rolled_back`, `bucket_rolled_back_while_idle` |
 | A second writer on the same prefix | In, detected late while running; at boot when it wrote while this engine was down | UP-10, UP-14, BOOT-22 | sim `second_writer_mid_run`, `maintenance_stops_on_another_writer`, `foreign_file_while_down_stops` |
 | Listings that lag the bucket | Not modelled: a store whose listings lag is unsupported (D173) | Not handled (BOOT-18, MAINT-12) | `consistency_probe` on MinIO: 0 stale results in 1000 rounds. On Tigris, AWS S3 and R2 (2026-11-24, from one region): 0 stale listings or reads in 1000 writes each, and 0 after a 2500-key delete (`provider::a_second_connection_lists_and_reads_each_of_1000_writes_at_once`); Tigris cross-region and long runs not measured |
 | Multipart quirks: 200 with an error body, a retried Complete answered `NoSuchUpload`, ETags not in MD5 form | Partly | UP-13 | store-s3 fault transport. Fixed by #96 |
 | Versioned buckets | **Gap.** Standard for backup buckets | A delete leaves a noncurrent version and a delete marker; the engine sees the key as gone, which is what it expects. A version restore by an operator is a rollback (BOOT-19, UP-11). Storage is not reclaimed by retention. All by reasoning | None. **unknown** (WORLD-24) |
-| Object lock, or a policy that denies delete | **Gap** | Retention deletes fail for good, reported as `permission_denied` on the maintenance task (WORLD-23) | store-s3 `a_delete_refused_for_one_key_is_a_permission_denial` (the class only). **untested** in the engine |
+| Object lock, or a policy that denies delete | **Gap** | Retention deletes fail for good, reported as `denied` on the maintenance task (WORLD-23) | store-s3 `a_delete_refused_for_one_key_is_a_permission_denial` (the class only). **untested** in the engine |
 | Objects moved to an archive tier, or under a disabled KMS key | **Gap** | An archived object is `store_refused`; a KMS failure goes by status (WORLD-22) | store-s3 `classify_denials_by_what_to_fix` (the archive class only). **untested** in the engine |
 | AWS S3 | **Partly.** S3 is what the product is for | The S3 client is exercised against MinIO in CI, Tigris by hand (one 12-hour soak), and AWS S3 by `just test-provider aws` (2026-11-24): the conformance suite, create-only writes and their races, consistency, error classification, abandoned uploads and one `lsr` replicate and restore all pass. No soak, no versioned bucket, no lifecycle rule | store-s3 `provider::` tests (by hand, never CI) |
 | Cloudflare R2 | **Partly** | A default concurrency of 2 is set for it. `just test-provider r2` passes the create-only writes and races, consistency, classification, abandoned uploads and one `lsr` replicate and restore. R2 lists names that extend one another out of bytewise order (`X.ltx.tmp`, then `X.ltx`, then `X`); the store accepts any order inside a page (WORLD-42), so a stray name in a level folder no longer stops a listing. R2 answered one plain 500 to a PUT in one of four runs of about 5,500 requests. No soak | store-s3 `provider::` tests (by hand, never CI) |
 | A middlebox that returns a well-formed wrong body (captive portal, caching proxy) | **Gap** | A wrong body fails LTX decode, so a read is treated as a rotten object, and a merge over it fails with `RemoteCorrupt` | None. **untested** |
 | The endpoint resolves to a different, empty store; DNS failure | **Gap** | DNS failure is a transient error (UP-2). An empty store at boot looks like a new replica with staging kept (WORLD-11) | None. **untested** |
-| Host clock skewed against the store | In, for one refusal | `RequestTimeTooSkewed` is `clock_skew` (WORLD-15) | sim `clock_skewed_against_the_store_mid_run` |
+| Host clock skewed against the store | In, for one refusal | `RequestTimeTooSkewed` is a denial, and the store's own words name the clock (WORLD-15) | sim `store_denies_upload_mid_run` (the class only) |
 | Store quota exhausted; cross-region replication failover | **Gap** | **unknown** | None |
 
 ---
@@ -294,7 +294,7 @@ Five tasks keep separate retry waits and degraded states: sync, checkpoint, uplo
 
 | Signal | Where | Meaning |
 |---|---|---|
-| `Health.degraded[task]`, `/healthz` `degraded[]`, `lsr_degraded{task,cause}` | `replica/src/health.rs`, `sidecar/src/health.rs` | A persistent cause the task keeps retrying. Cause names: `credentials`, `permission_denied`, `clock_skew`, `bucket_missing`, `tls`, `store_refused`, `remote_corrupt`, `other_writer`, `remote_regressed`, `wal_corrupt`, `wal_truncated`, `wal_unlinked`, `wal_sync_failed`, `page_size_changed`, `bug`; `replica_hole` on the maintenance task while the replica has a hole after its newest snapshot (MAINT-11); and for a stall (a retried fault that failed 8 times in a row), the fault's name: `store_transient`, `store_throttled`, `remote_object_missing`, `upload_ambiguous`, `upload_checksum_mismatch`, `staged_lost`, `local_disk_full`, `local_io`, `local_fsync_failed`, `sqlite_busy`, `readers_held`, `wal_moved`, `wal_index_inconsistent`, `wal_changed_under_read`, `nothing_to_snapshot`, `read_tx_lost` (`cause_name`, `stall_name` in `sidecar/src/health.rs`) |
+| `Health.degraded[task]`, `/healthz` `degraded[]`, `lsr_degraded{task,cause}` | `replica/src/health.rs`, `sidecar/src/health.rs` | A persistent cause the task keeps retrying. Cause names: `denied`, `store_refused`, `remote_corrupt`, `other_writer`, `remote_regressed`, `wal_corrupt`, `wal_truncated`, `wal_unlinked`, `wal_sync_failed`, `page_size_changed`, `bug`; `replica_hole` on the maintenance task while the replica has a hole after its newest snapshot (MAINT-11); and for a stall (a retried fault that failed 8 times in a row), the fault's name: `store_transient`, `store_throttled`, `remote_object_missing`, `upload_ambiguous`, `upload_checksum_mismatch`, `staged_lost`, `local_disk_full`, `local_io`, `local_fsync_failed`, `sqlite_busy`, `readers_held`, `wal_moved`, `wal_index_inconsistent`, `wal_changed_under_read`, `nothing_to_snapshot`, `read_tx_lost` (`cause_name`, `stall_name` in `sidecar/src/health.rs`) |
 | `Health.phase`, `lsr_db_state`, `lsr_stopped`, `/healthz` status | `sidecar/src/health.rs` | 200 while booting, running, draining, degraded or waiting for a file. 503 once any database stopped, failed to start, or lost its thread |
 | `lsr_retries_total`, log line "retrying" | `sidecar/src/logging.rs` | A fault whose policy is to retry, for its first 7 failures in a row on one task. From the 8th the task is degraded as a stall (row above) and stays so until it succeeds. No retried fault stops the engine |
 | `lsr_resnapshot_pending{cause}`, log "snapshot required", boot log `cause=` | `sidecar/src/health.rs` | The next file is a snapshot, and why |
@@ -319,7 +319,7 @@ Every policy written "retry" below also stalls: from the 8th failure in a row on
 |---|---|---|
 | `StoreTransient` | retry | UP-2, UP-6 |
 | `StoreThrottled` | retry, waiting at least what the store named | UP-3 |
-| `StoreDenied(Denied)` | persistent: `StoreDenied` of the same kind | UP-4, WORLD-15, WORLD-23 |
+| `StoreDenied` | persistent: `StoreDenied` | UP-4, WORLD-15, WORLD-23 |
 | `RemoteObjectMissing` | retry | UP-12, MAINT-2 |
 | `UploadAmbiguous` | retry | UP-7 |
 | `UploadChecksumMismatch` | retry | UP-8 |
@@ -354,7 +354,7 @@ What the engine does about a cause is fixed (`DegradedCause::action`, `core/src/
 
 | `PersistentCause` | Response | What it does (`action`, `fault.rs`) | Clears when |
 |---|---|---|---|
-| `StoreDenied(Denied)` | keep trying | Retries the same step. The kind (`credentials`, `permission_denied`, `clock_skew`, `bucket_missing`, `tls`) is in the report | The step succeeds |
+| `StoreDenied` | keep trying | Retries the same step. The store's own error code is in the report (`Health::denial`, `/healthz` `denial_code`, `lsr_store_denied`); its message is in the log only | The step succeeds |
 | `StoreRefused` | keep trying | Retries the same step | The step succeeds |
 | `RemoteCorrupt` | keep trying | Retries the same step | The object verifies, or is repaired (MAINT-4) |
 | `OtherWriter` | **stop** | Stops the engine | n/a: a restart |
@@ -471,7 +471,7 @@ Only two causes stop the engine: `OtherWriter` and `Shutdown`. The other twelve 
 |---|---|---|---|
 | `OtherWriter` | **Yes** | Two writers on one prefix give one transaction id two contents, and each one's retention can delete the other's files. Continuing would damage a history this engine does not own | Find the other replicator. Stop one. If this database is the right one, run `lsr trust-local <db> --replica <url>` (or remove the other's files) and start again. If the replica is the right one, restore from it with `lsr restore`. A restart alone stops again (BOOT-21, BOOT-22) |
 | `Shutdown` | **Yes** | A drain's deadline passed. The caller asked for an end | Nothing. The next start replicates what was left; the stop reported how much |
-| `StoreDenied(Denied)` | No | Not unsafe. Health says so | Fix what the kind names (the keys, the policy, the host clock, the bucket name, the TLS trust); restart |
+| `StoreDenied` | No | Not unsafe. Health says so | Fix what the store's words name (the keys, the policy, the host clock, the bucket name, the TLS trust); restart |
 | `StoreRefused` | No | Not unsafe | Read the status in the log; fix the request's cause; restart |
 | `RemoteCorrupt` | No | Building on a corrupt object would make files that depend on it | Remove or replace the object named in the log; restart. A snapshot follows if the chain is broken |
 | `RemoteRegressed` | No | The replica lost files it had confirmed. Continuing accepts that loss and may reuse the vacated range | Decide whether the rollback was intended. Restart to continue from what the replica holds |
@@ -521,7 +521,7 @@ Three other ways replication ends that are not a `StopCause`:
 | N1 | **Half closed.** `lsr_unreplicated_age_seconds` read 0 until the first boot of a process completed; it now counts from the start of any wait no booted engine vouches for (`Progress::unproven`, `replica/src/thread.rs`). Open: it restarts from the process's start after every restart, so a crash loop understates lag | replica `the_lag_counts_from_the_start_while_the_first_boot_fails`; plant `lag-zero-before-boot`. The restart half is read in the code, not run | G4, G7 | Issue #99 for the restart half |
 | N2 | **Closed.** A backward clock step held every timer for the size of the step: `Actor::clock` returned the old reading while the clock was behind. Observed before the fix (a one-second retry asked to wake an hour later after an hour's step back). Engine time now slews (`actor/clock.rs`) | core `a_backward_clock_step_does_not_freeze_a_retry_wait`, sim `clock_steps_back_an_hour_mid_retry`; plants `clock-step-back-freezes-timers`, `clock-step-back-freezes-timers-sim` | RUN-19, WORLD-14 | Closed, the replica thread's own waits included (WORLD-14) |
 | N3 | **Closed on local filesystems.** No cross-process exclusion on the staging directory existed; now an exclusive lock on `<meta>/lsr-lock` refuses a second engine at start (`lsr replicate` waits for it, docs/decisions/D178.md). Open: NFS, SMB and FUSE mounts, and a Go process on the same meta directory | Lock tests in `replica/tests/replica/second_writer.rs` | WORLD-1, A4 | `claude/second-writer` |
-| N4 | **Closed.** The `credentials` cause absorbed every 401 and 403, every S3 auth code including `RequestTimeTooSkewed`, a TLS failure and `NoSuchBucket`. Now five kinds (`StoreDenied`), an archived object is `store_refused`, and a batch delete refusing a key is `permission_denied` instead of transient. KMS key codes are `permission_denied` (store-s3 `classify_denials_by_what_to_fix`) | store-s3 `classify_denials_by_what_to_fix`; plant `denial-classes` | UP-4, WORLD-15, WORLD-22, WORLD-23 | Closed |
+| N4 | **Closed.** The `credentials` cause absorbed every 401 and 403, every S3 auth code including `RequestTimeTooSkewed`, a TLS failure and `NoSuchBucket`. Now one `StoreDenied` cause that carries the store's own code and message (decision D611), an archived object is `store_refused`, and a batch delete refusing a key is `denied` instead of transient. KMS key codes are `denied` (store-s3 `classify_denials_by_what_to_fix`) | store-s3 `classify_denials_by_what_to_fix`; plant `denial-classes` | UP-4, WORLD-15, WORLD-22, WORLD-23 | Closed |
 
 ### Defects found by restores judged during a fault
 

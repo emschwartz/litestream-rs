@@ -398,7 +398,7 @@ fn a_wal_emptied_again_in_the_tick_that_staged_a_snapshot_justifies_the_next_one
 /// (`an_upload_past_the_newest_staged_file_keeps_the_staging_edit`) pins the rule without draws.
 #[test]
 fn a_late_put_of_a_file_gone_from_staging_forces_the_boot_snapshot() {
-    use lsr_core::{Denied, StoreError, StoreOp};
+    use lsr_core::{StoreError, StoreOp};
     use lsr_sim::generate::{HttpFault, HttpShape, MetaOp};
     use lsr_sim::{FaultShape, OtherProcessMode, Target};
     let ops = [
@@ -409,7 +409,7 @@ fn a_late_put_of_a_file_gone_from_staging_forces_the_boot_snapshot() {
             ahead: 2,
             shape: FaultShape::Error(StoreError::Denied {
                 op: StoreOp::Read,
-                why: Denied::ClockSkew,
+                denial: lsr_core::Denial::said("denied"),
             }),
         },
         Op::Shutdown,

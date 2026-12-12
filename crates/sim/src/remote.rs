@@ -539,19 +539,17 @@ const fn head_answer(code: DenialCode) -> (u16, Option<&'static str>) {
     }
 }
 
-/// The refusal a fired fault answered with, when it was one.
+/// Whether a fired fault answered with a refusal. The simulator's own reading of AWS's codes,
+/// kept apart from the store's classifier so a misreading there is not agreed with.
 #[must_use]
-pub fn denial_of(fault: &Fault) -> Option<lsr_core::Denied> {
+pub fn refuses(fault: &Fault) -> bool {
     let Fault::Status { status, code, .. } = fault else {
-        return None;
+        return false;
     };
-    if (*status, *code) == (403, None) {
-        return Some(lsr_core::Denied::Permission);
-    }
-    ALL_DENIALS
-        .iter()
-        .find(|denial| denial_answer(**denial) == (*status, *code))
-        .map(|denial| expected_denial(*denial))
+    (*status, *code) == (403, None)
+        || ALL_DENIALS
+            .iter()
+            .any(|denial| denial_answer(*denial) == (*status, *code))
 }
 
 const ALL_DENIALS: [DenialCode; 10] = [
@@ -566,27 +564,6 @@ const ALL_DENIALS: [DenialCode; 10] = [
     DenialCode::KmsDisabled,
     DenialCode::KmsNotFound,
 ];
-
-/// What an operator must fix for each refusal, as the engine must report it: the simulator's
-/// own reading of AWS's codes, kept apart from the store's classifier so a misreading there is
-/// not agreed with. A KMS key that is disabled or gone is the bucket owner's to fix, as a
-/// policy refusal is.
-#[must_use]
-pub const fn expected_denial(code: DenialCode) -> lsr_core::Denied {
-    use lsr_core::Denied;
-    match code {
-        DenialCode::AccessDenied
-        | DenialCode::AllAccessDisabled
-        | DenialCode::KmsDisabled
-        | DenialCode::KmsNotFound => Denied::Permission,
-        DenialCode::InvalidAccessKeyId
-        | DenialCode::SignatureDoesNotMatch
-        | DenialCode::ExpiredToken
-        | DenialCode::Unauthorized => Denied::Credentials,
-        DenialCode::RequestTimeTooSkewed => Denied::ClockSkew,
-        DenialCode::NoSuchBucket => Denied::BucketMissing,
-    }
-}
 
 const fn shape(on: HttpShape) -> Shape {
     match on {

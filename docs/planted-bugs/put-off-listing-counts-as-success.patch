@@ -1,12 +1,12 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..40b691a3e 100644
+index a21d42d11..fa4f8e7f0 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -408,6 +408,7 @@ impl Actor {
+@@ -345,6 +345,7 @@ impl Actor {
          let again = now.saturating_add(self.kept.cfg.retry_interval);
          self.engine.maintain.stale = false;
          self.engine.maintain.until = Some(again);
 +        self.maintained(now);
-         self.ran_maintained(MaintainedEvent::Waiting { held: None }, 0, now)
+         self.ran_maintained(MaintainedEvent::Waiting { held: None }, now)
      }
  

@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..44e443d74 100644
+index a21d42d11..5993f4d59 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -293,11 +293,6 @@ impl Actor {
+@@ -231,11 +231,6 @@ impl Actor {
              // Nothing was published. The fault degrades the task (or stops), and from here
              // on outputs and level-0 uploads replace, as after a refused upload (D79), so the
              // upload task says so now, not after its first replacing write.
@@ -13,4 +13,4 @@ index 2bf0f6a71..44e443d74 100644
 -                .stand(DegradedCause::ConditionalWritesUnsupported, since);
          }
          if let Job::Snapshot(_) = job {
-             return self.snapshot_merged(job, outcome, now, created_at_read);
+             return self.snapshot_merged(job, outcome, now);

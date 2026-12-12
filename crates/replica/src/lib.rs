@@ -199,7 +199,7 @@ pub use store::{BoxFuture, DynStore, DynUpload};
 
 pub use lsr_core::{
     AppCheckpoint, AppCheckpoints, AsOfInside, CallTotals, CheckpointConfig, CheckpointMode, Clock,
-    Degraded, DegradedCause, Denied, Depth, Entropy, Event as EngineEvent, Fault, FileFault,
+    Degraded, DegradedCause, Denial, Depth, Entropy, Event as EngineEvent, Fault, FileFault,
     FileKey, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfReplicationStops,
     InventoryError, L0Retention, Maintenance, NoPlan, PlanOutcome, Report,
     RestoreError as EngineRestoreError, RestoreOptions, RestoreTarget, Restored, RootRefusal,

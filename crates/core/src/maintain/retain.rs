@@ -12,28 +12,20 @@
 //! wrote, a hole after the newest snapshot, a history that does not plan, a
 //! snapshot or level-0 file without a non-zero created-at time, and snapshots whose created-at times
 //! run backwards all mean the listing cannot be read as a history. The first
-//! group is judged on names alone; the created-at time holds look only at the files whose
-//! created-at times were read (see "Time base"). A hole
+//! group is judged on names alone; the created-at time holds look at the listed times (see "Time base"). A hole
 //! further back than the newest snapshot does not hold: it is history already
 //! lost, the rules never widen it, and holding on it would pin every delete
 //! after one Go-era loss.
 //!
-//! Time base. Ages come from exact created-at times (the header created-at time, never a listed
-//! last-modified time, which can precede it by any writer clock lead), and are
+//! Time base. Ages come from the time the listing gives each file
+//! ([`FileInfo::listed_at`]: the header created-at time where the listing carries it, else the
+//! listed last-modified time, as Go ages files; `docs/decisions/D605.md`), and are
 //! measured from the anchor, computed afresh on every call. The anchor is
-//! `min(now, newest created-at time among the last file of each non-empty level and
-//! every snapshot start)`: a listing that carries no exact created-at times costs a
-//! request per file asked for (none for a file this process put itself, whose time the
-//! engine remembers from the put's answer, `crate::created_at`), so only those files are read, plus the level 0
-//! files a rule would delete, in key order up to and including the first young
-//! one (at most [`MAX_DELETE`], past which the job is full anyway). On a store
-//! that runs batches the anchors are read side by side, and the level 0 scan
-//! reads ahead of its position, never more files than it has already found
-//! old, so past the first young one it reads at most that many for nothing. On a
-//! writer's listing a file's created-at time rises with its range, so the anchor equals
-//! the newest created-at time anywhere; on any listing it is never above it, and a lower
+//! `min(now, newest listed time among the last file of each non-empty level and
+//! every snapshot start)`. On a writer's listing a file's time rises with its range, so the anchor
+//! equals the newest time anywhere; on any listing it is never above it, and a lower
 //! anchor only keeps more. A clock that jumps ahead deletes nothing the
-//! replica's own newest created-at time would not, and a clock behind only makes files
+//! replica's own newest time would not, and a clock behind only makes files
 //! look young. The anchor is deliberately not remembered: a remembered high one
 //! would keep deleting on the strength of one bad clock reading. What holds
 //! instead:
@@ -106,9 +98,8 @@ use std::time::Duration;
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{DeleteJob, L0Retention, MAX_DELETE, MaintainState, Maintenance, RetentionHold};
-use crate::created_at::{Need, ResolvedCreatedAt};
 use crate::inventory::{Inventory, is_snapshot_start};
-use crate::layout::{CreatedAt, FileInfo, FileKey, Level, NonZeroCreatedAt};
+use crate::layout::{FileInfo, FileKey, Level, NonZeroCreatedAt};
 use crate::plan::{KeyTarget, PlanOutcome, plan, plan_without};
 
 #[cfg(test)]
@@ -139,66 +130,53 @@ pub(super) enum Retention {
     Held(RetentionHold),
 }
 
-/// A decision step that may need one more created-at time: `Err` names the file, and
-/// the files it expects to need next.
-type Needs<T> = Result<T, Need>;
-
-/// The next delete job, or why there is none, or the one created-at time needed before
-/// either is known. See the module docs.
+/// The next delete job, or why there is none. See the module docs.
 pub(super) fn retention(
     inventory: &Inventory,
     now: Timestamp,
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Needs<Retention> {
+) -> Retention {
     if let Some(hold) = gate(inventory, published) {
-        return Ok(Retention::Held(hold));
+        return Retention::Held(hold);
     }
     let anchors = anchor_files(inventory);
     if anchors.is_empty() {
-        return Ok(Retention::Wait { until: None });
-    }
-    // Every anchor's created-at time is needed below, so ask for all that are missing at once.
-    let mut missing = anchors.iter().filter(|info| resolved.exact(info).is_none());
-    if let Some(first) = missing.next() {
-        return Err(Need::with_ahead(*first, missing.copied()));
+        return Retention::Wait { until: None };
     }
     // A file with no non-zero created-at time sets no anchor: it has no age to measure.
     let mut newest_created_at: Option<Timestamp> = None;
     for info in &anchors {
-        if let Some(created_at) = created_at_of(resolved, info)? {
+        if let Some(created_at) = created_at_of(info) {
             let at = created_at.at();
             newest_created_at = Some(newest_created_at.map_or(at, |newest| newest.max(at)));
         }
     }
-    if let Some(hold) =
-        without_created_at(anchors.iter(), resolved)?.or(created_at_backwards(inventory, resolved)?)
-    {
-        return Ok(Retention::Held(hold));
+    if let Some(hold) = without_created_at(anchors.iter()).or(created_at_backwards(inventory)) {
+        return Retention::Held(hold);
     }
     // Every anchor without a created-at time and none held: no snapshot, so nothing to age.
     let Some(newest_created_at) = newest_created_at else {
-        return Ok(Retention::Wait { until: None });
+        return Retention::Wait { until: None };
     };
     let anchor = now.min(newest_created_at);
-    let found = match candidates(inventory, anchor, newest_created_at, config, resolved)? {
+    let found = match candidates(inventory, anchor, newest_created_at, config) {
         Ok(found) => found,
-        Err(hold) => return Ok(Retention::Held(hold)),
+        Err(hold) => return Retention::Held(hold),
     };
     let until = found.wake;
     if found.keys.is_empty() {
-        return Ok(Retention::Wait { until });
+        return Retention::Wait { until };
     }
     let mut keys = found.keys;
     if let Some(restore_point) = state.kept_restore_point() {
         match pinned_chain(inventory, &[], restore_point) {
             Ok(chain) => keys.retain(|key| !chain.contains(key)),
-            Err(hold) => return Ok(Retention::Held(hold)),
+            Err(hold) => return Retention::Held(hold),
         }
         if keys.is_empty() {
-            return Ok(Retention::Wait { until });
+            return Retention::Wait { until };
         }
     }
     keys.sort();
@@ -206,14 +184,12 @@ pub(super) fn retention(
     let Ok(job) = DeleteJob::new(keys) else {
         // Sorted, distinct, 1 to MAX_DELETE keys: unreachable, and a hold of
         // nothing is the fail-closed answer if it ever is not.
-        return Ok(Retention::Wait { until });
+        return Retention::Wait { until };
     };
-    Ok(
-        match self_check(inventory, &job, state.kept_restore_point()) {
-            Some(hold) => Retention::Held(hold),
-            None => Retention::Delete(job),
-        },
-    )
+    match self_check(inventory, &job, state.kept_restore_point()) {
+        Some(hold) => Retention::Held(hold),
+        None => Retention::Delete(job),
+    }
 }
 
 /// The files whose created-at times set the anchor and the snapshot rule: the last file
@@ -330,13 +306,10 @@ fn latest_unplannable(inventory: &Inventory) -> Option<RetentionHold> {
     }
 }
 
-/// The file's exact created-at time when it is a real one (`None` for a writer that
-/// recorded no created-at time), or the request for it.
-fn created_at_of(resolved: &ResolvedCreatedAt, info: &FileInfo) -> Needs<Option<NonZeroCreatedAt>> {
-    resolved
-        .exact(info)
-        .map(CreatedAt::non_zero)
-        .ok_or_else(|| Need::one(*info))
+/// The time the listing gives the file when it is a real one (`None` for one at or before
+/// the epoch, which has no age to measure).
+fn created_at_of(info: &FileInfo) -> Option<NonZeroCreatedAt> {
+    info.listed_at().non_zero()
 }
 
 /// Whether a created-at time at or before the epoch is no created-at time at all for this file:
@@ -345,33 +318,25 @@ fn aged(info: &FileInfo) -> bool {
     info.key.level() == Level::ZERO || info.key.level().is_snapshot()
 }
 
-fn without_created_at<'a>(
-    files: impl Iterator<Item = &'a FileInfo>,
-    resolved: &ResolvedCreatedAt,
-) -> Needs<Option<RetentionHold>> {
-    for info in files.filter(|info| aged(info)) {
-        if created_at_of(resolved, info)?.is_none() {
-            return Ok(Some(RetentionHold::NoCreatedAt { key: info.key }));
-        }
-    }
-    Ok(None)
+fn without_created_at<'a>(files: impl Iterator<Item = &'a FileInfo>) -> Option<RetentionHold> {
+    files
+        .filter(|info| aged(info))
+        .find(|info| created_at_of(info).is_none())
+        .map(|info| RetentionHold::NoCreatedAt { key: info.key })
 }
 
-fn created_at_backwards(
-    inventory: &Inventory,
-    resolved: &ResolvedCreatedAt,
-) -> Needs<Option<RetentionHold>> {
+fn created_at_backwards(inventory: &Inventory) -> Option<RetentionHold> {
     for pair in snapshots(inventory).windows(2) {
         if let [earlier, later] = pair
-            && created_at_of(resolved, earlier)? > created_at_of(resolved, later)?
+            && created_at_of(earlier) > created_at_of(later)
         {
-            return Ok(Some(RetentionHold::SnapshotCreatedAtBackwards {
+            return Some(RetentionHold::SnapshotCreatedAtBackwards {
                 earlier: earlier.key,
                 later: later.key,
-            }));
+            });
         }
     }
-    Ok(None)
+    None
 }
 
 /// What the rules chose, before the cut and the self-check.
@@ -419,21 +384,13 @@ fn candidates(
     anchor: Timestamp,
     newest_created_at: Timestamp,
     config: &Maintenance,
-    resolved: &ResolvedCreatedAt,
-) -> Needs<Result<Found, RetentionHold>> {
+) -> Result<Found, RetentionHold> {
     let mut found = Found::default();
     let snaps = snapshots(inventory);
-    let rule = match snapshot_rule(
-        &snaps,
-        anchor,
-        newest_created_at,
-        config,
-        resolved,
-        &mut found,
-    )? {
+    let rule = match snapshot_rule(&snaps, anchor, newest_created_at, config, &mut found) {
         Ok(Some(rule)) => rule,
-        Ok(None) => return Ok(Ok(found)),
-        Err(hold) => return Ok(Err(hold)),
+        Ok(None) => return Ok(found),
+        Err(hold) => return Err(hold),
     };
     let SnapshotRule { floor, first } = rule;
     let kept = levels_one_to_eight(inventory, floor, config, &mut found.keys);
@@ -444,14 +401,14 @@ fn candidates(
             newest_created_at,
             age,
         };
-        if let Some(hold) = level_zero(inventory, &scan, &kept, resolved, &mut found)? {
-            return Ok(Err(hold));
+        if let Some(hold) = level_zero(inventory, &scan, &kept, &mut found) {
+            return Err(hold);
         }
     }
     found
         .keys
         .extend(snaps.iter().take(first).map(|info| info.key));
-    Ok(Ok(found))
+    Ok(found)
 }
 
 /// What the snapshot rule decided: the floor below which history is not needed by a retained
@@ -469,18 +426,17 @@ fn snapshot_rule(
     anchor: Timestamp,
     newest_created_at: Timestamp,
     config: &Maintenance,
-    resolved: &ResolvedCreatedAt,
     found: &mut Found,
-) -> Needs<Result<Option<SnapshotRule>, RetentionHold>> {
+) -> Result<Option<SnapshotRule>, RetentionHold> {
     let Some(last) = snaps.len().checked_sub(1) else {
-        return Ok(Ok(None));
+        return Ok(None);
     };
     let retention = config.snapshot_retention();
     let mut first = last;
     for (position, info) in snaps.iter().enumerate() {
         // The gate held on any without a created-at time snapshot; this is its fail-closed twin.
-        let Some(created_at) = created_at_of(resolved, info)? else {
-            return Ok(Err(RetentionHold::NoCreatedAt { key: info.key }));
+        let Some(created_at) = created_at_of(info) else {
+            return Err(RetentionHold::NoCreatedAt { key: info.key });
         };
         if not_before(created_at, anchor, retention) {
             first = position;
@@ -488,8 +444,8 @@ fn snapshot_rule(
         }
     }
     if let Some(retained) = snaps.get(first).filter(|_| first < last) {
-        let Some(created_at) = created_at_of(resolved, retained)? else {
-            return Ok(Err(RetentionHold::NoCreatedAt { key: retained.key }));
+        let Some(created_at) = created_at_of(retained) else {
+            return Err(RetentionHold::NoCreatedAt { key: retained.key });
         };
         let aged_out = aged_at(created_at, retention)
             .checked_add(Duration::from_millis(1))
@@ -500,7 +456,7 @@ fn snapshot_rule(
         .checked_sub(1)
         .and_then(|before| snaps.get(before))
         .map(|info| info.key.range().max());
-    Ok(Ok(Some(SnapshotRule { floor, first })))
+    Ok(Some(SnapshotRule { floor, first }))
 }
 
 /// The bound under which `level`'s files may go, as a level 0 to 8 file's max transaction:
@@ -566,41 +522,35 @@ struct LevelZero {
     age: Duration,
 }
 
-/// Level 0: a prefix, covered and aged, never the last file. Reads the created-at time
-/// of each file only once keys alone would delete it, and stops at the first
+/// Level 0: a prefix, covered and aged, never the last file. Stops at the first
 /// young one or when the job is full. A file with no usable created-at time is a hold.
 fn level_zero(
     inventory: &Inventory,
     scan: &LevelZero,
     kept: &[&[FileInfo]],
-    resolved: &ResolvedCreatedAt,
     found: &mut Found,
-) -> Needs<Option<RetentionHold>> {
+) -> Option<RetentionHold> {
     let cover = merged_ranges(kept);
     let files = inventory.level(Level::ZERO);
     let mut chosen = 0_usize;
-    for (at, info) in files.iter().enumerate().take(files.len().saturating_sub(1)) {
+    for info in files.iter().take(files.len().saturating_sub(1)) {
         if !by_keys(scan, &cover, info) {
             continue;
         }
         if chosen == MAX_DELETE {
-            return Ok(None);
+            return None;
         }
-        if resolved.exact(info).is_none() {
-            let later = files.get(at.saturating_add(1)..).unwrap_or_default();
-            return Err(level_zero_need(later, scan, &cover, resolved, info, chosen));
-        }
-        let Some(created) = created_at_of(resolved, info)? else {
-            return Ok(Some(RetentionHold::NoCreatedAt { key: info.key }));
+        let Some(created) = created_at_of(info) else {
+            return Some(RetentionHold::NoCreatedAt { key: info.key });
         };
         if after(created, scan.anchor, scan.age) {
             found.wake_at(aged_at(created, scan.age), scan.newest_created_at);
-            return Ok(None);
+            return None;
         }
         found.keys.push(info.key);
         chosen = chosen.saturating_add(1);
     }
-    Ok(None)
+    None
 }
 
 /// Whether keys alone would delete the level 0 file: it ends below the floor,
@@ -609,30 +559,6 @@ fn by_keys(scan: &LevelZero, cover: &[(Txid, Txid)], info: &FileInfo) -> bool {
     scan.floor
         .is_some_and(|floor| info.key.range().max() < floor)
         || covered(cover, info)
-}
-
-/// The level 0 file whose created-at time the scan needs, and after it the files the
-/// scan would read next (from `later`, the level's files after `need`) if each turns out old enough to delete. The scan
-/// stops at the first young one, so these are a guess: no more are named than
-/// files this scan already found old (`chosen`), which keeps an idle tick,
-/// whose first candidate is young, at one read, and wastes at most as many
-/// reads as were needed.
-fn level_zero_need(
-    later: &[FileInfo],
-    scan: &LevelZero,
-    cover: &[(Txid, Txid)],
-    resolved: &ResolvedCreatedAt,
-    need: &FileInfo,
-    chosen: usize,
-) -> Need {
-    let ahead = later
-        .iter()
-        .take(later.len().saturating_sub(1))
-        .filter(|info| by_keys(scan, cover, info))
-        .take(chosen.min(MAX_DELETE.saturating_sub(chosen).saturating_sub(1)))
-        .filter(|info| resolved.exact(info).is_none())
-        .copied();
-    Need::with_ahead(*need, ahead)
 }
 
 /// What the short view's level-0 rule chose.
@@ -679,7 +605,7 @@ pub(super) struct ShortZero {
 /// - The scan stops at the first young level-0 file, covered or not, where the full rule
 ///   skips an uncovered one without reading its age. Stopping earlier only deletes less. A
 ///   file that ends below the first listed level-1 file and that no listed file covers is
-///   skipped unread, as the full rule skips it: no level-1 file will ever cover it.
+///   skipped, as the full rule skips it: no level-1 file will ever cover it.
 /// - Nothing is deleted while a kept restore point is pinned, a
 ///   name did not parse, a snapshot is malformed or the listing is behind `published`.
 ///
@@ -694,8 +620,7 @@ pub(super) fn short_level_zero(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Needs<ShortZero> {
+) -> ShortZero {
     let nothing = ShortZero {
         keys: Vec::new(),
         wake: None,
@@ -704,34 +629,30 @@ pub(super) fn short_level_zero(
     };
     let files = listed.level(Level::ZERO);
     let (L0Retention::After(age), Some(last_zero)) = (config.l0_retention(), files.last()) else {
-        return Ok(nothing);
+        return nothing;
     };
     if state.kept_restore_point().is_some() || short_gate(listed, published).is_some() {
-        return Ok(nothing);
+        return nothing;
     }
     let mut anchors: Vec<FileInfo> = vec![*last_zero];
     anchors.extend(known.iter().copied());
     anchors.sort_by_key(|info| info.key);
     anchors.dedup_by_key(|info| info.key);
-    let mut missing = anchors.iter().filter(|info| resolved.exact(info).is_none());
-    if let Some(first) = missing.next() {
-        return Err(Need::with_ahead(*first, missing.copied()));
-    }
     let mut newest: Option<Timestamp> = None;
     for info in &anchors {
-        if let Some(created_at) = created_at_of(resolved, info)? {
+        if let Some(created_at) = created_at_of(info) {
             let at = created_at.at();
             newest = Some(newest.map_or(at, |newest| newest.max(at)));
         }
     }
-    if without_created_at(anchors.iter(), resolved)?
-        .or(created_at_backwards(listed, resolved)?)
+    if without_created_at(anchors.iter())
+        .or(created_at_backwards(listed))
         .is_some()
     {
-        return Ok(nothing);
+        return nothing;
     }
     let Some(newest_created_at) = newest else {
-        return Ok(nothing);
+        return nothing;
     };
     let anchor = now.min(newest_created_at);
     // One run per level: `merged_ranges` folds each run in one ascending pass.
@@ -753,12 +674,11 @@ pub(super) fn short_level_zero(
     // Level 1 starts above whatever history the snapshot it started from holds, and a level
     // grows only upwards, so no level-1 file will ever cover a level-0 file that ends below the
     // first listed one. Such a file (the first files of a replica) is left to the whole
-    // listing's floor, unread: reading its age at every check, about one request a minute,
-    // decides nothing.
+    // listing's floor.
     let level_one_start = Level::new(1)
         .and_then(|one| listed.level(one).first())
         .map(|info| info.key.range().min());
-    for (at, info) in files.iter().enumerate().take(files.len().saturating_sub(1)) {
+    for info in files.iter().take(files.len().saturating_sub(1)) {
         if keys.len() == MAX_DELETE {
             settled_min = info.key.range().min();
             break;
@@ -768,21 +688,8 @@ pub(super) fn short_level_zero(
         {
             continue;
         }
-        if resolved.exact(info).is_none() {
-            let later = files.get(at.saturating_add(1)..).unwrap_or_default();
-            let ahead = later
-                .iter()
-                .take(later.len().saturating_sub(1))
-                .take(
-                    keys.len()
-                        .min(MAX_DELETE.saturating_sub(keys.len()).saturating_sub(1)),
-                )
-                .filter(|info| resolved.exact(info).is_none())
-                .copied();
-            return Err(Need::with_ahead(*info, ahead));
-        }
-        let Some(created) = created_at_of(resolved, info)? else {
-            return Ok(nothing);
+        let Some(created) = created_at_of(info) else {
+            return nothing;
         };
         let by_keys = by_keys(&scan, &cover, info);
         if after(created, anchor, age) {
@@ -798,12 +705,12 @@ pub(super) fn short_level_zero(
             keys.push(info.key);
         }
     }
-    Ok(ShortZero {
+    ShortZero {
         settled: keys.is_empty() && !ages,
         keys,
         wake,
         settled_min: Some(settled_min),
-    })
+    }
 }
 
 /// The gate checks that read only the files a short listing returned.

@@ -7,12 +7,8 @@
 //! returns one job; the caller runs it, records the outcome, lists again and
 //! asks again.
 //!
-//! Created-at times are read lazily. The schedule asks for the destination level's last
-//! file only when the source has files above it, and for the newest snapshot
-//! only when one is otherwise due; retention's reads are listed in its module
-//! doc. Each ask is a [`Resolve::Need`], so a listing that carries no exact
-//! created-at times costs a request per ask and the job sequence is the one a listing that
-//! carries every created-at time gives.
+//! Ages come from the time the listing gives each file, so the schedule sends no request of
+//! its own (`docs/decisions/D605.md`).
 //!
 //! A level whose last job failed is skipped until its retry time, so one
 //! failing level never keeps the snapshot or the deletes from being planned.
@@ -104,7 +100,6 @@ use lsr_ltx::{TRAILER_LEN, Timestamp, Txid, TxidRange};
 use thiserror::Error;
 
 use crate::compact::{CompactError, Compacted, Compacting, CompactionInputs, MAX_INPUTS};
-use crate::created_at::{Need, Resolve, ResolvedCreatedAt};
 use crate::fault::role::Role;
 use crate::inventory::{Inventory, is_snapshot_start};
 use crate::layout::{FileInfo, FileKey, Level};
@@ -154,18 +149,16 @@ pub(crate) fn once_retention(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Resolve<Option<OnceRetention>> {
+) -> Option<OnceRetention> {
     match config.retention() {
-        RetentionMode::Off => Resolve::Done(None),
+        RetentionMode::Off => None,
         RetentionMode::Enforce => {
             let config = config.without_level_zero();
-            match retention(inventory, now, &config, published, state, resolved) {
-                Ok(Retention::Delete(job)) => Resolve::Done(Some(OnceRetention::Delete(job))),
-                Ok(Retention::Wait { .. }) => Resolve::Done(Some(OnceRetention::Done)),
-                Ok(Retention::Held(hold)) => Resolve::Done(Some(OnceRetention::Held(hold))),
-                Err(file) => Resolve::Need(file),
-            }
+            Some(match retention(inventory, now, &config, published, state) {
+                Retention::Delete(job) => OnceRetention::Delete(job),
+                Retention::Wait { .. } => OnceRetention::Done,
+                Retention::Held(hold) => OnceRetention::Held(hold),
+            })
         }
     }
 }
@@ -529,12 +522,7 @@ pub(crate) enum View {
     Tail,
 }
 
-/// The next job, or when to ask again, or the one created-at time needed first. See the
-/// module docs for the rules.
-///
-/// A created-at time the listing does not carry is asked for through [`Resolve::Need`];
-/// the caller resolves it and calls again from the start, so everything here is
-/// restartable.
+/// The next job, or when to ask again. See the module docs for the rules.
 #[must_use]
 pub fn due(
     inventory: &Inventory,
@@ -542,12 +530,8 @@ pub fn due(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Resolve<Due> {
-    match due_full(inventory, now, config, published, state, resolved) {
-        Resolve::Done(decided) => Resolve::Done(decided.due),
-        Resolve::Need(file) => Resolve::Need(file),
-    }
+) -> Due {
+    due_full(inventory, now, config, published, state).due
 }
 
 /// [`due`] with what a whole listing also shows: whether the retention gate was clear and when
@@ -559,9 +543,8 @@ pub(crate) fn due_full(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Resolve<Decided> {
-    decide(inventory, now, config, published, state, resolved).into()
+) -> Decided {
+    decide(inventory, now, config, published, state)
 }
 
 /// A decision on a whole listing, with what the short listings that follow it rely on.
@@ -592,8 +575,7 @@ fn decide(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Result<Decided, Need> {
+) -> Decided {
     // What the short listings that follow rely on: asked of every whole listing, so a job
     // that comes before retention does not leave it unknown.
     let gate = if config.retention() == RetentionMode::Off
@@ -607,11 +589,10 @@ fn decide(
     // With no snapshot and no level 1 file yet, the first snapshot goes before any level, so
     // the levels start above it (D224) and the database is not carried through levels 1 to 3.
     let first = (snapshot_end(inventory).is_none() && inventory.level(Level::ONE).is_empty())
-        .then(|| snapshot_step(inventory, now, config, published, state, resolved))
-        .transpose()?;
+        .then(|| snapshot_step(inventory, now, config, published, state));
     let first_planned = first.is_some();
     if let Some(job) = first.and_then(|step| absorb(step, &mut until)) {
-        return Ok(Decided::job(job, gate));
+        return Decided::job(job, gate);
     }
     let levels = Level::COMPACTION
         .iter()
@@ -621,32 +602,32 @@ fn decide(
     for level in levels.clone() {
         let fill = plan_fill(inventory, now, *level, state);
         if let Some(job) = fill.and_then(|step| absorb(step, &mut until)) {
-            return Ok(Decided::job(job, gate));
+            return Decided::job(job, gate);
         }
     }
     for level in levels {
-        let step = plan_level(inventory, now, config, *level, state, resolved, View::Whole)?;
+        let step = plan_level(inventory, now, config, *level, state, View::Whole);
         if let Some(job) = absorb(step, &mut until) {
-            return Ok(Decided::job(job, gate));
+            return Decided::job(job, gate);
         }
     }
     if !first_planned {
-        let step = snapshot_step(inventory, now, config, published, state, resolved)?;
+        let step = snapshot_step(inventory, now, config, published, state);
         if let Some(job) = absorb(step, &mut until) {
-            return Ok(Decided::job(job, gate));
+            return Decided::job(job, gate);
         }
     }
     let retained = match config.retention() {
         RetentionMode::Off => {
-            return Ok(Decided {
+            return Decided {
                 due: Due::Wait { until, held: None },
                 gate: Gate::Clear,
                 retention_wake: None,
-            });
+            };
         }
-        RetentionMode::Enforce => retention(inventory, now, config, published, state, resolved)?,
+        RetentionMode::Enforce => retention(inventory, now, config, published, state),
     };
-    Ok(match retained {
+    match retained {
         Retention::Delete(job) => Decided {
             due: Due::Run(Job::Delete(job)),
             gate: Gate::Clear,
@@ -668,7 +649,7 @@ fn decide(
             gate: Gate::Held,
             retention_wake: None,
         },
-    })
+    }
 }
 
 /// The last transaction of the newest snapshot a restore can start from.
@@ -687,11 +668,10 @@ fn snapshot_step(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Result<Step, Need> {
+) -> Step {
     match state.backing_off_until(Level::SNAPSHOT, now) {
-        Some(retry) => Ok(Step::Wait(retry)),
-        None => plan_snapshot(inventory, now, config, published, state, resolved),
+        Some(retry) => Step::Wait(retry),
+        None => plan_snapshot(inventory, now, config, published, state),
     }
 }
 
@@ -721,17 +701,16 @@ fn plan_level(
     config: &Maintenance,
     dst: Level,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
     view: View,
-) -> Result<Step, Need> {
+) -> Step {
     let (Some(src_level), Some(interval)) = (
         Level::new(dst.get().saturating_sub(1)),
         config.interval(dst),
     ) else {
-        return Ok(Step::Idle);
+        return Step::Idle;
     };
     if let Some(retry) = state.backing_off_until(dst, now) {
-        return Ok(Step::Wait(retry));
+        return Step::Wait(retry);
     }
     let dst_files = inventory.level(dst);
     let dst_last = dst_files.last();
@@ -746,23 +725,23 @@ fn plan_level(
         .filter(|info| dst_max.is_none_or(|max| info.key.range().min() > max))
         .peekable();
     let Some(first) = above.peek().copied() else {
-        return Ok(Step::Idle);
+        return Step::Idle;
     };
     // A hole a fill can close is never planned past: the fill, or the wait for its level.
     if view == View::Whole
         && let Some(step) = plan_fill(inventory, now, dst, state)
     {
-        return Ok(step);
+        return step;
     }
     let (start, next) = next_window(now, interval);
     // This engine's own compaction closed the window, whatever time its output carries.
     if state.drained_since(dst, start) {
-        return Ok(Step::Wait(next));
+        return Step::Wait(next);
     }
     if let Some(info) = dst_last
-        && created_after(resolved, info, start)?
+        && created_after(info, start)
     {
-        return Ok(Step::Wait(next));
+        return Step::Wait(next);
     }
     // The rule in "Holes": a tail that shows otherwise is not planned from.
     // An empty level may start anywhere, so the snapshot's end is not its newest file.
@@ -776,19 +755,17 @@ fn plan_level(
             .filter(|level| **level <= src_level)
             .filter_map(|level| state.backing_off_until(*level, now))
             .min();
-        return Ok(retry.map_or(Step::Whole, Step::Wait));
+        return retry.map_or(Step::Whole, Step::Wait);
     }
     let run = contiguous_run(above);
-    Ok(
-        match CompactionInputs::new(run)
-            .ok()
-            .and_then(|inputs| CompactJob::new(inputs, dst).ok())
-        {
-            Some(job) => Step::Run(Job::Compact(job)),
-            // Unreachable for a run built above; a property test pins it.
-            None => Step::Idle,
-        },
-    )
+    match CompactionInputs::new(run)
+        .ok()
+        .and_then(|inputs| CompactJob::new(inputs, dst).ok())
+    {
+        Some(job) => Step::Run(Job::Compact(job)),
+        // Unreachable for a run built above; a property test pins it.
+        None => Step::Idle,
+    }
 }
 
 /// The step that closes the first hole in `dst`'s sources above its newest file, whatever
@@ -906,10 +883,9 @@ fn plan_snapshot(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Result<Step, Need> {
+) -> Step {
     let Some(pos) = inventory.newest().max(published) else {
-        return Ok(Step::Idle);
+        return Step::Idle;
     };
     let Some(snap) = inventory
         .level(Level::SNAPSHOT)
@@ -921,25 +897,25 @@ fn plan_snapshot(
             .then(|| level_zero_from_one(inventory))
             .flatten();
         let through = from.as_ref().map_or(pos, |inputs| inputs.range().max());
-        return Ok(Step::Run(Job::Snapshot(SnapshotJob {
+        return Step::Run(Job::Snapshot(SnapshotJob {
             after: None,
             through,
             from,
-        })));
+        }));
     };
     let after = snap.key.range().max();
     if pos <= after {
-        return Ok(Step::Idle);
+        return Step::Idle;
     }
     let (start, next) = next_window(now, config.snapshot_interval());
-    if created_after(resolved, snap, start)? {
-        return Ok(Step::Wait(next));
+    if created_after(snap, start) {
+        return Step::Wait(next);
     }
-    Ok(Step::Run(Job::Snapshot(SnapshotJob {
+    Step::Run(Job::Snapshot(SnapshotJob {
         after: Some(after),
         through: pos,
         from: None,
-    })))
+    }))
 }
 
 /// The level-0 files from transaction 1 to the replica's newest transaction, as one
@@ -954,16 +930,9 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
     (Some(inputs.range().max()) >= inventory.newest()).then_some(inputs)
 }
 
-/// Whether the file was recorded as created after `start`, or the request for its created-at time.
-fn created_after(
-    resolved: &ResolvedCreatedAt,
-    info: &FileInfo,
-    start: Timestamp,
-) -> Result<bool, Need> {
-    resolved
-        .exact(info)
-        .map(|created_at| created_at.at() > start)
-        .ok_or_else(|| Need::one(*info))
+/// Whether the listing dates the file after `start`.
+fn created_after(info: &FileInfo, start: Timestamp) -> bool {
+    info.listed_at().at() > start
 }
 
 /// Why a job did not finish.

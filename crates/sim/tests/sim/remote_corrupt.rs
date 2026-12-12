@@ -524,7 +524,7 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
                 per_mille: 54,
                 err: StoreError::Denied {
                     op: StoreOp::Upload,
-                    why: lsr_core::Denied::Credentials,
+                    denial: lsr_core::Denial::said("denied"),
                 },
             },
         },
@@ -569,8 +569,7 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
         ..Opts::default()
     };
     // The history the simulator shrank to; the seed draws the other writer's turns.
-    let report = run_ops(Seed::new(0x4be5_a72a_e123_4076), &ops, &opts)
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(Seed::new(34), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert!(
         report.reach.get("drain.damaged_tip_held_above") > 0,
         "no drain waited behind the short file a level-1 file holds"

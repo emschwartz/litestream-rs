@@ -583,7 +583,7 @@ mod tests {
             StoreOp::Read,
             StoreError::Denied {
                 op: StoreOp::Read,
-                why: crate::store::Denied::Credentials,
+                denial: crate::store::Denial::said("denied"),
             },
         );
         let first = conformance::block_on(store.list(Level::ZERO, None, limit));
@@ -595,7 +595,7 @@ mod tests {
             read,
             Err(StoreError::Denied {
                 op: StoreOp::Read,
-                why: crate::store::Denied::Credentials
+                denial: crate::store::Denial::said("denied")
             })
         );
     }

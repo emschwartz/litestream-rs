@@ -47,6 +47,14 @@ pub enum Event {
     /// until a bucket lifecycle rule (`AbortIncompleteMultipartUpload`) or an operator
     /// removes them. Emitted once. `Counters::scratch_sweeps_denied` says the same at any time.
     ScratchSweepDenied,
+    /// The store refused an operation, and said why: the provider's error code and message,
+    /// which tell a person what to fix (keys, a policy, the host's clock, the bucket's name, a
+    /// certificate). Emitted once for each different refusal; `Health::denial` says the same at
+    /// any time (`docs/decisions/D611.md`).
+    StoreDenied {
+        /// What the store said.
+        denial: lsr_core::Denial,
+    },
     /// The engine stopped by a cause and waits for a person.
     Stopped(StopCause),
     /// A stop is ending with `open` application connections that this replicator set up still

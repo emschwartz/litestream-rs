@@ -323,6 +323,19 @@ impl FileInfo {
     }
 }
 
+impl FileInfo {
+    /// The time the listing gives the file, the only age maintenance goes by: the exact
+    /// created-at time when the listing carries one, else the last-modified time as
+    /// [`CreatedAtSource::Fallback`] (`docs/decisions/D605.md`).
+    #[must_use]
+    pub const fn listed_at(&self) -> CreatedAt {
+        match self.listed {
+            ListedTime::Created(created_at) => created_at,
+            ListedTime::LastModified(at) => CreatedAt::fallback(at),
+        }
+    }
+}
+
 /// The time a listing attaches to a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ListedTime {

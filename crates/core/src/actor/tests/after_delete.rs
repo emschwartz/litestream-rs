@@ -16,7 +16,6 @@ fn after_delete(count: usize, wake: i64) -> (bool, Option<Timestamp>) {
     let job = Job::Delete(DeleteJob::new(vec![key]).unwrap());
     let event = Event::Maintained {
         event: MaintainedEvent::Deleted(count),
-        created_at_read: 0,
     };
     let tick = actor.ran(event, ts(T0));
     actor.after_job(&job, &tick, Some(Some(ts(wake))), ts(T0));

@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 
-use lsr_core::{Denied, SourceError, SourceOp, StoreOp};
+use lsr_core::{SourceError, SourceOp, StoreOp};
 
 use super::{
     Cell, SOURCE_CLASSES, SOURCE_OPS, STORE_CLASSES, STORE_OPS, SourceClass, StoreClass, TARGETS,
@@ -74,13 +74,7 @@ const fn store_class_name(class: StoreClass) -> &'static str {
     match class {
         StoreClass::Transient => "Transient",
         StoreClass::Throttled => "Throttled",
-        StoreClass::Denied(why) => match why {
-            Denied::Credentials => "Denied.Credentials",
-            Denied::Permission => "Denied.Permission",
-            Denied::ClockSkew => "Denied.ClockSkew",
-            Denied::BucketMissing => "Denied.BucketMissing",
-            Denied::Tls => "Denied.Tls",
-        },
+        StoreClass::Denied => "Denied",
         StoreClass::NotFound => "NotFound",
         StoreClass::AlreadyExists => "AlreadyExists",
         StoreClass::ScratchExhausted => "ScratchExhausted",

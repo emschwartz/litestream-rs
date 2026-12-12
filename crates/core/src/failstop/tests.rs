@@ -1,6 +1,5 @@
 use super::*;
 use crate::fault::StopCause;
-use crate::store::Denied;
 
 const MODES: [IfReplicationStops; 2] = [IfReplicationStops::Report, IfReplicationStops::HoldStart];
 
@@ -8,7 +7,7 @@ const MODES: [IfReplicationStops; 2] = [IfReplicationStops::Report, IfReplicatio
 #[test]
 fn the_gate_follows_the_table() {
     let stop = Trip::Stopped(StopCause::OtherWriter);
-    let refused = Trip::RefusedAtStart(Denied::Permission);
+    let refused = Trip::RefusedAtStart;
     let held = |trip| Gate::Held(trip);
     let cases = [
         // (mode, released, trip, gate)
@@ -89,7 +88,7 @@ fn the_release_latches() {
 #[test]
 fn a_stop_trips_and_wins() {
     let causes = [
-        StopCause::StoreDenied(Denied::Tls),
+        StopCause::StoreDenied,
         StopCause::StoreRefused,
         StopCause::RemoteCorrupt,
         StopCause::OtherWriter,
@@ -101,16 +100,13 @@ fn a_stop_trips_and_wins() {
         StopCause::Bug,
     ];
     for cause in causes {
-        assert_eq!(
-            trip(Some(cause), Some(Denied::Credentials)),
-            Some(Trip::Stopped(cause))
-        );
+        assert_eq!(trip(Some(cause), true), Some(Trip::Stopped(cause)));
         assert!(!Trip::Stopped(cause).clears_by_itself());
     }
-    assert_eq!(trip(Some(StopCause::Shutdown), None), None);
+    assert_eq!(trip(Some(StopCause::Shutdown), false), None);
     assert_eq!(
-        trip(Some(StopCause::Shutdown), Some(Denied::Tls)),
-        Some(Trip::RefusedAtStart(Denied::Tls))
+        trip(Some(StopCause::Shutdown), true),
+        Some(Trip::RefusedAtStart)
     );
-    assert!(Trip::RefusedAtStart(Denied::Tls).clears_by_itself());
+    assert!(Trip::RefusedAtStart.clears_by_itself());
 }
