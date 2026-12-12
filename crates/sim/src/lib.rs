@@ -55,7 +55,6 @@ pub mod scenario;
 pub mod seed;
 pub mod shrink;
 pub mod side;
-pub mod slot;
 pub mod sqlite;
 pub mod staging;
 pub mod store;

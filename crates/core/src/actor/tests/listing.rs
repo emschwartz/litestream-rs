@@ -496,7 +496,6 @@ fn outcome(event: Option<&Event>) -> String {
             MaintainedEvent::Snapshot(_) => "snapshot".to_owned(),
             MaintainedEvent::Deleted(_) => "deleted".to_owned(),
             MaintainedEvent::Replan => "replan".to_owned(),
-            MaintainedEvent::Repaired(_) => "repaired".to_owned(),
             MaintainedEvent::Waiting { .. } => "waited".to_owned(),
         },
         Some(other) => format!("{other:?}")

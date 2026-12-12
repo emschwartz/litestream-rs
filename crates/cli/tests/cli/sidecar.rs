@@ -820,27 +820,26 @@ fn an_oversized_request_and_too_many_connections_are_refused() {
 
 // fail-stop ----------------------------------------------------------------------------
 
-/// `stop-app` with no `-exec` is accepted: the daemon holds the database's write lock
-/// while writes are held, which stops every writer (`docs/decisions/D192.md`).
+/// `stop-app` was removed (`docs/decisions/D603.md`): a config that asks for it is refused.
 #[test]
-fn stop_app_without_exec_is_accepted() {
+fn stop_app_is_refused() {
     let alone = setup("litestream-rs:\n  if-replication-stops: stop-app\n", "");
     let out = lsr()
         .args(["config", "check"])
         .arg(&alone.config)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
 }
 
-/// A plain sidecar under `stop-app` whose boot stops for an unsafe cause blocks every
+/// A plain sidecar under `hold-start` whose boot stops for an unsafe cause blocks every
 /// writer: the log says `writes blocked` and why (at INFO while the start decides, at WARN for
 /// the trip), and a write that waits for no lock gets
 /// "database is locked".
 #[test]
-fn a_plain_sidecar_blocks_writes_under_stop_app() {
+fn a_plain_sidecar_blocks_writes_when_the_boot_stops() {
     let extra = "addr: 127.0.0.1:0\nshutdown-sync-timeout: 100ms\n\
-                 litestream-rs:\n  if-replication-stops: stop-app\n  responses:\n    \
+                 litestream-rs:\n  if-replication-stops: hold-start\n  responses:\n    \
                  page-size-changed: stop\n";
     let setup = setup(extra, "    monitor-interval: 20ms\n");
     let _wal = change_the_page_size(&setup);
@@ -985,35 +984,24 @@ fn an_unsafe_stop_at_boot_holds_the_child() {
     assert!(!out.iter().any(|l| l.starts_with("child:")), "{out:#?}");
 }
 
-/// Under `stop-app`, an unsafe stop while the child runs stops it: SIGTERM, then the drain,
-/// then the code of its own. Under `hold-start` the same stop only reports.
+/// An unsafe stop while the child runs only reports: the child is not stopped, and `/healthz`
+/// says 503 (`docs/decisions/D603.md`).
 #[test]
-fn an_unsafe_stop_while_running_stops_the_child_under_stop_app() {
-    for (mode, stops) in [("stop-app", true), ("hold-start", false)] {
-        let extra = format!(
-            "addr: 127.0.0.1:0\nshutdown-sync-timeout: 1s\nlitestream-rs:\n  \
-             if-replication-stops: {mode}\n  responses:\n    wal-unlinked: stop\n"
-        );
-        let setup = setup(&extra, "    monitor-interval: 20ms\n");
-        let app = database(&setup.db);
-        write(&app, 5);
-        drop(app);
-        let mut daemon = Daemon::spawn(with_child(&setup, "signal", 0));
-        let addr = bound(&mut daemon);
-        daemon.wait_for(&["child: ready"]);
-        std::fs::remove_file(format!("{}-wal", setup.db.display())).unwrap();
-        daemon.wait_for(&["msg=\"replication stopped\"", "WalUnlinked"]);
-        until(addr, "/healthz", |status, _| status == 503);
-        if stops {
-            daemon.wait_for(&["msg=\"app stopped\"", "why=wal_unlinked"]);
-            daemon.wait_for(&["child: got 15"]);
-            let (status, out) = daemon.finish();
-            assert_eq!(status.code(), Some(4), "{out:#?}");
-        } else {
-            daemon.signal("TERM");
-            let (status, out) = daemon.finish();
-            assert!(!out.iter().any(|l| l.contains("app stopped")), "{out:#?}");
-            assert_ne!(status.code(), Some(4), "{out:#?}");
-        }
-    }
+fn an_unsafe_stop_while_running_never_stops_the_child() {
+    let extra = "addr: 127.0.0.1:0\nshutdown-sync-timeout: 1s\nlitestream-rs:\n  \
+                 if-replication-stops: hold-start\n  responses:\n    wal-unlinked: stop\n";
+    let setup = setup(extra, "    monitor-interval: 20ms\n");
+    let app = database(&setup.db);
+    write(&app, 5);
+    drop(app);
+    let mut daemon = Daemon::spawn(with_child(&setup, "signal", 0));
+    let addr = bound(&mut daemon);
+    daemon.wait_for(&["child: ready"]);
+    std::fs::remove_file(format!("{}-wal", setup.db.display())).unwrap();
+    daemon.wait_for(&["msg=\"replication stopped\"", "WalUnlinked"]);
+    until(addr, "/healthz", |status, _| status == 503);
+    daemon.signal("TERM");
+    let (status, out) = daemon.finish();
+    assert!(!out.iter().any(|l| l.contains("app stopped")), "{out:#?}");
+    assert_ne!(status.code(), Some(4), "{out:#?}");
 }

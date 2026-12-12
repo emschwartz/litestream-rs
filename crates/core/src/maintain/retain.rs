@@ -70,8 +70,7 @@
 //! 3. Level 0, only with `L0Retention::After`, and only when a snapshot
 //!    exists: the files created at or before `anchor - l0_retention` whose
 //!    whole range lies inside the union of the level 1 to 8 files rule 2
-//!    keeps (below the top level, only those not older than the file the last read-back read,
-//!    `audit`), or wholly below the floor held back to what level 1 has merged (rule 2's bound
+//!    keeps, or wholly below the floor held back to what level 1 has merged (rule 2's bound
 //!    for level 0; the cover clause is not clamped). Never the last file. Go compares only
 //!    L1's max; a file that L1 does not cover stays here, and the files above
 //!    it that are covered still go (each is judged alone). The floor clause is
@@ -184,14 +183,7 @@ pub(super) fn retention(
         return Ok(Retention::Wait { until: None });
     };
     let anchor = now.min(newest_created_at);
-    let found = match candidates(
-        inventory,
-        anchor,
-        newest_created_at,
-        config,
-        state,
-        resolved,
-    )? {
+    let found = match candidates(inventory, anchor, newest_created_at, config, resolved)? {
         Ok(found) => found,
         Err(hold) => return Ok(Retention::Held(hold)),
     };
@@ -448,7 +440,6 @@ fn candidates(
     anchor: Timestamp,
     newest_created_at: Timestamp,
     config: &Maintenance,
-    state: &MaintainState,
     resolved: &ResolvedCreatedAt,
 ) -> Needs<Result<Found, RetentionHold>> {
     let mut found = Found::default();
@@ -466,7 +457,7 @@ fn candidates(
         Err(hold) => return Ok(Err(hold)),
     };
     let SnapshotRule { floor, first } = rule;
-    let kept = levels_one_to_eight(inventory, floor, config, state, &mut found.keys);
+    let kept = levels_one_to_eight(inventory, floor, config, &mut found.keys);
     if let L0Retention::After(age) = config.l0_retention() {
         let scan = LevelZero {
             floor: merged_floor(inventory, floor, Level::ZERO, config),
@@ -569,7 +560,6 @@ fn levels_one_to_eight<'a>(
     inventory: &'a Inventory,
     floor: Option<Txid>,
     config: &Maintenance,
-    state: &MaintainState,
     out: &mut Vec<FileKey>,
 ) -> Vec<&'a [FileInfo]> {
     let mut kept = Vec::new();
@@ -585,7 +575,7 @@ fn levels_one_to_eight<'a>(
         });
         out.extend(files.iter().take(deletable).map(|info| info.key));
         let stays = files.get(deletable..).unwrap_or_default();
-        kept.push(state.cover(*level, config.top(), stays));
+        kept.push(stays);
     }
     kept
 }
@@ -707,8 +697,6 @@ pub(super) struct ShortZero {
 ///   the first and deletes the second: the straddling file's range above the floor is covered
 ///   by files that stay, and a retained snapshot's restore starts above the floor, so nothing
 ///   retained reads it (`docs/decisions/D254.md`).
-/// - A file whose only cover is one the last read-back did not read (`audit`) is skipped with no
-///   created-at time read, and holds the tail's start back to it.
 /// - The scan stops at the first young level-0 file, covered or not, where the full rule
 ///   skips an uncovered one without reading its age. Stopping earlier only deletes less. A
 ///   file that ends below the first listed level-1 file and that no listed file covers is
@@ -774,14 +762,9 @@ pub(super) fn short_level_zero(
     // One run per level: `merged_ranges` folds each run in one ascending pass.
     let listed_levels: Vec<&[FileInfo]> = Level::COMPACTION
         .iter()
-        .map(|level| state.cover(*level, config.top(), listed.level(*level)))
-        .collect();
-    let cover = merged_ranges(&listed_levels);
-    let unread: Vec<&[FileInfo]> = Level::COMPACTION
-        .iter()
         .map(|level| listed.level(*level))
         .collect();
-    let unread = merged_ranges(&unread);
+    let cover = merged_ranges(&listed_levels);
     let scan = LevelZero {
         floor: None,
         anchor,
@@ -791,7 +774,6 @@ pub(super) fn short_level_zero(
     let mut keys: Vec<FileKey> = Vec::new();
     let mut wake = None;
     let mut settled_min = last_zero.key.range().min();
-    let mut held: Option<Txid> = None;
     let mut ages = false;
     // Level 1 starts above whatever history the snapshot it started from holds, and a level
     // grows only upwards, so no level-1 file will ever cover a level-0 file that ends below the
@@ -806,13 +788,7 @@ pub(super) fn short_level_zero(
             settled_min = info.key.range().min();
             break;
         }
-        // Held only until the next level's compaction has read its cover: its time is not asked
-        // for at every check meanwhile, and the next check lists from here.
-        if !covered(&cover, info) && covered(&unread, info) {
-            held = held.or(Some(info.key.range().min()));
-            continue;
-        }
-        if !covered(&unread, info)
+        if !covered(&cover, info)
             && level_one_start.is_some_and(|start| info.key.range().max() < start)
         {
             continue;
@@ -851,7 +827,7 @@ pub(super) fn short_level_zero(
         settled: keys.is_empty() && !ages,
         keys,
         wake,
-        settled_min: Some(held.map_or(settled_min, |held| held.min(settled_min))),
+        settled_min: Some(settled_min),
     })
 }
 

@@ -3,8 +3,10 @@ use proptest::prelude::*;
 use super::*;
 use crate::fault::Fault;
 use crate::fault::role::{Replica, Role, Staging};
+use crate::layout::FileKey;
 use crate::layout::Level;
 use crate::store::{ObjectStore, ReadLen};
+use lsr_ltx::Txid;
 
 /// What a boot's pass seeds from the staged files of `staging` from `from` on, truncated to
 /// `commit`: each file decoded here and handed to [`Seeding`] oldest first, as
@@ -13,8 +15,8 @@ async fn seeded<L: Role>(
     staging: &L,
     from: Option<Txid>,
     commit: NonZeroU32,
-) -> Result<Seeded, Fault> {
-    let mut seeding = Seeding::from(from);
+) -> Result<PageChecksumTable, Fault> {
+    let mut seeding = Seeding::new();
     let mut listing = crate::upload::StagedPages::from(from);
     while let Some(page) = listing.next(staging).await? {
         for info in page {
@@ -31,12 +33,12 @@ async fn seeded<L: Role>(
                 rest = &rest[used..];
             }
             let verified = decoder.finish().unwrap();
-            seeding.add(&info.key, verified.header(), &pages);
+            seeding.add(verified.header(), &pages);
         }
     }
-    let mut seeded = seeding.finish();
-    seeded.table.truncate(commit);
-    Ok(seeded)
+    let mut table = seeding.finish();
+    table.truncate(commit);
+    Ok(table)
 }
 
 const PS: PageSize = PageSize::MIN;
@@ -259,177 +261,15 @@ fn only_vouched_staged_files_seed_the_table() {
             up.commit().await.unwrap();
         });
     }
-    let all = crate::conformance::block_on(seeded(&Staging(&staging), None, nz(4)))
-        .unwrap()
-        .table;
+    let all = crate::conformance::block_on(seeded(&Staging(&staging), None, nz(4))).unwrap();
     assert_eq!(all.len(), 3);
-    let vouched = crate::conformance::block_on(seeded(&Staging(&staging), Txid::new(3), nz(4)))
-        .unwrap()
-        .table;
+    let vouched =
+        crate::conformance::block_on(seeded(&Staging(&staging), Txid::new(3), nz(4))).unwrap();
     assert_eq!(vouched.len(), 2);
     let mut vouched = vouched;
     // Page 2 was only in file 2: unknown, so any bytes pass and are recorded.
     assert_eq!(vouched.check(pg(2), &page(9)), Ok(()));
     assert!(vouched.check(pg(1), &page(1)).is_err());
-}
-
-/// Seeding finds the pending files that change nothing against the files before them: the
-/// same page with the same bytes at the same size. A new size, or other bytes, is a change
-/// (`crate::failstop`, the quiet files).
-#[test]
-fn seeding_finds_the_pending_files_that_change_nothing() {
-    use crate::store::Upload;
-    let staging = crate::MemStore::new();
-    let files = [
-        (1, &[1, 2, 3, 4][..], 1, 4),
-        // Pending from here: the same page 1 again, unchanged.
-        (2, &[1][..], 1, 4),
-        // The same bytes at another size.
-        (3, &[1][..], 1, 5),
-        // Other bytes.
-        (4, &[2][..], 7, 5),
-    ];
-    for (n, pages, fill, commit) in files {
-        let (key, bytes) = staged_file_at(n, pages, fill, commit);
-        crate::conformance::block_on(async {
-            let mut up = staging
-                .begin_upload(
-                    &key,
-                    lsr_ltx::Timestamp::from_unix_millis(1),
-                    crate::store::WriteMode::Replace,
-                )
-                .await
-                .unwrap();
-            up.write(&bytes).await.unwrap();
-            up.commit().await.unwrap();
-        });
-    }
-    let seeded =
-        crate::conformance::block_on(seeded(&Staging(&staging), Txid::new(1), nz(5))).unwrap();
-    let quiet: Vec<u64> = seeded.quiet.lasts();
-    assert_eq!(quiet, vec![2]);
-}
-
-/// An untracked file of `pages` (page, fill) whose frames came from the WAL of salts `(1, 1)`
-/// between `offset` and `end`.
-fn file_from_wal(n: u64, pages: &[(u32, u8)], offset: u64, end: u64) -> (FileKey, Vec<u8>) {
-    use lsr_ltx::{Encoder, Header, HeaderFields, Timestamp, TxidRange, WalOrigin};
-    let txid = Txid::new(n).unwrap();
-    let header = Header::new(HeaderFields {
-        tracked: false,
-        page_size: PageSize::MIN,
-        commit: 3,
-        txids: TxidRange::single(txid),
-        timestamp: Timestamp::from_unix_millis(1),
-        pre_apply: None,
-        wal: WalOrigin::new(offset, end.saturating_sub(offset), 1, 1),
-        node_id: 0,
-    })
-    .unwrap();
-    let mut encoder = Encoder::new(Vec::new(), header).unwrap();
-    for (n, fill) in pages {
-        encoder.write_page(pg(*n), &page(*fill)).unwrap();
-    }
-    let key = FileKey::new(Level::ZERO, TxidRange::single(txid));
-    (key, encoder.finish(None).unwrap().0)
-}
-
-/// A pending file whose WAL span ends where the replica's newest file's ended holds no commit
-/// the replica lacks, though it rewrites pages the table seeded from that file never saw (a
-/// snapshot staged for a doubt on a quiet WAL). Without this a restarted engine dates the file
-/// by its stamp and, after a long pause, trips for age over a replica that holds everything.
-#[test]
-fn a_pending_file_that_ends_where_the_replicas_newest_ended_in_the_wal_is_quiet() {
-    use crate::store::Upload;
-    let staging = crate::MemStore::new();
-    let files = [
-        // The replica's newest: one page, WAL bytes 100 to 200.
-        file_from_wal(2, &[(1, 2)], 100, 200),
-        // Pending: every page again, the WAL from its start to the same end.
-        file_from_wal(3, &[(1, 2), (2, 1), (3, 1)], 32, 200),
-        // Pending: the same again, ending where the quiet one did.
-        file_from_wal(4, &[(1, 2), (2, 1), (3, 1)], 32, 200),
-        // Pending: frames past the end, other bytes: a commit.
-        file_from_wal(5, &[(1, 3)], 200, 300),
-    ];
-    for (key, bytes) in files {
-        crate::conformance::block_on(async {
-            let mut up = staging
-                .begin_upload(
-                    &key,
-                    lsr_ltx::Timestamp::from_unix_millis(1),
-                    crate::store::WriteMode::Replace,
-                )
-                .await
-                .unwrap();
-            up.write(&bytes).await.unwrap();
-            up.commit().await.unwrap();
-        });
-    }
-    let seeded =
-        crate::conformance::block_on(seeded(&Staging(&staging), Txid::new(2), nz(3))).unwrap();
-    let quiet: Vec<u64> = seeded.quiet.lasts();
-    assert_eq!(quiet, vec![3, 4]);
-}
-fn put_all(store: &crate::MemStore, files: Vec<(FileKey, Vec<u8>)>) {
-    use crate::store::Upload;
-    for (key, bytes) in files {
-        crate::conformance::block_on(async {
-            let mut up = store
-                .begin_upload(
-                    &key,
-                    lsr_ltx::Timestamp::from_unix_millis(1),
-                    crate::store::WriteMode::Replace,
-                )
-                .await
-                .unwrap();
-            up.write(&bytes).await.unwrap();
-            up.commit().await.unwrap();
-        });
-    }
-}
-
-/// The replica's newest file is no longer staged (it was pruned after its upload, or staging
-/// was lost), so nothing staged stands before the first pending file. A pending snapshot that
-/// ends where the replica's newest file ends in the WAL holds no commit the replica lacks, and
-/// a restart that forgot it would date it by its stamp and trip the age bound over a replica
-/// that holds everything. One that ends elsewhere may hold a commit and stays counted.
-#[test]
-fn a_first_pending_file_ending_where_the_replicas_newest_ended_is_quiet() {
-    let replica = crate::MemStore::new();
-    put_all(&replica, vec![file_from_wal(2, &[(1, 2)], 100, 200)]);
-    let at_the_end = crate::MemStore::new();
-    put_all(
-        &at_the_end,
-        vec![file_from_wal(3, &[(1, 2), (2, 1), (3, 1)], 32, 200)],
-    );
-    let past_it = crate::MemStore::new();
-    put_all(&past_it, vec![file_from_wal(3, &[(1, 3)], 200, 300)]);
-    let quiet = |staging: &crate::MemStore| {
-        let mut seeded =
-            crate::conformance::block_on(seeded(&Staging(staging), Txid::new(2), nz(3))).unwrap();
-        crate::conformance::block_on(seeded.place(&Replica(&replica), Txid::new(2))).unwrap();
-        seeded.quiet.lasts()
-    };
-    assert_eq!(quiet(&at_the_end), vec![3]);
-    assert_eq!(quiet(&past_it), Vec::<u64>::new());
-}
-
-/// The engine believes the replica holds a newest file it does not (an upload whose answer was
-/// lost): placing the first pending file leaves it counted and does not fail the boot, which
-/// would read the same missing file again for as long as the belief lasts.
-#[test]
-fn a_replica_missing_the_believed_newest_file_leaves_the_first_pending_file_counted() {
-    let replica = crate::MemStore::new();
-    let staging = crate::MemStore::new();
-    put_all(
-        &staging,
-        vec![file_from_wal(3, &[(1, 2), (2, 1), (3, 1)], 32, 200)],
-    );
-    let mut seeded =
-        crate::conformance::block_on(seeded(&Staging(&staging), Txid::new(2), nz(3))).unwrap();
-    crate::conformance::block_on(seeded.place(&Replica(&replica), Txid::new(2))).unwrap();
-    assert!(seeded.quiet.lasts().is_empty());
 }
 
 /// The table holds its pages in chunks of slots, so the places that matter are the chunk

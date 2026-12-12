@@ -871,7 +871,7 @@ impl Worker {
     /// under a stop response) trips as an engine stop does.
     fn fail_stop(&mut self) -> FailStop {
         let trip = match self.stopped {
-            Some(cause) => lsr_core::trip(Some(cause), None, None),
+            Some(cause) => lsr_core::trip(Some(cause), None),
             None => self.actor.trip(),
         };
         let judged = self.actor.boot_judged() || trip.is_some();

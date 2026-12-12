@@ -24,12 +24,12 @@ diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
 index a6cafb4e3..5f176d329 100644
 --- a/crates/core/src/reach.rs
 +++ b/crates/core/src/reach.rs
-@@ -299,7 +299,7 @@ impl Remember<'_> {
+@@ -296,7 +296,7 @@ impl Remember<'_> {
      pub(crate) fn ended(self, done: bool) {
          match self {
              Self::Ledger(reach, vouch) if done => reach.dropped(vouch),
 -            Self::Ledger(reach, vouch) => reach.drop_failed(vouch.from),
 +            Self::Ledger(_, _) => {}
-             Self::Record | Self::NothingSent => {}
+             Self::Record => {}
          }
      }

@@ -36,7 +36,6 @@ dbs:
       endpoint: https://fly.storage.tigris.dev
 litestream-rs:
   if-replication-stops: hold-start
-  max-unreplicated-age: 10m
 ```
 
 - `url` is `s3://<bucket>/<path>` or `file:///<dir>`. For the top of a bucket write `s3://bucket/` with the slash; `s3://bucket` without it is refused.

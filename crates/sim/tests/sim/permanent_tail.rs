@@ -131,21 +131,6 @@ fn a_stop_on_a_refused_delete_fails_the_tail() {
     );
 }
 
-/// An outage longer than the fail-stop bound trips the engine, and the trip clears in the same
-/// process once the store is back: no restart is there to forget it.
-#[test]
-fn a_trip_from_a_long_outage_clears_in_the_same_process() {
-    for condition in [Condition::StoreDown, Condition::UploadsHang] {
-        let report = run(&[condition], 1, Opts::default()).unwrap_or_else(|v| panic!("{v}"));
-        assert_eq!(report.reach.get("permanent.tripped"), 1, "{condition:?}");
-        assert_eq!(
-            report.reach.get("permanent.tripped.cleared"),
-            1,
-            "{condition:?}"
-        );
-    }
-}
-
 /// A store that stays down for the whole phase is reported as a stall: some task says the
 /// store is transiently failing once eight failures in a row have passed.
 #[test]
@@ -274,7 +259,9 @@ fn a_hang_that_failed_too_few_uploads_for_a_stall_owes_no_report() {
 /// attempt in which no fault fires, and the store refuses it, as such a store refuses each
 /// process's first. The engine reports the cause and puts again as a replace on the next tick
 /// (UP-18, docs/decisions/D394.md). The judge of clean attempts took the refusal for an attempt
-/// that published nothing (docs/decisions/D450.md).
+/// that published nothing (docs/decisions/D450.md). The seed and the staging fault's offset were
+/// chosen again when the local course stopped listing a second staging level (D604), which moved
+/// the fault stream.
 #[test]
 fn a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock() {
     use lsr_core::{StoreError, StoreOp};
@@ -319,7 +306,7 @@ fn a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock() {
         Op::StoreFault {
             target: Target::Staging,
             op: StoreOp::List,
-            ahead: 0,
+            ahead: 1,
             shape: FaultShape::Error(StoreError::Transient {
                 op: StoreOp::List,
                 kind: ErrorKind::Other,
@@ -344,7 +331,7 @@ fn a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock() {
         restore_polls: 1,
         ..Opts::default()
     };
-    let report = run_ops(Seed::new(0x4b02_2896_ee6a_1370), &ops, &opts)
+    let report = run_ops(Seed::new(0x4b02_2896_ee6a_1024), &ops, &opts)
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(
         report

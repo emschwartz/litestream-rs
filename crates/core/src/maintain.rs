@@ -82,11 +82,6 @@
 //! levels together. The actor checks the rule once more before a short pass's compaction is
 //! written ([`crate::BugSite::CompactionLeavesAHole`]).
 //!
-//! The first listing after a boot is read back before anything is planned
-//! from it (`audit`): the newest file of each level above 0 must verify, so
-//! an output that a crashed process published with wrong bytes is neither an
-//! input nor cover.
-//!
 //! Deletes come last: when no compaction or snapshot is ready, `retain` plans
 //! one delete job against a listing that already holds the newest coverage, or
 //! says why it refuses (`Due::Wait { held }`). With retention switched off
@@ -99,8 +94,8 @@
 //! there and the output is either visible or absent. Deletion is a separate
 //! [`DeleteJob`], built by retention.
 
-mod audit;
-pub(crate) use audit::sound_ends;
+mod ends;
+pub(crate) use ends::sound_ends;
 mod config;
 mod retain;
 mod short;
@@ -129,10 +124,6 @@ pub use config::{
 pub(crate) use short::FULL_LISTING_INTERVAL;
 pub(crate) use short::{Gate, Remembered, ShortDecided, Tail, due_short};
 pub use state::MaintainState;
-
-#[cfg(test)]
-pub(crate) use audit::restores_without;
-pub(crate) use audit::{ReadBack, read_back};
 
 #[cfg(test)]
 #[expect(

@@ -29,7 +29,7 @@ pub const REQUIRED: &[&str] = &[
     "check.asof.inside",     // as-of inside a file's range (ledger: asof-straddle)
     "check.asof.refused",    // as-of refusals the planner's contract judges
     "check.stamps",          // WrongCreatedAt (ledger: time-provenance)
-    "check.deletes", // RetentionTooEager, DeletedOnOneRead (ledger: delete-on-one-failed-read-*)
+    "check.deletes",         // RetentionTooEager
     // RetentionCutsRestores (ledger: compacted-file-deleted-early)
     "check.deletes.compacted",
     // KeySentWithOtherPages: the keys the law holds (a put of them was answered with a failure
@@ -54,11 +54,6 @@ pub const REQUIRED: &[&str] = &[
     // A process that started while the store was down and staged from local state before it
     // booted: the course whose files the boot settles (ledger: local-course-*).
     "boot.local_course",
-    // The checks read that course's files as staged where its slot took them, and their move
-    // up to level 0 as no staging (`crate::slot`): the durability, restore and
-    // needless-snapshot checks judge a course only through that reading.
-    "staged.apart",
-    "staged.moved_up",
     // Every snapshot cause the needless-snapshot check maps to its forcings; a cause no run
     // reaches is a row of that map nothing tests. OperatorRequested has no event of its own and
     // is counted when staged (`snapshot.staged.*`).
@@ -164,7 +159,6 @@ pub const REQUIRED: &[&str] = &[
     "permanent.disk_full.judged",
     "permanent.readers_held.judged",
     "permanent.requests_fail.judged",
-    "permanent.tripped.cleared",
     "permanent.uploads_hang.judged",
 ];
 
@@ -221,16 +215,12 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "an upload of the tail's process in flight when the store answered its first create-only refusal, aborted to begin again as a replace: needs that store and two uploads in flight at its first answer (docs/decisions/D472.md, docs/decisions/D479.md); no fixed scenario holds it: the shortened history that reached it before the engine aborted such uploads (`create_only::an_upload_in_flight_at_the_first_refusal_sends_nothing_the_store_refuses`) now meets its refusal before the tail, and the swarm draws the overlap about once in several thousand fresh seeds",
     ),
     (
-        "staged.moved_up_over_tick_bound",
-        "a boot moved a local course's files up to level 0 and their bytes passed what one sync may stage in a tick: needs an outage across a restart with more staged than that (docs/decisions/D451.md); the scenario `faults::a_long_course_moves_up_in_one_boot` holds it",
-    ),
-    (
         "liveness.clean_attempt_create_only_refused",
         "an attempt with every request answered met its process's first create-only refusal, which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D450.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
     ),
     (
         "second_writer.remote_corrupt_excused",
-        "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the engine's own ids, responses that continue past another writer (the default ones stop there, docs/decisions/D497.md) and a shrink between the two writers' files (docs/decisions/D439.md), or a level-1 compaction of the other writer's that shrank below a page no later input rewrote (docs/decisions/D530.md); the scenarios `remote_corrupt::a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused` and `remote_corrupt::a_merge_refusing_the_other_writers_level_one_compaction_is_excused` hold it",
+        "maintenance degraded on a merge input of the other writer's that it named: needs the other writer at the engine's own ids, responses that continue past another writer (the default ones stop there) and a shrink between the two writers' files (docs/decisions/D439.md), or a level-1 compaction of the other writer's that shrank below a page no later input rewrote (docs/decisions/D530.md); the scenarios `remote_corrupt::a_mixed_chain_whose_surviving_page_is_below_the_named_files_top_is_excused` and `remote_corrupt::a_merge_refusing_the_other_writers_level_one_compaction_is_excused` hold it",
     ),
     (
         "second_writer.remote_corrupt_judged",
@@ -295,10 +285,6 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "check.lost",
         "acknowledged transactions the replica legitimately lost: only a lying disk or a bucket rollback loses one, and the boot no longer deletes staged files the WAL cannot vouch for",
-    ),
-    (
-        "staged.apart_given_up",
-        "a local course's slot deleted with no move, its staged files given up: staging must fall behind the replica before a restart in an outage. One fixed seed reached it until a change to the upload path moved the histories; `store_returns_unreadable_after_staging_fell_behind` asserts it, and the rotating seeds reach it (21 files in 1,669 seeds)",
     ),
     (
         "check.damaged",

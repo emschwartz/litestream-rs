@@ -10,8 +10,7 @@
 //!   clears it. Go runs each level on its own ticker; this
 //!   is the same independence without a thread.
 //! - Distrusted outputs. A compaction output or a snapshot the store took at a size
-//!   other than the one sent is deleted at once (a checksum refusal deletes nothing and
-//!   owes the read-back, `audit`); when that delete fails the key is
+//!   other than the one sent is deleted at once (a checksum refusal deletes nothing); when that delete fails the key is
 //!   remembered here, [`super::due`] plans its delete before anything else at the
 //!   level, and retention holds until it is gone. A listing cannot tell such an
 //!   object from a good one, and the inputs it "covers" would be deleted.
@@ -34,8 +33,8 @@
 //! None of it survives a restart. That is safe for backoff (one extra
 //! attempt) and for a closed window (one more compaction in the window the
 //! process starts in). A distrusted key forgotten by a crash between the corrupt publish
-//! and its delete is found again by the read-back the next boot owes
-//! (`audit`), before anything is planned from the listing.
+//! and its delete is not found again: nothing reads each level's newest file at a boot
+//! (`docs/decisions/D606.md`).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -43,12 +42,11 @@ use std::time::Duration;
 
 use lsr_ltx::{Timestamp, Txid};
 
-use super::audit::ReadBackFrom;
 use super::{CompactJob, DeleteJob, Job, MaintainError, Outcome};
 use crate::compact::{CompactError, MAX_INPUTS};
 use crate::fault::{Backoff, Fault, backoff_wait};
 use crate::inventory::Inventory;
-use crate::layout::{FileInfo, FileKey, Level};
+use crate::layout::{FileKey, Level};
 use crate::store::StoreError;
 
 /// The wait a throttled store asked for, if the job failed on one.
@@ -196,30 +194,9 @@ pub struct MaintainState {
     /// By level, when this engine last compacted into it everything its sources held
     /// ([`Self::drained_since`]).
     drained: BTreeMap<Level, Timestamp>,
-    /// What the last read-back left unread.
-    read_back: ReadBackFrom,
 }
 
 impl MaintainState {
-    /// Notes a read-back that found every newest file sound.
-    pub(crate) fn note_read_back(&mut self, from: ReadBackFrom) {
-        self.read_back = from;
-    }
-
-    /// The files of `level` (ascending) that may be cover for level-0 retention. No fill is
-    /// written at the top level or above it, so every file there may be.
-    pub(super) fn cover<'a>(
-        &self,
-        level: Level,
-        top: Level,
-        files: &'a [FileInfo],
-    ) -> &'a [FileInfo] {
-        if level >= top {
-            return files;
-        }
-        self.read_back.since(level, files)
-    }
-
     /// Keeps the restore chain of `txid` from retention, or (`None`) lets the
     /// last kept restore point go.
     pub const fn set_kept_restore_point(&mut self, txid: Option<Txid>) {

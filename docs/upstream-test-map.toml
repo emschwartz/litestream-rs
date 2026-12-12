@@ -54,7 +54,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 go-cache = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs."
 go-warn-once = "Go-only: a log warning Go repeats at most once per process when compaction or position calculation passes a gap that a snapshot covers. The Rust library has no logger; it reports through EventSink events (docs/PLAN.md section 3), and verify reports a hole behind the newest snapshot as older history, not a finding (lsr-core::verify::tests::a_hole_behind_the_newest_snapshot_is_older_history_and_the_newest_staged_file_is_fine)."
 go-failed-open = "Go-only: a failed DB.Open must drop the half-built local state it kept (file handle, read transaction, page size). A Rust replicator builds nothing until its meta directory and database open, a database path that is a directory is refused at load (lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused), and a meta directory that cannot be used fails the start (lsr-replica::meta::tests::a_meta_directory_that_cannot_hold_the_lock_file_fails)."
-go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fetches again at the exact offset when the guess fell short. Rust reads the index by the size field in exact ranged reads (lsr-ltx::index::tests::region_len_reads_the_size_field; lsr-core::maintain::audit::tests::the_reads_are_a_header_and_the_tail_past_the_index), and a size field that lies is refused (lsr-ltx::ltx::errors::index_size_field)."
+go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fetches again at the exact offset when the guess fell short. Rust reads the index by the size field in exact ranged reads (lsr-ltx::index::tests::region_len_reads_the_size_field; lsr-core::maintain::ends::tests::the_reads_are_a_header_and_the_tail_past_the_index), and a size field that lies is refused (lsr-ltx::ltx::errors::index_size_field)."
 
 ["litestream/_examples/library/library_example_test.go"]
 "TestLibraryExampleFileBackend" = { counterpart = "lsr-compat::compat::live_source::live_sync_chain_restores" }
@@ -565,7 +565,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestCompactor_CompactSnapshotBaseline" = { counterpart = ["lsr-core::maintain::tests::level_one_starts_above_the_snapshot_and_stays_contiguous", "lsr-core::maintain::tests::a_level_with_files_takes_what_the_snapshot_holds_too"] }
 "TestCompactor_CompactSnapshotBaselineWithoutDestination" = { counterpart = ["lsr-core::maintain::tests::a_hole_in_the_source_is_the_same_hole_in_the_destination", "lsr-core::maintain::tests::level_one_starts_above_the_snapshot_and_stays_contiguous"] }
 "TestCompactor_CompactWithVerification" = { counterpart = "lsr-core::maintain::tests::an_output_taken_at_another_size_is_deleted_by_the_executor" }
-"TestCompactor_CompactWithVerification/VerificationEnabled" = { counterpart = ["lsr-core::maintain::tests::an_output_taken_at_another_size_is_deleted_by_the_executor", "lsr-core::actor::tests::audit::a_damaged_output_the_store_refused_is_read_back_and_rebuilt", "lsr-core::actor::tests::audit::a_boot_reads_back_the_newest_file_of_each_level_once"] }
+"TestCompactor_CompactWithVerification/VerificationEnabled" = { counterpart = ["lsr-core::maintain::tests::an_output_taken_at_another_size_is_deleted_by_the_executor"] }
 "TestCompactor_EnforceL0Retention" = { counterpart = "lsr-core::maintain::retain::tests::a_covered_level_zero_file_wakes_when_it_is_old_enough" }
 "TestCompactor_EnforceL0Retention/DeletesCompactedFiles" = { counterpart = "lsr-core::maintain::retain::tests::a_covered_level_zero_file_wakes_when_it_is_old_enough" }
 "TestCompactor_EnforceL0Retention/SkipsIfNoL1" = { counterpart = "lsr-core::maintain::retain::tests::level_zero_files_the_levels_do_not_cover_stay" }
@@ -968,7 +968,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestReplicaClient_BareBucketRootPrefix/LTXFilesIgnoresNestedSubdirectoryLTX" = { reason = "@backend-oss" }
 
 ["litestream/replica_client_test.go"]
-"TestFetchPageIndex_CorruptFooterSize" = { counterpart = ["lsr-core::maintain::audit::tests::an_index_size_that_is_zero_or_runs_into_the_header_fails", "lsr-ltx::ltx::errors::index_size_field"] }
+"TestFetchPageIndex_CorruptFooterSize" = { counterpart = ["lsr-core::maintain::ends::tests::an_index_size_that_is_zero_or_runs_into_the_header_fails", "lsr-ltx::ltx::errors::index_size_field"] }
 "TestFetchPageIndex_ExactBoundaryAndFallback" = { reason = "@go-fetch-page-index" }
 "TestFetchPageIndex_ExactBoundaryAndFallback/exact boundary off==0 avoids second fetch" = { reason = "@go-fetch-page-index" }
 "TestFetchPageIndex_ExactBoundaryAndFallback/fallback fetch uses exact positive page index offset" = { reason = "@go-fetch-page-index" }

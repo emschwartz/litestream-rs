@@ -93,7 +93,6 @@
 //! checkpoints it did not run and infers the application's automatic checkpoints that
 //! cannot run ([`Actor::app_checkpoints`]). The count changes no decision.
 
-mod apart;
 mod boot;
 mod checkpoint;
 mod clock;
@@ -114,7 +113,7 @@ use std::time::Duration;
 use lsr_ltx::{PageSize, Timestamp, Txid};
 use lsr_wal::{CommittedEnd, OpenError, Salts, WalReader};
 
-use boot::{BootStep, Listed, Takeover, boot_listing, boot_wal_of, notice_refused_input, step_of};
+use boot::{Takeover, boot_wal_of, notice_refused_input, step_of};
 use clock::EngineClock;
 pub use once::{FinalSnapshot, FinalSnapshotFailure};
 pub use once_retention::FinalRetention;
@@ -131,7 +130,6 @@ use crate::compact::CompactError;
 use crate::counts::{Counted, WorkCounts};
 use crate::created_at::{ResolvedCreatedAt, resolve_knowing};
 use crate::env::Clock;
-use crate::failstop::MaxUnreplicatedAge;
 use crate::fault::role::{Replica, Role, Staging};
 use crate::fault::{
     Action, Backoff, Clamped, DegradedCause, Fault, Next, OtherWriter, Policy, Responses,
@@ -144,8 +142,8 @@ type Checks<'a> = (&'a mut Option<Check>, u64);
 use crate::inventory::{EmptyLevels, Inventory};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::maintain::{
-    Due, Job, MAX_DELETE, MaintainError, Maintenance, Merging, Outcome, ReadBack, RetentionHold,
-    due_full, listing_after_upload, read_back, run_delete,
+    Due, Job, MAX_DELETE, MaintainError, Maintenance, Merging, Outcome, RetentionHold, due_full,
+    listing_after_upload, run_delete,
 };
 use crate::pages::{PageChecksumTable, Seeding, snapshot_clears};
 use crate::position::{Position, SyncedThrough, WalFileLen};
@@ -240,9 +238,6 @@ pub struct ActorConfig {
     pub shutdown_grace: Duration,
     /// What each persistent failure does: keep trying, or stop.
     pub responses: Responses,
-    /// How long a commit may stay off the replica before fail-stop trips for it
-    /// (`crate::failstop`), and when the probe at the bound runs.
-    pub max_unreplicated_age: MaxUnreplicatedAge,
 }
 
 /// What a maintenance tick did.
@@ -256,9 +251,6 @@ pub enum MaintainedEvent {
     Deleted(usize),
     /// An input vanished: the next tick lists and plans again.
     Replan,
-    /// The read-back after a boot found this file does not verify and deleted
-    /// it: the replica's other files still restore its last transaction.
-    Repaired(FileKey),
     /// Nothing is due.
     Waiting {
         /// Why deletions are refused, if they are.
@@ -988,8 +980,8 @@ impl Actor {
             .map_or(now, |clock| clock.engine_when(env.clock.now()));
         let tick = self.waits_from_end(tick, waits, now, ended);
         self.kept.work.add_checkpoints(ck.totals());
-        self.observe_lag(env.wal, now);
-        let tick = self.wake_for_probe(tick);
+        self.observe_listed(now);
+        let tick = self.wake_for_boot_bound(tick);
         self.wake_on_wall(tick)
     }
 
@@ -1054,7 +1046,6 @@ impl Actor {
         R: Role,
     {
         self.expire(now);
-        self.probe_at_bound(now);
         if self.engine.pages.mismatch().is_none() {
             self.kept.tasks.page_matches_again();
         }
@@ -1136,7 +1127,7 @@ impl Actor {
         // What the engine remembers of the replica may be what the fault is about.
         self.engine.maintain.remembered.forget();
         let waiter = waiter.into();
-        self.lag_failed(waiter, Some(fault), now);
+        self.note_attempt_failed(waiter, Some(fault), now);
         match policy(&fault) {
             Policy::Retry(backoff) => {
                 if let Some(stall) = self.stalled(waiter, &fault) {
@@ -1211,7 +1202,7 @@ impl Actor {
     /// A recovery verdict that names a stop cause: a persistent one goes to
     /// the configured response, the end of a drain stops.
     fn verdict(&mut self, task: Task, cause: StopCause, now: Timestamp) -> Tick {
-        self.lag_failed(Waiter::Task(task), None, now);
+        self.note_attempt_failed(Waiter::Task(task), None, now);
         match DegradedCause::of(cause) {
             Some(cause) => self.persistent(Waiter::Task(task), cause, Backoff::Doubling, now),
             None => self.stop(cause),
@@ -1886,22 +1877,11 @@ impl Actor {
                 };
             }
             Synced::Wrote {
-                end,
-                txs,
-                witness,
-                changes,
-                ..
+                end, txs, witness, ..
             } => {
-                let key = witness.key();
                 self.engine.witnesses.insert(witness);
                 // With a cause pending, the step that wrote was the snapshot.
-                if !changes || self.pending().is_none() && self.staged_only_own_frame(txs, &end) {
-                    self.note_quiet_file(key);
-                }
                 if let Some(cause) = self.pending() {
-                    if changes {
-                        self.note_quiet_snapshot(cause, key, &end);
-                    }
                     self.kept.snapshot_asked = false;
                     self.kept.snapshots.count(&cause);
                 }
@@ -1936,9 +1916,6 @@ impl Actor {
     fn took(&mut self, staged: Staged) -> Position {
         for token in staged.witnesses() {
             self.engine.witnesses.insert(*token);
-        }
-        for key in staged.quiet() {
-            self.note_quiet_file(*key);
         }
         let position = staged.position();
         let tail = self.engine.course.tail();

@@ -31,10 +31,6 @@ mod empty_replica_boot;
 #[cfg(test)]
 mod failstop;
 #[cfg(test)]
-mod failstop_rewound;
-#[cfg(test)]
-mod failstop_young;
-#[cfg(test)]
 mod faults;
 mod final_retention;
 mod final_snapshot;
@@ -46,8 +42,6 @@ mod go_judge;
 mod gray;
 #[cfg(test)]
 mod held_reader;
-#[cfg(test)]
-mod histories;
 #[cfg(test)]
 mod kill_after_fault;
 #[cfg(test)]

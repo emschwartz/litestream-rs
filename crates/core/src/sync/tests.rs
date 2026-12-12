@@ -528,11 +528,7 @@ fn a_boot_seed_from_the_staged_files_is_the_table_the_steps_built() {
     let (mut rig, position) = recorded();
     commit(&rig.wal, &[1, 3], 3);
     let next = position_of(rig.step_at(Step::Incremental(position)).unwrap());
-    let mut seeded = block_on(boot_pass(&rig.store))
-        .unwrap()
-        .seeding
-        .finish()
-        .table;
+    let mut seeded = block_on(boot_pass(&rig.store)).unwrap().seeding.finish();
     seeded.truncate(next.commit());
     assert_eq!(seeded, rig.pages);
 }
@@ -569,7 +565,7 @@ fn a_staged_file_that_does_not_verify_ends_the_pass_and_seeds_nothing() {
     let found = block_on(boot_pass(&rig.store)).unwrap();
     assert_eq!(found.bad, Some((first, crate::witness::Bad::Unreadable)));
     assert!(found.tokens.is_empty());
-    assert!(found.seeding.finish().table.is_empty());
+    assert!(found.seeding.finish().is_empty());
 }
 
 // A wal-index reset ahead of the WAL header (#26).
@@ -747,35 +743,6 @@ fn a_cap_never_cuts_a_snapshot_short() {
         ),
         "{synced:?}"
     );
-}
-
-/// A frame that rewrites the page its position ended on byte for byte (as the engine's own
-/// frame after a checkpoint rewrites page 1) changes nothing, over a page checksum table a boot
-/// or a snapshot left cold. A frame with other bytes, or of another page the table does not
-/// hold, may change the database.
-#[test]
-fn a_frame_rewriting_the_page_its_position_ended_on_changes_nothing_over_a_cold_page_table() {
-    let staged = |page: u32, fill: u8| {
-        let mut rig = Rig::new();
-        commit(&rig.wal, &[1, 2], 2);
-        let position = position_of(rig.snapshot(1000));
-        rig.pages.clear();
-        rig.wal
-            .append_tx(&[(pg(page), vec![fill; PS.bytes()])], nz(2));
-        match rig
-            .step(Step::Incremental(position), &capped(1), 2000)
-            .unwrap()
-        {
-            Synced::Wrote { txs, changes, .. } => {
-                assert_eq!(txs, 1);
-                changes
-            }
-            other @ (Synced::Idle(_) | Synced::IndexReset) => panic!("{other:?}"),
-        }
-    };
-    assert!(!staged(2, 2), "the same bytes");
-    assert!(staged(2, 9), "other bytes");
-    assert!(staged(1, 1), "another page");
 }
 
 #[test]

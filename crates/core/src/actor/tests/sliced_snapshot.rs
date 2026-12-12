@@ -294,60 +294,6 @@ fn a_snapshot_leaves_the_wal_step_a_tick_after_each_share_of_slices() {
     rig.tick(&mut actor, T0);
 }
 
-/// After a boot the read-back reads only the header and the tail (the index size field and the
-/// trailer) of each level's newest file: two ranged reads a file, and nothing of a long
-/// snapshot's body (`docs/decisions/D272.md`).
-#[test]
-fn a_boot_reads_back_only_the_header_and_tail_of_each_newest_file() {
-    let (mut rig, mut actor) = before_a_long_snapshot();
-    for _ in 0..1_000 {
-        if newest(&rig, Level::SNAPSHOT).is_some() {
-            break;
-        }
-        rig.tick(&mut actor, T0);
-    }
-    let snapshot = *Rig::files(&rig.remote, Level::SNAPSHOT).last().unwrap();
-    assert!(snapshot.size > 20 * SLICE, "{snapshot:?}");
-    let files = Level::ALL
-        .iter()
-        .skip(1)
-        .filter(|level| !Rig::files(&rig.remote, **level).is_empty())
-        .count();
-    let mut actor = Actor::new(cfg());
-    // The boot's own tick compares the newest staged file with the replica's copy, whole.
-    for _ in 0..100 {
-        rig.tick(&mut actor, T0 + 1);
-        if actor.booted() {
-            break;
-        }
-    }
-    let (bytes, requests) = (rig.remote.read_bytes(), rig.remote.requests_made());
-    for _ in 0..100 {
-        if !actor.engine.maintain.read_back_owed {
-            break;
-        }
-        rig.tick(&mut actor, T0 + 1);
-    }
-    assert!(
-        !actor.engine.maintain.read_back_owed,
-        "the read-back never ended"
-    );
-    let gets: usize = rig
-        .remote
-        .requests_from(requests)
-        .iter()
-        .filter(|((request, _), _)| *request == Request::Get)
-        .map(|(_, n)| *n)
-        .sum();
-    assert_eq!(gets, 2 * files);
-    let most = u64::try_from(files * (lsr_ltx::HEADER_LEN + lsr_ltx::INDEX_TAIL_LEN + 1)).unwrap();
-    assert!(
-        rig.remote.read_bytes() - bytes <= most,
-        "{} bytes",
-        rig.remote.read_bytes() - bytes
-    );
-}
-
 /// A file of many slices put in flight while the snapshot is part-way: the WAL step has staged
 /// it, and the next tick sends its first slice.
 fn file_in_flight_beside_the_snapshot(rig: &mut Rig, actor: &mut Actor) {

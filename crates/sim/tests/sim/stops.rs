@@ -345,11 +345,11 @@ fn a_stop_inside_the_restore_at_boot_is_carried_on_by_the_next_process() {
     assert!(checks >= 6, "{checks} ticks of the restore");
 }
 
-/// A process that starts while the replica cannot be listed stages commits from local state and
-/// keeps those files apart until it can (`lsr_sim::slot`). A stop then counts every one of them,
-/// and the file below them, which no listing has shown the replica holds.
+/// A process that starts while the replica cannot be listed stages commits from local state.
+/// A stop then counts every one of those files and the file below them, which no listing has
+/// shown the replica holds.
 #[test]
-fn a_stop_while_the_replica_cannot_be_listed_counts_the_files_kept_apart() {
+fn a_stop_while_the_replica_cannot_be_listed_counts_the_files_it_staged() {
     let mut ops = vec![first_commit(), Op::Settle, Op::Shutdown];
     ops.push(Op::StoreFault {
         target: Target::Remote,

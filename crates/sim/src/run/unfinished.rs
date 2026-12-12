@@ -116,7 +116,7 @@ impl Runner {
         let held = self.w.remote_newest();
         let files = self
             .w
-            .staged_and_slot()
+            .staged_keys()
             .map_err(|err| bug_fault(format!("listing staging failed: {err}")))?;
         let staged = files
             .iter()

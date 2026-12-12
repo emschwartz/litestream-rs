@@ -363,8 +363,6 @@ fn unpublished(err: StoreError, key: FileKey, mode: WriteMode) -> Unpublished {
 pub(crate) enum Why {
     /// Retention: later files cover them and their window has passed.
     Retention,
-    /// A read-back found the object rotten, twice, and a later file covers it.
-    RottenCovered,
     /// A snapshot the store took at a size, or with a number of parts, other than the one sent.
     RejectedSnapshot,
     /// A compaction output the store took at a size, or with a number of parts, other than the

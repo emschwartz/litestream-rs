@@ -226,11 +226,10 @@ pub struct Health {
 
 /// Fail-stop's state (`lsr_core::failstop`): whether replication has tripped, and what that
 /// does to the application under `Config::if_replication_stops`. While it is
-/// [`FailStop::Held`], and while it is [`FailStop::Pending`] under `hold-start` and
-/// `stop-app`, the replicator holds the application's writes ([`Health::writes`]).
+/// [`FailStop::Held`], and while it is [`FailStop::Pending`] under `hold-start`, the
+/// replicator holds the application's writes ([`Health::writes`]).
 ///
-/// A trip is an unsafe stop, a commit off the replica past `Config::max_unreplicated_age`, or
-/// a refusal by the store before the first listing.
+/// A trip is an unsafe stop or a refusal by the store before the first listing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailStop {
     /// The boot has not been judged yet, and nothing has tripped.

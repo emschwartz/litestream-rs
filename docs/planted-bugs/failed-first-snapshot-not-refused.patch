@@ -1,12 +1,12 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..1cc5d10e8 100644
+index 313b8ef4f..6f899aa19 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -482,7 +482,6 @@ impl Actor {
+@@ -439,7 +439,6 @@ impl Actor {
                  }
                  let fault = Fault::from_maintain(&err);
                  state.record_snapshot(now, Some(&fault));
 -                state.refuse_seed();
-                 self.owe_read_back(fault);
                  let waiter = self.job_waiter(job, now);
                  self.fault(waiter, fault, now)
+             }

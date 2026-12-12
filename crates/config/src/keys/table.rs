@@ -209,11 +209,7 @@ const SETS: &[(&str, &str)] = &[
     ("rust.responses", CONTAINER),
     (
         "rust.if-replication-stops",
-        "`Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report`, `hold-start` (the default) or `stop-app` (docs/running.md).",
-    ),
-    (
-        "rust.max-unreplicated-age",
-        "`Config.max_unreplicated_age`: how long a commit may wait for the replica before `stop-app` holds the application; 10 minutes by default, at least 5.",
+        "`Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report` or `hold-start` (the default) (docs/running.md).",
     ),
     (
         "rust.snapshot-read-limit",

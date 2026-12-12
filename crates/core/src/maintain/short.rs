@@ -21,8 +21,7 @@
 //!
 //! [`Remembered::short_ok`] is false, and the pass lists everything and decides with [`super::due`]
 //! at boot and after any fault (the actor calls `forget`), after a refused or
-//! listed upload, a step back of the clock, a compaction that found an input gone, a level whose sources no longer follow its newest file or a compaction that closed such a hole (see "Holes" in [`super`]), while a restore point is pinned, a rejected output is distrusted or the boot
-//! read-back is owed, after a retention delete or a snapshot, when the last whole listing did not
+//! listed upload, a step back of the clock, a compaction that found an input gone, a level whose sources no longer follow its newest file or a compaction that closed such a hole (see "Holes" in [`super`]), while a restore point is pinned, or a rejected output is distrusted, after a retention delete or a snapshot, when the last whole listing did not
 //! pass the retention gate ([`Gate::Held`]), when snapshot retention next has
 //! something to delete ([`Remembered::retention_wake`]), and at the latest [`FULL_LISTING_INTERVAL`]
 //! after the last whole listing. On a first start (the boot listed an empty replica) the whole
@@ -38,7 +37,7 @@
 //! | Level-0 retention | level 0 whole, level 1 to 8 files after the cursor | [`super::retain::short_level_zero`]: Go's check (levels 1 and 0, no snapshot read) plus a cover: a level-0 file goes only when level 1 to 8 files listed in this pass cover it whole, and ages against an anchor that reads the newest known file of every level 1 to 8 (a remembered one for its age only, never as a cover). The whole listing keeps the floor and the snapshots (`docs/decisions/D254.md`). |
 //! | Snapshot retention (rule 1) | whole listing only | It deletes by age against every snapshot and the floor moves by it. |
 //! | Level 1 to 8 prefix deletes (rule 2) | whole listing only | They are decided against the floor and the whole level. |
-//! | Delete of a rejected output, read-back repair | whole listing only | They are decided against what the whole level holds. |
+//! | Delete of a rejected output | whole listing only | They are decided against what the whole level holds. |
 //!
 //! The level-0 rule skips the whole gate's walk of history (no hole after the newest snapshot,
 //! the newest state plans) and the self-check, which need every file. It runs only while the

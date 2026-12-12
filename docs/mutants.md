@@ -404,13 +404,6 @@ The four-job run filled the disk after 70 mutants and reported four of them unvi
 (`conformance.rs:65:9`, `71:5`, `504:12`, `mem.rs:103:9` with 0). They were run again at one job, with the
 three it had not reached, and the tally above counts the second result.
 
-### Fail-stop (#115): equivalent survivors of `just mutants-diff`
-
-| Where | Mutation | Why |
-| --- | --- | --- |
-| `pages.rs` `Seeding::add` | `min() > from` becomes `>=` | The extra file it calls pending is the confirmed one; a quiet mark at or below the confirmed transaction is trimmed in `Actor::observe_lag` before any read. |
-| `actor/lag.rs` `Actor::observe_lag` | `retain(txid > replicated)` becomes `>=` | `only_quiet_pending` reads the marks from the transaction after the replicated one, so a kept mark equal to it is never read. |
-
 ### Catch-up over the 2026-11-24 merges: equivalent survivors of `just mutants-diff`
 
 `just mutants-diff a5ee2d837~1` over pull requests 330 to 357: 322 mutants, 196 caught, 80 unviable, 44 missed, 2

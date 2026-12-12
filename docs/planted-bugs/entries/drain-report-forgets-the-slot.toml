@@ -1,7 +1,0 @@
-# A drain that ended while the replica could not be listed left out the files kept apart until it
-# can be (the local course's slot): 11 files waited and the report said 1.
-name = "drain-report-forgets-the-slot"
-fix = "claude/sim-stops"
-package = "lsr-core"
-tests = ["actor::tests::local::a_deadline_in_a_local_course_counts_the_files_in_its_slot"]
-unaided_miss = "The swarm reaches a drain cut in a local course only after the replica cannot be listed at a start, several commits and a stop before it can be; not found in 100 seeds."

@@ -171,8 +171,7 @@ Generated from `crates/config/src/keys.rs` by `crates/config/src/keys/table.rs`;
 | --- | --- |
 | `app-autocheckpoint` | `Config.app_autocheckpoint`: the `wal_autocheckpoint` the application's connections run, in frames (`0` or `off` for none; SQLite's 1000 when unset). It decides nothing: health uses it to tell when the application's own checkpoints cannot run. |
 | `responses` | A section; its keys are below. |
-| `if-replication-stops` | `Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report`, `hold-start` (the default) or `stop-app` (docs/running.md). |
-| `max-unreplicated-age` | `Config.max_unreplicated_age`: how long a commit may wait for the replica before `stop-app` holds the application; 10 minutes by default, at least 5. |
+| `if-replication-stops` | `Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report` or `hold-start` (the default) (docs/running.md). |
 | `snapshot-read-limit` | `Config.snapshot_read_limit`: the most bytes a second read from the database file for a whole-database read (the first copy, a level-9 snapshot, the scheduled verify); unset, as fast as the disk allows (docs/running.md). |
 
 ## `litestream-rs.responses`

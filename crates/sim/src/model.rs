@@ -27,12 +27,6 @@ const FLATTEN_DEPTH: u32 = 32;
 pub struct CommitId(u32);
 
 impl CommitId {
-    /// Commit `n`, for a test that needs no model behind it.
-    #[cfg(test)]
-    pub(crate) const fn for_test(n: u32) -> Self {
-        Self(n)
-    }
-
     /// The position in [`Model::commits`].
     #[must_use]
     pub fn index(self) -> usize {

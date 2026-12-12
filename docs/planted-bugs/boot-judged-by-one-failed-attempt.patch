@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/lag.rs b/crates/core/src/actor/lag.rs
-index 0000000..0000000 100644
+index 46ed0b829..719d46553 100644
 --- a/crates/core/src/actor/lag.rs
 +++ b/crates/core/src/actor/lag.rs
-@@ -100,7 +100,7 @@ impl Actor {
+@@ -54,7 +54,7 @@ impl Actor {
          self.kept
              .boot_failing_since
              .filter(|_| !self.kept.listed && self.kept.refused_at_boot.is_none())
@@ -10,11 +10,4 @@ index 0000000..0000000 100644
 +            .map(|since| since)
      }
  
-     /// Lets the sync and upload waits go when the bound has passed with no probe made for it.
-@@ -324,4 +324,4 @@ impl Actor {
-     pub const fn listed(&self) -> bool {
-         self.kept.listed
-     }
--}
-+}
-\ No newline at end of file
+     /// After a tick: whether the boot is overdue, whether this process has listed the

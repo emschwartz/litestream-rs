@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lsr_core::{
-    ActorConfig, CheckpointConfig, IfReplicationStops, Maintenance, MaxUnreplicatedAge, Responses,
+    ActorConfig, CheckpointConfig, IfReplicationStops, Maintenance, Responses,
     SQLITE_AUTOCHECKPOINT, SyncConfig, UploadConfig,
 };
 
@@ -117,9 +117,6 @@ pub struct Config {
     /// replicator keeps (`docs/decisions/D192.md`); see [`crate::Health::fail_stop`] and
     /// [`crate::Health::writes`].
     pub if_replication_stops: IfReplicationStops,
-    /// How long a commit may stay off the replica before fail-stop trips for it (decision
-    /// D22): 10 minutes by default, at least 5.
-    pub max_unreplicated_age: MaxUnreplicatedAge,
     /// The most bytes a second the engine reads from the database file for a whole-database
     /// read: the boot copy, a level-9 snapshot and the scheduled verify (`snapshot-read-limit`,
     /// issue 315). `None` (the default, as Go) reads as fast as the disk allows. A slower read
@@ -148,7 +145,6 @@ impl Default for Config {
             app_autocheckpoint: Some(SQLITE_AUTOCHECKPOINT),
             verify_interval: None,
             if_replication_stops: IfReplicationStops::HoldStart,
-            max_unreplicated_age: MaxUnreplicatedAge::DEFAULT,
             snapshot_read_limit: None,
             write_behind: false,
         }
@@ -195,7 +191,6 @@ impl Config {
             retry_interval: self.retry_interval.get(),
             shutdown_grace: self.shutdown_grace,
             responses: self.responses,
-            max_unreplicated_age: self.max_unreplicated_age,
         }
     }
 }

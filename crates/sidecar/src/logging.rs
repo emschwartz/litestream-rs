@@ -549,10 +549,9 @@ fn store_line(event: &MaintainedEvent) -> Option<(&'static str, Vec<(&'static st
                 ("size", info.size.into()),
             ],
         ),
-        MaintainedEvent::Deleted(_)
-        | MaintainedEvent::Replan
-        | MaintainedEvent::Repaired(_)
-        | MaintainedEvent::Waiting { .. } => return None,
+        MaintainedEvent::Deleted(_) | MaintainedEvent::Replan | MaintainedEvent::Waiting { .. } => {
+            return None;
+        }
     })
 }
 

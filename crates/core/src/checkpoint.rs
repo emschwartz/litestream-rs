@@ -69,7 +69,7 @@ use lsr_wal::{OpenError, WalHeader, WalReader};
 use crate::env::Clock;
 use crate::fault::role::{Role, Staging};
 use crate::fault::{BugSite, Fault, Next};
-use crate::layout::{FileInfo, FileKey};
+use crate::layout::FileInfo;
 use crate::pages::PageChecksumTable;
 use crate::position::{Continuity, Position, ReadLockHold, SyncedThrough};
 use crate::source::{
@@ -537,7 +537,6 @@ pub struct Staged {
     reached: Reached,
     files: Vec<FileInfo>,
     witnesses: Vec<Witnessed>,
-    quiet: Vec<FileKey>,
 }
 
 impl Staged {
@@ -581,14 +580,6 @@ impl Staged {
     #[must_use]
     pub fn witnesses(&self) -> &[Witnessed] {
         &self.witnesses
-    }
-
-    /// Those of [`Self::files`] that change no page of the state the files before them left:
-    /// the engine's own writes, such as the frame that moves the WAL past a restart, which
-    /// fail-stop does not count as lag (`crate::failstop`).
-    #[must_use]
-    pub fn quiet(&self) -> &[FileKey] {
-        &self.quiet
     }
 }
 
@@ -711,13 +702,9 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
                 file,
                 witness,
                 end: StepEnd::Through(through),
-                changes,
                 txs,
                 ..
             } => {
-                if !changes {
-                    self.staged.quiet.push(file.key);
-                }
                 self.staged.files.push(file);
                 self.staged.witnesses.push(witness);
                 (through, txs)
@@ -807,19 +794,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
         if truncated && self.position().continuity() == Continuity::Broken {
             return Ok(CheckpointOutcome::Truncated);
         }
-        let txs = self.step(Step::NewGeneration(self.position())).await?;
-        // Our bump restarted the WAL, so a new generation of one transaction is that frame alone,
-        // the engine's own write: quiet for fail-stop even when the page checksum table does not
-        // hold the page it rewrites (a boot leaves the table cold). A commit after it makes two
-        // transactions. Only another connection's checkpoint copying our frame and a commit
-        // restarting the WAL again, both before the step's read, could put a lone commit here
-        // (docs/decisions/D462.md).
-        if txs == 1
-            && let Some(file) = self.staged.files.last()
-            && !self.staged.quiet.contains(&file.key)
-        {
-            self.staged.quiet.push(file.key);
-        }
+        self.step(Step::NewGeneration(self.position())).await?;
         Ok(if truncated {
             CheckpointOutcome::Truncated
         } else {
@@ -1031,7 +1006,6 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
             reached: Reached::Through(proof),
             files: Vec::new(),
             witnesses: Vec::new(),
-            quiet: Vec::new(),
         },
         run: None,
         bumped,

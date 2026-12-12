@@ -15,9 +15,9 @@
 //! child, as Go's "shutdown interrupted" does.
 //!
 //! **Fail-stop** (`crate::failstop`): the child starts only once every database's gate is
-//! open; until then the daemon waits, still taking signals. Under `stop-app`, a gate held
-//! while the child runs stops it with SIGTERM, the shutdown grace and SIGKILL, and the run
-//! drains and ends with the CLI's own exit code.
+//! open; until then the daemon waits, still taking signals. A gate that holds the start ends the
+//! run with the CLI's own exit code. Once the child runs, nothing the replicator reports
+//! stops it (`docs/decisions/D603.md`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,8 +101,7 @@ fn spawn(daemon: &Daemon, control: &Control, command: &ExecCommand) -> ChildProc
     }
 }
 
-/// How often the gates are read while the `-exec` child waits to start or runs under
-/// `stop-app` (`crate::failstop`).
+/// How often the gates are read while the `-exec` child waits to start (`crate::failstop`).
 const GATE_POLL: Duration = Duration::from_secs(1);
 
 /// Runs until a signal or the child's exit, then drains every database.
@@ -126,15 +125,7 @@ pub(crate) fn supervise(
     let first = match (&child_process, early) {
         (_, Some(wake)) => Some(wake),
         (ChildProcess::DidNotStart, None) => Some(Wake::ChildExited),
-        (ChildProcess::Running(child), None) => match watch(daemon, wake) {
-            Watched::Wake(wake) => wake,
-            Watched::Held(path, trip) => {
-                stop_held(daemon, control, child, wake, &path, trip);
-                held = Some(trip);
-                None
-            }
-        },
-        (ChildProcess::None, None) => wake.recv().ok(),
+        (ChildProcess::Running(_) | ChildProcess::None, None) => wake.recv().ok(),
     };
     let begun = daemon.now();
     match first {
@@ -210,50 +201,6 @@ fn hold_start(daemon: &Daemon, wake: &Receiver<Wake>) -> (Option<Wake>, Option<T
             Err(RecvTimeoutError::Disconnected) => return (None, None),
         }
     }
-}
-
-/// What ended the watch over a running child.
-enum Watched {
-    /// A signal, the child's exit, or (`None`) nothing left to wake the daemon.
-    Wake(Option<Wake>),
-    /// Under `stop-app`, this database's gate is held.
-    Held(PathBuf, Trip),
-}
-
-/// Waits for a signal or the child's exit; under `stop-app`, also for a held gate.
-fn watch(daemon: &Daemon, wake: &Receiver<Wake>) -> Watched {
-    loop {
-        match wake.recv_timeout(GATE_POLL) {
-            Ok(wake) => return Watched::Wake(Some(wake)),
-            Err(RecvTimeoutError::Disconnected) => return Watched::Wake(None),
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-        if daemon.stop_app()
-            && let Some((path, trip)) = first_held(daemon)
-        {
-            return Watched::Held(path, trip);
-        }
-    }
-}
-
-/// Stops the running child for a held gate: SIGTERM, the shutdown grace, SIGKILL. The drain
-/// that follows is the run's own (decision D19).
-fn stop_held(
-    daemon: &Daemon,
-    control: &Control,
-    child: &Child,
-    wake: &Receiver<Wake>,
-    path: &std::path::Path,
-    trip: Trip,
-) {
-    let fields = [
-        ("db", path.display().to_string().into()),
-        ("why", failstop::trip_name(trip).into()),
-    ];
-    daemon.log().error(failstop::APP_STOPPED, &fields);
-    control.begin();
-    child.forward(signal_hook::consts::SIGTERM);
-    wait_for_child(daemon, child, wake, daemon.now());
 }
 
 /// Waits for the child to exit within the deadline begun at `begun`, then kills it.
