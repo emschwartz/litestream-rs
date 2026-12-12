@@ -3003,6 +3003,7 @@ mod sliced_compaction;
 mod sliced_snapshot;
 mod staging_space;
 mod stamp;
+mod sync_forced;
 mod tasks;
 mod vouch;
 mod wal_barrier;
