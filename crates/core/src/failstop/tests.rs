@@ -461,10 +461,10 @@ proptest! {
     }
 }
 
-/// A quiet bridge (two ids) is passed in one step: landing on its first id would count it as
+/// A quiet file of two ids is passed in one step: landing on its first id would count it as
 /// a commit and start the clock over a replica that holds every commit.
 #[test]
-fn the_walk_past_quiet_files_steps_over_a_whole_bridge() {
+fn the_walk_past_quiet_files_steps_over_a_file_of_two_ids() {
     let mut quiet = QuietFiles::new();
     quiet.insert(TxidRange::new(txid(4), txid(5)).unwrap());
     assert_eq!(quiet.newest_not_quiet(txid(5), txid(4)), None);

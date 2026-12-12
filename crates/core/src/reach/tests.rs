@@ -5,48 +5,44 @@
 //! The world is the replica's level-0 keys with whose content each holds, the puts whose answer
 //! was lost and that may still land, the staging directory, the takeover record, and the WAL's
 //! word (the newest content this database staged under each key). The engine's steps follow the
-//! actor's: a sync step stages the next file (a bridge where the ledger says the id is in doubt),
-//! the uploader puts the file after the confirmed one or lists first, a listing's newest file is
-//! judged by its bytes against staging, a staged file lost twice is dropped with what follows it,
-//! and a boot lists, drops what diverged and recovers. Any listed tail may read torn, whoever put
-//! it and whatever staging holds under its key, so two faults may meet on one key: a staged copy
-//! lost or other while the replica's object under it reads torn (`docs/decisions/D495.md`).
-//! Three laws are judged at every step:
-//! - an own put is never judged another writer's (a stop for another writer names a file only
-//!   another writer put);
+//! actor's: a sync step stages the next file, the uploader puts the file after the confirmed one
+//! or lists first, a listing's newest file is judged by its bytes against staging, a staged file
+//! lost twice is dropped with what follows it, and a boot lists, drops what diverged and
+//! recovers. Any listed tail may read torn, whoever put it and whatever staging holds under its
+//! key, so two faults may meet on one key: a staged copy lost or other while the replica's object
+//! under it reads torn (`docs/decisions/D495.md`). Two laws are judged at every step:
+//! - an own put this process reaches (what it staged, sent a put for, or holds a takeover record
+//!   through) is never judged another writer's. An earlier process's lost put past all of that
+//!   cannot be told from another writer's file: a stop over it is the fail-safe false alarm
+//!   `docs/decisions/D495.md` accepts;
 //! - another writer's file is never taken as this engine's past what the simulator's judge takes
 //!   as this process's own (`Runner::go_owed`): what it staged, sent a put for, or holds a takeover
-//!   record through (a bridge's ids, `docs/decisions/D425.md`). It is never confirmed as this
-//!   engine's, and a listing at any tick must stop for it (maintenance's, judged after every step
-//!   as the simulator judges every tick). An id in doubt that none of these reaches is another
-//!   writer's: an earlier process's lost put there cannot be told from another writer's file, so a
-//!   maintenance stop over one is not judged (the simulator excuses that degraded state too);
-//! - no single-id key is sent while a put of it with other content may still land, and every
-//!   level-0 key of more than one id is exactly `(T+1)-(T+2)` over the tip `T` it follows (the
-//!   bridge, `docs/decisions/D425.md`). A bridge may be sent again with other content while an
-//!   earlier create-only put of it may still land: the fixed key is what keeps a lost put from
-//!   outranking a later process's files, and the two ids it takes are not promised restore points
-//!   while that put may land (`docs/decisions/D431.md`). No key, a bridge included, is sent
-//!   while a replace of it with other content may still land: a replace lands over whatever the
-//!   key then holds, so it would take the place of the file the engine sent and built on
-//!   (`docs/decisions/D535.md`).
+//!   record through. It is never confirmed as this engine's, and a listing at any tick must stop
+//!   for it (maintenance's, judged after every step as the simulator judges every tick).
+//!
+//! A key may be sent with other content while a create-only put of it may still land: a level-0
+//! id is given new content again after a drop or a restart, as Go does, and that late put can
+//! hold the key once retention deleted the newer file (`docs/decisions/D600.md`). The model
+//! asserts some history reaches it. No key is sent while a replace of it with other content may
+//! still land: a replace lands over whatever the key then holds, so it would take the place of
+//! the file the engine sent and built on (`docs/decisions/D535.md`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use lsr_ltx::{Txid, TxidRange};
 
-use super::{Remember, ReplicaReach, Takeovers, boot_doubt, boot_drop_through};
+use super::{Remember, ReplicaReach, Takeovers};
 use crate::layout::{FileKey, Level};
 use crate::takeover::TakeoverRecord;
 use crate::upload::{MayHaveLanded, UploadState};
 
-/// Ids run 1 to this: room for a file, a lost put, a bridge and its cap.
+/// Ids run 1 to this.
 const MAX_ID: u64 = 5;
 
 /// Events per history.
 const DEPTH: usize = 10;
 
-/// Events per history after a bridge's replace put is lost, seven events in.
+/// Events per history after a replace put is lost, seven events in.
 const REPLACED_DEPTH: usize = 8;
 
 fn txid(n: u64) -> Option<Txid> {
@@ -82,7 +78,7 @@ enum Put {
     /// Create-only: it lands only on a key that holds nothing.
     Create,
     /// The staged copy put over a refused key's torn object (`WriteMode::Replace`): it lands
-    /// over whatever the key then holds, a bridge staged and sent again since included.
+    /// over whatever the key then holds, a file staged and sent again since included.
     Replace,
 }
 
@@ -149,11 +145,8 @@ enum Event {
 enum Law {
     OwnPutForeign(Key),
     OtherFileMine(Key),
-    /// A single-id key sent while a put of it with other content may still land, or any key
-    /// while a replace of it with other content may still land.
+    /// A key sent while a replace of it with other content may still land.
     TwoContents(Key),
-    /// A level-0 key of more than one id that is not the two ids after the tip it follows.
-    BridgeShape(Key),
     /// A running listing showed another writer's file past what the engine staged, confirmed,
     /// sent or holds a takeover record through, and the engine went on (the simulator's
     /// `Violation::OtherWriterMissed`, `Runner::go_owed`).
@@ -178,7 +171,10 @@ struct Engine {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct World {
     replica: BTreeMap<Key, Content>,
-    late: Vec<(Key, Content, Put)>,
+    /// Puts whose answer was lost, with whether the process that sent them has ended since.
+    late: Vec<(Key, Content, Put, bool)>,
+    /// Puts a process lost that landed after it ended.
+    orphans: BTreeSet<(Key, Content)>,
     staged: Vec<(Key, Content)>,
     wal: BTreeMap<Key, Content>,
     record: Option<u64>,
@@ -204,6 +200,7 @@ impl World {
         let mut world = Self {
             replica: BTreeMap::new(),
             late: Vec::new(),
+            orphans: BTreeSet::new(),
             staged: Vec::new(),
             wal: BTreeMap::new(),
             record: None,
@@ -231,7 +228,7 @@ impl World {
         self.replica.keys().map(|key| key.1).max().unwrap_or(0)
     }
 
-    /// The level-0 key a listing shows ending at `id`: the one that starts first.
+    /// The level-0 key a listing shows ending at `id`.
     fn listed_tail(&self, id: u64) -> Option<(Key, Content)> {
         self.replica
             .iter()
@@ -244,12 +241,18 @@ impl World {
         self.engine.as_mut().unwrap()
     }
 
-    /// A stop for another writer over `key`: only another writer's file may cause it.
+    /// A stop for another writer over `key`: only another writer's file may cause it, or a put
+    /// an earlier process lost that landed after it ended, which nothing local tells from
+    /// another writer's file (the fail-safe false alarm `docs/decisions/D495.md` accepts).
     fn foreign(&mut self, key: Key) -> Result<(), Law> {
         self.engine = None;
         self.refused = true;
         match self.replica.get(&key) {
-            Some(content) if content.writer == Writer::Own => Err(Law::OwnPutForeign(key)),
+            Some(content)
+                if content.writer == Writer::Own && !self.orphans.contains(&(key, *content)) =>
+            {
+                Err(Law::OwnPutForeign(key))
+            }
             Some(_) | None => Ok(()),
         }
     }
@@ -280,12 +283,8 @@ impl World {
             return Listing::At(UploadState::At(txid(newest)));
         }
         let (key, content) = self.listed_tail(newest).unwrap();
-        let first = self.staged.iter().find(|(staged, _)| staged.0 >= key.0);
-        let bridged = first
-            .is_some_and(|(staged, _)| key.0 == newest && staged.0 == newest && staged.1 > newest);
-        let copy = first.filter(|(staged, _)| *staged == key);
+        let copy = self.staged.iter().find(|(staged, _)| *staged == key);
         let replace = match copy {
-            _ if bridged => true,
             None if torn => return Listing::Corrupt,
             None => false,
             Some(_) if torn => {
@@ -298,7 +297,7 @@ impl World {
             Some(_) => return Listing::Diverged(newest),
         };
         let known = if replace {
-            key.0.saturating_sub(1).max(confirmed)
+            newest.saturating_sub(1).max(confirmed)
         } else {
             newest
         };
@@ -321,9 +320,13 @@ impl World {
         vouched: u64,
         torn: bool,
     ) -> Result<(), Law> {
+        let newest = txid(self.replica_newest());
         match self.list(state, bound, vouched, torn) {
             Listing::Foreign(key) => self.foreign(key),
-            Listing::At(listed) => self.confirm(listed),
+            Listing::At(listed) => {
+                self.engine().reach.listed(listed, newest);
+                self.confirm(listed)
+            }
             Listing::Diverged(tail) => self.diverged(tail),
             Listing::Corrupt => Ok(()),
         }
@@ -420,8 +423,6 @@ impl World {
             Event::Send(answer) => self.send(answer),
             Event::List { torn } => self.list_first(torn),
             Event::Drop => {
-                // A bridge whose put is in doubt, lost from staging, is followed by a bridge of
-                // the same two ids: the second law's accepted case, judged by the bridge's shape.
                 let (key, _) = self.planned()?;
                 self.vouch_before_drop(key.0, None);
                 self.lose_staged(key.0, None);
@@ -436,7 +437,10 @@ impl World {
             }
             Event::Land(at) => {
                 (at < self.late.len()).then_some(())?;
-                let (key, content, put) = self.late.remove(at);
+                let (key, content, put, orphaned) = self.late.remove(at);
+                if orphaned {
+                    self.orphans.insert((key, content));
+                }
                 match put {
                     Put::Create => {
                         self.replica.entry(key).or_insert(content);
@@ -448,9 +452,10 @@ impl World {
                 Some(Ok(()))
             }
             Event::Crash { wipe, torn, lose } => {
-                // The next boot's sweep aborts a bridge still in flight, a replace of one too: it
-                // goes in parts whatever its size. Nothing revokes a single put already sent.
-                self.late.retain(|(key, _, _)| key.0 == key.1);
+                // Nothing revokes a put already sent; its process has ended.
+                for late in &mut self.late {
+                    late.3 = true;
+                }
                 if wipe {
                     self.staged.clear();
                     self.record = None;
@@ -484,10 +489,9 @@ impl World {
 
     /// What the simulator's judge takes as this process's own (`Runner::go_owed`): what it
     /// staged (no writer identity tells another writer's file from its own there), what a
-    /// takeover record this process held or wrote reaches (a bridge's ids,
-    /// `docs/decisions/D425.md`; a drop's, `docs/decisions/D351.md`), and what this process sent
-    /// a put for. An id in doubt that none of these reaches is another writer's: an earlier
-    /// process's lost put is not enough.
+    /// takeover record this process held or wrote reaches (a drop's, `docs/decisions/D351.md`),
+    /// and what this process sent a put for. An id that none of these reaches is another
+    /// writer's: an earlier process's lost put is not enough.
     fn judged_ours(&self) -> u64 {
         self.engine
             .as_ref()
@@ -495,7 +499,7 @@ impl World {
             .max(self.newest_staged())
     }
 
-    /// A sync step: the next file, a bridge over an id in doubt.
+    /// A sync step: the next file.
     fn stage(&mut self) -> Option<Result<(), Law>> {
         let engine = self.engine.as_ref()?;
         let after = if engine.snapshot {
@@ -503,22 +507,8 @@ impl World {
         } else {
             engine.pos
         };
-        let key = match engine.reach.bridge_through(txid(after)) {
-            Some(through) => (after.saturating_add(1), through.get()),
-            None => (after.saturating_add(1), after.saturating_add(1)),
-        };
+        let key = (after.saturating_add(1), after.saturating_add(1));
         (key.1 <= MAX_ID).then_some(())?;
-        if key.1 > key.0 {
-            if key != (after.saturating_add(1), after.saturating_add(2)) {
-                return Some(Err(Law::BridgeShape(key)));
-            }
-            // `Actor::vouch_bridge`.
-            let through = txid(key.1)?;
-            self.engine().reach.burn(through);
-            if !self.engine().takeovers.covers(through) {
-                self.write_record(key.1);
-            }
-        }
         let content = self.fresh(Writer::Own);
         self.staged.push((key, content));
         self.wal.insert(key, content);
@@ -539,8 +529,8 @@ impl World {
             let engine = self.engine();
             engine.sent = engine.sent.max(key.1);
         }
-        if self.late.iter().any(|(late, was, put)| {
-            *late == key && *was != content && (key.0 == key.1 || *put == Put::Replace)
+        if self.late.iter().any(|(late, was, put, orphaned)| {
+            *late == key && *was != content && *put == Put::Replace && !orphaned
         }) {
             return Some(Err(Law::TwoContents(key)));
         }
@@ -565,7 +555,7 @@ impl World {
                         Ok(())
                     }
                     TakenRead::ReadBack(Replaced::Lost) => {
-                        self.late.push((key, content, Put::Replace));
+                        self.late.push((key, content, Put::Replace, false));
                         self.late.sort();
                         self.late.dedup();
                         self.engine().reach.answered(list_first);
@@ -575,7 +565,7 @@ impl World {
                 }
             }
             Answer::Lost => {
-                self.late.push((key, content, Put::Create));
+                self.late.push((key, content, Put::Create, false));
                 self.late.sort();
                 self.late.dedup();
                 self.engine().reach.answered(list_first);
@@ -611,7 +601,12 @@ impl World {
         let engine = self.engine();
         let bound = num(engine.reach.own_through(txid(engine.pos)));
         let vouched = num(engine.reach.vouched());
-        match self.list(list_first, bound, vouched, torn) {
+        let newest = txid(self.replica_newest());
+        let listing = self.list(list_first, bound, vouched, torn);
+        if let Listing::At(listed) = listing {
+            self.engine().reach.listed(listed, newest);
+        }
+        match listing {
             Listing::At(listed) if num(listed.confirmed()) < key.1 => {
                 self.engine().reach.answered(list_first);
                 Ok(())
@@ -702,7 +697,7 @@ impl World {
             }
             if local > 0 && !covers(local) {
                 let at = |id| txid(id).unwrap();
-                let through = boot_drop_through(txid(tip), at(tip), at(local), at(from));
+                let through = at(tip).min(at(local));
                 if !covers(through.get()) {
                     self.record = Some(through.get());
                     return None;
@@ -716,7 +711,7 @@ impl World {
         if lose && let Some(&((from, _), _)) = self.staged.last() {
             if local > 0 && !covers(local) && replica > 0 {
                 let at = |id| txid(id).unwrap();
-                let through = boot_drop_through(txid(tip), at(replica), at(local), at(from));
+                let through = at(replica).min(at(local));
                 if !covers(through.get()) {
                     self.record = Some(through.get());
                     return None;
@@ -747,13 +742,8 @@ impl World {
                 diverged.is_some() || behind || (tip == 0 && staged == 0),
             )
         };
-        let doubt = boot_doubt(txid(tip), txid(replica), txid(local), held);
         self.engine = Some(Engine {
-            reach: ReplicaReach::booted(
-                upload,
-                doubt,
-                txid(local).max(held.map(TakeoverRecord::txid)),
-            ),
+            reach: ReplicaReach::booted(upload, txid(self.replica_newest())),
             takeovers,
             pos,
             snapshot,
@@ -763,8 +753,8 @@ impl World {
         Some(if tip > 0 { self.mine(tip) } else { Ok(()) })
     }
 
-    /// The key `event` sends again with other content while an earlier put of it may still
-    /// land: the accepted case of the second law, a bridge.
+    /// The key `event` sends again with other content while an earlier create-only put of it may
+    /// still land: the accepted limit of `docs/decisions/D600.md`.
     fn resent_in_doubt(&self, event: Event) -> Option<Key> {
         let Event::Send(Answer::Ok | Answer::Lost | Answer::LostLanded | Answer::Taken(_)) = event
         else {
@@ -774,7 +764,7 @@ impl World {
         let content = content?;
         self.late
             .iter()
-            .any(|(late, was, _)| *late == key && *was != content)
+            .any(|(late, was, _, _)| *late == key && *was != content)
             .then_some(key)
     }
 
@@ -784,7 +774,7 @@ impl World {
         let Event::Land(at) = event else {
             return None;
         };
-        let (key, content, put) = *self.late.get(at)?;
+        let (key, content, put, _) = *self.late.get(at)?;
         let held = self.replica.get(&key)?;
         (put == Put::Replace && *held != content && self.wal.get(&key) != Some(&content))
             .then_some(key)
@@ -840,13 +830,13 @@ impl World {
 /// What an exploration of every short history from one world reached.
 struct Explored {
     histories: u64,
-    /// The keys a bridge was sent again at with other content while a lost put of it may land.
+    /// The keys sent again with other content while a lost create-only put of it may land.
     resent: BTreeSet<Key>,
     /// The keys a lost replace landed at over a key staged again with other content since.
     replaced: BTreeSet<Key>,
 }
 
-/// Takes every history of up to `depth` events from `start`, judging the three laws after each
+/// Takes every history of up to `depth` events from `start`, judging the laws after each
 /// step, and panics with the first history that breaks one.
 fn explore(start: World, depth: usize) -> Explored {
     let mut seen = HashSet::new();
@@ -886,17 +876,18 @@ fn explore(start: World, depth: usize) -> Explored {
 }
 
 #[test]
-fn every_short_history_keeps_the_three_laws() {
+fn every_short_history_keeps_the_laws() {
     let explored = explore(World::new(), DEPTH);
     assert!(
         explored.histories > 10_000,
         "only {} histories",
         explored.histories
     );
-    // The two edge histories the model judges rather than ends: a bridge sent again over the
-    // empty replica (`1-2`) and over a non-empty one, each while a lost put of it may land.
+    // The accepted limit is reached, and judged rather than ended: a key sent again with other
+    // content over the empty replica (`1-1`) and over a non-empty one, each while a lost put of
+    // it may land.
     let resent = explored.resent;
-    assert!(resent.contains(&(1, 2)), "{resent:?}");
+    assert!(resent.contains(&(1, 1)), "{resent:?}");
     assert!(resent.iter().any(|key| key.0 > 1), "{resent:?}");
 }
 
@@ -912,11 +903,12 @@ fn replay(events: &[Event]) -> Result<(), Law> {
     Ok(())
 }
 
-/// The history that found a running drop forgetting the id in doubt: two files staged, the
-/// first put answered, the second put's answer lost, a restart, the second staged file lost
-/// twice, a restart, the next file staged and put while the lost put of 2 may still land.
+/// Two files staged, the first put answered, the second put's answer lost, a restart, the
+/// second staged file lost twice, a restart, and the next file staged and put while the lost put
+/// of 2 may still land: the same key with other content, the accepted limit
+/// (`docs/decisions/D600.md`), and no law broken.
 #[test]
-fn a_put_in_doubt_survives_a_drop_and_two_restarts() {
+fn a_put_in_doubt_after_a_drop_and_two_restarts_breaks_no_law() {
     let history = [
         Event::Stage,
         Event::Stage,
@@ -939,27 +931,12 @@ fn a_put_in_doubt_survives_a_drop_and_two_restarts() {
     assert_eq!(replay(&history), Ok(()));
 }
 
-/// A boot leaves id 2 in doubt: staging held 2 and the replica ends at 1, so a put of 2 may
-/// still land. A drop of the staged file at 2 then takes the last local sign of that doubt.
-/// Its record reaches the two ids the bridge takes, so the boot after a restart still finds 2
-/// in doubt and bridges over it, and the put of 2 never meets new content under its key.
+/// A boot whose listing reads the replica's newest file torn takes it for its own put, since it
+/// would write its staged copy over it: a drop of that copy keeps a record through it, and the
+/// file staged in its place never makes the torn object another writer's
+/// (`ReplicaReach::torn_tail`).
 #[test]
-fn a_drop_of_the_file_in_doubt_keeps_the_doubt_across_a_restart() {
-    let doubt = boot_doubt(txid(1), txid(1), txid(2), None);
-    assert_eq!(doubt, txid(2));
-    let reach = ReplicaReach::booted(UploadState::At(txid(1)), doubt, txid(2));
-    let through = reach.drop_through(txid(2), txid(2).unwrap(), None);
-    assert_eq!(through, txid(3));
-    let record = through.map(TakeoverRecord::through);
-    assert_eq!(boot_doubt(txid(1), txid(1), txid(1), record), txid(2));
-}
-
-/// The history that found the doubt forgotten past a torn tail: the bridge `1-2` and the next
-/// file staged, the bridge put answered, the next put's answer lost, and a restart whose
-/// listing reads the bridge torn (nothing confirmed) and drops the staged file at 3. Staging
-/// held 3 past the listed tail, so 3 stays in doubt and the next file bridges over it.
-#[test]
-fn a_staged_file_past_a_tail_read_torn_stays_in_doubt() {
+fn a_drop_past_a_tail_read_torn_keeps_the_tail_its_own() {
     let torn_drop = Event::Crash {
         wipe: false,
         torn: true,
@@ -978,7 +955,6 @@ fn a_staged_file_past_a_tail_read_torn_stays_in_doubt() {
         Event::Send(Answer::Ok),
     ];
     assert_eq!(replay(&[start.as_slice(), &sent].concat()), Ok(()));
-    // The drop's record keeps the doubt through a restart whose listing reads honestly.
     let restart = Event::Crash {
         wipe: false,
         torn: false,
@@ -986,7 +962,6 @@ fn a_staged_file_past_a_tail_read_torn_stays_in_doubt() {
     };
     let after = [restart, Event::Stage, Event::Send(Answer::Ok)];
     assert_eq!(replay(&[start.as_slice(), &after].concat()), Ok(()));
-    // The lost put lands while the torn tail is sent again: the id in doubt is the engine's own.
     let landed = [
         Event::Send(Answer::Lost),
         Event::Land(1),
@@ -995,14 +970,13 @@ fn a_staged_file_past_a_tail_read_torn_stays_in_doubt() {
     assert_eq!(replay(&[start.as_slice(), &landed].concat()), Ok(()));
 }
 
-/// Another writer's file at an id in doubt that nothing of this process reaches (no staged file,
-/// no takeover record, no put of its own) must stop the engine at its next listing, as the
-/// simulator judges (`Runner::go_owed`): over an empty replica before the first bridge, and
-/// after the operator ran `lsr trust-local` over another writer's file and the boot came up
-/// behind the replica (nightly-mix seeds 0x4ce526380841e3be and 0x4ce526380841e397 failed the
-/// first version of docs/decisions/D438.md, which took every id in doubt as the engine's own).
+/// Another writer's file at an id nothing of this process reaches (no staged file, no takeover
+/// record, no put of its own) must stop the engine at its next listing, as the simulator judges
+/// (`Runner::go_owed`): over an empty replica before the first file, and after the operator ran
+/// `lsr trust-local` over another writer's file and the boot came up behind the replica
+/// (nightly-mix seeds 0x4ce526380841e3be and 0x4ce526380841e397).
 #[test]
-fn another_writers_file_at_an_id_in_doubt_nothing_holds_is_seen() {
+fn another_writers_file_at_an_id_nothing_holds_is_seen() {
     assert_eq!(replay(&[Event::OtherPut]), Ok(()));
     let restart = Event::Crash {
         wipe: false,
@@ -1020,14 +994,14 @@ fn another_writers_file_at_an_id_in_doubt_nothing_holds_is_seen() {
     assert_eq!(replay(&trusted), Ok(()));
 }
 
-/// The bridge `1-2` landed and confirmed, then read torn by a boot (nothing confirmed), its staged
-/// copy lost twice: the snapshot after the drop is the bridge `1-2` again, with other content.
-/// After another boot that reads the replica's `1-2` torn, the put of the new bridge is refused
-/// as taken, and the relist finds the replica's `1-2` whole and other than staging: the engine's
-/// own earlier bridge, at ids the takeover record it holds covers, never another writer's
+/// The first file `1-1` landed and confirmed, then read torn by a boot (nothing confirmed), its
+/// staged copy lost twice: the snapshot after the drop is `1-1` again, with other content. After
+/// another boot that reads the replica's `1-1` torn, the put of the new file is refused as taken,
+/// and the relist finds the replica's `1-1` whole and other than staging: the engine's own
+/// earlier file, at an id the takeover record it holds covers, never another writer's
 /// (docs/decisions/D495.md).
 #[test]
-fn a_bridge_sent_again_over_its_own_landed_bridge_is_its_own() {
+fn a_file_sent_again_over_its_own_landed_file_is_its_own() {
     let torn = Event::Crash {
         wipe: false,
         torn: true,
@@ -1045,41 +1019,15 @@ fn a_bridge_sent_again_over_its_own_landed_bridge_is_its_own() {
     assert_eq!(replay(&history), Ok(()));
 }
 
-/// The bridge `1-2` landed and confirmed, the put of `3-3` lost, and a boot that reads `1-2` torn
-/// drops the staged `3-3` (its record reaches 4) and then loses the staged `1-2`. The bridge
-/// `1-2` is staged again, the lost `3-3` lands, and the new bridge's put is refused as taken.
-/// The relist must judge the replica against the ledger's own reach, as the uploader's listing
-/// does: `3-3` is the engine's own lost put, at an id in doubt its record reaches
-/// (docs/decisions/D495.md).
+/// Every short history after a replace put is lost (docs/decisions/D535.md). The first file
+/// `1-1` landed and confirmed, a boot read it torn and the staged copy was lost twice, the file
+/// was staged again with other content, a second boot read the replica's `1-1` torn, and the put
+/// of the new file was refused as taken: the read-back read the replica's object torn and put the
+/// staged copy over it, its answer lost. The replace may land at any later step, over the file
+/// staged a third time too, which the history from a fresh world reaches only past [`DEPTH`]. No
+/// history may send that third file while the replace may land.
 #[test]
-fn a_relist_after_a_refused_bridge_takes_its_own_lost_put_as_its_own() {
-    let history = [
-        Event::Stage,
-        Event::Stage,
-        Event::Send(Answer::Ok),
-        Event::Send(Answer::Lost),
-        Event::Crash {
-            wipe: false,
-            torn: true,
-            lose: true,
-        },
-        Event::Drop,
-        Event::Stage,
-        Event::Land(0),
-        Event::Send(Answer::Ok),
-    ];
-    assert_eq!(replay(&history), Ok(()));
-}
-
-/// Every short history after a bridge's replace put is lost (docs/decisions/D535.md). The bridge
-/// `1-2` landed and confirmed, a boot read it torn and the staged copy was lost twice, the
-/// bridge was staged again with other content, a second boot read the replica's `1-2` torn, and
-/// the put of the new bridge was refused as taken: the read-back read the replica's object torn
-/// and put the staged copy over it, its answer lost. The replace may land at any later step,
-/// over the bridge staged a third time too, which the history from a fresh world reaches only
-/// past [`DEPTH`]. No history may send that third bridge while the replace may land.
-#[test]
-fn every_short_history_after_a_lost_replace_of_a_bridge_keeps_the_three_laws() {
+fn every_short_history_after_a_lost_replace_keeps_the_laws() {
     let torn = Event::Crash {
         wipe: false,
         torn: true,
@@ -1106,16 +1054,8 @@ fn every_short_history_after_a_lost_replace_of_a_bridge_keeps_the_three_laws() {
         explored.histories
     );
     assert!(
-        explored.replaced.contains(&(1, 2)),
+        explored.replaced.contains(&(1, 1)),
         "{:?}",
         explored.replaced
     );
-}
-
-/// A drop above the id in doubt leaves its staged file, which still shows the doubt at the next
-/// boot: the record reaches no further than the engine's own reach.
-#[test]
-fn a_drop_above_the_file_in_doubt_burns_nothing() {
-    let reach = ReplicaReach::booted(UploadState::At(txid(1)), txid(2), txid(3));
-    assert_eq!(reach.drop_through(txid(3), txid(3).unwrap(), None), txid(1));
 }

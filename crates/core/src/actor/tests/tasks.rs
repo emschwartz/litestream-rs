@@ -82,13 +82,9 @@ fn a_failed_prune_waits_out_its_backoff() {
     rig.commit(3);
     rig.settle(&mut actor, T0 + 2);
     let first = rig.staging.deleted();
-    assert_eq!(
-        first.len(),
-        2,
-        "one failed prune of the bridge and its cap: {first:?}"
-    );
+    assert_eq!(first.len(), 1, "one failed prune of file 1: {first:?}");
     rig.settle(&mut actor, T0 + 2_000);
-    assert_eq!(staged(&rig), vec![4, 5]);
+    assert_eq!(staged(&rig), vec![2, 3]);
 }
 
 /// A WAL that moved to a new generation with no new transaction stages
@@ -184,7 +180,7 @@ fn a_pending_snapshot_asks_for_the_next_tick_at_once() {
         event(&rig.tick(&mut actor, T0 + 1)),
         Some(Event::Synced { .. })
     ));
-    tear(&rig, 4, truncated);
+    tear(&rig, 2, truncated);
     let again = first_bad_read(&mut rig, &mut actor, T0 + 1);
     let lost = rig.tick(&mut actor, again);
     assert_eq!(
@@ -206,9 +202,9 @@ fn a_prune_continues_past_a_full_page() {
     }
     let later = T0 + 60_000;
     rig.settle(&mut actor, later);
-    assert_eq!(level_one_max(&rig), Some(8));
+    assert_eq!(level_one_max(&rig), Some(6));
     rig.settle(&mut actor, later);
-    assert_eq!(staged(&rig), vec![8]);
+    assert_eq!(staged(&rig), vec![6]);
 }
 
 /// The checkpoint interval comes due on a WAL with a single frame: there is

@@ -16,7 +16,7 @@ const MINUTE: i64 = 60_000;
 /// a tick at once while doing nothing passes this at one instant.
 const BOUND: usize = 200;
 
-/// The replica caught up through its first files (transaction 3); then a restore's database: no
+/// The replica caught up through transaction 1; then a restore's database: no
 /// staging, and a WAL file with no header. With `snapshot_due`, the replica
 /// holds no level-9 snapshot, so one is due at once.
 fn restored_with_no_wal(snapshot_due: bool) -> (Rig, Actor) {
@@ -33,7 +33,7 @@ fn restored_with_no_wal(snapshot_due: bool) -> (Rig, Actor) {
         block_on(rig.remote.inner.delete(&keys)).unwrap();
     }
     let mut actor = Actor::new(go_like());
-    actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(3).unwrap()));
+    actor.remember_takeover(crate::TakeoverRecord::through(Txid::MIN));
     (rig, actor)
 }
 
@@ -89,12 +89,11 @@ fn a_restored_database_with_no_wal_header_ticks_by_the_poll_not_the_cpu() {
         no_stop(&seen);
         assert_eq!(retries(&seen), 0, "{snapshot_due}: {seen:?}");
         // The pending snapshot ran on the header the bump wrote, and reached the replica after
-        // the restored newest staged file. The writer before the restore may have left a put of
-        // 4 in flight, so the snapshot takes 4 and 5 (`docs/decisions/D425.md`).
+        // the restored newest staged file.
         assert_eq!(bumps(&rig), 1, "{snapshot_due}: {:?}", rig.ck.calls());
         assert_eq!(actor.pending_snapshot(), None, "{snapshot_due}");
-        assert_eq!(snapshots(&rig), vec![2, 5], "{snapshot_due}");
-        assert_eq!(actor.replicated(), Some(Txid::new(6).unwrap()), "the cap");
+        assert_eq!(snapshots(&rig), vec![1, 2], "{snapshot_due}");
+        assert_eq!(actor.replicated(), Some(Txid::new(2).unwrap()));
     }
 }
 
@@ -130,7 +129,7 @@ fn a_header_write_that_failed_once_snapshots_on_the_retry() {
     let seen = run_like_the_thread(&mut rig, &mut actor, T0 + 10, MINUTE);
     assert_eq!(retries(&seen), 1, "{seen:?}");
     assert_eq!(actor.pending_snapshot(), None);
-    assert_eq!(snapshots(&rig), vec![2, 5]);
+    assert_eq!(snapshots(&rig), vec![1, 2]);
 }
 
 #[test]
@@ -141,7 +140,7 @@ fn a_drain_of_a_restored_database_with_no_wal_header_finishes() {
     assert_eq!(
         seen.last(),
         Some(&Tick::Drained {
-            txid: Some(Txid::new(6).unwrap())
+            txid: Some(Txid::new(2).unwrap())
         }),
         "{seen:?}"
     );

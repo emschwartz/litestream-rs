@@ -83,11 +83,7 @@ fn the_first_start_reads_each_page_once() {
         panic!("one snapshot expected: {level_9:?}");
     };
     assert_eq!(snapshot.key.range().min().get(), 1);
-    assert_eq!(
-        snapshot.key.range().max().get(),
-        3,
-        "the bridge and its cap"
-    );
+    assert_eq!(snapshot.key.range().max().get(), 1);
     assert_eq!(page_count(&rig, snapshot), PAGES);
     assert_eq!(
         rig.db.reads(),
@@ -101,7 +97,7 @@ fn the_first_start_reads_each_page_once() {
         .map(|f| f.size)
         .sum();
     assert_eq!(uploaded, held);
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 2);
+    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 1);
 }
 
 /// A first start reads nothing of the snapshot's key before it writes it, as Go reads nothing:
@@ -111,8 +107,7 @@ fn the_first_start_sends_no_read_ahead_of_the_snapshot() {
     let mut rig = quiet();
     let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
-    // The snapshot's key is read from the listing, not written as an id: a first start's
-    // snapshot sits above the bridge, and a key nothing holds is never read.
+    // The snapshot's key is read from the listing, not written as an id.
     let snapshots = Rig::files(&rig.remote, Level::SNAPSHOT);
     let [snapshot] = snapshots.as_slice() else {
         panic!("one snapshot, found {snapshots:?}");
@@ -313,11 +308,7 @@ fn a_first_start_after_a_restore_does_not_hold_the_levels_or_write_another_snaps
     let mut actor = Actor::new(slow());
     let mut now = T0;
     let first = written(&mut rig, &mut actor, &mut now, i64::MAX, &mut |_| {});
-    assert_eq!(
-        first,
-        vec![0, 0, 9],
-        "the replica the restore starts from: the bridge, its cap and the snapshot"
-    );
+    assert_eq!(first, vec![0, 9], "the replica the restore starts from");
     rig.staging = Counting::default();
     let pages: Vec<_> = (2..=4000).map(|n| (pg(n), noisy(n))).collect();
     rig.wal.append_tx(&pages, nz(4000));
@@ -325,11 +316,7 @@ fn a_first_start_after_a_restore_does_not_hold_the_levels_or_write_another_snaps
     now += 60_000;
     let hour = now + 3_600_000;
     let after = written(&mut rig, &mut actor, &mut now, hour, &mut |_| {});
-    assert_eq!(
-        after,
-        vec![0, 0, 1, 2, 3],
-        "a bridge and its cap, then the levels"
-    );
+    assert_eq!(after, vec![0, 1, 2, 3]);
     for level in [1, 2, 3] {
         let files = Rig::files(&rig.remote, Level::new(level).unwrap());
         let ranges: Vec<_> = files
@@ -338,8 +325,8 @@ fn a_first_start_after_a_restore_does_not_hold_the_levels_or_write_another_snaps
             .collect();
         assert_eq!(
             ranges,
-            vec![(4, 6)],
-            "level {level} starts above the snapshot, at the bridge"
+            vec![(2, 2)],
+            "level {level} starts above the snapshot"
         );
     }
     assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
@@ -362,12 +349,12 @@ fn a_refused_first_snapshot_lets_the_levels_run_and_is_retried() {
             refused = true;
         }
     });
-    assert_eq!(order, vec![0, 0, 1, 2, 3, 9]);
+    assert_eq!(order, vec![0, 1, 2, 3, 9]);
     let snapshots = Rig::files(&rig.remote, Level::SNAPSHOT);
     let [snapshot] = snapshots.as_slice() else {
         panic!("one snapshot expected: {snapshots:?}");
     };
-    assert_eq!(snapshot.key.range().max().get(), 3);
+    assert_eq!(snapshot.key.range().max().get(), 1);
 }
 
 fn page_count(rig: &Rig, info: &FileInfo) -> u32 {
@@ -408,11 +395,11 @@ fn the_snapshot_of_a_first_start_restores_the_database() {
     rig.follow(&mut actor, T0 + 1000, 20);
     let first = Rig::files(&rig.remote, Level::ZERO)
         .into_iter()
-        .find(|f| f.key.range().max().get() == 2)
+        .find(|f| f.key.range().max().get() == 1)
         .unwrap();
     let second = Rig::files(&rig.remote, Level::ZERO)
         .into_iter()
-        .find(|f| f.key.range().max().get() == 4)
+        .find(|f| f.key.range().max().get() == 2)
         .unwrap();
     let store = &rig.remote.inner;
     assert!(restored_pages(store, RestoreTarget::Latest) == expected(2));
@@ -422,7 +409,7 @@ fn the_snapshot_of_a_first_start_restores_the_database() {
     let others: Vec<FileKey> = Level::ALL
         .iter()
         .flat_map(|level| Rig::files(&rig.remote, *level))
-        .filter(|f| !f.key.level().is_snapshot() || f.key.range().max().get() > 3)
+        .filter(|f| !f.key.level().is_snapshot() || f.key.range().max().get() > 1)
         .map(|f| f.key)
         .collect();
     block_on(store.delete(&others)).unwrap();
@@ -478,7 +465,7 @@ mod other_copies {
     /// read of page 1, the schema's root, which here holds no b-tree, so the walk ends there. A
     /// schema with more pages costs one read of each, never of the data pages. Only a start
     /// that runs the check (a fresh working folder over a replica it cannot account for) pays
-    /// it; a start that continues from its own staging reads nothing extra but the cap's page.
+    /// it; a start that continues from its own staging reads nothing extra.
     #[test]
     fn a_start_with_an_empty_working_folder_reads_each_page_twice_and_the_schema_once() {
         let mut rig = redeployed_with_a_new_meta_directory();
@@ -486,34 +473,7 @@ mod other_copies {
         let reads = reads_after(&mut rig, |rig| {
             rig.settle(&mut actor, T0 + 2);
         });
-        // Such a start cannot show that no put of the replica's next id is still in flight,
-        // so its snapshot takes two ids and a one-page cap follows it (`docs/decisions/D425.md`):
-        // one more read, of the page the cap holds.
-        let (pages, schema_reads, cap_reads) = (3, 1, 1);
-        assert_eq!(reads, 2 * pages + schema_reads + cap_reads);
+        let (pages, schema_reads) = (3, 1);
+        assert_eq!(reads, 2 * pages + schema_reads);
     }
-}
-
-/// A restart whose newest staged file is a bridge (a first start's snapshot, `1-2`) owes the
-/// cap that follows it though nothing was committed since: the boot continues from the bridge
-/// and the next sync stages the cap (`3-3`) as the first start would have
-/// (`docs/decisions/D431.md`).
-#[test]
-fn a_restart_over_a_staged_bridge_stages_its_cap() {
-    let mut rig = Rig::new();
-    let mut actor = Actor::new(cfg());
-    rig.remote
-        .inner
-        .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
-    rig.commit(1);
-    for at in 0..2 {
-        rig.tick(&mut actor, T0 + at);
-    }
-    assert_eq!(staged(&rig), vec![2], "the bridge alone");
-    let mut actor = Actor::new(cfg());
-    let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
-    let sync = rig.tick(&mut actor, T0 + 3);
-    assert_eq!(event(&sync), Some(&Event::Synced { files: 1 }));
-    assert_eq!(staged(&rig), vec![2, 3], "the bridge and its cap");
 }

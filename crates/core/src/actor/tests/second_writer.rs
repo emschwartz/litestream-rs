@@ -170,10 +170,9 @@ fn regressed(seen: &[Tick]) -> bool {
 
 /// A replica that lost its newest file while the engine ran: the next maintenance listing ends
 /// below what the engine confirmed, the regression is reported, and replication goes on. The
-/// engine let go of the confirmed file's token, so it drops the staged copy and snapshots; the
-/// id it had sent is never sent again with other pages, so the snapshot takes 2 and 3 and a cap
-/// follows (`docs/decisions/D425.md`). A hole below the newest file is not watched here (restore
-/// reports it, `docs/decisions/D173.md`).
+/// engine let go of the confirmed file's token, so it drops the staged copy and snapshots at the
+/// lost id. A hole below the newest file is not watched here (restore reports it,
+/// `docs/decisions/D173.md`).
 #[test]
 fn a_rollback_while_running_is_seen_by_the_next_maintenance_listing() {
     let mut rig = Rig::new();
@@ -189,8 +188,11 @@ fn a_rollback_while_running_is_seen_by_the_next_maintenance_listing() {
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
         "{seen:?}"
     );
-    assert_eq!(lost, 4);
-    assert_eq!(newest_l0(&rig), Some(6), "{seen:?}");
+    assert_eq!(
+        newest_l0(&rig),
+        Some(lost),
+        "the snapshot takes the lost id: {seen:?}"
+    );
     assert_eq!(restored(&rig), 2);
 }
 
@@ -312,7 +314,7 @@ fn a_divergence_from_a_replaced_staged_file_is_not_another_writer() {
 }
 
 /// A running divergence at an id the held takeover record covers is the engine's own earlier
-/// upload (a bridge staged again after a drop meets its own bridge there), though no drop of
+/// upload (a snapshot staged again after a drop meets its own upload there), though no drop of
 /// this engine vouched for it: no stop for another writer (docs/decisions/D495.md).
 #[test]
 fn a_running_divergence_at_an_id_the_takeover_record_covers_is_not_another_writer() {
@@ -591,62 +593,4 @@ fn failover_with_the_old_host_alive_never_publishes_one_id_twice() {
         stopped(&host_a) || stopped(&host_b),
         "{seen_a:?}\n{seen_b:?}"
     );
-}
-
-/// Two deployments started on one empty bucket, each with its own database and staging. Both
-/// boot over the empty replica and stage the bridge `1-2` and its cap `3-3`
-/// (`docs/decisions/D431.md`). The first bridge to land is taken as its own by the other, since
-/// the ids a bridge burns are the engine's own by decision (`docs/decisions/D425.md`), so the two
-/// meet at id 3 and one of them stops for another writer, under every interleaving tried. The one
-/// that keeps going is the one whose database the replica restores.
-#[test]
-fn two_deployments_on_one_empty_bucket_still_stop() {
-    for (each_a, each_b) in [(1, 1), (2, 1), (1, 2), (3, 1), (1, 3)] {
-        let mut a = Rig::new();
-        let mut b = Rig::new();
-        b.remote = a.remote.clone();
-        b.commit(9);
-        let (mut actor_a, mut actor_b) = (Actor::new(cfg()), Actor::new(cfg()));
-        let (mut done_a, mut done_b) = (None, None);
-        let mut now = T0;
-        for _ in 0..200 {
-            for (rig, actor, done, each) in [
-                (&mut a, &mut actor_a, &mut done_a, each_a),
-                (&mut b, &mut actor_b, &mut done_b, each_b),
-            ] {
-                for _ in 0..each {
-                    if done.is_some() {
-                        break;
-                    }
-                    *done = match rig.tick(actor, now) {
-                        Tick::Stopped(cause) => Some(Some(cause)),
-                        Tick::Ran {
-                            next: Next::OnWalChange,
-                            ..
-                        } => Some(None),
-                        Tick::Ran { .. } | Tick::Drained { .. } | Tick::DeadlineReached(_) => None,
-                    };
-                }
-            }
-            now += 100;
-            if done_a.is_some() && done_b.is_some() {
-                break;
-            }
-        }
-        let schedule = (each_a, each_b);
-        let stop = Some(Some(StopCause::OtherWriter));
-        assert!(
-            done_a == stop || done_b == stop,
-            "{schedule:?}: neither stopped: {done_a:?} {done_b:?}"
-        );
-        // Page 1 as each database's newest commit wrote it.
-        let survivor = match (done_a == stop, done_b == stop) {
-            (true, false) => Some(9),
-            (false, true) => Some(1),
-            (true, true) | (false, false) => None,
-        };
-        if let Some(page) = survivor {
-            assert_eq!(restored(&a), page, "{schedule:?}");
-        }
-    }
 }

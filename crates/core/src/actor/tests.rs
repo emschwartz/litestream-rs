@@ -799,20 +799,6 @@ fn caught_up() -> (Rig, Actor) {
     (rig, actor)
 }
 
-/// Whether the cap a bridge is owed is still to be staged: the one place the tests read it.
-const fn cap_owed(actor: &Actor) -> bool {
-    matches!(actor.engine.course.cap(), Cap::Owed)
-}
-
-/// Marks the cap owed on a course that follows a position, as a bridge staged just now would
-/// leave it.
-fn owe_cap(actor: &mut Actor) {
-    let Course::At { cap, .. } = &mut actor.engine.course else {
-        panic!("no cap is owed on this course");
-    };
-    *cap = Cap::Owed;
-}
-
 /// Whether the job part-way sent the last slice: the one place the tests read the flag.
 fn went_last(actor: &Actor) -> bool {
     actor.engine.job_went_last()
@@ -825,7 +811,7 @@ fn went_last(actor: &Actor) -> bool {
 fn a_restart_reads_a_matching_tail_once_from_each_side() {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
-    let tail = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    let tail = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
     let before = rig.remote.reads_of(&tail);
     let mut restarted = Actor::new(cfg());
     let boot = rig.tick(&mut restarted, T0 + 2);
@@ -847,20 +833,16 @@ fn boot_lists_then_recovers_then_uploads() {
     assert!(rig.remote.calls() > 0, "boot lists the replica");
     assert!(Rig::files(&rig.remote, Level::ZERO).is_empty());
     assert_eq!(actor.phase(), Phase::Running);
-    // The bridge, then its cap (`docs/decisions/D431.md`), then the uploads.
-    for _ in 0..2 {
-        assert_eq!(
-            event(&rig.tick(&mut actor, T0)),
-            Some(&Event::Synced { files: 1 })
-        );
-    }
-    let seen = rig.settle(&mut actor, T0);
-    assert!(
-        seen.iter()
-            .any(|tick| matches!(event(tick), Some(Event::Uploaded(Did::Put(_))))),
-        "{seen:?}"
+    assert_eq!(
+        event(&rig.tick(&mut actor, T0)),
+        Some(&Event::Synced { files: 1 })
     );
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3)]);
+    let upload = rig.tick(&mut actor, T0);
+    assert!(
+        matches!(event(&upload), Some(Event::Uploaded(Did::Put(_)))),
+        "{upload:?}"
+    );
+    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 1);
 }
 
 /// An empty replica names no page size, so boot asks it nothing more: one
@@ -1367,7 +1349,7 @@ fn a_replica_ahead_of_staging_names_the_page_size() {
 /// 2 as confirmed and uploaded the staged 3, built on the staged 2, onto the
 /// other object (seed 0xd79).
 fn a_divergence_at_two_before_its_failing_drop(deleted_first: u32) -> (Rig, Actor, i64) {
-    let two = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    let two = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
     let other_two = |n: u8| {
         let (mut other, mut writer) = caught_up();
         other.commit(n);
@@ -1416,7 +1398,7 @@ fn a_divergence_at_two_whose_drop_fails() -> (Rig, Vec<Tick>) {
 fn a_failed_drop_after_a_divergence_uploads_nothing_built_on_it() {
     let (_rig, ticks) = a_divergence_at_two_whose_drop_fails();
     let put_three = ticks.iter().position(|tick| {
-        matches!(event(tick), Some(Event::Uploaded(Did::Put(info))) if info.key.range().max() == Txid::new(5).unwrap())
+        matches!(event(tick), Some(Event::Uploaded(Did::Put(info))) if info.key.range().max() == Txid::new(3).unwrap())
     });
     let resnapshot = ticks
         .iter()
@@ -1437,7 +1419,7 @@ fn a_failed_drop_after_a_divergence_takes_no_snapshot_at_the_diverged_id() {
         Some(Event::Uploaded(Did::Put(info))) => Some(info.key.range().max()),
         _ => None,
     };
-    let two = Txid::new(4).unwrap();
+    let two = Txid::new(2).unwrap();
     assert!(
         ticks.iter().filter_map(put_max).all(|put| put > two),
         "{ticks:?}"
@@ -1471,7 +1453,7 @@ fn a_restart_after_an_other_writer_stop_stops_again() {
     other.follow(&mut writer, T0 + 10, 20);
     other.commit(10);
     other.follow(&mut writer, T0 + 20, 20);
-    let three = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
+    let three = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
     let theirs = block_on(other.remote.inner.read(&three, 0, ReadLen::CHUNK)).unwrap();
     let (mut rig, mut actor) = caught_up();
     block_on(async {
@@ -1768,7 +1750,7 @@ fn a_deadline_after_the_newest_staged_file_is_gone_counts_the_whole_wal() {
         rig.commit(2);
         rig.settle(&mut actor, T0 + 1);
         let newest = FileKey::staged(actor.staged().unwrap());
-        assert_eq!(newest.range().max().get(), 4);
+        assert_eq!(newest.range().max().get(), 2);
         let committed = rig.wal.committed_end().offset().get();
         block_on(rig.staging.inner.delete(&[newest])).unwrap();
         if unlisted {
@@ -1929,7 +1911,7 @@ fn an_older_staged_file_does_not_hold_the_newest_ones_bytes() {
             rig.settle(&mut actor, T0 + i64::from(n));
         }
         let newest = FileKey::staged(actor.staged().unwrap());
-        assert_eq!(newest.range().max().get(), 5);
+        assert_eq!(newest.range().max().get(), 3);
         let committed = rig.wal.committed_end().offset().get();
         if gone {
             block_on(rig.staging.inner.delete(&[newest])).unwrap();
@@ -2026,7 +2008,7 @@ fn a_drain_retries_a_transient_upload_and_drains() {
     let seen = rig.follow(&mut actor, T0 + 10, 50);
     assert_eq!(
         seen.last(),
-        Some(&Tick::Drained { txid: Txid::new(4) }),
+        Some(&Tick::Drained { txid: Txid::new(2) }),
         "{seen:?}"
     );
     let retries = seen
@@ -2038,7 +2020,7 @@ fn a_drain_retries_a_transient_upload_and_drains() {
         .iter()
         .map(|f| f.key.range().max().get())
         .max();
-    assert_eq!(newest, Some(4));
+    assert_eq!(newest, Some(2));
 }
 
 /// A drain against a store that throttles with a named wait waits it out
@@ -2056,7 +2038,7 @@ fn a_drain_waits_out_a_throttled_upload_and_drains() {
     let seen = rig.follow(&mut actor, T0 + 10, 50);
     assert_eq!(
         seen.last(),
-        Some(&Tick::Drained { txid: Txid::new(4) }),
+        Some(&Tick::Drained { txid: Txid::new(2) }),
         "{seen:?}"
     );
     let waits: Vec<Timestamp> = seen
@@ -2071,7 +2053,7 @@ fn a_drain_waits_out_a_throttled_upload_and_drains() {
         .iter()
         .map(|f| f.key.range().max().get())
         .max();
-    assert_eq!(newest, Some(4));
+    assert_eq!(newest, Some(2));
 }
 
 /// The fault events a run produced: each is one call of `policy`.
@@ -2405,14 +2387,14 @@ fn prune_keeps_exactly_the_uncompacted_and_the_newest_staged_file() {
     for n in 2..=4 {
         commit_and_settle(&mut rig, &mut actor, n, T0 + 1);
     }
-    // Confirmed through 6, newest staged file 6: only the bridge and its cap go.
-    assert_eq!(staged(&rig), vec![4, 5, 6]);
-    // A new level-1 window compacts 4..=6; the newest staged file stays although compacted.
+    // Confirmed through 4, level 1 through 1, newest staged file 4: only 1 goes.
+    assert_eq!(staged(&rig), vec![2, 3, 4]);
+    // A new level-1 window compacts 2..=4; the newest staged file stays although compacted.
     let later = T0 + 60_000;
     rig.settle(&mut actor, later);
-    assert_eq!(level_one_max(&rig), Some(6));
+    assert_eq!(level_one_max(&rig), Some(4));
     rig.settle(&mut actor, later);
-    assert_eq!(staged(&rig), vec![6]);
+    assert_eq!(staged(&rig), vec![4]);
 }
 
 #[test]
@@ -2423,7 +2405,7 @@ fn the_newest_staged_file_stays_even_when_compacted() {
         None,
         "level 1 starts above the first snapshot"
     );
-    assert_eq!(staged(&rig), vec![3], "the cap after the bridge");
+    assert_eq!(staged(&rig), vec![1]);
 }
 
 #[test]
@@ -2437,9 +2419,9 @@ fn nothing_is_pruned_before_the_first_listing() {
         .inner
         .inject_failure(StoreOp::Delete, transient(StoreOp::Delete));
     rig.settle(&mut actor, T0 + 60_000);
-    assert_eq!(level_one_max(&rig), Some(6));
+    assert_eq!(level_one_max(&rig), Some(4));
     let before = staged(&rig);
-    assert_eq!(before, vec![4, 5, 6]);
+    assert_eq!(before, vec![2, 3, 4]);
     // A restart: the new actor knows nothing of level 1 until it lists.
     let mut actor = Actor::new(cfg());
     let mut now = T0 + 60_002;
@@ -2452,7 +2434,7 @@ fn nothing_is_pruned_before_the_first_listing() {
         now += 1;
     }
     rig.settle(&mut actor, now);
-    assert_eq!(staged(&rig), vec![6]);
+    assert_eq!(staged(&rig), vec![4]);
 }
 
 #[test]
@@ -2462,13 +2444,13 @@ fn a_crash_between_prunes_boots_clean() {
         commit_and_settle(&mut rig, &mut actor, n, T0 + 1);
     }
     let later = T0 + 60_000;
-    // Compact 4..=8, then stop before the actor prunes: delete only the
+    // Compact 2..=6, then stop before the actor prunes: delete only the
     // oldest by hand, as a prune that died after its first call would.
     rig.staging
         .inner
         .inject_failure(StoreOp::Delete, transient(StoreOp::Delete));
     rig.settle(&mut actor, later);
-    assert_eq!(level_one_max(&rig), Some(8));
+    assert_eq!(level_one_max(&rig), Some(6));
     let oldest = Rig::files(&rig.staging, Level::ZERO)[0].key;
     block_on(rig.staging.inner.delete(&[oldest])).unwrap();
     let mut actor = Actor::new(cfg());
@@ -2479,7 +2461,7 @@ fn a_crash_between_prunes_boots_clean() {
         seen.iter().all(|t| !matches!(t, Tick::Stopped(_))),
         "{seen:?}"
     );
-    assert_eq!(staged(&rig), vec![8]);
+    assert_eq!(staged(&rig), vec![6]);
 }
 
 #[test]
@@ -2501,9 +2483,9 @@ fn a_failed_prune_blocks_nothing_else() {
         .iter()
         .map(|f| f.key.range().max().get())
         .collect();
-    assert_eq!(remote.last(), Some(&5), "uploads ran while the prune waits");
+    assert_eq!(remote.last(), Some(&3), "uploads ran while the prune waits");
     rig.settle(&mut actor, T0 + 2_000);
-    assert_eq!(staged(&rig), vec![4, 5]);
+    assert_eq!(staged(&rig), vec![2, 3]);
 }
 
 /// Stages 2..=4 and follows the actor to the day's snapshot, whose
@@ -2846,19 +2828,19 @@ fn a_torn_staged_file_the_replica_lacks_is_dropped_and_staged_again_from_the_wal
         stage_held(&mut rig, &mut actor, &[2, 3, 4], T0 + 1);
         assert_eq!(
             (staged(&rig), ranges(&rig.remote)),
-            (vec![4, 5, 6], vec![(1, 2), (3, 3)])
+            (vec![2, 3, 4], vec![(1, 1)])
         );
-        tear(&rig, 5, torn);
+        tear(&rig, 3, torn);
         let mut actor = Actor::new(cfg());
         let again = first_bad_read(&mut rig, &mut actor, T0 + 2);
-        assert_eq!(staged(&rig), vec![4, 5, 6]);
+        assert_eq!(staged(&rig), vec![2, 3, 4]);
         let boot = rig.tick(&mut actor, again);
         assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
-        assert_eq!(staged(&rig), vec![4]);
+        assert_eq!(staged(&rig), vec![2]);
         let seen = rig.settle(&mut actor, again);
         no_stop(&seen);
-        assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4), (5, 5)]);
-        assert_eq!(snapshots(&rig), vec![2]);
+        assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3)]);
+        assert_eq!(snapshots(&rig), vec![1]);
         assert_eq!(restored(&rig), 4);
     }
 }
@@ -2869,7 +2851,7 @@ fn a_torn_staged_file_the_replica_lacks_is_dropped_and_staged_again_from_the_wal
 fn a_torn_staged_file_whose_frames_the_wal_lost_costs_a_snapshot() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3, 4], T0 + 1);
-    tear(&rig, 5, truncated);
+    tear(&rig, 3, truncated);
     rig.wal.force_restart();
     rig.commit(5);
     let mut actor = Actor::new(cfg());
@@ -2895,12 +2877,12 @@ fn a_torn_staged_file_the_replica_holds_is_dropped_and_the_snapshot_takes_the_ne
         stage_held(&mut rig, &mut actor, &[4], T0 + 1);
         assert_eq!(
             (staged(&rig), ranges(&rig.remote)),
-            (vec![4, 5, 6], vec![(1, 2), (3, 3), (4, 4), (5, 5)])
+            (vec![2, 3, 4], vec![(1, 1), (2, 2), (3, 3)])
         );
-        tear(&rig, 5, torn);
+        tear(&rig, 3, torn);
         let mut actor = Actor::new(cfg());
         let again = first_bad_read(&mut rig, &mut actor, T0 + 2);
-        assert_eq!(staged(&rig), vec![4, 5, 6]);
+        assert_eq!(staged(&rig), vec![2, 3, 4]);
         let boot = rig.tick(&mut actor, again);
         assert_eq!(
             event(&boot),
@@ -2908,16 +2890,11 @@ fn a_torn_staged_file_the_replica_holds_is_dropped_and_the_snapshot_takes_the_ne
                 cause: Some(SnapshotCause::NewestStagedFileUnreadable)
             })
         );
-        assert_eq!(staged(&rig), vec![4]);
+        assert_eq!(staged(&rig), vec![2]);
         let seen = rig.settle(&mut actor, again);
         no_stop(&seen);
-        // The put of 6 may still be in flight from the process before, so the snapshot takes
-        // 6 and 7 and a cap follows at 8 (`docs/decisions/D425.md`).
-        assert_eq!(
-            ranges(&rig.remote),
-            vec![(1, 2), (3, 3), (4, 4), (5, 5), (6, 7), (8, 8)]
-        );
-        assert_eq!(snapshots(&rig), vec![2, 7]);
+        assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3), (4, 4)]);
+        assert_eq!(snapshots(&rig), vec![1, 4]);
         assert_eq!(restored(&rig), 4);
     }
 }
@@ -2931,7 +2908,7 @@ fn the_upload_task_drops_a_staged_file_that_turned_unreadable_and_snapshots() {
             event(&rig.tick(&mut actor, T0 + 1)),
             Some(Event::Synced { .. })
         ));
-        tear(&rig, 4, torn);
+        tear(&rig, 2, torn);
         let again = first_bad_read(&mut rig, &mut actor, T0 + 1);
         let lost = rig.tick(&mut actor, again);
         assert_eq!(
@@ -2940,11 +2917,11 @@ fn the_upload_task_drops_a_staged_file_that_turned_unreadable_and_snapshots() {
                 SnapshotCause::NewestStagedFileUnreadable
             ))
         );
-        assert_eq!(staged(&rig), vec![3]);
+        assert_eq!(staged(&rig), vec![1]);
         let seen = rig.settle(&mut actor, again);
         no_stop(&seen);
-        assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4)]);
-        assert_eq!(snapshots(&rig), vec![2, 4]);
+        assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2)]);
+        assert_eq!(snapshots(&rig), vec![1, 2]);
         assert_eq!(restored(&rig), 2);
     }
 }
@@ -2954,7 +2931,7 @@ fn a_crash_between_the_drop_and_the_snapshot_boots_clean() {
     let (mut rig, mut actor) = caught_up();
     rig.commit(2);
     rig.tick(&mut actor, T0 + 1);
-    tear(&rig, 4, truncated);
+    tear(&rig, 2, truncated);
     let again = first_bad_read(&mut rig, &mut actor, T0 + 1);
     let lost = rig.tick(&mut actor, again);
     assert_eq!(
@@ -2965,11 +2942,11 @@ fn a_crash_between_the_drop_and_the_snapshot_boots_clean() {
     );
     let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, again + 1);
-    // Nothing staged was lost this time: the WAL carries on from staged 3.
+    // Nothing staged was lost this time: the WAL carries on from staged 1.
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
     let seen = rig.settle(&mut actor, again + 1);
     no_stop(&seen);
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4)]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2)]);
     assert_eq!(restored(&rig), 2);
 }
 
@@ -2977,7 +2954,6 @@ mod blocked_truncate;
 mod boot_reads_newest_once;
 mod boot_truncated;
 mod checkpoint_failed;
-mod course_cap;
 mod create_only;
 mod degraded;
 mod fence_after_retention;
@@ -3058,15 +3034,15 @@ fn one_bad_read_of_a_staged_file_at_boot_drops_nothing() {
 fn one_bad_read_at_boot(held: bool) {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3, 4], T0 + 1);
-    rig.staging.flip_next_read(l0(5));
+    rig.staging.flip_next_read(l0(3));
     let mut actor = Actor::new(cfg());
     if held {
-        actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(6).unwrap()));
+        actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(4).unwrap()));
     }
     let first = rig.tick(&mut actor, T0 + 2);
     // The bad read deletes nothing: when the WAL could stage the files again,
     // a deletion would not show as a snapshot, only as files gone.
-    assert_eq!(staged(&rig), vec![4, 5, 6], "{first:?}");
+    assert_eq!(staged(&rig), vec![2, 3, 4], "{first:?}");
     let seen = rig.follow(&mut actor, T0 + 2, 50);
     no_stop(&seen);
     assert!(!lost_staged(&seen), "{seen:?}");
@@ -3086,19 +3062,19 @@ fn one_bad_read_of_a_staged_file_while_uploading_drops_nothing() {
 fn one_bad_read_while_uploading(held: bool) {
     let (mut rig, mut actor) = caught_up();
     if held {
-        actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(4).unwrap()));
+        actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(2).unwrap()));
     }
     rig.commit(2);
     assert!(matches!(
         event(&rig.tick(&mut actor, T0 + 1)),
         Some(Event::Synced { .. })
     ));
-    rig.staging.flip_next_read(l0(4));
+    rig.staging.flip_next_read(l0(2));
     let seen = rig.follow(&mut actor, T0 + 1, 50);
     no_stop(&seen);
     assert!(!lost_staged(&seen), "{seen:?}");
-    assert!(ranges(&rig.remote).contains(&(4, 4)));
-    assert!(!snapshots(&rig).contains(&4));
+    assert!(ranges(&rig.remote).contains(&(2, 2)));
+    assert!(!snapshots(&rig).contains(&2));
     assert_eq!(restored(&rig), 2);
 }
 
@@ -3114,7 +3090,7 @@ fn maintenance_stops_on_a_file_past_its_position() {
         let mut up = rig
             .remote
             .inner
-            .begin_upload(&l0(7), ts(T0), WriteMode::Replace)
+            .begin_upload(&l0(5), ts(T0), WriteMode::Replace)
             .await
             .unwrap();
         up.write(b"another writer").await.unwrap();
@@ -3225,7 +3201,7 @@ fn a_resnapshot_keeps_the_failed_uploads_toward_a_stall() {
         }
     }
     assert_eq!(failures, stalled - 3);
-    tear(&rig, 4, truncated);
+    tear(&rig, 2, truncated);
     let again = first_bad_read(&mut rig, &mut actor, now);
     let lost = rig.tick(&mut actor, again);
     assert_eq!(

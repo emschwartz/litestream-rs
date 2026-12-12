@@ -130,11 +130,6 @@ policy_is!(
 );
 
 policy_is!(
-    a_foreign_file_at_a_bridge_id_is_another_writer,
-    Fault::BridgeIdTaken,
-    persistent(DegradedCause::OtherWriter)
-);
-policy_is!(
     a_replaced_own_file_is_another_writer,
     Fault::OwnFileReplaced,
     persistent(DegradedCause::OtherWriter)
@@ -238,7 +233,6 @@ fn every_fault_has_a_named_policy_test() {
         | Fault::RemoteCorrupt
         | Fault::RootRefused(_)
         | Fault::RemoteAheadOfLocal
-        | Fault::BridgeIdTaken
         | Fault::OwnFileReplaced
         | Fault::RemoteRegressed
         | Fault::StagedLost
@@ -448,7 +442,7 @@ fn a_persistent_cause_and_its_stop_cause_round_trip() {
 
 /// Every fault, pinned by the match in [`every_fault_has_a_named_policy_test`]'s spirit: the
 /// array's length breaks when a variant is added.
-pub(crate) fn every_fault() -> [Fault; 37] {
+pub(crate) fn every_fault() -> [Fault; 36] {
     [
         Fault::StoreTransient,
         Fault::StoreThrottled { retry_after: None },
@@ -464,7 +458,6 @@ pub(crate) fn every_fault() -> [Fault; 37] {
         Fault::RemoteCorrupt,
         Fault::RootRefused(DROPS_SLASH),
         Fault::RemoteAheadOfLocal,
-        Fault::BridgeIdTaken,
         Fault::OwnFileReplaced,
         Fault::RemoteRegressed,
         Fault::StagedLost,

@@ -315,9 +315,8 @@ pub struct Observed {
 }
 
 /// Pending staged files that hold no commit of the application's (a file that changes no page,
-/// or a snapshot for a doubt alone on a quiet WAL), each by its whole range of ids: a bridge
-/// takes two, and a walk down from the newest staged id must step past both, or it lands on
-/// the bridge's first id and counts the bridge as a commit.
+/// or a snapshot for a doubt alone on a quiet WAL), each by its whole range of ids, so a walk
+/// down from the newest staged id steps past each file whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QuietFiles {
     /// Each file's first id, by its last.

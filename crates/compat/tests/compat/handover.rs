@@ -395,7 +395,6 @@ fn rust_chain(ps: u32, cap: Option<u64>) -> (Vec<Vec<u8>>, Vec<u8>) {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let mut synced = run(step, &wal, 1000);
     for (i, pages) in [vec![3], vec![1, 2, 3, 4], vec![2], vec![5, 1]]
@@ -704,38 +703,6 @@ mod live {
         fn rust_resumes_from_go_meta() {
             for build in builds_under_test() {
                 rust_resumes(&build);
-            }
-        }
-
-        /// Every pinned Go build writes its level-0 files with node id 0: they claim no WAL
-        /// chain checksum. lsr's check of a single-id file at the second id of a bridge it staged
-        /// and has not sent rests on it: a Go file there never claims the checksum the bridge
-        /// records, so lsr stops for another writer instead of building on it
-        /// (`docs/decisions/D497.md`).
-        #[test]
-        #[ignore = "runs the pinned Go binary; just compat"]
-        fn go_writes_level_zero_files_that_claim_no_chain_checksum() {
-            for build in builds_under_test() {
-                let name = build.name();
-                let config = std::env::temp_dir()
-                    .join(format!("lsr-go-node-id-{name}-{}.yml", std::process::id()));
-                let (fixture, _, _) = go_writes_and_stops(&build, &config);
-                drop(fs::remove_file(&config));
-                // Go's retention leaves few level-0 files on the replica; its meta directory holds
-                // the run it staged, the bytes it uploads.
-                let node_ids: Vec<(Txid, u64)> = l0_after(&fixture.meta, 0)
-                    .iter()
-                    .map(|header| (header.fields().txids.max(), header.fields().node_id))
-                    .collect();
-                assert!(
-                    node_ids.len() > 3,
-                    "{name}: only {} level-0 files",
-                    node_ids.len()
-                );
-                assert!(
-                    node_ids.iter().all(|(_, node_id)| *node_id == 0),
-                    "{name}: a level-0 file Go wrote claims a node id: {node_ids:?}"
-                );
             }
         }
 

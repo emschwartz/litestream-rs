@@ -90,10 +90,6 @@ pub enum Fault {
     RootRefused(RootRefusal),
     /// The replica is ahead of this database mid-run: another writer.
     RemoteAheadOfLocal,
-    /// The replica's newest file is a single-id file at the second id of a bridge this engine
-    /// staged and has not sent, and it does not claim the WAL chain checksum the bridge records
-    /// there: another writer's (`docs/decisions/D497.md`).
-    BridgeIdTaken,
     /// A level 0 to 8 file this process put is listed at another length: another writer put
     /// over it. Go's uploads replace whatever the key holds, so one transaction then has two
     /// contents in the bucket, and a compaction must not take the replaced file as this
@@ -626,7 +622,6 @@ impl Stall {
             | Fault::RemoteCorrupt
             | Fault::RootRefused(_)
             | Fault::RemoteAheadOfLocal
-            | Fault::BridgeIdTaken
             | Fault::OwnFileReplaced
             | Fault::RemoteRegressed
             | Fault::PageSizeChanged { .. }
@@ -947,7 +942,7 @@ pub const fn policy(fault: &Fault) -> Policy {
         Fault::StoreRefused => Policy::Persistent(DegradedCause::StoreRefused),
         Fault::RemoteCorrupt => Policy::Persistent(DegradedCause::RemoteCorrupt),
         Fault::RootRefused(why) => Policy::Persistent(DegradedCause::RootRefused(*why)),
-        Fault::RemoteAheadOfLocal | Fault::BridgeIdTaken | Fault::OwnFileReplaced => {
+        Fault::RemoteAheadOfLocal | Fault::OwnFileReplaced => {
             Policy::Persistent(DegradedCause::OtherWriter)
         }
         Fault::RemoteRegressed => Policy::Persistent(DegradedCause::RemoteRegressed),
@@ -1166,7 +1161,6 @@ impl Fault {
             | Self::RemoteCorrupt
             | Self::RootRefused(_)
             | Self::RemoteAheadOfLocal
-            | Self::BridgeIdTaken
             | Self::OwnFileReplaced
             | Self::RemoteRegressed
             | Self::StagedLost

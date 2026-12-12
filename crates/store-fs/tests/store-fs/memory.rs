@@ -283,7 +283,6 @@ pub(crate) fn staged_database(pages: u32) -> (tempfile::TempDir, FsStore, Witnes
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let synced = block_on(sync_step(
         step,

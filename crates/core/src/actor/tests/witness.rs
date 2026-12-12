@@ -52,21 +52,17 @@ fn replace_staged_page(rig: &Rig, n: u64, pgno: u32, fill: u8) -> Vec<u8> {
 /// Puts staged 2 under key 3: a whole, valid file, but one that starts where the file before
 /// transaction 2 ended, not where the replica's file for 2 ended, so it does not chain.
 fn misplace_staged_tail(rig: &Rig) {
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let two = block_on(rig.staging.inner.read(&key, 0, all)).unwrap();
-    put_l0(&rig.staging.inner, 5, &relabelled(&two, 5));
+    put_l0(&rig.staging.inner, 3, &relabelled(&two, 3));
 }
 
-/// Whether the replica's level-0 object that ends at `n` is `bytes`.
+/// Whether the replica's level-0 object for `n` is `bytes`.
 fn replica_holds(rig: &Rig, n: u64, bytes: &[u8]) -> bool {
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(n).unwrap()));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    Rig::files(&rig.remote, Level::ZERO)
-        .iter()
-        .filter(|info| info.key.range().max().get() == n)
-        .any(|info| {
-            block_on(rig.remote.inner.read(&info.key, 0, all)).is_ok_and(|held| held == bytes)
-        })
+    block_on(rig.remote.inner.read(&key, 0, all)).is_ok_and(|held| held == bytes)
 }
 
 /// A file staged by this engine and replaced, while it waits for its upload,
@@ -77,11 +73,11 @@ fn replica_holds(rig: &Rig, n: u64, bytes: &[u8]) -> bool {
 fn a_staged_file_replaced_under_a_running_engine_is_never_uploaded() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2], T0 + 1);
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3)]);
-    let other = replace_staged(&rig, 4, 0xEE);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1)]);
+    let other = replace_staged(&rig, 2, 0xEE);
     let seen = rig.follow(&mut actor, T0 + 2, 50);
     no_stop(&seen);
-    assert!(!replica_holds(&rig, 4, &other), "{seen:?}");
+    assert!(!replica_holds(&rig, 2, &other), "{seen:?}");
     assert!(seen.iter().any(|tick| matches!(
         event(tick),
         Some(Event::Resnapshot(SnapshotCause::NewestStagedFileUnreadable))
@@ -106,10 +102,10 @@ fn pending_files_in_the_live_wal_are_uploaded_as_staged() {
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
     let seen = rig.settle(&mut actor, T0 + 2);
     no_stop(&seen);
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4), (5, 5)]);
-    assert!(replica_holds(&rig, 4, &before[0]));
-    assert!(replica_holds(&rig, 5, &before[1]));
-    assert_eq!(snapshots(&rig), vec![2]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3)]);
+    assert!(replica_holds(&rig, 2, &before[0]));
+    assert!(replica_holds(&rig, 3, &before[1]));
+    assert_eq!(snapshots(&rig), vec![1]);
 }
 
 /// A boot reads each pending staged file once: the bytes it reads from staging are the
@@ -127,7 +123,7 @@ fn a_boot_reads_each_pending_staged_file_once() {
     }
     assert!(ranges(&rig.remote).is_empty());
     let pending = Rig::files(&rig.staging, Level::ZERO);
-    assert_eq!(pending.len(), 4);
+    assert_eq!(pending.len(), 3);
     let size: u64 = pending.iter().map(|info| info.size).sum();
     let reads: Vec<usize> = pending
         .iter()
@@ -156,7 +152,7 @@ fn a_boot_after_a_confirmed_upload_reads_each_pending_staged_file_once() {
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
     let staged = Rig::files(&rig.staging, Level::ZERO);
     assert_eq!(staged.len(), 2);
-    let tail = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
+    let tail = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(1).unwrap()));
     let tail_reads = rig.remote.reads_of(&tail);
     let reads: Vec<usize> = staged
         .iter()
@@ -186,18 +182,18 @@ fn a_boot_after_a_confirmed_upload_reads_each_pending_staged_file_once() {
 fn a_torn_pending_file_is_not_uploaded_and_is_staged_again() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let mut torn = block_on(rig.staging.inner.read(&key, 0, all)).unwrap();
     torn.truncate(torn.len() / 2);
-    put_l0(&rig.staging.inner, 4, &torn);
+    put_l0(&rig.staging.inner, 2, &torn);
     let mut actor = Actor::new(cfg());
     // The boot's sweep meets the torn file first and doubts that one read, so the boot
     // retries before it goes on.
     rig.tick(&mut actor, T0 + 2);
     let seen = rig.settle(&mut actor, T0 + 1_002);
     no_stop(&seen);
-    assert!(!replica_holds(&rig, 4, &torn));
+    assert!(!replica_holds(&rig, 2, &torn));
     assert_eq!(restored(&rig), 3);
 }
 
@@ -221,21 +217,21 @@ fn pending_files_from_a_gone_generation_are_uploaded_before_the_snapshot() {
     );
     let seen = rig.settle(&mut actor, T0 + 2);
     no_stop(&seen);
-    assert!(ranges(&rig.remote).contains(&(4, 4)));
+    assert!(ranges(&rig.remote).contains(&(2, 2)));
     assert_eq!(restored(&rig), 3);
 }
 
 /// The replica's newest level-0 object is torn and its staged copy, which
 /// boot's listing would upload over it, does not chain to the file before it: the object stays as
-/// listed and is confirmed, and the snapshot starts at the transaction after it, never the
+/// listed and is confirmed, and the snapshot takes the transaction after it, never the
 /// listed one.
 #[test]
 fn a_refused_copy_of_a_torn_tail_leaves_the_listed_key_to_the_replica() {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
-    assert_eq!(staged(&rig), vec![4, 5]);
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
+    assert_eq!(staged(&rig), vec![2, 3]);
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let mut torn = block_on(rig.remote.inner.read(&key, 0, all)).unwrap();
     torn.truncate(torn.len() / 2);
@@ -256,16 +252,16 @@ fn a_refused_copy_of_a_torn_tail_leaves_the_listed_key_to_the_replica() {
         event(&boot),
         Some(&Event::Booted {
             cause: Some(SnapshotCause::StagedUnverified {
-                from: Txid::new(5).unwrap()
+                from: Txid::new(3).unwrap()
             })
         })
     );
     rig.settle(&mut actor, T0 + 2);
-    assert!(replica_holds(&rig, 5, &torn));
-    // The snapshot took 4 and 5, since the staged tail that never chained says nothing of a put
-    // of 4 (the torn object keeps a full decode of every level-0 file from running here).
+    assert!(replica_holds(&rig, 3, &torn));
+    // The snapshot took 4 (the torn object keeps a full decode of every level-0 file from
+    // running here).
     assert!(
-        ranges(&rig.remote).contains(&(6, 7)),
+        ranges(&rig.remote).contains(&(4, 4)),
         "{:?}",
         ranges(&rig.remote)
     );
@@ -280,7 +276,7 @@ fn a_tail_checkpointed_away_behind_a_lagging_listing_leaves_the_key_to_the_repli
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let mut torn = block_on(rig.remote.inner.read(&key, 0, all)).unwrap();
     torn.truncate(torn.len() / 2);
@@ -302,7 +298,7 @@ fn a_tail_checkpointed_away_behind_a_lagging_listing_leaves_the_key_to_the_repli
     rig.tick(&mut actor, T0 + 2);
     rig.settle(&mut actor, T0 + 2);
     assert!(
-        replica_holds(&rig, 5, &torn),
+        replica_holds(&rig, 3, &torn),
         "new content took the replica's key"
     );
 }
@@ -318,7 +314,7 @@ fn the_takeover_before_a_refused_copy_drop_covers_a_torn_looking_tail() {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
     for _ in 0..FLIPS {
         rig.remote.flip_next_read(key);
     }
@@ -330,7 +326,7 @@ fn the_takeover_before_a_refused_copy_drop_covers_a_torn_looking_tail() {
     rig.settle(&mut actor, T0 + 2);
     let record = rig.takeover.expect("a takeover was kept before the drop");
     assert!(
-        record.covers(Txid::new(5).unwrap()),
+        record.covers(Txid::new(3).unwrap()),
         "the record {record:?} stops short of the replica's newest key"
     );
 }
@@ -360,14 +356,14 @@ fn a_pending_snapshot_the_wal_proves_is_uploaded_as_staged() {
     rig.settle(&mut actor, T0);
     assert_eq!(ranges(&rig.remote), vec![]);
     let before = staged_bytes(&rig);
-    assert_eq!(before.len(), 2, "the bridge and its cap");
+    assert_eq!(before.len(), 1);
     let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0 + 1);
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
     let seen = rig.settle(&mut actor, T0 + 1);
     no_stop(&seen);
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3)]);
-    assert!(replica_holds(&rig, 2, &before[0].1));
+    assert_eq!(ranges(&rig.remote), vec![(1, 1)]);
+    assert!(replica_holds(&rig, 1, &before[0].1));
     assert_eq!(restored(&rig), 1);
 }
 
@@ -389,9 +385,9 @@ fn a_pending_snapshot_is_uploaded_as_staged_when_the_application_has_committed_s
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
     let seen = rig.settle(&mut actor, T0 + 1);
     no_stop(&seen);
-    assert!(replica_holds(&rig, 2, &before[0].1));
-    assert_eq!(snapshots(&rig), vec![2]);
-    assert_eq!(ranges(&rig.remote).first(), Some(&(1, 2)));
+    assert!(replica_holds(&rig, 1, &before[0].1));
+    assert_eq!(snapshots(&rig), vec![1]);
+    assert_eq!(ranges(&rig.remote).first(), Some(&(1, 1)));
     assert_eq!(restored_page(&rig, 2), 9);
 }
 
@@ -425,7 +421,7 @@ fn a_staged_file_the_disk_lost_the_frames_of_is_uploaded_before_the_snapshot() {
     let before = rig.wal.committed_end();
     stage_held(&mut rig, &mut actor, &[2], T0 + 1);
     let pending = staged_bytes(&rig);
-    let two = pending.iter().find(|(n, _)| *n == 4).unwrap().1.clone();
+    let two = pending.iter().find(|(n, _)| *n == 2).unwrap().1.clone();
     // The wal-index after recovery: the commit of transaction 2 is gone.
     let read = CommittedRead::new(before, 0, rig.wal.epoch()).unwrap();
     rig.wal.script_committed(Some(read));
@@ -442,8 +438,8 @@ fn a_staged_file_the_disk_lost_the_frames_of_is_uploaded_before_the_snapshot() {
     );
     let seen = rig.settle(&mut actor, T0 + 2);
     no_stop(&seen);
-    assert!(replica_holds(&rig, 4, &two));
-    assert_eq!(snapshots(&rig), vec![2, 5]);
+    assert!(replica_holds(&rig, 2, &two));
+    assert_eq!(snapshots(&rig), vec![1, 3]);
 }
 
 /// Writes `bytes` under level-0 key `n` in `store`, replacing what is there.
@@ -470,17 +466,17 @@ fn a_pending_file_that_skips_a_range_is_refused() {
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     stage_held(&mut rig, &mut actor, &[3, 4], T0 + 1);
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let four = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(6).unwrap()));
+    let four = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
     let bytes = block_on(rig.staging.inner.read(&four, 0, all)).unwrap();
     block_on(rig.staging.inner.delete(&[four])).unwrap();
-    let skipping = relabelled(&bytes, 5);
-    put_l0(&rig.staging.inner, 5, &skipping);
+    let skipping = relabelled(&bytes, 3);
+    put_l0(&rig.staging.inner, 3, &skipping);
     let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0 + 2);
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
     let seen = rig.settle(&mut actor, T0 + 2);
     no_stop(&seen);
-    assert!(!replica_holds(&rig, 5, &skipping));
+    assert!(!replica_holds(&rig, 3, &skipping));
     assert_eq!(restored(&rig), 4);
 }
 
@@ -497,13 +493,13 @@ fn a_pending_snapshot_as_far_as_the_replicas_newest_is_uploaded() {
     rig.settle(&mut actor, T0 + 1);
     let pending = staged_bytes(&rig);
     let (n, snapshot) = pending.last().unwrap().clone();
-    assert_eq!(n, 4);
+    assert_eq!(n, 2);
     let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0 + 2);
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
     let seen = rig.settle(&mut actor, T0 + 2);
     no_stop(&seen);
-    assert!(replica_holds(&rig, 4, &snapshot));
+    assert!(replica_holds(&rig, 2, &snapshot));
 }
 
 /// `bytes` re-encoded with `edit` applied to every page and then `fields`.
@@ -539,7 +535,7 @@ fn a_full_file_that_neither_follows_nor_starts_the_generation_is_refused() {
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     stage_held(&mut rig, &mut actor, &[3, 4], T0 + 1);
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let four = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(6).unwrap()));
+    let four = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
     let bytes = block_on(rig.staging.inner.read(&four, 0, all)).unwrap();
     block_on(rig.staging.inner.delete(&[four])).unwrap();
     let rest: Vec<(PageNo, Vec<u8>)> = (2..=3)
@@ -547,15 +543,15 @@ fn a_full_file_that_neither_follows_nor_starts_the_generation_is_refused() {
         .collect();
     let full = reencoded(
         &bytes,
-        |fields| fields.txids = TxidRange::single(Txid::new(5).unwrap()),
+        |fields| fields.txids = TxidRange::single(Txid::new(3).unwrap()),
         &rest,
     );
-    put_l0(&rig.staging.inner, 5, &full);
+    put_l0(&rig.staging.inner, 3, &full);
     let mut actor = Actor::new(cfg());
     rig.tick(&mut actor, T0 + 2);
     let seen = rig.settle(&mut actor, T0 + 2);
     no_stop(&seen);
-    assert!(!replica_holds(&rig, 5, &full));
+    assert!(!replica_holds(&rig, 3, &full));
     assert_eq!(restored(&rig), 4);
 }
 
@@ -568,7 +564,7 @@ fn staged_files_of_an_earlier_generation_below_a_matching_newest_cost_no_snapsho
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     rig.wal.force_restart();
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 2);
-    assert_eq!(staged(&rig), vec![4, 5]);
+    assert_eq!(staged(&rig), vec![2, 3]);
     let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0 + 3);
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
@@ -597,15 +593,15 @@ fn a_staged_file_below_the_newest_that_the_wal_rewrote_costs_a_snapshot() {
     let kept = rig.wal.committed_end().frame_count();
     rig.wal.append_tx(&[(pg(2), vec![0xA0; PS.bytes()])], nz(3));
     rig.settle(&mut actor, T0 + 1);
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4)]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2)]);
     let job = [(pg(1), vec![0xC0; PS.bytes()])];
     rig.remote
         .inner
         .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
     rig.wal.append_tx(&job, nz(3));
     rig.settle(&mut actor, T0 + 1);
-    assert_eq!(staged(&rig).last(), Some(&5));
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4)]);
+    assert_eq!(staged(&rig).last(), Some(&3));
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2)]);
     rig.wal.lose_frames_from(kept);
     rig.wal.append_tx(&[(pg(2), vec![0xB0; PS.bytes()])], nz(3));
     rig.wal.append_tx(&job, nz(3));
@@ -756,13 +752,13 @@ fn pending_files_past_the_cap_at_boot_are_regenerated_from_the_wal() {
 fn witness_passes_that_disagree_retry_the_boot() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let stored = block_on(rig.staging.inner.read(&key, 0, all)).unwrap();
-    let before = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    let before = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
     let two = block_on(rig.staging.inner.read(&before, 0, all)).unwrap();
     // The pass's read of the file is the boot's first from its start.
-    rig.staging.other_bytes_on_read(key, 1, relabelled(&two, 5));
+    rig.staging.other_bytes_on_read(key, 1, relabelled(&two, 3));
     let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0 + 2);
     assert!(
@@ -776,10 +772,10 @@ fn witness_passes_that_disagree_retry_the_boot() {
         "{boot:?}"
     );
     assert_eq!(rig.staging.reads_of(&key), 2, "the boot ran two passes");
-    assert_eq!(staged(&rig), vec![4, 5], "the boot deleted nothing");
+    assert_eq!(staged(&rig), vec![2, 3], "the boot deleted nothing");
     let seen = rig.settle(&mut actor, T0 + 1_002);
     no_stop(&seen);
-    assert!(replica_holds(&rig, 5, &stored));
+    assert!(replica_holds(&rig, 3, &stored));
 }
 
 /// Pending files 2 and 3 staged and held; the boot's one read of staged 3 answers with
@@ -788,16 +784,16 @@ fn witness_passes_that_disagree_retry_the_boot() {
 fn boot_with_one_lying_read() -> (Rig, Tick, Vec<Tick>, Vec<u8>) {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let stored = block_on(rig.staging.inner.read(&key, 0, all)).unwrap();
-    let other = replace_staged(&rig, 5, 0xEE);
-    put_l0(&rig.staging.inner, 5, &stored);
+    let other = replace_staged(&rig, 3, 0xEE);
+    put_l0(&rig.staging.inner, 3, &stored);
     rig.staging.other_bytes_on_read(key, 1, other);
     let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0 + 2);
     assert_eq!(rig.staging.reads_of(&key), 1, "the boot read the file once");
-    assert_eq!(staged(&rig), vec![4, 5], "the boot deleted nothing");
+    assert_eq!(staged(&rig), vec![2, 3], "the boot deleted nothing");
     let seen = rig.settle(&mut actor, T0 + 1_002);
     (rig, boot, seen, stored)
 }
@@ -825,30 +821,30 @@ fn one_lying_read_of_the_newest_staged_pages_retries_the_boot() {
         Some(_) | None => None,
     });
     assert_eq!(booted, Some(None), "the next boot continues: {seen:?}");
-    assert!(replica_holds(&rig, 5, &stored));
+    assert!(replica_holds(&rig, 3, &stored));
 }
 
-/// Staged 4, 5 and 6 over a replica that holds through 3. A test then makes the boot's one read
+/// Staged 2, 3 and 4 over a replica that holds through 1. A test then makes the boot's one read
 /// of the newest file left answer with another valid file, whose last page disagrees with the
 /// WAL's: on its own that makes the boot doubt the read (`StagedLost`).
-fn staged_4_5_6() -> Rig {
+fn staged_2_3_4() -> Rig {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2, 3, 4], T0 + 1);
-    assert_eq!(staged(&rig), vec![4, 5, 6]);
+    assert_eq!(staged(&rig), vec![2, 3, 4]);
     rig
 }
 
 /// A boot that deleted staged files already has the reason for its snapshot: the one read of
-/// the newest file left that disagrees with the WAL is not doubted on top of it. Here 5 stays
-/// torn on the second boot's read, so it goes with 6, and the read of 4 lies.
+/// the newest file left that disagrees with the WAL is not doubted on top of it. Here 3 stays
+/// torn on the second boot's read, so it goes with 4, and the read of 2 lies.
 #[test]
 fn a_boot_that_dropped_a_torn_file_does_not_doubt_the_newest_read_left() {
-    let mut rig = staged_4_5_6();
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
-    tear(&rig, 5, truncated);
+    let mut rig = staged_2_3_4();
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
+    tear(&rig, 3, truncated);
     let mut actor = Actor::new(cfg());
     let again = first_bad_read(&mut rig, &mut actor, T0 + 2);
-    let other = replace_staged(&rig, 4, 0xEE);
+    let other = replace_staged(&rig, 2, 0xEE);
     let nth = rig.staging.reads_of(&key) + 1;
     rig.staging.other_bytes_on_read(key, nth, other);
     let boot = rig.tick(&mut actor, again);
@@ -859,30 +855,30 @@ fn a_boot_that_dropped_a_torn_file_does_not_doubt_the_newest_read_left() {
         }),
         "{boot:?}"
     );
-    assert_eq!(staged(&rig), vec![4]);
+    assert_eq!(staged(&rig), vec![2]);
 }
 
 /// As above for a pending file the boot refuses (it does not follow the one before it) rather
 /// than one it drops as torn: the refusal explains the snapshot, so the read of the newest file
-/// left is not doubted. File 6 is put back under 7, which skips 6.
+/// left is not doubted. File 4 is put back under 5, which skips 4.
 #[test]
 fn a_boot_that_refused_a_pending_file_does_not_doubt_the_newest_read_left() {
-    let mut rig = staged_4_5_6();
+    let mut rig = staged_2_3_4();
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let six = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(6).unwrap()));
-    let bytes = block_on(rig.staging.inner.read(&six, 0, all)).unwrap();
-    block_on(rig.staging.inner.delete(&[six])).unwrap();
-    put_l0(&rig.staging.inner, 7, &relabelled(&bytes, 7));
-    let five = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
-    let other = replace_staged(&rig, 5, 0xEE);
-    rig.staging.other_bytes_on_read(five, 1, other);
+    let four = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    let bytes = block_on(rig.staging.inner.read(&four, 0, all)).unwrap();
+    block_on(rig.staging.inner.delete(&[four])).unwrap();
+    put_l0(&rig.staging.inner, 5, &relabelled(&bytes, 5));
+    let three = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
+    let other = replace_staged(&rig, 3, 0xEE);
+    rig.staging.other_bytes_on_read(three, 1, other);
     let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0 + 2);
     assert_eq!(
         event(&boot),
         Some(&Event::Booted {
             cause: Some(SnapshotCause::StagedUnverified {
-                from: Txid::new(7).unwrap()
+                from: Txid::new(5).unwrap()
             })
         }),
         "{boot:?}"

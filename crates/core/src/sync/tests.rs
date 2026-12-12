@@ -174,7 +174,6 @@ impl Rig {
             after: None,
             prev_timestamp: None,
             cause: SnapshotCause::FirstSync,
-            burn: false,
         };
         self.step(step, &SyncConfig::default(), now).unwrap()
     }
@@ -316,7 +315,6 @@ fn an_empty_wal_and_an_empty_database_have_nothing_to_snapshot() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let failed = rig.step(step, &SyncConfig::default(), 1).unwrap_err();
     assert!(matches!(failed.fault, Fault::NothingToSnapshot));
@@ -434,7 +432,6 @@ fn operator_snapshot(after: &Position) -> Step {
         after: Some(after.txid()),
         prev_timestamp: Some(after.timestamp()),
         cause: SnapshotCause::OperatorRequested,
-        burn: false,
     }
 }
 
@@ -505,7 +502,6 @@ fn a_local_rewind_empties_the_table_and_raises_no_mismatch() {
             synced: position.synced().offset(),
             committed: position.synced().offset(),
         },
-        burn: false,
     };
     rig.step_at(rewound).unwrap();
     assert_eq!(rig.pages.mismatch(), None);
@@ -739,7 +735,6 @@ fn a_cap_never_cuts_a_snapshot_short() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let synced = rig.step(step, &capped(1), 1).unwrap();
     assert!(
@@ -754,104 +749,23 @@ fn a_cap_never_cuts_a_snapshot_short() {
     );
 }
 
-/// A bridge over an id in doubt takes every commit past its position, whatever the cap, under
-/// the next two ids: an older put of the first id holds a prefix of those frames, and the bridge
-/// must hold every page it does (`docs/decisions/D426.md`).
-#[test]
-fn a_cap_never_cuts_a_bridge_short() {
-    let mut rig = Rig::new();
-    commit(&rig.wal, &[1], 1);
-    let position = position_of(rig.snapshot(1000));
-    commit(&rig.wal, &[2], 2);
-    commit(&rig.wal, &[3, 4, 5], 5);
-    let synced = rig.step(Step::Bridge(position), &capped(1), 2000).unwrap();
-    let Synced::Wrote {
-        end: StepEnd::Through(through),
-        ..
-    } = synced
-    else {
-        panic!("{synced:?}");
-    };
-    assert_eq!(pinned(through).txid().get(), 3);
-    let files = rig.files();
-    let (_, header, pages) = &files[1];
-    assert_eq!(
-        header.txids(),
-        TxidRange::new(Txid::new(2).unwrap(), Txid::new(3).unwrap()).unwrap()
-    );
-    assert!(!header.is_snapshot());
-    assert_eq!(header.fields().wal.unwrap().size(), 4 * FRAME);
-    let listed: Vec<u32> = fills(pages).iter().map(|(page, _)| *page).collect();
-    assert_eq!(listed, [2, 3, 4, 5]);
-}
-
-/// A bridge over a WAL with nothing past its position still takes its two ids: one page, as
-/// the database holds it, and no WAL bytes, as the cap does.
-#[test]
-fn a_bridge_with_nothing_new_is_one_page_under_two_ids() {
-    let mut rig = Rig::new();
-    commit(&rig.wal, &[1, 2], 2);
-    let position = position_of(rig.snapshot(1000));
-    let synced = rig.step(Step::Bridge(position), &capped(1), 2000).unwrap();
-    assert!(matches!(synced, Synced::Wrote { txs: 0, .. }), "{synced:?}");
-    let files = rig.files();
-    let (_, header, pages) = &files[1];
-    assert_eq!(
-        header.txids(),
-        TxidRange::new(Txid::new(2).unwrap(), Txid::new(3).unwrap()).unwrap()
-    );
-    assert_eq!(header.commit(), 2);
-    assert_eq!(header.fields().wal.unwrap().size(), 0);
-    assert_eq!(fills(pages).len(), 1);
-}
-
-/// A bridge or cap with nothing new, staged while the page checksum table holds no page (as a
-/// boot over a lost newest staged file leaves it), changes nothing: its one page is the page
-/// the position ended on, byte for byte. Counted as a change, the fail-stop clock would date it
-/// as a commit the replica lacks and trip over a replica that holds every commit.
-#[test]
-fn a_bridge_or_cap_with_nothing_new_changes_nothing_over_a_cold_page_table() {
-    let staged = |step: fn(Position) -> Step| {
-        let mut rig = Rig::new();
-        commit(&rig.wal, &[1, 2], 2);
-        let position = position_of(rig.snapshot(1000));
-        rig.pages.clear();
-        rig.step(step(position), &capped(1), 2000).unwrap()
-    };
-    for (name, synced) in [("bridge", staged(Step::Bridge)), ("cap", staged(Step::Cap))] {
-        assert!(
-            matches!(
-                synced,
-                Synced::Wrote {
-                    txs: 0,
-                    changes: false,
-                    ..
-                }
-            ),
-            "{name}: {synced:?}"
-        );
-    }
-}
-
 /// A frame that rewrites the page its position ended on byte for byte (as the engine's own
 /// frame after a checkpoint rewrites page 1) changes nothing, over a page checksum table a boot
-/// or a snapshot left cold, in an incremental step and in a bridge. A frame with other bytes,
-/// or of another page the table does not hold, may change the database.
+/// or a snapshot left cold. A frame with other bytes, or of another page the table does not
+/// hold, may change the database.
 #[test]
 fn a_frame_rewriting_the_page_its_position_ended_on_changes_nothing_over_a_cold_page_table() {
-    let staged = |bridge: bool, page: u32, fill: u8| {
+    let staged = |page: u32, fill: u8| {
         let mut rig = Rig::new();
         commit(&rig.wal, &[1, 2], 2);
         let position = position_of(rig.snapshot(1000));
         rig.pages.clear();
         rig.wal
             .append_tx(&[(pg(page), vec![fill; PS.bytes()])], nz(2));
-        let step = if bridge {
-            Step::Bridge(position)
-        } else {
-            Step::Incremental(position)
-        };
-        match rig.step(step, &capped(1), 2000).unwrap() {
+        match rig
+            .step(Step::Incremental(position), &capped(1), 2000)
+            .unwrap()
+        {
             Synced::Wrote { txs, changes, .. } => {
                 assert_eq!(txs, 1);
                 changes
@@ -859,11 +773,9 @@ fn a_frame_rewriting_the_page_its_position_ended_on_changes_nothing_over_a_cold_
             other @ (Synced::Idle(_) | Synced::IndexReset) => panic!("{other:?}"),
         }
     };
-    for bridge in [false, true] {
-        assert!(!staged(bridge, 2, 2), "bridge {bridge}: the same bytes");
-        assert!(staged(bridge, 2, 9), "bridge {bridge}: other bytes");
-        assert!(staged(bridge, 1, 1), "bridge {bridge}: another page");
-    }
+    assert!(!staged(2, 2), "the same bytes");
+    assert!(staged(2, 9), "other bytes");
+    assert!(staged(1, 1), "another page");
 }
 
 #[test]
@@ -941,7 +853,6 @@ fn a_page_that_changes_between_scan_and_read_is_a_retry_and_stages_nothing() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let committed = CommittedRead::new(rig.wal.committed_end(), 0, rig.wal.epoch()).unwrap();
     let failed = block_on(sync_step(
@@ -968,7 +879,6 @@ fn a_staging_commit_error_returns_the_same_step_and_the_retry_overwrites_the_fil
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     rig.store
         .inject_failure_after_publish(StoreError::Transient {
@@ -1003,7 +913,6 @@ fn a_corrupt_committed_frame_stops() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let failed = rig.step(step, &SyncConfig::default(), 1).unwrap_err();
     assert!(matches!(failed.fault, Fault::WalCorruptBelowCommitted));
@@ -1374,7 +1283,6 @@ fn sync_copy(chain: &mut Chain, copy: &Copy, ps: PageSize, cap: Option<NonZeroU6
                 after: None,
                 prev_timestamp: None,
                 cause: SnapshotCause::FirstSync,
-                burn: false,
             },
             Step::Incremental,
         );
@@ -1660,7 +1568,6 @@ fn snapshot_step() -> Step {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     }
 }
 

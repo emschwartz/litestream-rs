@@ -118,9 +118,7 @@ use boot::{BootStep, Listed, Takeover, boot_listing, boot_wal_of, notice_refused
 use clock::EngineClock;
 pub use once::{FinalSnapshot, FinalSnapshotFailure};
 pub use once_retention::FinalRetention;
-use parts::{
-    Cap, Course, Engine, Kept, ResetRead, Sliced, SlicedJob, Stop, Tail, TaskRestorePoint,
-};
+use parts::{Course, Engine, Kept, ResetRead, Sliced, SlicedJob, Stop, Tail, TaskRestorePoint};
 use state::Live;
 pub use state::{Degraded, Phase, Task};
 
@@ -152,7 +150,7 @@ use crate::maintain::{
 use crate::pages::{PageChecksumTable, Seeding, snapshot_clears};
 use crate::position::{Position, SyncedThrough, WalFileLen};
 use crate::publish::Why;
-use crate::reach::{Owner, Remember, ReplicaReach, boot_doubt, boot_drop_through};
+use crate::reach::{Owner, Remember, ReplicaReach};
 use crate::recover::{
     BootWal, FrameCheck, Miss, NewestStagedFile, PositionSource, Probes, RecoverEvent, Recovered,
     Scanned, Verdict, WalView, newest_level_zero, newest_replica_level_zero, read_header,
@@ -1405,8 +1403,8 @@ impl Actor {
     /// replica may hold: through the staged position, or `cap` if that is
     /// lower, unless one held already covers it or the configuration checks
     /// nothing at boot. A staged file this engine sent a put for may be on the
-    /// replica unconfirmed (an upload whose answer was lost; a tail a listing
-    /// judged torn is the id in doubt, which a drop keeps), so the record reaches `ReplicaReach::own_reach`, and no further:
+    /// replica unconfirmed (an upload whose answer was lost, or a tail a listing
+    /// judged torn), so the record reaches `ReplicaReach::own_reach`, and no further:
     /// an id past it is not its own on the replica, and a record that vouched
     /// for it would let another writer's file there pass the next boot. With nothing confirmed and nothing sent, no record is needed.
     fn vouch_before_drop(
@@ -1462,38 +1460,8 @@ impl Actor {
         })
     }
 
-    /// Whether the next step from the position takes the replica's next id while a put of it
-    /// may still be in flight (`Engine::doubt`), and can run now: it is staged as a bridge
-    /// (`Step::Bridge`) even when the WAL holds nothing new, on the same terms as the cap
-    /// (`Self::cap_due`).
-    fn bridge_due(&self) -> bool {
-        self.pending().is_none()
-            && self
-                .position()
-                .is_some_and(|position| self.burns(Some(position.txid())))
-            && match self.engine.course.tail() {
-                Tail::Synced | Tail::More => true,
-                Tail::Reset(_) => false,
-            }
-    }
-
-    /// Whether the cap a bridge is owed can be staged now (`Step::Cap`): not while the
-    /// wal-index reads reset ahead of the WAL header, when no step reads the WAL until the index
-    /// changes, and the step that follows stages the commit that changed it in the cap's place.
-    fn cap_due(&self) -> bool {
-        self.engine.course.cap() == Cap::Owed
-            && match self.engine.course.tail() {
-                Tail::Synced | Tail::More => true,
-                Tail::Reset(_) => false,
-            }
-    }
-
     fn uploads_idle(&self) -> bool {
-        plan_upload(
-            &self.engine.reach.state(),
-            self.staged(),
-            &self.engine.witnesses,
-        ) == UploadPlan::Idle
+        plan_upload(&self.engine.reach.state(), self.staged()) == UploadPlan::Idle
     }
 
     /// The newest transaction anything has, or had: a snapshot follows it.
@@ -1501,64 +1469,13 @@ impl Actor {
         self.staged().max(self.engine.reach.confirmed())
     }
 
-    /// The snapshot step for `cause`: a bridge when the id it would take is in doubt
-    /// (`Engine::doubt`).
+    /// The snapshot step for `cause`.
     fn snapshot_step(&self, prev_timestamp: Option<Timestamp>, cause: SnapshotCause) -> Step {
-        let after = self.snapshot_after();
         Step::Snapshot {
-            after,
+            after: self.snapshot_after(),
             prev_timestamp,
             cause,
-            burn: self.burns(after),
         }
-    }
-
-    /// Whether a snapshot after `after` takes an id a put may still be in flight for.
-    fn burns(&self, after: Option<Txid>) -> bool {
-        self.engine.reach.burns(after)
-    }
-
-    /// The step from a position: a bridge over an id in doubt, the cap while one is owed.
-    ///
-    /// Only a step in the position's own WAL generation bridges incrementally: the frames an
-    /// older put of the id in doubt was built from are then a prefix of the ones the bridge
-    /// takes (`Step::Bridge`). A new generation's first file holds none of the frames before
-    /// the restart, so over an id in doubt it gives way to a whole copy, the bridge
-    /// `docs/decisions/D425.md` describes.
-    fn fenced(&self, step: Step) -> Result<Step, Stepped> {
-        match step {
-            Step::Incremental(position) if self.burns(Some(position.txid())) => {
-                Ok(Step::Bridge(position))
-            }
-            Step::NewGeneration(position) if self.burns(Some(position.txid())) => {
-                Err(Stepped::Resnapshot(SnapshotCause::GenerationChanged))
-            }
-            Step::Incremental(position) if self.engine.course.cap() == Cap::Owed => {
-                Ok(Step::Cap(position))
-            }
-            other @ (Step::Incremental(_)
-            | Step::NewGeneration(_)
-            | Step::Snapshot { .. }
-            | Step::Cap(_)
-            | Step::Bridge(_)) => Ok(other),
-        }
-    }
-
-    /// Before a bridge is staged: the ids it takes become this engine's own, so a stale
-    /// bridge of a process before it that lands first is taken as its own earlier upload and
-    /// not another writer's (`ReplicaReach::burn`), and a takeover record through them
-    /// keeps that across a restart (`docs/decisions/D425.md`). The record is asked for once,
-    /// before anything is staged; `None` once it is held, or when the configuration checks
-    /// nothing.
-    fn vouch_bridge(&mut self, now: Timestamp) -> Option<Tick> {
-        let through = self.engine.reach.bridge_through(self.snapshot_after())?;
-        self.engine.reach.burn(through);
-        if self.kept.cfg.responses.other_writer == OtherWriter::ContinueAndInterleaveHistories
-            || self.kept.takeovers.covers(through)
-        {
-            return None;
-        }
-        Some(self.want_takeover(Task::Sync, TakeoverRecord::through(through), now))
     }
 
     fn set_upload(&mut self, state: UploadState) {
@@ -1617,8 +1534,6 @@ impl Actor {
         let forced = wants_proof
             || self.pending().is_some()
             || self.more_wal()
-            || self.cap_due()
-            || self.bridge_due()
             || (!self.running() && self.stage() == drain::Stage::MayHaveLanded);
         if !forced {
             if !self.wal_moved(committed) {
@@ -1628,9 +1543,6 @@ impl Actor {
                 self.engine.sync_due = Some(due);
                 return None;
             }
-        }
-        if let Some(tick) = self.vouch_bridge(now) {
-            return Some(tick);
         }
         self.engine.synced_at = Some(now);
         let began = self.step_began(env.clock);
@@ -1862,9 +1774,7 @@ impl Actor {
             (Some(cause), position) => Ok(Ok(
                 self.snapshot_step(position.map(|position| position.timestamp()), cause)
             )),
-            (None, Some(position)) => Ok(self
-                .recovered(len, reader, committed, &position)?
-                .and_then(|step| self.fenced(step))),
+            (None, Some(position)) => self.recovered(len, reader, committed, &position),
             // Unreachable by construction: no position means a `Course`
             // that names a snapshot's cause. Retried as the WAL having moved.
             (None, None) => Err(Fault::WalMoved),
@@ -1966,8 +1876,8 @@ impl Actor {
         committed: CommittedEnd,
         wal: &W,
     ) -> Stepped {
-        let (files, txs, end, cap) = match synced {
-            Synced::Idle(through) => (0, 0, StepEnd::Through(through), None),
+        let (files, txs, end) = match synced {
+            Synced::Idle(through) => (0, 0, StepEnd::Through(through)),
             Synced::IndexReset => {
                 self.engine.course.set_tail(Tail::Reset(committed));
                 return Stepped::Synced {
@@ -1983,7 +1893,6 @@ impl Actor {
                 ..
             } => {
                 let key = witness.key();
-                let cap = Cap::after(&key);
                 self.engine.witnesses.insert(witness);
                 // With a cause pending, the step that wrote was the snapshot.
                 if !changes || self.pending().is_none() && self.staged_only_own_frame(txs, &end) {
@@ -1999,7 +1908,7 @@ impl Actor {
                 if self.engine.gate == Next::OnWalChange {
                     self.engine.gate = Next::Now;
                 }
-                (1, txs, end, Some(cap))
+                (1, txs, end)
             }
         };
         let (position, proof, tail) = match end {
@@ -2011,7 +1920,7 @@ impl Actor {
             StepEnd::Limited(position) => (position, None, Tail::More),
             StepEnd::Unproven(position) => (position, None, Tail::Reset(committed)),
         };
-        self.engine.course.moved(position, tail, files == 1, cap);
+        self.engine.course.moved(position, tail, files == 1);
         self.engine.checkpoint = after_sync(
             self.engine.checkpoint,
             txs,
@@ -2033,10 +1942,7 @@ impl Actor {
         }
         let position = staged.position();
         let tail = self.engine.course.tail();
-        // A checkpoint's steps stage only what the WAL holds, never a bridge: a file of theirs
-        // after one ends at an id of its own, as the cap would.
-        let cap = (!staged.witnesses().is_empty()).then_some(Cap::Settled);
-        self.engine.course.moved(position, tail, false, cap);
+        self.engine.course.moved(position, tail, false);
         position
     }
 
@@ -2082,17 +1988,9 @@ impl Actor {
         let mut budget = self.kept.cfg.upload.bytes_per_tick.get();
         let tick_budget = budget;
         for _ in 0..limit {
-            let plan = plan_upload(
-                &self.engine.reach.state(),
-                self.staged(),
-                &self.engine.witnesses,
-            );
+            let plan = plan_upload(&self.engine.reach.state(), self.staged());
             let bound = self.upload_bound(plan);
-            let with = (
-                &self.engine.witnesses,
-                self.guard(),
-                self.kept.cfg.responses.other_writer,
-            );
+            let with = (&self.engine.witnesses, self.guard());
             let uploaded = upload_step(
                 &mut self.engine.reach,
                 (env.staging, env.remote),
@@ -2248,19 +2146,13 @@ impl Actor {
         from: Txid,
         now: Timestamp,
     ) -> Tick {
-        let key = self
-            .engine
-            .witnesses
-            .ending_at(from)
-            .unwrap_or(FileKey::staged(from));
+        let key = FileKey::staged(from);
         let token = self.engine.witnesses.get(&key).copied();
         // An id one of this engine's own drops vouched for holds its own
         // earlier upload on the replica (one whose answer was lost), not
         // another writer's: that object stands, and the staged file that
         // took its id goes, as for a staged file that changed. So does an id
-        // the held takeover record covers, as the boot judges it: a bridge's
-        // record keeps its ids this engine's own across a restart, and a
-        // bridge staged again after a drop meets its own earlier bridge there
+        // the held takeover record covers, as the boot judges it
         // (docs/decisions/D495.md).
         let vouched = self.engine.reach.vouches(from) || self.kept.takeovers.covers(from);
         let ours = match token {
@@ -2349,7 +2241,6 @@ impl Actor {
             && self.staging_has_room()
             && (self.pending().is_some()
                 || self.more_wal()
-                || self.cap_due()
                 || (self.checkpoints() && self.checkpoint_decision(now).is_some()));
         match self.engine.course {
             // Before the boot only the boot runs, on the sync task.
@@ -2422,16 +2313,6 @@ impl Actor {
 
     const fn fair_turn(&self) -> bool {
         self.engine.maintain.passed_over >= state::FAIR_SHARE
-    }
-
-    /// Whether an id in doubt is not yet bridged over on the replica (`Engine::doubt`). A put
-    /// of that id may still land, and a compaction or snapshot that ended there would leave the
-    /// bridge out of every level above it, since a reader seeks the next file by its first id
-    /// (`docs/decisions/D425.md`): maintenance plans from the listing without the level-0 files
-    /// that end between the confirmed tip and it, and takes no short pass, whose kept listing
-    /// it cannot cut.
-    fn doubt_open(&self) -> bool {
-        self.engine.reach.doubt_open()
     }
 
     /// Every deadline a task holds: retry waits, the checkpoint gate, the

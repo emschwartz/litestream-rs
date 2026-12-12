@@ -1870,42 +1870,44 @@ fn load_over(wal: &FakeWal, store: &crate::MemStore) -> NewestStagedFile {
 
 const FRAME_LEN: u64 = 24 + 512;
 
-/// A newest file that covers two ids (a bridge) is judged against the WAL like a single one; one
-/// that covers three or more is no position.
+/// A newest file that covers one id is judged against the WAL; one that covers two or more is no
+/// position.
 #[test]
-fn a_newest_staged_bridge_is_judged_and_a_wider_file_is_unreadable() {
+fn a_newest_staged_file_of_one_id_is_judged_and_a_wider_file_is_unreadable() {
     let live = fresh().file_bytes();
     let live = reader(live).header().salts();
     let pages = [(1, 1), (2, 2), (3, 3)];
     let store = crate::MemStore::new();
     crate::conformance::block_on(put_spanning(
         &store,
-        (1, 2),
+        (1, 1),
         (32, 4 * FRAME_LEN, live),
         &pages,
         3,
     ));
-    let bridge = load_over(&fresh(), &store);
+    let single = load_over(&fresh(), &store);
     assert!(
         matches!(
-            bridge,
+            single,
             NewestStagedFile::Readable {
                 last_page: LastPageCheck::Match { .. },
                 ..
             }
         ),
-        "{bridge:?}"
+        "{single:?}"
     );
-    let store = crate::MemStore::new();
-    crate::conformance::block_on(put_spanning(
-        &store,
-        (1, 3),
-        (32, 4 * FRAME_LEN, live),
-        &pages,
-        3,
-    ));
-    let wide = load_over(&fresh(), &store);
-    assert_eq!(wide, NewestStagedFile::Unreadable { txid: txid(3) });
+    for wide in [(1, 2), (1, 3)] {
+        let store = crate::MemStore::new();
+        crate::conformance::block_on(put_spanning(
+            &store,
+            wide,
+            (32, 4 * FRAME_LEN, live),
+            &pages,
+            3,
+        ));
+        let got = load_over(&fresh(), &store);
+        assert_eq!(got, NewestStagedFile::Unreadable { txid: txid(wide.1) });
+    }
 }
 
 /// A staged file below the newest that the live chain does not reach has bytes that disagree with

@@ -133,12 +133,7 @@ impl Actor {
             return Some(tick);
         }
         let published = self.engine.reach.confirmed();
-        let cut = self
-            .engine
-            .reach
-            .hidden()
-            .map(|burned| inventory.hiding(burned));
-        let planned = cut.as_ref().unwrap_or(&inventory);
+        let planned = &inventory;
         // The planner reads the kept restore point from its state: handed over here, where
         // it is read, and stored nowhere else.
         self.engine
