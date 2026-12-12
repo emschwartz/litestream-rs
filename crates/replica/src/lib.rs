@@ -151,10 +151,10 @@
 //!   (`crates/sqlite/tests/sqlite/read_ahead.rs`, `a_sequential_copy_is_one_read_per_run_and_the_pages_are_the_same`;
 //!   `docs/decisions/D454.md`).
 //!
-//! Not in these bounds: SQLite's own page cache, hyper's read buffer
-//! in the `reqwest` transport (about 400 KiB a connection at most, `docs/decisions/D588.md`), and what the process's allocator keeps after a free: a resident
-//! size can sit well above the live heap (about three times on macOS, where freed large blocks
-//! stay mapped), which no gate here sees.
+//! Not in these bounds: SQLite's own page cache, hyper's read buffer in the `reqwest`
+//! transport (about 400 KiB a connection at most, `docs/decisions/D589.md`), and what the
+//! process's allocator keeps after a free: a resident size can sit well above the live heap
+//! (about three times on macOS, where freed large blocks stay mapped), which no gate here sees.
 
 #![forbid(unsafe_code)]
 

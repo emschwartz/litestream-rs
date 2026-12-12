@@ -821,7 +821,7 @@ const REPLICA_INPUT_PAGES: u32 = 100;
 /// What a merge holds for each replica input besides its window: a page waiting to be merged,
 /// the decoder's page and frame, and the held GET's connection with the client's read buffer,
 /// which hyper grows up to 408 KiB while a body arrives faster than it is taken (reqwest has no
-/// setting for it; `docs/decisions/D588.md`). Measured: 229 KiB an input at 64 inputs and
+/// setting for it; `docs/decisions/D589.md`). Measured: 229 KiB an input at 64 inputs and
 /// 418 KiB at 128 (35.4 MiB and 73.3 MiB in all).
 const PER_REPLICA_INPUT: usize = 448 * KIB;
 
