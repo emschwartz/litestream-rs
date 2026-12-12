@@ -12,10 +12,9 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
 
 use lsr_core::{BoxFuture, FileKey, ReadLen, ReadStream, SPAN_TO_END, StoreError, StoreOp};
+use tokio::sync::mpsc;
 
 use super::Inner;
 use crate::classify::classify_transport;
@@ -65,23 +64,28 @@ impl<T: Transport> S3Stream<T> {
         }
     }
 
-    fn open(&self) -> Result<State, StoreError> {
+    async fn open(&self) -> Result<State, StoreError> {
         let op = StoreOp::Read;
         let key = self.key;
-        let request = self.inner.request(op, |b, now| match self.end {
-            None => b.get_from(now, &key, self.from),
-            Some(end) => b.get_span(now, &key, self.from, end),
-        })?;
+        let request = self
+            .inner
+            .request(op, |b, now| match self.end {
+                None => b.get_from(now, &key, self.from),
+                Some(end) => b.get_span(now, &key, self.from, end),
+            })
+            .await?;
         let (mut head, mut body) = self
             .inner
             .transport
             .open(request)
+            .await
             .map_err(|err| classify_transport(op, &err))?;
         if !(200..300).contains(&head.status()) {
             // An error's body names its code.
             consume(&mut *body, MAX_BODY, |bytes| {
                 head.body.extend_from_slice(bytes)
-            })?;
+            })
+            .await?;
         }
         let Some(partial) = Inner::<T>::range_head(&key, self.from, &head)? else {
             return Ok(State::Done);
@@ -91,7 +95,7 @@ impl<T: Transport> S3Stream<T> {
             .and_then(|value| value.trim().parse::<u64>().ok());
         if !partial && self.from > 0 {
             // A server that ignored the Range header sends the whole object.
-            consume(&mut *body, self.from, |_| {})?;
+            consume(&mut *body, self.from, |_| {}).await?;
             left = left.map(|declared| declared.saturating_sub(self.from));
         }
         if let Some(end) = self.end {
@@ -103,18 +107,18 @@ impl<T: Transport> S3Stream<T> {
     }
 
     /// The next `len` bytes, fewer only at the end.
-    fn piece(&mut self, len: ReadLen) -> Result<Vec<u8>, StoreError> {
+    async fn piece(&mut self, len: ReadLen) -> Result<Vec<u8>, StoreError> {
         if matches!(self.state, State::Unsent) {
             // A failed open spends the stream: the caller opens another.
             self.state = State::Done;
-            self.state = self.open()?;
+            self.state = self.open().await?;
         }
         let State::Open { body, left } = &mut self.state else {
             return Ok(Vec::new());
         };
         let want = left.map_or(len.get(), |left| left.min(len.get()));
         let mut out = Vec::with_capacity(usize::try_from(want).unwrap_or(0));
-        let read = consume(&mut **body, want, |bytes| out.extend_from_slice(bytes));
+        let read = consume(&mut **body, want, |bytes| out.extend_from_slice(bytes)).await;
         let got = u64::try_from(out.len()).unwrap_or(u64::MAX);
         *left = left.map(|left| left.saturating_sub(got));
         let ended = got < want;
@@ -135,13 +139,18 @@ impl<T: Transport> S3Stream<T> {
 
 impl<T: Transport> ReadStream for S3Stream<T> {
     fn next(&mut self, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
-        Box::pin(async move { self.piece(len) })
+        Box::pin(self.piece(len))
     }
 }
 
 /// Reads up to `count` bytes of `body` into `sink`; fewer only when the body ends first.
-fn consume(body: &mut dyn Body, count: u64, mut sink: impl FnMut(&[u8])) -> Result<(), StoreError> {
-    let mut buf = [0_u8; 16 * 1024];
+async fn consume(
+    body: &mut dyn Body,
+    count: u64,
+    mut sink: impl FnMut(&[u8]) + Send,
+) -> Result<(), StoreError> {
+    // On the heap: a future that holds it across a read would be as large.
+    let mut buf = vec![0_u8; 16 * 1024];
     let mut left = count;
     while left > 0 {
         let take = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
@@ -150,6 +159,7 @@ fn consume(body: &mut dyn Body, count: u64, mut sink: impl FnMut(&[u8])) -> Resu
         };
         let read = body
             .read(window)
+            .await
             .map_err(|err| classify_transport(StoreOp::Read, &err))?;
         let Some(bytes) = window.get(..read).filter(|bytes| !bytes.is_empty()) else {
             break;
@@ -160,72 +170,82 @@ fn consume(body: &mut dyn Body, count: u64, mut sink: impl FnMut(&[u8])) -> Resu
     Ok(())
 }
 
-/// The most pieces a span's thread reads ahead: a restore's 8 MiB span whole, so it downloads
+/// The most pieces a span's task reads ahead: a restore's 8 MiB span whole, so it downloads
 /// while the spans before it are taken, and never more than 16 MiB however long a span is asked.
 const AHEAD_PIECES: u64 = 16;
 
-/// Bytes a span's thread reads at a time.
+/// Bytes a span's task reads at a time.
 const AHEAD_PIECE: ReadLen = ReadLen::CHUNK;
 
-/// A span read ahead on a thread of its own ([`ObjectStore::read_span`](lsr_core::ObjectStore::read_span)):
+/// A span read ahead by a task of its own ([`ObjectStore::read_span`](lsr_core::ObjectStore::read_span)):
 /// one GET, sent when the span is opened, its pieces queued for the caller [`AHEAD_PIECES`] deep,
 /// so a restore that opens several spans has them all downloading while it takes each in turn.
-/// Memory per span: the queued pieces (up to [`AHEAD_PIECES`]), the one the thread is reading
+/// Memory per span: the queued pieces (up to [`AHEAD_PIECES`]), the one the task is reading
 /// and the one being handed out.
-/// The thread ends when the span does, when a read fails (the failure is the last piece), or at
+/// The task ends when the span does, when a read fails (the failure is the last piece), or at
 /// its next piece once the caller drops the span; a read in progress first runs to its end or to
 /// the transport's deadline.
 pub(crate) struct Ahead {
-    pieces: Receiver<Result<Vec<u8>, StoreError>>,
+    pieces: Pieces,
     held: Vec<u8>,
     at: usize,
     ended: bool,
 }
 
-impl Ahead {
-    pub(crate) fn spawn<T: Transport + 'static>(
-        inner: Arc<Inner<T>>,
-        key: FileKey,
-        start: u64,
-        end: u64,
-    ) -> Self {
-        // The whole span waits read ahead, up to [`AHEAD_PIECES`]; the rest of an object, one piece.
-        let (mut stream, depth) = if end == SPAN_TO_END {
-            (S3Stream::new(inner, key, start), 1)
-        } else {
-            let depth = end
-                .saturating_sub(start)
-                .div_ceil(AHEAD_PIECE.get())
-                .clamp(1, AHEAD_PIECES);
-            (S3Stream::span(inner, key, start, end), depth)
-        };
-        let (queue, pieces) = mpsc::sync_channel(usize::try_from(depth).unwrap_or(1));
-        let full = usize::try_from(AHEAD_PIECE.get()).unwrap_or(usize::MAX);
-        // A thread that cannot start drops the sender: the span's first piece fails as Transient.
-        let spawned = thread::Builder::new()
-            .name("lsr-span".to_owned())
-            .spawn(move || {
-                loop {
-                    let piece = stream.piece(AHEAD_PIECE);
-                    let last = !matches!(&piece, Ok(bytes) if bytes.len() == full);
-                    if queue.send(piece).is_err() || last {
-                        return;
-                    }
-                }
-            });
-        match spawned {
-            Ok(_) | Err(_) => {}
-        }
-        Self {
-            pieces,
-            held: Vec::new(),
-            at: 0,
-            ended: false,
-        }
-    }
+/// Where a span's pieces come from.
+enum Pieces {
+    /// The task reading ahead.
+    Ahead(mpsc::Receiver<Result<Vec<u8>, StoreError>>),
+    /// The GET itself, read a piece at a time as the caller takes them, when there is no
+    /// runtime to run a task (the in-memory bucket under the simulator and the tests).
+    Inline(Box<dyn ReadStream>),
+}
 
+/// Opens bytes `start` to `end` of `key` ([`ObjectStore::read_span`](lsr_core::ObjectStore::read_span)):
+/// read ahead by a task on the runtime polling the store, or, with no runtime to run one, read
+/// in the same pieces as the caller takes them.
+pub(crate) fn span<T: Transport + 'static>(
+    inner: Arc<Inner<T>>,
+    key: FileKey,
+    start: u64,
+    end: u64,
+) -> Box<dyn ReadStream> {
+    // The whole span waits read ahead, up to [`AHEAD_PIECES`]; the rest of an object, one piece.
+    let (mut stream, depth) = if end == SPAN_TO_END {
+        (S3Stream::new(inner, key, start), 1)
+    } else {
+        let depth = end
+            .saturating_sub(start)
+            .div_ceil(AHEAD_PIECE.get())
+            .clamp(1, AHEAD_PIECES);
+        (S3Stream::span(inner, key, start, end), depth)
+    };
+    let new = |pieces| Ahead {
+        pieces,
+        held: Vec::new(),
+        at: 0,
+        ended: false,
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return Box::new(new(Pieces::Inline(Box::new(stream))));
+    };
+    let (queue, pieces) = mpsc::channel(usize::try_from(depth).unwrap_or(1));
+    let full = usize::try_from(AHEAD_PIECE.get()).unwrap_or(usize::MAX);
+    drop(runtime.spawn(async move {
+        loop {
+            let piece = stream.piece(AHEAD_PIECE).await;
+            let last = !matches!(&piece, Ok(bytes) if bytes.len() == full);
+            if queue.send(piece).await.is_err() || last {
+                return;
+            }
+        }
+    }));
+    Box::new(new(Pieces::Ahead(pieces)))
+}
+
+impl Ahead {
     /// The next `len` bytes, fewer only at the span's end.
-    fn take(&mut self, len: ReadLen) -> Result<Vec<u8>, StoreError> {
+    async fn take(&mut self, len: ReadLen) -> Result<Vec<u8>, StoreError> {
         let want = usize::try_from(len.get()).unwrap_or(usize::MAX);
         let mut out = Vec::new();
         while out.len() < want {
@@ -238,18 +258,22 @@ impl Ahead {
             if self.ended {
                 break;
             }
-            match self.pieces.recv() {
-                Ok(Ok(piece)) => {
+            let next = match &mut self.pieces {
+                Pieces::Ahead(pieces) => pieces.recv().await,
+                Pieces::Inline(stream) => Some(stream.next(AHEAD_PIECE).await),
+            };
+            match next {
+                Some(Ok(piece)) => {
                     self.ended = u64::try_from(piece.len()).unwrap_or(u64::MAX) < AHEAD_PIECE.get();
                     self.held = piece;
                     self.at = 0;
                 }
-                Ok(Err(err)) => {
+                Some(Err(err)) => {
                     self.ended = true;
                     return Err(err);
                 }
-                Err(_gone) => {
-                    // The thread never started, or stopped without a last piece.
+                None => {
+                    // The task stopped without a last piece: its runtime is shutting down.
                     self.ended = true;
                     return Err(StoreError::Transient {
                         op: StoreOp::Read,
@@ -264,6 +288,6 @@ impl Ahead {
 
 impl ReadStream for Ahead {
     fn next(&mut self, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
-        Box::pin(async move { self.take(len) })
+        Box::pin(self.take(len))
     }
 }

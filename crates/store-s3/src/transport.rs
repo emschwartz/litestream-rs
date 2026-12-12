@@ -4,43 +4,39 @@
 //! whatever the status. Only a failure to get a response at all is an error,
 //! and [`TransportError`] carries kinds only, never a URL, a header or a body.
 //!
-//! [`Transport::send_many`] sends a batch of reads, listings or HEADs with at most
-//! `limit` requests in flight and returns one result per request, in order. Its
-//! default sends them one after another, so the in-memory and fault-injecting
-//! transports stay deterministic; the socket clients override it. A blocking client
-//! gets concurrency from [`send_on_threads`]: up to `limit` scoped threads for the
-//! batch, all joined before it returns, so no thread outlives the call. Each request
-//! keeps its own deadline, and what a status means is still judged per request by
-//! the layers above.
+//! Every method returns a future and names no runtime. The socket client
+//! ([`ReqwestTransport`](crate::ReqwestTransport)) needs Tokio's: its futures are polled inside
+//! the replicator thread's runtime (`lsr-replica`) or the application's. The in-memory and
+//! fault-injecting transports answer at once, so the simulator polls them with a no-op waker.
 //!
-//! The parts of an upload are not a batch: each is sent when it is whole, on the
-//! lanes [`Transport::lanes`] gives the store (`lanes.rs`), while the upload builds
-//! the next.
+//! The parts of an upload run beside the call that started them: [`Transport::spawn`] takes a
+//! part's work as a task. The socket client spawns it on the runtime polling the store; the
+//! default runs it before `spawn` returns, so the in-memory and fault-injecting transports send
+//! one request at a time, in order; [`Manual`] (tests and the simulator) keeps every task until
+//! it is told which one lands, so a test decides the order parts end in.
 
 use std::fmt;
+use std::future::Future;
 use std::io;
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 use std::num::NonZeroU64;
-use std::num::NonZeroUsize;
-use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
-// Under `--cfg shuttle` (`just shuttle`) the batch runs on shuttle's scheduler, which explores
-// thread interleavings; every other build uses std.
-#[cfg(shuttle)]
-use shuttle::{sync::Mutex, thread};
-#[cfg(not(shuttle))]
-use std::sync::Mutex;
-#[cfg(not(shuttle))]
-use std::thread;
-
+use lsr_core::BoxFuture;
 use thiserror::Error;
 
-use crate::lanes::{Inline, Lanes};
 use crate::request::HttpRequest;
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
-use crate::request::Method;
+
+/// The body of a [`StreamedRequest`], handed over a piece at a time.
+pub trait Chunks: Send {
+    /// The next piece of the body; `None` once it is whole.
+    ///
+    /// # Errors
+    /// [`TransportError`] when the body cannot be made: the request must then fail, never end
+    /// short of the length it declared.
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>>;
+}
 
 /// A write whose body is read while it is sent: a part, or a small object, that the upload
 /// did not keep and reads again from its source (`again.rs`). The request carries every
@@ -48,12 +44,12 @@ use crate::request::Method;
 pub struct StreamedRequest<'a> {
     request: HttpRequest,
     len: u64,
-    body: &'a mut (dyn io::Read + Send),
+    body: &'a mut dyn Chunks,
 }
 
 impl<'a> StreamedRequest<'a> {
     /// `request`, to be sent with the `len` bytes `body` yields.
-    pub(crate) fn new(request: HttpRequest, len: u64, body: &'a mut (dyn io::Read + Send)) -> Self {
+    pub(crate) fn new(request: HttpRequest, len: u64, body: &'a mut dyn Chunks) -> Self {
         Self { request, len, body }
     }
 
@@ -75,19 +71,18 @@ impl<'a> StreamedRequest<'a> {
         self.len == 0
     }
 
-    /// The body, to read exactly [`Self::len`] bytes from. An error from it means the
-    /// request must fail: it never ends early without one.
-    pub fn body(&mut self) -> &mut (dyn io::Read + Send) {
-        &mut *self.body
+    /// The request and its body, apart.
+    pub fn into_parts(self) -> (HttpRequest, &'a mut dyn Chunks) {
+        (self.request, self.body)
     }
 
     /// The same request with its body read whole into memory, for a transport that sends
     /// only buffers.
     ///
     /// # Errors
-    /// [`TransportError::Io`] with the kind of the body's failure, `UnexpectedEof` when it
-    /// ended before its length, or `OutOfMemory` when there is no room for it.
-    pub fn into_buffered(self) -> Result<HttpRequest, TransportError> {
+    /// The body's own failure, [`TransportError::Io`] with `UnexpectedEof` when it ended before
+    /// its length or ran past it, or `OutOfMemory` when there is no room for it.
+    pub async fn into_buffered(self) -> Result<HttpRequest, TransportError> {
         let Self {
             mut request,
             len,
@@ -99,9 +94,12 @@ impl<'a> StreamedRequest<'a> {
         bytes
             .try_reserve_exact(room)
             .map_err(|_full| TransportError::Io(io::ErrorKind::OutOfMemory))?;
-        let mut limited = io::Read::take(body, len);
-        io::Read::read_to_end(&mut limited, &mut bytes)
-            .map_err(|err| TransportError::Io(err.kind()))?;
+        while let Some(piece) = body.next().await? {
+            if piece.len() > room.saturating_sub(bytes.len()) {
+                return Err(TransportError::Io(io::ErrorKind::UnexpectedEof));
+            }
+            bytes.extend_from_slice(&piece);
+        }
         if bytes.len() != room {
             return Err(TransportError::Io(io::ErrorKind::UnexpectedEof));
         }
@@ -200,21 +198,22 @@ impl fmt::Debug for HttpResponse {
 }
 
 /// A response body read while the caller uses it ([`Transport::open`]).
-pub trait Body: Send {
+pub trait Body: Send + Sync {
     /// Up to `buf.len()` more bytes; 0 only at the end of the body, which may be short of the
     /// length the response declared when the connection ended early.
     ///
     /// # Errors
     /// [`TransportError`]: the connection failed, or the body passed its time bound.
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError>;
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, TransportError>>;
 }
 
 /// A body already held whole: [`Transport::open`]'s default.
 struct Held(io::Cursor<Vec<u8>>);
 
 impl Body for Held {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
-        io::Read::read(&mut self.0, buf).map_err(|err| TransportError::Io(err.kind()))
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize, TransportError>> {
+        let read = io::Read::read(&mut self.0, buf).map_err(|err| TransportError::Io(err.kind()));
+        Box::pin(std::future::ready(read))
     }
 }
 
@@ -250,14 +249,12 @@ pub enum TransportError {
 /// stalls, so a whole request also has a cap: `stall` plus the time the bytes it moves need at `floor`
 /// bytes a second: an upload's body, a download's declared length. A request that moves no bytes
 /// is capped at `stall`, as it was when one deadline bounded every request (D235).
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Bounds {
     stall: Duration,
     floor: NonZeroU64,
 }
 
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 impl Bounds {
     /// The slowest upload that is not a failure: 16 KiB a second, so a 5 MiB part may take
     /// 320 s and a 64 MiB one about 68 minutes (Go has no floor, only 24 hours in all).
@@ -295,33 +292,16 @@ impl Bounds {
             u64::try_from(nanos).unwrap_or(u64::MAX),
         ))
     }
-
-    /// The most `request` may take in all: its body, plus for a GET the largest answer that
-    /// is held whole (an answer's own length is capped again once it is declared).
-    pub(crate) fn for_request(self, request: &HttpRequest) -> Duration {
-        let answer = if request.method() == Method::Get {
-            MAX_BODY
-        } else {
-            0
-        };
-        self.cap(
-            u64::try_from(request.body().len())
-                .unwrap_or(u64::MAX)
-                .saturating_add(answer),
-        )
-    }
 }
 
 /// The time a response body may take from its head, for the length it declares
 /// ([`Bounds::cap`]). Checked between reads: a body that stops moving fails at the client's
 /// own stall bound instead.
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 pub(crate) struct BodyCap {
     began: std::time::Instant,
     allowed: Duration,
 }
 
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 impl BodyCap {
     /// Starts the clock for a body of `declared` bytes.
     #[expect(
@@ -347,7 +327,6 @@ impl BodyCap {
 
 /// The length a response declares and whether it has a body at all, for a client that reads
 /// whole answers.
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 #[derive(Clone, Copy)]
 pub(crate) struct Declared {
     len: Option<u64>,
@@ -355,7 +334,6 @@ pub(crate) struct Declared {
     head_only: bool,
 }
 
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 impl Declared {
     pub(crate) const fn new(len: Option<u64>, head_only: bool) -> Self {
         Self { len, head_only }
@@ -380,7 +358,6 @@ impl Declared {
 pub(crate) const MAX_BODY: u64 = 33_554_432;
 
 /// Maps an I/O failure kind to a transport kind, for every [`Transport`] built on sockets.
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 pub(crate) fn map_io(kind: io::ErrorKind) -> TransportError {
     if matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
         TransportError::Timeout
@@ -404,14 +381,18 @@ pub(crate) fn map_io(kind: io::ErrorKind) -> TransportError {
     }
 }
 
-/// A blocking HTTP client. It follows no redirects and retries nothing: both
-/// are decisions for the layers above.
+/// One part's work, as [`Transport::spawn`] takes it: send the part, report the answer to its
+/// upload. It reports its own end; nothing comes back through the transport.
+pub type Task = BoxFuture<'static, ()>;
+
+/// An HTTP client. It follows no redirects and retries nothing: both are decisions for the
+/// layers above.
 pub trait Transport: Send + Sync + 'static {
     /// Sends `request`.
     ///
     /// # Errors
     /// [`TransportError`] when no response arrived.
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError>;
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>>;
 
     /// Sends a GET whose answer's body the caller reads as it uses it, however long it is: a
     /// restore's whole object. A transport over sockets overrides it, so the body is read from
@@ -421,25 +402,15 @@ pub trait Transport: Send + Sync + 'static {
     ///
     /// # Errors
     /// [`TransportError`] when no response arrived.
-    fn open(&self, request: HttpRequest) -> Result<Opened, TransportError> {
-        let mut response = self.send(request)?;
-        let body = std::mem::take(&mut response.body);
-        // The head is whole; a body cut short shows as fewer bytes than declared.
-        response.body_complete = true;
-        Ok((response, Box::new(Held(io::Cursor::new(body)))))
-    }
-
-    /// Sends every request with at most `limit` in flight and returns their
-    /// results in request order. The default sends them one at a time.
-    fn send_many(
-        &self,
-        requests: Vec<HttpRequest>,
-        _limit: NonZeroUsize,
-    ) -> Vec<Result<HttpResponse, TransportError>> {
-        requests
-            .into_iter()
-            .map(|request| self.send(request))
-            .collect()
+    fn open(&self, request: HttpRequest) -> BoxFuture<'_, Result<Opened, TransportError>> {
+        Box::pin(async move {
+            let mut response = self.send(request).await?;
+            let body = std::mem::take(&mut response.body);
+            // The head is whole; a body cut short shows as fewer bytes than declared.
+            response.body_complete = true;
+            let body: Box<dyn Body> = Box::new(Held(io::Cursor::new(body)));
+            Ok((response, body))
+        })
     }
 
     /// [`Self::send`] for a request whose body is read while it is sent. The default reads
@@ -449,110 +420,158 @@ pub trait Transport: Send + Sync + 'static {
     /// # Errors
     /// [`TransportError`] when no response arrived, or the body's own failure: the request is
     /// then not sent, or ends short of the length it declared.
-    fn send_streamed(&self, request: StreamedRequest<'_>) -> Result<HttpResponse, TransportError> {
-        self.send(request.into_buffered()?)
+    fn send_streamed<'a>(
+        &'a self,
+        request: StreamedRequest<'a>,
+    ) -> BoxFuture<'a, Result<HttpResponse, TransportError>> {
+        Box::pin(async move { self.send(request.into_buffered().await?).await })
     }
 
-    /// Waits `wait` on the calling thread, between a part's attempts (`multipart.rs`). The
-    /// default waits for nothing, so the in-memory and fault-injecting transports stay
-    /// deterministic and a test records the waits instead; the socket clients sleep.
-    fn pause(&self, wait: Duration) {
+    /// Waits `wait`, between a part's attempts (`multipart.rs`). The default waits for
+    /// nothing, so the in-memory and fault-injecting transports stay deterministic and a test
+    /// records the waits instead; the socket client sleeps on its runtime's timer.
+    fn pause(&self, wait: Duration) -> BoxFuture<'_, ()> {
         let _ = wait;
+        Box::pin(std::future::ready(()))
     }
 
-    /// The lanes the parts of this store's uploads are sent on, at most `most` at once
-    /// (`lanes.rs`). The default has no thread: a part is sent by the call that started it,
-    /// so the in-memory and fault-injecting transports stay deterministic. The socket clients
-    /// give a [`Sender`](crate::Sender).
-    fn lanes(&self, most: NonZeroUsize) -> Arc<dyn Lanes> {
-        let _ = most;
-        Arc::new(Inline)
+    /// Runs a part's `task` beside the call that started it, without waiting for it: the upload
+    /// bounds how many it has started (`upload.rs`). The default runs it before returning
+    /// ([`run_inline`]).
+    fn spawn(&self, task: Task) {
+        run_inline(task);
+    }
+
+    /// Runs one started task on the caller when this transport has nothing else that will;
+    /// `false` when it ran none. A caller about to wait for a part asks this first, so the wait
+    /// cannot outlast the work. The default has nothing to run: its tasks ran in `spawn`.
+    fn help(&self) -> bool {
+        false
     }
 }
 
-/// What a request whose send panicked ends as, whichever thread ran it.
-pub(crate) const PANICKED: TransportError = TransportError::Io(io::ErrorKind::Other);
-
-/// The stack of a batch worker thread: an HTTPS request through ureq and rustls needs 48 KiB
-/// (see `lsr-replica`'s `stack` module), and this is about five times that.
-// Shuttle's threads have no stack size to set.
-#[cfg(not(shuttle))]
-pub(crate) const BATCH_STACK: usize = 256 * 1024;
-
-type Slots = Vec<Option<Result<HttpResponse, TransportError>>>;
-
-/// Starts one batch helper in `scope`; `None` when the OS refuses the thread.
-#[cfg(not(shuttle))]
-fn spawn_helper<'scope, F: FnOnce() + Send + 'scope>(
-    scope: &'scope thread::Scope<'scope, '_>,
-    work: F,
-) -> Option<thread::ScopedJoinHandle<'scope, ()>> {
-    thread::Builder::new()
-        .name("s3-batch".to_owned())
-        .stack_size(BATCH_STACK)
-        .spawn_scoped(scope, work)
-        .ok()
-}
-
-/// Shuttle's scoped threads have no builder, and its threads never fail to start.
-#[cfg(shuttle)]
-fn spawn_helper<'scope, F: FnOnce() + Send + 'scope>(
-    scope: &'scope thread::Scope<'scope, '_>,
-    work: F,
-) -> Option<thread::ScopedJoinHandle<'scope, ()>> {
-    Some(scope.spawn(work))
-}
-
-/// [`Transport::send_many`] for a blocking transport: the calling thread and up to `limit - 1`
-/// scoped threads (`s3-batch`, `BATCH_STACK` each) take requests from one queue in order. Every
-/// thread is joined before this returns. A thread the OS refuses only narrows the batch. A
-/// request whose send panicked is reported in its slot as an I/O failure, and the thread goes on.
-pub fn send_on_threads<T: Transport + ?Sized>(
-    transport: &T,
-    requests: Vec<HttpRequest>,
-    limit: NonZeroUsize,
-) -> Vec<Result<HttpResponse, TransportError>> {
-    let send = |request| transport.send(request);
-    let count = requests.len();
-    let helpers = limit.get().min(count).saturating_sub(1);
-    if helpers == 0 {
-        return requests.into_iter().map(send).collect();
+/// Runs `task` to its end on the calling thread, parking it while the task waits. For a
+/// transport with no runtime of its own (an in-memory store, the simulator's): what such a task
+/// waits on is a source that yields, which wakes it at once. A task waiting on a runtime's I/O
+/// would park this thread for good, so a socket client spawns onto its runtime instead.
+pub fn run_inline(mut task: Task) {
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    while task.as_mut().poll(&mut cx).is_pending() {
+        std::thread::park();
     }
-    let queue = Mutex::new(requests.into_iter().enumerate());
-    let slots: Mutex<Slots> = Mutex::new((0..count).map(|_| None).collect());
-    let work = || {
-        loop {
-            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-            let Some((at, request)) = next else { break };
-            let sent = panic::catch_unwind(AssertUnwindSafe(|| send(request)));
-            let result = sent.unwrap_or(Err(PANICKED));
-            if let Some(slot) = slots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_mut(at)
-            {
-                *slot = Some(result);
-            }
+}
+
+/// Wakes the thread [`run_inline`] parked.
+struct Unpark(std::thread::Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Runs `future` to its end for a caller that cannot wait on it, the credential chain's
+/// sources, on a thread of its own with a current-thread runtime of its own: the chain is asked
+/// from inside the store's futures, where the runtime that polls them cannot be blocked on.
+/// A runtime that cannot start, or a future that panics, is a failure of the request.
+pub(crate) fn block<T: Send>(
+    future: impl Future<Output = Result<T, TransportError>> + Send,
+) -> Result<T, TransportError> {
+    std::thread::scope(|scope| {
+        let ran = scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| TransportError::Io(err.kind()))?
+                .block_on(future)
+        });
+        ran.join()
+            .unwrap_or(Err(TransportError::Io(io::ErrorKind::Other)))
+    })
+}
+
+/// Which of the tasks started, counted from zero, lands next.
+#[cfg(any(test, feature = "testing"))]
+type Pick = Box<dyn FnMut(usize) -> usize + Send>;
+
+/// Parts a test drives: every task waits until the test, or a caller that waits for a part,
+/// lands one. A transport hands its tasks here from [`Transport::spawn`] and asks
+/// [`Manual::help`] from [`Transport::help`].
+#[cfg(any(test, feature = "testing"))]
+pub struct Manual {
+    tasks: std::sync::Mutex<std::collections::VecDeque<Task>>,
+    pick: std::sync::Mutex<Pick>,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl fmt::Debug for Manual {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Manual")
+            .field("started", &self.started())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Manual {
+    /// Tasks whose waiting callers land the one `pick` names, given how many are started
+    /// (taken modulo that count).
+    #[must_use]
+    pub fn new(pick: impl FnMut(usize) -> usize + Send + 'static) -> Self {
+        Self {
+            tasks: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            pick: std::sync::Mutex::new(Box::new(pick)),
         }
-    };
-    thread::scope(|scope| {
-        let handles: Vec<_> = (0..helpers)
-            .filter_map(|_| spawn_helper(scope, work))
-            .collect();
-        work();
-        for handle in handles {
-            // Sends cannot panic out of `work`, so a join has nothing to report.
-            match handle.join() {
-                Ok(()) | Err(_) => {}
-            }
-        }
-    });
-    slots
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-        .into_iter()
-        .map(|slot| slot.unwrap_or(Err(PANICKED)))
-        .collect()
+    }
+
+    fn tasks(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<Task>> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keeps `task` until it is landed or lost.
+    pub fn start(&self, task: Task) {
+        self.tasks().push_back(task);
+    }
+
+    /// How many tasks are started and have not run.
+    #[must_use]
+    pub fn started(&self) -> usize {
+        self.tasks().len()
+    }
+
+    /// Runs the task at `at`, counted from zero in the order they were started; `false` when
+    /// there is none.
+    pub fn land(&self, at: usize) -> bool {
+        self.take(at).map(run_inline).is_some()
+    }
+
+    /// Takes the task at `at` for the caller to run as it likes.
+    pub fn take(&self, at: usize) -> Option<Task> {
+        self.tasks().remove(at)
+    }
+
+    /// Drops the task at `at` without running it, as a process killed before the request
+    /// left would; `false` when there is none.
+    pub fn lose(&self, at: usize) -> bool {
+        self.take(at).is_some()
+    }
+
+    /// Lands the task the pick names; `false` when none is started.
+    pub fn help(&self) -> bool {
+        let started = self.started();
+        let Some(count) = std::num::NonZeroUsize::new(started) else {
+            return false;
+        };
+        let at = (self
+            .pick
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))(started)
+        .checked_rem(count.get());
+        at.is_some_and(|at| self.land(at))
+    }
 }
 
 #[cfg(test)]
@@ -560,7 +579,7 @@ pub(crate) mod slow_servers;
 #[cfg(test)]
 pub(crate) mod wire_proof;
 
-#[cfg(all(test, any(feature = "ureq", feature = "reqwest")))]
+#[cfg(test)]
 mod tests {
     use lsr_core::ReadLen;
 
@@ -604,275 +623,31 @@ mod tests {
     }
 }
 
-// Not under shuttle: its gauge blocks on std's condition variable, which shuttle cannot schedule.
 #[cfg(test)]
-#[cfg(not(shuttle))]
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "the gauge counts a few dozen requests"
-)]
-mod batch_tests {
-    use std::sync::Condvar;
-
-    use url::Url;
+mod manual_tests {
+    use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::request::Method;
-
-    /// Counts requests in flight. Each send waits until `limit` are in flight
-    /// at once (or every request has started), so a batch that can reach its
-    /// limit does, and the peak shows whether it ever passed it. A path that
-    /// starts `/fail` gets an error, `/panic` a panic.
-    struct Gauge {
-        limit: usize,
-        total: usize,
-        state: Mutex<(usize, usize, usize, bool)>,
-        changed: Condvar,
-    }
-
-    impl Gauge {
-        fn new(limit: usize, total: usize) -> Self {
-            Self {
-                limit,
-                total,
-                state: Mutex::new((0, 0, 0, false)),
-                changed: Condvar::new(),
-            }
-        }
-
-        fn peak(&self) -> usize {
-            self.state.lock().unwrap().2
-        }
-    }
-
-    impl Transport for Gauge {
-        #[expect(
-            clippy::panic_in_result_fn,
-            reason = "a `/panic` path panics on purpose"
-        )]
-        fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let (in_flight, started, peak, released) = &mut *state;
-            *in_flight += 1;
-            *started += 1;
-            *peak = (*peak).max(*in_flight);
-            if *in_flight >= self.limit || *started == self.total {
-                *released = true;
-            }
-            self.changed.notify_all();
-            let mut state = self
-                .changed
-                .wait_while(state, |s| !s.3)
-                .unwrap_or_else(PoisonError::into_inner);
-            state.0 -= 1;
-            drop(state);
-            let path = request.url().path().to_owned();
-            if path.starts_with("/fail") {
-                return Err(TransportError::ConnectionReset);
-            }
-            assert!(!path.starts_with("/panic"), "worker panic");
-            Ok(HttpResponse::new(200, Vec::new(), path.into_bytes(), true))
-        }
-    }
-
-    fn batch(paths: &[&str]) -> Vec<HttpRequest> {
-        paths
-            .iter()
-            .map(|path| {
-                let url = Url::parse(&format!("http://127.0.0.1{path}")).unwrap();
-                HttpRequest::for_test(Method::Get, url, Vec::new())
-            })
-            .collect()
-    }
-
-    fn bodies(
-        results: &[Result<HttpResponse, TransportError>],
-    ) -> Vec<Result<String, TransportError>> {
-        results
-            .iter()
-            .map(|r| {
-                r.as_ref()
-                    .map(|resp| String::from_utf8(resp.body().to_vec()).unwrap())
-                    .map_err(|err| *err)
-            })
-            .collect()
-    }
 
     #[test]
-    fn a_batch_reaches_its_limit_and_never_passes_it() {
-        let paths: Vec<String> = (0..23).map(|n| format!("/{n}")).collect();
-        let names: Vec<&str> = paths.iter().map(String::as_str).collect();
-        for limit in [1, 2, 3, 8] {
-            let gauge = Gauge::new(limit, names.len());
-            let got = send_on_threads(&gauge, batch(&names), NonZeroUsize::new(limit).unwrap());
-            assert_eq!(gauge.peak(), limit, "limit {limit}");
-            let want: Vec<Result<String, TransportError>> = paths.iter().cloned().map(Ok).collect();
-            assert_eq!(bodies(&got), want, "results come back in request order");
+    fn manual_tasks_land_what_they_are_told_to_and_lose_what_they_are_told_to() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let task = |n: u8| -> Task {
+            let order = Arc::clone(&order);
+            Box::pin(async move { order.lock().unwrap().push(n) })
+        };
+        // A waiting caller lands the newest.
+        let manual = Manual::new(|started| started - 1);
+        for n in 1..=4 {
+            manual.start(task(n));
         }
-    }
-
-    #[test]
-    fn a_failed_request_is_reported_in_its_own_slot() {
-        let gauge = Gauge::new(4, 5);
-        let got = send_on_threads(
-            &gauge,
-            batch(&["/a", "/fail", "/b", "/panic", "/c"]),
-            NonZeroUsize::new(4).unwrap(),
-        );
-        assert_eq!(
-            bodies(&got),
-            vec![
-                Ok("/a".to_owned()),
-                Err(TransportError::ConnectionReset),
-                Ok("/b".to_owned()),
-                Err(TransportError::Io(io::ErrorKind::Other)),
-                Ok("/c".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_default_batch_is_sequential() {
-        let gauge = Gauge::new(1, 3);
-        let got = gauge.send_many(batch(&["/x", "/y", "/z"]), NonZeroUsize::new(8).unwrap());
-        assert_eq!(gauge.peak(), 1);
-        assert_eq!(bodies(&got).len(), 3);
-    }
-}
-
-/// Schedule exploration of [`send_on_threads`] (`just shuttle`): many random interleavings, which
-/// the real-thread tests above sample only by luck. Each run checks the invariants its doc promises.
-#[cfg(test)]
-#[cfg(shuttle)]
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "the probe counts a few requests"
-)]
-mod shuttle_tests {
-    use shuttle::sync::atomic::{AtomicUsize, Ordering};
-    use url::Url;
-
-    use super::*;
-    use crate::request::Method;
-
-    fn iterations() -> usize {
-        std::env::var("SHUTTLE_ITERATIONS")
-            .ok()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(200)
-    }
-
-    /// A transport that yields inside every send, so the scheduler may switch threads there.
-    /// It counts sends per request, the peak in flight, and finished sends.
-    struct Probe {
-        sent: Vec<AtomicUsize>,
-        in_flight: AtomicUsize,
-        peak: AtomicUsize,
-        finished: AtomicUsize,
-    }
-
-    impl Probe {
-        fn new(count: usize) -> Self {
-            Self {
-                sent: (0..count).map(|_| AtomicUsize::new(0)).collect(),
-                in_flight: AtomicUsize::new(0),
-                peak: AtomicUsize::new(0),
-                finished: AtomicUsize::new(0),
-            }
-        }
-    }
-
-    impl Transport for Probe {
-        fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-            let path = request.url().path().to_owned();
-            let at: usize = path
-                .trim_start_matches("/fail")
-                .trim_start_matches("/panic")
-                .trim_start_matches('/')
-                .parse()
-                .unwrap_or(usize::MAX);
-            if let Some(count) = self.sent.get(at) {
-                count.fetch_add(1, Ordering::SeqCst);
-            }
-            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak.fetch_max(now, Ordering::SeqCst);
-            thread::yield_now();
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            self.finished.fetch_add(1, Ordering::SeqCst);
-            if path.starts_with("/fail") {
-                return Err(TransportError::ConnectionReset);
-            }
-            Ok(HttpResponse::new(200, Vec::new(), path.into_bytes(), true))
-        }
-    }
-
-    fn request(path: &str) -> HttpRequest {
-        let url = Url::parse(&format!("http://127.0.0.1{path}")).unwrap();
-        HttpRequest::for_test(Method::Get, url, Vec::new())
-    }
-
-    /// Request `n` is `/n` or `/fail/n`: its index rides in the path. (No panicking request here:
-    /// shuttle's panic hook fails the schedule on any panic, even one `send_on_threads` catches.
-    /// The std test `a_failed_request_is_reported_in_its_own_slot` covers that path.)
-    fn path(n: usize) -> String {
-        match n % 5 {
-            1 | 3 => format!("/fail/{n}"),
-            _ => format!("/{n}"),
-        }
-    }
-
-    fn check(count: usize, limit: usize) {
-        let probe = Probe::new(count);
-        let requests = (0..count).map(|n| request(&path(n))).collect();
-        let got = send_on_threads(&probe, requests, NonZeroUsize::new(limit).unwrap());
-        assert_eq!(got.len(), count, "one result per request");
-        for (n, result) in got.iter().enumerate() {
-            let want = path(n);
-            match result {
-                Ok(response) => {
-                    assert_eq!(
-                        response.body(),
-                        want.as_bytes(),
-                        "slot {n} holds its own answer"
-                    );
-                }
-                Err(err) => {
-                    assert!(want.starts_with("/fail"), "slot {n} failed without cause");
-                    assert_eq!(
-                        *err,
-                        TransportError::ConnectionReset,
-                        "slot {n}'s error is its own"
-                    );
-                }
-            }
-        }
-        for (n, sent) in probe.sent.iter().enumerate() {
-            assert_eq!(
-                sent.load(Ordering::SeqCst),
-                1,
-                "request {n} was sent exactly once"
-            );
-        }
-        assert!(
-            probe.peak.load(Ordering::SeqCst) <= limit,
-            "never more than `limit` in flight"
-        );
-        assert_eq!(
-            probe.in_flight.load(Ordering::SeqCst),
-            0,
-            "nothing in flight after return"
-        );
-        assert_eq!(
-            probe.finished.load(Ordering::SeqCst),
-            count,
-            "every send ended before return"
-        );
-    }
-
-    #[test]
-    fn a_batch_loses_nothing_and_passes_no_limit_under_any_schedule() {
-        for (count, limit) in [(5, 2), (6, 3), (4, 8), (7, 1)] {
-            shuttle::check_random(move || check(count, limit), iterations());
-        }
+        assert_eq!(manual.started(), 4);
+        assert!(manual.land(1));
+        assert!(manual.lose(0));
+        assert!(manual.help());
+        assert!(manual.help());
+        assert!(!manual.help());
+        assert!(!manual.land(0));
+        assert_eq!(*order.lock().unwrap(), [2, 4, 3]);
     }
 }

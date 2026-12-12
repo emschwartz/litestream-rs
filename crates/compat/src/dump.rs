@@ -32,7 +32,7 @@ use lsr_config::{
     Credentials, DbConfig, DbSource, Env, Expand, GoConfig, GoDuration, ReplicaConfig, ReplicaKind,
     ReplicaPlan,
 };
-use lsr_store_s3::{CredentialChain, S3Credentials, SystemClock, Transport, UreqTransport};
+use lsr_store_s3::{CredentialChain, ReqwestTransport, S3Credentials, SystemClock, Transport};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CompatError;
@@ -508,7 +508,7 @@ fn resolve(credentials: &Credentials, region: &str, env: &DumpEnv) -> DumpCreden
     let env = env.clone();
     let chain = CredentialChain::with_env(move |name| env.var_or_home(name));
     // No TLS provider: the sources that fetch over HTTP are not built, as in the daemon.
-    let chain = match UreqTransport::new(Duration::from_secs(5)) {
+    let chain = match ReqwestTransport::for_credentials(Duration::from_secs(5)) {
         Ok(transport) => {
             let transport: Arc<dyn Transport> = Arc::new(transport);
             chain.with_transport(transport, Arc::new(SystemClock))

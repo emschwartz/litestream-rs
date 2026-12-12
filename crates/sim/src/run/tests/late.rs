@@ -199,11 +199,11 @@ fn a_late_part_is_judged_by_when_it_was_sent() {
         });
         let (wire, key) = (wire(&runner), staged_key(9));
         let create = build.create_multipart(now, &key, now).unwrap();
-        let id = parse_create(&wire.send(create).unwrap()).unwrap();
+        let id =
+            parse_create(&lsr_core::conformance::block_on(wire.send(create)).unwrap()).unwrap();
         let one = lsr_core::PartNumber::new(1).unwrap();
         let part = || build.upload_part(now, &key, &id, one, vec![7; 64]).unwrap();
-        let etag = wire
-            .send(part())
+        let etag = lsr_core::conformance::block_on(wire.send(part()))
             .unwrap()
             .header("etag")
             .unwrap()
@@ -211,13 +211,18 @@ fn a_late_part_is_judged_by_when_it_was_sent() {
         let late = || {
             let on = Shape::UploadPart;
             wire.push(Fault::LandsLate { on });
-            wire.send(part()).unwrap_err();
+            lsr_core::conformance::block_on(wire.send(part())).unwrap_err();
         };
         if !after_the_end {
             late();
         }
         let complete = build.complete_multipart(now, &key, &id, &[etag]).unwrap();
-        assert_eq!(wire.send(complete).unwrap().status(), 200);
+        assert_eq!(
+            lsr_core::conformance::block_on(wire.send(complete))
+                .unwrap()
+                .status(),
+            200
+        );
         if after_the_end {
             late();
         }

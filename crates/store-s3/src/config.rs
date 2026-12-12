@@ -63,13 +63,9 @@ pub enum ConfigError {
     /// The CA file is over 4 MiB, far more than a full system bundle.
     #[error("the CA file is larger than 4 MiB")]
     CaFileTooLarge,
-    /// A CA file on macOS or Windows under the ureq client, which can use the operating system's
-    /// verifier or a list of roots but not the verifier with extra roots. Refused rather than
-    /// trusting a list in the verifier's place, which would drop its own checks.
-    #[error(
-        "a CA file cannot be added to the operating system's certificate verifier that the ureq HTTP client uses on macOS and Windows; add the CA to the system's certificate store instead, or build the store over ReqwestTransport"
-    )]
-    CaFileWithPlatformVerifier,
+    /// The HTTP client could not be built (its TLS backend did not start).
+    #[error("the HTTP client could not be built")]
+    HttpClient,
     /// A block of the CA file is not well-formed PEM: no end line, or bad base64.
     #[error("the CA file holds a malformed PEM block")]
     CaFileMalformed,

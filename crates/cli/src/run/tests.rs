@@ -92,7 +92,8 @@ impl Transport for Shared {
     fn send(
         &self,
         request: lsr_store_s3::HttpRequest,
-    ) -> Result<lsr_store_s3::HttpResponse, lsr_store_s3::TransportError> {
+    ) -> lsr_core::BoxFuture<'_, Result<lsr_store_s3::HttpResponse, lsr_store_s3::TransportError>>
+    {
         self.0.send(request)
     }
 }

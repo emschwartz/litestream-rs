@@ -84,7 +84,8 @@ pub enum StartError {
         /// The version numbers of the verified builds, oldest first.
         verified: &'static [std::ffi::c_int],
     },
-    /// The replicator thread could not be started. Each database needs its own thread
+    /// The replicator thread, or the runtime its store runs on (one worker thread, see
+    /// `lsr_replica::block_on`), could not be started. Each database needs threads of its own
     /// (`lsr_replica::stack`), so the usual cause is the process's thread limit.
     #[error(
         "the replicator thread cannot be started ({kind:?}): each database runs on a thread of its own, and the process may be at its thread limit (RLIMIT_NPROC, kernel.threads-max) or out of memory"

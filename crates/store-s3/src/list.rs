@@ -93,15 +93,19 @@ impl<'a, T: Transport> Run<'a, T> {
         !matches!(self.paging, Paging::Done) && self.pending.len() <= self.want
     }
 
-    fn page_request(&self) -> Result<HttpRequest, StoreError> {
+    async fn page_request(&self) -> Result<HttpRequest, StoreError> {
         let (level, size) = (self.level, self.page_size);
         match &self.paging {
-            Paging::Next(token) => self
-                .inner
-                .request(OP, |b, now| b.list_continue(now, level, token, size)),
-            Paging::Start | Paging::Done => self
-                .inner
-                .request(OP, |b, now| b.list_page(now, level, self.cursor, size)),
+            Paging::Next(token) => {
+                self.inner
+                    .request(OP, |b, now| b.list_continue(now, level, token, size))
+                    .await
+            }
+            Paging::Start | Paging::Done => {
+                self.inner
+                    .request(OP, |b, now| b.list_page(now, level, self.cursor, size))
+                    .await
+            }
         }
     }
 
@@ -166,7 +170,7 @@ impl<'a, T: Transport> Run<'a, T> {
 }
 
 impl<T: Transport> Inner<T> {
-    pub(crate) fn list(
+    pub(crate) async fn list(
         &self,
         level: Level,
         after: Option<TxidRange>,
@@ -176,8 +180,8 @@ impl<T: Transport> Inner<T> {
         let mut run = Run::new(self, level, after, limit.get());
         while run.needs_page() {
             self.within_budget(OP, start)?;
-            let request = run.page_request()?;
-            let response = self.send(OP, request)?;
+            let request = run.page_request().await?;
+            let response = self.send(OP, request).await?;
             run.accept(&response)?;
         }
         Ok(run.finish(after, limit))
@@ -185,7 +189,7 @@ impl<T: Transport> Inner<T> {
 
     /// Several listings at once, each page judged exactly as [`Self::list`] judges it. A
     /// failed listing stops; the rest go on.
-    pub(crate) fn list_many(
+    pub(crate) async fn list_many(
         &self,
         pages: &[ListAt],
         limit: PageLimit,
@@ -195,7 +199,7 @@ impl<T: Transport> Inner<T> {
             .iter()
             .map(|at| Ok(Run::new(self, at.level, at.after, limit.get())))
             .collect();
-        while self.list_round(&mut runs, start) {}
+        while self.list_round(&mut runs, start).await {}
         runs.into_iter()
             .zip(pages)
             .map(|(run, at)| run.map(|run| run.finish(at.after, limit)))
@@ -203,7 +207,11 @@ impl<T: Transport> Inner<T> {
     }
 
     /// One batch round; returns whether any page was asked for.
-    fn list_round(&self, runs: &mut [Result<Run<'_, T>, StoreError>], start: Timestamp) -> bool {
+    async fn list_round(
+        &self,
+        runs: &mut [Result<Run<'_, T>, StoreError>],
+        start: Timestamp,
+    ) -> bool {
         let active: Vec<usize> = (0..runs.len())
             .filter(|&at| matches!(runs.get(at), Some(Ok(run)) if run.needs_page()))
             .collect();
@@ -213,10 +221,11 @@ impl<T: Transport> Inner<T> {
         let budget = self.within_budget(OP, start);
         let (mut requests, mut sent_for, mut failed) = (Vec::new(), Vec::new(), Vec::new());
         for at in active {
-            let built = budget.clone().and_then(|()| match runs.get(at) {
-                Some(Ok(run)) => run.page_request(),
-                Some(Err(_)) | None => Err(invalid_data(OP)),
-            });
+            let built = match (budget.clone(), runs.get(at)) {
+                (Err(err), _) => Err(err),
+                (Ok(()), Some(Ok(run))) => run.page_request().await,
+                (Ok(()), Some(Err(_)) | None) => Err(invalid_data(OP)),
+            };
             match built {
                 Ok(request) => {
                     requests.push(request);
@@ -225,7 +234,9 @@ impl<T: Transport> Inner<T> {
                 Err(err) => failed.push((at, err)),
             }
         }
-        let answers = self.send_many(OP, self.width(BatchKind::Lists), requests);
+        let answers = self
+            .send_many(OP, self.width(BatchKind::Lists), requests)
+            .await;
         for (at, answer) in sent_for.into_iter().zip(answers) {
             let Some(slot) = runs.get_mut(at) else {
                 continue;

@@ -1,12 +1,11 @@
-diff --git a/crates/store-s3/src/reqwest_transport.rs b/crates/store-s3/src/reqwest_transport.rs
 --- a/crates/store-s3/src/reqwest_transport.rs
 +++ b/crates/store-s3/src/reqwest_transport.rs
-@@ -395,7 +395,7 @@
-     bounds: Bounds,
-     sent: u64,
- ) -> Result<HttpResponse, TransportError> {
--    let mut response = tokio::time::timeout(bounds.cap(sent), builder.send())
-+    let mut response = tokio::time::timeout(bounds.stall(), builder.send())
-         .await
-         .map_err(|_elapsed| TransportError::Timeout)?
-         .map_err(|err| map_error(&err))?;
+@@ -170,7 +170,7 @@
+         progress: &Progress,
+         sent: u64,
+     ) -> Result<reqwest::Response, TransportError> {
+-        let sending = pin!(tokio::time::timeout(self.bounds.cap(sent), builder.send()));
++        let sending = pin!(tokio::time::timeout(self.bounds.stall(), builder.send()));
+         let watch = pin!(progress.stalled(self.bounds.stall()));
+         match select(sending, watch).await {
+             Either::Left((Ok(answered), _)) => answered.map_err(|err| map_error(&err)),
