@@ -1318,9 +1318,7 @@ impl Runner {
         self.denials_baseline();
         drop(self.w.remote_recorder.take_listed());
         drop(self.w.remote_recorder.take_whole_reads());
-        let faults0 = self.w.read_faults_baseline();
         let ended = self.run_one(plan);
-        self.w.note_read_faults(faults0);
         self.attempt_reads
             .extend(self.w.remote_recorder.take_whole_reads());
         let mut shown = self.w.remote_recorder.take_listed();
@@ -3735,7 +3733,12 @@ impl Runner {
                 self.w.staged_deleted.push(key);
                 self.report.reach.bump("outside_delete.in_doubt");
             } else {
-                self.w.staged_deleted_landed.push(key);
+                let landed = crate::oracle::LandedDelete {
+                    key,
+                    at: self.w.remote_recorder.len(),
+                    flips: self.w.remote_faults.flips_at().len(),
+                };
+                self.w.staged_deleted_landed.push(landed);
                 self.report.reach.bump("outside_delete.nothing_in_flight");
             }
         }

@@ -170,6 +170,10 @@ struct FaultState {
     kept_then_removed: Vec<FileKey>,
     // Objects a flipped byte reached on a read, once per such read.
     flipped: Vec<FileKey>,
+    // The same reads, each with the length of `positions` when it returned, when that is set.
+    flips_at: Vec<(usize, FileKey)>,
+    // The recorder whose length places each flipped read ([`Faults::positioned_by`]).
+    positions: Option<RecorderLog>,
     // Reads, listings and created-at times one batch may hold.
     widths: [NonZeroUsize; 3],
     // Batch calls that held more than one item.
@@ -188,6 +192,14 @@ pub fn timed_out(op: StoreOp) -> StoreError {
 }
 
 impl FaultState {
+    /// Notes a read of `key` that a flipped byte reached.
+    fn note_flip(&mut self, key: FileKey) {
+        self.flipped.push(key);
+        if let Some(log) = &self.positions {
+            self.flips_at.push((log.len(), key));
+        }
+    }
+
     fn count(&mut self, op: StoreOp) -> &mut u32 {
         match op {
             StoreOp::List => &mut self.lists,
@@ -415,6 +427,14 @@ impl FaultHandle {
         lock(&self.state).flipped.clone()
     }
 
+    /// The reads [`Self::flipped`] lists, each with the length of the recorder
+    /// [`Faults::positioned_by`] named when the read returned: a read placed at `n` came after
+    /// the recorder's first `n` events and before the rest.
+    #[must_use]
+    pub fn flips_at(&self) -> Vec<(usize, FileKey)> {
+        lock(&self.state).flips_at.clone()
+    }
+
     /// Lets a batch of `kind` hold `width` items. Callers then take their
     /// batched paths; the batch still runs one item at a time, last item
     /// first (see [`Faults`]), so the run stays deterministic.
@@ -542,6 +562,8 @@ impl<S> Faults<S> {
             deleting: Vec::new(),
             kept_then_removed: Vec::new(),
             flipped: Vec::new(),
+            flips_at: Vec::new(),
+            positions: None,
             rejected: Vec::new(),
             widths: [NonZeroUsize::MIN; 3],
             batched: 0,
@@ -554,6 +576,14 @@ impl<S> Faults<S> {
             volatile: None,
             raw: None,
         }
+    }
+
+    /// Places each flipped read by the length of `log` when it returned
+    /// ([`FaultHandle::flips_at`]).
+    #[must_use]
+    pub fn positioned_by(self, log: RecorderLog) -> Self {
+        lock(&self.state).positions = Some(log);
+        self
     }
 
     /// Lets [`FaultShape::CorruptPublish`] change the bytes of an object it
@@ -654,7 +684,7 @@ impl Opened for FaultsOpened {
             if let Verdict::Flip(at) = verdict
                 && flip(&mut bytes, offset, at)
             {
-                lock(&self.state).flipped.push(self.key);
+                lock(&self.state).note_flip(self.key);
             }
             Ok(bytes)
         })
@@ -697,7 +727,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         if let Verdict::Flip(at) = verdict
             && flip(&mut bytes, offset, at)
         {
-            lock(&self.state).flipped.push(*key);
+            lock(&self.state).note_flip(*key);
         }
         Ok(bytes)
     }
@@ -736,7 +766,7 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
         if let Verdict::Flip(at) = verdict
             && flip(&mut bytes, 0, at)
         {
-            lock(&self.state).flipped.push(file.key);
+            lock(&self.state).note_flip(file.key);
         }
         Ok((bytes, created_at))
     }

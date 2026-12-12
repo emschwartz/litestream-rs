@@ -497,3 +497,80 @@ fn a_remote_delete_drops_the_kept_bytes_of_its_keys() {
     w.remote_delete(&[key]).unwrap();
     assert!(w.remote_recorder.body(&key, digest).is_none());
 }
+/// How the history of D613's excuse goes in [`torn_reput`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reput {
+    /// Two reads of the key come back flipped, then it is put again.
+    TornFirst,
+    /// It is put again, then two reads of it come back flipped.
+    TornAfter,
+    /// Reads stay honest, and the store keeps the second put one byte short.
+    KeptShort,
+}
+
+/// The keys [`World::sent_twice_outside`] excuses after key 3 is put, deleted from staging with
+/// its put landed (recorded when `deleted`), and its second content put as `how` says.
+fn torn_reput(deleted: bool, how: Reput) -> Vec<FileKey> {
+    let mut w = world();
+    let key = crate::testkit::fkey(0, 3, 3);
+    put(&w.remote, &key, &crate::testkit::ltx(3, 3, 1, 1, None));
+    if deleted {
+        w.staged_deleted_landed.push(crate::oracle::LandedDelete {
+            key,
+            at: w.remote_recorder.len(),
+            flips: w.remote_faults.flips_at().len(),
+        });
+    }
+    let torn = |w: &World| {
+        let len = lsr_core::ReadLen::new(1 << 16).unwrap();
+        for ahead in 0..2 {
+            let shape = FaultShape::FlipByteOnRead { at: 8 };
+            w.remote_faults.push_in(StoreOp::Read, ahead, shape);
+        }
+        for _ in 0..2 {
+            block_on(w.remote.read(&key, 0, len)).unwrap();
+        }
+    };
+    match how {
+        Reput::TornFirst => torn(&w),
+        Reput::KeptShort => w
+            .remote_faults
+            .push_in(StoreOp::Upload, 0, FaultShape::SizeMismatch),
+        Reput::TornAfter => {}
+    }
+    put(&w.remote, &key, &crate::testkit::ltx(3, 3, 1, 2, None));
+    if how == Reput::KeptShort {
+        assert!(
+            w.remote_faults.dealt().contains(&key),
+            "the store kept it short"
+        );
+    }
+    if how == Reput::TornAfter {
+        torn(&w);
+    }
+    w.sent_twice_outside().iter().map(|sent| sent.key).collect()
+}
+
+/// D613's excuse reaches the world's own records: a landed staged file deleted from outside and
+/// put again after two reads of it came back flipped is excused; the same history for a key no
+/// outside hand deleted is not, so the excuse is not every key whose put was not in doubt.
+#[test]
+fn only_a_landed_key_deleted_from_staging_is_excused_after_torn_reads() {
+    let key = crate::testkit::fkey(0, 3, 3);
+    assert_eq!(torn_reput(true, Reput::TornFirst), vec![key]);
+    assert!(torn_reput(false, Reput::TornFirst).is_empty());
+}
+
+/// A read is placed where it returned, not where its tick began: reads that come back flipped
+/// only after the second put excuse nothing.
+#[test]
+fn torn_reads_after_the_second_put_excuse_nothing() {
+    assert!(torn_reput(true, Reput::TornAfter).is_empty());
+}
+
+/// Damage the store dealt to an upload is no read of the replica: with honest reads, a second
+/// put the store kept short excuses nothing.
+#[test]
+fn upload_damage_without_a_torn_read_excuses_nothing() {
+    assert!(torn_reput(true, Reput::KeptShort).is_empty());
+}

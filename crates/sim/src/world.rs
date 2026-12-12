@@ -342,14 +342,11 @@ pub struct World {
     /// id and one key ([`World::sent_twice_outside`]).
     pub staged_deleted: Vec<FileKey>,
     /// The newest staged files an outside hand deleted after their put had landed, with nothing
-    /// in flight. Such a key is excused only once a read of the replica's copy came back faulted
-    /// before the key was put again ([`World::read_faulted`]): a start while staging is behind
-    /// may then take the torn copy for its own and put a local course's file over it, the case
-    /// `docs/decisions/D604.md` accepts (`docs/decisions/D613.md`).
-    pub staged_deleted_landed: Vec<FileKey>,
-    /// Replica keys the engine's reads met faulted (a flipped byte, or an object the store
-    /// damaged), each with the replica recorder's length when the tick that met it began.
-    pub read_faulted: Vec<(usize, FileKey)>,
+    /// in flight, each with where the replica's recorder and flipped reads stood. A start while staging
+    /// is behind may read the replica's copy torn, take it for its own and put a local course's
+    /// file over it, the case `docs/decisions/D604.md` accepts; these keys are excused for that
+    /// alone ([`World::sent_twice_outside`], `docs/decisions/D613.md`).
+    pub staged_deleted_landed: Vec<crate::oracle::LandedDelete>,
     /// The keys another hand changed at the store, each with the replica recorder's length then:
     /// every put of the other writer's, and every late put that landed over a file of the other
     /// writer's. A merge that read one of them may be sent again with other pages
@@ -445,6 +442,7 @@ fn remote_stack(
     }
     let log = recorder.log();
     let store = Faults::new(YieldEachCall::new(recorder), Vec::new(), seed)
+        .positioned_by(log.clone())
         .corrupting_through(raw.clone())
         .hanging_through(stall.clone(), crate::remote::client_timeout());
     (store, log)
@@ -544,7 +542,6 @@ impl World {
             lost: BTreeSet::new(),
             staged_deleted: Vec::new(),
             staged_deleted_landed: Vec::new(),
-            read_faulted: Vec::new(),
             foreign: Vec::new(),
             resurrected: 0,
             go: crate::go_writer::GoWriter::default(),
@@ -1895,50 +1892,25 @@ impl World {
 
     /// The keys of [`World::staged_deleted`] that the replica was sent with two contents, each
     /// with the contents: after the deletion nothing says which one the key holds. With them,
-    /// the keys of [`World::staged_deleted_landed`] sent a second content after a read of the
-    /// replica's copy came back faulted.
+    /// the keys of [`World::staged_deleted_landed`] put again as `docs/decisions/D604.md`
+    /// accepts ([`crate::oracle::sent_twice_after_torn_reads`]).
     #[must_use]
     pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
         let mut twice =
             crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.staged_deleted);
-        let landed: Vec<FileKey> = self
+        let landed: Vec<crate::oracle::LandedDelete> = self
             .staged_deleted_landed
             .iter()
-            .filter(|key| !self.staged_deleted.contains(key))
+            .filter(|deleted| !self.staged_deleted.contains(&deleted.key))
             .copied()
             .collect();
-        twice.extend(crate::oracle::sent_twice_after_faulted_read(
+        twice.extend(crate::oracle::sent_twice_after_torn_reads(
             &self.model,
             &self.remote_recorder,
             &landed,
-            &self.read_faulted,
+            &self.remote_faults.flips_at(),
         ));
         twice
-    }
-
-    /// Notes the replica keys the engine's reads met faulted in the tick that began when the
-    /// fault layer had flipped `flipped` reads and dealt `dealt` objects, and the replica's
-    /// recorder held `at` events.
-    pub fn note_read_faults(&mut self, (flipped, dealt, at): (usize, usize, usize)) {
-        let met: Vec<FileKey> = (self.remote_faults.flipped().into_iter().skip(flipped))
-            .chain(self.remote_faults.dealt().into_iter().skip(dealt))
-            .collect();
-        for key in met {
-            if !self.read_faulted.contains(&(at, key)) {
-                self.read_faulted.push((at, key));
-            }
-        }
-    }
-
-    /// Where the replica's recorder holds the faulted-read baseline [`Self::note_read_faults`]
-    /// takes.
-    #[must_use]
-    pub fn read_faults_baseline(&self) -> (usize, usize, usize) {
-        (
-            self.remote_faults.flipped().len(),
-            self.remote_faults.dealt().len(),
-            self.remote_recorder.len(),
-        )
     }
 
     /// The keys the engine may delete whatever retention keeps: those whose commit the store

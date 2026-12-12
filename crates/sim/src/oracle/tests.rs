@@ -280,18 +280,22 @@ fn a_key_sent_twice_after_an_outside_staged_delete_may_hold_other_bytes() {
     assert_eq!(done.write_once_excused, 1);
 }
 
-/// A staged file deleted from outside after its put landed: its key may hold other bytes only
-/// when a read of it met a fault before the second put (docs/decisions/D613.md). No fault, a
-/// fault on another key, or one met after the second put leaves the rewrite judged.
+/// A staged file deleted from outside after its put landed may hold other bytes only as
+/// docs/decisions/D604.md accepts (docs/decisions/D613.md): its second content is the first put
+/// the replica takes after the deletion, and two reads of it came back flipped in between.
 #[test]
-fn a_landed_key_put_again_is_excused_only_after_a_faulted_read_of_it() {
+fn a_landed_key_put_again_is_excused_only_as_the_first_put_after_two_torn_reads() {
     let f = fixture();
-    let before = f.recorder.len();
+    let put_at = f.recorder.len();
     put(&f.store, 0, 3, 3, &ltx(3, 3, 1, 12, None));
-    let after = f.recorder.len();
     let key = fkey(0, 3, 3);
-    let judge = |faulted: &[(usize, FileKey)]| {
-        let sent = sent_twice_after_faulted_read(&f.model, &f.recorder, &[key], faulted);
+    let judge = |flips: &[(usize, FileKey)], at: usize| {
+        // One flipped read of the key came before the deletion.
+        let landed = [LandedDelete { key, at, flips: 1 }];
+        let flips: Vec<(usize, FileKey)> = std::iter::once((at, key))
+            .chain(flips.iter().copied())
+            .collect();
+        let sent = sent_twice_after_torn_reads(&f.model, &f.recorder, &landed, &flips);
         check_with(
             &f.model,
             &f.recorder,
@@ -303,11 +307,27 @@ fn a_landed_key_put_again_is_excused_only_after_a_faulted_read_of_it() {
             },
         )
     };
-    for faulted in [vec![], vec![(before, fkey(0, 2, 2))], vec![(after, key)]] {
-        let got = judge(&faulted).unwrap_err();
+    let torn = [(put_at, key), (put_at, key)];
+    let other = fkey(0, 2, 2);
+    let refused: [(&[(usize, FileKey)], usize); 6] = [
+        // No read came back flipped since the deletion.
+        (&[], put_at),
+        // One read since the deletion, where D604 needs two; the one before it does not count.
+        (&[(put_at, key)], put_at),
+        // Reads of another key.
+        (&[(put_at, other), (put_at, other)], put_at),
+        // Reads placed after the second put.
+        (&[(put_at + 1, key), (put_at + 1, key)], put_at),
+        // Another put landed between the deletion and the second put.
+        (&torn, put_at - 1),
+        // The deletion came after the second put.
+        (&torn, put_at + 1),
+    ];
+    for (flips, at) in refused {
+        let got = judge(flips, at).unwrap_err();
         assert!(matches!(got, Violation::KeyRewritten { .. }), "{got:?}");
     }
-    assert_eq!(judge(&[(before, key)]).unwrap().write_once_excused, 1);
+    assert_eq!(judge(&torn, put_at).unwrap().write_once_excused, 1);
 }
 
 /// A compacted key put again with other pages: no transaction id changes commit, so only the

@@ -977,30 +977,57 @@ pub(crate) fn put_commit(
         .or_else(|| model.find(salts, end, at))
 }
 
-/// The keys among `landed` (staged files deleted from outside after their put landed) that the
-/// recorder shows put with two contents, where a read of the key met a fault (`faulted`: the
-/// recorder's length when the tick that met it began, and the key) no later than the put of
-/// the second content. That is the overwrite `docs/decisions/D604.md` accepts: a start behind
-/// the replica takes the copy that read torn for its own and puts its file over it
-/// (`docs/decisions/D613.md`). A fault met only after the second put excuses nothing.
-pub(crate) fn sent_twice_after_faulted_read(
+/// A newest staged file an outside hand deleted after its put landed, with where the replica's
+/// recorder and the fault layer's flipped reads stood at the deletion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LandedDelete {
+    /// The deleted file's key.
+    pub key: FileKey,
+    /// The replica recorder's length.
+    pub at: usize,
+    /// The flipped reads the fault layer had counted ([`crate::store::FaultHandle::flips_at`]).
+    pub flips: usize,
+}
+
+/// The keys of `landed` put again as `docs/decisions/D604.md` accepts: the put of the key's
+/// second content is the first put the replica took since the deletion, and at least two reads
+/// of the key returned flipped bytes after the deletion and before that put. `flips` holds every
+/// flipped read in order, each with the recorder's length when it returned. D604's tail judge
+/// takes a copy that "reads torn on two reads" for its own torn upload and puts the local
+/// course's file over it before anything else it uploads (`docs/decisions/D613.md`).
+pub(crate) fn sent_twice_after_torn_reads(
     model: &Model,
     recorder: &RecorderLog,
-    landed: &[FileKey],
-    faulted: &[(usize, FileKey)],
+    landed: &[LandedDelete],
+    flips: &[(usize, FileKey)],
 ) -> Vec<SentTwice> {
     let events = recorder.events();
-    sent_twice_of(model, recorder, landed)
+    let keys: Vec<FileKey> = landed.iter().map(|deleted| deleted.key).collect();
+    sent_twice_of(model, recorder, &keys)
         .into_iter()
         .filter(|sent| {
-            second_content_at(&events, sent.key).is_some_and(|put| {
-                faulted
-                    .iter()
-                    .any(|(at, key)| *key == sent.key && *at <= put)
-            })
+            let Some(put) = second_content_at(&events, sent.key) else {
+                return false;
+            };
+            landed
+                .iter()
+                .filter(|deleted| deleted.key == sent.key && deleted.at <= put)
+                .any(|deleted| {
+                    let first = (events.iter().enumerate().skip(deleted.at))
+                        .find(|(_, event)| matches!(event, RecorderEvent::Put { .. }))
+                        .map(|(at, _)| at);
+                    let torn = (flips.iter().skip(deleted.flips))
+                        .filter(|(at, flipped)| *flipped == sent.key && *at <= put)
+                        .count();
+                    first == Some(put) && torn >= TORN_READS
+                })
         })
         .collect()
 }
+
+/// The reads of one object that D604's tail judge needs to come back wrong before it takes the
+/// object for its own torn upload.
+const TORN_READS: usize = 2;
 
 /// The recorder position of the first put of `key` whose bytes differ from its first put's.
 fn second_content_at(events: &[RecorderEvent], key: FileKey) -> Option<usize> {
