@@ -1085,8 +1085,7 @@ impl Runner {
         at: usize,
     ) {
         let raw = self.w.staging_recorder.events();
-        let (events, _) = crate::slot::as_staged(&raw, self.staging_seen);
-        for (index, event) in events.iter().enumerate().skip(self.staging_seen) {
+        for (index, event) in raw.iter().enumerate().skip(self.staging_seen) {
             let newest_commit = match in_tick {
                 Some((commit, from)) if index >= from => Some(commit),
                 Some(_) | None => began,
@@ -1136,7 +1135,7 @@ impl Runner {
                 self.report.seen.push(Seen::Snapshot(key.range().max()));
             }
         }
-        self.staging_seen = events.len();
+        self.staging_seen = raw.len();
     }
 
     fn follow(&self, next: Next) {
@@ -1235,21 +1234,10 @@ impl Runner {
     /// Every file this tick staged from the WAL holds frames that are durable: the
     /// engine's sync before staging, which a disk only fails to honour when it lies (that
     /// scenario says so) or after an earlier failed sync of the same generation. A file is
-    /// staged where it is first written, at level 0 or in a local course's slot; its move up
-    /// from the slot stages nothing ([`crate::slot`]).
+    /// staged where it is first written.
     fn judge_staged_durable(&mut self) -> Result<(), Violation> {
         let raw = self.w.staging_recorder.events();
-        let (events, slot) = crate::slot::as_staged(&raw, self.staging_seen);
-        for (key, n) in [
-            ("staged.apart", slot.staged),
-            ("staged.moved_up", slot.moved_up),
-            ("staged.apart_given_up", slot.given_up),
-        ] {
-            if n > 0 {
-                self.report.reach.add(key, n);
-            }
-        }
-        for event in events.iter().skip(self.staging_seen) {
+        for event in raw.iter().skip(self.staging_seen) {
             if let crate::RecorderEvent::Put {
                 key,
                 header: Some(_),
@@ -1439,16 +1427,6 @@ impl Runner {
                 .remote_level_peaks(at)
                 .map_err(|e| bug_fault(e.to_string()))?;
             limits.list_calls = crate::resources::list_calls(peaks);
-        }
-        // A boot that moves a local course's files up to level 0 writes their bytes again, a
-        // copy of what was staged before: each file's bytes once (docs/decisions/D451.md).
-        if stats.staging.written_bytes > limits.staged_bytes {
-            let raw = self.w.staging_recorder.events();
-            let (_, slot) = crate::slot::as_staged(&raw, staged_at);
-            if slot.moved_up_bytes > 0 {
-                self.report.reach.bump("staged.moved_up_over_tick_bound");
-            }
-            limits.staged_bytes = limits.staged_bytes.saturating_add(slot.moved_up_bytes);
         }
         per_tick(&stats, limits)?;
         self.judge_tick_cost(&stats, (at, staged_at))?;
@@ -1905,10 +1883,6 @@ impl Runner {
                     self.w.history.signal();
                 }
             }
-            Event::Maintained {
-                event: lsr_core::MaintainedEvent::Repaired(key),
-                ..
-            } => self.w.repaired.push(*key),
             Event::Booted { cause: None }
             | Event::Synced { .. }
             | Event::Checkpointed { .. }
@@ -1962,14 +1936,13 @@ impl Runner {
             return Ok(());
         }
         let raw = self.w.staging_recorder.events();
-        let (staging, _) = crate::slot::as_staged(&raw, raw.len());
         let remote = self.w.remote_recorder.events();
         let world = crate::forcing::WithEngine {
             world: &self.w,
             staged: self.actor.staged().map(lsr_ltx::Txid::get),
         };
         self.forcings.after_tick(
-            (&staging, &remote),
+            (&raw, &remote),
             &world,
             snapshots,
             ended,

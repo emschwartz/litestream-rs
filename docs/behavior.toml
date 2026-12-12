@@ -192,7 +192,6 @@ at_risk = "None"
 recovery = "Automatic"
 detected_by = "core::`a_listed_tail_whose_trailer_differs_is_replaced_by_the_staged_file`, core::`a_tail_checkpointed_away_behind_a_lagging_listing_leaves_the_key_to_the_replica`, core::`a_torn_tail_a_higher_level_file_already_holds_is_not_replaced`; plant::`torn-tail-replaced-under-a-held-file`"
 recovered_by = "core::`a_listed_tail_whose_trailer_differs_is_replaced_by_the_staged_file`"
-in_review = "#96: the tail is read twice before it is judged torn"
 
 [[row]]
 table = "Boot"
@@ -274,7 +273,7 @@ signal = "by fault"
 at_risk = "Lag grows until the boot succeeds. `wait_booted` reports `Degraded` or `TimedOut`"
 recovery = "Automatic when the fault clears"
 detected_by = "core::`a_failed_boot_waits_without_spinning`"
-notes = "The test fails one local staging listing for one tick and asserts the retry time. A store unreachable through a whole boot, from the start of the process, is BOOT-25 to BOOT-29"
+notes = "The test fails one local staging listing for one tick and asserts the retry time. A store unreachable through a whole boot, from the start of the process, is BOOT-25 to BOOT-29 (BOOT-27 is retired)"
 
 [[row]]
 table = "Boot"
@@ -291,11 +290,11 @@ notes = "Under the block crash law the simulator undoes each unsynced unlink by 
 table = "Boot"
 id = "BOOT-25"
 circumstance = "The store is unreachable from the start of the process: boot attempts have failed for 15 seconds with the replica's listing never answering, and every staged file reads whole, each continues the one before it, and the WAL continues the newest"
-response = "The local course: sync steps stage files and checkpoints run on their proofs from local state, as Go's do through an outage. Nothing is uploaded, pruned or compacted. A course's own TRUNCATE checkpoint is followed into the new generation without a snapshot, as a booted engine's is (CKPT-4). A step that would need a snapshot ends the course (BOOT-29). Boot attempts go on by the fault's policy, paced by the upload task, and take their turn behind the course's steps. The course writes its files in a slot of their own in the staging directory (its level-8 directory), which no boot, upload or prune reads"
+response = "The local course: sync steps stage files and checkpoints run on their proofs from local state, as Go's do through an outage. Nothing is uploaded, pruned or compacted. A course's own TRUNCATE checkpoint is followed into the new generation without a snapshot, as a booted engine's is (CKPT-4). A step that would need a snapshot ends the course (BOOT-29). Boot attempts go on by the fault's policy, paced by the upload task, and take their turn behind the course's steps."
 signal = "The boot failure's own: `Retrying`, then `Degraded` on the upload task with the store's cause. The engine reports neither booted nor listed. No event of its own"
 at_risk = "Lag grows until the boot succeeds; the WAL does not. Writes held at the start are released at the same 15 seconds (docs/decisions/D207.md)"
-recovery = "Automatic when the store answers (BOOT-27, BOOT-28)"
-detected_by = "core::`a_restart_during_an_outage_stages_and_checkpoints_from_local_state`, core::`the_course_begins_at_the_bound_and_not_before`, core::`nothing_is_uploaded_before_a_boot_lists_the_replica`, core::`boot_attempts_wait_on_the_upload_task_while_the_course_runs`, core::`a_due_boot_attempt_waits_its_turn_behind_the_courses_steps`, core::`a_later_process_goes_on_from_the_course_of_the_first`, core::`level_zero_is_the_base_and_below_then_the_slot_above_it`, core::`a_courses_truncate_takes_no_snapshot`, sim::`store_down_across_a_restart`, sim::`store_returns_refusing`, sim::`store_down_and_the_course_truncates`; plant::`no-local-course`, plant::`local-course-uploads`"
+recovery = "Automatic when the store answers (BOOT-28)"
+detected_by = "core::`a_restart_during_an_outage_stages_and_checkpoints_from_local_state`, core::`the_course_begins_at_the_bound_and_not_before`, core::`nothing_is_uploaded_before_a_boot_lists_the_replica`, core::`boot_attempts_wait_on_the_upload_task_while_the_course_runs`, core::`a_due_boot_attempt_waits_its_turn_behind_the_courses_steps`, core::`a_courses_truncate_takes_no_snapshot`, sim::`store_down_across_a_restart`, sim::`store_returns_refusing`, sim::`store_down_and_the_course_truncates`; plant::`no-local-course`, plant::`local-course-uploads`"
 notes = "The scenario holds every call on the replica down across a restart and 40 commits after it, and asserts the WAL never holds more than 32 frames (the claim was written down before the run; with the course planted out it holds 77). docs/decisions/D220.md"
 
 [[row]]
@@ -311,31 +310,20 @@ notes = "Only a boot numbers a snapshot (it must know the replica's newest trans
 
 [[row]]
 table = "Boot"
-id = "BOOT-27"
-circumstance = "The replica's listing answers after a local course, this process's or an earlier one's, and the replica's newest transaction, at any level, is at or below the newest level-0 staged file"
-response = "Every file in the course's slot is above the replica, as a file staged after a boot is. Each is copied up to level 0, compared on a second read of both copies, and only then deleted from the slot; the boot then judges them as any pending files. It continues from the newest with no snapshot and uploads them"
-signal = "`Booted` with no cause"
-at_risk = "None. The boot reads each of the course's files twice more than a pending file (the copy and the compare)"
-recovery = "Automatic. A move that stopped part way (a crash, a failed call, a copy that differs) is run over again by the next attempt"
-detected_by = "core::`a_course_begun_at_the_replicas_newest_file_keeps_its_files`, core::`a_course_over_an_empty_replica_keeps_its_files`, core::`a_course_goes_on_over_the_files_a_boot_moved_up`, core::`the_slots_files_move_up_with_their_bytes_and_times`, core::`a_copy_left_behind_is_compared_before_the_slots_file_goes`, core::`a_move_that_stopped_between_copy_and_delete_is_finished`, core::`a_failed_move_leaves_the_slots_file`, sim::`store_down_across_a_restart`, sim::`store_returns_rolled_back`, sim::`store_returns_after_the_wal_was_regrown`, sim::`store_returns_after_the_wal_lost_its_header`"
-notes = "A replica rolled back within what staging still holds is refilled from the staged files, and one rolled back past it gets a snapshot, as at any boot (BOOT-19)"
-
-[[row]]
-table = "Boot"
 id = "BOOT-28"
-circumstance = "The replica's listing answers after a local course, and the replica holds a transaction past the newest level-0 staged file: staging was behind the replica as the course began (its newest files deleted, an old copy of the directory put back), or another writer wrote meanwhile. Or level 0 ends past the slot's oldest file: a build that does not read the slot (an older `lsr`, or Go) ran after the course and staged from where it began"
-response = "The slot's files number transactions the replica already holds, so they are deleted, a course in progress ends, and the boot decides as if no course had run (BOOT-22): the live WAL vouches for the replica's files, a takeover record covers them, or the engine stops. No file of a course reaches the replica. That holds too while the replica's newest file does not read: the boot fails with the replica's fault and the slot is left alone"
-signal = "By the boot's decision: `Booted` with its cause, or a stop for `other_writer`"
-at_risk = "The single restore points of the commits the course staged; the database keeps every commit. When the course's checkpoints removed the WAL frames that would have vouched for the replica's files, the engine stops for another writer where it would have gone on without the course"
+circumstance = "The replica's listing answers after a local course, and the replica holds a transaction past the newest staged file the course began over: staging was behind the replica as the course began (its newest files deleted, an old copy of the directory put back), or another writer wrote meanwhile"
+response = "The course's files are at level 0, where any staged file is, so the boot judges them as it judges any staged files: replica files above staging that the live WAL does not vouch for and no takeover record covers stop the engine for `other_writer` (BOOT-22). Nothing of the replica's is overwritten (uploads are create-only)"
+signal = "A stop for `other_writer`"
+at_risk = "None beyond BOOT-22: an operator who put an old copy of the staging directory back is asked to run `lsr trust-local` or `lsr restore`"
 recovery = "As BOOT-22"
-detected_by = "core::`a_course_begun_behind_the_replica_is_dropped_when_the_replica_is_listed`, core::`a_courses_file_is_never_written_over_an_unreadable_replica_file`, core::`the_files_of_a_course_that_ended_early_are_still_judged`, core::`a_failed_delete_of_the_courses_files_is_tried_again`, core::`slot_files_over_an_empty_level_zero_are_settled_against_the_replica`, core::`a_slot_that_level_zero_has_passed_is_deleted_and_level_zero_kept`, core::`the_boot_after_the_course_stops_for_another_writer`, sim::`store_returns_unreadable_after_staging_fell_behind`, sim::`store_returns_with_another_writers_file`; plant::`local-course-files-unjudged`, plant::`local-course-stages-at-level-zero`, plant::`local-course-slot-over-newer-files`"
-notes = "The simulator's fixed seeds found this before the slot existed: with the course's files at level 0, a boot wrote one over the replica's unreadable newest file, one transaction with two contents. The scenario states that history explicitly; no seed is pinned"
+detected_by = "core::`a_course_begun_behind_the_replica_stops_for_another_writer`, core::`the_boot_after_the_course_stops_for_another_writer`, sim::`store_returns_with_another_writers_file`"
+notes = "Staging behind the replica is out of scope (docs/decisions/D435.md); the course no longer keeps its files apart to hide it (docs/decisions/D604.md)"
 
 [[row]]
 table = "Boot"
 id = "BOOT-29"
 circumstance = "During a local course: a sync step finds the WAL no longer continues staging (the next file would be a snapshot), the engine is rebuilt after a reported bug, or a failed boot attempt left the course's newest file gone"
-response = "The course ends and the engine is unbooted again. Its files stay in the slot for the boot to settle (BOOT-27, BOOT-28), and this process does not try a course again. A step of the course that merely fails is the sync task's failure and no boot failure. A requested snapshot waits for the boot, and a draining course syncs without checkpointing"
+response = "The course ends and the engine is unbooted again. Its files stay at level 0, where the boot judges them as any staged files (BOOT-28), and this process does not try a course again. A step of the course that merely fails is the sync task's failure and no boot failure. A requested snapshot waits for the boot, and a draining course syncs without checkpointing"
 signal = "None of its own"
 at_risk = "The WAL grows until the store answers"
 recovery = "Automatic when the store answers"
@@ -638,7 +626,7 @@ response = "`Drained { txid }` when everything committed is on the replica and n
 signal = "`Stopped::Drained` or `Stopped::DeadlineReached`; exit code. The daemon's line names `last_replicated_txid`, the newest transaction the replica was confirmed to hold"
 at_risk = "With `DeadlineReached`: every commit after `last_replicated_txid`, which a restore lacks; `unsynced_wal_bytes` and `staged_not_uploaded` say how much, counted high. Each is unknown, never 0, when it cannot be counted: the WAL's end and its file's length cannot be read, or staging cannot be listed before a boot (docs/decisions/D392.md). A deadline that passes inside a tick (a compaction can hold the engine's thread for minutes) raises the unsynced bytes to the WAL file's length, since the last measure was taken before that tick began. They are replicated by the next start"
 recovery = "Next start"
-detected_by = "core::`drain_finishes_uploads`, core::`drain_deadline_stops`, core::`a_drain_retries_a_transient_upload_and_drains`, core::`a_finished_drain_leaves_no_staged_file`, sim::`drain_staged::a_drain_sends_a_bridge_whose_staging_write_failed`, sim::`drain_staged::a_drain_sends_a_bridge_whose_staging_write_failed_after_a_wipe`, cli::`two_databases_from_one_config_drain_on_sigterm_and_restore`, cli::`a_second_signal_cuts_the_drain`, replica::`a_stop_cut_off_inside_a_tick_counts_the_wal_written_since`, sidecar::`a_drain_cut_by_its_deadline_names_the_last_replicated_transaction`; core::`a_deadline_in_a_local_course_counts_the_files_in_its_slot`, sim::`stops::a_stop_inside_each_long_job_reports_exactly_what_the_replica_lacks`, sim::`stops::a_stop_inside_each_long_job_sent_in_parts_reports_exactly_what_the_replica_lacks`, sim::`stops::a_stop_while_the_replica_cannot_be_listed_counts_the_files_kept_apart`, core::`a_deadline_after_the_newest_staged_file_is_gone_counts_the_whole_wal`, sim::`stops::a_stop_after_a_drop_of_staged_files_ended_part_way_counts_the_wal_they_held`; plant::`stop-cut-off-reports-the-last-tick`, plant::`not-drained-names-no-txid`, plant::`drain-report-forgets-the-slot`, plant::`drain-report-counts-a-file-short`, core::`a_deadline_before_the_boot_with_staging_unlistable_reports_the_files_unknown`, core::`a_deadline_with_the_wal_unreadable_reports_the_bytes_unknown`, sim::`stops::a_stop_before_the_boot_that_cannot_list_staging_does_not_report_no_files`, sim::`stops::a_stop_that_cannot_read_the_wal_does_not_report_no_bytes`, replica::`a_stop_cut_off_inside_the_first_tick_reports_the_files_unknown`, replica::`a_deadline_report_after_a_panic_with_staging_unlistable_reports_the_files_unknown`, replica::`a_deadline_report_after_a_panic_counts_the_files_a_local_course_keeps_apart`; plant::`drain-report-forgets-the-slot-replica`, plant::`drain-report-unknown-files-are-zero`, plant::`drain-report-unknown-bytes-are-zero`, plant::`drain-report-unknown-files-are-zero-replica`"
+detected_by = "core::`drain_finishes_uploads`, core::`drain_deadline_stops`, core::`a_drain_retries_a_transient_upload_and_drains`, core::`a_finished_drain_leaves_no_staged_file`, sim::`drain_staged::a_drain_sends_a_bridge_whose_staging_write_failed`, sim::`drain_staged::a_drain_sends_a_bridge_whose_staging_write_failed_after_a_wipe`, cli::`two_databases_from_one_config_drain_on_sigterm_and_restore`, cli::`a_second_signal_cuts_the_drain`, replica::`a_stop_cut_off_inside_a_tick_counts_the_wal_written_since`, sidecar::`a_drain_cut_by_its_deadline_names_the_last_replicated_transaction`; core::`a_deadline_in_a_local_course_counts_the_files_it_staged`, sim::`stops::a_stop_inside_each_long_job_reports_exactly_what_the_replica_lacks`, sim::`stops::a_stop_inside_each_long_job_sent_in_parts_reports_exactly_what_the_replica_lacks`, sim::`stops::a_stop_while_the_replica_cannot_be_listed_counts_the_files_it_staged`, core::`a_deadline_after_the_newest_staged_file_is_gone_counts_the_whole_wal`, sim::`stops::a_stop_after_a_drop_of_staged_files_ended_part_way_counts_the_wal_they_held`; plant::`stop-cut-off-reports-the-last-tick`, plant::`not-drained-names-no-txid`, plant::`drain-report-counts-a-file-short`, core::`a_deadline_before_the_boot_with_staging_unlistable_reports_the_files_unknown`, core::`a_deadline_with_the_wal_unreadable_reports_the_bytes_unknown`, sim::`stops::a_stop_before_the_boot_that_cannot_list_staging_does_not_report_no_files`, sim::`stops::a_stop_that_cannot_read_the_wal_does_not_report_no_bytes`, replica::`a_stop_cut_off_inside_the_first_tick_reports_the_files_unknown`, replica::`a_deadline_report_after_a_panic_with_staging_unlistable_reports_the_files_unknown`; plant::`drain-report-unknown-files-are-zero`, plant::`drain-report-unknown-bytes-are-zero`, plant::`drain-report-unknown-files-are-zero-replica`"
 notes = "**known wrong** for commits another process checkpointed out of the WAL before the engine staged them: no WAL byte and no staged file stands for them, so the report says 32 bytes (an empty WAL's header) where commits are missing (sim `stops::a_stop_before_the_boot_snapshot_counts_only_the_wal_that_is_left`)"
 
 [[row]]
@@ -909,7 +897,6 @@ signal = "`lsr_uploads_total`"
 at_risk = "None"
 recovery = "n/a"
 detected_by = "core::`every_single_byte_flip_of_a_staged_file_is_refused_and_leaves_nothing_visible`, core::`a_staged_file_without_a_witness_is_refused_unread`, core::`steady_state_makes_no_list_call_in_a_thousand_ticks`; oracle::`UnstagedPut`"
-in_review = "#96: the PUT becomes conditional"
 
 [[row]]
 table = "Upload"
@@ -934,7 +921,7 @@ at_risk = "Lag, without bound while the disk is full"
 recovery = "An operator frees space on the replica's filesystem"
 detected_by = "core::`a_full_replica_disk_is_disk_full`"
 no_test = "a filled replica disk: untested"
-notes = "Go reports `no space left on device` for a full replica directory as for a full database disk, and retries on the next sync. The suspected cause of a load-sensitive failure of sqlite::`faults::a_read_error_at_each_step_of_a_cycle_is_retried_and_loses_nothing` (a `StoreTransient` while a mutation run filled the disk; not reproduced), which accepts `LocalDiskFull`"
+notes = "Go reports `no space left on device` for a full replica directory as for a full database disk, and retries on the next sync. The suspected cause of a load-sensitive failure of sqlite::`faults::a_read_error_on_the_*_at_each_step_of_a_cycle_*` (a `StoreTransient` while a mutation run filled the disk; not reproduced), which accepts `LocalDiskFull`"
 
 [[row]]
 table = "Upload"
@@ -982,7 +969,6 @@ at_risk = "None"
 recovery = "Automatic"
 detected_by = "sim::`commit_fails_after_publish`, core::`a_commit_that_failed_after_publishing_is_found_by_one_listing_and_not_uploaded_twice`, core::`a_listing_confirms_by_content_not_size`"
 recovered_by = "sim::`commit_fails_after_publish`"
-in_review = "#96"
 
 [[row]]
 table = "Upload"
@@ -1029,7 +1015,6 @@ detected_by = "core::`maintenance_stops_on_a_file_past_its_position`, core::`rul
 survived_by = "sim::`a_second_writer_s_file_leaves_the_replica_restorable_while_it_stands`"
 recovered_by = "sim::`second_writer_mid_run`, sim::`under_go_like_a_second_writer_stops_uploads_and_maintenance`"
 notes = "R only after the other writer's files were removed. S: the simulator writes one file as the other writer and runs 6 ticks; the second of the two judgments is made while that file stands, the first before it is written. Several foreign files, and a real Go writer, are not judged this way here"
-in_review = "#96"
 
 [[row]]
 table = "Upload"
@@ -1059,13 +1044,12 @@ notes = "The scenario injects one `NotFound` on a read, then recovers. No object
 table = "Upload"
 id = "UP-13"
 circumstance = "A retried multipart Complete is answered `NoSuchUpload` because the first Complete succeeded"
-response = "degraded, `StoreRefused`, although the object is published (`classify.rs`)"
-signal = "`store_refused`"
-at_risk = "None. Lag until the retry lists and confirms"
-recovery = "Automatic at the next listing. **code only** for that recovery"
-no_test = "code only"
-notes = "Fixed by commit ce35d57 on #96, whose test is `a_retried_complete_finding_its_upload_spent_is_settled_by_a_head`"
-in_review = "#96 settles it with a HEAD"
+response = "continue. A `NoSuchUpload` on a retried Complete is settled by a HEAD of the key: when the object there is this upload's, the write succeeded; when it is another object, the caller lists and reads back (`multipart.rs`)"
+signal = "none"
+at_risk = "None"
+recovery = "Automatic"
+detected_by = "store-s3::`a_retried_complete_finding_its_upload_spent_is_settled_by_a_head`, store-s3::`a_spent_upload_with_another_object_under_the_key_is_ambiguous`"
+notes = "Fixed by #96 (squash f846c3512)"
 
 [[row]]
 table = "Upload"
@@ -1218,7 +1202,7 @@ circumstance = "A merge input does not decode"
 response = "degraded, `RemoteCorrupt`, kept on that level's own wait; other levels, the snapshot and deletes keep being planned"
 signal = "`remote_corrupt` on maintenance"
 at_risk = "The level above stops advancing past the bad file. Restores through level 0 still work while its files are retained"
-recovery = "An operator; or MAINT-4 after a restart when the bad file's header or tail is wrong too (a body alone it no longer reads, `docs/decisions/D272.md`)"
+recovery = "An operator"
 detected_by = "core::`job_retry_reports_the_levels_wait`, core::`the_earliest_wake_time_wins_and_a_ready_level_is_not_held_by_a_waiting_one`, core::`a_flipped_byte_in_any_input_names_that_input_and_publishes_nothing`, sim::`corrupt_l1_publish_then_power_loss`, sim::`corrupt_l2_publish_then_power_loss`"
 recovered_by = "sim::`corrupt_l1_publish_then_power_loss`, sim::`corrupt_l2_publish_then_power_loss`"
 no_test = "response and signal: code only"
@@ -1226,24 +1210,13 @@ notes = "core `a_flipped_byte_in_any_input_names_that_input_and_publishes_nothin
 
 [[row]]
 table = "Maintenance and retention"
-id = "MAINT-4"
-circumstance = "First maintenance listing after a boot: the header and tail (index terminator, index size, trailer) of the newest file of each level above 0 are read back, two ranged reads a file and never the body (`docs/decisions/D272.md`). One that fails on two reads and that the replica restores without is deleted; one nothing else covers stays (`maintain/audit.rs`, `actor/maintain.rs`). A body the store damaged behind a sound header and tail is found by its first whole read instead (MAINT-3, or a restore that refuses it). An older file of a level below the top one is not read, and is no cover for a level-0 delete until the next level has merged it (`docs/decisions/D385.md`)"
-response = "Event `Repaired`, or degraded `RemoteCorrupt`, which stays across retries, each wait twice the last: a retry's first failed read proves nothing and ends nothing"
-signal = "`remote_corrupt`"
-at_risk = "None when repaired: the level is built again from the same inputs. The rebuilt file can be taken by the old delete landing late (D388)"
-recovery = "Automatic, or operator"
-detected_by = "core::`a_rotten_newest_file_nothing_else_covers_stays_degraded_and_backs_off`, core::`a_newest_file_cut_short_is_caught_and_rebuilt`, core::`a_boot_reads_back_only_the_header_and_tail_of_each_newest_file`, sim::`corrupt_l9_publish_then_power_loss`, sim::`one_flipped_read_deletes_no_sound_snapshot`, core::`one_bad_read_of_a_sound_snapshot_deletes_nothing`, core::`a_damaged_hole_fill_is_not_cover_for_retention_after_a_restart`; oracle::`DeletedOnOneRead`, plant::`unread-fill-covers-retention`, plant::`delete-on-one-failed-read-readback`, plant::`read-back-skips-the-tail`, plant::`read-back-reads-whole-files`"
-recovered_by = "core::`a_newest_file_cut_short_is_caught_and_rebuilt`, sim::`corrupt_l9_publish_then_power_loss`, sim::`one_flipped_read_deletes_no_sound_snapshot`"
-
-[[row]]
-table = "Maintenance and retention"
 id = "MAINT-5"
 circumstance = "The store rejected a merge output or snapshot after it may have become visible: it took the commit at another size or number of parts than the one sent, or refused the body against its checksum"
-response = "Taken at another size or number of parts: the key is deleted; if the delete fails, the key is distrusted: retention holds (`OutputDistrusted`) and the delete is planned first. Refused against its checksum: nothing is deleted, since S3 checks a body before the key and the key may hold an earlier attempt's sound file (`docs/decisions/D280.md`); the next listing reads back the header and tail of the newest file of each level before anything is planned from it, as after a boot (MAINT-4), and a file that fails two reads and that lower levels cover is deleted and built again; a body damaged behind a sound header and tail is left to its first whole read, as at boot (`docs/decisions/D272.md`)"
-signal = "Event `Waiting { held }`, event `Repaired`"
+response = "Taken at another size or number of parts: the key is deleted; if the delete fails, the key is distrusted: retention holds (`OutputDistrusted`) and the delete is planned first. Refused against its checksum: nothing is deleted, since S3 checks a body before the key and the key may hold an earlier attempt's sound file (`docs/decisions/D280.md`); the retry writes the key again, and a body damaged behind a sound header and tail is left to its first whole read (`docs/decisions/D272.md`, `docs/decisions/D606.md`)"
+signal = "Event `Waiting { held }`"
 at_risk = "None"
 recovery = "Automatic"
-detected_by = "core::`a_commit_that_fails_after_publish_is_failed_and_the_next_plan_skips_the_level`, core::`an_output_taken_at_another_size_is_deleted_by_the_executor`, core::`an_output_refused_against_its_checksum_is_left_for_the_read_back`, core::`a_create_only_output_refused_before_its_key_never_deletes_the_output_there`, core::`a_refused_snapshot_is_kept_and_read_back`, core::`a_damaged_output_the_store_refused_is_read_back_and_rebuilt`, core::`a_damaged_snapshot_the_store_refused_is_read_back_and_taken_again`, core::`an_output_joined_from_another_number_of_parts_is_deleted_by_the_executor`, core::`a_snapshot_joined_from_another_number_of_parts_is_deleted_and_taken_again`; plant::`refused-output-deletes-the-key`, plant::`refused-output-owes-no-read-back`, plant::`part-count-output-kept`"
+detected_by = "core::`a_commit_that_fails_after_publish_is_failed_and_the_next_plan_skips_the_level`, core::`an_output_taken_at_another_size_is_deleted_by_the_executor`, core::`an_output_refused_against_its_checksum_is_not_deleted`, core::`a_create_only_output_refused_before_its_key_never_deletes_the_output_there`, core::`a_refused_snapshot_is_kept`, core::`an_output_joined_from_another_number_of_parts_is_deleted_by_the_executor`, core::`a_snapshot_joined_from_another_number_of_parts_is_deleted_and_taken_again`; plant::`refused-output-deletes-the-key`, plant::`part-count-output-kept`"
 
 [[row]]
 table = "Maintenance and retention"
@@ -1324,7 +1297,7 @@ notes = "Across a restart the boot's listing gives the position the gate compare
 table = "Maintenance and retention"
 id = "MAINT-13"
 circumstance = "Uploads never go idle (a backlog, or processes that die within seconds)"
-response = "Maintenance never runs: no merges, no retention, no read-back"
+response = "Maintenance never runs: no merges, no retention"
 signal = "none"
 at_risk = "Storage only"
 recovery = "The backlog clears"
@@ -2247,11 +2220,11 @@ notes = "The replicator thread's delete failure is **code only**"
 table = "Config and startup"
 id = "CFG-47"
 circumstance = "`replicate -once -enforce-retention`: every database drains, then ends with a retention pass, as Go's `runOnce` runs `EnforceSnapshotRetention`"
-response = "the daemon's retention rules with level-0 deletion off, one delete job at a time until nothing more is to be deleted: snapshots created before the anchor less `snapshot-retention`, the last kept, then level 1 to 8 files below their floor, each level's last kept. Departures (D167): ages run from the replica's newest created-at time when that is behind the clock, so an idle replica keeps snapshots Go deletes, with exit 0; a listing the trust gates refuse deletes nothing; the pass is not cut by `shutdown-sync-timeout` once everything is uploaded; and (D293) before its first delete it reads back the newest file of each level, as the daemon does at boot, so a newest file that fails verification, or a read that fails, ends the pass as failed with nothing deleted. With retention off nothing is deleted, as Go"
+response = "the daemon's retention rules with level-0 deletion off, one delete job at a time until nothing more is to be deleted: snapshots created before the anchor less `snapshot-retention`, the last kept, then level 1 to 8 files below their floor, each level's last kept. Departures (D167): ages run from the replica's newest created-at time when that is behind the clock, so an idle replica keeps snapshots Go deletes, with exit 0; a listing the trust gates refuse deletes nothing; the pass is not cut by `shutdown-sync-timeout` once everything is uploaded; and it reads no file back before its first delete, as Go does not (D606). With retention off nothing is deleted, as Go"
 signal = "exit 0; a pass held, failed, or stopped because the listing kept showing a deleted key logs `database drained, retention not enforced` with the reason and the run exits 1"
 at_risk = "None: every departure keeps more than Go, never less"
 recovery = "Operator: fix what the hold names (a stray object, a missing created-at time) and run it again"
-detected_by = "compat::`go_and_lsr_delete_the_same_aged_snapshots`, compat::`on_an_idle_replica_lsr_keeps_a_snapshot_go_deletes`, core::`the_pass_deletes_aged_snapshots_and_ends_the_drain`, core::`an_idle_replica_keeps_snapshots_go_would_delete`, core::`a_hold_deletes_nothing_and_names_itself`, core::`a_failed_delete_ends_the_pass`, core::`a_listing_that_keeps_a_deleted_key_stops_the_pass`, core::`retention_switched_off_deletes_nothing`, core::`a_passed_deadline_does_not_cut_the_pass`, core::`a_rotten_newest_snapshot_holds_the_pass_before_it_deletes_anything`, core::`a_failed_read_back_ends_the_pass_and_deletes_nothing`, core::`the_pass_reads_the_newest_files_back_once`, sim::`the_pass_deletes_aged_snapshots_and_the_replica_restores`, sim::`a_failed_delete_ends_the_pass_and_a_power_loss_after_it_restores`, cli::`once_replicates_everything_committed_and_exits`; plant::`final-retention-skips-the-read-back`"
+detected_by = "compat::`go_and_lsr_delete_the_same_aged_snapshots`, compat::`on_an_idle_replica_lsr_keeps_a_snapshot_go_deletes`, core::`the_pass_deletes_aged_snapshots_and_ends_the_drain`, core::`an_idle_replica_keeps_snapshots_go_would_delete`, core::`a_hold_deletes_nothing_and_names_itself`, core::`a_failed_delete_ends_the_pass`, core::`a_listing_that_keeps_a_deleted_key_stops_the_pass`, core::`retention_switched_off_deletes_nothing`, core::`a_passed_deadline_does_not_cut_the_pass`, sim::`the_pass_deletes_aged_snapshots_and_the_replica_restores`, sim::`a_failed_delete_ends_the_pass_and_a_power_loss_after_it_restores`, cli::`once_replicates_everything_committed_and_exits`"
 notes = "The idle-replica departure holds only while the run stages nothing new: a write since the newest snapshot, or the last connection's checkpoint, makes level 0 current and ages then run from now, as Go's. Go runs database by database and stops at the first error; every database runs here and each outcome is reported (D167)"
 
 [[row]]
@@ -2351,7 +2324,6 @@ recovery = "Automatic inside the lock's reach (the second waits); outside it, th
 detected_by = "replica::`second_writer::a_second_engine_on_one_meta_directory_is_refused`, replica::`second_writer::a_second_process_on_one_meta_directory_is_refused`, sidecar::`daemon::tests::a_start_on_a_locked_meta_directory_waits_for_the_lock`; plant::`meta-dir-unlocked`"
 no_test = "outside the lock's reach: unknown"
 notes = "The lock's reach is by reading the platforms' `flock` semantics; only Linux local disk and tmpfs are exercised"
-in_review = "#96 would make the second PUT of a level-0 key fail outside the lock's reach"
 
 [[row]]
 table = "Circumstances the code does not distinguish"
@@ -2609,17 +2581,6 @@ at_risk = "Storage. A version restore has the risks of BOOT-19"
 recovery = "Lifecycle rules for noncurrent versions"
 no_test = "unknown"
 notes = "None"
-
-[[row]]
-table = "Circumstances the code does not distinguish"
-id = "WORLD-25"
-circumstance = "A proxy returns well-formed wrong bodies for more than one read"
-response = "The object fails decode on two reads, on two ticks. MAINT-4 then deletes it if the replica restores without it. The two reads are not independent evidence"
-signal = "Event `Repaired`"
-at_risk = "A sound, covered object is deleted. No restore is lost, because it was covered; the level is rebuilt"
-recovery = "Automatic"
-survived_by = "sim::`an_engine_booting_through_lying_reads_leaves_the_replica_restorable`, sim::`a_restore_whose_reads_return_other_bytes_fails_and_never_publishes`"
-notes = "S: the engine's own reads of the replica return a flipped header byte while restores are judged, and no restore is wrong. The deletion through MAINT-4 on two dependent bad reads is not reached by these tests and stays **untested**; oracle::`DeletedOnOneRead` only requires two reads"
 
 [[row]]
 table = "Circumstances the code does not distinguish"

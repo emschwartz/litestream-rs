@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::TakeoverRecord;
-use crate::actor::boot::BootGate;
+use crate::actor::boot::{BootGate, BootStep};
 
 fn go_like_actor() -> Actor {
     Actor::new(go_like())

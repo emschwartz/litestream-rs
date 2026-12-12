@@ -13,7 +13,6 @@ use lsr_ltx::{Timestamp, Txid};
 use super::Actor;
 use crate::fault::{DegradedCause, StopCause};
 use crate::inventory::EmptyLevels;
-use crate::layout::FileKey;
 use crate::maintain::{Job, MaintainState, Remembered, RetentionMode};
 use crate::verify::LivePages;
 
@@ -390,14 +389,6 @@ pub(super) struct Maintain {
     /// The last transaction of the replica's level 1 in the last listing;
     /// `None` before the first. A staged file at or below it was compacted.
     pub(super) level_one: Option<Txid>,
-    /// The read-back of the newest file per level is still owed: set at
-    /// every boot and after a store refused an output or a snapshot against its
-    /// checksum, cleared by the first listing that finds them all sound.
-    pub(super) read_back_owed: bool,
-    /// A newest file whose last read-back failed verification. One failed
-    /// read says nothing about the stored bytes, so the read-back acts on the
-    /// file only when a read on a later maintenance tick fails too.
-    pub(super) suspect: Option<FileKey>,
     /// Uploads run since prune or a maintenance listing last did work; at [`FAIR_SHARE`]
     /// they take the next unit ahead of uploads. Counted per process, so a boot with a
     /// backlog gets its first turn after that many uploads.
@@ -435,8 +426,6 @@ impl Default for Maintain {
             stale: true,
             until: None,
             level_one: None,
-            read_back_owed: true,
-            suspect: None,
             passed_over: 0,
             snapshot_waits: false,
             snapshot_retry: None,

@@ -1461,8 +1461,6 @@ struct TapState {
     // The keys read or opened since [`RecorderLog::take_read_keys`] last took them: a merge's
     // inputs among them.
     read_keys: BTreeSet<FileKey>,
-    // Deletes of one key with no successful answer.
-    unanswered: Vec<FileKey>,
     // When each upload began whose commit failed and whose request the bucket holds to land late,
     // by key and digest: a request that lands late is stamped by when its upload began, not by
     // when it lands. An entry leaves when its request lands, or when the bucket holds none.
@@ -1630,11 +1628,10 @@ impl RecorderLog {
         s.seq
     }
 
-    /// The keys of the deletes of one key alone that reached the store and were not answered
-    /// with success, in order: the engine announces no repair made by one.
-    #[must_use]
-    pub fn unanswered(&self) -> Vec<FileKey> {
-        lock(&self.state).unanswered.clone()
+    /// Notes `key` as one whose commit the store reported failed, as a test's stand-in for it.
+    #[cfg(test)]
+    pub(crate) fn note_rejected(&self, key: FileKey) {
+        lock(&self.state).rejected.push(key);
     }
 
     /// Every event so far, oldest first.
@@ -2043,18 +2040,10 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
     }
 
     async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
-        // Noted before the request, so one a crash cuts off counts as unanswered too.
-        let alone = if let [key] = keys { Some(*key) } else { None };
-        self.log.with(|s| {
-            bump(&mut s.counts.deletes);
-            s.unanswered.extend(alone);
-        });
+        self.log.with(|s| bump(&mut s.counts.deletes));
 
         let outcome = self.inner.delete(keys).await;
         self.log.with(|s| {
-            if outcome.is_ok() && alone.is_some() {
-                s.unanswered.pop();
-            }
             // A failed delete removed the keys the bucket no longer holds, when it says so.
             let gone: Vec<FileKey> = match (&outcome, &s.landed) {
                 (Ok(()), _) => keys.to_vec(),

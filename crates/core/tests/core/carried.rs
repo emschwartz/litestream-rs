@@ -350,10 +350,9 @@ fn ended(tick: &Tick) -> Option<u8> {
     match event {
         MaintainedEvent::Compacted(info) => Some(info.key.level().get()),
         MaintainedEvent::Snapshot(_) => Some(9),
-        MaintainedEvent::Deleted(_)
-        | MaintainedEvent::Replan
-        | MaintainedEvent::Repaired(_)
-        | MaintainedEvent::Waiting { .. } => None,
+        MaintainedEvent::Deleted(_) | MaintainedEvent::Replan | MaintainedEvent::Waiting { .. } => {
+            None
+        }
     }
 }
 

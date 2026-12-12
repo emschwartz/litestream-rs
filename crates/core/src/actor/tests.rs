@@ -21,8 +21,6 @@ use crate::store::{Flight, Listing, PageLimit, ReadLen, Rest, StoreError, StoreO
 
 mod after_delete;
 mod ahead;
-mod apart;
-mod audit;
 mod older_copy;
 mod steady;
 
@@ -2206,7 +2204,6 @@ fn job_match_is_exhaustive() {
     actor_sources(&src.join("actor"), &mut files);
     for known in [
         "actor.rs",
-        "apart.rs",
         "boot.rs",
         "checkpoint.rs",
         "clock.rs",

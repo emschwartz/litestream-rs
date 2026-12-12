@@ -913,14 +913,15 @@ impl Actor {
         self.end_sliced().await;
         let mut in_flight = std::mem::take(&mut self.engine.in_flight);
         let unsent = in_flight.stop().await;
-        let mut listed = match self.boot_listed(env, takeover, &unsent).await {
+        let denied = &mut self.kept.scratch_sweep_denied;
+        let mut listed = match boot_listing(env.staging, env.remote, denied, takeover).await {
             Ok(listed) => listed,
             Err(step) => {
                 let tick = self.boot_step(step, took(), now);
                 return self.or_local(env, tick, now).await;
             }
         };
-        // After the listing: it may have ended a local course, whose attempts wait elsewhere.
+        // A local course's attempts wait on the upload task, not the sync task.
         let task = self.boot_task();
         let empty = std::mem::take(&mut listed.empty);
         let (gate, bridge) = (listed.gate, listed.bridge);
