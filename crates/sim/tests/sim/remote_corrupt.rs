@@ -568,8 +568,9 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
         record: true,
         ..Opts::default()
     };
-    // The history the simulator shrank to; the seed draws the other writer's turns.
-    let report = run_ops(Seed::new(34), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    // The history the simulator shrank to; the seed draws the other writer's turns, and moved
+    // when each upload step began to list staging (`docs/decisions/D602.md`).
+    let report = run_ops(Seed::new(295), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert!(
         report.reach.get("drain.damaged_tip_held_above") > 0,
         "no drain waited behind the short file a level-1 file holds"
