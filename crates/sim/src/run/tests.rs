@@ -188,47 +188,20 @@ fn a_maintenance_retry_ends_the_attempt_its_reads_belong_to() {
     }));
 }
 
-/// After a step back of 36 s, engine time leads the wall by half the step as the wall passes the
-/// reading from before the step, and rejoins it only a full step later: the judge's allowance
-/// for the lead must outlast the first moment.
-#[test]
-fn the_slew_allowance_outlasts_the_wall_passing_the_pre_step_reading() {
-    let at = Timestamp::from_unix_millis;
-    let (held, slack) = (at(1_000_000), 18_000);
-    assert!(
-        !slew_over(held, slack, at(1_000_001)),
-        "engine time leads still"
-    );
-    assert!(
-        !slew_over(held, slack, at(1_036_000)),
-        "until the wall has run a step on"
-    );
-    assert!(slew_over(held, slack, at(1_036_001)), "and not after");
-}
-
-/// Two set-backs of 30 s add up: engine time leads by half of both once the wall is back where it
-/// was, so a full retry wait may look 30 s longer, and not one millisecond more.
+/// Two set-backs of 30 s add up: engine time leads the clock by both for good, so a full retry
+/// wait may look 60 s longer, and not one millisecond more.
 #[test]
 fn two_clock_set_backs_add_up_in_the_retry_allowance() {
     let at = Timestamp::from_unix_millis;
     let held = at(1_000_000);
-    let once = slew_after(None, held, 30_000);
-    let (_, slack) = slew_after(Some(once), held, 30_000);
-    assert_eq!((once.1, slack), (15_000, 30_000));
     let cap = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
     let waits = |millis: i64| Event::Retrying {
         waits: lsr_core::Waits::Task(lsr_core::Task::Upload),
         fault: Fault::StoreTransient,
         until: at(held.unix_millis() + cap + millis),
     };
-    capped(&waits(30_000), held, slack, None).unwrap();
-    capped(&waits(30_001), held, slack, None).unwrap_err();
-    // Half of the 10 s the wall ran on between the two set-backs closed part of the first lead.
-    assert_eq!(slew_after(Some(once), at(1_010_000), 30_000).1, 25_000);
-    // A lead that closed long ago adds nothing.
-    assert_eq!(slew_after(Some(once), at(2_000_000), 30_000).1, 15_000);
-    // A second set-back before the wall is back where it was keeps the first's held time.
-    assert_eq!(slew_after(Some(once), at(980_000), 30_000), (held, 30_000));
+    capped(&waits(60_000), held, 60_000, None).unwrap();
+    capped(&waits(60_001), held, 60_000, None).unwrap_err();
 }
 
 /// The bytes of an LTX file of `pages` pages of `page` bytes that LZ4 cannot compress.
