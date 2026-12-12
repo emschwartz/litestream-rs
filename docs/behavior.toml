@@ -934,7 +934,7 @@ at_risk = "Lag, without bound while the disk is full"
 recovery = "An operator frees space on the replica's filesystem"
 detected_by = "core::`a_full_replica_disk_is_disk_full`"
 no_test = "a filled replica disk: untested"
-notes = "Go reports `no space left on device` for a full replica directory as for a full database disk, and retries on the next sync. The suspected cause of a load-sensitive failure of sqlite::`faults::a_read_error_at_each_step_of_a_cycle_is_retried_and_loses_nothing` (a `StoreTransient` while a mutation run filled the disk; not reproduced), which accepts `LocalDiskFull`"
+notes = "Go reports `no space left on device` for a full replica directory as for a full database disk, and retries on the next sync. The suspected cause of a load-sensitive failure of sqlite::`faults::a_read_error_on_the_*_at_each_step_of_a_cycle_*` (a `StoreTransient` while a mutation run filled the disk; not reproduced), which accepts `LocalDiskFull`"
 
 [[row]]
 table = "Upload"
