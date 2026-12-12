@@ -1024,7 +1024,7 @@ fn a_short_compaction_output_whose_delete_failed_stays_listed_and_restores_are_j
     }
     // Past the level-0 retention, with the level still waiting out its failed merge.
     for _ in 0..3 {
-        scenario.ops.push(Op::ClockJump(20_000));
+        scenario.ops.push(Op::ClockJump(1_000_000));
         scenario.ops.extend(std::iter::repeat_n(Op::Tick, 4));
     }
     scenario.ops.push(Op::Restore);
