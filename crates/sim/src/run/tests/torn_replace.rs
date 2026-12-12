@@ -169,19 +169,43 @@ fn a_replace_of_bytes_no_course_staged_is_not_excused() {
     assert_eq!(judged(&mut runner, &key), (1, 0, false));
 }
 
-/// The store damaged the key: a real torn object, not a read that lied.
+/// The store kept the replace one byte short: the engine saw its commit fail, so it answers no
+/// upload, and the key is damaged besides.
+#[test]
+fn a_replace_the_store_kept_short_is_not_excused() {
+    let (mut runner, key) = gone_and_staged();
+    torn_twice(&runner, &key);
+    runner
+        .w
+        .remote_faults
+        .held(StoreOp::Upload, 0, crate::store::FaultShape::SizeMismatch);
+    let landed = |runner: &Runner| {
+        (runner.w.remote_faults.seen().iter())
+            .filter(|call| matches!(call.what, crate::store::Saw::Landed { .. }))
+            .count()
+    };
+    let before = landed(&runner);
+    replace(&runner, &key, COURSE);
+    assert_eq!(
+        landed(&runner),
+        before,
+        "a short commit is no answered upload"
+    );
+    assert_eq!(judged(&mut runner, &key), (1, 0, false));
+}
+
+/// The store damaged the key before the judge ran, here with a later put of the key it kept
+/// short: a real torn object, not a read that lied, so the replace that went before is not
+/// excused either.
 #[test]
 fn a_replace_at_a_damaged_key_is_not_excused() {
-    let (mut runner, key) = replicated();
-    runner.note_staged_gone(&[key]);
-    torn_twice(&runner, &key);
-    stage(&runner, &key, COURSE);
+    let (mut runner, key) = excused_history();
     runner
         .w
         .remote_faults
         .held(StoreOp::Upload, 0, crate::store::FaultShape::SizeMismatch);
     replace(&runner, &key, COURSE);
-    assert_eq!(judged(&mut runner, &key), (1, 0, false));
+    assert_eq!(judged(&mut runner, &key), (2, 0, false));
 }
 
 /// A delete, or another put, of the key between the deletion and the replace: the replace did
@@ -349,6 +373,25 @@ fn lying_reads_before_the_deletion_excuse_nothing() {
     torn_twice(&runner, &key);
     runner.note_staged_gone(&[key]);
     stage(&runner, &key, COURSE);
+    replace(&runner, &key, COURSE);
+    assert_eq!(judged(&mut runner, &key), (1, 0, false));
+}
+
+/// A read of the key that failed between two lying ones: the pass that replaced read the key
+/// torn once, since a failed read ends the tail judge's pass.
+#[test]
+fn a_replace_after_lying_reads_split_by_a_failed_read_is_not_excused() {
+    let (mut runner, key) = gone_and_staged();
+    read(&runner, &key, true);
+    let err = crate::store::timed_out(StoreOp::Read);
+    runner
+        .w
+        .remote_faults
+        .held(StoreOp::Read, 0, crate::store::FaultShape::Error(err));
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let failed = lsr_core::conformance::block_on(runner.w.remote.read(&key, 0, all));
+    assert!(failed.is_err(), "the read failed");
+    read(&runner, &key, true);
     replace(&runner, &key, COURSE);
     assert_eq!(judged(&mut runner, &key), (1, 0, false));
 }

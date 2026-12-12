@@ -196,7 +196,8 @@ pub fn timed_out(op: StoreOp) -> StoreError {
 
 impl FaultState {
     /// Notes a read of `key` that returned, `flipped` when a flipped byte reached it.
-    fn note_read(&mut self, key: FileKey, flipped: bool) {
+    fn note_read(&mut self, key: FileKey, what: Saw) {
+        let flipped = what == Saw::TornRead;
         if flipped {
             self.flipped.push(key);
         }
@@ -204,11 +205,6 @@ impl FaultState {
             return;
         };
         if flipped || self.flipped.contains(&key) {
-            let what = if flipped {
-                Saw::TornRead
-            } else {
-                Saw::HonestRead
-            };
             self.seen.push(KeyCall {
                 at: log.len(),
                 key,
@@ -351,6 +347,8 @@ pub enum Saw {
     HonestRead,
     /// A read that returned with a flipped byte.
     TornRead,
+    /// A read that failed, here or in the store below.
+    FailedRead,
     /// An upload begun, placed before it was sent.
     Begin,
     /// The upload begun at index `begun` committed and was answered: its put is the recorder's
@@ -758,14 +756,30 @@ impl Opened for FaultsOpened {
         Box::pin(async move {
             let verdict = lock(&self.state).decide(Call::Read, Some(self.key));
             if let Verdict::Fail(err) = &verdict {
+                failed_read(&self.state, self.key);
                 return Err(err.clone());
             }
-            let mut bytes = self.inner.read(offset, len).await?;
+            let mut bytes = (self.inner.read(offset, len).await)
+                .inspect_err(|_| failed_read(&self.state, self.key))?;
             let flipped = matches!(verdict, Verdict::Flip(at) if flip(&mut bytes, offset, at));
-            lock(&self.state).note_read(self.key, flipped);
+            lock(&self.state).note_read(self.key, read_saw(flipped));
             Ok(bytes)
         })
     }
+}
+
+/// What a read that returned bytes was.
+const fn read_saw(flipped: bool) -> Saw {
+    if flipped {
+        Saw::TornRead
+    } else {
+        Saw::HonestRead
+    }
+}
+
+/// Notes a read of `key` that failed: it breaks a run of torn reads (`docs/decisions/D623.md`).
+fn failed_read(state: &Mutex<FaultState>, key: FileKey) {
+    lock(state).note_read(key, Saw::FailedRead);
 }
 
 fn flip(bytes: &mut [u8], offset: u64, at: u64) -> bool {
@@ -798,11 +812,16 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
         let verdict = self.verdict(Call::Read, Some(*key));
         if let Verdict::Fail(err) = &verdict {
+            failed_read(&self.state, *key);
             return Err(err.clone());
         }
-        let mut bytes = self.inner.read(key, offset, len).await?;
+        let mut bytes = self
+            .inner
+            .read(key, offset, len)
+            .await
+            .inspect_err(|_| failed_read(&self.state, *key))?;
         let flipped = matches!(verdict, Verdict::Flip(at) if flip(&mut bytes, offset, at));
-        lock(&self.state).note_read(*key, flipped);
+        lock(&self.state).note_read(*key, read_saw(flipped));
         Ok(bytes)
     }
 
@@ -834,11 +853,16 @@ impl<S: ObjectStore> ObjectStore for Faults<S> {
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
         let verdict = self.verdict(Call::Read, Some(file.key));
         if let Verdict::Fail(err) = &verdict {
+            failed_read(&self.state, file.key);
             return Err(err.clone());
         }
-        let (mut bytes, created_at) = self.inner.read_with_created_at(file, len).await?;
+        let (mut bytes, created_at) = self
+            .inner
+            .read_with_created_at(file, len)
+            .await
+            .inspect_err(|_| failed_read(&self.state, file.key))?;
         let flipped = matches!(verdict, Verdict::Flip(at) if flip(&mut bytes, 0, at));
-        lock(&self.state).note_read(file.key, flipped);
+        lock(&self.state).note_read(file.key, read_saw(flipped));
         Ok((bytes, created_at))
     }
 
@@ -1122,9 +1146,6 @@ impl<U: Upload> FaultsUpload<U> {
                     }
                 }
                 info.size = info.size.saturating_sub(1);
-                if let Some(begun) = self.begun {
-                    lock(&self.state).note_landed(self.key, begun);
-                }
                 Ok(info)
             }
             Verdict::Checksum => {

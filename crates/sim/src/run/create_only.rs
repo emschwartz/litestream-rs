@@ -612,8 +612,8 @@ const TORN_READS: usize = 2;
 
 /// Whether the put of `key` at replica recorder index `put` answers an upload begun after
 /// `from` in `seen` whose last `TORN_READS` calls on the key before it began are reads that
-/// returned flipped bytes, made by the process that began it. An upload attempt or an honest
-/// read between them breaks the run; an upload another process began, or one begun before the
+/// returned flipped bytes, made by the process that began it. An upload attempt, an honest read
+/// or a failed read between them breaks the run; an upload another process began, or one begun before the
 /// reads, was judged on no two reads; a put that landed late or under an error answers to no
 /// upload the fault layer saw (docs/decisions/D623.md).
 fn torn_twice_before(seen: &[KeyCall], from: usize, key: FileKey, put: usize) -> bool {
@@ -621,7 +621,7 @@ fn torn_twice_before(seen: &[KeyCall], from: usize, key: FileKey, put: usize) ->
         Saw::Landed { begun } if call.key == key && call.at.checked_sub(1) == Some(put) => {
             Some(begun)
         }
-        Saw::Landed { .. } | Saw::HonestRead | Saw::TornRead | Saw::Begin => None,
+        Saw::Landed { .. } | Saw::HonestRead | Saw::TornRead | Saw::FailedRead | Saw::Begin => None,
     }) else {
         return false;
     };
