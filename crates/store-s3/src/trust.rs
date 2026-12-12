@@ -79,14 +79,16 @@ pub(crate) fn roots(ca_file: Option<&CaFile>) -> Roots {
 
 /// The crypto provider of the clients the store builds, by rustls's own rule: the one the
 /// application installed as the process default, else the one provider rustls's crate features
-/// enable in this build, which rustls installs as the default.
+/// enable in this build (aws-lc-rs, which this crate enables), which rustls installs as the
+/// default.
 ///
 /// rustls exposes no way to ask for that second case, so it is asked the way rustls's own
 /// builders ask, and its panic when the features name none or two providers is caught and
 /// reported as the error it stands for.
 ///
 /// # Errors
-/// [`ConfigError::NoTlsProvider`] when nothing is installed and rustls cannot pick.
+/// [`ConfigError::NoTlsProvider`] when nothing is installed and rustls cannot pick: the
+/// application's build enables ring besides.
 pub(crate) fn crypto_provider() -> Result<Arc<CryptoProvider>, ConfigError> {
     if CryptoProvider::get_default().is_none() {
         let probed = catch_unwind(AssertUnwindSafe(rustls::ClientConfig::builder));
