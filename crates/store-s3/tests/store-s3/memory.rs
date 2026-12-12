@@ -41,7 +41,6 @@ use std::thread;
 use std::time::Duration;
 
 use lsr_core::WriteMode;
-use lsr_core::conformance::block_on;
 use lsr_core::{
     Again, BoxFuture, CompactionInputs, DatabaseSink, FakeClock, FileKey, Level, MAX_INPUTS,
     ObjectStore, PageLimit, Reread, RestoreTarget, Seen, StoreError, StoreOp, Upload, compact,
@@ -59,6 +58,12 @@ use lsr_store_s3::{
 use url::Url;
 
 use crate::common::{config, credentials, now};
+
+/// Runs `future` on the real client's runtime, as the replicator runs its store: a restore's
+/// spans are read ahead by tasks of their own there.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    crate::real::runtime().block_on(future)
+}
 
 #[path = "../../../core/tests/core/heap.rs"]
 #[expect(
@@ -221,8 +226,7 @@ fn serve_one(
         }
         body.extend_from_slice(&buf[..read]);
     }
-    let reply = fake
-        .send(HttpRequest::from_wire(method, url, headers, body))
+    let reply = block_on(fake.send(HttpRequest::from_wire(method, url, headers, body)))
         .map_err(io::Error::other)?;
     if let Some(gate) = gate.filter(|_| first_span && method == Method::Get) {
         gate.hold_first();
@@ -280,7 +284,7 @@ fn serve_gated(fake: &Arc<FakeS3>, gate: Option<Arc<SpanGate>>) -> u16 {
 }
 
 /// A store over the real client, pointed at the test server.
-fn store_on(port: u16, part: usize, concurrency: usize) -> S3Store<lsr_store_s3::UreqTransport> {
+fn store_on(port: u16, part: usize, concurrency: usize) -> S3Store<crate::real::OnRuntime> {
     let config = S3Config::new(
         Endpoint::new(&format!("http://127.0.0.1:{port}")).unwrap(),
         BucketName::new("bucket").unwrap(),
@@ -288,7 +292,8 @@ fn store_on(port: u16, part: usize, concurrency: usize) -> S3Store<lsr_store_s3:
     )
     .with_part_size(PartSize::new(u64::try_from(part).unwrap()).unwrap())
     .with_concurrency(NonZeroUsize::new(concurrency).unwrap());
-    S3Store::new(config, credentials()).unwrap()
+    let transport = crate::real::OnRuntime::new(config.deadline());
+    S3Store::with_transport(config, credentials(), transport, lsr_store_s3::SystemClock).unwrap()
 }
 
 fn fake() -> Arc<FakeS3> {
@@ -814,10 +819,11 @@ fn staged_compaction_peak(
 const REPLICA_INPUT_PAGES: u32 = 100;
 
 /// What a merge holds for each replica input besides its window: a page waiting to be merged,
-/// the decoder's page and frame, and the held GET's connection with the client's buffers
-/// (32 KiB read and 128 KiB write, `docs/decisions/D212.md`). Measured: 187 KiB an input at
-/// 64 inputs and at 128 (28.0 MiB and 39.4 MiB in all).
-const PER_REPLICA_INPUT: usize = 208 * KIB;
+/// the decoder's page and frame, and the held GET's connection with the client's read buffer,
+/// which hyper grows up to 408 KiB while a body arrives faster than it is taken (reqwest has no
+/// setting for it; `docs/decisions/D589.md`). Measured: 229 KiB an input at 64 inputs and
+/// 418 KiB at 128 (35.4 MiB and 73.3 MiB in all).
+const PER_REPLICA_INPUT: usize = 448 * KIB;
 
 /// The peak live heap of a compaction above level 1 that reads `inputs` level-1 files through
 /// the real client, each over one GET held for the whole merge (Go's compactor holds one

@@ -1,11 +1,9 @@
-diff --git a/crates/store-s3/src/store/root.rs b/crates/store-s3/src/store/root.rs
-index 3ce3ae397..3c9370900 100644
 --- a/crates/store-s3/src/store/root.rs
 +++ b/crates/store-s3/src/store/root.rs
-@@ -166,7 +166,7 @@ impl<T: Transport> Inner<T> {
-     fn look_under(&self, op: StoreOp, root: RootLayout) -> Result<Held, StoreError> {
-         let dir = root.dir();
-         let response = self.look(op, &format!("{dir}000"), None, PageLimit::ONE)?;
+@@ -181,7 +181,7 @@
+         let response = self
+             .look(op, &format!("{dir}000"), None, PageLimit::ONE)
+             .await?;
 -        if root == RootLayout::Dot && refuses_dot_names(&response) {
 +        if refuses_dot_names(&response) {
              return Ok(Held::NoDotNames);

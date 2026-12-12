@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use crate::request::{HttpRequest, Method};
 use crate::response::quoted_md5;
-use crate::transport::{HttpResponse, Transport, TransportError};
+use lsr_core::BoxFuture;
+
+use crate::transport::{HttpResponse, Task, Transport, TransportError};
 
 /// The ten request shapes [`RequestBuilder`](crate::RequestBuilder) builds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -265,9 +267,9 @@ impl<T: Transport> FaultTransport<T> {
 
     /// Delivers the late request at `at`, oldest first, to the bucket. `None` when there is
     /// no such request; its answer reaches no client.
-    pub fn land_late(&self, at: usize) -> Option<Result<HttpResponse, TransportError>> {
+    pub async fn land_late(&self, at: usize) -> Option<Result<HttpResponse, TransportError>> {
         let request = self.script().late.remove(at)?;
-        Some(self.inner.send(request))
+        Some(self.inner.send(request).await)
     }
 
     /// Every wait a part asked for between two tries, oldest first; none is waited out.
@@ -318,14 +320,30 @@ impl<T: Transport> FaultTransport<T> {
 }
 
 impl<T: Transport> Transport for FaultTransport<T> {
-    fn pause(&self, wait: Duration) {
+    fn pause(&self, wait: Duration) -> BoxFuture<'_, ()> {
         self.script().paused.push(wait);
+        Box::pin(std::future::ready(()))
     }
 
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    /// The inner transport's: a socket client's parts run on its runtime.
+    fn spawn(&self, task: Task) {
+        self.inner.spawn(task);
+    }
+
+    fn help(&self) -> bool {
+        self.inner.help()
+    }
+
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        Box::pin(self.faulted(request))
+    }
+}
+
+impl<T: Transport> FaultTransport<T> {
+    async fn faulted(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let shape = Shape::of(&request);
         let Some(fault) = self.record_and_take(&request, shape) else {
-            return self.inner.send(request);
+            return self.inner.send(request).await;
         };
         match fault {
             Fault::Status {
@@ -342,24 +360,24 @@ impl<T: Transport> Transport for FaultTransport<T> {
                 self.script().late.push_back(request);
                 Err(TransportError::Timeout)
             }
-            Fault::Pass { .. } => self.inner.send(request),
+            Fault::Pass { .. } => self.inner.send(request).await,
             Fault::ErrorInOkBody { code, .. } => Ok(error_response(200, Some(code), None)),
             Fault::SpentAfterPublish { .. } => {
-                self.inner.send(request)?;
+                self.inner.send(request).await?;
                 Ok(error_response(404, Some("NoSuchUpload"), None))
             }
             Fault::AfterPublish { status, .. } => {
-                self.inner.send(request)?;
+                self.inner.send(request).await?;
                 Ok(error_response(status, None, None))
             }
             Fault::TruncateBody { keep, .. } => {
-                let mut response = self.inner.send(request)?;
+                let mut response = self.inner.send(request).await?;
                 response.body.truncate(keep);
                 response.body_complete = false;
                 Ok(response)
             }
             Fault::WrongEtag { .. } | Fault::WrongPartCount { .. } => {
-                let mut response = self.inner.send(request)?;
+                let mut response = self.inner.send(request).await?;
                 let mut other = quoted_md5(b"bytes the store never saw");
                 if matches!(fault, Fault::WrongPartCount { .. }) {
                     other = format!("\"{}-9999\"", other.trim_matches('"'));

@@ -2,7 +2,7 @@
 default: check
 
 # The land gate: format, lints, tests. A branch lands only when this is green.
-check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test checker-deltas-test sim-fresh
+check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test checker-deltas-test sqlx-lock-fresh sim-fresh
 
 fmt-check:
     cargo fmt --all -- --check
@@ -12,13 +12,12 @@ deny:
     cargo deny --locked check
 
 # Every feature at once: the features are additive, so this lints a superset of the default build,
-# and it shares its build with `test`, `doctest` and `upstream-test-map-fresh`. The one code path
-# the superset hides, `cfg(not(feature = "ureq"))` in the S3 store, is linted by `features`.
+# and it shares its build with `test`, `doctest` and `upstream-test-map-fresh`.
 clippy:
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-# Every test that is not ignored, over every feature: ureq's and reqwest's transport tests
-# and the native-tls classification tests among them.
+# Every test that is not ignored, over every feature: the native-tls classification tests among
+# them.
 test:
     cargo nextest run --workspace --all-features --locked --no-tests=warn
 
@@ -55,18 +54,15 @@ commit-check base="":
         exit 1
     fi
 
-# The S3 store's HTTP clients, which link no TLS provider (its tree has neither ring nor
-# aws-lc-rs): each builds
-# alone, which `clippy` over all features cannot show. Their tests run in `test`, which has ureq,
-# reqwest and native-tls on at once. Then lsr-sqlite and lsr-replica without `bundled` and without
+# The S3 store alone, which links no TLS provider (its tree has neither ring nor aws-lc-rs), and
+# builds without its features, which `clippy` over all features cannot show. Its tests run in
+# `test`, with native-tls on. Then lsr-sqlite and lsr-replica without `bundled` and without
 # `rusqlite`, as an application linking its own SQLite builds them. Last, every crate's tests build
 # with that crate alone selected: a test that leans on a feature only another crate turns on
 # compiles under `--workspace` and fails in a recipe that names one package (`test-s3` did).
 features:
-    cargo clippy -p lsr-store-s3 --no-default-features --lib --locked -- -D warnings
-    cargo clippy -p lsr-store-s3 --no-default-features --features reqwest --lib --locked -- -D warnings
-    cargo clippy -p lsr-store-s3 --no-default-features --features ureq,reqwest --lib --locked -- -D warnings
-    test -z "$(cargo tree -p lsr-store-s3 --no-default-features --features ureq,reqwest -e normal --target all --locked -i ring 2>/dev/null; cargo tree -p lsr-store-s3 --no-default-features --features ureq,reqwest -e normal --target all --locked -i aws-lc-rs 2>/dev/null)"
+    cargo clippy -p lsr-store-s3 --lib --locked -- -D warnings
+    test -z "$(cargo tree -p lsr-store-s3 -e normal --target all --locked -i ring 2>/dev/null; cargo tree -p lsr-store-s3 -e normal --target all --locked -i aws-lc-rs 2>/dev/null)"
     cargo clippy -p lsr-sqlite -p lsr-replica --no-default-features --lib --locked -- -D warnings
     for dir in crates/*/; do cargo check -p "lsr-$(basename "$dir")" --tests --locked || exit 1; done
 
@@ -184,15 +180,13 @@ miri:
         checkpoint::tests::checkpoint_results pages::tests::page_offsets pages::tests::a_missing \
         shm::tests::missing_methods identity::tests
 
-# Schedule exploration with shuttle: the replica thread's command handshake and the S3 batch's
-# scoped threads, under many random interleavings. Shuttle is a dev-dependency behind
+# Schedule exploration with shuttle: the replica thread's command handshake, under many random
+# interleavings. Shuttle is a dev-dependency behind
 # `--cfg shuttle`, so no other build sees it, and it needs its own target dir and a full rebuild, so it is
-# not part of check: CI runs it on pull requests that touch store-s3 or replica, and nightly for 500000 schedules.
+# not part of check: CI runs it on pull requests that touch replica, and nightly for 500000 schedules.
 shuttle iterations="200":
     RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
-        cargo clippy -p lsr-store-s3 -p lsr-replica --all-targets --locked -- -D warnings
-    SHUTTLE_ITERATIONS={{iterations}} RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
-        cargo test --locked -p lsr-store-s3 --lib shuttle_tests
+        cargo clippy -p lsr-replica --all-targets --locked -- -D warnings
     SHUTTLE_ITERATIONS={{iterations}} RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
         cargo test --locked -p lsr-replica --test replica shuttle::
 
@@ -323,6 +317,12 @@ sqlite-system:
 # An application on sqlx's SQLite and lsr-replica in one build (`sqlx-check/`, outside the
 # workspace). Its lock holds sqlx 0.9.0, which needs libsqlite3-sys below 0.38, so lsr-sqlite links
 # 0.37, the oldest end of its range. Builds only; nothing runs.
+# The sqlx app's lock still matches the workspace it builds against, without building it: a
+# dependency added to an lsr crate it links must reach sqlx-check/Cargo.lock too, or the CI job
+# that builds it with --locked fails after a green local check.
+sqlx-lock-fresh:
+    cargo metadata --manifest-path sqlx-check/Cargo.toml --locked --format-version 1 > /dev/null
+
 sqlx-check:
     cargo build --manifest-path sqlx-check/Cargo.toml --locked
     cargo tree --manifest-path sqlx-check/Cargo.toml --locked -i libsqlite3-sys --depth 0
@@ -428,8 +428,6 @@ test-s3: minio-up toxiproxy-up
     esac
     eval "$(./scripts/minio.sh env)"
     cargo nextest run -p lsr-store-s3 --test store-s3 -E 'test(/^minio::/)' --run-ignored all --locked --no-fail-fast
-    LSR_S3_TRANSPORT=reqwest \
-        cargo nextest run -p lsr-store-s3 --features reqwest --test store-s3 -E 'test(/^minio::/)' --run-ignored all --locked --no-fail-fast
     cargo nextest run -p lsr-cli --test cli -E 'test(/^s3::/)' --run-ignored all --locked --no-fail-fast
     eval "$(./scripts/toxiproxy.sh env)"
     cargo nextest run -p lsr-history --test history -E 'test(/^replicator::/) | test(/^network::/)' --run-ignored all --locked --no-fail-fast
@@ -518,12 +516,11 @@ _provider-tests:
     set -euo pipefail
     store_filter='test(/^provider::/)'
     [ "$LSR_PROVIDER" = tigris ] && store_filter="$store_filter | test(/^tigris::/)"
-    # LSR_S3_TRANSPORT=reqwest runs the same tests over the reqwest client.
     status=0
     # The tests run in parallel (a serial run of the long ones takes an hour on R2); each prints
     # its output when it ends.
     output='--success-output immediate --failure-output immediate'
-    cargo nextest run -p lsr-store-s3 --features reqwest --test store-s3 -E "$store_filter" --run-ignored only $output --locked --no-fail-fast || status=$?
+    cargo nextest run -p lsr-store-s3 --test store-s3 -E "$store_filter" --run-ignored only $output --locked --no-fail-fast || status=$?
     cargo nextest run -p lsr-cli --test cli -E 'test(/^provider::/)' --run-ignored only $output --locked --no-fail-fast || status=$?
     exit $status
 
@@ -535,7 +532,7 @@ test-tigris: (test-provider "tigris")
 # is counted in an `OBS consistency` table. About six requests a round. Never part of check or CI,
 # which hold no store credentials; `just test-s3` runs the same probe against MinIO at 20 rounds.
 consistency-probe-tigris $LSR_PROBE_ROUNDS="10000":
-    ./scripts/tigris.sh cargo nextest run -p lsr-store-s3 --features reqwest --test store-s3 -E 'test(/^provider::shared_cases::consistency_probe$/)' --run-ignored only --no-capture --locked
+    ./scripts/tigris.sh cargo nextest run -p lsr-store-s3 --test store-s3 -E 'test(/^provider::shared_cases::consistency_probe$/)' --run-ignored only --no-capture --locked
 
 # A production-shaped restore: Go v0.5.18 replicates the compat workload straight to Tigris
 # (a few hundred files, levels 0 to 3 and 9), then `lsr verify`, and `lsr restore`

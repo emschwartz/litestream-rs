@@ -1,13 +1,11 @@
-diff --git a/crates/store-s3/src/again.rs b/crates/store-s3/src/again.rs
-index c888d3dc8..92de99223 100644
 --- a/crates/store-s3/src/again.rs
 +++ b/crates/store-s3/src/again.rs
-@@ -182,7 +182,7 @@ impl Sealed {
+@@ -174,7 +174,7 @@
          Body {
              reader: &mut *run.reader,
              cells: if kept { [].iter() } else { run.cells.iter() },
 -            offset: run.offset,
 +            offset: 0,
              stop,
-             cell: Cow::Borrowed(if kept { &run.kept } else { &[] }),
-             given: 0,
+             kept: Some(run.kept.as_slice()).filter(|bytes| kept && !bytes.is_empty()),
+             failed: None,

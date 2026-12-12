@@ -38,7 +38,7 @@ go-slog = "Go-only helper: slog handler setup and source-path cleaning in intern
 provider-hosts = "Rust tells apart only Tigris, AWS, R2 and MinIO-like hosts (crates/store-s3/src/config.rs, Provider); any other provider gets the generic S3 behaviour. Go's per-provider host detection and defaults for this provider have no counterpart (v1 targets Tigris, docs/spikes.md)."
 backend-gcs = "Google Cloud Storage backend: backends other than S3 and a local directory are not in v1 (docs/PLAN.md section 1)."
 go-ltx-error = "Go-only: the LTXError type and its operator hints, which point at `litestream reset` and auto-recover. Auto-recover is not in v1 (docs/PLAN.md section 1); Rust errors are typed enums per crate (lsr-core fault::tests::from_staging_names_the_local_fault_for_every_store_error)."
-go-aws-sdk = "Go-only: configuration of the AWS SDK for Go (its retryer, uploader manager, checksum middleware or HTTP client). lsr-store-s3 signs its own requests with rusty-s3 over ureq or reqwest and has no SDK to configure."
+go-aws-sdk = "Go-only: configuration of the AWS SDK for Go (its retryer, uploader manager, checksum middleware or HTTP client). lsr-store-s3 signs its own requests with rusty-s3 over reqwest and has no SDK to configure."
 go-soak = "A long-running soak of the Go binary (minutes to hours, Docker or cloud credentials). Rust's counterpart is the simulator's nightly rotating seeds (just sim-nightly) and the 72-hour Tigris soak run by hand; neither is a test in this listing."
 go-test-helper = "Go-only: a test of upstream's own integration-test helper code, with no product behaviour behind it."
 go-replica-helper = "Go-only helper: Replica.TimeBounds computes a replica's oldest and newest created-at times for restore -timestamp. Rust's as-of planner answers the restore question directly (lsr-core::plan_lazy plan_as_of_equals_the_exact_planner)."
@@ -905,7 +905,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestResumableReader_ContextCancelAbortsBackoff" = { reason = "@go-resumable-reader" }
 "TestResumableReader_ContextCancelDuringReopen" = { reason = "@go-resumable-reader" }
 "TestResumableReader_PreopenedStreamStalls" = { reason = "@go-resumable-reader" }
-"TestResumableReader_ReconnectsOnStalledStream" = { counterpart = "lsr-store-s3::reqwest_transport::tests::the_deadline_bounds_a_silent_server" }
+"TestResumableReader_ReconnectsOnStalledStream" = { counterpart = "lsr-store-s3::reqwest_transport::tests::a_server_that_never_answers_times_out_at_the_stall_bound" }
 "TestResumableReader_ResetsRetriesAfterCompleteRead" = { reason = "@go-resumable-reader" }
 "TestResumableReader_StalledReadIsNotAUserCancel" = { reason = "@go-resumable-reader" }
 

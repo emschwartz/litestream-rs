@@ -1,9 +1,9 @@
 //! `lsr`: replicate SQLite databases to a Litestream replica, and restore, verify and list one.
 //!
 //! A thin root: collect arguments, parse, run, print, exit. Stdout carries only
-//! the result; every failure is one line on stderr. The stores are async over
-//! blocking file I/O and complete without a reactor, so the library's
-//! thread-parking `block_on` drives them and no runtime is linked.
+//! the result; every failure is one line on stderr. The command runs on the main
+//! thread over the library's runtime (`lsr_replica::block_on`), whose one worker
+//! drives an S3 replica's sockets and timers.
 
 mod args;
 mod render;
@@ -44,7 +44,7 @@ fn execute() -> Result<Done, CliError> {
     install_tls_provider();
     let args = command_line()?;
     let command = args::parse(&args)?;
-    block_on(run::run(command))
+    block_on(run::run(command)).map_err(|err| CliError::Runtime { kind: err.kind() })?
 }
 
 /// Writes `text` and reports whether it all went out; a closed pipe is the

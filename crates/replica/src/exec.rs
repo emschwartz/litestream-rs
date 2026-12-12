@@ -1,103 +1,106 @@
-//! The executor: a loop that polls one future on the calling thread.
+//! The runtime the stores run on, and the blocking calls over it.
 //!
-//! The stores do their I/O inside `poll` and are ready at once (the file store, the S3 store
-//! over ureq), or block on their own runtime inside it (over reqwest). A future that does return
-//! `Pending` is woken by its own waker, which unparks this thread; that is the one wait here
-//! that is not the runtime's `Park`, since only the future knows when it is ready.
+//! A replicator's thread owns a Tokio runtime with one worker thread (`runtime`). The thread
+//! polls each tick itself, inside the runtime's `block_on`; the worker drives the sockets and
+//! the timers, and runs what the store starts as tasks of their own (the parts of an upload,
+//! the read-ahead of a restore's spans), so those go on between two ticks while the thread
+//! waits in its `Park`. The scheduled verify thread polls its run on the same runtime
+//! through a handle. A store that does no I/O of its own (the file store, the in-memory bucket)
+//! is ready at once and never touches the runtime.
 //!
 //! A store may keep the waker past the call that showed it: the S3 store keeps the one its
-//! upload was last asked about its parts with, and wakes it when a part's request ends on a
-//! sender thread (`docs/decisions/D233.md`). By then the replicator is no longer inside the
-//! tick, it waits in the runtime's `Park`, so the tick's waker ([`block_on_tick`]) ends that
-//! park as well.
+//! upload was last asked about its parts with, and wakes it when a part's request ends on the
+//! worker (`docs/decisions/D233.md`). By then the replicator is no longer inside the tick, it
+//! waits in the runtime's `Park`, so the tick's waker ([`waking`]) ends that park as well.
+//!
+//! [`block_on`] is the same for a caller with no runtime of its own (the `lsr` commands,
+//! restore and verify): a runtime for the call, the future polled on the caller's thread.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::io;
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
+use std::task::{Context, Wake, Waker};
 
 use crate::runtime::Park;
 
-struct ThreadWaker {
-    thread: Thread,
-    /// The park the thread waits in between the futures it runs, when it has one.
-    park: Option<Arc<dyn Park>>,
+/// The runtime of a replicator, or of one blocking call: one worker for the sockets, the
+/// timers and the store's own tasks; the caller's thread polls its future.
+///
+/// # Errors
+/// The worker thread or the I/O driver cannot be made.
+pub(crate) fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("lsr-io")
+        .enable_all()
+        .build()
 }
 
-impl Wake for ThreadWaker {
+/// Runs `future` to completion on the calling thread, over a runtime of its own
+/// (the module doc). Called from inside a runtime, which cannot block on another, it runs on
+/// a thread of its own and this one waits.
+///
+/// # Errors
+/// The runtime cannot be started: its worker thread or its I/O driver cannot be made.
+pub fn block_on<F>(future: F) -> io::Result<F::Output>
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    if tokio::runtime::Handle::try_current().is_err() {
+        return runtime().map(|runtime| runtime.block_on(future));
+    }
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| runtime().map(|runtime| runtime.block_on(future)))
+            .join()
+            .unwrap_or_else(|_panicked| Err(io::ErrorKind::Other.into()))
+    })
+}
+
+/// Wakes the task that polled, and ends the replicator's wait in its park.
+struct Both {
+    task: Waker,
+    park: Arc<dyn Park>,
+}
+
+impl Wake for Both {
     fn wake(self: Arc<Self>) {
-        if let Some(park) = &self.park {
-            park.unpark();
-        }
-        self.thread.unpark();
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.park.unpark();
+        self.task.wake_by_ref();
     }
 }
 
-/// Runs `fut` to completion on the calling thread, parking it while the future is pending.
-/// The one small executor of the workspace's blocking callers (the replicator thread, the
-/// `lsr` commands); it links no runtime.
-pub fn block_on<F: Future>(fut: F) -> F::Output {
-    run(fut, None)
-}
-
-/// As [`block_on`], for the replicator's tick: a wake that comes after the tick returned ends
-/// the thread's next wait in `park`, so a part that lands between two ticks starts the next
-/// one instead of waiting out the poll interval.
-pub(crate) fn block_on_tick<F: Future>(fut: F, park: &Arc<dyn Park>) -> F::Output {
-    run(fut, Some(Arc::clone(park)))
-}
-
-fn run<F: Future>(fut: F, park: Option<Arc<dyn Park>>) -> F::Output {
-    let mut fut = pin!(fut);
-    let waker = Waker::from(Arc::new(ThreadWaker {
-        thread: thread::current(),
-        park,
-    }));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => thread::park(),
-        }
-    }
+/// `tick`, whose wakes also end the thread's next wait in `park`: a part that lands after
+/// the tick returned starts the next one instead of waiting out the poll interval.
+pub(crate) async fn waking<F: Future>(tick: F, park: &Arc<dyn Park>) -> F::Output {
+    let mut tick = pin!(tick);
+    poll_fn(|cx| {
+        let waker = Waker::from(Arc::new(Both {
+            task: cx.waker().clone(),
+            park: Arc::clone(park),
+        }));
+        tick.as_mut().poll(&mut Context::from_waker(&waker))
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, PoisonError};
+    use std::task::Poll;
 
     use super::*;
 
-    /// Pending until another thread sets the flag; that thread wakes the waker it was handed,
-    /// once, after the flag is set.
-    struct WokenFromElsewhere {
-        done: Arc<AtomicBool>,
-        started: bool,
-    }
-
-    impl Future for WokenFromElsewhere {
-        type Output = ();
-
-        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            if self.done.load(Ordering::SeqCst) {
-                return Poll::Ready(());
-            }
-            if !self.started {
-                self.started = true;
-                let (done, waker) = (Arc::clone(&self.done), cx.waker().clone());
-                thread::spawn(move || {
-                    done.store(true, Ordering::SeqCst);
-                    waker.wake();
-                });
-            }
-            Poll::Pending
-        }
-    }
-
     /// A park that counts its unparks.
     #[derive(Default)]
-    struct Counting(std::sync::atomic::AtomicU32);
+    struct Counting(AtomicU32);
 
     impl Park for Counting {
         fn park(&self, _until: Option<lsr_ltx::Timestamp>) {}
@@ -109,39 +112,50 @@ mod tests {
 
     /// Ready at once, leaving the waker it was polled with where the test can reach it: what
     /// an upload does with the waker of the tick that asked about its parts.
-    struct KeepsItsWaker(Arc<std::sync::Mutex<Option<Waker>>>);
+    struct KeepsItsWaker(Arc<Mutex<Option<Waker>>>);
 
     impl Future for KeepsItsWaker {
         type Output = ();
 
         fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            *self.0.lock().unwrap() = Some(cx.waker().clone());
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
             Poll::Ready(())
         }
     }
 
     /// A part's request ends after the tick that started it returned. The replicator is then
-    /// waiting in its park, not in the executor, so the waker the tick was polled with must end
+    /// waiting in its park, not in the runtime, so the waker the tick was polled with must end
     /// that park: without it the next slice of the upload waits for the poll interval.
     #[test]
     fn a_wake_after_the_tick_returned_ends_the_threads_park() {
         let counting = Arc::new(Counting::default());
         let park: Arc<dyn Park> = Arc::<Counting>::clone(&counting);
-        let kept = Arc::new(std::sync::Mutex::new(None));
-        block_on_tick(KeepsItsWaker(Arc::clone(&kept)), &park);
+        let kept = Arc::new(Mutex::new(None));
+        let runtime = runtime().unwrap();
+        runtime.block_on(waking(KeepsItsWaker(Arc::clone(&kept)), &park));
         assert_eq!(counting.0.load(Ordering::SeqCst), 0, "nothing woke yet");
         let waker = kept.lock().unwrap().take().unwrap();
-        thread::spawn(move || waker.wake()).join().unwrap();
+        std::thread::spawn(move || waker.wake()).join().unwrap();
         assert_eq!(counting.0.load(Ordering::SeqCst), 1);
     }
 
-    /// A future woken from another thread is polled again: the waker unparks the thread
-    /// `block_on` parked.
+    /// A future that needs the runtime's timer finishes: the worker drives it while the
+    /// caller's thread waits.
     #[test]
-    fn a_wake_from_another_thread_resumes_the_future() {
-        block_on(WokenFromElsewhere {
-            done: Arc::new(AtomicBool::new(false)),
-            started: false,
+    fn a_future_on_the_runtimes_timer_finishes() {
+        let slept = block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            7
         });
+        assert_eq!(slept.unwrap(), 7);
+    }
+
+    /// A blocking call made from inside a runtime runs on a thread of its own rather than
+    /// refusing to start a runtime within one.
+    #[test]
+    fn a_call_from_inside_a_runtime_runs_beside_it() {
+        let outer = runtime().unwrap();
+        let inner = outer.block_on(async { block_on(async { 5 }) });
+        assert_eq!(inner.unwrap(), 5);
     }
 }

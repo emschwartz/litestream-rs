@@ -164,6 +164,18 @@ class Fixes(unittest.TestCase):
         self.assertIn("origin/main is missing", got[0])
 
 
+class Patches(unittest.TestCase):
+    """`missing_patches` over a scratch patch directory holding `kept.patch` alone."""
+
+    def test_an_entry_whose_patch_is_gone_is_flagged_and_one_whose_patch_exists_is_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "kept.patch").write_text("")
+            bugs = [{"name": "kept"}, {"name": "alias", "patch": "kept"}, {"name": "gone"},
+                    {"name": "renamed", "patch": "deleted"}]
+            self.assertEqual(pb.missing_patches(bugs, Path(d)),
+                             ["gone: gone.patch", "renamed: deleted.patch"])
+
+
 class Reaping(unittest.TestCase):
     """What a plant leaves running and holding the lock, killed where there is no /proc."""
 

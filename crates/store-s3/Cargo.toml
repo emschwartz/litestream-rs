@@ -8,31 +8,19 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["ureq"]
 # The in-memory S3 (FakeS3), the recorded-fault layer and test-only request edits.
 testing = ["dep:md-5"]
-# HTTP clients, any combination: `UreqTransport` (blocking, the default) and `ReqwestTransport`
-# (for applications that already run reqwest and Tokio).
-ureq = ["dep:ureq", "dep:rustls", "dep:rustls-native-certs"]
-# No crypto provider is enabled here: the clients take the one rustls resolves in the
-# application's build, else fail with `ConfigError::NoTlsProvider` (docs/decisions/D249.md).
-reqwest = [
-    "dep:reqwest",
-    "dep:rustls",
-    "rustls/tls12",
-    "dep:rustls-platform-verifier",
-    "dep:rustls-native-certs",
-    "dep:tokio",
-    "dep:webpki-roots",
-]
 # Classifies TLS failures from a native-tls reqwest client handed to `ReqwestTransport`.
-native-tls = ["reqwest", "dep:native-tls", "reqwest/native-tls"]
+native-tls = ["dep:native-tls", "reqwest/native-tls"]
 
 [dependencies]
 lsr-core.workspace = true
 lsr-ltx.workspace = true
 base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
 hex.workspace = true
+http-body.workspace = true
 hmac.workspace = true
 jiff.workspace = true
 md-5 = { workspace = true, optional = true }
@@ -42,23 +30,23 @@ rustls-pki-types.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-ureq = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true, features = ["std"] }
-tokio = { workspace = true, optional = true, features = ["time"] }
+reqwest.workspace = true
+# No crypto provider is enabled here: the client takes the one rustls resolves in the
+# application's build, else fails with `ConfigError::NoTlsProvider` (docs/decisions/D249.md).
+rustls = { workspace = true, features = ["std", "tls12"] }
+tokio = { workspace = true, features = ["time", "sync"] }
 native-tls = { workspace = true, optional = true }
 url.workspace = true
 zeroize.workspace = true
 
 # Linux and the BSDs: the system's roots, else Mozilla's.
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
-rustls-native-certs = { workspace = true, optional = true }
-webpki-roots = { workspace = true, optional = true }
+rustls-native-certs.workspace = true
+webpki-roots.workspace = true
 
 # macOS and Windows: the operating system's verifier, as Go uses there.
 [target.'cfg(not(all(unix, not(target_vendor = "apple"))))'.dependencies]
-ureq = { workspace = true, optional = true, features = ["platform-verifier"] }
-rustls-platform-verifier = { workspace = true, optional = true }
+rustls-platform-verifier.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
@@ -69,10 +57,6 @@ proptest = { workspace = true, features = ["default"] }
 tempfile.workspace = true
 lsr-wal.workspace = true
 lsr-store-fs.workspace = true
-
-# A normal dependency because library code names it, but only under `--cfg shuttle`.
-[target.'cfg(shuttle)'.dependencies]
-shuttle.workspace = true
 
 [lints]
 workspace = true

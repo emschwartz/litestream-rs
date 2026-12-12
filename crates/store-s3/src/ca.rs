@@ -72,7 +72,6 @@ impl CaFile {
     }
 
     /// The certificates, at least one.
-    #[cfg(any(feature = "ureq", feature = "reqwest"))]
     pub(crate) fn certs(&self) -> &[CertificateDer<'static>] {
         &self.certs
     }
@@ -88,14 +87,8 @@ impl fmt::Debug for CaFile {
 }
 
 /// Whether the TLS stack can trust `cert` as a root: Go skips a block that does not parse.
-#[cfg(any(feature = "ureq", feature = "reqwest"))]
 fn parses(cert: &CertificateDer<'static>) -> bool {
     rustls::RootCertStore::empty().add(cert.clone()).is_ok()
-}
-
-#[cfg(not(any(feature = "ureq", feature = "reqwest")))]
-fn parses(_cert: &CertificateDer<'static>) -> bool {
-    true
 }
 
 #[cfg(test)]

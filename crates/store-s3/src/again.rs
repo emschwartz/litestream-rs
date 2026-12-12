@@ -7,8 +7,8 @@
 //! CRC-64, 16 bytes for 256 KiB).
 //!
 //! The SHA-256 the request signs (`x-amz-content-sha256`) is taken over the bytes as they
-//! are first handed over, in [`Run::add`], so no pass reads a part for it. A part is sent on
-//! one of the store's lanes (`lanes.rs`), and the thread that sends it makes the body:
+//! are first handed over, in [`Run::add`], so no pass reads a part for it. A part is sent by a
+//! task of its own (`upload.rs`), and the task that sends it makes the body:
 //! - a part of at most one [`CELL`] keeps the bytes it was handed, which is all it holds
 //!   while it waits and is sent, and its body is those bytes: its source is never read again;
 //! - a larger part reads every cell again as the request's body ([`Body`]).
@@ -22,24 +22,16 @@
 //! `docs/decisions/D270.md`).
 //!
 //! The pass stops between cells once the upload is over (failed, aborted or dropped).
-//!
-//! The source's future is driven to its end on the thread that sends the part, parked while
-//! it is pending and unparked by its waker: the staging directory answers at once.
 
-use std::borrow::Cow;
-use std::future::Future;
 use std::io;
-use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
 
-use lsr_core::{Again, Seeing, Seen, StoreError, StoreOp};
+use lsr_core::{Again, BoxFuture, Seeing, Seen, StoreError, StoreOp};
 use sha2::{Digest as _, Sha256};
 
 use crate::classify::invalid_data;
 use crate::sigv4::PayloadHash;
+use crate::transport::{Chunks, TransportError};
 
 /// Bytes one [`Seen`] covers, and so one second read asks for, unless the configuration says
 /// otherwise (`S3Config::with_cell`, for tests): 256 KiB, the size the engine first read them
@@ -78,7 +70,7 @@ fn stopped() -> StoreError {
 }
 
 /// One cell read again, given only when it is what was seen the first time.
-fn cell(
+async fn cell(
     reader: &mut dyn Again,
     offset: u64,
     was: &Seen,
@@ -87,7 +79,7 @@ fn cell(
     if stop.load(Ordering::Relaxed) {
         return Err(stopped());
     }
-    let bytes = block_on(reader.read(offset, was))?;
+    let bytes = reader.read(offset, was).await?;
     // The source answers with the bytes seen or with an error. One that gives other bytes
     // broke that, and they must not leave for the store.
     if Seen::of(&bytes) != *was {
@@ -184,8 +176,7 @@ impl Sealed {
             cells: if kept { [].iter() } else { run.cells.iter() },
             offset: run.offset,
             stop,
-            cell: Cow::Borrowed(if kept { &run.kept } else { &[] }),
-            given: 0,
+            kept: Some(run.kept.as_slice()).filter(|bytes| kept && !bytes.is_empty()),
             failed: None,
         }
     }
@@ -199,9 +190,8 @@ pub(crate) struct Body<'a> {
     /// Where the next cell starts in the object.
     offset: u64,
     stop: &'a AtomicBool,
-    /// The cell being given out, and how much of it has been.
-    cell: Cow<'a, [u8]>,
-    given: usize,
+    /// The bytes kept, until they are given.
+    kept: Option<&'a [u8]>,
     failed: Option<StoreError>,
 }
 
@@ -211,73 +201,55 @@ impl Body<'_> {
     pub(crate) fn failed(self) -> Option<StoreError> {
         self.failed
     }
-
-    /// Reads the next cell again; `false` when the part is whole.
-    fn next_cell(&mut self) -> Result<bool, StoreError> {
-        let Some(was) = self.cells.next() else {
-            return Ok(false);
-        };
-        self.cell = Cow::Owned(cell(self.reader, self.offset, was, self.stop)?);
-        self.offset = self.offset.saturating_add(was.len());
-        self.given = 0;
-        Ok(true)
-    }
 }
 
-impl io::Read for Body<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.failed.is_some() {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        if self.given >= self.cell.len() {
-            match self.next_cell() {
-                Ok(true) => {}
-                Ok(false) => return Ok(0),
+impl Chunks for Body<'_> {
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(async move {
+            if self.failed.is_some() {
+                return Err(TransportError::Io(io::ErrorKind::UnexpectedEof));
+            }
+            if let Some(kept) = self.kept.take() {
+                return Ok(Some(kept.to_vec()));
+            }
+            let Some(was) = self.cells.next() else {
+                return Ok(None);
+            };
+            match cell(self.reader, self.offset, was, self.stop).await {
+                Ok(bytes) => {
+                    self.offset = self.offset.saturating_add(was.len());
+                    Ok(Some(bytes))
+                }
                 Err(err) => {
                     self.failed = Some(err);
                     // Never a clean end: the body stops short of the length it declared.
-                    return Err(io::ErrorKind::UnexpectedEof.into());
+                    Err(TransportError::Io(io::ErrorKind::UnexpectedEof))
                 }
             }
-        }
-        let rest = self.cell.get(self.given..).unwrap_or_default();
-        let count = rest.len().min(buf.len());
-        for (to, from) in buf.iter_mut().zip(rest) {
-            *to = *from;
-        }
-        self.given = self.given.saturating_add(count);
-        Ok(count)
-    }
-}
-
-struct ThreadWaker(Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut fut = pin!(fut);
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => thread::park(),
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
-    use lsr_core::BoxFuture;
+    use lsr_core::conformance::block_on;
 
     use super::*;
+
+    /// Every piece of `body` until it ends or fails: the bytes and the failure, if any.
+    fn drain(body: &mut Body<'_>) -> (Vec<u8>, Option<TransportError>) {
+        let mut sent = Vec::new();
+        loop {
+            match block_on(body.next()) {
+                Ok(Some(piece)) => sent.extend_from_slice(&piece),
+                Ok(None) => return (sent, None),
+                Err(err) => return (sent, Some(err)),
+            }
+        }
+    }
 
     /// A reader over bytes a test holds, checking nothing: what it gives is its own affair.
     /// Every read it is asked for is counted.
@@ -319,9 +291,9 @@ mod tests {
 
     fn sent(part: &mut Sealed) -> Vec<u8> {
         let go = AtomicBool::new(false);
-        let mut sent = Vec::new();
         let mut body = part.body(&go);
-        body.read_to_end(&mut sent).unwrap();
+        let (sent, ended) = drain(&mut body);
+        assert!(ended.is_none());
         assert!(body.failed().is_none());
         sent
     }
@@ -391,10 +363,12 @@ mod tests {
             op: StoreOp::Upload,
             kind: io::ErrorKind::InvalidData,
         };
-        let mut sent = Vec::new();
         let mut body = part.body(&go);
-        let ended = body.read_to_end(&mut sent).unwrap_err();
-        assert_eq!(ended.kind(), io::ErrorKind::UnexpectedEof);
+        let (sent, ended) = drain(&mut body);
+        assert_eq!(
+            ended,
+            Some(TransportError::Io(io::ErrorKind::UnexpectedEof))
+        );
         assert_eq!(body.failed(), Some(unseen));
         assert_eq!(sent, bytes[..262_144], "the cell before it and no more");
     }
@@ -404,9 +378,9 @@ mod tests {
         let bytes = bytes();
         let over = AtomicBool::new(true);
         let mut part = sealed(&bytes, bytes.clone());
-        let mut sent = Vec::new();
         let mut body = part.body(&over);
-        body.read_to_end(&mut sent).unwrap_err();
+        let (sent, ended) = drain(&mut body);
+        assert!(ended.is_some());
         assert_eq!(body.failed(), Some(stopped()));
         assert!(sent.is_empty());
     }

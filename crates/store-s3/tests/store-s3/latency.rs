@@ -6,23 +6,28 @@
 //! test that only counts requests cannot see a batch that was serialised. This
 //! transport models the link instead: a lone request is one round trip, and a
 //! batch of `n` requests at limit `w` is `ceil(n / w)` waves, each as long as
-//! its slowest member. The virtual clock adds each wave's time and nothing
-//! sleeps, so a test reads the critical-path depth and the elapsed time of the
-//! store's own batching exactly and in microseconds of real time.
+//! its slowest member. A request goes out on its first poll and is answered on
+//! the next, so a wave is every request that went out before any of them was
+//! answered. The virtual clock adds each wave's time and nothing sleeps, so a
+//! test reads the critical-path depth and the elapsed time of the store's own
+//! batching exactly and in microseconds of real time.
 //!
 //! The requests are really sent, one after another, to the transport inside, so
-//! the answers are the fake bucket's and the run is deterministic.
+//! the answers are the fake bucket's and the run is deterministic. A test drives
+//! the store with a blocking `block_on` and no runtime, so a read-ahead is no
+//! task of its own here.
 
 #![expect(
     clippy::arithmetic_side_effects,
     reason = "tallies and virtual time on small counts in test code"
 )]
 
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use lsr_store_s3::{HttpRequest, HttpResponse, Lanes, Shape, Task, Transport, TransportError};
+use lsr_core::BoxFuture;
+use lsr_store_s3::{HttpRequest, HttpResponse, Shape, Task, Transport, TransportError};
 
 /// One round trip with no payload: a plausible bucket far from its client.
 pub const ROUND_TRIP: Duration = Duration::from_millis(40);
@@ -93,8 +98,17 @@ struct Shared<T> {
     tally: Mutex<Tally>,
     /// Parts of uploads started and not landed.
     started: Mutex<Vec<Task>>,
-    /// While a wave of parts lands: how many it holds and its largest payload.
-    wave: Mutex<Option<(usize, usize)>>,
+    /// The waves so far: a wave is every request that went out before any of them was
+    /// answered. The last one takes new requests until one of its own is answered.
+    waves: Mutex<Waves>,
+}
+
+#[derive(Default)]
+struct Waves {
+    /// The wave a request that goes out now joins, if it is still taking them.
+    open: Option<usize>,
+    /// Each wave's members, how many are not answered yet and its largest payload.
+    all: Vec<(usize, usize, usize)>,
 }
 
 impl<T: Transport> Link<T> {
@@ -103,7 +117,7 @@ impl<T: Transport> Link<T> {
             inner,
             tally: Mutex::new(Tally::default()),
             started: Mutex::new(Vec::new()),
-            wave: Mutex::new(None),
+            waves: Mutex::new(Waves::default()),
         }))
     }
 
@@ -141,78 +155,74 @@ fn payload(request: &HttpRequest, answer: &Result<HttpResponse, TransportError>)
     request.body().len() + answer.as_ref().map_or(0, |response| response.body().len())
 }
 
-impl<T: Transport> Transport for Link<T> {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+impl<T: Transport> Link<T> {
+    /// `request` goes out: it joins the open wave, or opens one.
+    fn out(&self) -> usize {
+        let mut waves = self.0.waves.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = match waves.open {
+            Some(at) => at,
+            None => {
+                waves.all.push((0, 0, 0));
+                let at = waves.all.len() - 1;
+                waves.open = Some(at);
+                at
+            }
+        };
+        let wave = &mut waves.all[at];
+        wave.0 += 1;
+        wave.1 += 1;
+        at
+    }
+
+    /// The request of wave `at` is answered: its wave takes no more, and once every member
+    /// is answered it is one round trip as long as its slowest member.
+    async fn answer(
+        &self,
+        at: usize,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, TransportError> {
         let sent = request.clone();
-        let answer = self.0.inner.send(request);
+        let answer = self.0.inner.send(request).await;
         let mut tally = self.lock();
         tally.add(&sent);
-        let mut wave = self.0.wave.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((members, bytes)) = wave.as_mut() {
-            // One of a wave of parts: the wave is the round trip.
-            *members += 1;
-            *bytes = (*bytes).max(payload(&sent, &answer));
-            return answer;
-        }
-        tally.rounds += 1;
-        tally.widest = tally.widest.max(1);
-        tally.elapsed += ROUND_TRIP + transfer(payload(&sent, &answer));
-        answer
-    }
-
-    /// The link's own lanes: parts stay in flight until the upload waits for one.
-    fn lanes(&self, _most: NonZeroUsize) -> Arc<dyn Lanes> {
-        Arc::new(self.clone())
-    }
-
-    fn send_many(
-        &self,
-        requests: Vec<HttpRequest>,
-        limit: NonZeroUsize,
-    ) -> Vec<Result<HttpResponse, TransportError>> {
-        let width = limit.get();
-        let mut answers = Vec::with_capacity(requests.len());
-        let mut wave_bytes = 0;
-        let mut in_wave = 0;
-        let mut tally = Tally::default();
-        for request in requests {
-            let sent = request.clone();
-            let answer = self.0.inner.send(request);
-            tally.add(&sent);
-            wave_bytes = wave_bytes.max(payload(&sent, &answer));
-            in_wave += 1;
-            answers.push(answer);
-            if in_wave == width {
-                tally.rounds += 1;
-                tally.widest = tally.widest.max(in_wave);
-                tally.elapsed += ROUND_TRIP + transfer(wave_bytes);
-                (wave_bytes, in_wave) = (0, 0);
-            }
-        }
-        if in_wave > 0 {
+        let mut waves = self.0.waves.lock().unwrap_or_else(PoisonError::into_inner);
+        waves.open = None;
+        let wave = &mut waves.all[at];
+        wave.1 -= 1;
+        wave.2 = wave.2.max(payload(&sent, &answer));
+        if wave.1 == 0 {
             tally.rounds += 1;
-            tally.widest = tally.widest.max(in_wave);
-            tally.elapsed += ROUND_TRIP + transfer(wave_bytes);
+            tally.widest = tally.widest.max(wave.0);
+            tally.elapsed += ROUND_TRIP + transfer(wave.2);
         }
-        let mut total = self.lock();
-        total.list += tally.list;
-        total.head += tally.head;
-        total.get += tally.get;
-        total.part += tally.part;
-        total.delete += tally.delete;
-        total.other += tally.other;
-        total.rounds += tally.rounds;
-        total.widest = total.widest.max(tally.widest);
-        total.elapsed += tally.elapsed;
-        answers
+        answer
     }
 }
 
-/// The parts of uploads on the model link: every part started is in flight until a caller
-/// has to wait for one, and then all of them land as one wave, as long as its slowest
-/// member. The upload bounds how many it starts, so a wave is never wider than that.
-impl<T: Transport> Lanes for Link<T> {
-    fn start(&self, task: Task) {
+/// Yields once: what lets every request a batch has out at once go out before any answer.
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+impl<T: Transport> Transport for Link<T> {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        Box::pin(async move {
+            let at = self.out();
+            yield_once().await;
+            self.answer(at, request).await
+        })
+    }
+
+    /// Parts stay in flight until the upload waits for one.
+    fn spawn(&self, task: Task) {
         self.0
             .started
             .lock()
@@ -220,8 +230,9 @@ impl<T: Transport> Lanes for Link<T> {
             .push(task);
     }
 
+    /// Every part started lands, all polled together, so their requests go out as one wave.
     fn help(&self) -> bool {
-        let tasks = std::mem::take(
+        let mut tasks = std::mem::take(
             &mut *self
                 .0
                 .started
@@ -231,21 +242,9 @@ impl<T: Transport> Lanes for Link<T> {
         if tasks.is_empty() {
             return false;
         }
-        *self.0.wave.lock().unwrap_or_else(PoisonError::into_inner) = Some((0, 0));
-        for task in tasks {
-            task();
-        }
-        let wave = self
-            .0
-            .wave
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some((members, bytes)) = wave {
-            let mut tally = self.lock();
-            tally.rounds += 1;
-            tally.widest = tally.widest.max(members);
-            tally.elapsed += ROUND_TRIP + transfer(bytes);
+        let mut cx = Context::from_waker(Waker::noop());
+        while !tasks.is_empty() {
+            tasks.retain_mut(|task| task.as_mut().poll(&mut cx).is_pending());
         }
         true
     }

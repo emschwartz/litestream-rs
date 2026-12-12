@@ -1,12 +1,10 @@
-diff --git a/crates/store-s3/src/store/root.rs b/crates/store-s3/src/store/root.rs
-index 3ce3ae397..5c476af66 100644
 --- a/crates/store-s3/src/store/root.rs
 +++ b/crates/store-s3/src/store/root.rs
-@@ -147,7 +147,7 @@ impl<T: Transport> Inner<T> {
-     fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
-         let slash = self.look_under(op, RootLayout::Slash)? == Held::Replica;
-         let clean = self.look_under(op, RootLayout::Clean)? == Held::Replica;
--        let dot = self.look_under(op, RootLayout::Dot)?;
+@@ -160,7 +160,7 @@
+     async fn find_root(&self, op: StoreOp) -> Result<Prefix, StoreError> {
+         let slash = self.look_under(op, RootLayout::Slash).await? == Held::Replica;
+         let clean = self.look_under(op, RootLayout::Clean).await? == Held::Replica;
+-        let dot = self.look_under(op, RootLayout::Dot).await?;
 +        let dot = Held::Nothing;
          let why = match (slash, clean, dot == Held::Replica) {
              (false, false, false) if dot == Held::NoDotNames => return Err(DROPS_SLASH),

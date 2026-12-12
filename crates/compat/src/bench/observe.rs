@@ -9,7 +9,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use lsr_core::conformance::block_on;
 use lsr_core::{Level, ObjectStore, PageLimit, ReadLen, StoreError};
 use lsr_ltx::{Event, ReadDecoder, TxidRange};
 
@@ -61,7 +60,9 @@ impl<'a> Observer<'a> {
     pub(super) fn poll(&mut self, out: &mut Vec<Seen>) -> Result<(), CompatError> {
         let store = self.replica.store();
         let before = now();
-        let listing = block_on(store.list(Level::ZERO, self.after, PageLimit::MAX))
+        let listing = self
+            .replica
+            .block_on(store.list(Level::ZERO, self.after, PageLimit::MAX))
             .map_err(|e| CompatError::Fixture(format!("listing level 0 on MinIO: {e}")))?;
         let at = now();
         self.rtts.push(at.duration_since(before));
@@ -86,7 +87,10 @@ impl<'a> Observer<'a> {
                 .ok()
                 .and_then(ReadLen::new)
                 .ok_or_else(|| CompatError::Fixture("a level-0 file of no length".to_owned()))?;
-            match block_on(self.replica.store().read(&file.key, offset, len)) {
+            match self
+                .replica
+                .block_on(self.replica.store().read(&file.key, offset, len))
+            {
                 Ok(chunk) if chunk.is_empty() => {
                     return Err(CompatError::Fixture(
                         "a level-0 file ended early".to_owned(),
@@ -147,7 +151,9 @@ impl<'a> Observer<'a> {
         let mut after = None;
         let mut tail: Vec<lsr_core::FileInfo> = Vec::new();
         loop {
-            let listing = block_on(store.list(Level::ZERO, after, PageLimit::MAX))
+            let listing = self
+                .replica
+                .block_on(store.list(Level::ZERO, after, PageLimit::MAX))
                 .map_err(|e| CompatError::Fixture(format!("listing level 0 on MinIO: {e}")))?;
             tail.extend(listing.files);
             let keep = tail.len().saturating_sub(TAIL_FILES);

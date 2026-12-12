@@ -117,8 +117,11 @@ mod tests {
     struct Down;
 
     impl Transport for Down {
-        fn send(&self, _request: HttpRequest) -> Result<HttpResponse, TransportError> {
-            Err(TransportError::Connect)
+        fn send(
+            &self,
+            _request: HttpRequest,
+        ) -> lsr_core::BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            Box::pin(std::future::ready(Err(TransportError::Connect)))
         }
     }
 
