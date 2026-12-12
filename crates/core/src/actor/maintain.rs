@@ -55,13 +55,13 @@ impl Actor {
             return None;
         }
         self.engine.maintain.passed_over = 0;
-        Some(self.ran_maintained(MaintainedEvent::Deleted(keys.len()), 0, now))
+        Some(self.ran_maintained(MaintainedEvent::Deleted(keys.len()), now))
     }
 
     /// The newest staged transaction a prune may delete through, when it is
     /// past what was pruned: confirmed at the replica, compacted into its
     /// level 1 (compaction reads staged inputs first), and below the newest staged file
-    /// (boot's rule 9 compares the whole newest staged file with the WAL). `None` before the
+    /// (boot's rule 9 checks the newest staged file against the WAL). `None` before the
     /// first maintenance listing.
     pub(super) fn prune_bound(&self) -> Option<Txid> {
         let below_newest_staged_file = self.staged()?.prev()?;
@@ -92,14 +92,11 @@ impl Actor {
             return None;
         }
         if let Some(job) = self.engine.maintain.snapshot_retry.take() {
-            return Some(self.snapshot_job(env, &job, now, 0).await);
+            return Some(self.snapshot_job(env, &job, now).await);
         }
         if self.short_pass_ok(now) {
             return Some(match self.maintain_short(env, now).await {
-                Ok(pass) => {
-                    self.act_on(env, pass.due, pass.after_delete, pass.created_at_read, now)
-                        .await
-                }
+                Ok(pass) => self.act_on(env, pass.due, pass.after_delete, now).await,
                 Err(tick) => *tick,
             });
         }
@@ -137,20 +134,13 @@ impl Actor {
             .set_kept_restore_point(self.kept.kept_restore_point());
         // Before the decision: a pass that waits reports the recovery (`Self::act_on`).
         self.engine.maintain.state.settle_damage(planned, true);
-        let decided = {
-            let (cfg, state) = (&self.kept.cfg.maintenance, &mut self.engine.maintain.state);
-            let mut step = |resolved: &ResolvedCreatedAt| {
-                due_full(planned, now, cfg, published, state, resolved)
-            };
-            resolve_knowing(env.remote, &mut self.engine.known, &mut step).await
-        };
-        // A failed created-at time read leaves the listing owed: the next tick lists again.
-        let decided = match decided {
-            Ok(decided) => decided,
-            Err(err) => {
-                return Some(self.fault(Task::Maintenance, Fault::from_created_at(&err), now));
-            }
-        };
+        let decided = due_full(
+            planned,
+            now,
+            &self.kept.cfg.maintenance,
+            published,
+            &self.engine.maintain.state,
+        );
         self.engine.maintain.stale = false;
         self.engine.maintain.passed_over = 0;
         self.engine.maintain.snapshot_waits = false;
@@ -165,12 +155,9 @@ impl Actor {
             &inventory,
             now,
             &self.kept.cfg.maintenance,
-            &decided.value,
+            &decided,
         );
-        Some(
-            self.act_on(env, decided.value.due, None, decided.created_at_read, now)
-                .await,
-        )
+        Some(self.act_on(env, decided.due, None, now).await)
     }
 
     /// A listing that ends below the transaction this engine confirmed: the replica lost
@@ -198,7 +185,6 @@ impl Actor {
         env: &mut Env<'_, W, P, C, L, R>,
         job: &Job,
         now: Timestamp,
-        created_at_read: u64,
     ) -> Tick {
         let outcome = if let Some((inputs, level)) = job.merge() {
             let sent = &self.engine.sent;
@@ -214,7 +200,7 @@ impl Actor {
                 Ok(merging) => {
                     let sliced = Sliced::Merge(merging);
                     self.engine.sliced = Some(SlicedJob::begun(job.clone(), sliced));
-                    return match self.sliced_unit(env, now, created_at_read).await {
+                    return match self.sliced_unit(env, now).await {
                         Some(tick) => tick,
                         None => self.ran(Event::Sending { bytes: 0 }, now),
                     };
@@ -227,19 +213,13 @@ impl Actor {
         } else if let Job::Delete(delete) = job {
             run_delete(delete, env.remote).await
         } else {
-            return self.snapshot_job(env, job, now, created_at_read).await;
+            return self.snapshot_job(env, job, now).await;
         };
-        self.job_ended(job, outcome, now, created_at_read)
+        self.job_ended(job, outcome, now)
     }
 
     /// The tick a job's `outcome` ends: what it records, and the event it reports.
-    pub(super) fn job_ended(
-        &mut self,
-        job: &Job,
-        outcome: Outcome,
-        now: Timestamp,
-        created_at_read: u64,
-    ) -> Tick {
+    pub(super) fn job_ended(&mut self, job: &Job, outcome: Outcome, now: Timestamp) -> Tick {
         if let Outcome::Failed(err) = &outcome
             && Fault::from_maintain(err) == Fault::CreateOnlyUnsupported
         {
@@ -253,7 +233,7 @@ impl Actor {
                 .stand(DegradedCause::ConditionalWritesUnsupported, since);
         }
         if let Job::Snapshot(_) = job {
-            return self.snapshot_merged(job, outcome, now, created_at_read);
+            return self.snapshot_merged(job, outcome, now);
         }
         self.engine.maintain.state.record(now, job, &outcome);
         let event = match outcome {
@@ -269,7 +249,7 @@ impl Actor {
             }
             // The job did nothing, so it ends no degraded state.
             Outcome::Replan { .. } => {
-                return self.ran_maintained(MaintainedEvent::Replan, created_at_read, now);
+                return self.ran_maintained(MaintainedEvent::Replan, now);
             }
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
@@ -299,7 +279,7 @@ impl Actor {
             }
         };
         self.maintained(now);
-        self.ran_maintained(event, created_at_read, now)
+        self.ran_maintained(event, now)
     }
 
     /// What ends a maintenance tick before anything is planned from a listing that shows a level
@@ -360,7 +340,7 @@ impl Actor {
         let again = now.saturating_add(self.kept.cfg.retry_interval);
         self.engine.maintain.stale = false;
         self.engine.maintain.until = Some(again);
-        self.ran_maintained(MaintainedEvent::Waiting { held: None }, 0, now)
+        self.ran_maintained(MaintainedEvent::Waiting { held: None }, now)
     }
 
     /// A maintenance step went well. The task's degraded state goes unless a
@@ -394,39 +374,28 @@ impl Actor {
         }
     }
 
-    pub(super) fn snapshot_written(
-        &mut self,
-        info: FileInfo,
-        now: Timestamp,
-        created_at_read: u64,
-    ) -> Tick {
+    pub(super) fn snapshot_written(&mut self, info: FileInfo, now: Timestamp) -> Tick {
         self.maintained(now);
         self.engine.known.put(info);
         let event = MaintainedEvent::Snapshot(info);
-        self.ran_maintained(event, created_at_read, now)
+        self.ran_maintained(event, now)
     }
 
     /// How a snapshot built from the replica's level-0 files ended ([`Job::merge`]): no step, no
     /// proof and no read of the database file. A failure makes the next snapshot a read of the
     /// database, so a replica whose files cannot be merged still gets one.
-    pub(super) fn snapshot_merged(
-        &mut self,
-        job: &Job,
-        outcome: Outcome,
-        now: Timestamp,
-        created_at_read: u64,
-    ) -> Tick {
+    pub(super) fn snapshot_merged(&mut self, job: &Job, outcome: Outcome, now: Timestamp) -> Tick {
         let state = &mut self.engine.maintain.state;
         match outcome {
             Outcome::Compacted { info, .. } => {
                 state.record_snapshot(now, None);
-                self.snapshot_written(info, now, created_at_read)
+                self.snapshot_written(info, now)
             }
             // The listing changed under the job; the next listing is what to plan from.
             Outcome::Replan { .. } | Outcome::Deleted { .. } => {
                 self.engine.maintain.remembered.owe_full();
                 let event = MaintainedEvent::Replan;
-                self.ran_maintained(event, created_at_read, now)
+                self.ran_maintained(event, now)
             }
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
@@ -445,13 +414,12 @@ impl Actor {
         env: &mut Env<'_, W, P, C, L, R>,
         job: &Job,
         now: Timestamp,
-        created_at_read: u64,
     ) -> Tick {
         // The snapshot's step is the sync task's work and waits on its wait.
         if !self.kept.tasks.ready(Task::Sync, now) {
             self.wait_for_sync();
             let event = MaintainedEvent::Waiting { held: None };
-            return self.ran_maintained(event, created_at_read, now);
+            return self.ran_maintained(event, now);
         }
         let began = self.step_began(env.clock);
         let stepped = self.step(env, now).await;
@@ -465,7 +433,7 @@ impl Actor {
                 self.engine.maintain.stale = false;
                 self.engine.maintain.until = None;
                 let event = MaintainedEvent::Waiting { held: None };
-                return self.ran_maintained(event, created_at_read, now);
+                return self.ran_maintained(event, now);
             }
             Ok((files, _)) => {
                 self.engine.maintain.snapshot_retry = Some(job.clone());
@@ -486,7 +454,7 @@ impl Actor {
             Ok(snapshot) => {
                 let sliced = Sliced::Snapshot(snapshot);
                 self.engine.sliced = Some(SlicedJob::begun(job.clone(), sliced));
-                match self.sliced_unit(env, now, 0).await {
+                match self.sliced_unit(env, now).await {
                     Some(tick) => tick,
                     None => self.ran(Event::Sending { bytes: 0 }, now),
                 }
@@ -511,7 +479,6 @@ impl Actor {
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
-        created_at_read: u64,
     ) -> Option<Tick> {
         let SlicedJob {
             job,
@@ -528,7 +495,7 @@ impl Actor {
                     Ok(None) => Sliced::Snapshot(snapshot),
                     Ok(Some(info)) => {
                         state.record_snapshot(now, None);
-                        return Some(self.snapshot_written(info, now, 0));
+                        return Some(self.snapshot_written(info, now));
                     }
                     Err(fault) => {
                         state.record_snapshot(now, Some(&fault));
@@ -550,7 +517,7 @@ impl Actor {
                     Ok(merging) => Sliced::Merge(merging),
                     Err(outcome) => {
                         notice_refused_input(&mut *env.notice, &outcome);
-                        let tick = self.job_ended(&job, outcome, now, created_at_read);
+                        let tick = self.job_ended(&job, outcome, now);
                         self.after_job(&job, &tick, None, now);
                         return Some(tick);
                     }

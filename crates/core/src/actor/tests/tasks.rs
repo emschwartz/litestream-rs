@@ -310,7 +310,6 @@ fn a_snapshot_job_under_a_reset_index_waits_for_the_next_commit() {
         event(&waited),
         Some(&Event::Maintained {
             event: MaintainedEvent::Waiting { held: None },
-            created_at_read: 0,
         }),
         "{waited:?}"
     );

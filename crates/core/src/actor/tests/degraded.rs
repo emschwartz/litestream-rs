@@ -313,9 +313,9 @@ fn a_job_to_plan_again_leaves_maintenance_degraded() {
     assert!(was.is_some());
     let key = FileKey::new(Level::new(1).unwrap(), TxidRange::single(Txid::MIN));
     let job = Job::Delete(DeleteJob::new(vec![key]).unwrap());
-    actor.job_ended(&job, Outcome::Replan { key }, ts(T0 + 2_000), 0);
+    actor.job_ended(&job, Outcome::Replan { key }, ts(T0 + 2_000));
     assert_eq!(actor.degraded(Task::Maintenance), was);
-    actor.snapshot_merged(&job, Outcome::Replan { key }, ts(T0 + 2_000), 0);
+    actor.snapshot_merged(&job, Outcome::Replan { key }, ts(T0 + 2_000));
     assert_eq!(actor.degraded(Task::Maintenance), was);
 }
 

@@ -52,6 +52,8 @@ fn stored_created_at_constructors_only_in_stores() {
         &[
             "crates/store-",
             "crates/core/src/mem.rs",
+            // `FileInfo::listed_at`: the time a listing gives a file, which maintenance ages by.
+            "crates/core/src/layout.rs",
             "crates/compat/",
             "crates/fuzzing/",
             // The simulator's view of the S3 replica's bucket: a store over the bucket's own

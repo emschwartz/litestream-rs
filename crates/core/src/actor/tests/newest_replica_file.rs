@@ -2,6 +2,7 @@
 //! level-0 file when the WAL still matches it.
 
 use super::*;
+use crate::identity::counter::build::empty_schema_page;
 use crate::store::WriteMode;
 
 /// Caught up through transaction 2, then the staging directory is gone and a
@@ -54,10 +55,11 @@ fn with_staging_gone_and_level_zero_retained_away_boot_is_a_first_sync() {
     let newest_staged = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
     block_on(rig.remote.inner.delete(&[newest_staged])).unwrap();
     rig.staging = Counting::default();
+    rig.wal.force_restart();
     // No level-0 file for the WAL to vouch for, and the database is not the
-    // replica's state (page 2 changed while nothing replicated): nothing
+    // replica's state (its schema names no counter table): nothing
     // local tells these files from another writer's, so the boot stops.
-    rig.db.write_page(pg(2), &vec![9; PS.bytes()]);
+    rig.db.write_page(pg(1), &empty_schema_page(PS));
     let mut actor = Actor::new(cfg());
     assert_eq!(
         rig.tick(&mut actor, T0 + 2),
@@ -80,7 +82,7 @@ fn with_staging_gone_and_level_zero_retained_away_boot_is_a_first_sync() {
 fn with_staging_gone_a_wal_that_restarted_snapshots_as_a_staged_newest_staged_file_would() {
     let (mut rig, mut actor) = wiped();
     rig.wal.force_restart();
-    rig.commit(3);
+    rig.db.write_page(pg(1), &empty_schema_page(PS));
     // The WAL no longer holds the replica's newest file, so it cannot vouch
     // for it: a stop, until a takeover covers it.
     assert_eq!(

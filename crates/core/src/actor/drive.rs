@@ -12,7 +12,7 @@ impl Actor {
         now: Timestamp,
     ) -> Tick {
         if self.sliced_owed()
-            && let Some(tick) = self.sliced_unit(env, now, 0).await
+            && let Some(tick) = self.sliced_unit(env, now).await
         {
             return tick;
         }
@@ -39,7 +39,7 @@ impl Actor {
         if let Some(tick) = self.prune_unit(env, now).await {
             return tick;
         }
-        if let Some(tick) = self.sliced_unit(env, now, 0).await {
+        if let Some(tick) = self.sliced_unit(env, now).await {
             return tick;
         }
         if let Some(tick) = self.maintain_unit(env, now).await {

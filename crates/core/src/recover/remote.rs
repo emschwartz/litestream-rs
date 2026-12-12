@@ -5,14 +5,14 @@
 //! level-0 file is the one the staging directory last held: its header names the WAL range it
 //! came from (offset, size, salts) and the commit size, and its pages are what the WAL held
 //! there. [`NewestStagedFile::load_remote`] reads it and runs the same checks a staged file
-//! gets (the frame before its end, and the whole-range compare), so `recover` continues
+//! gets (the frame before its end, and the chain checksum it records), so `recover` continues
 //! without a snapshot exactly when it would have with the file still staged.
 //!
 //! The read is one GET of the key the boot's listing named newest, from byte 0 for up to
 //! [`NEWEST_STAGED_READ`] bytes. A level-0 file holds one transaction, so under 1 MiB this is
 //! the whole object, and the decoder verifies its checksum on that read. The header and the
 //! index alone would not do: they sit at the two ends of the file, and the index names pages
-//! without their bytes, which the compare needs. A larger file takes one more read per MiB,
+//! without their bytes, which the last-page check needs. A larger file takes one more read per MiB,
 //! in the same bounded memory.
 //!
 //! There is no newest staged file when the key is gone (the replica's newest file is above

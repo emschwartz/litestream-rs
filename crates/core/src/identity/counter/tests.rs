@@ -4,7 +4,7 @@ use lsr_ltx::{PageNo, PageSize};
 use proptest::prelude::*;
 use rusqlite::Connection;
 
-use super::{build, locate, value, varint};
+use super::{Located, build, locate, value, varint};
 
 fn pages_of(path: &std::path::Path, size: usize) -> Vec<Vec<u8>> {
     std::fs::read(path)
@@ -21,7 +21,10 @@ fn read_counter(pages: &[Vec<u8>], size: PageSize) -> Option<(u32, Option<u64>)>
         buf.copy_from_slice(&pages[usize::try_from(pgno.get() - 1).unwrap()]);
         Ok::<(), ()>(())
     })
-    .unwrap()?;
+    .unwrap();
+    let Located::Root(root) = root else {
+        return None;
+    };
     let page = &pages[usize::try_from(root.get() - 1).unwrap()];
     Some((root.get(), value(page)))
 }
@@ -214,7 +217,7 @@ fn a_walk_over_a_broken_schema_gives_up() {
     // The page size or count the caller gives does not fit page 1.
     let ok = vec![build::schema_page(size, 2), build::counter_page(size, 1)];
     let hidden = locate(size, 0, &mut |_: PageNo, _: &mut [u8]| Ok::<(), ()>(())).unwrap();
-    assert_eq!(hidden, None);
+    assert_eq!(hidden, Located::Unread);
     assert_eq!(read_counter(&ok, size), Some((2, Some(1))));
 }
 
@@ -240,7 +243,13 @@ fn the_walk_reads_at_most_the_cap() {
             Ok::<(), ()>(())
         })
         .unwrap();
-        (got.map(PageNo::get), reads)
+        (
+            match got {
+                Located::Root(root) => Some(root.get()),
+                Located::Missing | Located::Unread => None,
+            },
+            reads,
+        )
     };
     assert_eq!(chain(4096), (Some(2), 4096), "the 4096th read is allowed");
     assert_eq!(chain(4097), (None, 4096), "the 4097th is refused unread");
@@ -281,4 +290,19 @@ proptest! {
         let size = PageSize::MIN;
         prop_assert_eq!(value(&build::counter_page(size, seq)), Some(u64::from(seq)));
     }
+}
+
+/// A schema that was read to its end and names no counter table is missing, not unread: an
+/// empty database, or another one, as opposed to a page the walk did not understand.
+#[test]
+fn a_schema_without_the_counter_table_is_missing() {
+    let size = PageSize::MIN;
+    let mut page = vec![0_u8; size.bytes()];
+    page[100] = 0x0d;
+    let got = locate(size, 1, &mut |_: PageNo, buf: &mut [u8]| {
+        buf.copy_from_slice(&page);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert_eq!(got, Located::Missing);
 }

@@ -6,15 +6,6 @@
 
 use super::*;
 
-/// A replica whose listings carry only a last-modified time, as S3's do.
-fn s3_like(rig: &mut Rig) {
-    rig.remote = Counting {
-        inner: MemStore::with_listed_last_modified(),
-        commit_says_created: true,
-        ..Counting::default()
-    };
-}
-
 fn lists_at(rig: &Rig, from: usize, level: u8) -> usize {
     rig.remote
         .requests_from(from)
@@ -30,7 +21,6 @@ fn lists_at(rig: &Rig, from: usize, level: u8) -> usize {
 #[test]
 fn a_first_start_lists_the_levels_above_the_top_once() {
     let mut rig = super::first_start::quiet();
-    s3_like(&mut rig);
     let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
@@ -47,7 +37,6 @@ fn a_first_start_lists_the_levels_above_the_top_once() {
 #[test]
 fn a_level_above_the_top_that_holds_a_file_is_listed_by_every_whole_listing() {
     let mut rig = super::first_start::quiet();
-    s3_like(&mut rig);
     let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     let zero = Rig::files(&rig.remote, Level::ZERO);

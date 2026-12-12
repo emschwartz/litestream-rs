@@ -1,6 +1,6 @@
-# A level above 0 remembers only its newest file, so retention reads the created-at time of every older snapshot from the store, one HEAD each per check.
+# A level above 0 remembers only its newest file's length, so a snapshot another writer put over goes unseen once a newer one stands.
 name = "known-snapshots-newest-only"
 fix = "claude/steady-requests"
 package = "lsr-core"
-tests = ["created_at::tests::files_are_kept_until_deleted_and_each_level_has_a_cap", "actor::tests::steady::a_steady_writer_with_short_intervals_pays_the_bill_and_no_more"]
-unaided_miss = "The plant costs requests, memory or bytes and changes no restored page; the swarm's oracles judge pages and needless snapshots, not request counts or buffer sizes, and only the cost tests count those."
+tests = ["known::tests::files_are_kept_until_deleted_and_each_level_has_a_cap"]
+unaided_miss = "The plant changes what one corner of the length record remembers and no restored page; the swarm's other-writer histories stop the engine by other paths first, and only the unit test counts the cap."

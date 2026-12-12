@@ -99,27 +99,20 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
             shape: FaultShape::CorruptPublish,
         },
         Op::SecondWriter { ticks: 1 },
+        Op::SecondWriter { ticks: 2 },
     ];
     let opts = Opts {
         drawn: true,
-        block_crash_law: true,
-        staging_fs: true,
+        error_domain: true,
+        kill_after_fault: true,
+        remote_s3: true,
         no_create_only: true,
         latency_tail: true,
-        after_restart: AfterRestart::Busy,
+        after_restart: AfterRestart::Redo,
         clock_law: ClockLaw::EachRead,
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(
-                vec![3206, 9618, 48090],
-                96180,
-                184_026,
-                Some(27562),
-                3466,
-            )
-            .expect("a ladder"),
-        ),
+        truncate_pages: std::num::NonZeroU32::new(2),
+        remote_parts: lsr_sim::remote::Parts::new(256, 3),
         permanent: vec![Condition::DiskFull],
-        restore_polls: 1,
         record: true,
         ..Opts::default()
     };

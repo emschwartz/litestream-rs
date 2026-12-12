@@ -1,5 +1,6 @@
 //! A boot with a brand-new meta directory may build above another writer's files when the local
-//! database is the replica's state: the judge holds it to that equality, not to the stop.
+//! database's counter is not below the replica's (`docs/decisions/D609.md`): the judge holds it
+//! to the pages being the replica's, not to the stop.
 
 use std::io::ErrorKind;
 
@@ -14,12 +15,12 @@ use lsr_sim::{AfterRestart, EnvFault, Hold, Op, Opts, Seed};
 /// Another writer's file stands past nothing the engine staged because its staging was wiped
 /// and WAL damage stopped it once, so the supervisor's restart boots with no staged file and no
 /// takeover record. The WAL, healed, holds the database the replica's newest file restores to:
-/// the boot's identity check passes and it builds above the file. The run's other-writer judge
-/// believed any foreign file past the (empty) staging position was a miss. The test also
-/// asserts the engine took the identity path, so the judge's excuse is exercised and not
+/// the boot finds no counter below the replica's and builds above the file. The run's
+/// other-writer judge believed any foreign file past the (empty) staging position was a miss.
+/// The test also asserts the engine took that path, so the judge's excuse is exercised and not
 /// merely never needed.
 #[test]
-fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file() {
+fn a_boot_that_found_no_older_counter_may_build_above_a_foreign_file() {
     let ops = [
         Op::Vacuum {
             page_size: PageSize::new(2048),
@@ -53,13 +54,8 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
     let failed: Vec<String> = (1..=16)
         .filter_map(|n| match run_ops(Seed::new(n), &ops, &opts) {
             Err(failure) => Some(format!("seed {n}: {}", failure.violation)),
-            // The engine took the identity path: it checked the database against the replica,
-            // the two writer starts stop it twice each (its own stop, then the refusal of the
-            // restart that follows), and the boot that proved the database is the replica adds
-            // no stop of its own before it snapshots.
-            Ok(report) if report.reach.get("boot.identity_checked") == 0 => Some(format!(
-                "seed {n}: no boot checked the database against the replica"
-            )),
+            // The engine took the counter path: each of the two writer starts stops it once, and
+            // the boot that found no older counter adds no stop of its own before it snapshots.
             Ok(report) => {
                 let stops = report
                     .seen
@@ -73,7 +69,7 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
                         matches!(
                             seen,
                             Seen::Event(Event::Booted {
-                                cause: Some(SnapshotCause::FirstSync)
+                                cause: Some(SnapshotCause::AheadOfReplica { .. })
                             })
                         )
                     })
@@ -82,8 +78,8 @@ fn a_boot_that_proved_the_database_is_the_replica_may_build_above_a_foreign_file
                             after.iter().any(|seen| matches!(seen, Seen::Snapshot(_)))
                         })
                     });
-                (stops != 4 || !snapshot_after_boot)
-                    .then(|| format!("seed {n}: not the identity path ({stops} stops)"))
+                (stops != 2 || !snapshot_after_boot)
+                    .then(|| format!("seed {n}: not the counter path ({stops} stops)"))
             }
         })
         .collect();

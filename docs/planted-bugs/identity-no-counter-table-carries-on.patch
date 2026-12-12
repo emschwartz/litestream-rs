@@ -1,0 +1,11 @@
+--- a/crates/core/src/identity.rs
++++ b/crates/core/src/identity.rs
+@@ -109,7 +109,7 @@
+         return Err(Fault::WalMoved);
+     }
+     Ok(match (mine, theirs.as_deref().and_then(counter::value)) {
+-        (Mine::NoTable, _) => ByCounter::Missing,
++        (Mine::NoTable, _) => ByCounter::Unknown,
+         (Mine::Unread, _) | (Mine::Found(..), None) => ByCounter::Unknown,
+         (Mine::Found(_, mine), Some(theirs)) if mine < theirs => ByCounter::Older,
+         (Mine::Found(..), Some(_)) => ByCounter::NotOlder,

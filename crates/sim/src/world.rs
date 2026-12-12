@@ -340,6 +340,13 @@ pub struct World {
     /// (`docs/decisions/D435.md`): the next start numbers from what is left and can take an id
     /// such a put may yet land at ([`World::resent_keys`]).
     pub staged_deleted: Vec<FileKey>,
+    /// Level-0 keys the engine put with other bytes over a whole replica object that a read had
+    /// shown it torn, after an outside hand deleted the staged file under the key (or wiped
+    /// staging) while the replica held it. A local course then stages the id again from other
+    /// commits, and the boot takes the object for its own torn upload: the accepted limit of
+    /// docs/decisions/D604.md. These keys join [`World::staged_deleted`] in the excuse from the
+    /// laws on one id and one key ([`World::sent_twice`]).
+    pub torn_replaced: Vec<FileKey>,
     /// The keys another hand changed at the store, each with the replica recorder's length then:
     /// every put of the other writer's, and every late put that landed over a file of the other
     /// writer's. A merge that read one of them may be sent again with other pages
@@ -533,6 +540,7 @@ impl World {
             restores: crate::restores::Restores::default(),
             lost: BTreeSet::new(),
             staged_deleted: Vec::new(),
+            torn_replaced: Vec::new(),
             foreign: Vec::new(),
             resurrected: 0,
             go: crate::go_writer::GoWriter::default(),
@@ -1863,7 +1871,7 @@ impl World {
     }
 
     /// The level-0 keys that may hold either of two contents, as an accepted limit: the keys of
-    /// [`World::staged_deleted`], and those a later process sent again with other pages while
+    /// [`World::staged_deleted`] and [`World::torn_replaced`] (docs/decisions/D604.md), and those a later process sent again with other pages while
     /// an earlier process's put of them may still land. A process that lost what staging held
     /// numbers from what is left, as Go does, and nothing tells it an id was sent before
     /// (`docs/decisions/D600.md`). A process that sends a key twice with other pages itself is
@@ -1871,6 +1879,7 @@ impl World {
     #[must_use]
     pub fn resent_keys(&self) -> Vec<FileKey> {
         let mut keys = self.staged_deleted.clone();
+        keys.extend(&self.torn_replaced);
         keys.extend(self.remote_recorder.resent_later());
         keys.sort_unstable();
         keys.dedup();

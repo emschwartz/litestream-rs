@@ -28,9 +28,6 @@ pub(super) enum BootStep {
     /// The replica holds another writer's file through this transaction:
     /// the boot stops with `OtherWriter`.
     Refused(Txid),
-    /// The identity check's restore of the replica's state at this transaction has reads
-    /// left: the next ticks read on, and the boot after them compares.
-    Checking(Txid),
 }
 
 impl From<Fault> for BootStep {
@@ -258,7 +255,7 @@ pub(super) struct BootStaged {
 /// with all after it, only when it is `suspect`, the file a read on an earlier tick failed on;
 /// otherwise it becomes the suspect and the boot fails with `StagedLost`, to read it again on
 /// the next try. A pass that finds nothing wrong leaves `suspect` as it was: the boot clears it
-/// once it is booted, so a boot that stops part-way (`BootStep::Checking`) keeps the doubt
+/// once it is booted, so a boot that stops part-way (a takeover to record) keeps the doubt
 /// `Actor::doubt_newest_read` raised on an earlier try. The first pending file that does not follow the file before it is deleted,
 /// with all after it, once a second pass agrees; two passes that disagree retry the boot.
 ///
@@ -364,7 +361,7 @@ pub(super) struct Judged {
 pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     env: &mut Env<'_, W, P, C, L, R>,
     mut listed: Listed,
-    (suspect, checks): (&mut Option<FileKey>, Checks<'_>),
+    suspect: &mut Option<FileKey>,
     unsent: &Unsent<'_>,
 ) -> Result<Judged, BootStep> {
     // The length first: a file that shrinks after it shows in the header or the wal-index read
@@ -383,7 +380,6 @@ pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>
         (len, committed),
         (staged.upload.confirmed(), &staged.scanned, &inventory),
         gate,
-        checks,
     )
     .await?;
     Ok(Judged { staged, booted })
@@ -409,7 +405,6 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     (len, committed): (Option<WalFileLen>, CommittedRead),
     (confirmed, scanned, inventory): (Option<Txid>, &Scanned, &Inventory),
     gate: BootGate,
-    (checks, budget): Checks<'_>,
 ) -> Result<Booted, BootStep> {
     let (staging, remote) = (env.staging, env.remote);
     let end = committed.end();
@@ -457,32 +452,16 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     let (refused_through, ahead) = match refused {
         Some(tip) if resized.is_none() && gate.fresh() => match page_size {
             Some(page_size) => {
-                let check = match checks.take() {
-                    Some(check) if check.tip() == tip => check,
-                    // The replica's newest moved while this engine, which writes nothing to it
-                    // before it boots, restored it: another writer.
-                    Some(_) => Check::Unrestorable { tip },
-                    None => {
-                        // Said in the tick that lists the replica: a tick of its own to announce
-                        // it would list the replica again, and a crash between the two would
-                        // leave the check unrun.
-                        (env.notice)(&Event::CheckingIdentity { tip });
-                        let read = (committed, page_size);
-                        let wal = reader.as_deref_mut();
-                        Check::begin(wal, read, env.db, remote, (tip, budget)).await?
-                    }
-                };
-                if check.going() {
-                    *checks = Some(check);
-                    return Err(BootStep::Checking(tip));
-                }
+                let stores = (staging, remote, inventory);
                 let read = (committed, page_size);
-                let wal = reader.as_deref_mut();
-                let local = identity::local_against_replica(env.wal, wal, read, env.db, check)?;
-                match local {
-                    Identity::Same => (None, None),
-                    Identity::Ahead => (None, Some(tip)),
-                    Identity::Other => (Some(tip), None),
+                match identity::older_by_counter(env.wal, reader, read, env.db, stores, tip).await?
+                {
+                    ByCounter::Older | ByCounter::Missing => (Some(tip), None),
+                    ByCounter::NotOlder => (None, Some(tip)),
+                    ByCounter::Unknown => {
+                        (env.notice)(&Event::CounterUncompared { tip });
+                        (None, Some(tip))
+                    }
                 }
             }
             // No page size is no replica to compare with: the refusal stands.
@@ -490,10 +469,10 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
         },
         Some(_) | None => (refused, None),
     };
-    let mut recovered = match (resized, refused_through, ahead) {
+    let recovered = match (resized, refused_through, ahead) {
         (Some((was, now)), _, _) => Recovered::Stop(StopCause::PageSizeChanged { was, now }),
         (None, Some(_), _) => Recovered::Stop(StopCause::OtherWriter),
-        // The database reads as the replica's state plus commits it never got: the snapshot
+        // The database's counter is the replica's or above it (or says nothing): the snapshot
         // goes above the replica's newest transaction whatever the WAL says.
         (None, None, Some(tip)) => Recovered::Snapshot {
             after: Some(tip),
@@ -510,30 +489,6 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
             .recovered
         }
     };
-    // A start that kept its working folder and snapshots for a WAL it lost may be over an older
-    // copy put back meanwhile (issue 541): a counter below the replica's stops it as D214 stops a
-    // new working folder's, and `lsr trust-local` (a takeover record through the tip) answers it.
-    let mut refused_through = refused_through;
-    if let Recovered::Snapshot {
-        cause: SnapshotCause::WalMissing | SnapshotCause::GenerationChanged,
-        ..
-    } = recovered
-        && let (Some(tip), Some(page_size)) = (confirmed, page_size)
-        && refused_through.is_none()
-        && gate.local.is_some()
-        && gate.refuses(tip)
-    {
-        let stores = (env.staging, env.remote, inventory);
-        let read = (committed, page_size);
-        match identity::older_by_counter(env.wal, reader, read, env.db, stores, tip).await? {
-            ByCounter::Older => {
-                recovered = Recovered::Stop(StopCause::OtherWriter);
-                refused_through = Some(tip);
-            }
-            ByCounter::NotOlder => {}
-            ByCounter::Unknown => (env.notice)(&Event::CounterUncompared { tip }),
-        }
-    }
     // The reader reads the file as the boot goes, so a TRUNCATE checkpoint that lands during
     // the boot shows as frames gone from a file that is now shorter than the one the boot
     // statted first, and a commit that restarts the WAL after the boot read its header shows as
@@ -701,7 +656,6 @@ impl Actor {
                 self.kept.refused_through = Some(through);
                 self.verdict(self.boot_task(), StopCause::OtherWriter, now)
             }
-            BootStep::Checking(tip) => self.ran(Event::CheckingIdentity { tip }, now),
         }
     }
 
@@ -761,22 +715,6 @@ impl Actor {
         if !ready {
             return self.ran(Event::Idle, now);
         }
-        // The identity check's restore reads on a tick's bytes at a time, and the boot runs
-        // again once it is whole (`docs/decisions/D267.md`).
-        if let Some(check) = self.engine.identity.take_if(|check| check.going()) {
-            let (tip, began) = (check.tip(), env.clock.now());
-            let budget = self.kept.cfg.upload.bytes_per_tick.get();
-            return match check.step(env.remote, budget).await {
-                Ok(check) => {
-                    self.engine.identity = Some(check);
-                    self.ran(Event::CheckingIdentity { tip }, now)
-                }
-                Err(fault) => {
-                    let took = env.clock.now().saturating_duration_since(began);
-                    self.boot_failed(fault, took, now)
-                }
-            };
-        }
         let tick = self.boot_attempt(env, now).await;
         self.keep_local(env, tick, now).await
     }
@@ -811,10 +749,6 @@ impl Actor {
         let empty = std::mem::take(&mut listed.empty);
         let gate = listed.gate;
         let suspect = &mut self.kept.suspect_staged;
-        let checks = (
-            &mut self.engine.identity,
-            self.kept.cfg.upload.bytes_per_tick.get(),
-        );
         let Judged {
             staged:
                 BootStaged {
@@ -831,7 +765,7 @@ impl Actor {
                     page_size,
                     refused_through,
                 },
-        } = match boot_judge(env, listed, (suspect, checks), &unsent).await {
+        } = match boot_judge(env, listed, suspect, &unsent).await {
             Ok(found) => found,
             Err(step) => return self.boot_step(step, took(), now),
         };
@@ -871,7 +805,7 @@ impl Actor {
             ..Engine::fresh()
         };
         // The suspect, the pass's or the newest file's, stood until a boot judged it: a boot cut
-        // short (an identity check over several ticks, a takeover to record) reads it again.
+        // short (a takeover to record) reads it again.
         self.kept.suspect_staged = None;
         // The boot listing found nothing to confirm: maintenance plans its first job from what
         // this engine puts, not from listing again what the boot just listed.

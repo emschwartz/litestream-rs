@@ -20,7 +20,6 @@ use crate::store::WriteMode;
 use crate::store::{Flight, Listing, PageLimit, ReadLen, Rest, StoreError, StoreOp, Upload};
 
 mod after_delete;
-mod ahead;
 mod older_copy;
 mod steady;
 
@@ -57,8 +56,6 @@ enum Request {
 /// An upload to a [`Counting`] store: the wrapped store's, with the answer a commit gives.
 struct CountingUpload {
     inner: <MemStore as ObjectStore>::Upload,
-    /// The created-at time a commit answers with as exact, if the store does that.
-    created: Option<Timestamp>,
     /// What the next questions about the upload's parts are answered, in order.
     flights: Arc<std::sync::Mutex<std::collections::VecDeque<Flight>>>,
     /// The upload's key, and where a commit records it as the store's newest file.
@@ -69,18 +66,6 @@ struct CountingUpload {
     /// The store's `cuts_at_commit` and `cut_off`: when the first is set, the commit fails
     /// unpublished and cuts the store off.
     cuts: (Arc<AtomicBool>, Arc<AtomicBool>),
-}
-
-impl CountingUpload {
-    fn answer(created: Option<Timestamp>, info: FileInfo) -> FileInfo {
-        match created {
-            Some(at) => FileInfo {
-                listed: crate::layout::ListedTime::Created(CreatedAt::metadata(at)),
-                ..info
-            },
-            None => info,
-        }
-    }
 }
 
 impl Upload for CountingUpload {
@@ -116,7 +101,7 @@ impl Upload for CountingUpload {
         if let Some(store) = self.drops {
             store.delete(&[self.key]).await?;
         }
-        Ok(Self::answer(self.created, info))
+        Ok(info)
     }
 
     fn abort(self) -> impl Future<Output = Result<(), StoreError>> + Send {
@@ -131,9 +116,6 @@ struct Counting {
     calls: Arc<AtomicU32>,
     /// Every call in order, as the request it would send and the level it names.
     requests: Arc<std::sync::Mutex<Vec<(Request, Level)>>>,
-    /// A committed upload answers with the exact created-at time it stored, as S3's does,
-    /// whatever a listing would say.
-    commit_says_created: bool,
     /// The listing calls among them.
     lists: Arc<AtomicU32>,
     /// The file entries those listings returned, summed.
@@ -152,10 +134,6 @@ struct Counting {
     /// A WAL whose read-lock hold the next upload begun moves, as a checkpoint
     /// by another connection would mid-step.
     moves_epoch: Arc<std::sync::Mutex<Option<FakeWal>>>,
-    /// A WAL whose epoch the next read that finds a key above level 0 moves:
-    /// a checkpoint by another connection that lands while a restore reads the
-    /// replica's compacted files (a boot's probes above level 0 find nothing).
-    moves_epoch_on_read: Arc<std::sync::Mutex<Option<FakeWal>>>,
     /// A WAL the application commits a transaction to (page 1 filled with the byte)
     /// as the next upload begins: a commit that lands after a sync step read
     /// the committed end.
@@ -409,7 +387,6 @@ impl ObjectStore for Counting {
         len: ReadLen,
     ) -> impl Future<Output = Result<Vec<u8>, StoreError>> + Send {
         let cut = self.request(Request::Get, key.level());
-        let moves = (key.level() != Level::ZERO).then(|| self.moves_epoch_on_read.clone());
         if offset == 0 {
             self.reads.lock().unwrap().push(*key);
         }
@@ -439,9 +416,6 @@ impl ObjectStore for Counting {
             let got = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             tally.fetch_add(got, Ordering::SeqCst);
             log.lock().unwrap().push((logged, offset, got));
-            if let Some(wal) = moves.and_then(|armed| armed.lock().unwrap().take()) {
-                wal.set_epoch(wal.epoch().next());
-            }
             if let Some(other) = other {
                 bytes = other;
             }
@@ -518,7 +492,6 @@ impl ObjectStore for Counting {
             }
         };
         let inner = self.inner.clone();
-        let created = self.commit_says_created.then_some(created_at);
         let flights = Arc::clone(&self.flights);
         let (key, newest) = (*key, Arc::clone(&self.newest));
         let cuts = (Arc::clone(&self.cuts_at_commit), Arc::clone(&self.cut_off));
@@ -541,7 +514,6 @@ impl ObjectStore for Counting {
                 .await?;
             Ok(CountingUpload {
                 inner,
-                created,
                 flights,
                 key,
                 newest,
@@ -588,10 +560,6 @@ struct Rig {
     /// The takeover record a driver would keep in the meta directory: what an
     /// actor asked for ([`Actor::takeover_wanted`]), handed back at once.
     takeover: Option<crate::TakeoverRecord>,
-    /// Boots that said they compare the database with the replica before deciding
-    /// ([`Event::CheckingIdentity`], told through [`Env::notice`]), each with the replica
-    /// transaction it named.
-    announced: Vec<Txid>,
     /// Whole-database copies that said they may not fit ([`Event::StagingShort`], told through
     /// [`Env::notice`]): the bytes the copy can take and the bytes free.
     short: Vec<(u64, u64)>,
@@ -599,7 +567,7 @@ struct Rig {
     /// ([`Event::Replaced`], told through [`Env::notice`]): the key, the length put and the
     /// length listed.
     replaced: Vec<(FileKey, u64, u64)>,
-    /// Boots that kept their working folder and could not compare the replicator's counter
+    /// Boots that could not compare the replicator's counter
     /// ([`Event::CounterUncompared`], told through [`Env::notice`]): the tip each named.
     uncompared: Vec<Txid>,
 }
@@ -627,7 +595,6 @@ impl Rig {
             staging: Counting::default(),
             remote: Counting::default(),
             takeover: None,
-            announced: Vec::new(),
             short: Vec::new(),
             replaced: Vec::new(),
             uncompared: Vec::new(),
@@ -641,7 +608,6 @@ impl Rig {
     }
 
     fn tick(&mut self, actor: &mut Actor, now: i64) -> Tick {
-        let announced = &mut self.announced;
         let short = &mut self.short;
         let replaced = &mut self.replaced;
         let uncompared = &mut self.uncompared;
@@ -653,9 +619,6 @@ impl Rig {
             remote: &self.remote,
             clock: &FakeClock::new(ts(now)),
             notice: &mut |event| {
-                if let Event::CheckingIdentity { tip } = event {
-                    announced.push(*tip);
-                }
                 if let Event::StagingShort { needed, free } = event {
                     short.push((*needed, *free));
                 }
@@ -2674,115 +2637,6 @@ fn switching_retention_on_deletes_at_the_same_instant() {
     assert_eq!(actor.retention(), RetentionMode::Enforce);
     rig.settle(&mut actor, now);
     assert!(!rig.remote.deleted().is_empty(), "nothing deleted at {now}");
-}
-
-impl Rig {
-    /// A rig whose replica lists last-modified times, so every created-at time a
-    /// decision needs is a request.
-    fn lazy() -> Self {
-        let mut rig = Self::new();
-        rig.remote = Counting {
-            inner: MemStore::with_listed_last_modified(),
-            ..Counting::default()
-        };
-        rig
-    }
-}
-
-/// Commits `n`, syncs and uploads it, and stops before the tick that would
-/// list the replica for maintenance.
-fn stage_and_upload(rig: &mut Rig, actor: &mut Actor, n: u8, now: i64) {
-    rig.commit(n);
-    assert_eq!(
-        event(&rig.tick(actor, now)),
-        Some(&Event::Synced { files: 1 })
-    );
-    assert!(matches!(
-        event(&rig.tick(actor, now)),
-        Some(Event::Uploaded(_))
-    ));
-    // The staged copy is pruned before maintenance lists.
-    assert!(matches!(
-        event(&rig.tick(actor, now)),
-        Some(Event::Maintained {
-            event: MaintainedEvent::Deleted(1),
-            ..
-        })
-    ));
-}
-
-#[test]
-fn created_at_failure_is_a_maintain_fault() {
-    let mut rig = Rig::lazy();
-    let mut actor = Actor::new(cfg());
-    rig.settle(&mut actor, T0);
-    // A level-1 file, so the next level-1 decision reads its created-at time (an empty level
-    // starts above the snapshot and needs none).
-    rig.commit(2);
-    rig.settle(&mut actor, T0 + 1);
-    rig.settle(&mut actor, listing_due(T0 + 1));
-    assert!(level_one_max(&rig).is_some());
-    stage_and_upload(&mut rig, &mut actor, 3, T0 + 60_010);
-    let before = Rig::files(&rig.remote, Level::ZERO);
-    // A throttle hint longer than the 1 s backoff, then one shorter than the 2 s.
-    for millis in [30_000, 500] {
-        rig.remote
-            .inner
-            .inject_failure(StoreOp::Read, throttled(StoreOp::Read, millis));
-    }
-    let at = listing_due(T0 + 60_010);
-    let tick = rig.tick(&mut actor, at);
-    let until = ts(at + 30_000);
-    assert!(
-        matches!(event(&tick), Some(Event::Retrying { until: u, .. }) if *u == until),
-        "{tick:?}"
-    );
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO), before, "a job ran");
-    // Before its wait the task neither relists nor reads a created-at time.
-    let io = rig.io();
-    let idle = rig.tick(&mut actor, at + 29_000);
-    assert_eq!(event(&idle), Some(&Event::Idle), "{idle:?} at {at}");
-    assert_eq!(rig.io(), io);
-    // At the wait it lists again and the next failure doubles the wait.
-    let second = rig.tick(&mut actor, until.unix_millis());
-    assert!(
-        matches!(event(&second), Some(Event::Retrying { until: u, .. }) if *u == ts(until.unix_millis() + 2_000)),
-        "{second:?}"
-    );
-    // Faults spent, the same tick succeeds: the listing was still owed.
-    let again = rig.tick(&mut actor, until.unix_millis() + 2_000);
-    assert!(
-        matches!(event(&again), Some(Event::Maintained { created_at_read, .. }) if *created_at_read > 0),
-        "{again:?}"
-    );
-}
-
-#[test]
-fn the_maintenance_event_counts_the_created_at_it_read() {
-    let run = |mut rig: Rig| {
-        let mut actor = Actor::new(cfg());
-        let mut ticks = rig.settle(&mut actor, T0);
-        for n in 2..=4 {
-            rig.commit(n);
-            ticks.extend(rig.settle(&mut actor, T0 + i64::from(n) * 10));
-        }
-        let waits: Vec<u64> = ticks
-            .iter()
-            .filter_map(|tick| match event(tick) {
-                Some(Event::Maintained {
-                    created_at_read, ..
-                }) => Some(*created_at_read),
-                Some(_) | None => None,
-            })
-            .collect();
-        (waits, rig.remote.inner.created_at_calls())
-    };
-    let (stored, stored_calls) = run(Rig::new());
-    assert!(stored.iter().all(|read| *read == 0), "{stored:?}");
-    assert_eq!(stored_calls, 0);
-    let (lazy, lazy_calls) = run(Rig::lazy());
-    assert!(lazy.iter().any(|read| *read > 0), "{lazy:?}");
-    assert!(lazy_calls > 0);
 }
 
 /// The level-0 files of `store` as (first, last) transactions.

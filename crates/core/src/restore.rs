@@ -62,7 +62,7 @@ use thiserror::Error;
 use crate::created_at::{ResolveError, ResolvedCreatedAt, drive, resolve_counted};
 use crate::inventory::{Inventory, InventoryError, Listing, Scope};
 use crate::layout::{FileInfo, FileKey};
-use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, Next, ReadFault, check_link};
+use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, ReadFault, check_link};
 use crate::plan::{
     AsOfPlanner, ContiguousChain, KeyTarget, PlanOutcome, RestoreTarget, plan, plan_after,
 };
@@ -97,14 +97,6 @@ const CHUNK_BYTES: u32 = 4 * 1024 * 1024;
 // `ReadLen::or_chunk` falls back to 1 MiB for a size it refuses, which would
 // silently change the memory per file this constant states.
 const _: () = assert!(CHUNK_BYTES >= 1 && CHUNK_BYTES <= ReadLen::MAX_RAW);
-
-/// The fewest bytes one read of a [Stepped] restore asks for, however small a step's budget: a
-/// read that asks for less only costs more requests on a store that cannot hold a stream.
-const MIN_STEP_READ: u32 = 256 * 1024;
-
-/// The most files one step of a [Stepped] restore opens: each costs a request or two whatever
-/// its size, so a replica of many small files would otherwise make hundreds in one tick.
-const FILES_PER_STEP: u32 = 16;
 
 /// What a restore does when an `AsOf` instant falls inside a compacted file
 /// ([PlanOutcome::AsOfInsideFile]).
@@ -1108,163 +1100,6 @@ fn end_file<K: DatabaseSink>(sink: &mut K, verified: &Verified) -> Result<(), Re
     sink.flush().map_err(sink_fault(SinkOp::WritePage))?;
     sink.truncate(header.pages(), header.page_size())
         .map_err(sink_fault(SinkOp::Truncate))
-}
-
-/// A restore to transaction `tip` read a budget of bytes at a time, for a caller that gives its
-/// tick back between reads (the boot's identity check, `crate::identity`): [restore]'s
-/// rules, files applied oldest first through the same checks, with only the place it stops
-/// between reads kept. A file gone, a plan with a gap, or any other fault ends it, as one
-/// attempt of [restore] ends; the caller begins again on a fresh listing. Nothing is
-/// published. A file is one stream held between steps where the store can hold one
-/// ([ObjectStore::hold_stream]).
-pub(crate) struct Stepped<K> {
-    /// The files after the one being read.
-    rest: std::vec::IntoIter<FileInfo>,
-    read: LtxRead,
-    held: Option<Box<dyn ReadStream>>,
-    previous: Option<Verified>,
-    sink: K,
-    /// Bytes one read asks for: a step's budget, within [MIN_STEP_READ] and [CHUNK_BYTES].
-    len: ReadLen,
-}
-
-impl<K> std::fmt::Debug for Stepped<K> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Stepped")
-            .field("key", &self.read.key())
-            .field("rest", &self.rest.len())
-            .field("read", &self.read.bytes_read())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Where a step of a [Stepped] restore left it.
-#[derive(Debug)]
-pub(crate) enum Stepping<K> {
-    /// The budget is spent and files are left.
-    Going(Box<Stepped<K>>),
-    /// Every file verified: the sink holds the database, and this is the last file.
-    Done {
-        /// The database.
-        sink: K,
-        /// The last file applied.
-        last: Verified,
-    },
-}
-
-impl<K: DatabaseSink> Stepped<K> {
-    /// Lists `store` and plans the restore to `tip` into `sink`; nothing is read yet.
-    ///
-    /// # Errors
-    /// [RestoreError] as one attempt of [restore] gives it.
-    pub(crate) async fn begin<S: ObjectStore>(
-        store: &S,
-        tip: Txid,
-        sink: K,
-        budget: u64,
-    ) -> Result<Self, RestoreError> {
-        let inventory = Inventory::load(store)
-            .await
-            .map_err(RestoreError::Inventory)?;
-        let chain = plan(&inventory, KeyTarget::Txid(tip))
-            .into_chain()
-            .map_err(|outcome| RestoreError::NoPlan(NoPlan(outcome)))?;
-        let len = u32::try_from(budget.clamp(u64::from(MIN_STEP_READ), u64::from(CHUNK_BYTES)))
-            .ok()
-            .and_then(ReadLen::new)
-            .unwrap_or_else(chunk_len);
-        let key = chain.snapshot().key;
-        let held = store
-            .hold_stream(key, 0)
-            .await
-            .map_err(|err| once(read_abort(key, ReadFault::Store(err))))?;
-        Ok(Self {
-            rest: chain
-                .files()
-                .iter()
-                .skip(1)
-                .copied()
-                .collect::<Vec<_>>()
-                .into_iter(),
-            read: LtxRead::new(key, len),
-            held,
-            previous: None,
-            sink,
-            len,
-        })
-    }
-
-    /// Reads on until `budget` bytes were read in this step, or it opened [FILES_PER_STEP] files.
-    ///
-    /// # Errors
-    /// [RestoreError] as one attempt of [restore] gives it.
-    pub(crate) async fn step<S: ObjectStore>(
-        mut self: Box<Self>,
-        store: &S,
-        budget: u64,
-    ) -> Result<Stepping<K>, RestoreError> {
-        let (mut spent, mut opened) = (0_u64, 0_u32);
-        let mut slot: Option<Box<dyn ReadStream + '_>> = None;
-        while spent < budget && opened < FILES_PER_STEP {
-            let key = self.read.key();
-            let before = self.read.bytes_read();
-            let stream: &mut (dyn ReadStream + '_) = match self.held.as_mut() {
-                Some(held) => &mut **held,
-                None => &mut **slot.get_or_insert_with(|| store.read_stream(key, before)),
-            };
-            let until = before.saturating_add(budget.saturating_sub(spent));
-            let (previous, sink) = (self.previous.as_ref(), &mut self.sink);
-            let next = self
-                .read
-                .next(stream, until, |event| on_event(key, previous, sink, event))
-                .await;
-            spent = spent.saturating_add(self.read.bytes_read().saturating_sub(before));
-            let verified = match next {
-                Ok(Next::Event(()) | Next::Stopped) => continue,
-                Ok(Next::End(verified)) => verified,
-                Err(fault) => return Err(once(read_abort(key, fault))),
-            };
-            end_file(&mut self.sink, &verified)?;
-            let Some(info) = self.rest.next() else {
-                not_empty(key, &verified)?;
-                verify_end_state(&mut self.sink, &verified)?;
-                return Ok(Stepping::Done {
-                    sink: self.sink,
-                    last: verified,
-                });
-            };
-            self.previous = Some(verified);
-            self.read = LtxRead::new(info.key, self.len);
-            slot = None;
-            opened = opened.saturating_add(1);
-            self.held = store
-                .hold_stream(info.key, 0)
-                .await
-                .map_err(|err| once(read_abort(info.key, ReadFault::Store(err))))?;
-        }
-        Ok(Stepping::Going(self))
-    }
-}
-
-/// What an attempt's abort is for a caller that makes one attempt: a file gone is a replica
-/// that changed under it, as [restore] reports it.
-fn once(abort: Abort) -> RestoreError {
-    match abort {
-        Abort::Fatal(err) => err,
-        Abort::Vanished(missing) => RestoreError::Unstable {
-            attempts: 1,
-            missing,
-        },
-        Abort::NoTail(gone) => RestoreError::Unstable {
-            attempts: 1,
-            missing: gone.missing,
-        },
-        Abort::Kept(resume) => RestoreError::Unstable {
-            attempts: 1,
-            missing: resume.missing,
-        },
-        Abort::Gap(outcome) => RestoreError::NoPlan(NoPlan(outcome)),
-    }
 }
 
 /// Every check that must pass before the first page of a file is written.

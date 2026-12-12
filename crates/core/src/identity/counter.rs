@@ -147,9 +147,19 @@ pub(super) fn page_size_is(page_one: &[u8], page_size: PageSize) -> bool {
     named == page_size.bytes()
 }
 
+/// What the walk of the schema found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Located {
+    /// The counter table's root page.
+    Root(PageNo),
+    /// The whole schema was read and names no such table.
+    Missing,
+    /// The walk met a page it does not understand, or ran past its cap: no evidence.
+    Unread,
+}
+
 /// The root page of the counter table: the walk of the schema table's b-tree, reading each page
-/// with `read`. `Ok(None)` when the schema holds no such table or the walk meets a page it does
-/// not understand; `Err` is `read`'s own.
+/// with `read`; `Err` is `read`'s own.
 ///
 /// # Errors
 /// What `read` returns.
@@ -157,22 +167,22 @@ pub(super) fn locate<E>(
     page_size: PageSize,
     pages: u32,
     read: &mut impl FnMut(PageNo, &mut [u8]) -> Result<(), E>,
-) -> Result<Option<PageNo>, E> {
+) -> Result<Located, E> {
     let mut buf = vec![0_u8; page_size.bytes()];
     let mut todo = vec![1_u32];
     let mut reads = 0_usize;
     while let Some(n) = todo.pop() {
         reads = reads.saturating_add(1);
         if reads > MAX_SCHEMA_PAGES || n > pages {
-            return Ok(None);
+            return Ok(Located::Unread);
         }
         let Some(pgno) = PageNo::new(n, page_size) else {
-            return Ok(None);
+            return Ok(Located::Unread);
         };
         read(pgno, &mut buf)?;
         let header = if n == 1 { PAGE_ONE_HEADER } else { 0 };
         let Some((kind, pointers)) = cells(&buf, header) else {
-            return Ok(None);
+            return Ok(Located::Unread);
         };
         if kind == INTERIOR_TABLE {
             // The right-most child, then each cell's; the stack reads the left ones first.
@@ -185,11 +195,11 @@ pub(super) fn locate<E>(
         }
         for at in pointers {
             if let Some(root) = schema_row(&buf, at) {
-                return Ok(PageNo::new(root, page_size));
+                return Ok(PageNo::new(root, page_size).map_or(Located::Unread, Located::Root));
             }
         }
     }
-    Ok(None)
+    Ok(Located::Missing)
 }
 
 /// The root page a schema leaf cell at `at` names when it is the counter's table row.

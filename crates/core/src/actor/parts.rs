@@ -29,9 +29,8 @@ use super::state::{Live, Maintain, Phase, Tasks};
 use crate::app::AppCheckpointObserver;
 use crate::checkpoint::CheckpointState;
 use crate::counts::WorkCounts;
-use crate::created_at::Known;
 use crate::fault::{Next, SnapshotCause, SnapshotCounts, StopCause};
-use crate::identity::Check;
+use crate::known::Known;
 use crate::layout::FileKey;
 use crate::maintain::{Job, Merging};
 use crate::position::{Position, WalFileLen};
@@ -541,8 +540,6 @@ pub(super) struct Engine {
     pub(super) slices_ahead: u32,
     /// The maintenance job part-way to the replica, if any. In memory only, as a send is.
     pub(super) sliced: Option<SlicedJob>,
-    /// The boot's identity check across its ticks (`crate::identity`). In memory only.
-    pub(super) identity: Option<Check>,
 }
 
 /// A maintenance job that goes to the replica a slice a tick, the engine syncing and uploading
@@ -652,7 +649,6 @@ impl Engine {
             syncs_ahead: 0,
             slices_ahead: 0,
             sliced: None,
-            identity: None,
         }
     }
 }

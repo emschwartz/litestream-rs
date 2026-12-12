@@ -212,9 +212,7 @@ pub fn scenario_of(cause: SnapshotCause) -> &'static [fn() -> Scenario] {
             truncate_failed_after_the_index_reset,
         ],
         SnapshotCause::PrevFrameMismatch => &[wal_rewritten_same_length],
-        SnapshotCause::LastPageMismatch => {
-            &[wal_regrown_same_salts_diff_bytes, meta_wiped_wal_regrown]
-        }
+        SnapshotCause::LastPageMismatch => &[wal_regrown_same_salts_diff_bytes],
         SnapshotCause::LocalRewound { .. } => &[power_loss_wal_rewind],
         SnapshotCause::OperatorRequested => &[cli_snapshot],
         SnapshotCause::StagedUnverified { .. } => &[pending_file_that_does_not_chain],
@@ -407,22 +405,6 @@ pub fn meta_wiped_wal_restarted() -> Scenario {
     )
 }
 
-/// The staging directory is wiped and the WAL's frames are regrown in the
-/// same generation with other bytes: only the newest staged file's page bytes, read back from
-/// the replica, show it.
-#[must_use]
-pub fn meta_wiped_wal_regrown() -> Scenario {
-    let regrown = vec![
-        Op::Wal(WalOp::RegrowSameSalts(3)),
-        Op::EnvFault(EnvFault::WipeStaging),
-    ];
-    after_restart(
-        "meta_wiped_wal_regrown",
-        regrown,
-        CauseKind::LastPageMismatch,
-    )
-}
-
 /// Issue 329: the replica refuses an upload, so a commit is staged and not uploaded; the process
 /// dies with its meta directory (`WipeStaging`); the application's last close checkpoints
 /// and empties the WAL; the replicator starts with a brand-new meta directory. Nothing local
@@ -466,17 +448,6 @@ pub fn meta_lost_with_commits_not_uploaded() -> Scenario {
 /// replicated; then the backup goes back in place of the database and the working folder is
 /// gone. The expectations are the caller's.
 fn older_copy_history(name: &'static str, later_seq: u32, adopt: bool) -> Scenario {
-    older_copy_history_with(name, later_seq, adopt, true)
-}
-
-/// [`older_copy_history`], with the working folder wiped before the copy goes back or kept.
-fn older_copy_history_with(
-    name: &'static str,
-    later_seq: u32,
-    adopt: bool,
-    wipe_staging: bool,
-) -> Scenario {
-    let wipe = wipe_staging.then_some(Op::EnvFault(EnvFault::WipeStaging));
     build(
         name,
         vec![
@@ -489,12 +460,11 @@ fn older_copy_history_with(
                 },
                 Op::Shutdown,
             ],
-            wipe.into_iter()
-                .chain([
-                    Op::OurReader { begin: false },
-                    Op::PutBackDatabase { adopt },
-                ])
-                .collect(),
+            vec![
+                Op::EnvFault(EnvFault::WipeStaging),
+                Op::OurReader { begin: false },
+                Op::PutBackDatabase { adopt },
+            ],
             vec![Op::Tick],
             ticks(SETTLE),
             vec![Op::Restore],
