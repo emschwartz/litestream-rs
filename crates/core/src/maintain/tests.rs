@@ -3466,3 +3466,84 @@ fn a_hold_ends_once_the_level_above_reaches_into_the_damaged_input() {
         "no merge reads an input level 2 reaches into"
     );
 }
+
+/// The version of the object `store` holds under `k`, as the witness record names it.
+fn version_in(store: &MemStore, k: FileKey) -> crate::witness_record::Version {
+    let bytes = whole(store, &k);
+    let tail: [u8; 8] = bytes[bytes.len().checked_sub(8).unwrap()..]
+        .try_into()
+        .unwrap();
+    let checksum = lsr_ltx::FileChecksum::from_raw(u64::from_be_bytes(tail)).unwrap();
+    crate::witness_record::Version::new(k, u64::try_from(bytes.len()).unwrap(), checksum)
+}
+
+/// A merge whose output's commit fails has still read its inputs: those it read whole from the
+/// replica are proven by that read, and their witnesses leave their slots; those it read from
+/// staging prove nothing of the replica's objects, and their witnesses wait on.
+#[test]
+fn a_merge_proves_in_the_record_only_the_inputs_it_read_from_the_replica() {
+    for staged in [false, true] {
+        let (local, replica, elsewhere) = (MemStore::new(), MemStore::new(), MemStore::new());
+        // With no staged copies, the merge reads the replica's.
+        three_l0(if staged { &local } else { &elsewhere }, &replica);
+        let job = l1_job(&replica);
+        let sent = if staged {
+            sent_of(&local, &[1, 2, 3])
+        } else {
+            Sent::default()
+        };
+        let mut scratch = Scratch::new();
+        let inputs: Vec<_> = (1..=3)
+            .map(|n| version_in(&replica, key(0, n, n)))
+            .collect();
+        for input in &inputs {
+            scratch.witness().durable(*input).unwrap();
+        }
+        replica.refuse_create_only();
+        let (from, to) = (Staging(&local), Replica(&replica));
+        let out = block_on(run_compaction(
+            job.inputs(),
+            job.level(),
+            &from,
+            &to,
+            &sent,
+            WriteMode::New,
+            &mut scratch.witness(),
+        ));
+        assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+        for input in &inputs {
+            assert_eq!(scratch.waits(*input), staged, "staged {staged}: {input:?}");
+        }
+    }
+}
+
+/// A merge whose output the store answered proves every input through it, read from staging
+/// or not: the cover holds them, and their witnesses leave their slots.
+#[test]
+fn an_answered_merge_proves_its_staged_inputs_through_the_cover() {
+    let (local, replica) = (MemStore::new(), MemStore::new());
+    three_l0(&local, &replica);
+    let job = l1_job(&replica);
+    let sent = sent_of(&local, &[1, 2, 3]);
+    let mut scratch = Scratch::new();
+    let inputs: Vec<_> = (1..=3)
+        .map(|n| version_in(&replica, key(0, n, n)))
+        .collect();
+    for input in &inputs {
+        scratch.witness().durable(*input).unwrap();
+    }
+    let (from, to) = (Staging(&local), Replica(&replica));
+    let out = block_on(run_compaction(
+        job.inputs(),
+        job.level(),
+        &from,
+        &to,
+        &sent,
+        WriteMode::New,
+        &mut scratch.witness(),
+    ));
+    assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
+    for input in &inputs {
+        assert!(!scratch.waits(*input), "{input:?}");
+    }
+}

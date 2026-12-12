@@ -254,3 +254,30 @@ fn a_retry_of_an_outstanding_output_takes_the_slot_back() {
     record.absent(version(1, 1, 1, 3).key(), at(5_999), Duration::from_secs(1));
     assert!(record.holds(version(1, 1, 1, 3)));
 }
+
+/// A cover proves only the pending versions it holds: an input the record never held is not
+/// taken in, and the versions that wait stay where they are.
+#[test]
+fn a_cover_proves_only_the_pending_versions_it_holds() {
+    let mut record = Record::new(4, 10, 2).unwrap();
+    record.append(version(0, 1, 1, 1)).unwrap();
+    record.merged_into_cover(version(0, 2, 2, 2));
+    assert!(!record.holds(version(0, 2, 2, 2)));
+    assert!(record.holds(version(0, 1, 1, 1)));
+}
+
+/// A record is resized only when every part of it fits: too many pending versions for the new
+/// slots is enough to keep it as it is, though its chain and its unsettled set would fit.
+#[test]
+fn a_record_whose_pending_versions_do_not_fit_is_not_resized() {
+    let mut record = Record::new(4, 10, 2).unwrap();
+    for n in 1..=3 {
+        record.append(version(0, n, n, n)).unwrap();
+    }
+    let smaller = super::Capacity {
+        slots: std::num::NonZeroUsize::new(2).unwrap(),
+        chain: std::num::NonZeroUsize::new(10).unwrap(),
+        unsettled: std::num::NonZeroUsize::new(2).unwrap(),
+    };
+    assert!(record.resized(smaller).is_none());
+}

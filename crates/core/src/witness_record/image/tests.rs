@@ -126,3 +126,60 @@ proptest! {
         prop_assert_eq!(decode(&half), Ok((record, seq)));
     }
 }
+
+/// The file's layout, spelled out so a change to it shows here: a head of 42 bytes (magic,
+/// sequence, the three capacities, the two entry counts, the output and tip flags, the
+/// outstanding count), 33 bytes an entry (a level, then the range's two ids, the length and
+/// the checksum), and an 8-byte checksum. A record of 4 slots, a chain of 3 and 2 unsettled
+/// holds 10 entries: the output's and each slot's, chain's and unsettled's.
+#[test]
+fn a_half_is_the_head_its_entries_and_a_checksum() {
+    let capacity = super::Capacity {
+        slots: std::num::NonZeroUsize::new(4).unwrap(),
+        chain: std::num::NonZeroUsize::new(3).unwrap(),
+        unsettled: std::num::NonZeroUsize::new(2).unwrap(),
+    };
+    assert_eq!(super::half_len(capacity), Some(42 + 10 * 33 + 8));
+    let record = Record::new(4, 3, 2).unwrap();
+    assert_eq!(super::encode(&record, 1).map(|half| half.len()), Some(380));
+}
+
+/// A record with its chain full: three disjoint pinned covers.
+fn full_chain() -> Record {
+    let mut record = Record::new(4, 3, 2).unwrap();
+    for n in 1..=3 {
+        let cover = record.append(version(1, n, n, n)).unwrap();
+        record.acknowledged(Durable::assumed(cover));
+    }
+    record
+}
+
+/// A record with its unsettled set full: two outputs with no answer.
+fn full_unsettled() -> Record {
+    let mut record = Record::new(4, 3, 2).unwrap();
+    for n in 1..=2 {
+        let lost = record.append(version(1, n, n, n)).unwrap();
+        record.unanswered(Durable::assumed(lost), Timestamp::from_unix_millis(0));
+    }
+    record
+}
+
+/// A record filled to its chain, or to its unsettled set, comes back: the bounds are what the
+/// capacity holds, not one short of it.
+#[test]
+fn a_full_chain_and_a_full_unsettled_set_come_back() {
+    for record in [full_chain(), full_unsettled()] {
+        let half = encode(&record, 1).unwrap();
+        decode(&half).unwrap();
+    }
+}
+
+/// A chain count one past the capacity is refused, as the other counts are.
+#[test]
+fn more_covers_than_the_chain_holds_are_refused() {
+    let mut half = encode(&full_chain(), 1).unwrap();
+    // The covers count, one past the chain of three.
+    half[34..38].copy_from_slice(&4u32.to_be_bytes());
+    reseal(&mut half);
+    assert_eq!(decode(&half), Err(ImageError::Count));
+}

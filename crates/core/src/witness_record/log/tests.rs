@@ -268,3 +268,12 @@ fn a_record_file_deleted_under_the_engine_is_created_again_by_the_next_write() {
     again.prove(Verified::decoded(version(0, 1, 1))).unwrap();
     again.prove(Verified::decoded(version(0, 2, 2))).unwrap();
 }
+
+/// A witness names its record when debugged: what a failed publish's report prints.
+#[test]
+fn a_witness_prints_its_record() {
+    let mut scratch = super::Scratch::new();
+    let printed = format!("{:?}", scratch.witness());
+    assert!(printed.starts_with("Witness"), "{printed}");
+    assert!(printed.contains("RecordLog"), "{printed}");
+}

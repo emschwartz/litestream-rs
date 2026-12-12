@@ -2269,3 +2269,12 @@ fn an_unlisted_put_with_no_answer_clears_only_after_the_age_bound() {
     block_on(settle_listed(&Replica(&remote), &inventory, &mut witness)).unwrap();
     assert!(witness.unsettled_keys().is_empty());
 }
+
+/// The age bound, spelled out: a quarter of an hour, far past any store's deadline.
+#[test]
+fn the_age_bound_is_a_quarter_of_an_hour() {
+    assert_eq!(
+        crate::witness_record::log::AGE_BOUND,
+        std::time::Duration::from_secs(900)
+    );
+}
