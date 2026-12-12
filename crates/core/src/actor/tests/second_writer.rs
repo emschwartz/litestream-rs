@@ -577,3 +577,63 @@ fn failover_with_the_old_host_alive_never_publishes_one_id_twice() {
         "{seen_a:?}\n{seen_b:?}"
     );
 }
+
+/// Two deployments started on one empty bucket, each with its own database and staging, under
+/// several interleavings of their ticks. When both boot over the empty replica, both stage their
+/// first file at `1-1`, as Go numbers it, and the one that puts second finds the other's file
+/// there and stops for another writer. When one has put its first file before the other boots,
+/// the second takes the counter path over a replica it cannot account for and snapshots above
+/// it (`listed_foreign::a_boot_that_found_no_older_counter_may_build_above_a_foreign_file`);
+/// the first then stops at its next commit, whose id the second took. Either way one of them
+/// stops, and the replica restores the database of the one that keeps going.
+#[test]
+fn two_deployments_on_one_empty_bucket_still_stop() {
+    for (each_a, each_b) in [(1, 1), (2, 1), (1, 2), (3, 1), (1, 3)] {
+        let mut a = Rig::new();
+        let mut b = Rig::new();
+        b.remote = a.remote.clone();
+        b.commit(9);
+        let (mut actor_a, mut actor_b) = (Actor::new(cfg()), Actor::new(cfg()));
+        let stop = Some(StopCause::OtherWriter);
+        let (mut stopped_a, mut stopped_b) = (None, None);
+        let mut now = T0;
+        for round in 0..400 {
+            // Halfway, each database commits again, so one that went idle above the other's
+            // file meets it.
+            if round == 200 {
+                a.commit(2);
+                b.commit(10);
+            }
+            for (rig, actor, stopped, each) in [
+                (&mut a, &mut actor_a, &mut stopped_a, each_a),
+                (&mut b, &mut actor_b, &mut stopped_b, each_b),
+            ] {
+                for _ in 0..each {
+                    if stopped.is_some() {
+                        break;
+                    }
+                    if let Tick::Stopped(cause) = rig.tick(actor, now) {
+                        *stopped = Some(cause);
+                    }
+                }
+            }
+            now += 100;
+            if stopped_a.is_some() || stopped_b.is_some() {
+                break;
+            }
+        }
+        let schedule = (each_a, each_b);
+        assert!(
+            stopped_a == stop || stopped_b == stop,
+            "{schedule:?}: neither stopped: {stopped_a:?} {stopped_b:?}"
+        );
+        // Page 1 as the surviving database's newest commit wrote it, settled.
+        let (survivor, rig, actor) = if stopped_a == stop {
+            ([9, 10], &mut b, &mut actor_b)
+        } else {
+            ([1, 2], &mut a, &mut actor_a)
+        };
+        rig.settle(actor, now);
+        assert!(survivor.contains(&restored(rig)), "{schedule:?}");
+    }
+}
