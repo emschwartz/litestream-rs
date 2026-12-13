@@ -958,6 +958,13 @@ mod tests {
             for req in every_request(&b) {
                 let signed = signed(&req);
                 assert!(signed.iter().any(|name| name == "host"), "{req:?}");
+                // No server-side encryption is asked for: the bucket's default applies.
+                assert!(
+                    req.headers()
+                        .iter()
+                        .all(|(name, _)| !name.starts_with("x-amz-server-side-encryption")),
+                    "{req:?}"
+                );
                 for (name, _) in req.headers() {
                     let checked = name.starts_with("x-amz-")
                         || name == "content-md5"
@@ -1199,15 +1206,29 @@ mod tests {
         }
     }
 
-    /// The look at `./0000/` names it in the query, the dot sent as it is.
+    /// The look at `./0000/` names it in the query, the dot sent as it is and signed: the
+    /// same look without the dot signs otherwise.
     #[test]
-    fn a_listing_of_the_dot_folder_keeps_the_dot() {
+    fn a_listing_of_the_dot_folder_keeps_and_signs_the_dot() {
         let b = builder_with("http://localhost:9000", "", Some(UrlStyle::Path));
         for lead in ["./000", "./0000/"] {
             let sent = b
                 .list_lead(now(), lead, (None, None), PageLimit::ONE)
                 .unwrap();
             assert_eq!(query(&sent, "prefix").as_deref(), Some(lead));
+            let undotted = b
+                .list_lead(
+                    now(),
+                    lead.trim_start_matches("./"),
+                    (None, None),
+                    PageLimit::ONE,
+                )
+                .unwrap();
+            assert_ne!(
+                sent.header("authorization"),
+                undotted.header("authorization"),
+                "the dot is signed"
+            );
         }
     }
 

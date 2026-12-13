@@ -1,10 +1,10 @@
 diff --git a/crates/store-s3/src/store.rs b/crates/store-s3/src/store.rs
 --- a/crates/store-s3/src/store.rs
 +++ b/crates/store-s3/src/store.rs
-@@ -871,7 +871,12 @@
+@@ -880,7 +880,12 @@
+                         .map_or(true, |(code, _)| *code != S3Code::NoSuchKey)
                  })
-                 .filter(|(code, _)| *code != S3Code::NoSuchKey)
-                 .collect();
+                 .collect::<Result<_, StoreError>>()?;
 -            classify_delete_failures(op, &failed)?;
 +            if !failed.is_empty() {
 +                return Err(StoreError::Transient {

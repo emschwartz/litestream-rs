@@ -10,6 +10,7 @@
 //! short file. A server that ignores the `Range` of a stream opened past the start sends the
 //! whole object, and the bytes before the offset are skipped.
 
+use futures_util::FutureExt as _;
 use std::io;
 use std::sync::Arc;
 
@@ -88,6 +89,7 @@ impl<T: Transport> S3Stream<T> {
             .key(self.inner.object(&key))
             .set_range(range)
             .send()
+            .boxed()
             .await
             .map_err(|err| failure(op, err));
         let Some((partial, out)) = Inner::<T>::range_head(&key, self.from, got)? else {
@@ -129,13 +131,11 @@ impl<T: Transport> S3Stream<T> {
         let got = u64::try_from(out.len()).unwrap_or(u64::MAX);
         *left = left.map(|left| left.saturating_sub(got));
         let ended = got < want;
-        if read.is_err() || (ended && left.is_some_and(|left| left > 0)) {
+        // A body short of its declared length already failed in the read, as `UnexpectedEof`
+        // (`sdk::Reading`).
+        if let Err(err) = read {
             self.state = State::Done;
-            read?;
-            return Err(StoreError::Transient {
-                op: StoreOp::Read,
-                kind: io::ErrorKind::UnexpectedEof,
-            });
+            return Err(err);
         }
         if ended || *left == Some(0) {
             self.state = State::Done;

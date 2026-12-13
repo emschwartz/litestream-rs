@@ -8,6 +8,7 @@
 //! the backstop for what falls off. An id whose abort fails goes back, so an outage costs one
 //! request per attempt and never grows the list.
 
+use futures_util::FutureExt as _;
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -79,6 +80,7 @@ impl<T: Transport> Inner<T> {
             .key(self.object(key))
             .upload_id(id.as_str())
             .send()
+            .boxed()
             .await
             .map_err(|err| failure(op, err));
         match aborted {
@@ -113,6 +115,7 @@ impl<T: Transport> Inner<T> {
             .set_key_marker(markers.map(|(key, _)| key.clone()))
             .set_upload_id_marker(markers.map(|(_, id)| id.clone()))
             .send()
+            .boxed()
             .await
             .map_err(|err| judge(op, None, None, failure(op, err)))?;
         let mut page = UploadPage::default();

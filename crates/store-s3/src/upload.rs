@@ -71,6 +71,7 @@
 //! condition itself (`docs/decisions/D079.md`). A provider that ignores the
 //! header silently cannot be told apart here.
 
+use futures_util::FutureExt as _;
 use std::future::poll_fn;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -229,6 +230,7 @@ impl Target<'_> {
                 .customize()
                 .interceptor(Signed(hash))
                 .send()
+                .boxed()
                 .await
                 .map(|out| out.e_tag().map(str::to_owned))
                 .map_err(|err| failure(op, err)),
@@ -244,6 +246,7 @@ impl Target<'_> {
                 .customize()
                 .interceptor(Signed(hash))
                 .send()
+                .boxed()
                 .await
                 .map(|out| out.e_tag().map(str::to_owned))
                 .map_err(|err| failure(op, err)),
@@ -252,19 +255,24 @@ impl Target<'_> {
 }
 
 /// Hands a part's body to its request a piece at a time, one piece ahead at most, until the
-/// body ends or the request lets go of it.
+/// body ends or the request lets go of it. A piece is read only once the request has room
+/// for it, so no piece waits in hand beside the one queued.
 async fn feed(
     body: &mut dyn Chunks,
     pieces: tokio::sync::mpsc::Sender<Result<Vec<u8>, TransportError>>,
 ) {
     loop {
+        let Ok(room) = pieces.reserve().await else {
+            return;
+        };
         let piece = match body.next().await {
             Ok(Some(piece)) => Ok(piece),
             Ok(None) => return,
             Err(err) => Err(err),
         };
         let last = piece.is_err();
-        if pieces.send(piece).await.is_err() || last {
+        room.send(piece);
+        if last {
             return;
         }
     }

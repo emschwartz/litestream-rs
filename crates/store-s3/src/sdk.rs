@@ -11,11 +11,16 @@
 //! cache, no S3 Express session.
 //!
 //! Integrity (D222): every request signs the SHA-256 of its body in `x-amz-content-sha256`.
-//! A body in memory is hashed by the SDK as it signs. A body read while it is sent (a part
-//! of an upload written from its source) carries the hash taken over its first read,
-//! handed to the signer as a precomputed payload hash ([`Signed`]); the SDK would
-//! otherwise sign it `UNSIGNED-PAYLOAD`. The store checks the body it receives against
-//! that hash and refuses one changed in flight with `XAmzContentSHA256Mismatch`.
+//! An upload hands the signer the hash it already holds, as a precomputed payload hash
+//! ([`Signed`]): taken over its buffer, or for a part written from its source over the
+//! first read, so the SDK never reads a body to hash it and never signs one
+//! `UNSIGNED-PAYLOAD`. Any other body is small and in memory, and the SDK hashes it as it
+//! signs. The server checks the body it receives against that hash and refuses one changed
+//! in flight with `XAmzContentSHA256Mismatch`.
+//!
+//! Every call's future is boxed where it is awaited (`.boxed()`): the SDK's futures run to
+//! tens of kilobytes in a debug build, and held inline in the store's own futures they
+//! overflowed the stack of a runtime worker thread.
 //!
 //! The connector ([`Wire`]) hands each request to the [`Transport`] as the store's own
 //! [`HttpRequest`] and gives back what it answered. A GetObject is opened, so its body is
@@ -69,7 +74,9 @@ use crate::config::{Provider, S3Config, UrlStyle};
 use crate::credentials::S3Credentials;
 use crate::payload::PayloadHash;
 use crate::request::{HttpRequest, Method};
-use crate::transport::{Body, Chunks, HttpResponse, StreamedRequest, Transport, TransportError};
+use crate::transport::{
+    Body, Chunks, HttpResponse, MAX_BODY, StreamedRequest, Transport, TransportError,
+};
 
 /// The most a piece of an opened body is: one read of the transport's body. A read in flight
 /// holds a buffer this size for each open body, so a merge of many inputs holds one per input.
@@ -214,9 +221,17 @@ impl Intercept for Md5OnDelete {
         if let Some(digest) = digest {
             request.headers_mut().insert("content-md5", digest);
         }
-        // The SDK's own CRC32 of the body, which a provider Go works with may not know; the
-        // digest above is the one S3 requires, and the only one Go sends.
-        request.headers_mut().remove("x-amz-checksum-crc32");
+        // The SDK's own checksum of the body (CRC32 today), which a provider Go works with may
+        // not know; the digest above is the one S3 requires, and the only one Go sends.
+        let checksums: Vec<String> = request
+            .headers()
+            .iter()
+            .map(|(name, _)| name.to_owned())
+            .filter(|name| name.starts_with("x-amz-checksum-"))
+            .collect();
+        for name in checksums {
+            request.headers_mut().remove(name);
+        }
         request.headers_mut().remove("x-amz-sdk-checksum-algorithm");
         Ok(())
     }
@@ -423,7 +438,16 @@ async fn exchange<T: Transport>(
         let held = whole(body).await?;
         let request = HttpRequest::new(method, url, headers, held);
         if opened {
-            let (head, body) = transport.open(request).await?;
+            let (head, mut body) = transport.open(request).await?;
+            if !(200..300).contains(&head.status()) {
+                // An error's body names its code: read whole, as far as `MAX_BODY`.
+                let kept = read_capped(&mut *body).await?;
+                return response_of(head, SdkBody::from(kept));
+            }
+            if head.status() == 206 && head.header("content-range").is_none() {
+                // A part of the object that does not say where it starts cannot be placed.
+                return Err(TransportError::Io(io::ErrorKind::InvalidData));
+            }
             let declared = head
                 .header("content-length")
                 .and_then(|text| text.trim().parse::<u64>().ok());
@@ -443,6 +467,26 @@ async fn exchange<T: Transport>(
         .send_streamed(StreamedRequest::new(request, len, &mut chunks))
         .await?;
     answered(answer)
+}
+
+/// `body` read to its end or to `MAX_BODY`, whichever comes first.
+async fn read_capped(body: &mut dyn Body) -> Result<Vec<u8>, TransportError> {
+    let mut kept = Vec::new();
+    let mut buf = vec![0; PIECE];
+    loop {
+        let room = usize::try_from(MAX_BODY)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(kept.len())
+            .min(buf.len());
+        let Some(window) = buf.get_mut(..room).filter(|window| !window.is_empty()) else {
+            return Ok(kept);
+        };
+        let read = body.read(window).await?;
+        let Some(bytes) = window.get(..read).filter(|bytes| !bytes.is_empty()) else {
+            return Ok(kept);
+        };
+        kept.extend_from_slice(bytes);
+    }
 }
 
 /// A body in memory, taken out of the SDK's body without a copy.
@@ -532,22 +576,28 @@ impl http_body::Body for CutShort {
 type Read = (Box<dyn Body>, Vec<u8>, Result<usize, TransportError>);
 
 /// An opened body ([`Transport::open`]) as the SDK reads it: one read of the transport's body
-/// at a time, the body and its buffer owned by the read in flight. A body that ends before the
-/// length its answer declared ends in the transport's error for that, `UnexpectedEof`, as an
-/// answer read whole does ([`CutShort`]).
+/// at a time, the body and one buffer owned by the read in flight and kept between reads. A
+/// body that ends before the length its answer declared ends in the transport's error for
+/// that, `UnexpectedEof`, as an answer read whole does ([`CutShort`]).
 struct Reading(Mutex<ReadState>);
 
-/// The body between reads, or the read that holds it, and what is still to come of the length
-/// the answer declared.
-type ReadState = (
-    Option<Box<dyn Body>>,
-    Option<BoxFuture<'static, Read>>,
-    Option<u64>,
-);
+/// The body and its buffer between reads, or the read that holds them, and what is still to
+/// come of the length the answer declared.
+struct ReadState {
+    body: Option<Box<dyn Body>>,
+    buf: Vec<u8>,
+    pending: Option<BoxFuture<'static, Read>>,
+    left: Option<u64>,
+}
 
 impl Reading {
     fn new(body: Box<dyn Body>, declared: Option<u64>) -> Self {
-        Self(Mutex::new((Some(body), None, declared)))
+        Self(Mutex::new(ReadState {
+            body: Some(body),
+            buf: Vec::new(),
+            pending: None,
+            left: declared,
+        }))
     }
 }
 
@@ -559,37 +609,41 @@ impl http_body::Body for Reading {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, TransportError>>> {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (body, pending, left) = &mut *state;
-        if pending.is_none() {
-            let Some(mut taken) = body.take() else {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        if state.pending.is_none() {
+            let Some(mut taken) = state.body.take() else {
                 return Poll::Ready(None);
             };
-            *pending = Some(Box::pin(async move {
-                // On the heap: a future that holds it across a read would be as large.
-                let mut buf = vec![0; PIECE];
+            let mut buf = std::mem::take(&mut state.buf);
+            // On the heap, once per body: a future that holds it across a read would be as large.
+            buf.resize(PIECE, 0);
+            state.pending = Some(Box::pin(async move {
                 let read = taken.read(&mut buf).await;
                 (taken, buf, read)
             }));
         }
-        let Some(read) = pending.as_mut() else {
+        let Some(read) = state.pending.as_mut() else {
             return Poll::Ready(None);
         };
         let Poll::Ready((taken, buf, read)) = read.as_mut().poll(cx) else {
             return Poll::Pending;
         };
-        *pending = None;
+        state.pending = None;
         match read {
-            Ok(0) if left.is_some_and(|left| left > 0) => {
+            Ok(0) if state.left.is_some_and(|left| left > 0) => {
                 Poll::Ready(Some(Err(TransportError::Io(io::ErrorKind::UnexpectedEof))))
             }
             Ok(0) => Poll::Ready(None),
             Ok(n) => {
-                *body = Some(taken);
-                *left = left.map(|left| left.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX)));
-                // Only what was read: a piece that keeps the whole buffer holds it while the
-                // caller takes the piece, a buffer for every open read (D222's memory bound).
+                state.body = Some(taken);
+                state.left = state
+                    .left
+                    .map(|left| left.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX)));
+                // Only what was read, copied out: the buffer goes on to the next read, and a
+                // piece that kept it would hold a whole buffer while the caller takes the piece.
                 let piece = buf.get(..n).map(Bytes::copy_from_slice).unwrap_or_default();
+                state.buf = buf;
                 Poll::Ready(Some(Ok(Frame::data(piece))))
             }
             Err(err) => Poll::Ready(Some(Err(err))),

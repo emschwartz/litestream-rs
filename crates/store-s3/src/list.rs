@@ -24,6 +24,7 @@
 //! reader's decision turns on, and the HEAD's rules (size check, fallback,
 //! `BadCreatedAt`) live there with it.
 
+use futures_util::FutureExt as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
@@ -277,6 +278,7 @@ impl<T: Transport> Inner<T> {
             .set_start_after(after)
             .set_continuation_token(token.map(str::to_owned))
             .send()
+            .boxed()
             .await
             .map_err(|err| failure(op, err))
     }

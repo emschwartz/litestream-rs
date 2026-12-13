@@ -20,6 +20,7 @@
 //! listing, a large delete) also checks the `Clock` between them against four
 //! times the configured deadline and fails as `Transient` `TimedOut` past it.
 
+use futures_util::FutureExt as _;
 use std::future::poll_fn;
 use std::io;
 use std::num::NonZeroUsize;
@@ -654,6 +655,7 @@ impl<T: Transport> Inner<T> {
             .key(self.object(key))
             .range(range_header(offset, len))
             .send()
+            .boxed()
             .await
             .map_err(|err| failure(op, err));
         let Some((partial, out)) = Self::range_head(key, offset, got)? else {
@@ -680,6 +682,7 @@ impl<T: Transport> Inner<T> {
             .bucket(self.bucket())
             .key(self.object(key))
             .send()
+            .boxed()
             .await
             .map_err(|err| failure(op, err))?;
         let size = out
@@ -743,6 +746,7 @@ impl<T: Transport> Inner<T> {
             .key(self.object(&key))
             .range(range_header(0, len))
             .send()
+            .boxed()
             .await
             .map_err(|err| failure(op, err));
         let head = Self::range_head(&key, 0, got).inspect_err(|err| {
@@ -858,19 +862,25 @@ impl<T: Transport> Inner<T> {
                 .customize()
                 .interceptor(Md5OnDelete)
                 .send()
+                .boxed()
                 .await
                 .map_err(|err| judge(op, None, None, failure(op, err)))?;
             // A key that is already gone is not a failure; anything else is.
+            // An entry with no code is not the result S3 sends.
             let failed: Vec<(S3Code, Denial)> = out
                 .errors()
                 .iter()
                 .map(|entry| {
-                    let code = entry.code().unwrap_or_default();
+                    let code = entry.code().ok_or_else(|| invalid_data(op))?;
                     let denial = Denial::new(Some(code), entry.message().unwrap_or_default());
-                    (S3Code::from_name(code), denial)
+                    Ok((S3Code::from_name(code), denial))
                 })
-                .filter(|(code, _)| *code != S3Code::NoSuchKey)
-                .collect();
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .map_or(true, |(code, _)| *code != S3Code::NoSuchKey)
+                })
+                .collect::<Result<_, StoreError>>()?;
             classify_delete_failures(op, &failed)?;
         }
         Ok(())

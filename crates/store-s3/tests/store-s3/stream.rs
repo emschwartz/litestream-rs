@@ -13,7 +13,9 @@ mod cases {
     use lsr_core::BoxFuture;
     use lsr_core::conformance::block_on;
     use lsr_core::{FakeClock, ObjectStore, ReadLen, StoreError, StoreOp};
-    use lsr_store_s3::{HttpRequest, HttpResponse, S3Store, Transport, TransportError};
+    use lsr_store_s3::{
+        Body, HttpRequest, HttpResponse, Opened, S3Store, Transport, TransportError,
+    };
 
     /// Answers each request with the next scripted response and keeps each one's `Range`.
     struct Script {
@@ -286,5 +288,75 @@ mod cases {
         let reply = answer(404, &[], b"<Error><Code>NoSuchKey</Code></Error>");
         let (got, _) = pieces(0, vec![reply]);
         assert!(matches!(got.as_slice(), [Err(StoreError::NotFound { .. })]));
+    }
+
+    /// A 206 that does not say where its bytes start cannot be placed: the read fails, and no
+    /// byte of it is handed out as the bytes at the offset.
+    #[test]
+    fn a_partial_answer_with_no_content_range_fails() {
+        let reply = answer(206, &[("content-length", "7")], b"cdefghi");
+        let (got, _) = pieces(2, vec![reply]);
+        assert_eq!(
+            got,
+            [Err(StoreError::Transient {
+                op: StoreOp::Read,
+                kind: io::ErrorKind::InvalidData
+            })]
+        );
+    }
+
+    /// A body that never ends.
+    struct Endless;
+
+    impl Body for Endless {
+        fn read<'a>(
+            &'a mut self,
+            buf: &'a mut [u8],
+        ) -> BoxFuture<'a, Result<usize, TransportError>> {
+            buf.fill(b'x');
+            let read = buf.len();
+            Box::pin(std::future::ready(Ok(read)))
+        }
+    }
+
+    /// Opens every GET as a 500 whose body never ends.
+    struct Unending;
+
+    impl Transport for Unending {
+        fn send(
+            &self,
+            _request: HttpRequest,
+        ) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+            Box::pin(std::future::ready(Err(TransportError::Io(
+                io::ErrorKind::Other,
+            ))))
+        }
+
+        fn open(&self, _request: HttpRequest) -> BoxFuture<'_, Result<Opened, TransportError>> {
+            let head = HttpResponse::new(500, Vec::new(), Vec::new(), true);
+            let body: Box<dyn Body> = Box::new(Endless);
+            Box::pin(std::future::ready(Ok((head, body))))
+        }
+    }
+
+    /// An error's body is read for its code, never past the cap on a body read whole: one that
+    /// never ends still ends the read, as the error its status names.
+    #[test]
+    fn an_error_answer_that_never_ends_is_read_no_further_than_the_cap() {
+        let store =
+            S3Store::with_transport(config(), credentials(), Unending, FakeClock::new(now()))
+                .unwrap();
+        let mut stream = store.read_stream(key(0, 1, 1), 0);
+        let got = block_on(stream.next(ReadLen::new(3).unwrap()));
+        assert!(
+            matches!(
+                got,
+                Err(StoreError::Transient {
+                    op: StoreOp::Read,
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
     }
 }

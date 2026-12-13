@@ -29,6 +29,7 @@
 //! Parts are sent one request each, each part a task of its own (`upload.rs`); each is judged
 //! alone when its upload collects its answer, and its ETag is kept by its number.
 
+use futures_util::FutureExt as _;
 use std::num::NonZeroU8;
 use std::time::Duration;
 
@@ -129,6 +130,7 @@ impl<T: Transport> Inner<T> {
             .key(self.object(key))
             .metadata(CREATED_AT_KEY, created_at.to_string())
             .send()
+            .boxed()
             .await
             .map_err(|err| judge(op, Some(key), None, failure(op, err)))?;
         out.upload_id()
@@ -176,6 +178,7 @@ impl<T: Transport> Inner<T> {
             )
             .set_if_none_match(precondition.if_none_match().map(str::to_owned))
             .send()
+            .boxed()
             .await
             .map_err(|err| failure(op, err));
         let out = match done {
@@ -221,8 +224,13 @@ impl<T: Transport> Inner<T> {
     async fn settle_spent_upload(&self, key: &FileKey, sent: Sent) -> Result<String, StoreError> {
         let op = StoreOp::Upload;
         let ambiguous = invalid_data(op);
-        let Ok(head) = self.head(op, key).await else {
-            return Err(ambiguous);
+        // A failure to ask is reported as itself; an answer that cannot settle it is ambiguous.
+        let head = match self.head(op, key).await {
+            Ok(head) => head,
+            Err(Failure::Store(StoreError::Corrupt { .. }) | Failure::Answer(_)) => {
+                return Err(ambiguous);
+            }
+            Err(Failure::Store(err)) => return Err(err),
         };
         match head.etag {
             Some(etag)
