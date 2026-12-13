@@ -1533,7 +1533,17 @@ impl Runner {
             .unwrap_or_else(|| {
                 lsr_core::FileKey::new(lsr_core::Level::ZERO, lsr_ltx::TxidRange::single(tip))
             });
-        let diverged = self.w.staging_departs_from_remote(key).map_err(read)?;
+        // A staged key below the tip is a cause only where the boot sees one
+        // (`lsr_core`'s `staged_replaced`): a copy that verifies whole, at another length
+        // than the replica's object. A put sent before staging lost its file can land over the
+        // copy made again since (docs/decisions/D622.md); a copy torn on the local disk is
+        // no cause.
+        let mut diverged = self.w.staging_departs_from_remote(key).map_err(read)?;
+        for below in self.w.staged_keys().map_err(read)? {
+            if below.range().max() < tip {
+                diverged = diverged || self.w.staged_copy_put_over(below).map_err(read)?;
+            }
+        }
         if !self.staging_disturbed && !diverged {
             return Err(bug_fault(format!(
                 "a boot refused replica files through {tip} with staging intact and no other writer"

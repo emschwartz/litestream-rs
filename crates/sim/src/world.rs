@@ -1508,6 +1508,29 @@ impl World {
         })
     }
 
+    /// Whether staging holds `key` as one whole LTX file that verifies, at another length than
+    /// the replica's object under the same key: what a boot reads as a put over the key, as
+    /// `lsr_core`'s `staged_replaced` does (a torn copy is local damage, docs/decisions/D329.md).
+    /// A key only one side holds is no such put.
+    ///
+    /// # Errors
+    /// Either store's error other than a missing key.
+    pub fn staged_copy_put_over(&self, key: FileKey) -> Result<bool, StoreError> {
+        let found = |read: Result<Vec<u8>, StoreError>| match read {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StoreError::NotFound { .. }) => Ok(None),
+            Err(other) => Err(other),
+        };
+        let staged = found(read_all(&self.staging_raw, &key))?;
+        let remote = found(read_all(&self.remote_raw, &key))?;
+        Ok(match (staged, remote) {
+            (Some(staged), Some(remote)) => {
+                staged.len() != remote.len() && decoded(&staged).is_some()
+            }
+            (Some(_) | None, None) | (None, Some(_)) => false,
+        })
+    }
+
     /// Whether staging holds `key` with bytes that do not decode and verify as one whole LTX
     /// file, as the engine's own verified read would find them.
     ///
