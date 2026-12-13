@@ -1477,8 +1477,7 @@ struct TapState {
     doubted_process: BTreeMap<FileKey, u64>,
     process: u64,
     resent_later: Vec<FileKey>,
-    // The processes that booted without staged copies of what earlier ones put
-    // ([`RecorderLog::staging_lost`]); the pages each level-0 key was first sent with by the
+    // The processes in which staging lost files ([`RecorderLog::staging_lost`]); the pages each level-0 key was first sent with by the
     // process that sent it last; and the keys one process sent with two contents.
     staging_lost_in: BTreeSet<u64>,
     first_sent: BTreeMap<FileKey, (u64, u64)>,
@@ -1504,12 +1503,13 @@ impl std::fmt::Debug for TapState {
 }
 
 impl TapState {
-    /// Whether a process after the one whose put of `key` was in doubt, up to the running one,
-    /// booted without staged copies of what the processes before it put.
+    /// Whether staging lost files in the process whose put of `key` was in doubt or in one since,
+    /// up to the running one. Counted by process, so a loss in the doubting process before its
+    /// doubted put counts too.
     fn lost_since_doubted(&self, key: FileKey) -> bool {
         self.doubted_process.get(&key).is_some_and(|by| {
             self.staging_lost_in
-                .range(by.saturating_add(1)..=self.process)
+                .range(*by..=self.process)
                 .next()
                 .is_some()
         })
@@ -1644,9 +1644,10 @@ impl RecorderLog {
         self.with(|s| s.process = s.process.saturating_add(1));
     }
 
-    /// The running process booted without staged copies of what earlier processes put: a
-    /// later process's resend of their doubted ids is the accepted limit of
-    /// `docs/decisions/D600.md` only past such a boot.
+    /// Staging lost files while the running process was the newest: it booted without staged
+    /// copies of what earlier processes put, or an outside edit, wipe or power loss took staged
+    /// files. A later process's resend of a doubted id is the accepted limit of
+    /// `docs/decisions/D600.md` only past such a loss.
     pub fn staging_lost(&self) {
         self.with(|s| {
             let process = s.process;
@@ -1655,7 +1656,7 @@ impl RecorderLog {
     }
 
     /// The level-0 keys among [`Self::sent_other_pages`] that a later process sent than the one
-    /// whose put of them was in doubt, with staging lost at a boot between, in order: the
+    /// whose put of them was in doubt, with staging lost since that process began, in order: the
     /// accepted limit of `docs/decisions/D600.md`. A key one process sent with two contents is
     /// never among them: no lost staging explains that.
     #[must_use]

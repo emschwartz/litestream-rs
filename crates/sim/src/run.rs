@@ -1465,6 +1465,7 @@ impl Runner {
             .map(|info| info.key.range().max());
         if staged < self.staged_high {
             self.staging_disturbed = true;
+            self.w.remote_recorder.staging_lost();
         }
         Ok(())
     }
@@ -1965,6 +1966,7 @@ impl Runner {
             // between ticks, never saw: a boot that refuses the replica's files afterwards
             // has a cause.
             self.staging_disturbed = true;
+            self.w.remote_recorder.staging_lost();
         }
         for (_, how) in lost {
             self.report.reach.bump(format!("staged.{}", variant(how)));
@@ -3302,6 +3304,7 @@ impl Runner {
             }
             EnvFault::WipeStaging => {
                 self.staging_disturbed = true;
+                self.w.remote_recorder.staging_lost();
                 if self.w.wipe_staging().is_ok() {
                     self.w.crash(CrashKind::Process);
                     self.crashed(CrashKind::Process);
@@ -3572,6 +3575,7 @@ impl Runner {
     fn meta(&mut self, op: MetaOp) -> Result<(), Violation> {
         if op != MetaOp::Save {
             self.staging_disturbed = true;
+            self.w.remote_recorder.staging_lost();
         }
         let listed = |w: &World| {
             w.staged_files()
