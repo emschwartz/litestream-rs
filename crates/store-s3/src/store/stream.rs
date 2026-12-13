@@ -131,11 +131,18 @@ impl<T: Transport> S3Stream<T> {
         let got = u64::try_from(out.len()).unwrap_or(u64::MAX);
         *left = left.map(|left| left.saturating_sub(got));
         let ended = got < want;
-        // A body short of its declared length already failed in the read, as `UnexpectedEof`
-        // (`sdk::Reading`).
+        // A body short of its `Content-Length` fails in the read (`sdk::Reading`); one with no
+        // length that ends short of the span asked for fails here.
         if let Err(err) = read {
             self.state = State::Done;
             return Err(err);
+        }
+        if ended && left.is_some_and(|left| left > 0) {
+            self.state = State::Done;
+            return Err(StoreError::Transient {
+                op: StoreOp::Read,
+                kind: io::ErrorKind::UnexpectedEof,
+            });
         }
         if ended || *left == Some(0) {
             self.state = State::Done;

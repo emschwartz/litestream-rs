@@ -290,6 +290,21 @@ mod cases {
         assert!(matches!(got.as_slice(), [Err(StoreError::NotFound { .. })]));
     }
 
+    /// A span answered with no `Content-Length` that ends short of the span is a failure, never
+    /// the whole span: only the stream knows how many bytes it asked for.
+    #[test]
+    fn a_span_with_no_length_that_ends_short_fails() {
+        let reply = answer(206, &[("content-range", "bytes 2-5/9")], b"cd");
+        let (got, _) = span_pieces(2, 6, vec![reply]);
+        assert_eq!(
+            got,
+            [Err(StoreError::Transient {
+                op: StoreOp::Read,
+                kind: io::ErrorKind::UnexpectedEof
+            })]
+        );
+    }
+
     /// A 206 that does not say where its bytes start cannot be placed: the read fails, and no
     /// byte of it is handed out as the bytes at the offset.
     #[test]

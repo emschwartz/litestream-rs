@@ -1,11 +1,12 @@
-diff --git a/crates/store-s3/src/sdk.rs b/crates/store-s3/src/sdk.rs
---- a/crates/store-s3/src/sdk.rs
-+++ b/crates/store-s3/src/sdk.rs
-@@ -632,6 +632,6 @@
-         state.pending = None;
-         match read {
--            Ok(0) if state.left.is_some_and(|left| left > 0) => {
-+            Ok(0) if state.left.is_some_and(|left| left > u64::from(u32::MAX)) => {
-                 Poll::Ready(Some(Err(TransportError::Io(io::ErrorKind::UnexpectedEof))))
-             }
-             Ok(0) => Poll::Ready(None),
+diff --git a/crates/store-s3/src/store/stream.rs b/crates/store-s3/src/store/stream.rs
+--- a/crates/store-s3/src/store/stream.rs
++++ b/crates/store-s3/src/store/stream.rs
+@@ -137,7 +137,7 @@
+             self.state = State::Done;
+             return Err(err);
+         }
+-        if ended && left.is_some_and(|left| left > 0) {
++        if ended && left.is_some_and(|left| left > u64::from(u32::MAX)) {
+             self.state = State::Done;
+             return Err(StoreError::Transient {
+                 op: StoreOp::Read,
