@@ -62,6 +62,8 @@ mod metamorphic;
 #[cfg(test)]
 mod needless_snapshot;
 #[cfg(test)]
+mod outside_delete_torn;
+#[cfg(test)]
 mod paged_boot;
 #[cfg(test)]
 mod parts;

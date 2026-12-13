@@ -934,6 +934,8 @@ impl Runner {
         self.damage_found.clear();
         self.booted = false;
         self.refusal_judged = None;
+        // Replica calls from here on are the new process's engine's (`docs/decisions/D623.md`).
+        self.w.remote_faults.begin_life();
         self.w.start_driver();
         let base = actor_config();
         self.app_before = self.app_seen();

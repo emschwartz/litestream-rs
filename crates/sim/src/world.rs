@@ -443,6 +443,7 @@ fn remote_stack(
     }
     let log = recorder.log();
     let store = Faults::new(YieldEachCall::new(recorder), Vec::new(), seed)
+        .positioned_by(log.clone())
         .corrupting_through(raw.clone())
         .hanging_through(stall.clone(), crate::remote::client_timeout());
     (store, log)
