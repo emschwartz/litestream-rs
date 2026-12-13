@@ -1,14 +1,14 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 935cb39ce..ec60ee94c 100644
+index b72ddb9ed..5319bac2f 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -872,7 +872,15 @@ fn settle_put(
+@@ -1183,7 +1183,15 @@ fn settle_put(
          Ok(info) => Ok(put_done(key, info)),
          // A rejected write deletes nothing: the refusal says nothing about what the key holds
          // (module doc), and the retry writes it again either way.
 -        Err(PutError::Before(fault) | PutError::Rejected(fault)) => Err(fail(state, fault)),
 +        Err(PutError::Before(fault) | PutError::Rejected(fault)) => {
-+            if matches!(fault, Fault::StoreDenied(_)) {
++            if matches!(fault, Fault::StoreDenied) {
 +                return Ok(Uploaded {
 +                    state: UploadState::At(Some(key.range().max())),
 +                    did: Did::Nothing,
