@@ -54,15 +54,16 @@ commit-check base="":
         exit 1
     fi
 
-# The S3 store alone, which links no TLS provider (its tree has neither ring nor aws-lc-rs), and
-# builds without its features, which `clippy` over all features cannot show. Its tests run in
-# `test`, with native-tls on. Then lsr-sqlite and lsr-replica without `bundled` and without
+# The S3 store alone, which builds without its features, which `clippy` over all features cannot
+# show; its tests run in `test`, with native-tls on. Then ring, which never enters the tree:
+# aws-lc-rs is the one crypto provider, over every crate, feature, target and dependency kind
+# (docs/decisions/D621.md). Then lsr-sqlite and lsr-replica without `bundled` and without
 # `rusqlite`, as an application linking its own SQLite builds them. Last, every crate's tests build
 # with that crate alone selected: a test that leans on a feature only another crate turns on
 # compiles under `--workspace` and fails in a recipe that names one package (`test-s3` did).
 features:
     cargo clippy -p lsr-store-s3 --lib --locked -- -D warnings
-    test -z "$(cargo tree -p lsr-store-s3 -e normal --target all --locked -i ring 2>/dev/null; cargo tree -p lsr-store-s3 -e normal --target all --locked -i aws-lc-rs 2>/dev/null)"
+    test -z "$(cargo tree --workspace --all-features -e all --target all --locked -i ring 2>/dev/null)"
     cargo clippy -p lsr-sqlite -p lsr-replica --no-default-features --lib --locked -- -D warnings
     for dir in crates/*/; do cargo check -p "lsr-$(basename "$dir")" --tests --locked || exit 1; done
 
