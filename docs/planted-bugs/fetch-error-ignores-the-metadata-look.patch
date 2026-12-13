@@ -9,7 +9,7 @@ diff --git a/crates/store-s3/src/signer.rs b/crates/store-s3/src/signer.rs
 +    if matches!(
 +        err,
 +        CredentialError::Source {
-+            unreachable: true,
++            transient: true,
 +            ..
 +        } | CredentialError::TimedOut
 +            | CredentialError::NotRun
