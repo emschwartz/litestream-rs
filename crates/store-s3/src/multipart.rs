@@ -38,11 +38,12 @@ use lsr_core::{
 };
 use lsr_ltx::Timestamp;
 
-use crate::classify::{S3Code, classify, error_in_ok_body, invalid_data, is_not_implemented};
-use crate::request::{Precondition, UploadId};
-use crate::response::{parse_complete, parse_create, parse_head};
+use crate::classify::{S3Code, invalid_data, is_not_implemented};
+use crate::request::{CREATED_AT_KEY, Precondition, UploadId};
+use crate::sdk::{Failure, failure, judge};
 use crate::store::Inner;
 use crate::transport::{HttpResponse, Transport};
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 
 /// Whether a completed object's ETag can belong to an upload of `parts`
 /// parts: `false` only for the multipart form `<32 hex>-<n>` with another `n`.
@@ -97,17 +98,14 @@ pub(crate) fn part_retry_wait(failures: u32, err: &StoreError) -> Option<Duratio
     }
 }
 
-/// What one UploadPart's answer must prove: a success status, and an ETag to name the part
-/// by in the complete.
+/// What one UploadPart's answer must prove: a success, and an ETag to name the part by in the
+/// complete.
 pub(crate) fn judge_part(
     key: &FileKey,
     number: PartNumber,
-    response: &HttpResponse,
+    sent: Result<Option<String>, Failure>,
 ) -> Result<String, StoreError> {
-    classify(StoreOp::Upload, Some(key), Some(number), response)?;
-    response
-        .header("etag")
-        .map(str::to_owned)
+    sent.map_err(|failed| judge(StoreOp::Upload, Some(key), Some(number), failed))?
         .ok_or(StoreError::Corrupt {
             key: Some(*key),
             cause: CorruptCause::ChecksumMismatch { part: Some(number) },
@@ -123,12 +121,19 @@ impl<T: Transport> Inner<T> {
         created_at: Timestamp,
     ) -> Result<UploadId, StoreError> {
         let op = StoreOp::Upload;
-        let response = self
-            .exec(op, Some(key), |b, now| {
-                b.create_multipart(now, key, created_at)
-            })
-            .await?;
-        parse_create(&response).map_err(|err| err.into_store(op, Some(*key)))
+        self.ready(op).await?;
+        let out = self
+            .s3()
+            .create_multipart_upload()
+            .bucket(self.bucket())
+            .key(self.object(key))
+            .metadata(CREATED_AT_KEY, created_at.to_string())
+            .send()
+            .await
+            .map_err(|err| judge(op, Some(key), None, failure(op, err)))?;
+        out.upload_id()
+            .map(|id| UploadId::new(id.to_owned()))
+            .ok_or_else(|| invalid_data(op))
     }
 
     /// CompleteMultipartUpload; returns the completed object's ETag. See the
@@ -143,23 +148,53 @@ impl<T: Transport> Inner<T> {
     ) -> Result<String, StoreError> {
         let op = StoreOp::Upload;
         let precondition = self.precondition(mode);
-        let response = self
-            .call(op, |b, now| {
-                b.complete_multipart_if(now, key, id, etags, precondition)
+        let max = usize::from(PartNumber::MAX_RAW);
+        if etags.is_empty() || etags.len() > max {
+            return Err(StoreError::Refused { op, status: 0 });
+        }
+        let parts = etags
+            .iter()
+            .zip(1_i32..)
+            .map(|(etag, number)| {
+                CompletedPart::builder()
+                    .e_tag(etag.clone())
+                    .part_number(number)
+                    .build()
             })
-            .await?;
-        self.refuse_unsupported_or_tally(precondition, key, &response)?;
-        if S3Code::from_body(response.body()) == Some(S3Code::NoSuchUpload) {
-            return self.settle_spent_upload(key, sent).await;
-        }
-        classify(op, Some(key), None, &response)?;
-        if let Some(err) = error_in_ok_body(op, key, &response) {
-            return Err(err);
-        }
-        parse_complete(&response).map_err(|err| err.into_store(op, Some(*key)))
+            .collect();
+        self.ready(op).await?;
+        let done = self
+            .s3()
+            .complete_multipart_upload()
+            .bucket(self.bucket())
+            .key(self.object(key))
+            .upload_id(id.as_str())
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(parts))
+                    .build(),
+            )
+            .set_if_none_match(precondition.if_none_match().map(str::to_owned))
+            .send()
+            .await
+            .map_err(|err| failure(op, err));
+        let out = match done {
+            Ok(out) => out,
+            Err(Failure::Answer(answer)) => {
+                self.refuse_unsupported_or_tally(precondition, key, &answer)?;
+                if S3Code::from_body(answer.body()) == Some(S3Code::NoSuchUpload) {
+                    return self.settle_spent_upload(key, sent).await;
+                }
+                return Err(judge(op, Some(key), None, Failure::Answer(answer)));
+            }
+            Err(failed) => return Err(judge(op, Some(key), None, failed)),
+        };
+        out.e_tag()
+            .map(str::to_owned)
+            .ok_or_else(|| invalid_data(op))
     }
 
-    /// What a write's answer says about its precondition: a store that does not implement
+    /// What a write's refusal says about its precondition: a store that does not implement
     /// create-only publishes nothing and checks nothing, and the caller decides whether to
     /// replace (D79; the store never drops the condition itself); a 412 is a taken key,
     /// counted. A response is one or the other, never both.
@@ -186,15 +221,10 @@ impl<T: Transport> Inner<T> {
     async fn settle_spent_upload(&self, key: &FileKey, sent: Sent) -> Result<String, StoreError> {
         let op = StoreOp::Upload;
         let ambiguous = invalid_data(op);
-        let response = self.call(op, |b, now| b.head(now, key)).await?;
-        if !(200..300).contains(&response.status()) {
-            return Err(ambiguous);
-        }
-        let Ok(head) = parse_head(&response) else {
+        let Ok(head) = self.head(op, key).await else {
             return Err(ambiguous);
         };
-        let etag = response.header("etag").map(str::to_owned);
-        match etag {
+        match head.etag {
             Some(etag)
                 if head.size == sent.written
                     && head.created_at == Some(sent.created_at)

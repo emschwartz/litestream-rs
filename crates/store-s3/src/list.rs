@@ -24,19 +24,23 @@
 //! reader's decision turns on, and the HEAD's rules (size check, fallback,
 //! `BadCreatedAt`) live there with it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
+use aws_sdk_s3::types::EncodingType;
+use futures_util::StreamExt as _;
 use lsr_core::{
     BatchKind, FileInfo, FileKey, Level, ListAt, ListedTime, Listing, PageLimit, StoreError,
-    StoreOp, build_listing,
+    StoreOp, build_listing, is_scratch_name, parse_file_name,
 };
 use lsr_ltx::{Timestamp, TxidRange};
+use percent_encoding::percent_decode_str;
 
-use crate::classify::{classify, invalid_data};
-use crate::request::HttpRequest;
-use crate::response::{ListedFile, parse_list};
+use crate::classify::invalid_data;
+use crate::request::{level_prefix, start_after};
+use crate::sdk::{Failure, failure, judge};
 use crate::store::Inner;
-use crate::transport::{HttpResponse, Transport};
+use crate::transport::Transport;
 
 const OP: StoreOp = StoreOp::List;
 
@@ -93,26 +97,29 @@ impl<'a, T: Transport> Run<'a, T> {
         !matches!(self.paging, Paging::Done) && self.pending.len() <= self.want
     }
 
-    async fn page_request(&self) -> Result<HttpRequest, StoreError> {
-        let (level, size) = (self.level, self.page_size);
-        match &self.paging {
-            Paging::Next(token) => {
-                self.inner
-                    .request(OP, |b, now| b.list_continue(now, level, token, size))
-                    .await
-            }
-            Paging::Start | Paging::Done => {
-                self.inner
-                    .request(OP, |b, now| b.list_page(now, level, self.cursor, size))
-                    .await
-            }
-        }
+    /// The next page of this listing: from the cursor (`start-after`), or from the previous
+    /// page's token, which already holds the position.
+    async fn page(&self) -> Result<ListObjectsV2Output, StoreError> {
+        self.inner.ready(OP).await?;
+        let prefix = self.inner.prefix();
+        let lead = level_prefix(&prefix, self.level);
+        let at = match &self.paging {
+            Paging::Next(token) => (None, Some(token.as_str())),
+            Paging::Start | Paging::Done => (
+                self.cursor
+                    .map(|cursor| start_after(&prefix, self.level, cursor)),
+                None,
+            ),
+        };
+        self.inner
+            .list_objects(OP, &lead, at, self.page_size)
+            .await
+            .map_err(|failed| judge(OP, None, None, failed))
     }
 
-    fn accept(&mut self, response: &HttpResponse) -> Result<(), StoreError> {
-        classify(OP, None, None, response)?;
-        let page = parse_list(response, &self.inner.prefix(), self.level)
-            .map_err(|err| err.into_store(OP, None))?;
+    fn accept(&mut self, out: &ListObjectsV2Output) -> Result<(), StoreError> {
+        let lead = level_prefix(&self.inner.prefix(), self.level);
+        let page = page_of(OP, out, &lead, self.level)?;
         // The files of one level have fixed-width names, so they list ascending on every
         // provider and a page that starts at or before a file already passed (or, for the first
         // page, at or before the cursor sent as `start-after`) has gone back, repeated, or
@@ -180,9 +187,8 @@ impl<T: Transport> Inner<T> {
         let mut run = Run::new(self, level, after, limit.get());
         while run.needs_page() {
             self.within_budget(OP, start)?;
-            let request = run.page_request().await?;
-            let response = self.send(OP, request).await?;
-            run.accept(&response)?;
+            let out = run.page().await?;
+            run.accept(&out)?;
         }
         Ok(run.finish(after, limit))
     }
@@ -219,30 +225,29 @@ impl<T: Transport> Inner<T> {
             return false;
         }
         let budget = self.within_budget(OP, start);
-        let (mut requests, mut sent_for, mut failed) = (Vec::new(), Vec::new(), Vec::new());
-        for at in active {
-            let built = match (budget.clone(), runs.get(at)) {
-                (Err(err), _) => Err(err),
-                (Ok(()), Some(Ok(run))) => run.page_request().await,
-                (Ok(()), Some(Err(_)) | None) => Err(invalid_data(OP)),
-            };
-            match built {
-                Ok(request) => {
-                    requests.push(request);
-                    sent_for.push(at);
-                }
-                Err(err) => failed.push((at, err)),
-            }
-        }
-        let answers = self
-            .send_many(OP, self.width(BatchKind::Lists), requests)
-            .await;
-        for (at, answer) in sent_for.into_iter().zip(answers) {
+        let pages: Vec<(usize, Result<ListObjectsV2Output, StoreError>)> =
+            futures_util::stream::iter(active)
+                .map(|at| {
+                    let budget = budget.clone();
+                    let run = runs.get(at);
+                    async move {
+                        let page = match (budget, run) {
+                            (Err(err), _) => Err(err),
+                            (Ok(()), Some(Ok(run))) => run.page().await,
+                            (Ok(()), Some(Err(_)) | None) => Err(invalid_data(OP)),
+                        };
+                        (at, page)
+                    }
+                })
+                .buffered(self.width(BatchKind::Lists).get())
+                .collect()
+                .await;
+        for (at, page) in pages {
             let Some(slot) = runs.get_mut(at) else {
                 continue;
             };
-            let outcome = match (answer, slot.as_mut()) {
-                (Ok(response), Ok(run)) => run.accept(&response),
+            let outcome = match (page, slot.as_mut()) {
+                (Ok(out), Ok(run)) => run.accept(&out),
                 (Err(err), _) => Err(err),
                 (Ok(_), Err(err)) => Err(err.clone()),
             };
@@ -250,11 +255,131 @@ impl<T: Transport> Inner<T> {
                 *slot = Err(err);
             }
         }
-        for (at, err) in failed {
-            if let Some(slot) = runs.get_mut(at) {
-                *slot = Err(err);
-            }
-        }
         true
     }
+
+    /// One ListObjectsV2 page of the keys that start with `lead`, a full key prefix, after
+    /// `after` or from `token` when given, keys url-encoded. Not `ready`: the look at a bare
+    /// bucket's layouts (`store/root.rs`) lists before the layout is settled.
+    pub(crate) async fn list_objects(
+        &self,
+        op: StoreOp,
+        lead: &str,
+        (after, token): (Option<String>, Option<&str>),
+        limit: PageLimit,
+    ) -> Result<ListObjectsV2Output, Failure> {
+        self.s3()
+            .list_objects_v2()
+            .bucket(self.bucket())
+            .prefix(lead)
+            .encoding_type(EncodingType::Url)
+            .max_keys(i32::try_from(limit.get()).unwrap_or(i32::MAX))
+            .set_start_after(after)
+            .set_continuation_token(token.map(str::to_owned))
+            .send()
+            .await
+            .map_err(|err| failure(op, err))
+    }
+}
+
+/// One LTX file in a listing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ListedFile {
+    /// The file's key.
+    pub key: FileKey,
+    /// Its size from the listing.
+    pub size: u64,
+    /// `LastModified`: what a listing lists for a file. It is never a created-at time.
+    pub last_modified: Timestamp,
+}
+
+/// A name under a level that is not an LTX key, and where the provider listed it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Unrecognized {
+    /// The name, without the level's prefix.
+    pub name: String,
+    /// How many of the page's files the provider listed before it. A provider that lists a
+    /// name ahead of the names it extends (R2) puts such a stray after those files, and the
+    /// next listing, which starts after a file, finds it there.
+    pub files_before: usize,
+}
+
+/// One page of a level, split into LTX files and unrecognized names.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ListPage {
+    /// LTX files, ascending whatever order the provider listed them in.
+    pub files: Vec<ListedFile>,
+    /// Names under the level that are not LTX keys (scratch names excluded), in the order
+    /// listed.
+    pub unrecognized: Vec<Unrecognized>,
+    /// The token for the next page when the listing is truncated.
+    pub next_token: Option<String>,
+}
+
+/// A listed key as stored: the listing asked for url-encoded keys, which S3 form-encodes (a
+/// space is `+`, a plus `%2B`).
+pub(crate) fn listed_key(op: StoreOp, encoded: &str) -> Result<String, StoreError> {
+    percent_decode_str(&encoded.replace('+', " "))
+        .decode_utf8()
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|_bad| invalid_data(op))
+}
+
+/// Reads a ListObjectsV2 page of the keys under `lead`, the folder of `level`. The keys may
+/// come in any order (R2 lists a name after the longer names that extend it): the files are
+/// returned ascending, and each unrecognized name says how many files the provider listed
+/// before it.
+///
+/// # Errors
+/// `Transient` `InvalidData` for a truncated page without a token, a key outside `lead`, a
+/// key listed twice, or a file with no size or no `LastModified`.
+pub(crate) fn page_of(
+    op: StoreOp,
+    out: &ListObjectsV2Output,
+    lead: &str,
+    level: Level,
+) -> Result<ListPage, StoreError> {
+    let next_token = out.next_continuation_token().map(str::to_owned);
+    if out.is_truncated() == Some(true) && next_token.is_none() {
+        return Err(invalid_data(op));
+    }
+    let mut page = ListPage {
+        files: Vec::new(),
+        unrecognized: Vec::new(),
+        next_token,
+    };
+    let mut seen = BTreeSet::new();
+    for entry in out.contents() {
+        let key = listed_key(op, entry.key().unwrap_or_default())?;
+        let name = key.strip_prefix(lead).ok_or_else(|| invalid_data(op))?;
+        if !seen.insert(name.to_owned()) {
+            return Err(invalid_data(op));
+        }
+        if is_scratch_name(name) {
+            continue;
+        }
+        match parse_file_name(name) {
+            Ok(range) => page.files.push(ListedFile {
+                key: FileKey::new(level, range),
+                size: entry
+                    .size()
+                    .and_then(|size| u64::try_from(size).ok())
+                    .ok_or_else(|| invalid_data(op))?,
+                last_modified: entry
+                    .last_modified()
+                    .and_then(|at| at.to_millis().ok())
+                    .map(Timestamp::from_unix_millis)
+                    .ok_or_else(|| invalid_data(op))?,
+            }),
+            Err(_unrecognized) => page.unrecognized.push(Unrecognized {
+                name: name.to_owned(),
+                files_before: page.files.len(),
+            }),
+        }
+    }
+    // Fixed-width names never extend one another, so a provider that reorders only names that
+    // extend others lists the files ascending already; sorting costs nothing there and makes
+    // the page correct for one that does not.
+    page.files.sort_by_key(|file| file.key);
+    Ok(page)
 }

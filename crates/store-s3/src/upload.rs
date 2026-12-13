@@ -84,13 +84,17 @@ use lsr_core::{
 use lsr_ltx::Timestamp;
 
 use crate::again::{Run, Sealed};
-use crate::classify::{classify, transient_other};
+use aws_sdk_s3::primitives::ByteStream;
+use aws_smithy_types::body::SdkBody;
+
+use crate::classify::{invalid_data, transient_other};
 use crate::multipart::{PAYLOAD_TOO_LARGE, Sent, completed_etag_fits, judge_part, part_retry_wait};
 use crate::part_plan::{MAX_OBJECT, plan_part_size};
-use crate::request::{HttpRequest, Precondition, RequestBuilder, RequestError, UploadId};
-use crate::sigv4::PayloadHash;
+use crate::payload::PayloadHash;
+use crate::request::{CREATED_AT_KEY, Precondition, UploadId};
+use crate::sdk::{Failure, Signed, failure, judge};
 use crate::store::Inner;
-use crate::transport::{HttpResponse, StreamedRequest, Transport};
+use crate::transport::{Chunks, Transport, TransportError};
 
 /// Why a send gave no answer: the request failed, or the source gave nothing to send. Only
 /// the first is a failure of the wire, so only it is tried again (`Report::run`).
@@ -128,23 +132,20 @@ impl Bytes {
         }
     }
 
-    /// Sends the write `build` makes for these bytes, with them as its body, and returns the
-    /// answer and the length the request declared. A buffer's SHA-256 is taken as the request
-    /// is built, after the clock and the credentials are read, and the buffer is lent to it,
-    /// never copied, and given back. A part written from a source carries the SHA-256 of what it was handed
-    /// and streams its body from the bytes it kept or from a second read (`again.rs`); a read
-    /// that gave nothing is the result, whatever the request came to.
-    /// Nothing is sent once `stop` is set.
+    /// Sends these bytes as the body of `target` and returns the answer (the ETag the store
+    /// named, or why there is none) and the length the request declared. Each request signs
+    /// the SHA-256 the upload already holds: taken over a buffer as the request is built, after
+    /// the clock and the credentials are read, or for a part written from a source over what
+    /// it was first handed. A buffer is lent to its request, never copied, and given back, so a
+    /// part that fails is still held for its next try. A part written from a source streams its
+    /// body from the bytes it kept or from a second read (`again.rs`); a read that gave nothing
+    /// is the result, whatever the request came to. Nothing is sent once `stop` is set.
     async fn send_with<T: Transport>(
         &mut self,
         inner: &Inner<T>,
         stop: &AtomicBool,
-        build: impl FnOnce(
-            &RequestBuilder,
-            Timestamp,
-            (u64, PayloadHash),
-        ) -> Result<HttpRequest, RequestError>,
-    ) -> Result<(HttpResponse, u64), Unsent> {
+        target: Target<'_>,
+    ) -> Result<(Result<Option<String>, Failure>, u64), Unsent> {
         let op = StoreOp::Upload;
         if stop.load(Ordering::Relaxed) {
             return Err(Unsent::Request(StoreError::Transient {
@@ -152,38 +153,153 @@ impl Bytes {
                 kind: io::ErrorKind::Interrupted,
             }));
         }
+        inner.ready(op).await?;
         match self {
             Self::Held(buf) => {
-                // The request borrows the buffer and gives it back, so a part that fails is
-                // still held, verified by the hash it was signed with, for its next try.
-                let body = Arc::new(std::mem::take(buf));
+                let body = bytes::Bytes::from(std::mem::take(buf));
                 let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-                let sent = match inner
-                    .request(op, |b, now| build(b, now, (len, PayloadHash::of(&body))))
-                    .await
-                {
-                    Ok(mut request) => {
-                        request.set_body(Arc::clone(&body));
-                        inner.send(op, request).await
-                    }
-                    Err(err) => Err(err),
-                };
-                // The transport has dropped the request by now; a copy only if one lingers.
-                *buf = Arc::try_unwrap(body).unwrap_or_else(|shared| shared.to_vec());
-                Ok((sent?, len))
+                let hash = PayloadHash::of(&body);
+                let sent = target
+                    .send(inner, ByteStream::from(body.clone()), (len, hash))
+                    .await;
+                // The request has let go of its body by now; a copy only if one lingers.
+                *buf = body
+                    .try_into_mut()
+                    .map_or_else(|shared| shared.to_vec(), Vec::from);
+                Ok((sent, len))
             }
             Self::Again(part) => {
                 let sized = (part.len(), part.sha256());
-                let request = inner.request(op, |b, now| build(b, now, sized)).await?;
                 let mut body = part.body(stop);
-                let streamed = StreamedRequest::new(request, sized.0, &mut body);
-                let sent = inner.send_streamed(op, streamed).await;
+                let (pieces, fed) = tokio::sync::mpsc::channel(1);
+                let stream = ByteStream::new(SdkBody::from_body_1_x(Fed::new(fed, sized.0)));
+                let (sent, ()) = futures_util::future::join(
+                    target.send(inner, stream, sized),
+                    feed(&mut body, pieces),
+                )
+                .await;
                 if let Some(unread) = body.failed() {
                     return Err(Unsent::Source(unread));
                 }
-                Ok((sent?, sized.0))
+                Ok((sent, sized.0))
             }
         }
+    }
+}
+
+/// Where a body goes: a single PUT, or one part of a multipart upload.
+pub(crate) enum Target<'a> {
+    Put {
+        key: &'a FileKey,
+        created_at: Timestamp,
+        precondition: Precondition,
+    },
+    Part {
+        key: &'a FileKey,
+        id: &'a UploadId,
+        number: PartNumber,
+    },
+}
+
+impl Target<'_> {
+    /// One request with `body`, `len` bytes whose SHA-256 is `hash` (signed, never
+    /// recomputed: `sdk::Signed`), and the ETag the store answered with.
+    async fn send<T: Transport>(
+        &self,
+        inner: &Inner<T>,
+        body: ByteStream,
+        (len, hash): (u64, PayloadHash),
+    ) -> Result<Option<String>, Failure> {
+        let op = StoreOp::Upload;
+        let declared = i64::try_from(len).map_err(|_wide| Failure::Store(invalid_data(op)))?;
+        match *self {
+            Self::Put {
+                key,
+                created_at,
+                precondition,
+            } => inner
+                .s3()
+                .put_object()
+                .bucket(inner.bucket())
+                .key(inner.object(key))
+                .content_length(declared)
+                .metadata(CREATED_AT_KEY, created_at.to_string())
+                .set_if_none_match(precondition.if_none_match().map(str::to_owned))
+                .body(body)
+                .customize()
+                .interceptor(Signed(hash))
+                .send()
+                .await
+                .map(|out| out.e_tag().map(str::to_owned))
+                .map_err(|err| failure(op, err)),
+            Self::Part { key, id, number } => inner
+                .s3()
+                .upload_part()
+                .bucket(inner.bucket())
+                .key(inner.object(key))
+                .upload_id(id.as_str())
+                .part_number(i32::from(number.get()))
+                .content_length(declared)
+                .body(body)
+                .customize()
+                .interceptor(Signed(hash))
+                .send()
+                .await
+                .map(|out| out.e_tag().map(str::to_owned))
+                .map_err(|err| failure(op, err)),
+        }
+    }
+}
+
+/// Hands a part's body to its request a piece at a time, one piece ahead at most, until the
+/// body ends or the request lets go of it.
+async fn feed(
+    body: &mut dyn Chunks,
+    pieces: tokio::sync::mpsc::Sender<Result<Vec<u8>, TransportError>>,
+) {
+    loop {
+        let piece = match body.next().await {
+            Ok(Some(piece)) => Ok(piece),
+            Ok(None) => return,
+            Err(err) => Err(err),
+        };
+        let last = piece.is_err();
+        if pieces.send(piece).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+/// A streamed body as the SDK reads it: the pieces [`feed`] hands over.
+struct Fed {
+    pieces: tokio::sync::mpsc::Receiver<Result<Vec<u8>, TransportError>>,
+    len: u64,
+}
+
+impl Fed {
+    const fn new(
+        pieces: tokio::sync::mpsc::Receiver<Result<Vec<u8>, TransportError>>,
+        len: u64,
+    ) -> Self {
+        Self { pieces, len }
+    }
+}
+
+impl http_body::Body for Fed {
+    type Data = bytes::Bytes;
+    type Error = TransportError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<bytes::Bytes>, TransportError>>> {
+        self.pieces
+            .poll_recv(cx)
+            .map(|piece| piece.map(|piece| piece.map(|bytes| http_body::Frame::data(bytes.into()))))
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.len)
     }
 }
 
@@ -234,7 +350,8 @@ pub(crate) struct Done {
     number: PartNumber,
     /// The memory the part held, let go of before this was left.
     held: usize,
-    sent: Result<HttpResponse, StoreError>,
+    /// The part's ETag, judged (`multipart::judge_part`), or why there is none.
+    sent: Result<String, StoreError>,
 }
 
 /// The answers not yet collected, and whom a part that ends wakes.
@@ -279,7 +396,7 @@ struct Report<T> {
     number: PartNumber,
     held: usize,
     bytes: Option<Bytes>,
-    sent: Option<Result<HttpResponse, StoreError>>,
+    sent: Option<Result<String, StoreError>>,
     /// Declared after `shared`, and fields drop in order: when this part holds the upload's
     /// last reference, its id is on the orphan list before the store hears the part ended,
     /// so what waits for the parts to end (the boot sweep, `orphans.rs`) finds it there.
@@ -334,21 +451,16 @@ impl<T: Transport> Report<T> {
             let (inner, stop) = (&self.shared.inner, &self.shared.stop);
             let mut failures = 0_u32;
             self.sent = Some(loop {
-                let sent = bytes
-                    .send_with(inner, stop, |b, now, sized| {
-                        b.upload_part_of(now, key, id, number, sized)
-                    })
-                    .await;
+                let target = Target::Part { key, id, number };
+                let sent = bytes.send_with(inner, stop, target).await;
                 failures = failures.saturating_add(1);
-                let (answer, failed) = match sent {
-                    Ok((response, _)) => {
-                        let failed = judge_part(key, number, &response).err();
-                        (Ok(response), failed)
-                    }
+                let answer = match sent {
+                    Ok((sent, _)) => judge_part(key, number, sent),
                     // A source that gave nothing is the source's failure, not the wire's.
                     Err(Unsent::Source(err)) => break Err(err),
-                    Err(Unsent::Request(err)) => (Err(err.clone()), Some(err)),
+                    Err(Unsent::Request(err)) => Err(err),
                 };
+                let failed = answer.as_ref().err();
                 let wait = failed
                     .as_ref()
                     .filter(|_| !stop.load(Ordering::Relaxed))
@@ -527,25 +639,18 @@ impl<T: Transport> Inner<T> {
         let precondition = self.precondition(mode);
         // A commit is never stopped: it is the caller's own call.
         let go = AtomicBool::new(false);
-        let (response, wrote) = bytes
-            .send_with(self, &go, |b, now, sized| {
-                b.put_object_of(now, key, sized, created_at, precondition)
-            })
-            .await?;
-        self.judge_put(key, created_at, wrote, precondition, &response)
-    }
-
-    /// What a PUT's answer must prove, for a body of `wrote` bytes.
-    fn judge_put(
-        &self,
-        key: &FileKey,
-        created_at: Timestamp,
-        wrote: u64,
-        precondition: Precondition,
-        response: &HttpResponse,
-    ) -> Result<FileInfo, StoreError> {
-        self.refuse_unsupported_or_tally(precondition, key, response)?;
-        classify(StoreOp::Upload, Some(key), None, response)?;
+        let target = Target::Put {
+            key,
+            created_at,
+            precondition,
+        };
+        let (sent, wrote) = bytes.send_with(self, &go, target).await?;
+        if let Err(failed) = sent {
+            if let Failure::Answer(answer) = &failed {
+                self.refuse_unsupported_or_tally(precondition, key, answer)?;
+            }
+            return Err(judge(StoreOp::Upload, Some(key), None, failed));
+        }
         Ok(FileInfo {
             key: *key,
             size: wrote,
@@ -568,9 +673,7 @@ impl<T: Transport> S3Upload<T> {
         for part in done {
             multi.flying = multi.flying.saturating_sub(1);
             multi.flying_held = multi.flying_held.saturating_sub(part.held);
-            let judged = part
-                .sent
-                .and_then(|response| judge_part(&self.key, part.number, &response));
+            let judged = part.sent;
             let slot = usize::from(part.number.get()).checked_sub(1);
             match (judged, slot.and_then(|at| multi.etags.get_mut(at))) {
                 (Ok(etag), Some(slot)) => *slot = Some(etag),

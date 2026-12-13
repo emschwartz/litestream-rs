@@ -11,11 +11,12 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use lsr_core::{FileKey, StoreError, StoreOp};
+use lsr_core::{FileKey, Level, StoreError, StoreOp, parse_file_name};
 
-use crate::classify::{S3Code, classify};
-use crate::request::UploadId;
-use crate::response::parse_uploads;
+use crate::classify::{S3Code, invalid_data};
+use crate::config::{Prefix, Provider};
+use crate::request::{UploadId, object_key};
+use crate::sdk::{Failure, failure, judge};
 use crate::store::Inner;
 use crate::transport::Transport;
 
@@ -70,15 +71,66 @@ impl<T: Transport> Inner<T> {
         id: &UploadId,
     ) -> Result<(), StoreError> {
         let op = StoreOp::Upload;
-        let response = self
-            .call(op, |b, now| b.abort_multipart(now, key, id))
-            .await?;
-        if response.status() == 404
-            && S3Code::from_body(response.body()) == Some(S3Code::NoSuchUpload)
-        {
-            return Ok(());
+        self.ready(op).await?;
+        let aborted = self
+            .s3()
+            .abort_multipart_upload()
+            .bucket(self.bucket())
+            .key(self.object(key))
+            .upload_id(id.as_str())
+            .send()
+            .await
+            .map_err(|err| failure(op, err));
+        match aborted {
+            Ok(_) => Ok(()),
+            Err(Failure::Answer(answer))
+                if answer.status() == 404
+                    && S3Code::from_body(answer.body()) == Some(S3Code::NoSuchUpload) =>
+            {
+                Ok(())
+            }
+            Err(failed) => Err(judge(op, Some(key), None, failed)),
         }
-        classify(op, Some(key), None, &response)
+    }
+
+    /// One page of ListMultipartUploads under this store's prefix (`<prefix>/`), after
+    /// `markers` (`key-marker`, `upload-id-marker`) when given. MinIO answers a prefix that is
+    /// not a whole object key with no uploads, so it is asked for the bucket's uploads and the
+    /// store keeps its own.
+    async fn list_uploads(
+        &self,
+        op: StoreOp,
+        markers: Option<&(String, String)>,
+    ) -> Result<UploadPage, StoreError> {
+        self.ready(op).await?;
+        let prefix = self.prefix();
+        let lead = (self.provider() != Provider::Minio).then(|| prefix.dir());
+        let out = self
+            .s3()
+            .list_multipart_uploads()
+            .bucket(self.bucket())
+            .set_prefix(lead)
+            .set_key_marker(markers.map(|(key, _)| key.clone()))
+            .set_upload_id_marker(markers.map(|(_, id)| id.clone()))
+            .send()
+            .await
+            .map_err(|err| judge(op, None, None, failure(op, err)))?;
+        let mut page = UploadPage::default();
+        for upload in out.uploads() {
+            let (Some(key), Some(id)) = (upload.key(), upload.upload_id()) else {
+                return Err(invalid_data(op));
+            };
+            if let Some(file) = own_key(&prefix, key) {
+                page.ours.push((file, UploadId::new(id.to_owned())));
+            }
+        }
+        if out.is_truncated() == Some(true) {
+            let (Some(key), Some(id)) = (out.next_key_marker(), out.next_upload_id_marker()) else {
+                return Err(invalid_data(op));
+            };
+            page.next = Some((key.to_owned(), id.to_owned()));
+        }
+        Ok(page)
     }
 
     /// Aborts the multipart uploads of this store's own keys that a killed process left open,
@@ -108,13 +160,7 @@ impl<T: Transport> Inner<T> {
         let mut markers: Option<(String, String)> = None;
         for _ in 0..SWEEP_PAGES {
             self.within_budget(op, start)?;
-            let at = markers
-                .as_ref()
-                .map(|(key, id)| (key.as_str(), id.as_str()));
-            let response = self.call(op, |b, now| b.list_uploads(now, at)).await?;
-            classify(op, None, None, &response)?;
-            let page =
-                parse_uploads(&response, &self.prefix()).map_err(|err| err.into_store(op, None))?;
+            let page = self.list_uploads(op, markers.as_ref()).await?;
             for (key, id) in &page.ours {
                 self.within_budget(op, start)?;
                 self.abort_upload(key, id).await?;
@@ -148,6 +194,28 @@ impl<T: Transport> Inner<T> {
         }
         Ok(settled)
     }
+}
+/// One page of ListMultipartUploads: the uploads this store began (a full key that is
+/// `<prefix>/<level>/<file name>` for a level and a file name it parses), and where the
+/// next page starts when the listing is truncated.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct UploadPage {
+    /// The uploads whose key is one of this store's object keys.
+    ours: Vec<(FileKey, UploadId)>,
+    /// `key-marker` and `upload-id-marker` for the next page.
+    next: Option<(String, String)>,
+}
+
+/// The file key a full object key names, when it is exactly what [`object_key`] gives; a key
+/// that is not one of this store's (another prefix, a stray name) is not its upload.
+fn own_key(prefix: &Prefix, key: &str) -> Option<FileKey> {
+    let rest = key.strip_prefix(prefix.dir().as_str())?;
+    let (level, name) = rest.split_once('/')?;
+    let level = Level::ALL
+        .into_iter()
+        .find(|l| format!("{:04x}", l.get()) == level)?;
+    let file = FileKey::new(level, parse_file_name(name).ok()?);
+    (object_key(prefix, &file) == key).then_some(file)
 }
 #[cfg(test)]
 mod tests {

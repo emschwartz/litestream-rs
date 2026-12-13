@@ -1,22 +1,19 @@
-diff --git a/crates/store-s3/src/response.rs b/crates/store-s3/src/response.rs
-index a36d87718..2c974faee 100644
---- a/crates/store-s3/src/response.rs
-+++ b/crates/store-s3/src/response.rs
-@@ -116,14 +116,16 @@ pub fn parse_list(
-         next_token: parsed.next_continuation_token,
+diff --git a/crates/store-s3/src/list.rs b/crates/store-s3/src/list.rs
+--- a/crates/store-s3/src/list.rs
++++ b/crates/store-s3/src/list.rs
+@@ -349,12 +349,14 @@
+         next_token,
      };
      let mut seen = BTreeSet::new();
-+    let mut previous: Option<&str> = None;
-     for entry in &parsed.contents {
-         let name = entry
-             .key
-             .strip_prefix(lead)
-             .ok_or(ResponseError::KeyOutsidePrefix)?;
--        if !seen.insert(name) {
-+        if !seen.insert(name) || previous.is_some_and(|last| last >= name) {
-             return Err(ResponseError::RepeatedKey);
++    let mut previous: Option<String> = None;
+     for entry in out.contents() {
+         let key = listed_key(op, entry.key().unwrap_or_default())?;
+         let name = key.strip_prefix(lead).ok_or_else(|| invalid_data(op))?;
+-        if !seen.insert(name.to_owned()) {
++        if !seen.insert(name.to_owned()) || previous.as_deref().is_some_and(|last| last >= name) {
+             return Err(invalid_data(op));
          }
-+        previous = Some(name);
++        previous = Some(name.to_owned());
          if is_scratch_name(name) {
              continue;
          }

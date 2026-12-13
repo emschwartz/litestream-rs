@@ -1,10 +1,11 @@
+diff --git a/crates/store-s3/src/reqwest_transport.rs b/crates/store-s3/src/reqwest_transport.rs
 --- a/crates/store-s3/src/reqwest_transport.rs
 +++ b/crates/store-s3/src/reqwest_transport.rs
-@@ -302,7 +302,7 @@
+@@ -285,7 +285,7 @@
  
      /// The body `request` holds, shared with it rather than copied.
      fn held(request: &HttpRequest) -> Self {
--        let bytes = Bytes::from_owner(Shared(Arc::clone(request.shared_body())));
+-        let bytes = request.shared_body().clone();
 +        let bytes = Bytes::copy_from_slice(request.body());
          let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
          Self::new(Source::Held(bytes), len)

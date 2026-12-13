@@ -1,10 +1,9 @@
 //! `S3Store`: the `ObjectStore` over any `Transport`.
 //!
 //! Every method awaits its transport's futures: over the in-memory bucket they are ready at
-//! once, over the socket client they run on the runtime polling the store. A request is built
-//! sans-IO by the
-//! `RequestBuilder`, sent, then judged by `classify`, so what a status or code
-//! means is decided in one place. The store never retries a request, except that the thread
+//! once, over the socket client they run on the runtime polling the store. A request is built,
+//! signed and parsed by the AWS SDK (`sdk.rs`), sent by the transport, and a failure is judged
+//! by `classify`, so what a status or code means is decided in one place. The store never retries a request, except that the thread
 //! sending a part of a multipart upload sends it again on a failure worth repeating
 //! (`upload.rs`).
 //!
@@ -36,19 +35,20 @@ use lsr_core::{
 };
 use lsr_ltx::{Timestamp, TxidRange};
 
-use crate::classify::{
-    classify, classify_delete_failures, classify_transport, invalid_data, is_range_past_end,
-    transient_other,
-};
+use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use lsr_core::{CorruptCause, Denial};
+
+use crate::classify::{S3Code, classify_delete_failures, invalid_data, is_range_past_end};
 use crate::config::{CREATION_TIME_CONCURRENCY, ConfigError, PartSize, READ_CONCURRENCY, S3Config};
 use crate::credentials::S3Credentials;
 use crate::orphans::Orphans;
-use crate::request::{HttpRequest, MAX_DELETE_KEYS, Precondition, RequestBuilder, RequestError};
+use crate::request::{CREATED_AT_KEY, MAX_DELETE_KEYS, Precondition, object_key, range_header};
 use crate::reqwest_transport::ReqwestTransport;
-use crate::response::{Head, parse_created_at_header, parse_delete_failure_codes, parse_head};
+use crate::sdk::{Failure, Md5OnDelete, Sdk, body_failure, failure, judge};
 use crate::signer::Signer;
 use crate::source::{CredentialSource, Expiring};
-use crate::transport::{HttpResponse, StreamedRequest, Transport};
+use crate::transport::Transport;
 use crate::upload::S3Upload;
 
 mod root;
@@ -92,7 +92,8 @@ impl<T: Transport> std::fmt::Debug for S3Store<T> {
 /// What a store and its uploads share.
 pub(crate) struct Inner<T> {
     signer: Signer,
-    transport: T,
+    sdk: Sdk,
+    transport: Arc<T>,
     clock: Arc<dyn Clock>,
     pub(crate) part_size: PartSize,
     pub(crate) concurrency: NonZeroUsize,
@@ -251,13 +252,22 @@ impl<T: Transport> S3Store<T> {
         transport: T,
         clock: impl Clock + 'static,
     ) -> Result<Self, ConfigError> {
-        let signer = Signer::new(&config, current, source)?;
+        let signer = Signer::new(current, source);
+        let clock: Arc<dyn Clock> = Arc::new(clock);
+        let transport = Arc::new(transport);
+        let sdk = Sdk::new(
+            &config,
+            Arc::clone(&transport),
+            Arc::clone(&clock),
+            signer.keys(),
+        );
         Ok(Self {
             inner: Arc::new(Inner {
                 signer,
+                sdk,
                 transport,
                 parts: Mutex::new(Parts::default()),
-                clock: Arc::new(clock),
+                clock,
                 part_size: config.part_size(),
                 concurrency: config.concurrency(),
                 cell: config.cell(),
@@ -416,6 +426,33 @@ impl<T: Transport> ObjectStore for S3Store<T> {
     }
 }
 
+/// What a HEAD tells.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Head {
+    /// `Content-Length`.
+    pub(crate) size: u64,
+    /// The stored created-at time, `None` when the object has no created-at time metadata.
+    pub(crate) created_at: Option<Timestamp>,
+    /// The object's ETag, when the answer named one.
+    pub(crate) etag: Option<String>,
+}
+
+/// The stored created-at time in an object's metadata (a HEAD's or a GET's), `None` when it
+/// has none.
+///
+/// # Errors
+/// [`CorruptCause::BadCreatedAt`] when the time is there and does not parse.
+pub(crate) fn created_at_of(
+    metadata: Option<&std::collections::HashMap<String, String>>,
+) -> Result<Option<Timestamp>, CorruptCause> {
+    match metadata.and_then(|meta| meta.get(CREATED_AT_KEY)) {
+        None => Ok(None),
+        Some(text) => Timestamp::parse_rfc3339(text)
+            .map(Some)
+            .map_err(|_bad| CorruptCause::BadCreatedAt),
+    }
+}
+
 /// The created-at time a HEAD settles: the object's metadata when it has one, else the
 /// listed `LastModified` marked as the fallback. The size must be the one the
 /// caller saw, or the object was overwritten since and a retry reads the new one.
@@ -432,16 +469,6 @@ fn created_at_from_head(
         Some(created_at) => CreatedAt::metadata(created_at),
         None => CreatedAt::fallback(last_modified),
     })
-}
-
-/// A request that cannot be built is the caller's fault and cannot succeed on
-/// retry, so it is a refusal; status 0 says no HTTP exchange happened.
-fn request_error(op: StoreOp, err: RequestError) -> StoreError {
-    match err {
-        RequestError::ClockOutOfRange | RequestError::BadBatch { .. } => {
-            StoreError::Refused { op, status: 0 }
-        }
-    }
 }
 
 /// The value of a 206's `Content-Range` start: `bytes 5-9/10` gives 5.
@@ -505,39 +532,31 @@ impl<T: Transport> Inner<T> {
         self.writes(|stats| stats.refused_taken = stats.refused_taken.saturating_add(1));
     }
 
-    /// Builds a request signed with the current time.
-    pub(crate) async fn request<R>(
-        &self,
-        op: StoreOp,
-        build: impl FnOnce(&RequestBuilder, Timestamp) -> Result<R, RequestError>,
-    ) -> Result<R, StoreError> {
+    /// What every request needs first: the bare bucket's layout settled and the credentials
+    /// it signs with current, read at the time it is sent.
+    pub(crate) async fn ready(&self, op: StoreOp) -> Result<(), StoreError> {
         self.settle(op).await?;
-        let now = self.now();
-        let builder = self.signer.builder(op, now)?;
-        build(&builder, now).map_err(|err| request_error(op, err))
+        self.signer.ready(op, self.now())
     }
 
-    /// Builds a request signed with the current time and sends it, whatever the status.
-    /// The clock is read in `request`, just before the send.
-    pub(crate) async fn call(
-        &self,
-        op: StoreOp,
-        build: impl FnOnce(&RequestBuilder, Timestamp) -> Result<HttpRequest, RequestError>,
-    ) -> Result<HttpResponse, StoreError> {
-        let request = self.request(op, build).await?;
-        self.send(op, request).await
+    /// The SDK client the requests go through.
+    pub(crate) fn s3(&self) -> &aws_sdk_s3::Client {
+        &self.sdk.client
     }
 
-    /// Sends and returns whatever came back, whatever the status.
-    pub(crate) async fn send(
-        &self,
-        op: StoreOp,
-        request: HttpRequest,
-    ) -> Result<HttpResponse, StoreError> {
-        self.transport
-            .send(request)
-            .await
-            .map_err(|err| classify_transport(op, &err))
+    /// The bucket every request names.
+    pub(crate) fn bucket(&self) -> &str {
+        &self.sdk.bucket
+    }
+
+    /// The provider the store talks to, for its quirks.
+    pub(crate) const fn provider(&self) -> crate::config::Provider {
+        self.sdk.provider
+    }
+
+    /// The full key of `key` under the settled layout.
+    pub(crate) fn object(&self, key: &FileKey) -> String {
+        object_key(&self.prefix(), key)
     }
 
     /// Waits `wait` before a part is sent again (`Transport::pause`).
@@ -563,33 +582,6 @@ impl<T: Transport> Inner<T> {
             BatchKind::ResolvedCreatedAt => CREATION_TIME_CONCURRENCY,
             BatchKind::Spans => self.concurrency,
         }
-    }
-
-    /// Sends a batch with at most `limit` requests in flight; one result per
-    /// request, in order, whatever each status.
-    pub(crate) async fn send_many(
-        &self,
-        op: StoreOp,
-        limit: NonZeroUsize,
-        requests: Vec<HttpRequest>,
-    ) -> Vec<Result<HttpResponse, StoreError>> {
-        futures_util::stream::iter(requests)
-            .map(|request| self.send(op, request))
-            .buffered(limit.get())
-            .collect()
-            .await
-    }
-
-    /// [`Self::send`] for a request whose body is read while it is sent.
-    pub(crate) async fn send_streamed<'a>(
-        &'a self,
-        op: StoreOp,
-        request: StreamedRequest<'a>,
-    ) -> Result<HttpResponse, StoreError> {
-        self.transport
-            .send_streamed(request)
-            .await
-            .map_err(|err| classify_transport(op, &err))
     }
 
     /// Waits until no part of any upload of this store is started and not ended: after it,
@@ -619,18 +611,6 @@ impl<T: Transport> Inner<T> {
             Poll::Pending
         })
         .await;
-    }
-
-    /// [`Self::call`], and turns a failure status into its [`StoreError`].
-    pub(crate) async fn exec(
-        &self,
-        op: StoreOp,
-        key: Option<&FileKey>,
-        build: impl FnOnce(&RequestBuilder, Timestamp) -> Result<HttpRequest, RequestError>,
-    ) -> Result<HttpResponse, StoreError> {
-        let response = self.call(op, build).await?;
-        classify(op, key, None, &response)?;
-        Ok(response)
     }
 
     /// Fails as a timeout once more than four deadlines have passed since `start`.
@@ -664,44 +644,22 @@ impl<T: Transport> Inner<T> {
         });
     }
 
-    /// One request per item, sent as one batch. `built` holds each item's request and what
-    /// judging its answer needs; `judge` turns each response into the item's result. An item
-    /// whose request could not be built keeps that error and is not sent.
-    pub(crate) async fn batch<J, R>(
-        &self,
-        op: StoreOp,
-        limit: NonZeroUsize,
-        built: Vec<Result<(HttpRequest, J), StoreError>>,
-        judge: impl Fn(J, HttpResponse) -> Result<R, StoreError>,
-    ) -> Vec<Result<R, StoreError>> {
-        let mut requests = Vec::new();
-        let mut contexts = Vec::new();
-        for item in built {
-            match item {
-                Ok((request, context)) => {
-                    requests.push(request);
-                    contexts.push(Ok(context));
-                }
-                Err(err) => contexts.push(Err(err)),
-            }
-        }
-        let mut sent = self.send_many(op, limit, requests).await.into_iter();
-        contexts
-            .into_iter()
-            .map(|context| {
-                let context = context?;
-                let response = sent.next().unwrap_or(Err(transient_other(op)))?;
-                judge(context, response)
-            })
-            .collect()
-    }
-
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
         let op = StoreOp::Read;
-        let response = self
-            .call(op, |b, now| b.get_range(now, key, offset, len))
-            .await?;
-        Self::range_body(key, offset, len, response)
+        self.ready(op).await?;
+        let got = self
+            .s3()
+            .get_object()
+            .bucket(self.bucket())
+            .key(self.object(key))
+            .range(range_header(offset, len))
+            .send()
+            .await
+            .map_err(|err| failure(op, err));
+        let Some((partial, out)) = Self::range_head(key, offset, got)? else {
+            return Ok(Vec::new());
+        };
+        Self::range_body(offset, len, partial, out).await
     }
 
     /// One HEAD: the created-at time the object carries, else the `LastModified` the
@@ -713,18 +671,41 @@ impl<T: Transport> Inner<T> {
         result
     }
 
+    /// The size and stored created-at time of `key`, from one HEAD.
+    pub(crate) async fn head(&self, op: StoreOp, key: &FileKey) -> Result<Head, Failure> {
+        self.ready(op).await.map_err(Failure::Store)?;
+        let out = self
+            .s3()
+            .head_object()
+            .bucket(self.bucket())
+            .key(self.object(key))
+            .send()
+            .await
+            .map_err(|err| failure(op, err))?;
+        let size = out
+            .content_length()
+            .and_then(|len| u64::try_from(len).ok())
+            .ok_or(Failure::Store(invalid_data(op)))?;
+        let created_at = created_at_of(out.metadata()).map_err(|err| {
+            Failure::Store(StoreError::Corrupt {
+                key: Some(*key),
+                cause: err,
+            })
+        })?;
+        Ok(Head {
+            size,
+            created_at,
+            etag: out.e_tag().map(str::to_owned),
+        })
+    }
+
     async fn head_created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
         let op = StoreOp::Read;
         let key = file.key;
-        let response = self.call(op, |b, now| b.head(now, &key)).await?;
-        Self::judge_head(file, &response)
-    }
-
-    fn judge_head(file: &FileInfo, response: &HttpResponse) -> Result<CreatedAt, StoreError> {
-        let op = StoreOp::Read;
-        let key = file.key;
-        classify(op, Some(&key), None, response)?;
-        let head = parse_head(response).map_err(|err| err.into_store(op, Some(key)))?;
+        let head = self
+            .head(op, &key)
+            .await
+            .map_err(|failed| judge(op, Some(&key), None, failed))?;
         let listed = match file.listed {
             ListedTime::Created(created_at) => created_at.at(),
             ListedTime::LastModified(at) => at,
@@ -733,20 +714,12 @@ impl<T: Transport> Inner<T> {
     }
 
     async fn created_at_many(&self, files: &[FileInfo]) -> Vec<Result<CreatedAt, StoreError>> {
-        let op = StoreOp::Read;
-        let mut built = Vec::with_capacity(files.len());
-        for file in files {
-            let request = self.request(op, |b, now| b.head(now, &file.key)).await;
-            built.push(request.map(|request| (request, file)));
-        }
-        let results = self
-            .batch(
-                op,
-                self.width(BatchKind::ResolvedCreatedAt),
-                built,
-                |file, response| Self::judge_head(file, &response),
-            )
-            .await;
+        let results: Vec<Result<CreatedAt, StoreError>> =
+            futures_util::stream::iter(files.iter().copied())
+                .map(|file| async move { self.head_created_at(&file).await })
+                .buffered(self.width(BatchKind::ResolvedCreatedAt).get())
+                .collect()
+                .await;
         for result in &results {
             self.tally_created_at(result);
         }
@@ -762,24 +735,32 @@ impl<T: Transport> Inner<T> {
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
         let op = StoreOp::Read;
         let key = file.key;
-        let response = self
-            .call(op, |b, now| b.get_range(now, &key, 0, len))
-            .await?;
-        // The metadata is read before the body is taken out of the response, and judged after
-        // the body's own errors.
-        let carried = match response.status() {
-            200 | 206 => Some(parse_created_at_header(&response)),
-            _ => None,
-        };
-        let bytes = Self::range_body(&key, 0, len, response).inspect_err(|err| {
+        self.ready(op).await?;
+        let got = self
+            .s3()
+            .get_object()
+            .bucket(self.bucket())
+            .key(self.object(&key))
+            .range(range_header(0, len))
+            .send()
+            .await
+            .map_err(|err| failure(op, err));
+        let head = Self::range_head(&key, 0, got).inspect_err(|err| {
             if let StoreError::NotFound { .. } = err {
                 self.tally_created_at(&Err(err.clone()));
             }
         })?;
-        let carried = match carried {
-            Some(header) => header.map_err(|err| err.into_store(op, Some(key)))?,
-            None => None,
+        let Some((partial, out)) = head else {
+            return Ok((Vec::new(), self.created_at(file).await?));
         };
+        // The metadata is read before the body is taken out of the answer, and judged after
+        // the body's own errors.
+        let carried = created_at_of(out.metadata());
+        let bytes = Self::range_body(0, len, partial, out).await?;
+        let carried = carried.map_err(|cause| StoreError::Corrupt {
+            key: Some(key),
+            cause,
+        })?;
         match carried {
             Some(at) => {
                 let created_at = CreatedAt::metadata(at);
@@ -791,51 +772,59 @@ impl<T: Transport> Inner<T> {
     }
 
     /// A ranged GET's answer judged by its head: `None` past the end of the object, else
-    /// whether it is the range asked for (a 206) rather than the whole object.
+    /// whether it is the range asked for (it names its `Content-Range`) rather than the
+    /// whole object, and the answer.
     pub(crate) fn range_head(
         key: &FileKey,
         offset: u64,
-        response: &HttpResponse,
-    ) -> Result<Option<bool>, StoreError> {
+        got: Result<GetObjectOutput, Failure>,
+    ) -> Result<Option<(bool, GetObjectOutput)>, StoreError> {
         let op = StoreOp::Read;
-        if is_range_past_end(response) {
-            return Ok(None);
-        }
-        classify(op, Some(key), None, response)?;
-        let partial = response.status() == 206;
-        // A 206 for another range would hand back the wrong bytes under the right key.
-        if partial
-            && response
-                .header("content-range")
-                .and_then(content_range_start)
-                != Some(offset)
-        {
+        let out = match got {
+            Ok(out) => out,
+            Err(Failure::Answer(answer)) if is_range_past_end(&answer) => return Ok(None),
+            Err(failed) => return Err(judge(op, Some(key), None, failed)),
+        };
+        let partial = out.content_range().is_some();
+        // A partial answer for another range would hand back the wrong bytes under the right key.
+        if partial && out.content_range().and_then(content_range_start) != Some(offset) {
             return Err(invalid_data(op));
         }
-        Ok(Some(partial))
+        Ok(Some((partial, out)))
     }
 
-    /// The bytes a ranged GET answered, taken out of the response, not copied: the body was
-    /// sized to its length when it was read.
-    fn range_body(
-        key: &FileKey,
+    /// The bytes a ranged GET answered, read into one buffer sized to the length it declared
+    /// (at most the length asked for), never copied again.
+    async fn range_body(
         offset: u64,
         len: ReadLen,
-        response: HttpResponse,
+        partial: bool,
+        out: GetObjectOutput,
     ) -> Result<Vec<u8>, StoreError> {
-        let Some(partial) = Self::range_head(key, offset, &response)? else {
-            return Ok(Vec::new());
-        };
-        let mut body = response.into_body();
-        if !partial {
-            // A server that ignored the Range header sent the whole object.
-            let from = usize::try_from(offset).unwrap_or(usize::MAX);
-            body.drain(..from.min(body.len()));
-        }
+        let op = StoreOp::Read;
         let want = usize::try_from(len.get()).unwrap_or(usize::MAX);
-        if body.len() > want {
-            body.truncate(want);
-            body.shrink_to_fit();
+        let declared = out
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(0);
+        // A server that ignored the Range header sends the whole object: the bytes before
+        // `offset` are skipped as they come.
+        let mut skip = if partial {
+            0
+        } else {
+            usize::try_from(offset).unwrap_or(usize::MAX)
+        };
+        let mut body = Vec::with_capacity(declared.saturating_sub(skip).min(want));
+        let mut stream = out.body;
+        while body.len() < want {
+            let Some(piece) = stream.next().await else {
+                break;
+            };
+            let piece = piece.map_err(|err| body_failure(op, &err))?;
+            let fresh = piece.get(skip.min(piece.len())..).unwrap_or_default();
+            skip = skip.saturating_sub(piece.len());
+            let room = want.saturating_sub(body.len());
+            body.extend_from_slice(fresh.get(..room.min(fresh.len())).unwrap_or_default());
         }
         Ok(body)
     }
@@ -849,12 +838,39 @@ impl<T: Transport> Inner<T> {
         let start = self.now();
         for batch in sorted.chunks(MAX_DELETE_KEYS) {
             self.within_budget(op, start)?;
-            let response = self
-                .exec(op, None, |b, now| b.delete_objects(now, batch))
-                .await?;
+            self.ready(op).await?;
+            let refused = || StoreError::Refused { op, status: 0 };
+            let objects = batch
+                .iter()
+                .map(|key| ObjectIdentifier::builder().key(self.object(key)).build())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_unbuilt| refused())?;
+            let delete = Delete::builder()
+                .set_objects(Some(objects))
+                .quiet(true)
+                .build()
+                .map_err(|_unbuilt| refused())?;
+            let out = self
+                .s3()
+                .delete_objects()
+                .bucket(self.bucket())
+                .delete(delete)
+                .customize()
+                .interceptor(Md5OnDelete)
+                .send()
+                .await
+                .map_err(|err| judge(op, None, None, failure(op, err)))?;
             // A key that is already gone is not a failure; anything else is.
-            let failed =
-                parse_delete_failure_codes(&response).map_err(|err| err.into_store(op, None))?;
+            let failed: Vec<(S3Code, Denial)> = out
+                .errors()
+                .iter()
+                .map(|entry| {
+                    let code = entry.code().unwrap_or_default();
+                    let denial = Denial::new(Some(code), entry.message().unwrap_or_default());
+                    (S3Code::from_name(code), denial)
+                })
+                .filter(|(code, _)| *code != S3Code::NoSuchKey)
+                .collect();
             classify_delete_failures(op, &failed)?;
         }
         Ok(())
