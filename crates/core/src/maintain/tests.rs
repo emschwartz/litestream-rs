@@ -1892,7 +1892,7 @@ fn a_local_source_read_error_is_failed_and_publishes_nothing() {
     let job = l1_job(&replica);
     let fault = StoreError::Denied {
         op: StoreOp::Read,
-        why: crate::store::Denied::Credentials,
+        denial: crate::store::Denial::said("denied"),
     };
     local.inject_failure(StoreOp::Read, fault);
     let out = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
@@ -2115,7 +2115,7 @@ fn run_delete_counts_tolerates_gone_keys_and_maps_a_store_error() {
         StoreOp::Delete,
         StoreError::Denied {
             op: StoreOp::Delete,
-            why: crate::store::Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
     );
     let failed = block_on(run_delete(&job, &replica));
@@ -2563,7 +2563,7 @@ fn local_read_errors() -> [(StoreError, Fault); 3] {
         (
             StoreError::Denied {
                 op: StoreOp::Read,
-                why: crate::store::Denied::Permission,
+                denial: crate::store::Denial::said("denied"),
             },
             Fault::LocalIo,
         ),

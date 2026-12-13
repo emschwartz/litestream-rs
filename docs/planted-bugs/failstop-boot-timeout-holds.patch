@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor/lag.rs b/crates/core/src/actor/lag.rs
-index 0000000..0000000 100644
+index 0dd659d35..543b255e9 100644
 --- a/crates/core/src/actor/lag.rs
 +++ b/crates/core/src/actor/lag.rs
-@@ -85,7 +85,7 @@ impl Actor {
-             self.kept.refused_at_boot = if let Some(Fault::StoreDenied(why)) = fault {
-                 Some(why)
-             } else {
--                None
-+                Some(crate::store::Denied::Credentials)
-             };
+@@ -36,7 +36,7 @@ impl Actor {
+             return;
+         }
+         if !self.kept.listed {
+-            self.kept.refused_at_boot = matches!(fault, Some(Fault::StoreDenied));
++            self.kept.refused_at_boot = true;
              // A refusal ends the run: it holds until healed, and what follows starts afresh.
-             self.kept.boot_failing_since = match self.kept.refused_at_boot {
+             self.kept.boot_failing_since = if self.kept.refused_at_boot {
+                 None

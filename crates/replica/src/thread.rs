@@ -187,6 +187,8 @@ struct Seen {
     app_reported: u64,
     /// The skipped scratch sweep was reported as an event.
     scratch_reported: bool,
+    /// The refusal last reported as an event, so each one is told once.
+    denial_reported: Option<lsr_core::Denial>,
     stopped_reported: bool,
 }
 
@@ -582,7 +584,6 @@ impl Worker {
             | EngineEvent::Degraded { .. }
             | EngineEvent::Retrying { .. }
             | EngineEvent::WritesHeld { .. }
-            | EngineEvent::StagingShort { .. }
             | EngineEvent::Replaced { .. }
             | EngineEvent::CorruptInput { .. }
             | EngineEvent::Clamped(_) => false,
@@ -592,6 +593,7 @@ impl Worker {
         }
         self.report_app();
         self.report_scratch();
+        self.report_denial();
         if self.stop.is_some() && progress {
             return Turn::Again;
         }
@@ -653,7 +655,6 @@ impl Worker {
             | EngineEvent::WritesHeld { .. }
             | EngineEvent::CheckpointDeferred { .. }
             | EngineEvent::TakeoverWanted(_)
-            | EngineEvent::StagingShort { .. }
             | EngineEvent::Replaced { .. } | EngineEvent::CorruptInput { .. }
             | EngineEvent::CounterUncompared { .. } => {}
         }
@@ -685,6 +686,18 @@ impl Worker {
         if self.actor.scratch_sweep_denied() && !self.seen.scratch_reported {
             self.seen.scratch_reported = true;
             self.emit(&Event::ScratchSweepDenied);
+        }
+    }
+
+    /// Reports each new refusal the store gives, with its own words, once.
+    fn report_denial(&mut self) {
+        let now = self.shared.meters.denial();
+        if now == self.seen.denial_reported {
+            return;
+        }
+        self.seen.denial_reported.clone_from(&now);
+        if let Some(denial) = now {
+            self.emit(&Event::StoreDenied { denial });
         }
     }
 

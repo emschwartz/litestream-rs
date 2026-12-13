@@ -80,7 +80,7 @@ pub struct Degraded {
 const fn outlasts_success(cause: DegradedCause) -> bool {
     match cause {
         DegradedCause::ConditionalWritesUnsupported => true,
-        DegradedCause::StoreDenied(_)
+        DegradedCause::StoreDenied
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
         | DegradedCause::RootRefused(_)

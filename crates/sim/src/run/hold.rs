@@ -18,7 +18,7 @@
 use std::io::ErrorKind;
 
 use lsr_core::{
-    CreatedAt, Denied, Entropy, FileInfo, FileKey, Level, Listing, ObjectStore, PageLimit, ReadLen,
+    CreatedAt, Entropy, FileInfo, FileKey, Level, Listing, ObjectStore, PageLimit, ReadLen,
     RestoreError, RestoreTarget, StopCause, StoreError, StoreOp,
 };
 use lsr_ltx::{Timestamp, Txid, TxidRange};
@@ -86,7 +86,7 @@ fn held_error(op: StoreOp, auth: bool) -> StoreError {
     if auth {
         StoreError::Denied {
             op,
-            why: Denied::Credentials,
+            denial: lsr_core::Denial::said("denied"),
         }
     } else {
         StoreError::Transient {
@@ -446,7 +446,7 @@ impl Runner {
                     .collect(),
             )),
             Hold::CredentialsRevoked => {
-                self.expect(StopCause::StoreDenied(Denied::Credentials));
+                self.expect(StopCause::StoreDenied);
                 let ops = [
                     StoreOp::List,
                     StoreOp::Read,

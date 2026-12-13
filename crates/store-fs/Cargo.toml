@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 lsr-core.workspace = true
 lsr-ltx.workspace = true
-rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 lsr-core = { workspace = true, features = ["testing"] }

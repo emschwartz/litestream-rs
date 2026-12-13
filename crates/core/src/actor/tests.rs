@@ -173,6 +173,9 @@ struct Counting {
     /// What every `remove_scratch` answers instead of sweeping, while set: a store that
     /// refuses the boot's first call.
     scratch_error: Arc<std::sync::Mutex<Option<StoreError>>>,
+    /// What every `list` answers instead of listing, while set: a store that refuses the
+    /// replica's listing for good.
+    list_error: Arc<std::sync::Mutex<Option<StoreError>>>,
     /// `remove_scratch` calls made.
     scratch_calls: Arc<AtomicU32>,
     /// What an upload's next questions about its parts are answered, in order; with none
@@ -317,10 +320,6 @@ impl Counting {
 impl ObjectStore for Counting {
     type Upload = CountingUpload;
 
-    fn free_bytes(&self) -> Option<u64> {
-        self.inner.free_bytes()
-    }
-
     /// Forwards to the store it wraps, unless a test made it fail.
     async fn remove_scratch(&self) -> Result<u64, StoreError> {
         self.scratch_calls.fetch_add(1, Ordering::SeqCst);
@@ -337,7 +336,9 @@ impl ObjectStore for Counting {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> impl Future<Output = Result<Listing, StoreError>> + Send {
-        let cut = self.request(Request::List, level);
+        let cut = self
+            .request(Request::List, level)
+            .or_else(|| self.list_error.lock().unwrap().clone());
         self.lists.fetch_add(1, Ordering::SeqCst);
         self.list_log.lock().unwrap().push((level, after));
         let cap = self.page_cap.load(Ordering::SeqCst);
@@ -560,9 +561,6 @@ struct Rig {
     /// The takeover record a driver would keep in the meta directory: what an
     /// actor asked for ([`Actor::takeover_wanted`]), handed back at once.
     takeover: Option<crate::TakeoverRecord>,
-    /// Whole-database copies that said they may not fit ([`Event::StagingShort`], told through
-    /// [`Env::notice`]): the bytes the copy can take and the bytes free.
-    short: Vec<(u64, u64)>,
     /// Files a listing showed at another length than this process put them
     /// ([`Event::Replaced`], told through [`Env::notice`]): the key, the length put and the
     /// length listed.
@@ -595,7 +593,6 @@ impl Rig {
             staging: Counting::default(),
             remote: Counting::default(),
             takeover: None,
-            short: Vec::new(),
             replaced: Vec::new(),
             uncompared: Vec::new(),
         };
@@ -608,7 +605,6 @@ impl Rig {
     }
 
     fn tick(&mut self, actor: &mut Actor, now: i64) -> Tick {
-        let short = &mut self.short;
         let replaced = &mut self.replaced;
         let uncompared = &mut self.uncompared;
         let env = Env {
@@ -619,9 +615,6 @@ impl Rig {
             remote: &self.remote,
             clock: &FakeClock::new(ts(now)),
             notice: &mut |event| {
-                if let Event::StagingShort { needed, free } = event {
-                    short.push((*needed, *free));
-                }
                 if let Event::Replaced { key, put, listed } = event {
                     replaced.push((*key, *put, *listed));
                 }
@@ -2046,7 +2039,7 @@ fn store_errors(op: StoreOp) -> Vec<StoreError> {
         },
         StoreError::Denied {
             op,
-            why: crate::store::Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
         StoreError::Refused { op, status: 500 },
     ]
@@ -2837,7 +2830,6 @@ mod second_writer;
 mod sliced;
 mod sliced_compaction;
 mod sliced_snapshot;
-mod staging_space;
 mod stamp;
 mod sync_forced;
 mod tasks;

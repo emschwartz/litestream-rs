@@ -43,10 +43,10 @@ fn swarm_seeds_pass_on_the_s3_replica_as_on_memstore() {
     );
 }
 
-/// Each refusal the provider answers an upload with, and what the engine must report it as:
-/// the operator's fix, never a transient fault to retry.
+/// Each refusal the provider answers an upload with, whatever its code: the engine reports a
+/// denial, never a transient fault to retry.
 #[test]
-fn a_refused_upload_is_reported_as_what_the_operator_must_fix() {
+fn a_refused_upload_is_reported_as_denied() {
     for code in [
         DenialCode::KmsDisabled,
         DenialCode::ExpiredToken,
@@ -116,15 +116,15 @@ fn a_permission_refusal_of_the_boot_sweep_is_skipped_and_reports_no_refusal() {
     );
 }
 
-/// The exemption is by operation and by kind of refusal: the same sweep refused for another
-/// reason (the credentials) fails the boot and must be reported, as must a refusal of the
-/// replica's own listing, which is not the sweep.
+/// The exemption is by operation, not by what the store said: any refusal of the sweep is
+/// skipped (the listing that follows meets the same refusal), while a refusal of the replica's
+/// own listing, which is not the sweep, fails the boot and must be reported.
 #[test]
-fn only_a_permission_refusal_of_the_sweep_is_exempt() {
-    for (shape, code) in [
-        (HttpShape::ListUploads, DenialCode::InvalidAccessKeyId),
-        (HttpShape::ListUploads, DenialCode::NoSuchBucket),
-        (HttpShape::List, DenialCode::AccessDenied),
+fn only_a_refusal_of_the_sweep_is_exempt() {
+    for (shape, code, swept) in [
+        (HttpShape::ListUploads, DenialCode::InvalidAccessKeyId, 1),
+        (HttpShape::ListUploads, DenialCode::NoSuchBucket, 1),
+        (HttpShape::List, DenialCode::AccessDenied, 0),
     ] {
         let ops = [
             Op::HttpFault(HttpFault::Denied(shape, code)),
@@ -142,12 +142,12 @@ fn only_a_permission_refusal_of_the_sweep_is_exempt() {
             .unwrap_or_else(|failure| panic!("{shape:?} {code:?}: {failure}"));
         assert_eq!(
             report.reach.get("http_fault.sweep_denied"),
-            0,
+            swept,
             "{shape:?} {code:?}"
         );
         assert_eq!(
             report.reach.get("http_fault.denial_reported"),
-            1,
+            1 - swept,
             "{shape:?} {code:?}"
         );
     }

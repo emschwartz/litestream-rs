@@ -10,8 +10,8 @@
 use std::fmt;
 
 use lsr_core::{
-    AppCheckpoint, AppCheckpoints, Degraded, DegradedCause, FinalRetention, FinalSnapshot, Gate,
-    Severity, SnapshotCause, SnapshotCounts, StopCause, Task, Trip, Unfinished, WhyBlocked,
+    AppCheckpoint, AppCheckpoints, Degraded, DegradedCause, Denial, FinalRetention, FinalSnapshot,
+    Gate, Severity, SnapshotCause, SnapshotCounts, StopCause, Task, Trip, Unfinished, WhyBlocked,
     WorkCounts,
 };
 use lsr_ltx::{Timestamp, Txid};
@@ -179,6 +179,10 @@ pub struct Health {
     /// When the thread last wrote this; a stale value means the thread is stuck inside a
     /// blocking call (one store request can take up to its own deadline).
     pub reported_at: Timestamp,
+    /// What the store said when it last refused an operation that has not succeeded since: the
+    /// provider's error code and message, which tell a person what to fix. Beside a
+    /// `StoreDenied` cause, but not tied to it: any refused operation sets it.
+    pub denial: Option<Denial>,
     /// What it is doing.
     pub phase: Phase,
     /// Per task, in [`Task::ALL`] order: read through [`Health::degraded`] and
@@ -386,6 +390,7 @@ impl Health {
     pub fn new(at: Timestamp) -> Self {
         Self {
             reported_at: at,
+            denial: None,
             phase: Phase::Booting,
             degraded: [None; 5],
             synced: None,

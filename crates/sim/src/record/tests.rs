@@ -38,13 +38,13 @@ fn the_error_domain_s_store_errors_are_written_as_their_constructors() {
         ahead: 0,
         shape: FaultShape::Error(StoreError::Denied {
             op: StoreOp::List,
-            why: lsr_core::Denied::Permission,
+            denial: lsr_core::Denial::said("denied"),
         }),
     };
     assert_eq!(
         op(&denied).unwrap(),
         "Op::StoreFault { target: Target::Staging, op: StoreOp::List, ahead: 0, shape: \
-         FaultShape::Error(StoreError::Denied { op: StoreOp::List, why: Denied::Permission }) }"
+         FaultShape::Error(StoreError::Denied { op: StoreOp::List, denial: Denial::said(\"denied\") }) }"
     );
     let refused = FaultShape::Error(StoreError::Refused {
         op: StoreOp::Upload,
@@ -56,7 +56,7 @@ fn the_error_domain_s_store_errors_are_written_as_their_constructors() {
     );
     let source = module(&["doc"], &[denied]).unwrap();
     assert!(
-        source.contains("use lsr_core::{Denied, StoreError, StoreOp};"),
+        source.contains("use lsr_core::{Denial, StoreError, StoreOp};"),
         "{source}"
     );
 }

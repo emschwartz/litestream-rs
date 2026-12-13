@@ -268,7 +268,7 @@ impl Faulty {
         if self.refuse.load(Ordering::SeqCst) {
             return Err(StoreError::Denied {
                 op,
-                why: lsr_core::Denied::Credentials,
+                denial: lsr_core::Denial::said("denied"),
             });
         }
         Ok(())
