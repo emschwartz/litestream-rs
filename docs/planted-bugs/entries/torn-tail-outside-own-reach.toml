@@ -10,4 +10,4 @@ package = "lsr-core"
 tests = [
     "vouch::a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_lost",
 ]
-unaided_miss = "Needs a boot whose reads of the replica's newest file lie twice, then staging wiped before the staged copy is put again, in one history; the nightly swarm met it in a rotating seed, too rarely for a fixed budget."
+unaided = 116

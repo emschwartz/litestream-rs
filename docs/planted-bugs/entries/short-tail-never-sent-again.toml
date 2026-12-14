@@ -5,4 +5,4 @@ name = "short-tail-never-sent-again"
 fix = "plant"
 package = "lsr-sim"
 tests = ["remote_corrupt::a_short_newest_file_with_its_local_copy_is_sent_again_in_a_drain"]
-unaided = 176
+unaided_miss = "Found within 44 seeds until the nightly of 83f20169f; not found in 300 seeds at 7e826d2a1 and nothing was bisected, so only its named test reaches it today."
