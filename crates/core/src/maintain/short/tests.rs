@@ -557,6 +557,34 @@ fn the_newest_known_files_are_the_listed_and_the_remembered_ones_in_level_order(
     assert_eq!(keys, vec![key(1, 1, 1), key(5, 1, 1)]);
 }
 
+/// A remembered file the listing did not return again stays in what planning reads, beside the
+/// newer files it did return; one it did return is not counted twice.
+#[test]
+fn a_remembered_file_the_listing_passed_over_stays_in_planning_beside_the_listed_ones() {
+    let cfg = defaults();
+    let store = store_of(&[file(0, 1, 1, T0), file(1, 1, 1, T0), file(1, 2, 2, T0)]);
+    let mut known = Remembered::default();
+    known.note(file(1, 1, 1, T0));
+    let plan = Plan {
+        snapshot: false,
+        active: vec![level(1)],
+        retention: false,
+    };
+    let tail = block_on(Tail::load(&store, &known, &cfg, plan)).unwrap();
+    let listed: Vec<FileKey> = tail.listed_files().iter().map(|f| f.key).collect();
+    assert!(
+        !listed.contains(&key(1, 1, 1)),
+        "the listing starts after it: {listed:?}"
+    );
+    let planned: Vec<FileKey> = tail
+        .planning()
+        .level(level(1))
+        .iter()
+        .map(|f| f.key)
+        .collect();
+    assert_eq!(planned, vec![key(1, 1, 1), key(1, 2, 2)]);
+}
+
 /// The files a pass listed are what the check for a file another writer put over reads:
 /// every listed file, and none that is only remembered.
 #[test]
