@@ -27,7 +27,7 @@ use super::{Runner, Step};
 use crate::oracle::Violation;
 use crate::oracle::bug_fault;
 use crate::sqlite::CrashKind;
-use crate::store::{RecorderEvent, SentAgain};
+use crate::store::{KeyCall, RecorderEvent, Saw, SentAgain};
 
 /// One request kept to land late, as the runner saw it when it was sent.
 #[derive(Clone, Debug)]
@@ -164,8 +164,9 @@ pub(super) struct StagedGone {
     events: usize,
     /// The staging recorder's length at the deletion.
     staged: usize,
-    /// The length of the replica's read-flip log at the deletion.
-    flipped: usize,
+    /// How many replica calls the fault layer had kept at the deletion
+    /// ([`crate::store::FaultHandle::seen`]).
+    seen: usize,
 }
 
 impl Runner {
@@ -176,7 +177,7 @@ impl Runner {
         let landed = self.w.remote_raw.landed();
         let events = self.w.remote_recorder.events();
         let staged = self.w.staging_recorder.events().len();
-        let flipped = self.w.remote_faults.flipped().len();
+        let seen = self.w.remote_faults.seen().len();
         for key in keys.iter().filter(|key| key.level() == Level::ZERO) {
             let Some(held) = landed(key) else { continue };
             let last_put = events
@@ -204,7 +205,7 @@ impl Runner {
                     held,
                     events: events.len(),
                     staged,
-                    flipped,
+                    seen,
                 });
             }
         }
@@ -222,7 +223,9 @@ impl Runner {
     ///   between), so it went over those bytes, and the store dealt the key no damage;
     /// - the replace is this engine's (the replica recorder sees no other writer's puts) and its
     ///   bytes are a file staged under the key since the deletion;
-    /// - a read of the key returned flipped bytes since the deletion.
+    /// - the replace answers an upload begun after the deletion, and the last two calls on the
+    ///   key before that upload began are reads that returned flipped bytes, made by the process
+    ///   that began it ([`torn_twice_before`], docs/decisions/D623.md).
     ///
     /// Every other replace stays for the laws on one id and one key to fail, and a key is
     /// excused for one replace only, so a third content fails too.
@@ -230,7 +233,7 @@ impl Runner {
         let events = self.w.remote_recorder.events();
         let from = self.torn_replaced_seen.min(events.len());
         self.torn_replaced_seen = events.len();
-        let flipped = self.w.remote_faults.flipped();
+        let seen = self.w.remote_faults.seen();
         let damaged = self.w.remote_faults.dealt();
         let staging = self.w.staging_recorder.events();
         for (at, event) in events.iter().enumerate().skip(from) {
@@ -277,10 +280,7 @@ impl Runner {
                     matches!(event, RecorderEvent::Put { key: put, digest: d, .. }
                         if put == key && d == digest)
                 });
-            let lied = flipped
-                .get(gone.flipped..)
-                .unwrap_or_default()
-                .contains(key);
+            let lied = torn_twice_before(&seen, gone.seen, *key, at);
             let excused = first
                 && staged
                 && lied
@@ -616,6 +616,42 @@ fn guarded(key: FileKey, reported: bool) -> Result<(), Violation> {
     Err(Violation::UnguardedReplace {
         key: key.to_string(),
     })
+}
+
+/// The reads of one object that D604's tail judge needs to come back torn before it takes the
+/// object for its own torn upload.
+const TORN_READS: usize = 2;
+
+/// Whether the put of `key` at replica recorder index `put` answers an upload begun after
+/// `from` in `seen` whose last `TORN_READS` calls on the key before it began are reads that
+/// returned flipped bytes, made by the process that began it. An upload attempt, an honest read
+/// or a failed read between them breaks the run; an upload another process began, or one begun before the
+/// reads, was judged on no two reads; a put that landed late or under an error answers to no
+/// upload the fault layer saw (docs/decisions/D623.md).
+fn torn_twice_before(seen: &[KeyCall], from: usize, key: FileKey, put: usize) -> bool {
+    let Some(begun) = seen.iter().find_map(|call| match call.what {
+        Saw::Landed { begun } if call.key == key && call.at.checked_sub(1) == Some(put) => {
+            Some(begun)
+        }
+        Saw::Landed { .. } | Saw::HonestRead | Saw::TornRead | Saw::FailedRead | Saw::Begin => None,
+    }) else {
+        return false;
+    };
+    let Some(begin) = seen.get(begun) else {
+        return false;
+    };
+    let last: Vec<&KeyCall> = seen
+        .get(from..begun)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .filter(|call| call.key == key && !matches!(call.what, Saw::Landed { .. }))
+        .take(TORN_READS)
+        .collect();
+    last.len() == TORN_READS
+        && last
+            .iter()
+            .all(|call| call.what == Saw::TornRead && call.life == begin.life)
 }
 
 #[cfg(test)]

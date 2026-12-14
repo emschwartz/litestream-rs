@@ -1266,7 +1266,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestNewReplicaClientFromURL_InvalidUploadParams" = { counterpart = "lsr-config::config::s3url::each_bad_shape_is_refused" }
 "TestNewReplicaClientFromURL_NeonExplicitEndpoint" = { reason = "@provider-hosts" }
 "TestNewReplicaClientFromURL_QueryParamAliases" = { counterpart = ["lsr-config::config::s3url::reads_the_documented_form", "lsr-config::config::s3url::each_bad_shape_is_refused", "lsr-config::config::map::no_effect_query_keys_are_noted"] }
-"TestNewReplicaClientFromURL_SessionToken" = { counterpart = ["lsr-store-s3::chain::tests::environment_alone", "lsr-store-s3::chain::tests::values_never_print"] }
+"TestNewReplicaClientFromURL_SessionToken" = { counterpart = ["lsr-compat::compat::dropin_creds::go_and_rust_resolve_the_same_credentials", "lsr-store-s3::secrets::credentials_never_print"] }
 "TestNewReplicaClientFromURL_SignAcceptEncoding" = { counterpart = "lsr-config::config::map::no_effect_query_keys_are_noted" }
 "TestParseHost" = { counterpart = ["lsr-config::config::map::provider_hosts_go_splits", "lsr-cli::bin/lsr::args::tests::go_s_host_spellings_read_as_the_daemon_reads_them"] }
 "TestParseURL" = { counterpart = "lsr-config::config::s3url::reads_the_documented_form" }
@@ -1281,9 +1281,9 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestReplicaClient_AccessPointARN/ARNRejectsPathStyle" = { reason = "@s3-access-points" }
 "TestReplicaClient_AccessPointARN/ARNWithPath" = { reason = "@s3-access-points" }
 "TestReplicaClient_ConfigureEndpoint" = { counterpart = "lsr-config::config::s3url::reads_the_documented_form" }
-"TestReplicaClient_CredentialConfiguration" = { counterpart = "lsr-store-s3::chain::tests::precedence_is_explicit_environment_credentials_file_config_file" }
-"TestReplicaClient_CredentialConfiguration/WithDefaultCredentialChain" = { counterpart = ["lsr-store-s3::chain::tests::shared_credentials_file_alone", "lsr-store-s3::chain::tests::shared_config_file_alone", "lsr-store-s3::chain::tests::the_missing_error_names_every_source_tried", "lsr-cli::cli::s3::credentials_come_from_a_shared_credentials_file"] }
-"TestReplicaClient_CredentialConfiguration/WithStaticCredentials" = { counterpart = ["lsr-store-s3::chain::tests::explicit_values_alone", "lsr-store-s3::chain::tests::environment_alone"] }
+"TestReplicaClient_CredentialConfiguration" = { counterpart = "lsr-compat::compat::dropin_creds::go_and_rust_resolve_the_same_credentials" }
+"TestReplicaClient_CredentialConfiguration/WithDefaultCredentialChain" = { counterpart = ["lsr-compat::compat::dropin_creds::go_and_rust_resolve_the_same_credentials", "lsr-cli::cli::s3::credentials_come_from_a_shared_credentials_file"] }
+"TestReplicaClient_CredentialConfiguration/WithStaticCredentials" = { counterpart = "lsr-compat::compat::dropin_creds::go_and_rust_resolve_the_same_credentials" }
 "TestReplicaClient_CustomEndpoint_DisablesChecksumFeatures" = { counterpart = "lsr-store-s3::request::tests::provider_headers_and_no_checksum_headers" }
 "TestReplicaClient_DefaultRegionUsage" = { counterpart = "lsr-config::config::s3url::a_bare_url_is_aws_in_virtual_host_style" }
 "TestReplicaClient_DefaultRegionUsage/ParseHost_MinIO" = { counterpart = "lsr-store-s3::config::tests::provider_comes_from_the_host" }

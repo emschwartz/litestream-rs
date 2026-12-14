@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use lsr_replica::DynStore;
 use lsr_store_fs::FsStore;
-use lsr_store_s3::{CredentialChain, CredentialError, S3Config, S3Store};
+use lsr_store_s3::{CredentialChain, CredentialError, Resolved, S3Config, S3Store};
 
 use crate::map::{Credentials, ReplicaPlan};
 
@@ -89,12 +89,23 @@ pub fn open_store_noting(replica: &ReplicaPlan) -> Result<Opened, OpenStoreError
 /// The S3 store over what `chain` resolves now, or over `chain` itself when a source it asked
 /// failed to answer.
 fn open_s3(config: &S3Config, chain: CredentialChain) -> Result<Opened, OpenStoreError> {
-    match chain.resolve() {
+    let resolved = chain.resolve();
+    opened(config, chain, resolved)
+}
+
+/// What opening does with what the chain answered: a store over the credentials, a store that
+/// asks again when a later try may answer ([`CredentialError::deferrable`]), else the refusal.
+fn opened(
+    config: &S3Config,
+    chain: CredentialChain,
+    resolved: Result<Resolved, CredentialError>,
+) -> Result<Opened, OpenStoreError> {
+    match resolved {
         Ok(resolved) => Ok(Opened {
             store: Arc::new(S3Store::resolved(config.clone(), &resolved)?),
             deferred: None,
         }),
-        Err(error) if error.fetch_failure().is_some() => Ok(Opened {
+        Err(error) if error.deferrable() => Ok(Opened {
             store: Arc::new(S3Store::deferred(config.clone(), chain)?),
             deferred: Some(error),
         }),
@@ -106,24 +117,7 @@ fn open_s3(config: &S3Config, chain: CredentialChain) -> Result<Opened, OpenStor
 mod tests {
     use super::*;
 
-    use std::collections::HashMap;
-
-    use lsr_core::FakeClock;
-    use lsr_ltx::Timestamp;
-    use lsr_store_s3::{
-        BucketName, Endpoint, HttpRequest, HttpResponse, Prefix, Transport, TransportError,
-    };
-
-    struct Down;
-
-    impl Transport for Down {
-        fn send(
-            &self,
-            _request: HttpRequest,
-        ) -> lsr_core::BoxFuture<'_, Result<HttpResponse, TransportError>> {
-            Box::pin(std::future::ready(Err(TransportError::Connect)))
-        }
-    }
+    use lsr_store_s3::{BucketName, Endpoint, Prefix};
 
     fn s3() -> S3Config {
         S3Config::new(
@@ -133,30 +127,17 @@ mod tests {
         )
     }
 
-    /// A chain with nothing but the instance metadata service, switched off when `off`.
-    fn chain(off: bool) -> CredentialChain {
-        let mut vars: HashMap<&str, &str> = HashMap::from([
-            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://127.0.0.1:9"),
-            ("AWS_CONFIG_FILE", "/nonexistent/config"),
-            ("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent/credentials"),
-        ]);
-        if off {
-            vars.insert("AWS_EC2_METADATA_DISABLED", "true");
-        }
-        CredentialChain::with_env(move |name| vars.get(name).map(|v| (*v).to_owned()))
-            .with_transport(
-                Arc::new(Down),
-                Arc::new(FakeClock::new(Timestamp::from_unix_millis(0))),
-            )
-    }
-
     /// A source that is down when the process starts costs it the credentials for now, not the
     /// database: the store opens, fetches them with its requests, and says why it deferred.
     #[test]
     fn a_source_that_is_down_at_start_opens_a_store_that_asks_again() {
-        let opened = open_s3(&s3(), chain(false)).unwrap();
+        let down = CredentialError::Missing {
+            why: "the instance metadata service did not answer".to_owned(),
+            metadata: lsr_store_s3::Metadata::Unreachable,
+        };
+        let opened = opened(&s3(), CredentialChain::from_process(), Err(down)).unwrap();
         assert!(
-            matches!(&opened.deferred, Some(CredentialError::Missing(_))),
+            matches!(&opened.deferred, Some(CredentialError::Missing { .. })),
             "{opened:?}"
         );
     }
@@ -165,8 +146,16 @@ mod tests {
     /// again cannot change it.
     #[test]
     fn a_configuration_that_cannot_yield_credentials_is_refused() {
-        let err = open_s3(&s3(), chain(true)).unwrap_err();
-        assert!(matches!(err, OpenStoreError::Credentials(_)), "{err:?}");
+        let off = CredentialError::Missing {
+            why: "no source had credentials".to_owned(),
+            metadata: lsr_store_s3::Metadata::Off,
+        };
+        let invalid =
+            CredentialError::Invalid("profile \"x\" is in neither shared file".to_owned());
+        for error in [off, invalid] {
+            let err = opened(&s3(), CredentialChain::from_process(), Err(error)).unwrap_err();
+            assert!(matches!(err, OpenStoreError::Credentials(_)), "{err:?}");
+        }
     }
 
     #[test]

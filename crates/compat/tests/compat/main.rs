@@ -71,3 +71,11 @@ mod upstream_test_map;
 mod verify;
 #[cfg(test)]
 mod vfs;
+
+/// The child half of the credential differentials: `lsr_compat::rust_dump` runs this binary
+/// again on this test alone, with the case's environment, because aws-config reads only the
+/// process's own. Run any other way it does nothing.
+#[test]
+fn credentials_child() {
+    lsr_compat::credentials_child();
+}
