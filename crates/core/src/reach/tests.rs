@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use lsr_ltx::{Txid, TxidRange};
 
-use super::{Remember, ReplicaReach, Takeovers};
+use super::{Remember, ReplicaReach, Takeovers, Vouch};
 use crate::layout::{FileKey, Level};
 use crate::takeover::TakeoverRecord;
 use crate::upload::{MayHaveLanded, UploadState};
@@ -1058,4 +1058,32 @@ fn every_short_history_after_a_lost_replace_keeps_the_laws() {
         "{:?}",
         explored.replaced
     );
+}
+
+/// A listing's newest file is a torn tail only when it is above what the listing confirmed: the
+/// confirmed id itself is read whole.
+#[test]
+fn a_listed_newest_at_the_confirmed_id_is_no_torn_tail() {
+    let at = UploadState::At(txid(2));
+    assert_eq!(ReplicaReach::torn_tail(at, txid(2)), None);
+    assert_eq!(ReplicaReach::torn_tail(at, txid(3)), txid(3));
+    assert_eq!(ReplicaReach::torn_tail(at, txid(1)), None);
+}
+
+/// A drop that vouched for no more than what is confirmed leaves the uploader as it was: no
+/// listing is owed on its account, whether the confirmed id is one or the empty replica.
+#[test]
+fn a_drop_that_vouched_for_nothing_past_the_confirmed_id_owes_no_listing() {
+    let from = txid(1).unwrap();
+    for (confirmed, through) in [(txid(2), txid(2)), (None, None), (txid(2), txid(1))] {
+        let mut reach = ReplicaReach::at(UploadState::At(confirmed));
+        reach.dropped(Vouch { from, through });
+        assert_eq!(reach.state(), UploadState::At(confirmed));
+    }
+    let mut reach = ReplicaReach::at(UploadState::At(txid(2)));
+    reach.dropped(Vouch {
+        from,
+        through: txid(3),
+    });
+    assert_eq!(reach.state(), UploadState::ListFirst { confirmed: txid(2) });
 }
