@@ -650,11 +650,6 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
             "could not compare the replicator counter with the replica's",
             vec![("tip", tip.get().into())],
         ),
-        EngineEvent::StagingShort { needed, free } => (
-            LogLevel::Warn,
-            "staging disk has less free space than the database copy may need, copying anyway",
-            vec![("needed", (*needed).into()), ("free", (*free).into())],
-        ),
         EngineEvent::Replaced { key, put, listed } => (
             LogLevel::Warn,
             "another replicator overwrote a file this one uploaded; stop the other",

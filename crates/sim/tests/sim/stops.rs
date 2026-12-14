@@ -106,7 +106,6 @@ fn until_idle(mut ops: Vec<Op>, opts: &Opts) -> Vec<Op> {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => sending,
         };
@@ -190,7 +189,6 @@ fn middles(ops: &[Op], opts: &Opts) -> Vec<(Work, usize)> {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => continue,
         };

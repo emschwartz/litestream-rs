@@ -11,9 +11,10 @@ const FILES: usize = 1050;
 
 /// The engine stages and uploads one file a commit until level 0 holds two pages, then loses
 /// its meta directory and boots into a brand-new one: whole listings of the replica, each
-/// paying a second call for level 0. The listing bound
-/// grown by pages lets those ticks by; an engine that lists the replica again whenever a level
-/// spills past one page breaks it (the plant `relists-the-replica-past-one-page`).
+/// paying a second call for level 0. The listing bound grown by pages lets those ticks by. The
+/// test pins the count itself, since that bound leaves room for a second whole pass of the
+/// levels: an engine that lists the replica again whenever a level spills past one page (the
+/// plant `relists-the-replica-past-one-page`) stays under the bound and breaks this count.
 #[test]
 fn a_boot_over_two_pages_of_level_zero_lists_each_page_once_a_pass() {
     let mut ops = Vec::new();
@@ -71,10 +72,12 @@ fn a_boot_over_two_pages_of_level_zero_lists_each_page_once_a_pass() {
             }
         })
         .max();
-    // One whole listing over ten levels with level 0 in two pages is eleven calls.
+    // One whole listing over ten levels with level 0 in two pages is eleven calls: fewer is a
+    // tick that never reached level 0's second page, more is a level listed twice in one pass.
     let levels = u64::try_from(lsr_core::Level::ALL.len()).unwrap();
-    assert!(
-        most > Some(levels),
-        "no tick listed level 0 past its first page: {most:?}"
+    assert_eq!(
+        most,
+        Some(levels + 1),
+        "the busiest tick should list each level once and level 0's second page once"
     );
 }

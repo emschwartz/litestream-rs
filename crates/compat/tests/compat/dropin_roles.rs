@@ -1,5 +1,6 @@
-//! Temporary S3 credentials against Go: web identity, container credentials, the EC2
-//! instance metadata service and `credential_process`, each resolved by Go's SDK (through
+//! Temporary S3 credentials against Go: web identity, assumed roles, IAM Identity Center,
+//! container credentials, the EC2 instance metadata service and `credential_process`, each
+//! resolved by Go's SDK (through
 //! the dumper, as the replica client's `Init` loads it) and by litestream-rs's chain, both
 //! pointed at one [`FakeAws`] through the SDK's endpoint variables. Both must sign with the
 //! same key id, secret and session token, or both refuse.
@@ -20,9 +21,11 @@
 //! draws, and each must be decided by the source it aims at. Both run through
 //! [`Differential`], with fixed seeds.
 //!
-//! The profiles litestream-rs does not build yet (an assumed role through `source_profile`
-//! or `credential_source`, IAM Identity Center, a login session) are asserted refused with
-//! the not-built error, not compared: issue #176 tracks them.
+//! An IAM Identity Center profile has no cached token in these cases, so both sides refuse it.
+//!
+//! aws-config's metadata client never falls back to asking without a session token (IMDSv1),
+//! and fails on a role list of two; there litestream-rs refuses where Go signs, and is
+//! asserted to (`refusal_allowed`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -409,15 +412,15 @@ fn answers_for(go: &Path, case: &Case) -> (Dump, Dump, String) {
     (go_out, rust_out, report)
 }
 
-fn credential_error(dump: &Dump) -> Option<String> {
-    match dump {
-        Dump::Refused(error) => Some(error.clone()),
-        Dump::Runs(dbs) => dbs
-            .first()
-            .and_then(|db| db.replica.credentials.as_ref())
-            .filter(|credentials| !credentials.error.is_empty())
-            .map(|credentials| credentials.error.clone()),
-    }
+/// Why litestream-rs may refuse a case Go signs in: the chain reaches the instance metadata
+/// service and its session token is refused or comes without a lifetime, where Go asks again
+/// without a token (IMDSv1) and aws-config does not, or the service lists two roles, where Go
+/// takes the first and aws-config's provider fails (docs/decisions/D620.md).
+fn refusal_allowed(case: &Case, go: &Dump) -> bool {
+    let from_imds = outcome(go).is_some_and(|(id, _, _)| id.starts_with("imds"));
+    from_imds
+        && (!matches!(case.answers.imds_token, TokenAnswer::Token)
+            || matches!(case.answers.imds_roles, Roles::Two))
 }
 
 /// The keys one side signs with, or `None` for a refusal (the other differentials compare
@@ -443,17 +446,6 @@ fn outcome(dump: &Dump) -> Option<(String, String, String)> {
     }
 }
 
-/// Whether the chain reaches a profile litestream-rs does not build: nothing before the
-/// profile gives credentials and the profile is one of the kinds issue #176 tracks.
-fn reaches_unbuilt(case: &Case) -> bool {
-    !case.env_keys
-        && matches!(case.web_identity, WebIdentity::None)
-        && matches!(
-            case.profile,
-            Profile::RoleFromBase | Profile::CredentialSource | Profile::Sso
-        )
-}
-
 /// Compares one case and names its ending: the source whose key id both sides signed with,
 /// or `refused`.
 fn compare(go: &Path, case: &Case) -> Result<String, TestCaseError> {
@@ -462,12 +454,7 @@ fn compare(go: &Path, case: &Case) -> Result<String, TestCaseError> {
         || "refused".to_owned(),
         |(id, _, _)| id.split('-').next().unwrap_or_default().to_owned(),
     );
-    if reaches_unbuilt(case) {
-        let error = credential_error(&rust_out).unwrap_or_default();
-        prop_assert!(
-            error.contains("not built in litestream-rs yet"),
-            "an unbuilt source must be refused as such\n{report}\nRust: {rust_out:?}"
-        );
+    if outcome(&rust_out).is_none() && refusal_allowed(case, &go_out) {
         return Ok(won);
     }
     prop_assert!(

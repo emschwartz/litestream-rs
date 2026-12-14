@@ -186,7 +186,7 @@ pub struct Env<'a, W, P, C, L, R> {
     /// file: every transaction the file carries committed before it.
     pub clock: &'a dyn Clock,
     /// Told of long work inside the tick before it starts, so the driver can say what holds the
-    /// start while the tick runs ([`Event::StagingShort`]); the tick goes on whatever it
+    /// start while the tick runs ([`Event::Replaced`]); the tick goes on whatever it
     /// does. A notice changes nothing the engine decides or reads.
     pub notice: &'a mut dyn FnMut(&Event),
 }
@@ -355,16 +355,6 @@ pub enum Event {
     /// driver writes it, hands it back with [`Actor::remember_takeover`], and
     /// ticks again. Nothing else ran.
     TakeoverWanted(TakeoverRecord),
-    /// A whole-database copy is about to be staged and the staging disk has less free space than
-    /// the copy can take. Never a tick's event: handed to [`Env::notice`] as the copy starts,
-    /// which then runs as Go's would, until the disk fills if it does. While the copy may still
-    /// be in staging the sync task reports `local_disk_full` ([`Actor::degraded`]).
-    StagingShort {
-        /// The most the copy can take: the database's size.
-        needed: u64,
-        /// What the staging disk has free.
-        free: u64,
-    },
     /// A maintenance listing shows a level 0 to 8 file this process put under the same key at
     /// another length: another writer put over it ([`Fault::OwnFileReplaced`], a stop for
     /// another writer). Never a tick's event: handed to
@@ -720,16 +710,7 @@ impl Actor {
                 retries: 1,
             });
         }
-        match self.kept.staging_short {
-            Some(since) if task == Task::Sync && own.is_none() && !self.caught_up() => {
-                Some(Degraded {
-                    cause: DegradedCause::Stalled(Stall::LocalDiskFull),
-                    since,
-                    retries: 1,
-                })
-            }
-            Some(_) | None => own,
-        }
+        own
     }
 
     /// The newest transaction staged locally.

@@ -47,7 +47,6 @@ fn quiet_of(pages: u32, fill: impl Fn(u32, u8) -> Vec<u8>) -> Rig {
         staging: Counting::default(),
         remote: Counting::default(),
         takeover: None,
-        short: Vec::new(),
         replaced: Vec::new(),
         uncompared: Vec::new(),
     };

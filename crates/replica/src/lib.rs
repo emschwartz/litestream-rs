@@ -52,8 +52,9 @@
 //! # TLS
 //!
 //! An `S3Store`'s TLS provider is the one the application installed as rustls's process default,
-//! else the one provider rustls's features enable in the application's build; `lsr-store-s3`
-//! enables none. When rustls cannot pick, building the store is `ConfigError::NoTlsProvider`.
+//! else aws-lc-rs, which `lsr-store-s3` enables and its credential sources use. An application
+//! whose build also enables rustls's ring must install one, or building the store is
+//! `ConfigError::NoTlsProvider`.
 //!
 //! # Stopping
 //!

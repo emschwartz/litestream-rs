@@ -17,7 +17,8 @@
 //! With [`DumpEnv::credentials`], each S3 replica also carries the credentials it would sign
 //! with: Go's from `config.LoadDefaultConfig` with the options its S3 client's `Init` passes,
 //! Rust's from the plan's [`Credentials`] and `lsr_store_s3::CredentialChain` over the same
-//! environment. Only fake keys ever reach these tests. Both chains end at the EC2 metadata
+//! environment, in a child process of the test binary since aws-config reads only the process's
+//! own ([`credentials_child`]). Only fake keys ever reach these tests. Both chains end at the EC2 metadata
 //! service, which a test host may or may not answer, so [`DumpEnv::credentials`] also sets
 //! `AWS_EC2_METADATA_DISABLED` for both sides unless the variables point the service at a
 //! fake (`AWS_EC2_METADATA_SERVICE_ENDPOINT`, see [`FakeAws`](crate::FakeAws)).
@@ -25,14 +26,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
 
 use lsr_config::{
     Credentials, DbConfig, DbSource, Env, Expand, GoConfig, GoDuration, ReplicaConfig, ReplicaKind,
     ReplicaPlan,
 };
-use lsr_store_s3::{CredentialChain, ReqwestTransport, S3Credentials, SystemClock, Transport};
+use lsr_store_s3::{CredentialChain, S3Credentials, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CompatError;
@@ -57,7 +56,7 @@ pub struct DumpReplica {
 }
 
 /// The credentials a replica would sign with, or a refusal.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DumpCredentials {
     /// Why there are none; empty when resolved. Compared as present or absent only.
     #[serde(default)]
@@ -502,27 +501,86 @@ pub fn rust_dump(config: &Path, env: &DumpEnv) -> Dump {
     )
 }
 
-/// What the store would sign with: the config's keys, else the chain over `env`, with the
-/// daemon's HTTP client for the sources that fetch.
+/// The test that resolves credentials in a child process ([`credentials_child`]): a test binary
+/// that calls [`rust_dump`] with [`DumpEnv::credentials`] has one by this name at its root.
+pub const CREDENTIALS_CHILD: &str = "credentials_child";
+/// The variables the parent hands the child: the region, and the config file's keys.
+const CHILD_REGION: &str = "LSR_CHILD_REGION";
+const CHILD_KEY_ID: &str = "LSR_CHILD_KEY_ID";
+const CHILD_SECRET: &str = "LSR_CHILD_SECRET";
+/// What marks the child's answer among the test harness's own output, which may share its line.
+const CHILD_ANSWER: &str = "lsr-credentials: ";
+
+/// What the store would sign with: the config's keys, else the chain over `env`. aws-config
+/// reads only the process's own environment and files, so the chain runs in a child process
+/// that has exactly `env`, as the Go dumper does ([`credentials_child`]).
 fn resolve(credentials: &Credentials, region: &str, env: &DumpEnv) -> DumpCredentials {
-    let env = env.clone();
-    let chain = CredentialChain::with_env(move |name| env.var_or_home(name));
-    // No TLS provider: the sources that fetch over HTTP are not built, as in the daemon.
-    let chain = match ReqwestTransport::for_credentials(Duration::from_secs(5)) {
-        Ok(transport) => {
-            let transport: Arc<dyn Transport> = Arc::new(transport);
-            chain.with_transport(transport, Arc::new(SystemClock))
-        }
-        Err(_no_provider) => chain,
+    let refused = |error: String| DumpCredentials {
+        error,
+        access_key_id: String::new(),
+        secret_access_key: String::new(),
+        session_token: String::new(),
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => return refused(format!("no test binary to run: {error}")),
+    };
+    let mut command = Command::new(exe);
+    command
+        .args([
+            "--exact",
+            CREDENTIALS_CHILD,
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env_clear()
+        .envs(&env.vars)
+        .env("HOME", &env.home)
+        .env(CHILD_REGION, region)
+        .current_dir(&env.cwd);
+    if env.imds_off() {
+        command.env(NO_IMDS.0, NO_IMDS.1);
     }
-    .with_region(region);
     // The daemon's own construction (`sidecar/src/daemon.rs`): config keys are explicit
     // values on the same chain, so the shared files are still read first.
-    let chain = match credentials {
-        Credentials::FromConfig(keys) => chain.with_explicit(keys.clone()),
-        Credentials::FromEnvironment => chain,
+    if let Credentials::FromConfig(keys) = credentials {
+        let (id, secret, _token) = keys.exposed();
+        command.env(CHILD_KEY_ID, id).env(CHILD_SECRET, secret);
+    }
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(error) => return refused(format!("the credentials child did not run: {error}")),
     };
-    match chain.resolve() {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let answer = stdout
+        .lines()
+        .find_map(|line| line.split_once(CHILD_ANSWER).map(|(_, answer)| answer))
+        .map(serde_json::from_str::<DumpCredentials>);
+    match answer {
+        Some(Ok(credentials)) => credentials,
+        Some(Err(_)) | None => refused(format!(
+            "the credentials child gave no answer: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        )),
+    }
+}
+
+/// The child half of [`rust_dump`]'s credentials: resolves the chain over this process's own
+/// environment and prints what it gives as one line. A test binary's [`CREDENTIALS_CHILD`]
+/// test calls it; run without the parent's variables, it does nothing.
+pub fn credentials_child() {
+    let Ok(region) = std::env::var(CHILD_REGION) else {
+        return;
+    };
+    let chain = CredentialChain::from_process().with_region(&region);
+    let chain = match (std::env::var(CHILD_KEY_ID), std::env::var(CHILD_SECRET)) {
+        (Ok(id), Ok(secret)) => {
+            chain.with_explicit(S3Credentials::new(id, SecretString::new(secret)))
+        }
+        (Ok(_) | Err(_), _) => chain,
+    };
+    let answer = match chain.resolve() {
         Ok(resolved) => DumpCredentials::of(resolved.credentials()),
         Err(error) => DumpCredentials {
             error: error.to_string(),
@@ -530,5 +588,8 @@ fn resolve(credentials: &Credentials, region: &str, env: &DumpEnv) -> DumpCreden
             secret_access_key: String::new(),
             session_token: String::new(),
         },
+    };
+    if let Ok(line) = serde_json::to_string(&answer) {
+        println!("{CHILD_ANSWER}{line}");
     }
 }

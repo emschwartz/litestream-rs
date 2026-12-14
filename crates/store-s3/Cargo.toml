@@ -16,6 +16,13 @@ native-tls = ["dep:native-tls", "reqwest/native-tls"]
 [dependencies]
 lsr-core.workspace = true
 lsr-ltx.workspace = true
+aws-config.workspace = true
+aws-credential-types.workspace = true
+aws-runtime.workspace = true
+aws-sdk-sso.workspace = true
+aws-sdk-sts.workspace = true
+aws-smithy-runtime-api.workspace = true
+aws-types.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
@@ -31,9 +38,10 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
-# No crypto provider is enabled here: the client takes the one rustls resolves in the
-# application's build, else fails with `ConfigError::NoTlsProvider` (docs/decisions/D249.md).
-rustls = { workspace = true, features = ["std", "tls12"] }
+# aws-lc-rs, the one crypto provider in the build: aws-config's client runs on it, and the store's
+# own client takes the provider rustls resolves, which is this one unless the application installs
+# another (docs/decisions/D621.md).
+rustls = { workspace = true, features = ["aws-lc-rs", "std", "tls12"] }
 tokio = { workspace = true, features = ["time", "sync"] }
 native-tls = { workspace = true, optional = true }
 url.workspace = true
@@ -55,6 +63,7 @@ lsr-core = { workspace = true, features = ["testing"] }
 lsr-store-s3 = { workspace = true, features = ["testing"] }
 proptest = { workspace = true, features = ["default"] }
 tempfile.workspace = true
+aws-smithy-types.workspace = true
 lsr-wal.workspace = true
 lsr-store-fs.workspace = true
 

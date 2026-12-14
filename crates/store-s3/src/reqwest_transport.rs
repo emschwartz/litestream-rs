@@ -25,13 +25,13 @@
 //! signature there, so the store sees a 403 instead of the redirect. Build the client with
 //! `redirect(Policy::none())` to see the redirect itself.
 //!
-//! TLS on the own client is rustls on the provider the application or the crate features
-//! choose, set up by the store and handed to reqwest whole, trusting what Go's `crypto/x509`
-//! trusts (the `trust` module): the system's certificate authorities (the operating system's
-//! verifier on macOS and Windows), or Mozilla's when a Linux or BSD system has none, and the
-//! replica's own CA file ([`CaFile`], Go's `ca-file`) besides. This crate enables reqwest's
-//! `rustls-no-provider` only, so it brings no crypto provider of its own (reqwest's default is
-//! aws-lc-rs, a C build; docs/decisions/D249.md). An application client keeps its own TLS and
+//! TLS on the own client is rustls on the provider rustls resolves: the one the application
+//! installed as the process default, else aws-lc-rs, which this crate enables and aws-config's
+//! client uses (docs/decisions/D621.md). The store sets it up and hands it to reqwest whole,
+//! trusting what Go's `crypto/x509` trusts (the `trust` module): the system's certificate
+//! authorities (the operating system's verifier on macOS and Windows), or Mozilla's when a Linux
+//! or BSD system has none, and the replica's own CA file ([`CaFile`], Go's `ca-file`) besides.
+//! An application client keeps its own TLS and
 //! its own roots; it needs a provider from the application's reqwest features or one the
 //! application installed as the process default, or reqwest panics building it. An
 //! application client on native-tls needs this crate's `native-tls` feature for its TLS
@@ -84,7 +84,7 @@ impl ReqwestTransport {
     /// [`ConfigError::NoTlsProvider`] when rustls has no provider to use, or
     /// [`ConfigError::HttpClient`] when the client cannot be built.
     pub fn new(deadline: Duration) -> Result<Self, ConfigError> {
-        Self::trusting(deadline, None, true)
+        Self::trusting(deadline, None)
     }
 
     /// The store's own client for `config`: [`Self::new`] with the configuration's deadline,
@@ -93,40 +93,23 @@ impl ReqwestTransport {
     /// # Errors
     /// As [`Self::new`].
     pub fn for_config(config: &S3Config) -> Result<Self, ConfigError> {
-        Self::trusting(config.deadline(), config.ca_file(), true)
+        Self::trusting(config.deadline(), config.ca_file())
     }
 
-    /// The credential chain's client ([`CredentialChain::with_transport`](crate::CredentialChain::with_transport)):
-    /// [`Self::new`] keeping no connection between requests. The chain resolves without a
-    /// runtime, each fetch on one of its own, and a connection kept from one would belong to a
-    /// runtime that is gone by the next.
-    ///
-    /// # Errors
-    /// As [`Self::new`].
-    pub fn for_credentials(deadline: Duration) -> Result<Self, ConfigError> {
-        Self::trusting(deadline, None, false)
-    }
-
-    fn trusting(
-        deadline: Duration,
-        ca_file: Option<&CaFile>,
-        pooled: bool,
-    ) -> Result<Self, ConfigError> {
+    fn trusting(deadline: Duration, ca_file: Option<&CaFile>) -> Result<Self, ConfigError> {
         let provider = trust::crypto_provider().map_err(|_none| ConfigError::NoTlsProvider)?;
         let tls = trust::rustls_config(trust::roots(ca_file), provider)
             .map_err(|_tls| ConfigError::HttpClient)?;
         let bounds = Bounds::new(deadline);
-        let mut builder = reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             // A connect that makes no progress ends at the stall bound. The rest of a request
             // is bounded by the store's own timers (`exchange`), never by reqwest's, whose read
             // timeout starts with the request and would cut a long upload.
             .connect_timeout(bounds.stall())
-            .tls_backend_preconfigured(tls);
-        if !pooled {
-            builder = builder.pool_max_idle_per_host(0);
-        }
-        let client = builder.build().map_err(|_build| ConfigError::HttpClient)?;
+            .tls_backend_preconfigured(tls)
+            .build()
+            .map_err(|_build| ConfigError::HttpClient)?;
         Ok(Self { client, bounds })
     }
 
