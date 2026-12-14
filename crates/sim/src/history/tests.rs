@@ -115,6 +115,7 @@ fn older_two(three: &[(u32, u8)]) -> (History, crate::remote::Bucket, OlderHeld)
     let newer = ltx_pages(2, 2, commits[1], Some(origin(2, 2)));
     let held = OlderHeld {
         key: fkey(0, 2, 2),
+        held: crate::store::content_digest(&ltx_pages(2, 2, commits[0], Some(origin(1, 1)))),
         newer: Some(std::sync::Arc::new(newer)),
         until: None,
     };

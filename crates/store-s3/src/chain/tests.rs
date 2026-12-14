@@ -19,7 +19,7 @@ fn answered(status: u16) -> CredentialsError {
 }
 
 fn transient(error: &CredentialsError) -> bool {
-    match CredentialError::from_sdk(error) {
+    match CredentialError::from_sdk("test", error) {
         CredentialError::Source { transient, .. } => transient,
         other @ (CredentialError::Missing { .. }
         | CredentialError::Invalid(_)
@@ -112,4 +112,48 @@ fn a_shared_file_that_cannot_be_opened_is_skipped() {
         return; // root: permission bits do not stop it
     }
     assert_eq!(read_path(&locked).unwrap(), None);
+}
+
+/// What a provider's error becomes, by running the real provider on profile text.
+fn profile_failure(text: &str) -> CredentialsError {
+    let files = EnvConfigFiles::builder()
+        .include_default_config_file(false)
+        .include_default_credentials_file(false)
+        .with_contents(EnvConfigFileKind::Config, text.to_owned())
+        .build();
+    let provider = ProfileFileCredentialsProvider::builder()
+        .configure(&ProviderConfig::default())
+        .profile_files(files)
+        .profile_name("p")
+        .build();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(provider.provide_credentials())
+        .expect_err("the profile's process gives no credentials")
+}
+
+const CANARY: &str = "CANARY-secret-9f3a1c";
+
+/// A `credential_process` that writes a secret to its stderr or prints a malformed answer
+/// holding one must not put it in the error an operator's log or the health handle shows: the
+/// error says which source failed and how, never what the source said.
+#[cfg(unix)]
+#[test]
+fn a_credential_process_output_never_reaches_the_error_text() {
+    let scripts = [
+        format!("echo {CANARY} >&2; exit 3"),
+        format!("echo '{{\"Version\": 1, \"AccessKeyId\": \"{CANARY}\"'"),
+        format!("echo '{{\"Version\": 1, \"SecretAccessKey\": \"{CANARY}\"}}'"),
+        format!("echo {CANARY}; echo {CANARY} >&2"),
+    ];
+    for script in scripts {
+        let profile = format!("[profile p]\ncredential_process = sh -c '{script}'\n");
+        let failure = profile_failure(&profile);
+        let error = CredentialError::from_sdk("profile", &failure);
+        let shown = format!("{error} | {error:?}");
+        assert!(!shown.contains(CANARY), "{script}: {shown}");
+        assert!(!shown.contains("CANARY"), "{script}: {shown}");
+    }
 }

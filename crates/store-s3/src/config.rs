@@ -83,15 +83,6 @@ pub enum UrlStyle {
     VirtualHost,
 }
 
-impl UrlStyle {
-    pub(crate) fn to_signer(self) -> rusty_s3::UrlStyle {
-        match self {
-            Self::Path => rusty_s3::UrlStyle::Path,
-            Self::VirtualHost => rusty_s3::UrlStyle::VirtualHost,
-        }
-    }
-}
-
 /// The service a host belongs to, from the host alone (Go: `replica_url.go`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Provider {

@@ -52,11 +52,14 @@ use std::sync::{Mutex, PoisonError};
 
 use lsr_core::{Level, PageLimit, RootLayout, RootRefusal, StoreError, StoreOp, parse_file_name};
 
-use super::{Inner, request_error};
-use crate::classify::{classify, refuses_dot_names};
+use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
+
+use super::Inner;
+use crate::classify::refuses_dot_names;
 use crate::config::Prefix;
-use crate::response::{first_key, parse_list_lead};
-use crate::transport::{HttpResponse, Transport};
+use crate::list::{listed_key, page_of};
+use crate::sdk::{Failure, judge};
+use crate::transport::Transport;
 
 const DROPS_SLASH: StoreError = StoreError::RootRefused {
     why: RootRefusal::DropsSlash,
@@ -125,7 +128,6 @@ impl<T: Transport> Inner<T> {
         let mut root = self.root.lock().unwrap_or_else(PoisonError::into_inner);
         match found {
             Ok(found) => {
-                self.signer.settle(found.clone());
                 *root = Root::Settled(found);
                 Ok(())
             }
@@ -178,14 +180,24 @@ impl<T: Transport> Inner<T> {
     /// segment holds none under `./`; the same answer for another layout is an error.
     async fn look_under(&self, op: StoreOp, root: RootLayout) -> Result<Held, StoreError> {
         let dir = root.dir();
-        let response = self
+        let out = match self
             .look(op, &format!("{dir}000"), None, PageLimit::ONE)
-            .await?;
-        if root == RootLayout::Dot && refuses_dot_names(&response) {
-            return Ok(Held::NoDotNames);
-        }
-        classify(op, None, None, &response)?;
-        match first_key(&response).map_err(|err| err.into_store(op, None))? {
+            .await
+        {
+            Ok(out) => out,
+            Err(Failure::Answer(answer))
+                if root == RootLayout::Dot && refuses_dot_names(&answer) =>
+            {
+                return Ok(Held::NoDotNames);
+            }
+            Err(failed) => return Err(judge(op, None, None, failed)),
+        };
+        let first = out
+            .contents()
+            .first()
+            .map(|entry| listed_key(op, entry.key().unwrap_or_default()))
+            .transpose()?;
+        match first {
             None => Ok(Held::Nothing),
             Some(key) if is_ltx_key(&key, dir) => Ok(Held::Replica),
             Some(_stray) => self.scan_levels(op, root).await,
@@ -220,12 +232,11 @@ impl<T: Transport> Inner<T> {
         let lead = format!("{}{:04x}/", root.dir(), level.get());
         let mut token: Option<String> = None;
         for _ in 0..LOOK_PAGES {
-            let response = self
+            let out = self
                 .look(op, &lead, token.as_deref(), PageLimit::MAX)
-                .await?;
-            classify(op, None, None, &response)?;
-            let page =
-                parse_list_lead(&response, &lead, level).map_err(|err| err.into_store(op, None))?;
+                .await
+                .map_err(|failed| judge(op, None, None, failed))?;
+            let page = page_of(op, &out, &lead, level)?;
             if !page.files.is_empty() {
                 return Ok(Folder::Holds);
             }
@@ -237,21 +248,16 @@ impl<T: Transport> Inner<T> {
         Ok(Folder::Undecided)
     }
 
-    /// One LIST, its answer not yet judged, built without `settle`, which is waiting on it.
+    /// One LIST, its answer not yet judged, sent without `settle`, which is waiting on it.
     async fn look(
         &self,
         op: StoreOp,
         lead: &str,
         token: Option<&str>,
         limit: PageLimit,
-    ) -> Result<HttpResponse, StoreError> {
-        let now = self.now();
-        let request = self
-            .signer
-            .builder(op, now)?
-            .list_lead(now, lead, (None, token), limit)
-            .map_err(|err| request_error(op, err))?;
-        self.send(op, request).await
+    ) -> Result<ListObjectsV2Output, Failure> {
+        self.signer.ready(op, self.now()).map_err(Failure::Store)?;
+        self.list_objects(op, lead, (None, token), limit).await
     }
 }
 

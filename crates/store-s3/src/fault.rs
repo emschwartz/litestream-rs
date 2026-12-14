@@ -15,13 +15,13 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::fake::quoted_md5;
 use crate::request::{HttpRequest, Method};
-use crate::response::quoted_md5;
 use lsr_core::BoxFuture;
 
 use crate::transport::{HttpResponse, Task, Transport, TransportError};
 
-/// The ten request shapes [`RequestBuilder`](crate::RequestBuilder) builds.
+/// The ten request shapes the store sends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shape {
     /// ListObjectsV2.

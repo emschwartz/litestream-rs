@@ -2707,12 +2707,10 @@ impl Runner {
             .any(|info| damaged.contains(&info.key))
     }
 
-    /// Whether `cause` is maintenance's `RemoteCorrupt` over a level-1 or higher file the other
-    /// writer compacted: the tick's merge named the input it could not take
-    /// (`Event::CorruptInput`) and [`Self::foreign_compaction_refused`] proves the refusal
-    /// true from the store's bytes. A level-0 file of the other writer's is no excuse: the
-    /// engine stops at another writer's files, so no merge runs over one. Another task's
-    /// `RemoteCorrupt` excuses nothing. Each excuse is counted.
+    /// Whether `cause` is maintenance's `RemoteCorrupt` over a file the other writer put: the
+    /// tick's merge named the input it could not take (`Event::CorruptInput`) and
+    /// [`Self::foreign_compaction_refused`] proves the refusal true from the store's bytes.
+    /// Another task's `RemoteCorrupt` excuses nothing. Each excuse is counted.
     fn foreign_input_refused(&self, cause: DegradedCause) -> bool {
         let maintenance = self
             .actor
@@ -2732,8 +2730,14 @@ impl Runner {
         excused
     }
 
-    /// Whether the merge that named `key` refused a level-1 or higher file the other writer
-    /// compacted, for a page its own chain dropped (`docs/decisions/D530.md`). The other writer
+    /// Whether the merge that named `key` refused a file the other writer put, for a page its own
+    /// chain dropped. At level 0 the file must sit at ids a takeover record of this process
+    /// covers, no further than the run's own record allows ([`Self::record_allows`]): the
+    /// engine took the file as its own by that record and built on it, the limit of one
+    /// replicator per path (`docs/decisions/D588.md`, D633). Never by what the engine staged or
+    /// confirmed, its word about the very ids in question. Above level 0 it is a compaction of
+    /// the other writer's (`docs/decisions/D530.md`).
+    /// The other writer
     /// compacts level-0 files into level 1 with its own copies where it has them, so its level-1
     /// file can hold a commit the engine's files at the same ids never shrank to; a merge of it
     /// with a later input that regrew past a page and never rewrote it refuses
@@ -2746,7 +2750,9 @@ impl Runner {
     /// defect, not the other writer's, and one below that dropped it turns the refusal the
     /// engine's file would have drawn into one naming the other writer's.
     fn foreign_compaction_refused(&self, key: FileKey) -> bool {
-        if key.level() == lsr_core::Level::ZERO {
+        if key.level() == lsr_core::Level::ZERO
+            && self.taken_through.min(self.record_allows()) < Some(key.range().max())
+        {
             return false;
         }
         let read = |key: &FileKey| crate::world::read_all(&self.w.remote_raw, key).ok();
@@ -3046,9 +3052,7 @@ impl Runner {
         // of, or what it was handed (`Self::handed_through`). The confirmed tip is the same
         // belief: a drop that vouched further would otherwise have the engine confirm, and the
         // judge excuse, the file it should stop for (docs/decisions/D550.md).
-        let begun = self.w.remote_recorder.newest_level_zero_begun(0);
-        let allowed = two_past(begun.max(self.handed_through));
-        let claimed = self.actor.replicated().max(self.taken_through).min(allowed);
+        let claimed = (self.actor.replicated().max(self.taken_through)).min(self.record_allows());
         let ours = self.actor.staged().max(sent).max(claimed);
         Ok(held.files().iter().find_map(|info| {
             if !self.w.go.stands(&info.key, info.size) || !shown.contains(&(info.key, info.size)) {
@@ -3061,6 +3065,14 @@ impl Runner {
                 .owes(&info.key, info.size, &self.w.remote_recorder);
             (past || over).then_some(info.key)
         }))
+    }
+
+    /// The furthest a takeover record or the confirmed tip, the engine's own word, may make an
+    /// id the engine's: a bridge's two ids past what any of its processes began a put of, or
+    /// what it was handed (`docs/decisions/D550.md`).
+    fn record_allows(&self) -> Option<lsr_ltx::Txid> {
+        let begun = self.w.remote_recorder.newest_level_zero_begun(0);
+        two_past(begun.max(self.handed_through))
     }
 
     /// The operator resolves a stop for another writer: with that writer stopped, it runs
@@ -3589,6 +3601,16 @@ impl Runner {
         .ok()
         .flatten()
         .map(|info| info.key);
+        // The file an edit damages in place, for the excuse of docs/decisions/D631.md.
+        let damaged = match op {
+            MetaOp::FlipNewestByte | MetaOp::TruncateNewest => newest,
+            MetaOp::StripNewestOrigin => self.w.newest_staged().ok().flatten().map(|info| info.key),
+            MetaOp::Save
+            | MetaOp::Restore
+            | MetaOp::DeleteNewest
+            | MetaOp::DeleteAll
+            | MetaOp::FlipOldestByte => None,
+        };
         let gone = match op {
             MetaOp::DeleteNewest => newest.into_iter().collect(),
             MetaOp::DeleteAll => self.w.staged_level_zero(),
@@ -3669,7 +3691,9 @@ impl Runner {
             }
         }
         if matches!(done, Ok(true)) {
-            self.note_staged_gone(&gone);
+            self.note_staged_gone(&gone, create_only::Taken::Deleted);
+            let damaged: Vec<_> = damaged.into_iter().collect();
+            self.note_staged_gone(&damaged, create_only::Taken::Damaged);
         }
         if matches!(done, Ok(true))
             && let Some(key) = newest

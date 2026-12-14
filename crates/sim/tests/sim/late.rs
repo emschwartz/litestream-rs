@@ -1081,3 +1081,94 @@ fn a_lost_staged_file_whose_put_lands_late_under_the_tip_is_a_cause_for_a_refusa
     assert_eq!(report.reach.get("http_fault.landed_late"), 1);
     assert_eq!(report.reach.get("refusal.trust_local"), 1);
 }
+
+/// Nightly simulator seed 0x0000126d6e6ef261 (large, swarm, hold 23, S3, HTTP fault 34), shrunk: a
+/// put in doubt, an outside deletion of the staged file, and the old put landing late over the
+/// id the next start staged again (the history docs/decisions/D435.md accepts), with `Latest`
+/// restores polled between ticks. `ticks` ticks run before the last landing, and the restores are
+/// polled up to `polls` times before each tick.
+fn late_over_restaged(ticks: usize, polls: u8) -> (Vec<Op>, Opts) {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    let mut ops = vec![
+        Op::Vacuum { page_size: None },
+        Op::Shutdown,
+        Op::Spill,
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::WalDamage {
+            op: WalOp::RegrowWithoutCommitMarks(0),
+            ticks: 3,
+        },
+        Op::Meta(MetaOp::DeleteAll),
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Shutdown,
+        Op::LandLate(0),
+        Op::Commit {
+            pages: 10,
+            grow: true,
+        },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 4,
+        },
+        Op::WalDamage {
+            op: WalOp::RegrowWithoutCommitMarks(0),
+            ticks: 4,
+        },
+    ];
+    ops.extend(std::iter::repeat_n(Op::Tick, ticks));
+    ops.push(Op::LandLate(0));
+    let opts = Opts {
+        drawn: true,
+        block_crash_law: true,
+        overlap: true,
+        kill_after_fault: true,
+        remote_s3: true,
+        no_create_only: true,
+        after_restart: AfterRestart::Busy,
+        truncate_pages: NonZeroU32::new(7),
+        slice_bytes: NonZeroU64::new(256),
+        ladder: Ladder::new(vec![4364, 17456], 52368, 90226, Some(6603), 3754),
+        permanent: vec![lsr_sim::run::Condition::UploadsHang],
+        restore_polls: polls,
+        ..Opts::default()
+    };
+    (ops, opts)
+}
+
+/// The restore begins after the last landing, so it builds the same pages as the restore at its
+/// start, but it passes through the key that holds the older content to a state no commit made.
+/// A restore to the id it reached builds the same pages from the replica, and the same restore
+/// with the newer content put back builds a committed state (docs/decisions/D463.md, and D585.md
+/// for `AsOf`).
+#[test]
+fn a_latest_restore_past_a_key_holding_its_older_content_is_judged_with_the_newer() {
+    let (ops, opts) = late_over_restaged(0, 2);
+    let report = run_ops(Seed::new(0x0000_126d_6e6e_f261), &ops, &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
+    assert_eq!(
+        report.reach.get("restore.during.past_older"),
+        1,
+        "{:?}",
+        report.reach
+    );
+}
+
+/// The restore begins before the last landing and reads the key after it: its pages differ from
+/// the restore at its start. They equal a restore to the same id made from the replica after the
+/// landing, and with the newer content put back, that restore builds the start's pages.
+#[test]
+fn a_latest_restore_across_a_late_landing_over_a_restaged_id_is_judged_with_the_newer() {
+    let (mut ops, opts) = late_over_restaged(2, 3);
+    ops.extend([Op::Tick, Op::Tick, Op::Tick, Op::Tick]);
+    let report = run_ops(Seed::new(3), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
+    assert_eq!(
+        report.reach.get("restore.during.older_landed"),
+        1,
+        "{:?}",
+        report.reach
+    );
+}
