@@ -70,6 +70,8 @@ pub(super) fn stale_files(
 pub struct OlderHeld {
     /// The key.
     pub key: FileKey,
+    /// [`crate::store::content_digest`] of the older content, the bytes the key holds.
+    pub held: u64,
     /// The bytes of the newer content, when the recorder kept them.
     pub newer: Option<Arc<Vec<u8>>>,
     /// The end of the first snapshot (level 9) at or past the key's id, which a restore that
@@ -152,7 +154,12 @@ pub(crate) fn older_held(
             .filter(|end| *end >= id)
             .min();
         let until = [sent.snapshot, listed].into_iter().flatten().min();
-        out.push(OlderHeld { key, newer, until });
+        out.push(OlderHeld {
+            key,
+            held: digest,
+            newer,
+            until,
+        });
     }
     Ok(out)
 }
