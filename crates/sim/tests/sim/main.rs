@@ -62,6 +62,8 @@ mod metamorphic;
 #[cfg(test)]
 mod needless_snapshot;
 #[cfg(test)]
+mod outside_delete_torn;
+#[cfg(test)]
 mod paged_boot;
 #[cfg(test)]
 mod parts;
@@ -107,6 +109,7 @@ mod survival;
 #[cfg(test)]
 mod tally;
 #[cfg(test)]
+mod torn_staged;
 mod torn_tail;
 #[cfg(test)]
 mod unaided;

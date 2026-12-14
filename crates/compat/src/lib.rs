@@ -74,8 +74,9 @@ pub use chain::{
 pub use checks::{fresh, go_restore, pages_of, rust_restore};
 pub use differential::{Differential, DifferentialError};
 pub use dump::{
-    Dump, DumpConfig, DumpCredentials, DumpDb, DumpDbConfig, DumpEnv, DumpReplica,
-    DumpReplicaConfig, Parsed, go_dump, go_parse, rust_dump, rust_parse,
+    CREDENTIALS_CHILD, Dump, DumpConfig, DumpCredentials, DumpDb, DumpDbConfig, DumpEnv,
+    DumpReplica, DumpReplicaConfig, Parsed, credentials_child, go_dump, go_parse, rust_dump,
+    rust_parse,
 };
 pub use error::CompatError;
 pub use fake_aws::{Answer, Answers, FakeAws, Roles, TokenAnswer};
