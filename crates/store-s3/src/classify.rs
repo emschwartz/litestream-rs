@@ -14,7 +14,7 @@
 //! |---|---|
 //! | `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `ExpiredToken`, `InvalidToken`, `TokenRefreshRequired`, any 401 | `Denied` |
 //! | `AccessDenied`, `AllAccessDisabled`, a 403 with no code or another code; `KMS.DisabledException`, `KMS.InvalidKeyUsageException`, `KMS.KMSInvalidStateException`, `KMS.NotFoundException` (400) | `Denied` |
-//! | `RequestTimeTooSkewed`, `ExpiredRequest`, an `AccessDenied` whose message says the signing time is outside its window | `Denied` |
+//! | `RequestTimeTooSkewed`, `ExpiredRequest` | `Denied` |
 //! | `NoSuchBucket`, any status, keyed or not | `Denied` |
 //! | a TLS handshake or certificate failure | `Denied` |
 //! | `InvalidObjectState` (403, an archived object) | `Refused` |
@@ -199,20 +199,6 @@ fn retry_after(r: &HttpResponse) -> Option<Duration> {
     Some(Duration::from_secs(seconds))
 }
 
-/// Whether an `AccessDenied` body says the signature's time is outside its window: AWS and
-/// Tigris answer an expired or future-dated signed URL with `AccessDenied` and one of these
-/// messages, and nothing in the code says it is the clock.
-fn signing_time_outside_window(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body);
-    [
-        "<Message>Request has expired</Message>",
-        "<Message>Request is not yet valid</Message>",
-        "<Message>Request is not valid yet</Message>",
-    ]
-    .iter()
-    .any(|message| text.contains(message))
-}
-
 /// Whether the range starts at or past the end (416, as MinIO answers; docs/spikes.md). A read
 /// treats it as zero bytes.
 #[must_use]
@@ -243,12 +229,6 @@ pub fn classify(
         return Ok(());
     }
     let code = S3Code::from_body(r.body());
-    if code == Some(S3Code::AccessDenied) && signing_time_outside_window(r.body()) {
-        return Err(StoreError::Denied {
-            op,
-            denial: denial_of(r),
-        });
-    }
     if status == 429 || code == Some(S3Code::SlowDown) {
         return Err(StoreError::Throttled {
             op,
@@ -752,8 +732,9 @@ mod tests {
     }
 
     /// The answers a real provider gave to a read signed an hour in the past and an hour ahead
-    /// (docs/spikes.md, the provider checks): the code alone says AccessDenied on AWS and Tigris,
-    /// so the message is what names the clock.
+    /// (docs/spikes.md, the provider checks): AWS and Tigris say AccessDenied with a message that
+    /// names the clock. Every refusal is one `Denied` carrying those words, so the message needs
+    /// no branch of its own.
     #[test]
     fn a_signature_outside_its_time_window_is_the_clock() {
         let answer = |code: &str, message: &str| {
