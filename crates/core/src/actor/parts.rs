@@ -152,9 +152,12 @@ pub(super) struct Kept {
     pub(super) stop: Stop,
     /// Each task's wait and degraded state: reports, not engine state.
     pub(super) tasks: Tasks,
-    /// Engine time and the wall readings it follows (`clock`); `None` before
+    /// Engine time and the host readings it follows (`clock`); `None` before
     /// the first tick.
     pub(super) clock: Option<EngineClock>,
+    /// The stamp of the newest file this engine made: a later one is never earlier
+    /// (`Actor::stamp`).
+    pub(super) last_stamp: Option<Timestamp>,
     pub(super) task_restore_point: TaskRestorePoint,
     /// The restore point a scheduled verify asked retention to keep.
     pub(super) verify_restore_point: Option<Txid>,
@@ -225,6 +228,7 @@ impl Kept {
             stop: Stop::No,
             tasks: Tasks::default(),
             clock: None,
+            last_stamp: None,
             task_restore_point: TaskRestorePoint::Free,
             verify_restore_point: None,
             live: Live::Idle,
@@ -259,6 +263,7 @@ impl Kept {
             stop,
             tasks,
             clock,
+            last_stamp,
             task_restore_point,
             verify_restore_point,
             live,
@@ -286,6 +291,7 @@ impl Kept {
             stop: *stop,
             tasks: *tasks,
             clock: *clock,
+            last_stamp: *last_stamp,
             task_restore_point: *task_restore_point,
             verify_restore_point: *verify_restore_point,
             live: live.rebuilt(),

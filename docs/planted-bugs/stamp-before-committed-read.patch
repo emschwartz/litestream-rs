@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
-index e0078f0d7..cd43e4707 100644
+index 4b2409475..a4dea6808 100644
 --- a/crates/core/src/actor/sync.rs
 +++ b/crates/core/src/actor/sync.rs
 @@ -171,7 +171,7 @@ impl Actor {
              Err(verdict) => return Ok(verdict),
          };
          // After the committed read: see `Env::clock`.
--        let stamp = env.clock.now().max(self.stamp_floor(now));
-+        let stamp = self.stamp_floor(now);
+-        let stamp = self.stamp(env.clock.wall());
++        let stamp = self.stamp(now);
          let size = reader.header().page_size();
          if let Some(was) = self.engine.page_size.filter(|was| *was != size) {
              return Err(Fault::PageSizeChanged { was, now: size });

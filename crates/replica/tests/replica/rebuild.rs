@@ -369,8 +369,7 @@ fn an_operator_snapshot_request_survives_a_panic_before_the_boot() {
 
 /// A wall clock that steps back while the fresh engine waits to boot does not add the step to
 /// the wait: the engine boots within minutes of clock, never the hour of the step. (The
-/// engine's own retry wait runs at half speed until the clock catches up, so it takes up to
-/// twice its length.)
+/// engine's own retry wait is its own length of clock.)
 #[test]
 fn a_clock_step_back_does_not_lengthen_the_wait_before_a_rebuild() {
     let site = Site::new();

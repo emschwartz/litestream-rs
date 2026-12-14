@@ -1,12 +1,11 @@
---- a/crates/store-s3/src/reqwest_transport.rs
-+++ b/crates/store-s3/src/reqwest_transport.rs
-@@ -201,7 +201,8 @@
-             Some(len) if !head_only => usize::try_from(len.min(MAX_BODY)).unwrap_or(0),
-             _ => 0,
+--- a/crates/store-s3/src/store.rs
++++ b/crates/store-s3/src/store.rs
+@@ -818,7 +818,7 @@
+         } else {
+             usize::try_from(offset).unwrap_or(usize::MAX)
          };
--        let mut whole = Vec::with_capacity(sized);
-+        let _ = sized;
-+        let mut whole = Vec::new();
-         let read = async {
-             loop {
-                 let next = tokio::time::timeout(stall, response.chunk())
+-        let mut body = Vec::with_capacity(declared.saturating_sub(skip).min(want));
++        let mut body = Vec::with_capacity(declared.saturating_sub(declared).min(want));
+         let mut stream = out.body;
+         while body.len() < want {
+             let Some(piece) = stream.next().await else {

@@ -267,6 +267,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "a level-0 replace with other bytes of a key whose staged file an outside hand deleted while the replica held it, judged for the accepted limit of docs/decisions/D604.md whatever the verdict; `torn_tail::a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused` holds it, and a random run draws it rarely",
     ),
     (
+        "judge.torn_replace.outside_staged_damage",
+        "a local course's file put over a whole replica object that reads showed torn, after an outside edit damaged the staged copy and the engine deleted it, setting staging behind the replica: the accepted limit of docs/decisions/D604.md as docs/decisions/D631.md reads it; `stripped_origin_torn::a_landed_file_whose_staged_origin_is_stripped_and_put_again_under_lying_reads_is_excused` holds it, and a random run draws it rarely",
+    ),
+    (
         "judge.torn_replace.outside_staged_delete",
         "a local course's file put over a whole replica object that reads showed torn, after an outside deletion set staging behind the replica: the accepted limit of docs/decisions/D604.md; `torn_tail::a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused` holds it, and a random run draws it rarely",
     ),

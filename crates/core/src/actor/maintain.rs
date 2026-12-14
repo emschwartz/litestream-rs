@@ -454,7 +454,7 @@ impl Actor {
                 return tick;
             }
         };
-        let stamp = self.kept.clock.map_or(now, EngineClock::stamp_floor);
+        let stamp = self.stamp(env.clock.wall());
         match Snapshotting::begin(&proof, &mut *env.wal, env.remote, stamp).await {
             Ok(snapshot) => {
                 let sliced = Sliced::Snapshot(snapshot);

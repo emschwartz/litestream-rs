@@ -8,7 +8,8 @@ use lsr_core::{DegradedCause, Event, StoreError, StoreOp, Task};
 use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{
-    AfterRestart, ClockLaw, CrashKind, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target,
+    AfterRestart, AppAt, AppOp, ClockLaw, CrashKind, EnvFault, FaultShape, Hold, Op, Opts, Seed,
+    Target,
 };
 
 /// A replace (the store has no conditional writes) of level-0 file 4 stores 659 bytes of its
@@ -1096,5 +1097,87 @@ fn a_short_snapshot_whose_delete_failed_stays_listed_and_restores_refuse() {
     assert!(
         report.reach.get("check.asof.refused") > 0,
         "no restore was refused over the short snapshot"
+    );
+}
+
+/// A merge refuses the other writer's level-0 file at ids the engine's takeover record covers
+/// (fresh seed 0x47cd63965030935b, shrunk; `docs/decisions/D633.md`). The engine puts `1-2` and
+/// `3-3` and stops for the other writer's `4-4`. Its next boot finds the replica ahead, asks for
+/// a takeover record through 6 and stages its bridge `5-6` (`docs/decisions/D425.md`). The
+/// store has no conditional writes: the other writer puts `3-3` again, `5-5`, its compaction
+/// `0001/1-5` and `6-6`, which shrinks the database to 6 pages. Those ids are the engine's by
+/// its record, so it stops for none of them (issue 754, parked by `docs/decisions/D588.md`), puts
+/// `7-7` to `10-10` of 7 pages over its own state, and maintenance merges `6-6` with them: page 7
+/// is held by no input, so the merge refuses `PageNotRewritten { pgno: 7 }` naming `6-6`, a true
+/// report of a chain no database was.
+fn takeover_over_foreign_ops() -> Vec<Op> {
+    vec![
+        Op::Shrink { pages: 1 },
+        Op::CommitInTick { pages: 2 },
+        Op::Shutdown,
+        Op::SecondWriter { ticks: 1 },
+        Op::CommitInTick { pages: 2 },
+        Op::Hold {
+            hold: Hold::Hang(StoreOp::Upload),
+            ticks: 6,
+        },
+        Op::SecondWriter { ticks: 5 },
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::DeleteWal,
+        },
+        Op::Shrink { pages: 1 },
+        Op::SecondWriter { ticks: 4 },
+        Op::SecondWriter { ticks: 7 },
+    ]
+}
+
+#[test]
+fn a_merge_refusing_the_other_writers_level_zero_file_under_a_takeover_record_is_excused() {
+    let opts = Opts {
+        drawn: true,
+        lying_wal_sync: true,
+        overlap: true,
+        staging_fs: true,
+        remote_s3: true,
+        no_create_only: true,
+        latency_tail: true,
+        after_restart: AfterRestart::Redo,
+        clock_law: ClockLaw::EachRead,
+        remote_parts: lsr_sim::remote::Parts::new(64, 2),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![3415], 13660, 21498, Some(20889), 3500)
+                .expect("a ladder"),
+        ),
+        record: true,
+        ..Opts::default()
+    };
+    let report = run_ops(
+        Seed::new(0x47cd_6396_5030_935b),
+        &takeover_over_foreign_ops(),
+        &opts,
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        report.reach.get("takeover.wanted") > 0,
+        "{:?}",
+        report.reach
+    );
+    assert!(
+        report.seen.iter().any(|seen| matches!(
+            seen,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            })
+        )),
+        "maintenance never reported the refused merge"
+    );
+    let judged = report.reach.get("second_writer.remote_corrupt_judged");
+    assert!(judged > 0, "no merge refused the other writer's file");
+    assert_eq!(
+        report.reach.get("second_writer.remote_corrupt_excused"),
+        judged
     );
 }

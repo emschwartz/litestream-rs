@@ -316,7 +316,7 @@ response = "The course's files are at level 0, where any staged file is, so the 
 signal = "A stop for `other_writer`"
 at_risk = "Beyond BOOT-22 (an operator who put an old copy of the staging directory back is asked to run `lsr trust-local` or `lsr restore`): in the torn case, a restore to that id returns a state the database committed, though not the one the replica first held there"
 recovery = "As BOOT-22"
-detected_by = "core::`a_course_begun_behind_the_replica_stops_for_another_writer`, core::`the_boot_after_the_course_stops_for_another_writer`, sim::`store_returns_with_another_writers_file`, sim::`torn_tail::a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused`"
+detected_by = "core::`a_course_begun_behind_the_replica_stops_for_another_writer`, core::`the_boot_after_the_course_stops_for_another_writer`, sim::`store_returns_with_another_writers_file`, sim::`store_returns_after_a_course_began_behind_the_replica`, sim::`torn_tail::a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused`"
 notes = "Staging behind the replica is out of scope (docs/decisions/D435.md); the course no longer keeps its files apart to hide it, and the torn case is an accepted limit the simulator exempts by name (docs/decisions/D604.md)"
 
 [[row]]
@@ -555,13 +555,13 @@ notes = "The core test drains an outage of 4096 + 6 commits and asserts no snaps
 table = "Running"
 id = "RUN-19"
 circumstance = "The clock reads earlier than its last reading (`actor/clock.rs`)"
-response = "Engine time keeps its value and then advances at half the wall clock's rate until the wall clock catches up (after twice the step); every timer (retry waits, the checkpoint schedule, compaction windows, retention) uses engine time. The reading that steps back ends the tick and is reported. The wake handed to the host is wall time. File stamps take the wall clock, never below its highest reading"
+response = "The host's clock is the wall clock read once at start and moved by a monotonic clock, so a wall-clock step never reaches a timer (as Go's). A reading that still goes back (a test or simulated clock) ends the tick and is reported; engine time keeps its value for that reading and then advances at the clock's full rate, so it runs ahead of the clock by the sum of the steps back. Every timer (retry waits, the checkpoint schedule, compaction windows, retention) uses engine time. The wake handed to the host is on the host's clock. File stamps take the wall clock (`Clock::wall`), never below the last stamp (decision D617)"
 signal = "Event `Clamped`, log \"clock went backwards\""
-at_risk = "Files staged until the wall clock passes its highest reading all carry that reading; as-of restores inside the window cannot tell them apart"
+at_risk = "Files stamped while the wall clock reads below the last stamp all carry that stamp; as-of restores inside that window cannot tell them apart"
 recovery = "Automatic"
-detected_by = "core::`a_backward_clock_step_does_not_freeze_a_retry_wait`, core::`engine_time_rejoins_the_wall_clock_after_a_step_back`, core::`clock_back_clamped_once`, sim::`clock_steps_back_10s`, sim::`clock_steps_back_an_hour_mid_retry`; plant::`clock-step-back-freezes-timers`, plant::`clock-step-back-freezes-timers-sim`"
+detected_by = "core::`a_backward_clock_step_does_not_freeze_a_retry_wait`, core::`engine_time_stays_ahead_by_the_step_after_a_step_back`, core::`clock_back_clamped_once`, sim::`clock_steps_back_10s`, sim::`clock_steps_back_an_hour_mid_retry`; plant::`clock-step-back-freezes-timers`, plant::`clock-step-back-freezes-timers-sim`"
 recovered_by = "sim::`clock_steps_back_10s`, sim::`clock_steps_back_an_hour_mid_retry`"
-notes = "Timers run at half speed for twice the step. Comparisons of stamps with engine time (the snapshot schedule) see files as older by at most half the step; retention anchors on the replica's newest stamp"
+notes = "Timers run at the clock's rate throughout. Comparisons of stamps with engine time (the snapshot schedule) see files as older by the sum of the steps back; retention anchors on the replica's newest stamp"
 
 [[row]]
 table = "Running"
@@ -2441,9 +2441,9 @@ notes = "The row said the clamp is per process; the test shows it carries across
 table = "Circumstances the code does not distinguish"
 id = "WORLD-14"
 circumstance = "The clock steps back by hours inside one process (an RTC error corrected by NTP)"
-response = "RUN-19 for hours: timers run at half speed for twice the step, never held"
+response = "None reaches the engine from the wall clock, whose steps the host's monotonic clock hides; a clock that does step back hours is RUN-19: timers run at full rate, never held"
 signal = "Event `Clamped`, once"
-at_risk = "Retries and the timed checkpoint take up to twice as long in that window; files staged in it share one stamp until the wall clock passes its highest reading"
+at_risk = "Files staged while the wall clock reads below the last stamp share that stamp"
 recovery = "Automatic"
 detected_by = "sim::`clock_steps_back_an_hour_mid_retry`"
 recovered_by = "sim::`clock_steps_back_an_hour_mid_retry`"
