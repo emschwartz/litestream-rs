@@ -1482,11 +1482,16 @@ fn ltx(min: u64, max: u64, created: i64) -> Vec<u8> {
 }
 
 fn ltx_filled(min: u64, max: u64, created: i64, fill: u8) -> Vec<u8> {
+    ltx_pages(min, max, created, fill, 1)
+}
+
+/// A file of `pages` pages of `fill`: a longer one than [`ltx_filled`]'s, and as valid.
+fn ltx_pages(min: u64, max: u64, created: i64, fill: u8, pages: u32) -> Vec<u8> {
     let page_size = PageSize::new(PAGE).unwrap();
     let header = Header::new(HeaderFields {
         tracked: false,
         page_size,
-        commit: 1,
+        commit: pages,
         txids: range(min, max),
         timestamp: at(created),
         pre_apply: None,
@@ -1496,9 +1501,11 @@ fn ltx_filled(min: u64, max: u64, created: i64, fill: u8) -> Vec<u8> {
     .unwrap();
     let mut encoder = Encoder::new(Vec::new(), header).unwrap();
     let data = vec![fill; page_size.bytes()];
-    encoder
-        .write_page(PageNo::new(1, page_size).unwrap(), &data)
-        .unwrap();
+    for pgno in 1..=pages {
+        encoder
+            .write_page(PageNo::new(pgno, page_size).unwrap(), &data)
+            .unwrap();
+    }
     encoder.finish(None).unwrap().0
 }
 
@@ -1616,8 +1623,8 @@ fn level_one_is_built_from_the_replica_when_the_local_copy_differs() {
     let (local, replica) = (MemStore::new(), MemStore::new());
     three_l0(&local, &replica);
     let created = T0 - 100_000 + 3;
-    let mut stale = ltx_filled(3, 3, created, 0xee);
-    stale.push(0);
+    // A copy that decodes, so only its length tells it from the replica's.
+    let stale = ltx_pages(3, 3, created, 0xee, 2);
     block_on(async {
         let mut up = local
             .begin_upload(&key(0, 3, 3), at(created), WriteMode::Replace)
