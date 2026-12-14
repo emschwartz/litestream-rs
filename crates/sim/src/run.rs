@@ -3594,6 +3594,16 @@ impl Runner {
         .ok()
         .flatten()
         .map(|info| info.key);
+        // The file an edit damages in place, for the excuse of docs/decisions/D631.md.
+        let damaged = match op {
+            MetaOp::FlipNewestByte | MetaOp::TruncateNewest => newest,
+            MetaOp::StripNewestOrigin => self.w.newest_staged().ok().flatten().map(|info| info.key),
+            MetaOp::Save
+            | MetaOp::Restore
+            | MetaOp::DeleteNewest
+            | MetaOp::DeleteAll
+            | MetaOp::FlipOldestByte => None,
+        };
         let gone = match op {
             MetaOp::DeleteNewest => newest.into_iter().collect(),
             MetaOp::DeleteAll => self.w.staged_level_zero(),
@@ -3674,7 +3684,9 @@ impl Runner {
             }
         }
         if matches!(done, Ok(true)) {
-            self.note_staged_gone(&gone);
+            self.note_staged_gone(&gone, create_only::Taken::Deleted);
+            let damaged: Vec<_> = damaged.into_iter().collect();
+            self.note_staged_gone(&damaged, create_only::Taken::Damaged);
         }
         if matches!(done, Ok(true))
             && let Some(key) = newest
