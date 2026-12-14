@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use lsr_core::{StoreError, StoreOp};
 use lsr_sim::generate::{AppAt, AppOp, Hold, HttpFault, HttpShape, MetaOp, Op, WalOp};
 use lsr_sim::run::run_ops;
-use lsr_sim::{FaultShape, Opts, Seed, Target};
+use lsr_sim::{AfterRestart, FaultShape, Opts, Seed, Target};
 
 fn commit() -> Op {
     Op::Commit {
