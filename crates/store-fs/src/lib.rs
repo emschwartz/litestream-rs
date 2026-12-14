@@ -286,7 +286,7 @@ impl<F: Fs> FsStore<F> {
     /// (`ltx/wal-checksum`) with the position its header names, so a Go that checks the record
     /// at boot continues from this store's files rather than taking a snapshot. Off by default:
     /// only staging, which Go reads as its meta directory, holds the record. See
-    /// `docs/decisions/D630.md`.
+    /// `docs/decisions/D632.md`.
     #[must_use]
     pub const fn with_wal_checksum(mut self) -> Self {
         self.wal_checksum = true;
