@@ -45,13 +45,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aws_config::ecs::EcsCredentialsProvider;
 use aws_config::imds::client::error::ImdsError;
 use aws_config::imds::credentials::ImdsCredentialsProvider;
-use aws_config::profile::{Profile, ProfileFileCredentialsProvider};
+use aws_config::profile::{Profile, ProfileFileCredentialsProvider, ProfileFileLoadError};
 use aws_config::provider_config::ProviderConfig;
 use aws_config::web_identity_token::WebIdentityTokenCredentialsProvider;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials as _, SharedCredentialsProvider};
 use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+use aws_sdk_sso::error::ProvideErrorMetadata as _;
 use aws_sdk_sso::operation::get_role_credentials::GetRoleCredentialsError;
 use aws_sdk_sts::operation::assume_role::AssumeRoleError;
 use aws_sdk_sts::operation::assume_role_with_web_identity::AssumeRoleWithWebIdentityError;
@@ -222,9 +223,9 @@ impl CredentialChain {
             match source.provide_credentials().await {
                 Ok(credentials) => return Ok(credentials),
                 Err(err) if matches!(err, CredentialsError::CredentialsNotLoaded(_)) => {
-                    tried.push(format!("{name}: {}", chain_text(&err)));
+                    tried.push(format!("{name}: {}", facts(&err)));
                 }
-                Err(err) => return Err(CredentialError::from_sdk(&err)),
+                Err(err) => return Err(CredentialError::from_sdk(name, &err)),
             }
         }
         let metadata = ImdsCredentialsProvider::builder()
@@ -233,9 +234,9 @@ impl CredentialChain {
         let err = match metadata.provide_credentials().await {
             Ok(credentials) => return Ok(credentials),
             Err(err) if matches!(err, CredentialsError::CredentialsNotLoaded(_)) => err,
-            Err(err) => return Err(CredentialError::from_sdk(&err)),
+            Err(err) => return Err(CredentialError::from_sdk("instance metadata", &err)),
         };
-        tried.push(format!("instance metadata: {}", chain_text(&err)));
+        tried.push(format!("instance metadata: {}", facts(&err)));
         let off = var(IMDS_DISABLED_VAR).is_some_and(|v| v.eq_ignore_ascii_case("true"));
         Err(CredentialError::Missing {
             why: format!("{}; tried {}", env_gap(), tried.join("; ")),
@@ -306,7 +307,7 @@ impl SharedFiles {
                 |why: String| CredentialError::Invalid(format!("{}: {why}", path.display()));
             let profiles = load(self.files(Some(which)))
                 .await
-                .map_err(|err| refuse(chain_text(&err)))?;
+                .map_err(|err| refuse(load_text(&err)))?;
             if let Some(half) = profiles.get_profile(profiles.selected_profile())
                 && half.get(KEY_ID).is_some() != half.get(SECRET).is_some()
             {
@@ -318,7 +319,7 @@ impl SharedFiles {
         }
         let profiles = load(self.files(None))
             .await
-            .map_err(|err| CredentialError::Invalid(chain_text(&err)))?;
+            .map_err(|err| CredentialError::Invalid(load_text(&err)))?;
         let chosen = profiles.selected_profile();
         match (profiles.get_profile(chosen), named) {
             (Some(profile), _) => check_profile(profile, chosen),
@@ -461,16 +462,106 @@ fn timestamp(at: SystemTime) -> Timestamp {
     Timestamp::from_unix_millis(millis)
 }
 
-/// An error and every cause under it, in one line: aws-config's top-level messages are terse.
-fn chain_text(error: &(dyn std::error::Error + 'static)) -> String {
+/// A shared-file load error and its causes, in one line. Safe to print: the parser's messages
+/// are fixed words and a line number, never the file's text, and the read error names a path.
+fn load_text(error: &ProfileFileLoadError) -> String {
     let mut text = error.to_string();
-    let mut cause = error.source();
+    let mut cause = std::error::Error::source(error);
     while let Some(next) = cause {
         text.push_str(": ");
         text.push_str(&next.to_string());
         cause = next.source();
     }
     text
+}
+
+/// What went wrong in a provider's error, as facts the SDK's types state: the kind of failure,
+/// and along its causes a failed or timed-out connection, an HTTP status, a service error code.
+/// Never a provider's own words: a `credential_process` puts its stderr and stdout into its
+/// error, and the container, STS and IAM Identity Center providers can put a response body into
+/// theirs, where a token or a secret may be (`docs/decisions/D629.md`). What this leaves out, an
+/// operator finds by running the provider's command or request by hand.
+fn facts(error: &CredentialsError) -> String {
+    let mut text = match error {
+        CredentialsError::CredentialsNotLoaded(_) => "nothing to load",
+        CredentialsError::InvalidConfiguration(_) => "invalid configuration",
+        CredentialsError::ProviderTimedOut(_) => "timed out",
+        CredentialsError::ProviderError(_) | CredentialsError::Unhandled(_) | _ => "provider error",
+    }
+    .to_owned();
+    let mut next = std::error::Error::source(error);
+    while let Some(err) = next {
+        if let Some(fact) = fact(err) {
+            text.push_str("; ");
+            text.push_str(&fact);
+        }
+        next = err.source();
+    }
+    text
+}
+
+/// One cause's facts, when it is a type whose words are ours.
+fn fact(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    if let Some(connector) = err.downcast_ref::<ConnectorError>() {
+        return Some(
+            if connector.is_timeout() {
+                "connection timed out"
+            } else if connector.is_io() {
+                "connection failed"
+            } else {
+                "request not sent"
+            }
+            .to_owned(),
+        );
+    }
+    if let Some(imds) = err.downcast_ref::<ImdsError>() {
+        return Some(match imds {
+            ImdsError::IoError(_) => "metadata service unreachable".to_owned(),
+            ImdsError::ErrorResponse(answer) => {
+                format!("metadata service answered {}", answer.response().status())
+            }
+            ImdsError::FailedToLoadToken(_) => "metadata token not obtained".to_owned(),
+            ImdsError::Unexpected(_) | _ => "metadata service gave an unexpected answer".to_owned(),
+        });
+    }
+    sdk_fact::<AssumeRoleError>("STS", err)
+        .or_else(|| sdk_fact::<AssumeRoleWithWebIdentityError>("STS", err))
+        .or_else(|| sdk_fact::<GetRoleCredentialsError>("IAM Identity Center", err))
+}
+
+/// The facts of an SDK call that failed: how, with what HTTP status, and with which error code
+/// (kept only when it is a plain token, as the codes AWS defines are).
+fn sdk_fact<E>(service: &str, err: &(dyn std::error::Error + 'static)) -> Option<String>
+where
+    E: std::error::Error + aws_sdk_sso::error::ProvideErrorMetadata + 'static,
+{
+    let err = err.downcast_ref::<SdkError<E, HttpResponse>>()?;
+    let how = match err {
+        SdkError::ConstructionFailure(_) => "request not built",
+        SdkError::TimeoutError(_) => "timed out",
+        SdkError::DispatchFailure(_) => "request not sent",
+        SdkError::ResponseError(_) => "unreadable answer",
+        SdkError::ServiceError(_) | _ => "refused",
+    };
+    let mut text = format!("{service} {how}");
+    if let Some(answer) = err.raw_response() {
+        text.push_str(&format!(" (HTTP {}", answer.status()));
+        if let Some(code) = err.code().filter(|code| plain_token(code)) {
+            text.push_str(&format!(", {code}"));
+        }
+        text.push(')');
+    }
+    Some(text)
+}
+
+/// Whether a service's error code is a short token of letters, digits and `_.-`, which no
+/// response body of free text is.
+fn plain_token(code: &str) -> bool {
+    code.len() <= 64
+        && !code.is_empty()
+        && code
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
 }
 
 /// Credentials and the source that gave them.
@@ -596,8 +687,9 @@ impl Metadata {
 }
 
 impl CredentialError {
-    fn from_sdk(error: &CredentialsError) -> Self {
-        let why = chain_text(error);
+    /// A failure of the provider called `source`, in the facts of [`facts`].
+    fn from_sdk(source: &str, error: &CredentialsError) -> Self {
+        let why = format!("{source}: {}", facts(error));
         match error {
             CredentialsError::CredentialsNotLoaded(_) => Self::Missing {
                 why,
