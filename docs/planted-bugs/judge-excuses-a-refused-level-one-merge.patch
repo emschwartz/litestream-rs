@@ -6,8 +6,8 @@ index d2c7e559a..bb0ad3ec6 100644
              return Err(CompactError::SnapshotLevel { first: first.key() });
          }
          let tracked = self.all().all(|input| input.header.tracked());
-+        // Planted: the merge into level 1 from transaction 5 names a commit one page short.
-+        let commit = if level.get() == 1 && range.min().get() == 5 {
++        // Planted: the merge into level 1 from transaction 3 names a commit one page short.
++        let commit = if level.get() == 1 && range.min().get() == 3 {
 +            last.header.commit().saturating_sub(1).max(1)
 +        } else {
 +            last.header.commit()

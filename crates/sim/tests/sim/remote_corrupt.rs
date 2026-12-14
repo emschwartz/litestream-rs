@@ -229,7 +229,7 @@ fn a_merge_refusing_the_other_writers_level_one_compaction_is_excused() {
 /// engine wrote, never the other writer's, and the excuse of `docs/decisions/D439.md` is for
 /// level 0 alone (`docs/decisions/D459.md`); above level 0 only a file the other writer put is
 /// excused (`docs/decisions/D530.md`). A clean engine merges them and degrades nothing; the
-/// plant `judge-excuses-a-refused-level-one-merge` writes level-1 file `5-5` one page short, the
+/// plant `judge-excuses-a-refused-level-one-merge` writes level-1 file `3-3` one page short, the
 /// merge into level 2 refuses it, and the run must fail. Only the degraded judge runs, so the
 /// failure is that judge's and not a restore's.
 #[test]
