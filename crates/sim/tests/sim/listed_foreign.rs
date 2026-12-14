@@ -176,6 +176,9 @@ fn another_writers_file_shown_by_any_listing_stops_the_engine() {
         ops.extend(std::iter::repeat_n(Op::Tick, 4));
     }
     ops.push(Op::ClockJump(60_000));
+    // Two ticks past the jump put the next one on the maintenance listing: the other writer's
+    // file first shows up in a listing that reads only the levels maintenance needs.
+    ops.extend([Op::Tick, Op::Tick]);
     ops.push(Op::SecondWriter { ticks: 8 });
     let mut stops = 0;
     for n in 1..=16 {
