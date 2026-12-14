@@ -94,15 +94,16 @@ impl S3Credentials {
     }
 
     /// The signer's form of these credentials.
-    pub(crate) fn to_signer(&self) -> rusty_s3::Credentials {
-        match &self.session_token {
-            Some(token) => rusty_s3::Credentials::new_with_token(
-                self.access_key_id.as_str(),
-                self.secret.expose(),
-                token.expose(),
-            ),
-            None => rusty_s3::Credentials::new(self.access_key_id.as_str(), self.secret.expose()),
-        }
+    pub(crate) fn to_sdk(&self) -> aws_credential_types::Credentials {
+        aws_credential_types::Credentials::new(
+            self.access_key_id.as_str(),
+            self.secret.expose(),
+            self.session_token
+                .as_ref()
+                .map(|token| token.expose().to_owned()),
+            None,
+            "litestream-rs",
+        )
     }
 }
 
@@ -133,10 +134,10 @@ mod tests {
     }
 
     #[test]
-    fn signer_form_carries_the_token() {
+    fn sdk_form_carries_the_token() {
         let credentials = S3Credentials::new("AK".to_owned(), SecretString::new("s".to_owned()))
             .with_session_token(SecretString::new("t".to_owned()));
-        assert_eq!(credentials.to_signer().token(), Some("t"));
-        assert_eq!(credentials.to_signer().secret(), "s");
+        assert_eq!(credentials.to_sdk().session_token(), Some("t"));
+        assert_eq!(credentials.to_sdk().secret_access_key(), "s");
     }
 }
