@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/maintain/retain.rs b/crates/core/src/maintain/retain.rs
-index db8fa46c6..80a1bc485 100644
+index 9925d6efa..c447b5529 100644
 --- a/crates/core/src/maintain/retain.rs
 +++ b/crates/core/src/maintain/retain.rs
 @@ -160,7 +160,7 @@ pub(super) fn retention(
@@ -32,7 +32,7 @@ index db8fa46c6..80a1bc485 100644
          if !by_keys(scan, &cover, info) {
              continue;
          }
-@@ -654,7 +653,7 @@ pub(super) fn short_level_zero(
+@@ -648,7 +647,7 @@ pub(super) fn short_level_zero(
      let Some(newest_created_at) = newest else {
          return nothing;
      };
@@ -41,7 +41,7 @@ index db8fa46c6..80a1bc485 100644
      // One run per level: `merged_ranges` folds each run in one ascending pass.
      let listed_levels: Vec<&[FileInfo]> = Level::COMPACTION
          .iter()
-@@ -678,7 +677,7 @@ pub(super) fn short_level_zero(
+@@ -671,7 +670,7 @@ pub(super) fn short_level_zero(
      let level_one_start = Level::new(1)
          .and_then(|one| listed.level(one).first())
          .map(|info| info.key.range().min());
@@ -50,12 +50,12 @@ index db8fa46c6..80a1bc485 100644
          if keys.len() == MAX_DELETE {
              settled_min = info.key.range().min();
              break;
-@@ -693,7 +692,7 @@ pub(super) fn short_level_zero(
+@@ -686,7 +685,7 @@ pub(super) fn short_level_zero(
          };
          let by_keys = by_keys(&scan, &cover, info);
          if after(created, anchor, age) {
 -            let aged = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
 +            let aged = Some(aged_at(created, age));
-             ages = aged.is_some();
              if by_keys {
                  wake = aged;
+             }
