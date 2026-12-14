@@ -553,13 +553,15 @@ fn the_same_late_put_over_an_intact_staged_file_uses_no_excuse() {
     assert_eq!(own_late_stops(false), (0, 0));
 }
 
-/// A held put of the engine's own file lands after another writer put a file at the next id and
-/// the engine stopped for it. The engine stays stopped and reports the same refusal on every later
-/// tick; the runner judged each one again against the replica as it now is, found no other writer's
-/// file standing and staging intact, and called the refusal an engine bug. A refusal is judged in
-/// the tick that made it, against the replica that boot listed.
+/// A held put of the engine's own file lands over a file another writer put at the same id,
+/// while the engine, restarted over that file, is stopped for it. It stays stopped and reports
+/// the same refusal on every later tick; the runner judged each one again against the replica
+/// as it now is, found no other writer's file standing and staging intact, and called the
+/// refusal an engine bug. A refusal is judged in the tick that made it, against the replica
+/// that boot listed.
 #[test]
 fn a_late_put_over_another_writers_file_does_not_reopen_the_refusal() {
+    use lsr_sim::generate::RemoteOp;
     let ops = [
         Op::Commit {
             pages: 1,
@@ -572,7 +574,11 @@ fn a_late_put_over_another_writers_file_does_not_reopen_the_refusal() {
             grow: false,
         },
         Op::Tick,
-        Op::SecondWriter { ticks: 3 },
+        Op::Tick,
+        Op::Remote(RemoteOp::GoStart),
+        Op::Remote(RemoteOp::GoPut),
+        Op::Restart,
+        Op::Tick,
         Op::Tick,
         Op::LandLate(0),
         Op::Tick,
