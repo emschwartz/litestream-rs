@@ -571,6 +571,8 @@ fn a_late_put_over_another_writers_file_does_not_reopen_the_refusal() {
         Op::StagingDamage(MetaOp::DeleteNewest),
         Op::SecondWriter { ticks: 1 },
         Op::LandLate(0),
+        Op::Tick,
+        Op::Tick,
     ];
     let opts = Opts {
         drawn: true,
