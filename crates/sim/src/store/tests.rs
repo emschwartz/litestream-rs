@@ -956,3 +956,44 @@ fn only_every_byte_from_the_start_is_a_whole_read() {
         vec![chunked]
     );
 }
+
+/// The same bytes sent twice while the bucket holds the first to land late have a begun time
+/// each: the request that lands takes the earliest, from which a bucket may date it, and the
+/// other, landing after it, keeps its own rather than the time it lands.
+#[test]
+fn held_requests_of_the_same_bytes_land_with_their_own_begun_times() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let clock = Arc::new(FakeClock::new(Timestamp::from_unix_millis(1_000)));
+    // Read before and after each commit: one more held after each failed one.
+    let calls = AtomicUsize::new(0);
+    let late: Late = Arc::new(move || calls.fetch_add(1, Ordering::SeqCst).div_ceil(2));
+    let recorder = Recorder::new(Faults::new(
+        MemStore::new(),
+        vec![
+            (StoreOp::Upload, 2, FaultShape::Error(boom())),
+            (StoreOp::Upload, 5, FaultShape::Error(boom())),
+        ],
+        1,
+    ))
+    .with_clock(Arc::clone(&clock), HighWater::default())
+    .landed_through(Arc::new(|_: &FileKey| None), late);
+    let log = recorder.log();
+    let key = fkey(0, 3, 3);
+    let bytes = ltx(3, 3, 1, 1, Some(origin(1, 1)));
+    for _ in 0..2 {
+        assert!(block_on(put_bytes(&recorder, key, &bytes)).is_err());
+        clock.advance(std::time::Duration::from_secs(2));
+    }
+    for _ in 0..2 {
+        log.landed_late(vec![(key, Some((bytes.clone(), None, WriteMode::New)))]);
+    }
+    let begun: Vec<i64> = log
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            RecorderEvent::Put { begun, .. } => Some(begun.unix_millis()),
+            RecorderEvent::Delete { .. } => None,
+        })
+        .collect();
+    assert_eq!(begun, vec![1_000, 3_000]);
+}
