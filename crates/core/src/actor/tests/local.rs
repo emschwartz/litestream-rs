@@ -337,7 +337,7 @@ fn nothing_is_uploaded_before_a_boot_lists_the_replica() {
     assert!(!actor.booted() && !actor.listed());
 }
 
-/// Transactions 4 to 6 staged in one WAL generation and 7 in the next (the WAL restarted
+/// Transactions 2 to 4 staged in one WAL generation and 5 in the next (the WAL restarted
 /// while uploads failed), so the newest staged file starts at the new generation's first
 /// frame. The newest file's own check of the files below it walks back only through its
 /// generation and stops at that break, so a bad file under it is seen by the pass over
@@ -357,7 +357,7 @@ fn staged_across_a_wal_restart() -> (Rig, Actor) {
 #[test]
 fn staging_that_does_not_read_whole_begins_no_course() {
     let (mut rig, _) = staged_across_a_wal_restart();
-    tear(&rig, 5, truncated);
+    tear(&rig, 3, truncated);
     down(&rig);
     let mut actor = Actor::new(cfg());
     let start = T0 + 1_000;
@@ -387,14 +387,14 @@ fn staging_that_does_not_read_whole_begins_no_course() {
 fn staged_files_that_do_not_chain_begin_no_course() {
     let (mut rig, _) = staged_across_a_wal_restart();
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
-    let base = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
+    let base = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
     let base = block_on(rig.staging.inner.read(&base, 0, all)).unwrap();
     block_on(rig.staging.inner.delete(&[key])).unwrap();
     super::second_writer::put_whole(
         &rig.staging.inner,
         &key,
-        &super::witness::relabelled(&base, 5),
+        &super::witness::relabelled(&base, 3),
     );
     down(&rig);
     let mut actor = Actor::new(cfg());
