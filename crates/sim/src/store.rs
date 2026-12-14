@@ -1620,7 +1620,10 @@ struct TapState {
     // The processes in which staging lost files ([`RecorderLog::staging_lost`]); the pages each level-0 key was first sent with by the
     // process that sent it last; and the keys one process sent with two contents.
     staging_lost_in: BTreeSet<u64>,
-    first_sent: BTreeMap<FileKey, (u64, u64)>,
+    first_sent: BTreeMap<FileKey, (u64, u64, u64)>,
+    // The staging losses noted so far, so a key sent again by the process that first sent it can
+    // tell a loss between the two sends from its own change.
+    losses: u64,
     changed_within: BTreeSet<FileKey>,
     // What the bucket holds of each merge's inputs, asked at a send of a key above level 0 that
     // is put in doubt or sent again; the inputs at each doubted key's first doubted send; and
@@ -1656,16 +1659,19 @@ impl TapState {
     }
 
     /// Notes that the running process sends level-0 `key` with `pages`: a second content from
-    /// the process that sent the first is the engine's own change, never a lost staging's.
+    /// the process that sent the first is the engine's own change, unless staging lost files
+    /// between the two sends: the engine then numbers from what is left and cannot tell the id
+    /// was sent (a wipe under a running engine, `docs/decisions/D600.md`).
     fn note_level_zero_send(&mut self, key: FileKey, pages: u64) {
         match self.first_sent.get(&key) {
-            Some((by, first)) if *by == self.process => {
-                if *first != pages {
+            Some((by, first, losses)) if *by == self.process => {
+                if *first != pages && *losses == self.losses {
                     self.changed_within.insert(key);
                 }
             }
             Some(_) | None => {
-                self.first_sent.insert(key, (self.process, pages));
+                self.first_sent
+                    .insert(key, (self.process, pages, self.losses));
             }
         }
     }
@@ -1805,6 +1811,7 @@ impl RecorderLog {
         self.with(|s| {
             let process = s.process;
             s.staging_lost_in.insert(process);
+            s.losses = s.losses.saturating_add(1);
         });
     }
 

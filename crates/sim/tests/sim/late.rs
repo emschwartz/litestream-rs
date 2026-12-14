@@ -630,3 +630,24 @@ fn a_lost_staged_file_whose_put_lands_late_under_the_tip_is_a_cause_for_a_refusa
     assert_eq!(report.reach.get("http_fault.landed_late"), 1);
     assert_eq!(report.reach.get("refusal.trust_local"), 1);
 }
+/// Staging is wiped under a running engine while a put of its first file is held on its way: the
+/// engine numbers again from the empty replica and sends the same id with the pages it holds now.
+/// Either content may be what the key holds once the held put lands, the accepted limit of
+/// docs/decisions/D600.md, and no process death is needed for it: the judge excuses the resend
+/// though one process sent both contents.
+#[test]
+fn a_wipe_under_a_running_engine_excuses_its_resend_of_a_held_id() {
+    let ops = [
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::WalDamage {
+            op: WalOp::RegrowWithoutCommitMarks(0),
+            ticks: 3,
+        },
+        Op::Meta(MetaOp::DeleteAll),
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        ..Opts::default()
+    };
+    run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+}

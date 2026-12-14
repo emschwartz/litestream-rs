@@ -657,6 +657,30 @@ fn a_later_resend_is_excused_only_past_lost_staging_and_once_per_process() {
     assert!(run(true, &[1, 2]).is_empty(), "one process, two contents");
 }
 
+/// The same process that sent a doubted level-0 id sends it again with other pages: its own change
+/// while staging held, and the accepted limit of docs/decisions/D600.md once staging lost files in
+/// between (a wipe under a running engine numbers from what is left).
+#[test]
+fn a_same_process_resend_is_excused_only_past_a_staging_loss_between_the_sends() {
+    let key = fkey(0, 1, 1);
+    let run = |lost: bool| {
+        let recorder = Recorder::new(Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        ));
+        let log = recorder.log();
+        assert!(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).is_err());
+        if lost {
+            log.staging_lost();
+        }
+        drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+        log.resent_later()
+    };
+    assert_eq!(run(true), vec![key]);
+    assert!(run(false).is_empty(), "staging held between the sends");
+}
+
 /// A key above level 0 sent again with other pages after a failed answer is noted with the
 /// inputs the bucket held at each send, so the judge can tell a merge of other inputs from the
 /// engine's own other pages; unchanged inputs are noted as unchanged, a send is noted with the
