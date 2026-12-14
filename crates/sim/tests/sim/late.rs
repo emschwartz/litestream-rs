@@ -557,41 +557,33 @@ fn the_same_late_put_over_an_intact_staged_file_uses_no_excuse() {
 /// the engine stopped for it. The engine stays stopped and reports the same refusal on every later
 /// tick; the runner judged each one again against the replica as it now is, found no other writer's
 /// file standing and staging intact, and called the refusal an engine bug. A refusal is judged in
-/// the tick that made it, against the replica that boot listed. Found again by a seed search
-/// after D600 took the bridge out, so the ids differ from the first shrink.
+/// the tick that made it, against the replica that boot listed.
 #[test]
 fn a_late_put_over_another_writers_file_does_not_reopen_the_refusal() {
     let ops = [
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::Abort)),
-        Op::Shutdown,
-        Op::Hold {
-            hold: Hold::Wal(WalOp::RegrowWithoutCommitMarks(13_836_751_638_987_981_526)),
-            ticks: 3,
+        Op::Commit {
+            pages: 1,
+            grow: false,
         },
-        Op::StagingDamage(MetaOp::DeleteNewest),
-        Op::SecondWriter { ticks: 1 },
+        Op::Settle,
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::SecondWriter { ticks: 3 },
+        Op::Tick,
         Op::LandLate(0),
         Op::Tick,
         Op::Tick,
     ];
     let opts = Opts {
-        drawn: true,
-        block_crash_law: true,
-        clock_law: lsr_sim::ClockLaw::EachRead,
-        overlap: true,
-        slice_bytes: std::num::NonZeroU64::new(1024),
-        kill_after_fault: true,
         remote_s3: true,
-        remote_parts: lsr_sim::remote::Parts::new(256, 2),
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(vec![4084, 16336], 49008, 92_697, Some(20_630), 1071)
-                .expect("a ladder"),
-        ),
-        restore_polls: 0,
+        no_create_only: true,
         ..Opts::default()
     };
-    let report =
-        run_ops(Seed::new(4033), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert!(
         report.reach.get("refusal.foreign") > 0 && report.reach.get("http_fault.landed_late") > 0,
         "the refusal and the late landing were not both reached"
