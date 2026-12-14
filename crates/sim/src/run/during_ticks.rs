@@ -446,13 +446,14 @@ impl Runner {
     /// restore would start from instead; `digest` is what a restore to `got` builds from the
     /// replica as it stands; and that restore with the key's newer content put back builds
     /// `differs` when it is given (the pages of the restore at the start, which reached the same
-    /// id, and then the key must have taken its older content during this restore's life, from
-    /// recorder event `began`), or else a state the application committed (docs/decisions/D463.md).
+    /// id and must be a committed state, and then the put of the older content must have landed
+    /// during this restore's life, from recorder event `began`), or else a state the application
+    /// committed (docs/decisions/D463.md).
     /// Any other difference is not explained.
     ///
     /// # Errors
     /// A bug fault when the replica cannot be read or the repair's restore cannot run.
-    fn older_landing_explains(
+    pub(super) fn older_landing_explains(
         &self,
         began: usize,
         got: Txid,
@@ -463,16 +464,16 @@ impl Runner {
         let older =
             crate::oracle::older_held(&self.w.remote_raw, &files, &self.w.sent_twice_outside())?;
         let events = self.w.remote_recorder.events();
-        let landed = |key: &FileKey| {
-            events
-                .iter()
-                .skip(began)
-                .any(|event| matches!(event, RecorderEvent::Put { key: put, .. } if put == key))
+        let landed = |one: &crate::oracle::OlderHeld| {
+            events.iter().skip(began).any(|event| {
+                matches!(event, RecorderEvent::Put { key, digest, .. }
+                    if *key == one.key && *digest == one.held)
+            })
         };
         let on_path = older.iter().filter(|o| {
             o.key.range().max() <= got
                 && o.until.is_none_or(|until| got < until)
-                && (differs.is_none() || landed(&o.key))
+                && (differs.is_none() || landed(o))
         });
         let target = RestoreTarget::Txid(got);
         let mut checked = None;
@@ -493,7 +494,9 @@ impl Runner {
                 continue;
             };
             let held = match differs {
-                Some(began) => built.digest == began,
+                Some(began) => {
+                    built.digest == began && !self.w.history.log().find(&began).is_empty()
+                }
                 None => !self.w.history.log().find(&built.digest).is_empty(),
             };
             if built.reached == got && held {
