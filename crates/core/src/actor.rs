@@ -259,7 +259,7 @@ pub enum MaintainedEvent {
 const MOST_STAGED_PER_TICK: usize = 3;
 
 /// What a tick did. Times in an event are engine time, which runs ahead of
-/// the wall clock for a while after it steps back (`clock`).
+/// the host's clock by the sum of its steps back (`clock`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// The replica was listed and the local position recovered; `cause` is
@@ -1023,7 +1023,7 @@ impl Actor {
         }
     }
 
-    /// Engine time for the wall reading `now` (`clock`): never earlier than
+    /// Engine time for the host's reading `now` (`clock`): never earlier than
     /// the last, never stopped. A reading earlier than the last is reported
     /// and ends the tick.
     fn clock(&mut self, now: Timestamp) -> Result<Timestamp, Clamped> {
@@ -1033,8 +1033,8 @@ impl Actor {
             .map_or((EngineClock::start(now), false), |clock| clock.read(now));
         self.kept.clock = Some(clock);
         if stepped {
-            // The 15-minute backstop for a whole listing runs on engine time, which holds and
-            // then slews after a step back: the next pass lists everything rather than wait.
+            // The 15-minute backstop for a whole listing runs on engine time, which a step
+            // back moves ahead of the clock: the next pass lists everything rather than wait.
             self.engine.maintain.remembered.owe_full();
             return Err(Clamped {
                 prev: clock.now(),
@@ -1059,10 +1059,12 @@ impl Actor {
             .map_or(wall, |clock| clock.engine_when(wall))
     }
 
-    /// The earliest stamp for a file made in a tick at engine time `now`: the
-    /// highest wall reading, never engine time (`clock`).
-    fn stamp_floor(&self, now: Timestamp) -> Timestamp {
-        self.kept.clock.map_or(now, EngineClock::stamp_floor)
+    /// The stamp for a file made when the wall clock reads `wall`: the wall clock, never
+    /// earlier than the last stamp (`clock`).
+    fn stamp(&mut self, wall: Timestamp) -> Timestamp {
+        let stamp = self.kept.last_stamp.map_or(wall, |last| last.max(wall));
+        self.kept.last_stamp = Some(stamp);
+        stamp
     }
 
     /// The tick with its wake moved to the wall clock the host sleeps on.

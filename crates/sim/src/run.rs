@@ -551,11 +551,11 @@ struct Runner {
     /// The latest time the current engine has been told: its retry waits are
     /// measured from it, since an earlier reading is clamped.
     latest: Option<Timestamp>,
-    // After the clock stepped back, the engine's own time holds and then slews at half speed
-    // until the wall clock rejoins it, so it may run ahead of the wall by half the step: a
-    // retry wait the engine sets from its own time is judged with that slack, until a tick
-    // begins past the latest time seen before the step.
-    slew: Option<(Timestamp, u64)>,
+    // After the clock stepped back, the engine's own time held for the reading and then ran on
+    // at the clock's rate, so it stays ahead of the clock by the sum of the steps back: a retry
+    // wait the engine sets from its own time is judged with that lead, for the life of the
+    // engine.
+    lead: u64,
     saved: Option<StagedCopy>,
     /// The takeover record an operator's `lsr trust-local` left in the meta
     /// directory ([`lsr_core::TakeoverRecord`]), handed to every new actor.
@@ -803,7 +803,7 @@ impl Runner {
             degraded_before: Vec::new(),
             reads_lying: false,
             sites: SeededEntropy::new(seed.stream(19)),
-            slew: None,
+            lead: 0,
             overlap: None,
             error_domain: false,
             truncate_pages: None,
@@ -968,7 +968,7 @@ impl Runner {
         self.degraded = [false; 5];
         self.latest = None;
         // A new process's engine starts its clock at the wall reading: no lead to allow for.
-        self.slew = None;
+        self.lead = 0;
         self.forcings.rebooted();
         self.gate_restarted();
     }
@@ -1716,15 +1716,13 @@ impl Runner {
         self.latest = Some(began);
         // A wait runs from the engine's own last reading, which under
         // `ClockLaw::EachRead` is later than the tick's first, and after a step
-        // back may be ahead of the wall by half the step.
-        if self
-            .slew
-            .is_some_and(|(held, slack)| slew_over(held, slack, self.now()))
-        {
-            self.slew = None;
-        }
-        let slack = self.slew.map_or(0, |(_, slack)| slack);
-        capped(event, self.w.high.at_least(began), slack, self.corrupt_wait)?;
+        // back is ahead of the clock by the step.
+        capped(
+            event,
+            self.w.high.at_least(began),
+            self.lead,
+            self.corrupt_wait,
+        )?;
         self.note_recovered()?;
         if let Event::Uploaded(did) = event {
             self.w.acked.on_did(did);
@@ -3356,10 +3354,7 @@ impl Runner {
 
     fn clock_jump(&mut self, millis: i64) {
         if millis < 0 {
-            let held = self
-                .latest
-                .map_or(self.now(), |latest| latest.max(self.now()));
-            self.slew = Some(slew_after(self.slew, held, millis.unsigned_abs()));
+            self.lead = self.lead.saturating_add(millis.unsigned_abs());
         }
         self.jumped = self.jumped.saturating_add(millis);
         let to = Timestamp::from_unix_millis(self.now().unix_millis().saturating_add(millis));
@@ -4452,36 +4447,6 @@ impl Runner {
         }
         self.tally_marks();
     }
-}
-
-/// The allowance after a step back of `back` milliseconds at `held`, on top of the one `before`
-/// it. Each step adds half of itself to the engine's lead as the wall reaches `held`. The lead
-/// left from before the step stays, less half of what the wall has run past its own `held`: set-backs
-/// add up, so keeping only the larger one called a true wait too long. A second step that comes
-/// before the wall is back at the first's `held` keeps that `held`: the engine's time stood
-/// there, held plus the lead, and the wall's lower reading at the second step would put the bound
-/// under it (the fail-stop judge reads engine time from it, `run::fail_stop`).
-fn slew_after(before: Option<(Timestamp, u64)>, held: Timestamp, back: u64) -> (Timestamp, u64) {
-    let (held, left) = before.map_or((held, 0), |(was, slack)| {
-        let ran = held.unix_millis().saturating_sub(was.unix_millis());
-        (
-            held.max(was),
-            slack.saturating_sub(u64::try_from(ran).unwrap_or(0) / 2),
-        )
-    });
-    (held, left.saturating_add(back.div_ceil(2)))
-}
-
-/// Whether the engine's time has rejoined the wall clock after a step back that left it
-/// `slack` (half the step) ahead once the wall reached `held`, the latest reading from before
-/// the step. Engine time then closes the gap at half the wall's rate, so the lead is still
-/// `slack` as the wall passes `held` and is gone only after the wall has run another step
-/// (twice `slack`) past it (`lsr_core::actor::clock`).
-fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
-    let rejoins = held
-        .unix_millis()
-        .saturating_add(i64::try_from(slack.saturating_mul(2)).unwrap_or(i64::MAX));
-    now.unix_millis() > rejoins
 }
 
 /// Whether `event` ends a maintenance job, so the next attempt's reads start from nothing: a

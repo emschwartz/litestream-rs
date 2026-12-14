@@ -568,6 +568,9 @@ struct Rig {
     /// Boots that could not compare the replicator's counter
     /// ([`Event::CounterUncompared`], told through [`Env::notice`]): the tip each named.
     uncompared: Vec<Txid>,
+    /// The latest time any tick of this rig ran at: a test that follows a host past its own
+    /// `now` carries on from here, so its clock never runs back.
+    reached: i64,
 }
 
 impl Rig {
@@ -595,6 +598,7 @@ impl Rig {
             takeover: None,
             replaced: Vec::new(),
             uncompared: Vec::new(),
+            reached: i64::MIN,
         };
         rig.commit(1);
         rig
@@ -665,6 +669,7 @@ impl Rig {
     fn follow(&mut self, actor: &mut Actor, mut now: i64, limit: usize) -> Vec<Tick> {
         let mut seen = Vec::new();
         for _ in 0..limit {
+            self.reached = self.reached.max(now);
             let tick = self.tick(actor, now);
             let next = match &tick {
                 Tick::Ran { next, .. } => *next,
@@ -1498,9 +1503,8 @@ fn clock_back_clamped_once() {
 }
 
 /// A clock stepped back by an hour does not freeze a one-second retry for
-/// that hour: engine time keeps moving with the wall clock (at half speed
-/// until the wall clock catches up), the wake it asks for is seconds of wall
-/// clock away, and the upload goes through.
+/// that hour: engine time keeps moving with the clock at its full rate, the
+/// wake it asks for is a second of clock away, and the upload goes through.
 #[test]
 fn a_backward_clock_step_does_not_freeze_a_retry_wait() {
     let (mut rig, mut actor) = caught_up();
@@ -1526,10 +1530,10 @@ fn a_backward_clock_step_does_not_freeze_a_retry_wait() {
     let waiting = rig.settle(&mut actor, back);
     assert_eq!(
         waiting.last().and_then(next_of),
-        Some(Next::At(ts(back + 2_000))),
+        Some(Next::At(ts(back + 1_000))),
         "{waiting:?}"
     );
-    let seen = rig.settle(&mut actor, back + 2_000);
+    let seen = rig.settle(&mut actor, back + 1_000);
     assert!(
         seen.iter()
             .any(|tick| matches!(event(tick), Some(Event::Uploaded(Did::Put(_))))),
@@ -1538,11 +1542,10 @@ fn a_backward_clock_step_does_not_freeze_a_retry_wait() {
     assert_eq!(restored(&rig), 2);
 }
 
-/// After a step back the engine's time slews back onto the wall clock:
-/// once the wall clock has run twice the step, the two agree again, and a
-/// retry wait takes its own length of wall clock.
+/// After a step back the engine's time stays ahead of the clock by the step,
+/// at the same rate: a retry wait is its own length, set from engine time.
 #[test]
-fn engine_time_rejoins_the_wall_clock_after_a_step_back() {
+fn engine_time_stays_ahead_by_the_step_after_a_step_back() {
     let (mut rig, mut actor) = caught_up();
     let back = T0 - 10_000;
     rig.tick(&mut actor, back);
@@ -1555,7 +1558,7 @@ fn engine_time_rejoins_the_wall_clock_after_a_step_back() {
     rig.tick(&mut actor, at);
     let failed = rig.tick(&mut actor, at);
     assert!(
-        matches!(event(&failed), Some(Event::Retrying { until, .. }) if *until == ts(at + 1_000)),
+        matches!(event(&failed), Some(Event::Retrying { until, .. }) if *until == ts(at + 10_000 + 1_000)),
         "{failed:?}"
     );
 }

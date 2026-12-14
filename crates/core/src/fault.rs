@@ -34,7 +34,7 @@
 //! a maintenance level keeps does not stall: maintenance blocks no write's way to the replica.
 //!
 //! Two things are deliberately not faults. A clock that steps backwards is
-//! reported as [`Clamped`]; engine time never goes back and keeps moving
+//! reported as [`Clamped`]; engine time never goes back and keeps moving at the clock's rate
 //! (`actor::clock`). A power-loss WAL rewind is a snapshot
 //! with cause [`SnapshotCause::LocalRewound`]: it is expected under
 //! `synchronous=NORMAL`, and stopping would leave every later write unreplicated.

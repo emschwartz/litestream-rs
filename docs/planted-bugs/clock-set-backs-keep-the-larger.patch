@@ -1,11 +1,13 @@
+diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
+index a709859d9..115aa9ad9 100644
 --- a/crates/sim/src/run.rs
 +++ b/crates/sim/src/run.rs
-@@ -4197,7 +4197,7 @@
-             slack.saturating_sub(u64::try_from(ran).unwrap_or(0) / 2),
-         )
-     });
--    (held, left.saturating_add(back.div_ceil(2)))
-+    (held, left.max(back.div_ceil(2)))
- }
+@@ -3448,7 +3448,7 @@ impl Runner {
  
- /// Whether the engine's time has rejoined the wall clock after a step back that left it
+     fn clock_jump(&mut self, millis: i64) {
+         if millis < 0 {
+-            self.lead = self.lead.saturating_add(millis.unsigned_abs());
++            self.lead = self.lead.max(millis.unsigned_abs());
+         }
+         self.jumped = self.jumped.saturating_add(millis);
+         let to = Timestamp::from_unix_millis(self.now().unix_millis().saturating_add(millis));

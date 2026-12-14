@@ -125,7 +125,7 @@ fn cut_off_past_retention(cut: Cut) -> Failover {
     for n in B_COMMITS {
         b.commit(n);
         seen_b.extend(b.follow(&mut host_b, now, 50));
-        now = now.saturating_add(1_000);
+        now = now.max(b.reached).saturating_add(1_000);
     }
     let quiet_until = now.saturating_add(QUIET);
     while now < quiet_until {
@@ -135,8 +135,9 @@ fn cut_off_past_retention(cut: Cut) -> Failover {
     no_stop(&seen_b);
     assert_eq!(host_b.engine.reach.confirmed().map(Txid::get), Some(10));
     // Retention ran: B's level-0 files 5 to 9 are gone, covered by level 1. What stays is B's
-    // newest file, 10, the fence, and A's cap at 3, which no level-1 file will cover.
-    assert_eq!(ranges_at(&b.remote, 0), vec![(3, 3), (10, 10)]);
+    // newest file, 10, the fence. A's cap at 3, below the floor once the clock has run past
+    // retention, goes with the rest.
+    assert_eq!(ranges_at(&b.remote, 0), vec![(10, 10)]);
     assert_eq!(
         ranges_at(&b.remote, 1),
         vec![(4, 7), (8, 8), (9, 9), (10, 10)]
@@ -149,6 +150,15 @@ fn cut_off_past_retention(cut: Cut) -> Failover {
         host_b,
         now,
     }
+}
+
+/// What the replica restores is B's history, newest state included: the states retention has
+/// aged out are gone from the front, and none is A's.
+fn assert_only_bs_history_is_left(states: &[u8]) {
+    assert!(
+        B_COMMITS.ends_with(states) && states.last() == Some(&103),
+        "{states:?}"
+    );
 }
 
 /// A reaches the store again: it stops for another writer in the ticks it takes.
@@ -244,8 +254,8 @@ fn a_writer_cut_off_past_retention_that_lists_first_stops() {
     let from = a_returns(&mut fo);
     assert_eq!(puts_from(&fo.a.remote, from), 0, "A listed before any put");
     assert_eq!(fo.host_a.engine.reach.confirmed().map(Txid::get), Some(4));
-    assert_eq!(ranges_at(&fo.b.remote, 0), vec![(3, 3), (10, 10)]);
-    assert_eq!(the_replica_is_bs(&fo.b, 103), B_COMMITS);
+    assert_eq!(ranges_at(&fo.b.remote, 0), vec![(10, 10)]);
+    assert_only_bs_history_is_left(&the_replica_is_bs(&fo.b, 103));
     b_goes_on(&mut fo);
 }
 
@@ -269,16 +279,16 @@ fn a_writer_cut_off_past_retention_that_puts_first_stops() {
     );
     assert_eq!(
         ranges_at(&fo.b.remote, 0),
-        vec![(3, 3), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10)]
+        vec![(5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10)]
     );
     let left: Vec<u8> = (5..=9).map(|n| page_one_at(&fo.b.remote, n)).collect();
     assert_eq!(left, vec![50, 51, 52, 53, 54], "A's backlog under B's ids");
     assert_eq!(page_one_at(&fo.b.remote, 10), 103, "B's fence stands");
-    assert_eq!(the_replica_is_bs(&fo.b, 103), B_COMMITS);
+    assert_only_bs_history_is_left(&the_replica_is_bs(&fo.b, 103));
     b_goes_on(&mut fo);
-    assert_eq!(
-        ranges_at(&fo.b.remote, 0),
-        vec![(3, 3), (10, 10), (11, 11)],
-        "B's retention removed what A left"
+    let left = ranges_at(&fo.b.remote, 0);
+    assert!(
+        left.contains(&(11, 11)) && !left.iter().any(|(min, _)| (5..=9).contains(min)),
+        "B's retention removed what A left: {left:?}"
     );
 }

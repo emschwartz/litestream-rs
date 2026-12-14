@@ -171,7 +171,7 @@ impl Actor {
             Err(verdict) => return Ok(verdict),
         };
         // After the committed read: see `Env::clock`.
-        let stamp = env.clock.now().max(self.stamp_floor(now));
+        let stamp = self.stamp(env.clock.wall());
         let size = reader.header().page_size();
         if let Some(was) = self.engine.page_size.filter(|was| *was != size) {
             return Err(Fault::PageSizeChanged { was, now: size });
