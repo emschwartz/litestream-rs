@@ -346,6 +346,45 @@ fn a_power_loss_keeps_the_acknowledgements() {
 
 /// One page of zeros broken by two short stretches of other bytes: its LZ4 block copies the
 /// later zeros from earlier ones, and such a copy reads the same from many distances.
+/// The refusal judge's question below the tip (`Runner::after_refusal`), the boot's own
+/// (`lsr_core`'s `staged_replaced`): only a staged copy that verifies whole, at another length
+/// than the replica's object, reads as a put over the key. A copy torn to another length, one
+/// at the same length with other bytes, and a key only one side holds do not.
+#[test]
+fn only_a_whole_staged_copy_at_another_length_reads_as_a_put_over() {
+    let w = world();
+    let key = crate::testkit::fkey;
+    let (longer, torn, same_length, staged_only, remote_only) = (
+        key(0, 2, 2),
+        key(0, 3, 3),
+        key(0, 4, 4),
+        key(0, 5, 5),
+        key(0, 6, 6),
+    );
+    let bytes = |txid| crate::testkit::ltx(txid, txid, 1, 1, None);
+    for one in [longer, torn, same_length] {
+        let txid = one.range().max().get();
+        put(&w.remote_raw, &one, &bytes(txid));
+    }
+    let two_pages = |txid| crate::testkit::ltx_pages(txid, txid, &[(1, 1), (2, 7)], None);
+    assert_ne!(two_pages(2).len(), bytes(2).len());
+    put(&w.staging_raw, &longer, &two_pages(2));
+    let mut cut = two_pages(3);
+    cut.truncate(cut.len() / 2);
+    assert_ne!(cut.len(), bytes(3).len());
+    put(&w.staging_raw, &torn, &cut);
+    let other = crate::testkit::ltx(4, 4, 1, 2, None);
+    assert_eq!(other.len(), bytes(4).len());
+    assert_ne!(other, bytes(4));
+    put(&w.staging_raw, &same_length, &other);
+    put(&w.staging_raw, &staged_only, &bytes(5));
+    put(&w.remote_raw, &remote_only, &bytes(6));
+    assert!(w.staged_copy_put_over(longer).unwrap());
+    for no in [torn, same_length, staged_only, remote_only] {
+        assert!(!w.staged_copy_put_over(no).unwrap(), "{no:?}");
+    }
+}
+
 fn file_of_runs() -> Vec<u8> {
     let plain = crate::testkit::ltx(1, 1, 1, 0, None);
     let runs = |page: &mut Vec<u8>| {

@@ -1,0 +1,13 @@
+# The same plant as boot-condemns-a-torn-staged-copy, against the simulator: the refusal judge
+# (Runner::after_refusal) counts a staged copy below the refused tip as a cause only when it
+# verifies whole at another length than the replica's object (docs/decisions/D622.md), so a stop
+# over a torn copy fails the run.
+name = "boot-condemns-a-torn-staged-copy-sim"
+patch = "boot-condemns-a-torn-staged-copy"
+fix = "claude/seed-45382c86"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "torn_staged::a_torn_staged_copy_below_the_tip_is_no_cause_for_a_refusal",
+]
+unaided = 52
