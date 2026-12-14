@@ -1,5 +1,5 @@
 diff --git a/crates/store-s3/src/classify.rs b/crates/store-s3/src/classify.rs
-index 0bdebcaa4..366c3851c 100644
+index 7560169ee..8d2ae3b85 100644
 --- a/crates/store-s3/src/classify.rs
 +++ b/crates/store-s3/src/classify.rs
 @@ -22,7 +22,7 @@
@@ -11,7 +11,7 @@ index 0bdebcaa4..366c3851c 100644
  //!
  //! A DeleteObjects result lists a code per key it could not delete; those
  //! follow the same rule ([`classify_delete_failures`]), so object lock
-@@ -208,17 +208,16 @@ pub fn classify(
+@@ -216,17 +216,16 @@ pub fn classify(
      part: Option<PartNumber>,
      r: &HttpResponse,
  ) -> Result<(), StoreError> {
@@ -36,4 +36,4 @@ index 0bdebcaa4..366c3851c 100644
 +        };
      }
      let code = S3Code::from_body(r.body());
-     if code == Some(S3Code::AccessDenied) && signing_time_outside_window(r.body()) {
+     if status == 429 || code == Some(S3Code::SlowDown) {
