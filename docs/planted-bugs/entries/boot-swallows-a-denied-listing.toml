@@ -1,4 +1,4 @@
-# The boot treats a permission refusal of the replica's own listing as an empty replica and goes on: the refusal is never reported, and the simulator's sweep exemption must not hide it.
+# The boot treats a refusal of the replica's own listing as an empty replica and goes on: the refusal is never reported, and the simulator's sweep exemption must not hide it.
 name = "boot-swallows-a-denied-listing"
 fix = "claude/sweep-judge"
 package = "lsr-sim"

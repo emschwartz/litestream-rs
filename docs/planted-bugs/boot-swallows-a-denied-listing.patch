@@ -1,11 +1,12 @@
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 59f680a7b..64d5d095a 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -3455,6 +3455,12 @@
+@@ -209,6 +209,12 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
              inventory,
          )) => (state, Some(from), empty, inventory),
          Ok((listed, empty, inventory)) => (listed.state, None, empty, inventory),
-+        Err(failed) if failed.fault == Fault::StoreDenied(Denied::Permission) => (
++        Err(failed) if failed.fault == Fault::StoreDenied => (
 +            UploadState::ListFirst { confirmed: None },
 +            None,
 +            Default::default(),
