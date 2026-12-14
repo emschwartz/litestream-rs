@@ -78,7 +78,7 @@ pub struct OpenUpload {
 ///
 /// # Errors
 /// [`RawError`].
-pub(super) fn send_raw(
+pub(super) async fn send_raw(
     transport: &dyn Transport,
     builder: &RequestBuilder,
     clock: &dyn Clock,
@@ -88,7 +88,7 @@ pub(super) fn send_raw(
     body: Vec<u8>,
 ) -> Result<HttpResponse, RawError> {
     let request = builder.raw(clock.now(), method, object, query, Vec::new(), body)?;
-    let response = transport.send(request)?;
+    let response = transport.send(request).await?;
     if (200..300).contains(&response.status()) {
         Ok(response)
     } else {
@@ -103,7 +103,7 @@ pub(super) fn send_raw(
 ///
 /// # Errors
 /// [`RawError`].
-pub fn open_uploads(
+pub async fn open_uploads(
     transport: &dyn Transport,
     builder: &RequestBuilder,
     clock: &dyn Clock,
@@ -125,7 +125,8 @@ pub fn open_uploads(
             None,
             &query,
             Vec::new(),
-        )?;
+        )
+        .await?;
         let xml = std::str::from_utf8(response.body()).map_err(|_bytes| RawError::Malformed)?;
         for upload in xml_text(xml, "Upload") {
             let key = xml_text(&upload, "Key").pop().ok_or(RawError::Malformed)?;
@@ -152,7 +153,7 @@ pub fn open_uploads(
 ///
 /// # Errors
 /// [`RawError`].
-pub fn abort_upload(
+pub async fn abort_upload(
     transport: &dyn Transport,
     builder: &RequestBuilder,
     clock: &dyn Clock,
@@ -169,6 +170,7 @@ pub fn abort_upload(
         &query,
         Vec::new(),
     )
+    .await
     .map(drop)
 }
 
@@ -177,7 +179,7 @@ pub fn abort_upload(
 ///
 /// # Errors
 /// [`RawError`].
-pub fn abandon_upload(
+pub async fn abandon_upload(
     transport: &dyn Transport,
     builder: &RequestBuilder,
     clock: &dyn Clock,
@@ -193,7 +195,8 @@ pub fn abandon_upload(
         Some(key),
         &query,
         Vec::new(),
-    )?;
+    )
+    .await?;
     let id = parse_create(&created).map_err(|_xml| RawError::Malformed)?;
     let query = [("partNumber", "1"), ("uploadId", id.as_str())];
     send_raw(
@@ -204,7 +207,8 @@ pub fn abandon_upload(
         Some(key),
         &query,
         part,
-    )?;
+    )
+    .await?;
     Ok(OpenUpload {
         key: key.to_owned(),
         id,

@@ -29,10 +29,6 @@ impl Level {
     pub const SNAPSHOT: Self = Self(9);
     /// The level every sync writes first.
     pub const ZERO: Self = Self(0);
-    /// The level whose slot in the staging directory holds the files a local course staged
-    /// before any boot listed the replica (`crate::actor`'s `local` module). Staging holds
-    /// level 0 otherwise, and on a replica this is an ordinary compaction level.
-    pub(crate) const LOCAL_COURSE: Self = Self(8);
     /// The first compaction level.
     pub(crate) const ONE: Self = Self(1);
     /// The compaction levels, 1 to 8, lowest first.
@@ -323,6 +319,19 @@ impl FileInfo {
         match self.listed {
             ListedTime::Created(created_at) => Some(created_at),
             ListedTime::LastModified(_) => None,
+        }
+    }
+}
+
+impl FileInfo {
+    /// The time the listing gives the file, the only age maintenance goes by: the exact
+    /// created-at time when the listing carries one, else the last-modified time as
+    /// [`CreatedAtSource::Fallback`] (`docs/decisions/D605.md`).
+    #[must_use]
+    pub const fn listed_at(&self) -> CreatedAt {
+        match self.listed {
+            ListedTime::Created(created_at) => created_at,
+            ListedTime::LastModified(at) => CreatedAt::fallback(at),
         }
     }
 }

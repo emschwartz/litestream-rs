@@ -8,8 +8,8 @@
 //!   taken a chunk at a time), whatever the database's size and however long the chain. The gate runs a
 //!   size N and a size 4N, so a buffer that grows with the file shows as a difference,
 //!   and also caps the peak by the constants the window is made of.
-//! - A snapshot is linear in pages and in nothing else: the page checksum table and the
-//!   page plan cost a fixed number of bytes a page. The gate pins that number (issue #64
+//! - A snapshot is linear in pages and in nothing else: the file's page index costs a fixed
+//!   number of bytes a page. The gate pins that number (issue #64
 //!   asks whether the table should be bounded) and the largest chunk handed to the
 //!   upload.
 //! - Planning borrows the inventory it is given: a plan over 10^5 files holds a
@@ -36,9 +36,9 @@ use lsr_core::WriteMode;
 use lsr_core::conformance::block_on;
 use lsr_core::{
     AsOfPlanner, BatchKind, CreatedAt, DatabaseSink, FakeWal, FileInfo, FileKey, Inventory,
-    KeyTarget, Level, ListedTime, Listing, ObjectStore, PageChecksumTable, PageLimit, PageSource,
-    PlanOutcome, ReadLen, ReadStream, RestoreTarget, SourceError, Step, StepEnd, StoreError,
-    SyncConfig, Synced, Upload, build_listing, plan, restore, sync_step,
+    KeyTarget, Level, ListedTime, Listing, ObjectStore, PageLimit, PageSource, PlanOutcome,
+    ReadLen, ReadStream, RestoreTarget, SourceError, Step, StepEnd, StoreError, SyncConfig, Synced,
+    Upload, build_listing, plan, restore, sync_step,
 };
 use lsr_ltx::{
     DbChecksum, DbPages, Encoder, Header, HeaderFields, PageNo, PageRef, PageSize, Timestamp, Txid,
@@ -601,7 +601,6 @@ pub fn snapshot_run(pages: u32) -> SnapshotRun {
         lsr_core::CommittedRead::new(wal.committed_end(), wal.backfilled(), wal.epoch()).unwrap();
     let mut reader = WalReader::open(Cursor::new(bytes)).unwrap();
     let mut db = GeneratedDb { pages };
-    let mut table = PageChecksumTable::new();
     let void = Void::default();
     let step = Step::Snapshot {
         after: None,
@@ -615,7 +614,6 @@ pub fn snapshot_run(pages: u32) -> SnapshotRun {
             &mut reader,
             committed,
             &mut db,
-            &mut table,
             &void,
             &SyncConfig::default(),
             stamp(),
@@ -635,14 +633,12 @@ pub fn snapshot_run(pages: u32) -> SnapshotRun {
     }
 }
 
-/// Bytes a snapshot holds for each page of the database, in the page checksum table
-/// and the encoder's page index. The table is one 8-byte slot a page and the index about
-/// nine varint bytes, so the law is linear in the database's pages and its floor is 17
-/// bytes a page (74 MiB measured at 16 GiB of 4 KiB pages: 18). The plan holds nothing a page costs: it
-/// is walked, never listed. Measured: 16 to 18 bytes a page; the ceiling is that plus about
-/// 15%, so a listed plan, a map table, a copied index, or holding page contents (4096 bytes a
-/// page) breaks it.
-pub const SNAPSHOT_BYTES_PER_PAGE: usize = 20;
+/// Bytes a snapshot holds for each page of the database, in the encoder's page index (about
+/// nine varint bytes), so the law is linear in the database's pages. The plan holds nothing a
+/// page costs: it is walked, never listed. Measured: 9 bytes a page (8 in the sliced-job gate);
+/// the ceiling is 10, about 11% over, so a listed plan, a per-page table, a copied index, or
+/// holding page contents (4096 bytes a page) breaks it.
+pub const SNAPSHOT_BYTES_PER_PAGE: usize = 10;
 
 /// The most one `Upload::write` may carry, the last included: a snapshot streams its pages
 /// and then its index in pieces of about 256 KiB (measured: 271 KiB), so no write is a file
@@ -773,7 +769,7 @@ pub const RETENTION_BYTES_PER_FILE: usize = 12;
 /// Checks that retention over `files` files, down to the self-check that the delete
 /// leaves a restorable history, copies none of them.
 pub fn assert_retention_borrows(files: usize) {
-    use lsr_core::{Due, Job, L0Retention, MaintainState, Maintenance, ResolvedCreatedAt, due};
+    use lsr_core::{Due, Job, L0Retention, MaintainState, Maintenance, due};
     let day = std::time::Duration::from_secs(86_400);
     let hour = std::time::Duration::from_secs(3_600);
     let config = Maintenance::new(vec![hour], day, day, L0Retention::After(hour)).unwrap();
@@ -786,22 +782,10 @@ pub fn assert_retention_borrows(files: usize) {
         .max()
         .unwrap();
     let now = Timestamp::from_unix_millis(newest.unix_millis() + 7 * 86_400_000);
-    let mut state = MaintainState::default();
-    let (decided, peak) = peak_of(|| {
-        due(
-            &inventory,
-            now,
-            &config,
-            None,
-            &mut state,
-            &ResolvedCreatedAt::default(),
-        )
-    });
+    let state = MaintainState::default();
+    let (decided, peak) = peak_of(|| due(&inventory, now, &config, None, &state));
     eprintln!("retention over {files} files: +{} KiB", peak.extra >> 10);
-    assert!(
-        matches!(decided, lsr_core::Resolve::Done(Due::Run(Job::Delete(_)))),
-        "{decided:?}"
-    );
+    assert!(matches!(decided, Due::Run(Job::Delete(_))), "{decided:?}");
     assert!(
         peak.extra <= PLAN_CAP + RETENTION_BYTES_PER_FILE * files,
         "retention held {} bytes for {files} files",
@@ -823,9 +807,4 @@ fn the_planning_fixture_has_the_shape_it_claims() {
     assert_eq!((count(0), count(1), count(2), count(9)), (900, 90, 9, 10));
     let by_level: BTreeMap<u8, usize> = [0, 1, 2, 9].into_iter().map(|l| (l, count(l))).collect();
     assert_eq!(by_level.values().sum::<usize>(), inventory.files().len());
-}
-/// A store that says nothing of its disk is a store with no free-space answer: the default.
-#[test]
-fn a_store_that_does_not_say_has_no_free_space_answer() {
-    assert_eq!(Spool::build(2, 0, 1).free_bytes(), None);
 }

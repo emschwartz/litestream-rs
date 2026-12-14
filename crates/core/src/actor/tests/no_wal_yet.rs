@@ -32,7 +32,7 @@ fn restored_with_no_wal(snapshot_due: bool) -> (Rig, Actor) {
             .collect();
         block_on(rig.remote.inner.delete(&keys)).unwrap();
     }
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(3).unwrap()));
     (rig, actor)
 }

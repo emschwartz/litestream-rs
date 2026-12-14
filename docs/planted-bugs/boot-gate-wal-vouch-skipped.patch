@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index e104742..006e701 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -4022,7 +4022,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
      let vouched = matches!(
          verdict,

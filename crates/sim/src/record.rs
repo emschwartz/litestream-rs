@@ -13,7 +13,7 @@
 use std::io::ErrorKind;
 use std::time::Duration;
 
-use lsr_core::{Denied, SourceError, SourceOp, StoreError, StoreOp};
+use lsr_core::{SourceError, SourceOp, StoreError, StoreOp};
 use lsr_ltx::{PageNo, PageSize};
 
 use crate::generate::{
@@ -66,7 +66,7 @@ const IMPORTS: &[(&str, &[&str])] = &[
     ("std::time", &["Duration"]),
     (
         "lsr_core",
-        &["Denied", "SourceError", "SourceOp", "StoreError", "StoreOp"],
+        &["Denial", "SourceError", "SourceOp", "StoreError", "StoreOp"],
     ),
     ("lsr_ltx", &["PageNo", "PageSize"]),
     (
@@ -261,10 +261,10 @@ fn store_error(err: &StoreError) -> Result<String, Unprintable> {
             store_op(*op),
             retry_after.map_or_else(|| Ok("None".to_owned()), duration)?
         )),
-        StoreError::Denied { op, why } => Ok(format!(
-            "StoreError::Denied {{ op: {}, why: {} }}",
+        StoreError::Denied { op, denial } => Ok(format!(
+            "StoreError::Denied {{ op: {}, denial: Denial::said({:?}) }}",
             store_op(*op),
-            denied(*why)
+            denial.message()
         )),
         StoreError::Refused { op, status } => Ok(format!(
             "StoreError::Refused {{ op: {}, status: {status} }}",
@@ -283,16 +283,6 @@ fn store_error(err: &StoreError) -> Result<String, Unprintable> {
         | StoreError::ObjectTooLarge { .. }
         | StoreError::RootRefused { .. }
         | StoreError::Corrupt { .. } => Err(Unprintable(format!("{err:?}"))),
-    }
-}
-
-const fn denied(why: Denied) -> &'static str {
-    match why {
-        Denied::Credentials => "Denied::Credentials",
-        Denied::Permission => "Denied::Permission",
-        Denied::ClockSkew => "Denied::ClockSkew",
-        Denied::BucketMissing => "Denied::BucketMissing",
-        Denied::Tls => "Denied::Tls",
     }
 }
 
@@ -363,7 +353,6 @@ fn env(fault: EnvFault) -> Result<String, Unprintable> {
         EnvFault::UnlinkWal => "EnvFault::UnlinkWal".to_owned(),
         EnvFault::EmptyDatabase => "EnvFault::EmptyDatabase".to_owned(),
         EnvFault::TruncateFails => "EnvFault::TruncateFails".to_owned(),
-        EnvFault::FlipDatabasePage(pgno) => format!("EnvFault::FlipDatabasePage({pgno})"),
         EnvFault::DriverWritesNothing => "EnvFault::DriverWritesNothing".to_owned(),
     })
 }

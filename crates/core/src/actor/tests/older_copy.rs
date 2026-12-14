@@ -1,10 +1,13 @@
-//! A boot over a brand-new meta directory whose database is an older copy of the replica's:
-//! the replicator's counter in it is below the replica's, so it is not the replica plus more and
-//! the boot stops (`crate::identity`, `docs/decisions/D214.md`). The ordinary histories still
-//! carry on: the database ahead of the replica, and one whose counter cannot be compared.
+//! A boot over a brand-new meta directory is judged by the replicator's counter alone
+//! (`crate::identity`, `docs/decisions/D609.md`): below the replica's, or no counter table at
+//! all, is an older copy or another database and the boot stops; at or above it carries on with
+//! a snapshot, and so does a counter that cannot be compared. A kept working folder over a lost
+//! WAL is not checked: it follows the database file, as Go does.
 
 use super::*;
-use crate::identity::counter::build::{counter_page, empty_counter_page, schema_page};
+use crate::identity::counter::build::{
+    counter_page, empty_counter_page, empty_schema_page, schema_page,
+};
 use crate::{SnapshotCauseKind, TakeoverRecord};
 
 fn tx(n: u64) -> Txid {
@@ -56,7 +59,7 @@ fn redeployed_with(two: Vec<u8>) -> Rig {
 }
 
 fn stops(rig: &mut Rig) {
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
         seen.last(),
@@ -68,7 +71,7 @@ fn stops(rig: &mut Rig) {
 }
 
 fn carries_on(rig: &mut Rig) {
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let seen = rig.follow(&mut actor, T0 + 2, 50);
     assert!(
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
@@ -109,6 +112,23 @@ fn a_database_with_a_counter_at_or_above_the_replicas_carries_on() {
     }
 }
 
+/// The snapshot above the replica holds the database as it is: the latest restore reads the
+/// commits the replica never got,.
+#[test]
+fn the_snapshot_above_the_replica_restores_the_database_as_it_is() {
+    let mut rig = redeployed();
+    rig.db.write_page(pg(2), &counter_page(PS, TIP_SEQ + 1));
+    rig.db.write_page(pg(3), &vec![0x44; PS.bytes()]);
+    let mut actor = Actor::new(cfg());
+    rig.follow(&mut actor, T0 + 2, 50);
+    let page_three = |target| {
+        let sink = MemSink::new();
+        block_on(restore(&rig.remote.inner, target, sink.clone())).unwrap();
+        sink.published().unwrap().page(3).unwrap()[0]
+    };
+    assert_eq!(page_three(RestoreTarget::Latest), 0x44);
+}
+
 /// The window the rule leaves: a backup taken after the replica's last counter bump, before
 /// the commits that followed it, holds the replica's counter and older data, and carries on.
 /// This test pins that: what a copy that late costs is in `docs/decisions/D214.md`.
@@ -119,14 +139,28 @@ fn an_older_copy_taken_after_the_last_bump_carries_on() {
     carries_on(&mut rig);
 }
 
-/// No counter to read locally (the schema names none): the rule has no evidence and the two
-/// older tests decide, as they did before.
+/// Another database, or an empty one: its schema names no counter table, so it is not the
+/// replica's database and the boot stops. So does a file with no pages at all.
 #[test]
-fn a_database_whose_schema_names_no_counter_is_judged_as_before() {
+fn a_database_with_no_counter_table_stops() {
+    let mut rig = redeployed();
+    rig.db.write_page(pg(1), &empty_schema_page(PS));
+    stops(&mut rig);
+    let mut rig = redeployed();
+    rig.wal.remove_file();
+    rig.db.set_page_count(0);
+    stops(&mut rig);
+}
+
+/// A schema page the walk does not understand gives no evidence: the boot carries on, says so,
+/// and snapshots above the replica.
+#[test]
+fn a_database_whose_schema_cannot_be_read_gives_no_evidence() {
     let mut rig = redeployed();
     rig.db.write_page(pg(1), &vec![1; PS.bytes()]);
     rig.db.write_page(pg(3), &vec![3; PS.bytes()]);
     carries_on(&mut rig);
+    assert_eq!(rig.uncompared, [tx(6)]);
 }
 
 /// The counter's page is not a counter in the replica (its root moved): no evidence either.
@@ -142,7 +176,7 @@ fn a_replica_whose_page_is_not_the_counter_gives_no_evidence() {
 #[test]
 fn a_takeover_record_short_of_the_replica_still_stops() {
     let mut rig = redeployed();
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     actor.remember_takeover(TakeoverRecord::through(tx(4)));
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
@@ -197,81 +231,41 @@ fn boot(rig: &mut Rig, actor: &mut Actor) -> Tick {
     rig.tick(actor, T0 + 2)
 }
 
-/// Issue 541: the working folder is kept, the database is put back from an older copy and its
-/// WAL removed while the engine is down. The copy's counter is below the replica's, so it is an
-/// ancestor, not the replica plus more, and the start stops as a brand-new working folder's
-/// does (`docs/decisions/D397.md`). Before, it took a `WalMissing` snapshot of the older state
-/// as the newest. The walk reads at most four replica files and lists nothing more.
+/// Issue 541, as Go treats it: the working folder is kept, the database is put back from an
+/// older copy and its WAL removed while the engine is down. The start follows the database file
+/// with a `WalMissing` snapshot, with no counter check and no request for one
+/// (`docs/decisions/D609.md`). So does a WAL in a new generation instead of none.
 #[test]
-fn an_older_copy_with_the_working_folder_kept_stops() {
+fn an_older_copy_with_the_working_folder_kept_follows_the_database_file() {
     let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
-    let mut actor = Actor::new(go_like());
-    let (reads, lists) = (rig.remote.reads.lock().unwrap().len(), rig.remote.lists());
+    let mut actor = Actor::new(cfg());
+    let reads = rig.remote.reads.lock().unwrap().len();
     let tick = boot(&mut rig, &mut actor);
-    assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
-    assert_eq!(actor.refused_through(), Some(tx(6)));
-    // Staging still holds the counter's newest copy: the replica read is the boot's own read
-    // of its newest level-0 file, and the listing is the boot's own.
-    assert_eq!(rig.remote.reads.lock().unwrap().len() - reads, 1);
-    assert_eq!(rig.remote.lists() - lists, BOOT_LISTS);
-    assert!(rig.uncompared.is_empty());
-}
-
-/// The listings one boot makes: one per level.
-const BOOT_LISTS: u32 = 10;
-
-/// The same with the staged files that held the counter pruned, as they are once level 1 holds
-/// them: the walk reads the replica's newest files, at most [`COUNTER_FILES`] reads more than
-/// the boot makes anyway, and no listing more.
-///
-/// [`COUNTER_FILES`]: crate::identity::COUNTER_FILES
-#[test]
-fn an_older_copy_kept_stops_when_only_the_replica_holds_the_counter() {
-    let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
-    let pruned: Vec<FileKey> = Rig::files(&rig.staging, Level::ZERO)
-        .iter()
-        .map(|info| info.key)
-        .filter(|key| key.range().max() < tx(6))
-        .collect();
-    assert!(!pruned.is_empty());
-    block_on(rig.staging.inner.delete(&pruned)).unwrap();
-    let mut actor = Actor::new(go_like());
-    let (reads, lists) = (rig.remote.reads.lock().unwrap().len(), rig.remote.lists());
-    let tick = boot(&mut rig, &mut actor);
-    assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
-    let read = rig.remote.reads.lock().unwrap().len() - reads;
-    assert!(
-        (2..=1 + crate::identity::COUNTER_FILES).contains(&read),
-        "{read} reads"
-    );
-    assert_eq!(rig.remote.lists() - lists, BOOT_LISTS);
-}
-
-/// A WAL in a new generation instead of none (a checkpoint by the application restarted it,
-/// then it wrote): the same check, the same stop for an older copy, and no stop for the
-/// ordinary history where the counter is the replica's.
-#[test]
-fn a_kept_start_over_a_new_wal_generation_checks_the_counter_too() {
-    for (local, stops) in [(TIP_SEQ - 2, true), (TIP_SEQ, false)] {
-        let mut rig = kept_until_down(counter_page(PS, local), vec![0x44; PS.bytes()]);
-        rig.wal.force_restart();
-        rig.wal.append_tx(&[(pg(6), vec![0x66; PS.bytes()])], nz(6));
-        let mut actor = Actor::new(go_like());
-        let tick = boot(&mut rig, &mut actor);
-        if stops {
-            assert_eq!(tick, Tick::Stopped(StopCause::OtherWriter));
-        } else {
-            assert_eq!(
-                tick,
-                Tick::Ran {
-                    event: Event::Booted {
-                        cause: Some(SnapshotCause::GenerationChanged)
-                    },
-                    next: Next::Now,
-                }
-            );
+    assert_eq!(
+        tick,
+        Tick::Ran {
+            event: Event::Booted {
+                cause: Some(SnapshotCause::WalMissing)
+            },
+            next: Next::Now,
         }
-    }
+    );
+    // Only the boot's own read of the replica's newest level-0 file.
+    assert_eq!(rig.remote.reads.lock().unwrap().len() - reads, 1);
+    assert!(rig.uncompared.is_empty());
+    let mut rig = kept_until_down(counter_page(PS, TIP_SEQ - 2), vec![0x44; PS.bytes()]);
+    rig.wal.force_restart();
+    rig.wal.append_tx(&[(pg(6), vec![0x66; PS.bytes()])], nz(6));
+    let tick = boot(&mut rig, &mut Actor::new(cfg()));
+    assert_eq!(
+        tick,
+        Tick::Ran {
+            event: Event::Booted {
+                cause: Some(SnapshotCause::GenerationChanged)
+            },
+            next: Next::Now,
+        }
+    );
 }
 
 /// The ordinary history the check must not stop (BOOT-7, issue 316): the application's last
@@ -281,7 +275,7 @@ fn a_kept_start_over_a_new_wal_generation_checks_the_counter_too() {
 fn the_applications_last_close_with_the_working_folder_kept_carries_on() {
     for local in [TIP_SEQ, TIP_SEQ + 1] {
         let mut rig = kept_with(counter_page(PS, local), vec![0x44; PS.bytes()]);
-        let mut actor = Actor::new(go_like());
+        let mut actor = Actor::new(cfg());
         let tick = boot(&mut rig, &mut actor);
         assert_eq!(
             tick,
@@ -296,53 +290,6 @@ fn the_applications_last_close_with_the_working_folder_kept_carries_on() {
     }
 }
 
-/// An operator who answers the stop with `lsr trust-local` (a takeover record through the
-/// replica's newest transaction) gets the snapshot the start took before.
-#[test]
-fn trust_local_answers_the_stop_for_an_older_copy_kept() {
-    let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
-    let mut actor = Actor::new(go_like());
-    actor.remember_takeover(TakeoverRecord::through(tx(6)));
-    let tick = boot(&mut rig, &mut actor);
-    assert!(
-        matches!(
-            tick,
-            Tick::Ran {
-                event: Event::Booted {
-                    cause: Some(SnapshotCause::WalMissing)
-                },
-                ..
-            }
-        ),
-        "{tick:?}"
-    );
-}
-
-/// A database whose schema names no counter gives no evidence: the start goes on as before and
-/// says so at debug level.
-#[test]
-fn a_kept_start_with_no_local_counter_carries_on_and_says_so() {
-    let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
-    rig.db.write_page(pg(1), &vec![1; PS.bytes()]);
-    let mut actor = Actor::new(go_like());
-    let tick = boot(&mut rig, &mut actor);
-    assert!(!matches!(tick, Tick::Stopped(_)), "{tick:?}");
-    assert_eq!(rig.uncompared, [tx(6)]);
-}
-
-/// Nothing bumps the counter before the check reads it: the engine's own bump for a missing WAL
-/// comes in the first sync after the boot, and neither SQLite's open nor the engine's writes
-/// one before. So a copy only one bump behind still reads as below the replica and stops.
-#[test]
-fn an_older_copy_one_bump_behind_with_the_working_folder_kept_stops() {
-    let mut rig = kept_with(counter_page(PS, TIP_SEQ - 1), vec![3; PS.bytes()]);
-    let mut actor = Actor::new(go_like());
-    assert_eq!(
-        boot(&mut rig, &mut actor),
-        Tick::Stopped(StopCause::OtherWriter)
-    );
-}
-
 /// A disk that lies about the engine's WAL sync and then loses power drops frames the replica
 /// already holds, the counter bump among them, while the database file never got it. The WAL's
 /// header survives (it was synced when its generation began), so the boot finds a rewind
@@ -352,7 +299,7 @@ fn a_lying_disk_that_loses_the_bump_frame_is_a_rewind_not_an_older_copy() {
     let mut rig = kept_until_down(counter_page(PS, TIP_SEQ - 1), vec![3; PS.bytes()]);
     let frames = rig.wal.committed().unwrap().end().offset().frame_index();
     rig.wal.lose_frames_from(frames - 2);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     let tick = boot(&mut rig, &mut actor);
     assert!(
         matches!(

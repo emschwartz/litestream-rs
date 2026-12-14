@@ -13,7 +13,6 @@ use lsr_ltx::{Timestamp, Txid};
 use super::Actor;
 use crate::fault::{DegradedCause, StopCause};
 use crate::inventory::EmptyLevels;
-use crate::layout::FileKey;
 use crate::maintain::{Job, MaintainState, Remembered, RetentionMode};
 use crate::verify::LivePages;
 
@@ -80,9 +79,8 @@ pub struct Degraded {
 /// process restarts, D79): every later success is a replacing write.
 const fn outlasts_success(cause: DegradedCause) -> bool {
     match cause {
-        DegradedCause::DatabasePageMismatch { .. }
-        | DegradedCause::ConditionalWritesUnsupported => true,
-        DegradedCause::StoreDenied(_)
+        DegradedCause::ConditionalWritesUnsupported => true,
+        DegradedCause::StoreDenied
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
         | DegradedCause::RootRefused(_)
@@ -220,10 +218,7 @@ impl Retry {
     }
 
     /// A success: the next failure starts from the first attempt, and the
-    /// task is no longer degraded, unless by a database page that did not
-    /// match (shipping the file's bytes is the success, and the page stays
-    /// reported until the table no longer holds it as mismatched,
-    /// [`Tasks::page_matches_again`]) or by a store without create-only writes
+    /// task is no longer degraded, unless by a store without create-only writes
     /// (every later success is a replacing write, until the process restarts),
     /// or by a regression (until a listing shows the replica whole).
     pub(super) fn succeed(&mut self) {
@@ -305,21 +300,6 @@ impl Tasks {
             .any(|task| self.get(*task).degraded().is_some())
     }
 
-    /// The page checksum table holds no mismatched page any more (a WAL frame
-    /// rewrote it, the table was emptied, or an operator accepted it): no task
-    /// is degraded by one.
-    pub(super) fn page_matches_again(&mut self) {
-        for task in Task::ALL {
-            let retry = self.get_mut(task);
-            if retry
-                .degraded
-                .is_some_and(|was| matches!(was.cause, DegradedCause::DatabasePageMismatch { .. }))
-            {
-                retry.degraded = None;
-            }
-        }
-    }
-
     /// Lets every passed wait go (W1: a passed deadline is work, not a wait).
     pub(super) fn expire(&mut self, now: Timestamp) {
         for task in Task::ALL {
@@ -379,7 +359,7 @@ impl Live {
 /// could change its answer.
 #[derive(Clone, Debug)]
 pub(super) struct Maintain {
-    /// The planner's per-level backoff and distrusted outputs.
+    /// The planner's per-level backoff.
     pub(super) state: MaintainState,
     /// A job, a boot or a setting changed what a listing would decide: the
     /// next maintenance tick lists.
@@ -390,14 +370,6 @@ pub(super) struct Maintain {
     /// The last transaction of the replica's level 1 in the last listing;
     /// `None` before the first. A staged file at or below it was compacted.
     pub(super) level_one: Option<Txid>,
-    /// The read-back of the newest file per level is still owed: set at
-    /// every boot and after a store refused an output or a snapshot against its
-    /// checksum, cleared by the first listing that finds them all sound.
-    pub(super) read_back_owed: bool,
-    /// A newest file whose last read-back failed verification. One failed
-    /// read says nothing about the stored bytes, so the read-back acts on the
-    /// file only when a read on a later maintenance tick fails too.
-    pub(super) suspect: Option<FileKey>,
     /// Uploads run since prune or a maintenance listing last did work; at [`FAIR_SHARE`]
     /// they take the next unit ahead of uploads. Counted per process, so a boot with a
     /// backlog gets its first turn after that many uploads.
@@ -435,8 +407,6 @@ impl Default for Maintain {
             stale: true,
             until: None,
             level_one: None,
-            read_back_owed: true,
-            suspect: None,
             passed_over: 0,
             snapshot_waits: false,
             snapshot_retry: None,

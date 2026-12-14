@@ -10,10 +10,8 @@ use lsr_config::{
     Credentials, DbPlan, Env, Expand, GoConfig, MapProblemKind, Plan, ReplicaPlan, ReplicaProblem,
     plan,
 };
-use lsr_core::{
-    Interval, L0Retention, Maintenance, OtherWriter, Response, Responses, RetentionMode,
-};
-use lsr_replica::{IfReplicationStops, MaxUnreplicatedAge, NonZeroDuration};
+use lsr_core::{Interval, L0Retention, Maintenance, RetentionMode};
+use lsr_replica::{IfReplicationStops, NonZeroDuration};
 use lsr_store_s3::{Provider, UrlStyle};
 use tempfile::TempDir;
 
@@ -104,7 +102,6 @@ fn an_entry_with_no_settings_gets_go_s_defaults() {
         NonZeroU64::new(64 << 20)
     );
     assert_eq!(config.sync_limits.files_per_upload, NonZeroU32::new(256));
-    assert_eq!(config.responses, Responses::GO_LIKE);
     assert_eq!(config.shutdown_grace, Duration::from_secs(30));
     assert_eq!(
         config.verify_interval, None,
@@ -305,50 +302,6 @@ fn validation_interval_is_the_scheduled_verify_s_and_zero_is_off() {
     assert_eq!(every("validation-interval: 10m"), None);
 }
 
-#[test]
-fn responses_override_go_s_one_by_one() {
-    let db = one(&format!(
-        "litestream-rs:\n  responses:\n    credentials: stop\n    other-writer: continue-and-interleave-histories\n{}",
-        db_with("")
-    ));
-    let responses = db.config().responses;
-    assert_eq!(responses.credentials, Response::Stop);
-    assert_eq!(responses.store_refused, Response::KeepTrying);
-    assert_eq!(
-        responses.other_writer,
-        OtherWriter::ContinueAndInterleaveHistories
-    );
-}
-
-/// Each kind of access refusal has its own key, which sets its field and no other.
-#[test]
-fn each_kind_of_access_refusal_has_its_own_response() {
-    let keys = [
-        "credentials",
-        "permission-denied",
-        "clock-skew",
-        "bucket-missing",
-        "tls",
-    ];
-    for key in keys {
-        let db = one(&format!(
-            "litestream-rs:\n  responses:\n    {key}: stop\n{}",
-            db_with("")
-        ));
-        let r = db.config().responses;
-        let stops = [
-            r.credentials,
-            r.permission_denied,
-            r.clock_skew,
-            r.bucket_missing,
-            r.tls,
-        ]
-        .map(|response| response == Response::Stop);
-        let want = keys.map(|other| other == key);
-        assert_eq!(stops, want, "{key}");
-    }
-}
-
 /// A Rust-only setting: the application's `wal_autocheckpoint`, SQLite's 1000 unless stated.
 #[test]
 fn app_autocheckpoint_defaults_to_sqlite_s_and_can_be_off() {
@@ -376,33 +329,33 @@ fn app_autocheckpoint_defaults_to_sqlite_s_and_can_be_off() {
     );
 }
 
-/// The fail-stop setting: `hold-start` and 10 minutes unless
-/// stated; an unknown value, or a bound below five minutes, is refused.
+/// The fail-stop setting: `hold-start` unless stated; an unknown value, `stop-app` included
+/// (`docs/decisions/D603.md`), is refused.
 #[test]
-fn if_replication_stops_defaults_to_hold_start_and_the_bound_to_ten_minutes() {
+fn if_replication_stops_defaults_to_hold_start() {
     let config = |head: &str| one(&format!("{head}{}", db_with(""))).config().clone();
     let default = config("");
     assert_eq!(default.if_replication_stops, IfReplicationStops::HoldStart);
-    assert_eq!(default.max_unreplicated_age, MaxUnreplicatedAge::DEFAULT);
     for (value, want) in [
         ("report", IfReplicationStops::Report),
         ("hold-start", IfReplicationStops::HoldStart),
-        ("stop-app", IfReplicationStops::StopApp),
     ] {
         let got = config(&format!(
             "litestream-rs:\n  if-replication-stops: {value}\n"
         ));
         assert_eq!(got.if_replication_stops, want, "{value}");
     }
-    let bound = config("litestream-rs:\n  max-unreplicated-age: 1h\n").max_unreplicated_age;
-    assert_eq!(bound.get(), std::time::Duration::from_secs(3600));
     for (head, key) in [
         (
             "litestream-rs:\n  if-replication-stops: always\n",
             "if-replication-stops",
         ),
         (
-            "litestream-rs:\n  max-unreplicated-age: 4m59s\n",
+            "litestream-rs:\n  if-replication-stops: stop-app\n",
+            "if-replication-stops",
+        ),
+        (
+            "litestream-rs:\n  max-unreplicated-age: 1h\n",
             "max-unreplicated-age",
         ),
     ] {

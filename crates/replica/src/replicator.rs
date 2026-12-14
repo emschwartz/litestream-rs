@@ -65,7 +65,6 @@ pub(crate) struct Commands {
     pub(crate) snapshot: bool,
     pub(crate) final_retention: bool,
     pub(crate) final_snapshot: bool,
-    pub(crate) accept_pages: bool,
     pub(crate) sink: Option<Box<dyn EventSink>>,
 }
 
@@ -435,6 +434,9 @@ impl Replicator {
                 shared.update(|state| state.health.writes = Writes::Blocked(why));
             }
         }
+        // Built here, so a runtime that cannot start fails the start as a thread would.
+        let tokio =
+            crate::exec::runtime().map_err(|err| StartError::Thread { kind: err.kind() })?;
         let worker = Worker::new(
             Arc::clone(shared),
             sqlite,
@@ -444,6 +446,7 @@ impl Replicator {
             store,
             config,
             runtime,
+            tokio,
             events,
             meta_lock,
             takeover,
@@ -565,14 +568,6 @@ impl Replicator {
             .command(|commands| commands.final_snapshot = true);
     }
 
-    /// An operator accepts the database file as it is: every page the page checksum table
-    /// found changed without a WAL frame (the degraded cause
-    /// `DegradedCause::DatabasePageMismatch`) is trusted with the bytes it now holds, and the
-    /// degradation and the kept restore point it held go.
-    pub fn accept_database_pages(&self) {
-        self.shared.command(|commands| commands.accept_pages = true);
-    }
-
     /// Sends every event from the thread's next turn on to `sink`, replacing the sink before
     /// it. Events the thread emitted before it took the sink, the first boot's among them,
     /// went to the sink before it (or nowhere): give the first sink to
@@ -636,6 +631,7 @@ impl Replicator {
 fn snapshot(state: &State, died: bool, meters: &Meters) -> Health {
     let mut health = state.health.clone();
     health.counters.store = meters.read();
+    health.denial = meters.denial();
     if died {
         health.phase = Phase::Gone(Gone::ThreadDied);
     }

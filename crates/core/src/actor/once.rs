@@ -125,29 +125,19 @@ impl Actor {
             .kept
             .clock
             .map_or(now, super::clock::EngineClock::stamp_floor);
-        let written = write_snapshot(
-            &proof,
-            &mut *env.wal,
-            &mut *env.db,
-            &mut self.engine.pages,
-            env.remote,
-            stamp,
-        )
-        .await;
+        let written = write_snapshot(&proof, &mut *env.wal, &mut *env.db, env.remote, stamp).await;
         Some(match written {
             Ok(info) => {
                 self.kept.final_snapshot = FinalSnapshot::Written(info);
-                self.snapshot_written(info, now, 0)
+                self.snapshot_written(info, now)
             }
             Err(failed) => {
-                if failed.fault.leaves_bad_snapshot()
-                    && crate::publish::remove_one(env.remote, failed.key, Why::RejectedSnapshot)
-                        .await
-                        .is_err()
-                {
-                    self.engine.maintain.state.distrust_snapshot(failed.key);
+                if failed.fault.leaves_bad_snapshot() {
+                    drop(
+                        crate::publish::remove_one(env.remote, failed.key, Why::RejectedSnapshot)
+                            .await,
+                    );
                 }
-                self.owe_read_back(failed.fault);
                 self.kept.final_snapshot =
                     FinalSnapshot::Failed(FinalSnapshotFailure::Fault(failed.fault));
                 self.drained()
@@ -166,6 +156,6 @@ impl Actor {
             return self.drained();
         }
         self.kept.final_snapshot = FinalSnapshot::Asked { tries };
-        self.ran_maintained(MaintainedEvent::Waiting { held: None }, 0, now)
+        self.ran_maintained(MaintainedEvent::Waiting { held: None }, now)
     }
 }

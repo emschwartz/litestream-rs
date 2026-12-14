@@ -11,12 +11,8 @@
 //!   as [`FinalRetention::Held`], so the caller exits 1 naming it;
 //! - ages are measured from the replica's newest created-at time when that is behind the clock
 //!   (the planner's anchor), so on an idle replica snapshots Go would delete are kept;
-//! - each level's last file is kept, as Go keeps it;
-//! - the newest file of each level is read back before the first delete if the engine still
-//!   owes that read-back (a boot always does: a drain runs no maintenance). A file that does not
-//!   verify, or a read that fails, ends the pass as [`FinalRetention::Failed`] with nothing
-//!   deleted, because every delete here rests on the newest file of its level being sound
-//!   (docs/decisions/D293.md).
+//! - each level's last file is kept, as Go keeps it. The newest file of each level is not read
+//!   back first, as Go does not (docs/decisions/D606.md).
 //!
 //! With retention switched off nothing is deleted ([`FinalRetention::Off`]), as Go deletes
 //! nothing remote then. A failed listing, created-at read or delete ends the pass as
@@ -27,15 +23,11 @@
 use lsr_ltx::Timestamp;
 
 use super::{Actor, Env, MaintainedEvent, Tick};
-use crate::created_at::{ResolvedCreatedAt, resolve_knowing};
 use crate::fault::Fault;
 use crate::fault::role::Role;
 use crate::inventory::Inventory;
 use crate::layout::FileKey;
-use crate::maintain::{
-    OnceRetention, Outcome, ReadBack, RetentionHold, RetentionMode, once_retention, read_back,
-    run_delete,
-};
+use crate::maintain::{OnceRetention, Outcome, RetentionHold, once_retention, run_delete};
 use crate::source::{Checkpointer, PageSource, WalSource};
 
 /// Delete jobs in a row that begin with the same key before the pass stops as stuck.
@@ -136,44 +128,18 @@ impl Actor {
                 return Some(self.retention_ended(FinalRetention::Failed { deleted, fault }));
             }
         };
-        // Extra requests beyond Go's, two small reads a level: Go deletes older files on the
-        // strength of each level's newest file without reading it, so a newest file a store cut
-        // short or damaged would cost the files that could still restore (D293).
-        let enforcing = self.kept.cfg.maintenance.retention() == RetentionMode::Enforce;
-        if enforcing && self.engine.maintain.read_back_owed {
-            match read_back(env.remote, &inventory).await {
-                Ok(ReadBack::Sound(from)) => {
-                    self.engine.maintain.state.note_read_back(from);
-                    self.engine.maintain.read_back_owed = false;
-                }
-                Ok(ReadBack::Rotten { .. }) => {
-                    let fault = Fault::RemoteCorrupt;
-                    return Some(self.retention_ended(FinalRetention::Failed { deleted, fault }));
-                }
-                Err(fault) => {
-                    return Some(self.retention_ended(FinalRetention::Failed { deleted, fault }));
-                }
-            }
-        }
         let published = self.engine.reach.confirmed();
         self.engine
             .maintain
             .state
             .set_kept_restore_point(self.kept.kept_restore_point());
-        let decided = {
-            let (cfg, state) = (&self.kept.cfg.maintenance, &self.engine.maintain.state);
-            let mut step = |resolved: &ResolvedCreatedAt| {
-                once_retention(&inventory, now, cfg, published, state, resolved)
-            };
-            resolve_knowing(env.remote, &mut self.engine.known, &mut step).await
-        };
-        let decided = match decided {
-            Ok(decided) => decided.value,
-            Err(err) => {
-                let fault = Fault::from_created_at(&err);
-                return Some(self.retention_ended(FinalRetention::Failed { deleted, fault }));
-            }
-        };
+        let decided = once_retention(
+            &inventory,
+            now,
+            &self.kept.cfg.maintenance,
+            published,
+            &self.engine.maintain.state,
+        );
         Some(match decided {
             None => self.retention_ended(FinalRetention::Off),
             Some(OnceRetention::Done) => self.retention_ended(FinalRetention::Done { deleted }),
@@ -213,7 +179,7 @@ impl Actor {
                     deleted: deleted.saturating_add(count64),
                     repeated,
                 };
-                self.ran_maintained(MaintainedEvent::Deleted(count), 0, now)
+                self.ran_maintained(MaintainedEvent::Deleted(count), now)
             }
             Outcome::Failed(err) => {
                 let fault = Fault::from_maintain(&err);
@@ -229,6 +195,6 @@ impl Actor {
     }
 
     fn retention_waiting(&mut self, held: Option<RetentionHold>, now: Timestamp) -> Tick {
-        self.ran_maintained(MaintainedEvent::Waiting { held }, 0, now)
+        self.ran_maintained(MaintainedEvent::Waiting { held }, now)
     }
 }

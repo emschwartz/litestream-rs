@@ -29,8 +29,7 @@
 //!   daemon's one shutdown deadline.
 //! - `validation.interval` (Go unset: off) is the scheduled verify's interval for every
 //!   database; zero or less is off, as Go starts its monitor only above zero (`store.go:268`).
-//! - `litestream-rs.responses` over `Responses::GO_LIKE`, and
-//!   `litestream-rs.app-autocheckpoint` (SQLite's 1000 unless stated; `0` or `off` for a
+//! - `litestream-rs.app-autocheckpoint` (SQLite's 1000 unless stated; `0` or `off` for a
 //!   application at `wal_autocheckpoint = 0`), which only lets health infer application checkpoint
 //!   attempts the wal-index cannot show.
 //!
@@ -452,12 +451,10 @@ fn settings(
         checkpoint: checkpoint?,
         maintenance: maintenance?.clone(),
         sync_limits: sync_limits?,
-        responses: config.rust().responses(),
         shutdown_grace,
         app_autocheckpoint: config.rust().app_autocheckpoint(),
         verify_interval: config.validation_interval().and_then(positive),
         if_replication_stops: config.rust().if_replication_stops(),
-        max_unreplicated_age: config.rust().max_unreplicated_age(),
         snapshot_read_limit: config.rust().snapshot_read_limit(),
         write_behind: more_than_one_core(),
     })

@@ -1,10 +1,9 @@
-diff --git a/crates/replica/src/restore.rs b/crates/replica/src/restore.rs
 --- a/crates/replica/src/restore.rs
 +++ b/crates/replica/src/restore.rs
-@@ -102,12 +102,7 @@
-         how.options,
+@@ -71,12 +71,7 @@
          sink,
-     ))?;
+     ))
+     .map_err(|err| lsr_core::RestoreError::Store(unstarted(&err)))??;
 -    write_takeover(&meta, TakeoverRecord::through(restored.reached())).map_err(|err| {
 -        RestoreError::TrustRecord {
 -            restored,

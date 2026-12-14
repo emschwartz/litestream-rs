@@ -1,17 +1,14 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 0000000..0000000 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2698,17 +2698,11 @@ async fn remove_scratch<L: Role, R: Role>(
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index e9d2df788..71f9c2550 100644
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
+@@ -155,14 +155,11 @@ async fn remove_scratch<L: Role, R: Role>(
      if *denied {
          return Ok(());
      }
 -    match remote.remove_scratch().await {
 -        Ok(_) => Ok(()),
--        Err(StoreError::Denied {
--            why: Denied::Permission,
--            ..
--        }) => {
+-        Err(StoreError::Denied { .. }) => {
 -            *denied = true;
 -            Ok(())
 -        }

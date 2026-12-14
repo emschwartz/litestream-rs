@@ -1,12 +1,12 @@
-diff --git a/crates/replica/src/thread.rs b/crates/replica/src/thread.rs
 --- a/crates/replica/src/thread.rs
 +++ b/crates/replica/src/thread.rs
-@@ -952,7 +952,7 @@ impl Worker {
-     fn counted_high(&self) -> Unfinished {
-         let kept = self.progress.left;
+@@ -975,7 +975,8 @@
          let confirmed = self.progress.replicated.map(|(txid, _)| txid);
--        let staged = block_on(staged_past(&self.staging, confirmed, |_| ()));
-+        let staged = block_on(staged_past(&self.staging, confirmed, |_| ())).or(Some(0));
+         let staged = self
+             .tokio
+-            .block_on(staged_past(&self.staging, confirmed, |_| ()));
++            .block_on(staged_past(&self.staging, confirmed, |_| ()))
++            .or(Some(0));
          Unfinished {
              unsynced_wal_bytes: raised(kept.unsynced_wal_bytes, self.wal_len()),
              staged_not_uploaded: raised(kept.staged_not_uploaded, staged),

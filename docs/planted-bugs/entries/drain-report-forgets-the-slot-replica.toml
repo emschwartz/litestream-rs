@@ -1,9 +1,0 @@
-# After a panic, the replicator's own count left out the files in the local course's slot: 4 files
-# waited and the report said 1. Both counts read staging through one function.
-name = "drain-report-forgets-the-slot-replica"
-patch = "drain-report-forgets-the-slot"
-fix = "claude/counted-high"
-package = "lsr-replica"
-test_bin = "replica"
-tests = ["rebuild::a_deadline_report_after_a_panic_counts_the_files_a_local_course_keeps_apart"]
-unaided_miss = "The swarm reaches a drain cut in a local course only after the replica cannot be listed at a start, several commits and a stop before it can be; not found in 100 seeds."

@@ -157,7 +157,7 @@ fn a_wal_that_moved_only_its_end_or_only_its_epoch_is_walmoved() {
         ));
         match moved {
             Some(_) => assert_eq!(got, Err(Fault::WalMoved), "{moved:?}"),
-            None => assert_eq!(got, Ok(ByCounter::Unknown)),
+            None => assert_eq!(got, Ok(ByCounter::Missing), "a file of no pages"),
         }
     }
 }

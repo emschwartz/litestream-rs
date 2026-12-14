@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 7ab3bbf98..c59a612e7 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2661,7 +2661,6 @@ impl Actor {
+diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
+index af8238667..83ee47a9d 100644
+--- a/crates/core/src/actor/upload.rs
++++ b/crates/core/src/actor/upload.rs
+@@ -275,7 +275,6 @@ impl Actor {
          // `ReplicaReach::own_reach` cannot hold its own upload, so a file there is another
          // writer's.
          let vouch = self.engine.reach.vouch_drop(self.staged(), from, cap);
@@ -10,7 +10,7 @@ index 7ab3bbf98..c59a612e7 100644
          let unsent = self.engine.in_flight.stop().await;
          // The ids the drop vouched for stay this engine's own, the file at `from` may be on its
          // way to the replica, and a listing confirms what landed before maintenance or a
-@@ -2673,9 +2672,6 @@ impl Actor {
+@@ -287,9 +286,6 @@ impl Actor {
              // following it. The ledger lists first, from below `from`, so the
              // listing judges the divergence again and this runs again before
              // anything is uploaded.
@@ -21,15 +21,15 @@ index 7ab3bbf98..c59a612e7 100644
          }
          // The position is past `from`; a snapshot after it would leave a hole.
 diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
-index a6cafb4e3..5f176d329 100644
+index a8dc7ffa4..dfd040dc5 100644
 --- a/crates/core/src/reach.rs
 +++ b/crates/core/src/reach.rs
-@@ -299,7 +299,7 @@ impl Remember<'_> {
+@@ -289,7 +289,7 @@ impl Remember<'_> {
      pub(crate) fn ended(self, done: bool) {
          match self {
              Self::Ledger(reach, vouch) if done => reach.dropped(vouch),
 -            Self::Ledger(reach, vouch) => reach.drop_failed(vouch.from),
 +            Self::Ledger(_, _) => {}
-             Self::Record | Self::NothingSent => {}
+             Self::Record => {}
          }
      }

@@ -3,6 +3,7 @@
 //! id still in flight, so the changes since go up as one file of two ids (`docs/decisions/D426.md`).
 
 use super::*;
+use crate::identity::counter::build::empty_schema_page;
 use crate::store::WriteMode;
 
 /// Caught up through commit 2 (transaction 4), then the staging directory is gone and a
@@ -61,10 +62,11 @@ fn with_staging_gone_and_level_zero_retained_away_boot_is_a_first_sync() {
     assert_eq!(first.len(), 2);
     block_on(rig.remote.inner.delete(&first)).unwrap();
     rig.staging = Counting::default();
+    rig.wal.force_restart();
     // No level-0 file for the WAL to vouch for, and the database is not the
-    // replica's state (page 2 changed while nothing replicated): nothing
+    // replica's state (its schema names no counter table): nothing
     // local tells these files from another writer's, so the boot stops.
-    rig.db.write_page(pg(2), &vec![9; PS.bytes()]);
+    rig.db.write_page(pg(1), &empty_schema_page(PS));
     let mut actor = Actor::new(cfg());
     assert_eq!(
         rig.tick(&mut actor, T0 + 2),
@@ -88,7 +90,7 @@ fn with_staging_gone_and_level_zero_retained_away_boot_is_a_first_sync() {
 fn with_staging_gone_a_wal_that_restarted_snapshots_as_a_staged_newest_staged_file_would() {
     let (mut rig, mut actor) = wiped();
     rig.wal.force_restart();
-    rig.commit(3);
+    rig.db.write_page(pg(1), &empty_schema_page(PS));
     // The WAL no longer holds the replica's newest file, so it cannot vouch
     // for it: a stop, until a takeover covers it.
     assert_eq!(
@@ -126,7 +128,8 @@ fn with_staging_gone_a_replica_newest_staged_file_naming_another_transaction_sto
     });
     let seen = rig.follow(&mut actor, T0 + 2, 5);
     assert!(
-        seen.contains(&Tick::Stopped(StopCause::RemoteCorrupt)),
+        seen.iter()
+            .any(|tick| super::degraded_by(tick, DegradedCause::RemoteCorrupt)),
         "{seen:?}"
     );
 }
@@ -140,7 +143,10 @@ fn with_nothing_staged_a_replica_newest_staged_file_that_reads_badly_at_boot_sto
     rig.remote
         .other_bytes_on_read(newest_staged_file_key(), 2, vec![0x5a; 200]);
     let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(boot, Tick::Stopped(StopCause::RemoteCorrupt), "{boot:?}");
+    assert!(
+        super::degraded_by(&boot, DegradedCause::RemoteCorrupt),
+        "{boot:?}"
+    );
     assert_eq!(rig.remote.reads_of(&newest_staged_file_key()), 2);
 }
 

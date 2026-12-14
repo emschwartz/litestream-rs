@@ -1,11 +1,12 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2886,7 +2886,6 @@
-         if waited && bytes == before {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 12f20ecfd..b623b9478 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -626,7 +626,6 @@ impl Actor {
              return None;
          }
+         let bytes = handoff.sent;
 -        self.engine.slices_ahead = self.engine.slices_ahead.saturating_add(1);
-         self.engine.job_went_last = true;
          Some(self.ran(Event::Sending { bytes }, now))
      }
+ 

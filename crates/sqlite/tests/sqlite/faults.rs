@@ -26,8 +26,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use lsr_core::{
-    CheckpointMode, DegradedCause, Event, Fault, Policy, RecoverEvent, Recovered, Responses,
-    SnapshotCause, SourceError, StopCause, Tick, policy,
+    CheckpointMode, DegradedCause, Event, Fault, Policy, RecoverEvent, Recovered, SnapshotCause,
+    SourceError, Tick, policy,
 };
 use lsr_sqlite::Sqlite;
 use lsr_sqlite::testing::{
@@ -119,8 +119,7 @@ fn each_step<B: Backend>(
     let mut outcomes = Vec::new();
     for nth in steps {
         let dir = TempDir::new().unwrap();
-        let mut cfg = RigConfig::placed(placement);
-        cfg.actor.responses = Responses::GO_LIKE;
+        let cfg = RigConfig::placed(placement);
         let mut rig = Rig::<B>::new(dir.path(), cfg).unwrap();
         rig.vfs().arm(lsr_sqlite::testing::Fault {
             kind,
@@ -169,17 +168,38 @@ fn each_step_both<B: Backend>(kind: FileKind, op: Op, effect: Effect) -> Vec<Out
         .collect()
 }
 
+/// Defines one test per file kind and placement for a matrix of `each_step`. The read and sync
+/// matrices are the slowest tests in the suite (30 s alone, five times that on a loaded CI
+/// runner), and one test per matrix had no margin under nextest's per-test limit
+/// (`.config/nextest.toml`). The cases are the same; each test runs a quarter of them.
+macro_rules! matrix_tests {
+    ($($name:ident: $kind:expr, $placement:expr => $case:ident;)*) => {$(
+        #[test]
+        fn $name() {
+            $case($kind, $placement);
+        }
+    )*};
+}
+
 /// A read error on the database file (the engine's page reads, SQLite's own) or on the WAL
 /// (SQLite's checkpoint reads it; the engine reads the WAL with its own descriptor).
-#[test]
-fn a_read_error_at_each_step_of_a_cycle_is_retried_and_loses_nothing() {
-    for kind in [FileKind::Main, FileKind::Wal] {
-        let outcomes = each_step_both::<Sqlite>(kind, Op::Read, Effect::Error(Op::Read.error()));
-        assert!(
-            outcomes.iter().all(|o| !o.faults.is_empty()),
-            "every step's read is the engine's to see: {outcomes:?}"
-        );
-    }
+fn read_error_matrix(kind: FileKind, placement: Placement) {
+    let outcomes = each_step::<Sqlite>(placement, kind, Op::Read, Effect::Error(Op::Read.error()));
+    assert!(
+        outcomes.iter().all(|o| !o.faults.is_empty()),
+        "every step's read is the engine's to see: {outcomes:?}"
+    );
+}
+
+matrix_tests! {
+    a_read_error_on_the_database_at_each_step_of_a_cycle_in_process_is_retried_and_loses_nothing:
+        FileKind::Main, Placement::InProcess => read_error_matrix;
+    a_read_error_on_the_database_at_each_step_of_a_cycle_in_a_child_is_retried_and_loses_nothing:
+        FileKind::Main, Placement::SeparateProcess => read_error_matrix;
+    a_read_error_on_the_wal_at_each_step_of_a_cycle_in_process_is_retried_and_loses_nothing:
+        FileKind::Wal, Placement::InProcess => read_error_matrix;
+    a_read_error_on_the_wal_at_each_step_of_a_cycle_in_a_child_is_retried_and_loses_nothing:
+        FileKind::Wal, Placement::SeparateProcess => read_error_matrix;
 }
 
 /// A write error: SQLite's backfill of the database file, and the WAL frames of the engine's
@@ -213,27 +233,56 @@ fn a_short_write_at_each_step_of_a_cycle_is_disk_full_and_loses_nothing() {
 /// with `WalSyncFailed`, nothing of that WAL generation is staged until a sync succeeds, and the
 /// next try goes on, as Go does (`docs/decisions/D173.md`). Under the strict responses it would
 /// stop.
-#[test]
-fn a_sync_error_at_each_step_of_a_cycle_is_retried_and_loses_nothing() {
-    for kind in [FileKind::Main, FileKind::Wal] {
-        let outcomes = each_step_both::<Sqlite>(kind, Op::Sync, Effect::Error(Op::Sync.error()));
+fn sync_error_matrix(kind: FileKind, placement: Placement) {
+    let outcomes = each_step::<Sqlite>(placement, kind, Op::Sync, Effect::Error(Op::Sync.error()));
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| match (o.faults.first(), o.degraded.first()) {
+                (Some(Fault::LocalIo), None) => true,
+                (_, Some(DegradedCause::WalSyncFailed)) => kind == FileKind::Wal,
+                (Some(_) | None, _) => false,
+            }),
+        "{outcomes:?}"
+    );
+    if kind == FileKind::Wal {
         assert!(
-            outcomes
-                .iter()
-                .all(|o| match (o.faults.first(), o.degraded.first()) {
-                    (Some(Fault::LocalIo), None) => true,
-                    (_, Some(DegradedCause::WalSyncFailed)) => kind == FileKind::Wal,
-                    (Some(_) | None, _) => false,
-                }),
-            "{outcomes:?}"
+            outcomes.iter().any(|o| !o.degraded.is_empty()),
+            "the engine syncs the WAL in a cycle: {outcomes:?}"
         );
-        if kind == FileKind::Wal {
-            assert!(
-                outcomes.iter().any(|o| !o.degraded.is_empty()),
-                "the engine syncs the WAL in a cycle: {outcomes:?}"
-            );
-        }
     }
+}
+
+matrix_tests! {
+    a_sync_error_on_the_database_at_each_step_of_a_cycle_in_process_is_retried_and_loses_nothing:
+        FileKind::Main, Placement::InProcess => sync_error_matrix;
+    a_sync_error_on_the_database_at_each_step_of_a_cycle_in_a_child_is_retried_and_loses_nothing:
+        FileKind::Main, Placement::SeparateProcess => sync_error_matrix;
+    a_sync_error_on_the_wal_at_each_step_of_a_cycle_in_process_is_retried_and_loses_nothing:
+        FileKind::Wal, Placement::InProcess => sync_error_matrix;
+    a_sync_error_on_the_wal_at_each_step_of_a_cycle_in_a_child_is_retried_and_loses_nothing:
+        FileKind::Wal, Placement::SeparateProcess => sync_error_matrix;
+}
+
+/// The engine's checkpoint waits sleep through the VFS its connection opened the database with,
+/// as SQLite's own busy handler does (`sqliteDefaultBusyCallback` calls `sqlite3OsSleep` on the
+/// connection's VFS, where `sqlite3_sleep` takes the default one). A cycle's long reader keeps the
+/// waiting PASSIVE ahead of a TRUNCATE short of the WAL's end for its whole second
+/// (docs/decisions/D565.md), and the fault VFS sees that second asked of it. The rig skips it: the
+/// reader ends only when the rig closes it, between calls, so sleeping it out cost every case of
+/// the fault matrices a second of wall time, and the sync matrix over three minutes on macOS.
+#[test]
+fn the_engines_checkpoint_waits_sleep_through_its_connections_vfs() {
+    both(|placement| {
+        let dir = TempDir::new().unwrap();
+        let mut rig = rig::<Sqlite>(&dir, placement);
+        rig.cycle().unwrap();
+        assert!(
+            rig.vfs().slept_micros() >= 1_000_000,
+            "{placement:?}: {} µs asked of the VFS",
+            rig.vfs().slept_micros()
+        );
+    });
 }
 
 /// A failed truncate: the database file's after a checkpoint, the WAL's in a TRUNCATE (after
@@ -803,7 +852,7 @@ fn vacuum<B: Backend>(placement: Placement) {
 /// new size the engine stops with the page size the replica holds and the one the database has
 /// (a replica prefix holds one page size, as Go's), and the replica keeps what it had.
 #[test]
-fn a_vacuum_cannot_change_the_page_size_in_wal_mode_and_a_change_stops_at_boot() {
+fn a_vacuum_cannot_change_the_page_size_in_wal_mode_and_a_change_degrades_at_boot() {
     both(page_size_change::<Sqlite>);
 }
 
@@ -827,9 +876,9 @@ fn page_size_change<B: Backend>(placement: Placement) {
     // The new page size shows in the first WAL header SQLite writes; until then the WAL is
     // empty and the boot waits for it.
     rig.insert(3000).unwrap();
-    let cause = rig.until_stop().unwrap();
+    let cause = rig.until_degraded().unwrap();
     assert!(
-        matches!(cause, StopCause::PageSizeChanged { was, now } if was.get() == 4096 && now.get() == 8192),
+        matches!(cause, DegradedCause::PageSizeChanged { was, now } if was.get() == 4096 && now.get() == 8192),
         "{cause:?}"
     );
     rig.check().unwrap();
@@ -871,10 +920,10 @@ fn persist_wal_keeps_a_wal_a_page_size_change_makes_stale() {
 
 /// A WAL deleted by another process while the read lock holds it: SQLite keeps writing the unlinked
 /// file through its open descriptors, so every later commit is invisible to anything that opens
-/// the path. The backend must say so (`SourceError::Unlinked`), and the engine stops
+/// the path. The backend must say so (`SourceError::Unlinked`), and the engine degrades
 /// (`WalUnlinked`) rather than snapshot a database it can no longer follow.
 #[test]
-fn a_wal_deleted_by_another_process_while_pinned_stops_the_engine() {
+fn a_wal_deleted_by_another_process_while_pinned_degrades_the_engine() {
     both(wal_deleted::<Sqlite>);
 }
 
@@ -895,15 +944,15 @@ fn wal_deleted<B: Backend>(placement: Placement) {
         rig.backend().unwrap().committed().err(),
         Some(SourceError::Unlinked)
     );
-    assert_eq!(rig.until_stop().unwrap(), StopCause::WalUnlinked);
+    assert_eq!(rig.until_degraded().unwrap(), DegradedCause::WalUnlinked);
     rig.check().unwrap();
 }
 
 /// Upstream `TestDatabaseDeletion`: the database, its WAL and `-shm` deleted while replicating.
-/// The engine stops with a typed cause instead of replicating from what its descriptors still
+/// The engine degrades with a typed cause instead of replicating from what its descriptors still
 /// see, and the replica keeps every transaction it had.
 #[test]
-fn a_deleted_database_stops_and_the_replica_keeps_its_history() {
+fn a_deleted_database_degrades_and_the_replica_keeps_its_history() {
     both(database_deleted::<Sqlite>);
 }
 
@@ -921,7 +970,7 @@ fn database_deleted<B: Backend>(placement: Placement) {
     }
     rig.exec_unseen("INSERT INTO t(v) VALUES (randomblob(700))")
         .unwrap();
-    assert_eq!(rig.until_stop().unwrap(), StopCause::WalUnlinked);
+    assert_eq!(rig.until_degraded().unwrap(), DegradedCause::WalUnlinked);
     let after = rig.check().unwrap();
     assert_eq!(after.latest, before.latest);
     assert_eq!(after.restored, before.restored);

@@ -1,7 +1,8 @@
 //! Restore and verify over the store the application also replicates with, as free functions: restoring
 //! over a live database must not look as easy as a method on the replicator would make it.
 //!
-//! Each runs on the caller's thread and blocks until done. The restore writes a scratch file
+//! Each runs on the caller's thread, over a runtime of its own for the call ([`crate::block_on`]),
+//! and blocks until done; a runtime that cannot start fails it as a transient store error. The restore writes a scratch file
 //! beside the target and publishes it by hard link only after every file verified
 //! ([`crate::local::FileSink`]); an existing target or a stale sidecar is refused, never replaced.
 //!
@@ -15,7 +16,8 @@ use std::path::Path;
 
 use crate::local::{CreateError, FileSink, IntegrityCheck};
 use lsr_core::{
-    Depth, Report, RestoreOptions, RestoreTarget, Restored, TakeoverRecord, VerifyError,
+    Depth, Report, RestoreOptions, RestoreTarget, Restored, StoreError, StoreOp, TakeoverRecord,
+    VerifyError,
 };
 use lsr_ltx::Txid;
 
@@ -67,7 +69,8 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
         how.target,
         how.options,
         sink,
-    ))?;
+    ))
+    .map_err(|err| lsr_core::RestoreError::Store(unstarted(&err)))??;
     write_takeover(&meta, TakeoverRecord::through(restored.reached())).map_err(|err| {
         RestoreError::TrustRecord {
             restored,
@@ -99,7 +102,8 @@ pub fn record_trust(meta: &Path, through: Txid) -> io::Result<()> {
 /// # Errors
 /// [`TrustLocalError`]: the replica cannot be listed, or the record cannot be written.
 pub fn trust_local(store: &dyn DynStore, meta: &Path) -> Result<Option<Txid>, TrustLocalError> {
-    let inventory = block_on(lsr_core::Inventory::load(&Erased(store)))?;
+    let inventory = block_on(lsr_core::Inventory::load(&Erased(store)))
+        .map_err(|err| lsr_core::InventoryError::Store(unstarted(&err)))??;
     let Some(through) = inventory.newest() else {
         return Ok(None);
     };
@@ -114,6 +118,16 @@ pub fn trust_local(store: &dyn DynStore, meta: &Path) -> Result<Option<Txid>, Tr
 /// [`VerifyError`] when the walk itself stops (the listing fails); damage is in the report.
 pub fn verify(store: &dyn DynStore, depth: Depth) -> Result<Report, VerifyError> {
     block_on(lsr_core::verify(&Erased(store), depth))
+        .map_err(|err| VerifyError::Store(unstarted(&err)))?
+}
+
+/// A runtime that could not start, as the store's: the replica could not be reached, which a
+/// later call may well do.
+fn unstarted(err: &io::Error) -> StoreError {
+    StoreError::Transient {
+        op: StoreOp::Read,
+        kind: err.kind(),
+    }
 }
 
 /// What [`restore_if_missing`] did.

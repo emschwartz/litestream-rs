@@ -43,8 +43,8 @@ use lsr_core::Clock;
 use lsr_replica::StartOptions;
 use lsr_replica::{
     Config, DynStore, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfMissing,
-    IfReplicationStops, Replicator, RestoreError, Runtime, StartError, StopOutcome, Trip,
-    Unfinished, lock, restore_if_missing,
+    Replicator, RestoreError, Runtime, StartError, StopOutcome, Trip, Unfinished, lock,
+    restore_if_missing,
 };
 
 use crate::exec::ChildEnd;
@@ -90,8 +90,7 @@ pub struct Finished {
     pub dbs: Vec<(PathBuf, End)>,
     /// How the `-exec` child ended, when there was one.
     pub child: Option<ChildEnd>,
-    /// Fail-stop held the `-exec` application, and why: it was stopped, or never started
-    /// (`crate::failstop`).
+    /// Fail-stop kept the `-exec` application from starting, and why (`crate::failstop`).
     pub app_held: Option<Trip>,
 }
 
@@ -199,8 +198,6 @@ pub(crate) struct Daemon {
     board: Board,
     grace: Duration,
     slots: Arc<Mutex<Vec<Slot>>>,
-    /// `if-replication-stops: stop-app`: a gate held while the `-exec` child runs stops it.
-    stop_app: bool,
 }
 
 impl std::fmt::Debug for Daemon {
@@ -231,10 +228,6 @@ impl Daemon {
             board,
             grace: plan.shutdown_sync_timeout(),
             slots: Arc::new(Mutex::new(Vec::new())),
-            stop_app: plan
-                .dbs()
-                .iter()
-                .any(|db| db.config().if_replication_stops == IfReplicationStops::StopApp),
         };
         if plan.dbs().is_empty() {
             daemon
@@ -574,11 +567,6 @@ impl Daemon {
                 DbState::Waiting | DbState::Failed => None,
             })
             .collect()
-    }
-
-    /// Whether a gate held while the `-exec` child runs stops it.
-    pub(crate) const fn stop_app(&self) -> bool {
-        self.stop_app
     }
 
     #[must_use]

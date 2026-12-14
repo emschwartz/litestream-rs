@@ -1733,34 +1733,6 @@ impl SimSqlite {
         });
     }
 
-    /// Flips one byte of page `pgno` in the database file, as a stray write
-    /// would; false when the page is past the file or the current generation's
-    /// committed frames hold it (a reader would never see the damage).
-    pub fn flip_db_page(&self, pgno: u32) -> bool {
-        self.with(|state| {
-            let committed = state
-                .index
-                .pgnos
-                .iter()
-                .take(byte_pos(u64::from(state.index.mx_frame)));
-            if pgno == 0 || pgno > state.db_pages() || committed.clone().any(|p| *p == pgno) {
-                return false;
-            }
-            let at = state.page_at(pgno).saturating_add(100);
-            // Damage on the medium: the flipped byte is what the disk holds, synced or not.
-            if let Some(byte) = state.db_durable.get_mut(at) {
-                *byte ^= 0x5a;
-            }
-            match state.db.get_mut(at) {
-                Some(byte) => {
-                    *byte ^= 0x5a;
-                    true
-                }
-                None => false,
-            }
-        })
-    }
-
     /// Drops every source failure injected and not yet met, as the store
     /// faults' heal does for theirs: from here the world imposes none.
     pub fn heal_injections(&self) {

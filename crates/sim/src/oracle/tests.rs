@@ -8,7 +8,7 @@ use super::*;
 use crate::model::{Model, PageImage};
 use crate::sqlite::AppCommit;
 use crate::store::Recorder;
-use crate::testkit::{PAGE, SALTS, fkey, ltx, origin, pgno, ps, put, txid, wal_end};
+use crate::testkit::{PAGE, SALTS, fkey, ltx, ltx_pages, origin, pgno, ps, put, txid, wal_end};
 
 /// Three one-frame commits of page 1 filled 10, 11, 12, and a replica that
 /// holds them faithfully as three level-0 files.
@@ -647,29 +647,6 @@ fn a_chain_is_excused_only_where_its_file_holds_the_older_content() {
     })
     .unwrap_err();
     assert!(matches!(got, Violation::PathDependent { .. }), "{got:?}");
-}
-
-/// A file holding `pages` (page number and fill), of as many pages as its highest.
-fn ltx_pages(min: u64, max: u64, pages: &[(u32, u8)], wal: Option<lsr_ltx::WalOrigin>) -> Vec<u8> {
-    let commit = pages.iter().map(|(p, _)| *p).max().unwrap();
-    let header = lsr_ltx::Header::new(lsr_ltx::HeaderFields {
-        tracked: false,
-        page_size: ps(),
-        commit: commit.max(2),
-        txids: lsr_ltx::TxidRange::new(txid(min), txid(max)).unwrap(),
-        timestamp: lsr_ltx::Timestamp::from_unix_millis(
-            1_000_i64.saturating_add(i64::try_from(max).unwrap()),
-        ),
-        pre_apply: None,
-        wal,
-        node_id: 0,
-    })
-    .unwrap();
-    let mut encoder = lsr_ltx::Encoder::new(Vec::new(), header).unwrap();
-    for (p, fill) in pages {
-        encoder.write_page(pgno(*p), &page(*fill)).unwrap();
-    }
-    encoder.finish(None).unwrap().0
 }
 
 /// The pages of four commits over a database of two pages: only commits 1 and 2 write page 2,

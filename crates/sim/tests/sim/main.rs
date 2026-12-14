@@ -32,10 +32,6 @@ mod empty_replica_boot;
 #[cfg(test)]
 mod failstop;
 #[cfg(test)]
-mod failstop_rewound;
-#[cfg(test)]
-mod failstop_young;
-#[cfg(test)]
 mod faults;
 mod final_retention;
 mod final_snapshot;
@@ -47,8 +43,6 @@ mod go_judge;
 mod gray;
 #[cfg(test)]
 mod held_reader;
-#[cfg(test)]
-mod histories;
 #[cfg(test)]
 mod kill_after_fault;
 #[cfg(test)]
@@ -67,6 +61,8 @@ mod marks;
 mod metamorphic;
 #[cfg(test)]
 mod needless_snapshot;
+#[cfg(test)]
+mod outside_delete_torn;
 #[cfg(test)]
 mod paged_boot;
 #[cfg(test)]
@@ -112,6 +108,9 @@ mod stops;
 mod survival;
 #[cfg(test)]
 mod tally;
+#[cfg(test)]
+mod torn_staged;
+mod torn_tail;
 #[cfg(test)]
 mod unaided;
 #[cfg(test)]

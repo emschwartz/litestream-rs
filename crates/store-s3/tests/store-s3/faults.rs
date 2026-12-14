@@ -12,6 +12,8 @@ mod cases {
     use std::io;
     use std::time::Duration;
 
+    use lsr_core::conformance::block_on;
+
     use super::common::*;
     use super::wire::*;
     use lsr_core::{
@@ -114,7 +116,7 @@ mod cases {
     }
 
     #[test]
-    fn connection_reset_is_transient_and_tls_failure_is_named_tls() {
+    fn connection_reset_is_transient_and_tls_failure_is_denied() {
         let t = faulty();
         let k = key(0, 1, 1);
         for (err, want) in [
@@ -129,7 +131,7 @@ mod cases {
                 TransportError::Tls,
                 StoreError::Denied {
                     op: StoreOp::Read,
-                    why: lsr_core::Denied::Tls,
+                    denial: lsr_core::Denial::said("tls handshake or certificate check failed"),
                 },
             ),
         ] {
@@ -140,7 +142,7 @@ mod cases {
             let request = builder()
                 .get_range(now(), &k, 0, ReadLen::new(1).unwrap())
                 .unwrap();
-            let got = lsr_store_s3::Transport::send(&t, request).unwrap_err();
+            let got = block_on(lsr_store_s3::Transport::send(&t, request)).unwrap_err();
             assert_eq!(got, err);
             assert_eq!(classify_transport(StoreOp::Read, &got), want);
         }
@@ -401,7 +403,7 @@ mod cases {
         ];
         for (request, want) in all {
             assert_eq!(Shape::of(&request), Some(want));
-            drop(lsr_store_s3::Transport::send(&t, request));
+            drop(block_on(lsr_store_s3::Transport::send(&t, request)));
         }
         assert_eq!(t.requests().len(), 10);
         assert_eq!(t.request_count(), 10);

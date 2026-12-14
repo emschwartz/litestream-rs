@@ -1,10 +1,10 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index f25789abb..176a25cbd 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -3035,8 +3035,7 @@ impl Actor {
-     ///   compaction, and the boot after the stop took that output as holding the commit.
-     fn listing_untrusted(&mut self, listed: Option<Txid>, now: Timestamp) -> Option<Tick> {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..5b81bf840 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -393,8 +393,7 @@ impl Actor {
+         now: Timestamp,
+     ) -> Option<Tick> {
          match self.engine.reach.owner(listed, self.staged()) {
 -            Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
 -            Owner::Unjudged => Some(self.list_again_later(now)),

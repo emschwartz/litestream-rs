@@ -74,11 +74,11 @@ At start the replicator decides how to continue, from the working folder, the WA
 
 That last case is the one place it stops by default. Another replicator writing to the same path and an empty or wrong database look the same from here, and carrying on would make the wrong database the newest state. An operator chooses: `lsr trust-local` if the database is right, `lsr restore` if the bucket is.
 
-A working folder that was lost is not a stop when the database can speak for itself. The replicator compares the database with the bucket's newest state page by page. If they are equal it continues. If the database was written after the bucket's newest file and still holds at least half of its pages, it also reads the replicator's own counter (`_litestream_seq`), which each checkpoint raises and nothing lowers. A counter below the bucket's means an older copy of the database, and the start stops. Otherwise it takes a snapshot on top and warns (`ahead_of_replica`). A copy taken just after the bucket's last counter bump passes ([limitations](limitations.md)).
+A working folder that was lost is not a stop when the database can speak for itself. The replicator reads its own counter (`_litestream_seq`) from the database and from the bucket's newest state. The counter is raised by each checkpoint and nothing lowers it. A counter below the bucket's means an older copy of the database, and a database with no counter table is not the bucket's database: the start stops in both cases. Otherwise it takes a snapshot on top and warns (`ahead_of_replica`). A copy taken just after the bucket's last counter bump passes ([limitations](limitations.md)).
 
 ## What stops replication, and what blocking writes means
 
-By default every failure that lasts is retried without end and reported as degraded: wrong credentials, a missing bucket, a store that is down, a full disk, a corrupt WAL. Only another writer stops it. The `litestream-rs.responses` config section can turn any of these into a stop.
+By default every failure that lasts is retried without end and reported as degraded: wrong credentials, a missing bucket, a store that is down, a full disk, a corrupt WAL. Only another writer stops it.
 
 Separately, `if-replication-stops` decides what a stopped or stuck replicator does to the application:
 
@@ -86,9 +86,10 @@ Separately, `if-replication-stops` decides what a stopped or stuck replicator do
 |---|---|---|
 | `report` | Writes are never held. This is what Go does | Report only |
 | `hold-start` (default) | Writes are held until the start is judged, and stay held if the start stops or the store refuses it (wrong credentials, a missing permission). Best effort: attempts that keep failing any other way for 15 seconds release them | Report only |
-| `stop-app` | As `hold-start` | Writes are also held when replication stops, or when a commit has waited longer than `max-unreplicated-age` (10 minutes by default) and a fresh attempt fails |
 
-"Held" means the replicator keeps SQLite's write lock, so every write, from any process, fails with "database is locked". Reads go on. Under `lsr replicate -exec` the application is also not started, or is stopped. A store that is down holds writes at start for 15 seconds of failed attempts and then releases them; a store that hangs holds them for the request deadline (60 seconds) as well ([decisions/D207.md](decisions/D207.md)). A refusal holds them until the store accepts.
+A commit that waits long for the replica holds nothing: health and metrics report it (`unreplicated_since`, `lsr_unreplicated_since_timestamp_seconds`, the degraded state). The older `stop-app` value, which held a running application, was removed ([decisions/D603.md](decisions/D603.md)).
+
+"Held" means the replicator keeps SQLite's write lock, so every write, from any process, fails with "database is locked". Reads go on. Under `lsr replicate -exec` the application is also not started. A store that is down holds writes at start for 15 seconds of failed attempts and then releases them; a store that hangs holds them for the request deadline (60 seconds) as well ([decisions/D207.md](decisions/D207.md)). A refusal holds them until the store accepts.
 
 The hold at start ends once the replica is listed and the start is decided. A first snapshot, when one is needed, is taken after that, with writes allowed. The one long hold is a start with no working folder, which compares the database with the replica before it lets writes through.
 

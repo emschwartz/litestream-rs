@@ -223,6 +223,10 @@ struct State {
     shm: BTreeMap<usize, (Option<usize>, usize)>,
     /// What [`FaultVfs::after_next_wal_truncate`] armed.
     after_truncate: Option<AfterTruncate>,
+    /// Microseconds of sleep asked of this VFS, slept or skipped ([`FaultVfs::slept_micros`]).
+    slept: u64,
+    /// Whether a sleep returns at once ([`FaultVfs::skip_sleeps`]).
+    skip_sleeps: bool,
 }
 
 /// A closure armed to run once, in the first wal-index lock request after the next truncate of a
@@ -622,6 +626,8 @@ impl FaultVfs {
                 lost: BTreeMap::new(),
                 shm: BTreeMap::new(),
                 after_truncate: None,
+                slept: 0,
+                skip_sleeps: false,
             }),
         }));
         let vfs = Self { shared };
@@ -727,6 +733,21 @@ impl FaultVfs {
     #[must_use]
     pub fn syncs(&self, kind: FileKind) -> u64 {
         self.shared.lock().syncs.get(&kind).copied().unwrap_or(0)
+    }
+
+    /// Microseconds of sleep asked of this VFS since registration, slept or skipped: SQLite's
+    /// busy handler and the backend's checkpoint waits sleep through a connection's VFS.
+    #[must_use]
+    pub fn slept_micros(&self) -> u64 {
+        self.shared.lock().slept
+    }
+
+    /// While `on`, a sleep asked of this VFS returns at once, as if it had slept. For a rig that
+    /// holds the only reader a wait could be waiting for, and lets it go only between the
+    /// engine's calls: no wait inside a call can end it, so sleeping it out is wall time spent on
+    /// nothing. The call sequence is the same either way (the backend's waits count retries).
+    pub fn skip_sleeps(&self, on: bool) {
+        self.shared.lock().skip_sleeps = on;
     }
 
     /// Every fault that fired, oldest first.
@@ -1097,6 +1118,16 @@ extern "C" fn x_full_pathname(
 #[expect(unsafe_code, reason = "the VFS's xSleep callback")]
 extern "C" fn x_sleep(vfs: *mut ffi::sqlite3_vfs, micros: c_int) -> c_int {
     let shared = shared_of_vfs(vfs);
+    let skip = {
+        let mut state = shared.lock();
+        state.slept = state
+            .slept
+            .saturating_add(u64::try_from(micros).unwrap_or(0));
+        state.skip_sleeps
+    };
+    if skip {
+        return micros;
+    }
     let Some(sleep) = unix_vfs(shared).xSleep else {
         return 0;
     };

@@ -16,7 +16,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lsr_compat::{Manifest, all_fixtures, stage};
 use lsr_core::WriteMode;
-use lsr_core::conformance::block_on;
 use lsr_core::{FileInfo, Inventory, ObjectStore, Upload};
 use lsr_store_fs::FsStore;
 use lsr_store_s3::{S3Credentials, S3Store, SecretString};
@@ -387,7 +386,7 @@ fn secret_never_on_stderr_against_a_403() {
         assert_eq!((run.code, run.stdout.as_str()), (3, ""), "{}", run.stderr);
         assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
         assert!(
-            run.stderr.contains("refused: permission denied"),
+            run.stderr.contains("refused: AccessDenied: Access Denied"),
             "{}",
             run.stderr
         );
@@ -410,6 +409,14 @@ fn unique_prefix() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     format!("cli{nanos}-{}", std::process::id())
+}
+
+/// Runs `future` on a runtime of its own, as the `lsr` commands run the store.
+fn block_on<F: std::future::Future + Send>(future: F) -> F::Output
+where
+    F::Output: Send,
+{
+    lsr_replica::block_on(future).expect("a runtime")
 }
 
 fn upload(store: &S3Store, info: &FileInfo, body: &[u8]) {

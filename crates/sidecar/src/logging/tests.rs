@@ -158,31 +158,8 @@ fn a_refused_bucket_is_logged_with_its_whole_text() {
         );
         let cause = DegradedCause::RootRefused(why);
         assert_eq!(crate::health::cause_name(cause), "remote_corrupt");
-        assert_eq!(crate::health::cause_detail(cause), why.to_string());
+        assert_eq!(crate::health::cause_detail(cause, None), why.to_string());
     }
-}
-
-/// A whole-database copy that may not fit is a warning with both sizes, so an operator can see how
-/// short the disk is; the engine goes on, as Go does.
-#[test]
-fn a_copy_that_may_not_fit_is_a_warning_with_both_sizes() {
-    let out = Captured::default();
-    let log = Arc::new(Logger::to(
-        LogLevel::Info,
-        LogFormat::Text,
-        Arc::new(At),
-        Box::new(out.clone()),
-    ));
-    let mut events = DbEvents::new(Arc::clone(&log), Path::new("/data/app.db"));
-    events.event(&Event::Engine(EngineEvent::StagingShort {
-        needed: 4096,
-        free: 512,
-    }));
-    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
-    assert_eq!(
-        text,
-        "time=1970-01-01T00:00:00.000Z level=WARN msg=\"staging disk has less free space than the database copy may need, copying anyway\" db=app.db needed=4096 free=512\n"
-    );
 }
 
 /// A replica file maintenance could not merge is a warning naming the key, before the tick's
@@ -299,7 +276,7 @@ fn a_boot_ahead_of_the_replica_warns_and_names_its_newest_transaction() {
     assert_eq!(
         msg,
         format!(
-            "the meta directory has no record of the replica's newest transaction {tip}. This database was written after it, holds most of its pages and shows no sign of being older, so it is replicated as that state plus commits that never reached the replica, starting with a snapshot above {tip}. If it is an older copy of the database, the commits the replica holds after it leave the newest state and stay reachable by transaction id until retention removes them. If another replicator writes to this prefix, stop it."
+            "the meta directory has no record of the replica's newest transaction {tip}. This database's replicator counter is not below the replica's, so it is replicated as that state plus commits that never reached the replica, starting with a snapshot above {tip}. If it is an older copy of the database that shows no lower counter, the commits the replica holds after it leave the newest state and stay reachable by transaction id until retention removes them. If another replicator writes to this prefix, stop it."
         )
     );
     assert!(
@@ -332,10 +309,7 @@ fn a_compaction_and_a_snapshot_are_logged_as_go_logs_them() {
             Box::new(out.clone()),
         ));
         let mut events = DbEvents::new(Arc::clone(&log), Path::new("/data/app.db"));
-        events.event(&Event::Engine(EngineEvent::Maintained {
-            event,
-            created_at_read: 0,
-        }));
+        events.event(&Event::Engine(EngineEvent::Maintained { event }));
         String::from_utf8(out.0.lock().unwrap().clone()).unwrap()
     };
     let compacted = MaintainedEvent::Compacted(info(1, 2, 0x1a, 9693));

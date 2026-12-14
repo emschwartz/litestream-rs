@@ -841,85 +841,6 @@ fn a_merge_whose_input_was_replaced_while_it_sliced_is_excused() {
     assert!(report.reach.get("judge.sent_again.foreign_input") >= 1);
 }
 
-/// Fresh simulator seed 0x4e071f65facad383, shortened. A snapshot is acknowledged at another
-/// size, so the engine deletes it; the delete times out and the bucket keeps it to land late.
-/// The retried delete removes the snapshot, the engine writes the same key again, and retention
-/// then removes the older snapshot. The old delete lands and takes the new copy: no file begins
-/// at transaction 1 and restoring the latest state is refused for want of a snapshot. That is
-/// the loss `docs/decisions/D388.md` accepts, so the judge takes it as transactions the
-/// replica lost (`docs/decisions/D446.md`); before, the run failed with "restoring Latest was
-/// refused: NoSnapshot".
-#[test]
-fn a_late_delete_of_a_snapshot_written_again_loses_it_and_restores_refuse() {
-    use lsr_sim::generate::WalOp;
-    use lsr_sim::run::Condition;
-    let ops = [
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::CreateMultipart)),
-        Op::Spill,
-        Op::Hold {
-            hold: Hold::SlowStaging(996),
-            ticks: 3,
-        },
-        Op::Shutdown,
-        Op::WalDamage {
-            op: WalOp::FlipLastFrameBit,
-            ticks: 1,
-        },
-        Op::WalDamage {
-            op: WalOp::TearHeader,
-            ticks: 4,
-        },
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::DeleteObjects)),
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::UploadPart)),
-        Op::WalDamage {
-            op: WalOp::RegrowSameSalts(0),
-            ticks: 5,
-        },
-        Op::Shutdown,
-        Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::Upload,
-            ahead: 2,
-            shape: FaultShape::SizeMismatch,
-        },
-        Op::Hold {
-            hold: Hold::CredentialsRevoked,
-            ticks: 96,
-        },
-        Op::Hold {
-            hold: Hold::Wal(WalOp::RegrowWithoutCommitMarks(14_424_460_643_001_811_185)),
-            ticks: 54,
-        },
-        Op::LandLate(2),
-    ];
-    let opts = Opts {
-        drawn: true,
-        lying_wal_sync: true,
-        overlap: true,
-        error_domain: true,
-        remote_s3: true,
-        latency_tail: true,
-        clock_law: lsr_sim::ClockLaw::EachRead,
-        truncate_pages: std::num::NonZeroU32::new(3),
-        slice_bytes: std::num::NonZeroU64::new(1024),
-        remote_parts: lsr_sim::remote::Parts::new(64, 1),
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(vec![4086], 8172, 13058, Some(25327), 3128)
-                .expect("a drawn ladder"),
-        ),
-        permanent: vec![Condition::RequestsFail(52), Condition::ReadersHeld],
-        restore_polls: 2,
-        ..Opts::default()
-    };
-    let report = run_ops(Seed::new(0x4e07_1f65_faca_d383), &ops, &opts)
-        .unwrap_or_else(|failure| panic!("{failure}"));
-    assert_eq!(report.reach.get("late_delete.took_a_rewritten_key"), 1);
-    assert!(
-        report.reach.get("check.lost") > 0,
-        "no refusal was judged over the loss"
-    );
-}
-
 /// A lying disk and a power loss rewind the database; a put of the snapshot staged after the
 /// rewind (id 3) times out and lands late; an outside hand deletes the staged file, so a later
 /// start stages id 3 again from a newer commit and builds 4 and 5 on it; then the old put lands
@@ -1131,4 +1052,32 @@ fn a_late_put_over_another_writers_file_does_not_reopen_the_refusal() {
         report.reach.get("refusal.foreign") > 0 && report.reach.get("http_fault.landed_late") > 0,
         "the refusal and the late landing were not both reached"
     );
+}
+
+/// A put timed out and stayed on its way; staging then lost that file, and the next process
+/// staged its transaction again with other bytes and put it. When the first put lands over the
+/// new copy, the replica holds the earlier process's file under a key below its tip, and the
+/// boot after stops for another writer, as it must (it cannot tell its own stale put from
+/// another writer's). The judge counts the staged copy below the tip that departs from the
+/// replica as the refusal's cause, and the operator's trust-local lets the run go on.
+#[test]
+fn a_lost_staged_file_whose_put_lands_late_under_the_tip_is_a_cause_for_a_refusal() {
+    let ops = [
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Shutdown,
+        Op::Vacuum { page_size: None },
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Shutdown,
+        Op::Tick,
+        Op::LandLate(0),
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only: true,
+        after_restart: AfterRestart::Retry,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("http_fault.landed_late"), 1);
+    assert_eq!(report.reach.get("refusal.trust_local"), 1);
 }

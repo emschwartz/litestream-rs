@@ -1,16 +1,16 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -691,8 +691,11 @@ pub async fn staged_past<S: ObjectStore>(
-                 count = None;
-                 break;
-             };
--            for info in &page.files {
-+            for (n, info) in page.files.iter().enumerate() {
-                 seen(info);
-+                if n == 0 {
-+                    continue;
-+                }
-                 if Some(info.key.range().max()) > confirmed {
-                     count = count.map(|count| count.saturating_add(1));
-                 }
+@@ -875,8 +875,11 @@ pub async fn staged_past<S: ObjectStore>(
+         let Ok(page) = staging.list(here.level, here.after, PageLimit::MAX).await else {
+             return None;
+         };
+-        for info in &page.files {
++        for (n, info) in page.files.iter().enumerate() {
+             seen(info);
++            if n == 0 {
++                continue;
++            }
+             if Some(info.key.range().max()) > confirmed {
+                 count = count.map(|count| count.saturating_add(1));
+             }

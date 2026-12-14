@@ -1,13 +1,11 @@
-diff --git a/crates/store-s3/src/multipart.rs b/crates/store-s3/src/multipart.rs
-index 033f5870d..ffd042fc7 100644
 --- a/crates/store-s3/src/multipart.rs
 +++ b/crates/store-s3/src/multipart.rs
-@@ -115,9 +115,6 @@ impl<T: Transport> Inner<T> {
-             b.complete_multipart_if(now, key, id, etags, precondition)
-         })?;
+@@ -149,9 +149,6 @@
+             })
+             .await?;
          self.refuse_unsupported_or_tally(precondition, key, &response)?;
 -        if S3Code::from_body(response.body()) == Some(S3Code::NoSuchUpload) {
--            return self.settle_spent_upload(key, sent);
+-            return self.settle_spent_upload(key, sent).await;
 -        }
          classify(op, Some(key), None, &response)?;
          if let Some(err) = error_in_ok_body(op, key, &response) {

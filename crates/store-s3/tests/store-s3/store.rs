@@ -16,7 +16,7 @@ mod cases {
     use lsr_core::WriteMode;
     use lsr_core::conformance::{Harness, block_on};
     use lsr_core::{
-        CorruptCause, CreatedAtSource, Denied, FileKey, Level, ListedTime, ObjectStore, PartNumber,
+        CorruptCause, CreatedAtSource, FileKey, Level, ListedTime, ObjectStore, PartNumber,
         ReadLen, RecordingSleeper, RetryPolicy, Retrying, SeededEntropy, StoreError, StoreOp,
         Upload,
     };
@@ -330,13 +330,13 @@ mod cases {
         h.wire
             .inner()
             .deny_delete(&object_key(config().prefix(), &kept));
-        assert_eq!(
+        assert!(matches!(
             block_on(h.store.delete(&[kept, gone])),
             Err(StoreError::Denied {
                 op: StoreOp::Delete,
-                why: Denied::Permission
+                ..
             })
-        );
+        ));
     }
 
     #[test]
@@ -751,7 +751,7 @@ mod cases {
         );
         assert!(list_all(&h.store).unwrap().files.is_empty());
         assert_eq!(h.store.pending_orphans(), 1);
-        assert_eq!(h.store.abort_orphans().unwrap(), 1);
+        assert_eq!(block_on(h.store.abort_orphans()).unwrap(), 1);
         assert_eq!(h.wire.inner().open_uploads(), 0);
     }
 
@@ -776,7 +776,7 @@ mod cases {
         );
         assert!(read_back(&h.store, &k, PART) == bytes);
         // The upload id is spent; its abort answers NoSuchUpload, which is success.
-        assert_eq!(h.store.abort_orphans().unwrap(), 1);
+        assert_eq!(block_on(h.store.abort_orphans()).unwrap(), 1);
     }
 
     #[test]
@@ -798,7 +798,7 @@ mod cases {
         assert!(list_all(&h.store).unwrap().files.is_empty());
         assert_eq!(h.wire.inner().open_uploads(), 1);
         assert_eq!(h.store.pending_orphans(), 1);
-        assert_eq!(h.store.abort_orphans().unwrap(), 1);
+        assert_eq!(block_on(h.store.abort_orphans()).unwrap(), 1);
         assert_eq!(h.wire.inner().open_uploads(), 0);
         assert_eq!(h.store.pending_orphans(), 0);
     }
@@ -823,7 +823,14 @@ mod cases {
         let builder = lsr_store_s3::RequestBuilder::new(&config(), &credentials()).unwrap();
         let clock = lsr_core::FakeClock::new(now());
         let foreign = format!("{}/notes.ltx", config().prefix().as_str());
-        lsr_store_s3::abandon_upload(&*h.wire, &builder, &clock, &foreign, body(PART)).unwrap();
+        block_on(lsr_store_s3::abandon_upload(
+            &*h.wire,
+            &builder,
+            &clock,
+            &foreign,
+            body(PART),
+        ))
+        .unwrap();
         assert_eq!(h.wire.inner().open_uploads(), 2);
         // The next process over the same bucket knows no ids.
         let next = S3Store::with_transport(
@@ -886,7 +893,7 @@ mod cases {
         assert_eq!(h.wire.inner().open_uploads(), 0, "the abort reached S3");
         assert_eq!(h.store.pending_orphans(), 1);
         assert_eq!(
-            h.store.abort_orphans().unwrap(),
+            block_on(h.store.abort_orphans()).unwrap(),
             1,
             "NoSuchUpload is success"
         );
@@ -978,7 +985,7 @@ mod cases {
         );
         assert_eq!(count(&wire, Shape::Complete), 0);
         assert_eq!(store.pending_orphans(), 1);
-        assert_eq!(store.abort_orphans().unwrap(), 1);
+        assert_eq!(block_on(store.abort_orphans()).unwrap(), 1);
         assert_eq!(wire.inner().open_uploads(), 0);
     }
 
@@ -1005,7 +1012,7 @@ mod cases {
         assert_eq!(read_back(&h.store, &k, 5), b"first");
         // The refused upload stays open, as Tigris leaves it; the next begin aborts it.
         assert_eq!(h.store.pending_orphans(), 1);
-        assert_eq!(h.store.abort_orphans().unwrap(), 1);
+        assert_eq!(block_on(h.store.abort_orphans()).unwrap(), 1);
         assert_eq!(h.wire.inner().open_uploads(), 0);
     }
 
@@ -1060,7 +1067,7 @@ mod cases {
         );
         assert!(list_all(&h.store).unwrap().files.is_empty());
         assert_eq!(count(&h.wire, Shape::Complete), 1);
-        assert_eq!(h.store.abort_orphans().unwrap(), 1);
+        assert_eq!(block_on(h.store.abort_orphans()).unwrap(), 1);
         assert_eq!(h.wire.inner().open_uploads(), 0);
     }
 

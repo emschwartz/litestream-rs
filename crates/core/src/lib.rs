@@ -35,6 +35,7 @@ mod failstop;
 mod fault;
 mod identity;
 mod inventory;
+mod known;
 mod layout;
 mod ltx_read;
 mod maintain;
@@ -42,7 +43,6 @@ mod maintain;
 mod mem;
 #[cfg(any(test, feature = "testing"))]
 pub mod needs;
-mod pages;
 mod plan;
 mod position;
 mod publish;
@@ -90,16 +90,15 @@ pub use env::{Clock, Entropy, Sleeper};
 #[cfg(any(test, feature = "testing"))]
 pub use env::{FakeClock, RecordingSleeper, SeededEntropy};
 pub use failstop::{
-    AppGate, Gate, IfReplicationStops, Lag, MaxUnreplicatedAge, Trip, WhyBlocked, blocks_writes,
-    gate, trip,
+    AppGate, Gate, IfReplicationStops, Trip, WhyBlocked, blocks_writes, gate, trip,
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use fault::reporting_bugs;
 pub use fault::{
-    Backoff, BugSite, Clamped, DegradedCause, Fault, MAX_BACKOFF, Next, OtherWriter, Policy,
-    Response, Responses, STALLED_AFTER, SnapshotCause, SnapshotCauseKind, SnapshotCounts, Stall,
-    StopCause, VERIFY, backoff_wait, policy, retry_wait,
+    Backoff, BugSite, Clamped, DegradedCause, Fault, MAX_BACKOFF, Next, Policy, STALLED_AFTER,
+    SnapshotCause, SnapshotCauseKind, SnapshotCounts, Stall, StopCause, VERIFY, backoff_wait,
+    policy, retry_wait,
 };
 pub use inventory::{Inventory, InventoryError, is_snapshot_start};
 pub use layout::{
@@ -113,7 +112,6 @@ pub use maintain::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use mem::{MemStore, MemUpload};
-pub use pages::{Mismatch, PageChecksumTable};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use plan::plan_reference;
@@ -146,7 +144,7 @@ pub use source::{
     CheckpointCall, CheckpointEffect, CheckpointScript, FakeCheckpointer, FakeDb, FakeWal, SourceOp,
 };
 pub use store::{
-    Again, BatchKind, BoxFuture, CorruptCause, Denied, DynUpload, Flight, ListAt, Listing,
+    Again, BatchKind, BoxFuture, CorruptCause, Denial, DynUpload, Flight, ListAt, Listing,
     ListingStalled, ObjectStore, Opened, PageLimit, PartNumber, ReadLen, ReadStream, Reread, Rest,
     RootLayout, RootRefusal, SPAN_TO_END, Seeing, Seen, StoreError, StoreOp, Upload, WriteMode,
     build_listing,

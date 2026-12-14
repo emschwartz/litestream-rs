@@ -4,22 +4,21 @@
 //! PUT, as Go does (rc.go:814). The write that fills the first part starts a multipart upload
 //! (the created-at time rides on CreateMultipartUpload).
 //!
-//! **Parts in flight.** A part is sent the moment it is whole: the upload hands it to the
-//! store's lanes (`lanes.rs`) and goes on filling the next one, as Go's uploader feeds its
-//! workers. The thread that sends a part computes its SHA-256. The upload and the parts it
+//! **Parts in flight.** A part is sent the moment it is whole: the upload hands it to its
+//! transport as a task of its own ([`Transport::spawn`](crate::Transport::spawn)) and goes on
+//! filling the next one, as Go's uploader feeds its workers. The upload and the parts it
 //! started share one small state under one lock: each part started leaves exactly one answer
-//! there, whether its request was answered, failed, was never sent or its work panicked, and
-//! a part that ends wakes whoever waits (a thread on the condition variable, or the task whose
-//! waker [`Upload::flight`] left). Answers are judged on the upload's own thread when it
-//! collects them, and each ETag is put by its part number, so the order parts end in is no
-//! part of the result.
+//! there, whether its request was answered, failed, was never sent or its task was dropped, and
+//! a part that ends wakes the task whose waker [`Upload::flight`] or a wait for a part left.
+//! Answers are judged by the upload itself when it collects them, and each ETag is put by its
+//! part number, so the order parts end in is no part of the result.
 //!
-//! Two bounds hold, whatever the lanes do:
+//! Two bounds hold, whatever the transport does with the tasks:
 //! - **Count.** At most `concurrency` parts of one upload are started and not yet collected.
 //! - **One part waits.** A whole part that finds every lane taken waits in the upload, one at
-//!   most. A write that would make a second waits for a part to end, on this thread, helping
-//!   the lanes when they have no thread of their own. A buffered write that fills a part with
-//!   every lane taken waits too, since the rest of it would go into a new buffer, so
+//!   most. A write that would make a second waits for a part to end, running one itself when
+//!   the transport leaves its tasks to be run ([`Transport::help`](crate::Transport::help)). A
+//!   buffered write that fills a part with every lane taken waits too, since the rest of it would go into a new buffer, so
 //!   [`Upload::flight`] answers [`Flight::Full`] once the part being filled has less room
 //!   than a write of [`ReadLen::CHUNK`]: a caller that asks first never waits.
 //!
@@ -30,7 +29,7 @@
 //!
 //! **Parts written from a source.** An upload whose first write is [`Upload::write_from`]
 //! keeps no part buffer: of each part it keeps what was seen of every 256 KiB and a reader of
-//! the caller's source (`again.rs`), and the SHA-256 of what it was handed. The thread that sends
+//! the caller's source (`again.rs`), and the SHA-256 of what it was handed. The task that sends
 //! the part reads it again as the body, using a cell's bytes only when they are what was first
 //! seen; a part of one cell or less keeps its bytes and reads nothing again
 //! (`docs/decisions/D270.md`). So a part in flight holds one read of 256 KiB, the HTTP client's buffers (768 KiB a
@@ -41,7 +40,7 @@
 //! `write` of it is refused, since the store no longer holds what it would send.
 //!
 //! **Failure.** A part whose request fails in a way worth repeating (a 5xx, a throttle, a dropped
-//! connection) is sent again by the thread that sent it, from the same verified bytes (the
+//! connection) is sent again by the task that sent it, from the same verified bytes (the
 //! buffer it still holds, or its source's cells), a bounded number of times and with a capped
 //! wait between tries, as
 //! Go's uploader retries a part (`multipart.rs`, `docs/decisions/D313.md`); the parts already
@@ -74,8 +73,8 @@
 
 use std::future::poll_fn;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 
 use lsr_core::{
@@ -86,7 +85,6 @@ use lsr_ltx::Timestamp;
 
 use crate::again::{Run, Sealed};
 use crate::classify::{classify, transient_other};
-use crate::lanes::{Condvar, Mutex, MutexGuard, lock};
 use crate::multipart::{PAYLOAD_TOO_LARGE, Sent, completed_etag_fits, judge_part, part_retry_wait};
 use crate::part_plan::{MAX_OBJECT, plan_part_size};
 use crate::request::{HttpRequest, Precondition, RequestBuilder, RequestError, UploadId};
@@ -137,7 +135,7 @@ impl Bytes {
     /// and streams its body from the bytes it kept or from a second read (`again.rs`); a read
     /// that gave nothing is the result, whatever the request came to.
     /// Nothing is sent once `stop` is set.
-    fn send_with<T: Transport>(
+    async fn send_with<T: Transport>(
         &mut self,
         inner: &Inner<T>,
         stop: &AtomicBool,
@@ -160,22 +158,26 @@ impl Bytes {
                 // still held, verified by the hash it was signed with, for its next try.
                 let body = Arc::new(std::mem::take(buf));
                 let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-                let sent = inner
+                let sent = match inner
                     .request(op, |b, now| build(b, now, (len, PayloadHash::of(&body))))
-                    .and_then(|mut request| {
+                    .await
+                {
+                    Ok(mut request) => {
                         request.set_body(Arc::clone(&body));
-                        inner.send(op, request)
-                    });
+                        inner.send(op, request).await
+                    }
+                    Err(err) => Err(err),
+                };
                 // The transport has dropped the request by now; a copy only if one lingers.
                 *buf = Arc::try_unwrap(body).unwrap_or_else(|shared| shared.to_vec());
                 Ok((sent?, len))
             }
             Self::Again(part) => {
                 let sized = (part.len(), part.sha256());
-                let request = inner.request(op, |b, now| build(b, now, sized))?;
+                let request = inner.request(op, |b, now| build(b, now, sized)).await?;
                 let mut body = part.body(stop);
                 let streamed = StreamedRequest::new(request, sized.0, &mut body);
-                let sent = inner.send_streamed(op, streamed);
+                let sent = inner.send_streamed(op, streamed).await;
                 if let Some(unread) = body.failed() {
                     return Err(Unsent::Source(unread));
                 }
@@ -248,7 +250,6 @@ pub(crate) struct Shared<T> {
     pub(crate) key: FileKey,
     pub(crate) id: UploadId,
     ends: Mutex<Ends>,
-    ended: Condvar,
     /// The upload failed, was aborted or was dropped: a part not yet on the wire is not sent.
     pub(crate) stop: AtomicBool,
     /// CompleteMultipartUpload or AbortMultipartUpload succeeded: the id is spent.
@@ -257,7 +258,7 @@ pub(crate) struct Shared<T> {
 
 impl<T> Shared<T> {
     fn ends(&self) -> MutexGuard<'_, Ends> {
-        lock(&self.ends)
+        self.ends.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -272,7 +273,7 @@ impl<T> Drop for Shared<T> {
 }
 
 /// One part started: leaves exactly one [`Done`] when it is dropped, however that comes
-/// about (the part was sent, was not, its work panicked, or it was never run).
+/// about (the part was sent, was not, its task panicked, or it was never run).
 struct Report<T> {
     shared: Arc<Shared<T>>,
     number: PartNumber,
@@ -318,7 +319,6 @@ impl<T> Drop for Report<T> {
             });
             ends.wake.clone()
         };
-        self.shared.ended.notify_all();
         if let Some(wake) = wake {
             wake.wake();
         }
@@ -327,16 +327,18 @@ impl<T> Drop for Report<T> {
 
 impl<T: Transport> Report<T> {
     /// The part's work; what it came to is left when this is dropped.
-    fn run(mut self) {
+    async fn run(mut self) {
         if let Some(mut bytes) = self.bytes.take() {
             let (key, id) = (&self.shared.key, &self.shared.id);
             let number = self.number;
             let (inner, stop) = (&self.shared.inner, &self.shared.stop);
             let mut failures = 0_u32;
             self.sent = Some(loop {
-                let sent = bytes.send_with(inner, stop, |b, now, sized| {
-                    b.upload_part_of(now, key, id, number, sized)
-                });
+                let sent = bytes
+                    .send_with(inner, stop, |b, now, sized| {
+                        b.upload_part_of(now, key, id, number, sized)
+                    })
+                    .await;
                 failures = failures.saturating_add(1);
                 let (answer, failed) = match sent {
                     Ok((response, _)) => {
@@ -354,7 +356,7 @@ impl<T: Transport> Report<T> {
                 let Some(wait) = wait else {
                     break answer;
                 };
-                inner.pause(wait);
+                inner.pause(wait).await;
             });
         }
     }
@@ -515,7 +517,7 @@ impl<T: Transport> Inner<T> {
     /// One PUT of `bytes` under `key`; see the module docs for the `ETag` rule. A part read
     /// again lives until the answer is judged, so its reader outlasts the delete of a wrong
     /// object.
-    fn put(
+    async fn put(
         &self,
         key: &FileKey,
         created_at: Timestamp,
@@ -525,9 +527,11 @@ impl<T: Transport> Inner<T> {
         let precondition = self.precondition(mode);
         // A commit is never stopped: it is the caller's own call.
         let go = AtomicBool::new(false);
-        let (response, wrote) = bytes.send_with(self, &go, |b, now, sized| {
-            b.put_object_of(now, key, sized, created_at, precondition)
-        })?;
+        let (response, wrote) = bytes
+            .send_with(self, &go, |b, now, sized| {
+                b.put_object_of(now, key, sized, created_at, precondition)
+            })
+            .await?;
         self.judge_put(key, created_at, wrote, precondition, &response)
     }
 
@@ -612,7 +616,7 @@ impl<T: Transport> S3Upload<T> {
             bytes: Some(bytes),
             sent: None,
         };
-        self.inner.lanes.start(Box::new(move || report.run()));
+        self.inner.spawn(Box::pin(report.run()));
         Ok(true)
     }
 
@@ -626,37 +630,34 @@ impl<T: Transport> S3Upload<T> {
         }
     }
 
-    /// Waits until a part of this upload has an answer to collect. Lanes with no thread run
-    /// a part on this one; otherwise the thread sleeps until a part ends.
-    fn wait_one(&self) {
+    /// Waits until a part of this upload has an answer to collect. A transport that leaves
+    /// its tasks to be run runs one on this caller; otherwise the task waits until a part ends.
+    async fn wait_one(&mut self) {
         let Some(multi) = &self.multi else {
             return;
         };
         if multi.flying == 0 {
             return;
         }
-        loop {
-            if !multi.shared.ends().done.is_empty() {
-                return;
+        let (shared, inner) = (&multi.shared, &self.inner);
+        poll_fn(|cx| {
+            loop {
+                let mut ends = shared.ends();
+                if !ends.done.is_empty() {
+                    return Poll::Ready(());
+                }
+                ends.wake = Some(cx.waker().clone());
+                drop(ends);
+                if !inner.help() {
+                    return Poll::Pending;
+                }
             }
-            if self.inner.lanes.help() {
-                continue;
-            }
-            let ends = multi.shared.ends();
-            if ends.done.is_empty() {
-                drop(
-                    multi
-                        .shared
-                        .ended
-                        .wait(ends)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-            }
-        }
+        })
+        .await;
     }
 
     /// Waits until no whole part waits for a lane.
-    fn until_none_waits(&mut self) -> Result<(), StoreError> {
+    async fn until_none_waits(&mut self) -> Result<(), StoreError> {
         loop {
             self.pump()?;
             if self
@@ -666,7 +667,7 @@ impl<T: Transport> S3Upload<T> {
             {
                 return Ok(());
             }
-            self.wait_one();
+            self.wait_one().await;
         }
     }
 
@@ -685,9 +686,9 @@ impl<T: Transport> S3Upload<T> {
 
     /// The part being filled is whole: it waits for a lane, or starts at once. The first one
     /// turns the upload into a multipart one.
-    fn seal(&mut self) -> Result<(), StoreError> {
+    async fn seal(&mut self) -> Result<(), StoreError> {
         if self.multi.is_none() {
-            let id = match self.inner.create_upload(&self.key, self.created_at) {
+            let id = match self.inner.create_upload(&self.key, self.created_at).await {
                 Ok(id) => id,
                 Err(err) => return Err(self.fail(err)),
             };
@@ -697,7 +698,6 @@ impl<T: Transport> S3Upload<T> {
                     key: self.key,
                     id,
                     ends: Mutex::new(Ends::default()),
-                    ended: Condvar::new(),
                     stop: AtomicBool::new(false),
                     spent: AtomicBool::new(false),
                 }),
@@ -708,7 +708,7 @@ impl<T: Transport> S3Upload<T> {
                 tail: false,
             });
         }
-        self.until_none_waits()?;
+        self.until_none_waits().await?;
         self.seal_now();
         self.pump()
     }
@@ -735,7 +735,7 @@ impl<T: Transport> S3Upload<T> {
         while !chunk.is_empty() {
             // No byte goes into a new buffer while a whole one still waits (the module docs).
             if !self.filling.sourced() && self.filling.len() == 0 {
-                self.until_none_waits()?;
+                self.until_none_waits().await?;
             }
             let room = usize::try_from(part.saturating_sub(self.filling.len()));
             let (head, rest) = chunk.split_at(room.unwrap_or(usize::MAX).min(chunk.len()));
@@ -752,7 +752,7 @@ impl<T: Transport> S3Upload<T> {
             }
             chunk = rest;
             if self.filling.len() >= part {
-                self.seal()?;
+                self.seal().await?;
             }
         }
         Ok(())
@@ -760,10 +760,10 @@ impl<T: Transport> S3Upload<T> {
 
     /// The last part (when anything is left), every part's answer, then
     /// CompleteMultipartUpload and the ETag check on the finished object.
-    fn finish(&mut self) -> Result<FileInfo, StoreError> {
+    async fn finish(&mut self) -> Result<FileInfo, StoreError> {
         let start = self.inner.now();
         if self.filling.len() > 0 {
-            self.until_none_waits()?;
+            self.until_none_waits().await?;
             self.seal_now();
         }
         loop {
@@ -774,14 +774,14 @@ impl<T: Transport> S3Upload<T> {
             if multi.flying == 0 && multi.ready.is_none() {
                 break;
             }
-            self.wait_one();
+            self.wait_one().await;
         }
-        self.complete(start)
+        self.complete(start).await
     }
 
     /// CompleteMultipartUpload for the parts sent, and the ETag check on the finished
     /// object.
-    fn complete(&mut self, start: Timestamp) -> Result<FileInfo, StoreError> {
+    async fn complete(&mut self, start: Timestamp) -> Result<FileInfo, StoreError> {
         let Some(multi) = &self.multi else {
             return Err(ended());
         };
@@ -794,16 +794,15 @@ impl<T: Transport> S3Upload<T> {
             created_at: self.created_at,
             parts,
         };
-        let id = &multi.shared.id;
+        // Held apart from the upload, whose parts are not `Sync`, across the request.
+        let shared = Arc::clone(&multi.shared);
+        self.inner.within_budget(StoreOp::Upload, start)?;
         let etag = self
             .inner
-            .within_budget(StoreOp::Upload, start)
-            .and_then(|()| {
-                self.inner
-                    .complete_upload(&self.key, id, &etags, self.mode, sent)
-            })?;
+            .complete_upload(&self.key, &shared.id, &etags, self.mode, sent)
+            .await?;
         // Completed: the id is spent, so nothing is left to orphan.
-        multi.shared.spent.store(true, Ordering::Relaxed);
+        shared.spent.store(true, Ordering::Relaxed);
         if !completed_etag_fits(&etag, parts) {
             // The object is left: a delete whose answer is lost may land after the key was
             // written again (`lsr_core`'s `publish`).
@@ -821,7 +820,7 @@ impl<T: Transport> S3Upload<T> {
 
     /// Stops what is not yet on the wire and waits until every part started has ended. Their
     /// answers are dropped: the upload is over.
-    fn settle(&mut self) {
+    async fn settle(&mut self) {
         loop {
             let Some(multi) = &mut self.multi else {
                 return;
@@ -834,7 +833,7 @@ impl<T: Transport> S3Upload<T> {
                 multi.flying_held = 0;
                 return;
             }
-            self.wait_one();
+            self.wait_one().await;
         }
     }
 }
@@ -898,39 +897,42 @@ impl<T: Transport> Upload for S3Upload<T> {
         if self.multi.is_none() && !bridge {
             // Nothing written from a source yet is an empty object.
             let whole = self.filling.seal().unwrap_or(Bytes::Held(Vec::new()));
-            return self.inner.put(&self.key, self.created_at, whole, self.mode);
+            return self
+                .inner
+                .put(&self.key, self.created_at, whole, self.mode)
+                .await;
         }
         // A bridge (a level-0 file of two ids) goes as a multipart upload whatever its size:
         // one still in flight when its process ends is aborted by the next boot's sweep of
         // open uploads, where nothing revokes a single PUT already sent
         // (`docs/decisions/D425.md`).
         if self.multi.is_none()
-            && let Err(err) = self.seal()
+            && let Err(err) = self.seal().await
         {
-            self.settle();
+            self.settle().await;
             return Err(err);
         }
-        let finished = self.finish();
+        let finished = self.finish().await;
         if finished.is_err() {
             // No part of a failed upload is on the wire when the caller hears of it.
-            self.settle();
+            self.settle().await;
         }
         finished
     }
 
     async fn abort(mut self) -> Result<(), StoreError> {
         let failed = std::mem::replace(&mut self.over, true);
-        self.settle();
-        let Some(multi) = &self.multi else {
+        self.settle().await;
+        let Some(shared) = self.multi.as_ref().map(|multi| Arc::clone(&multi.shared)) else {
             return Ok(());
         };
         if failed {
             // As a failed upload always was: its id waits on the orphan list.
             return Ok(());
         }
-        let aborted = self.inner.abort_upload(&self.key, &multi.shared.id);
+        let aborted = self.inner.abort_upload(&self.key, &shared.id).await;
         if aborted.is_ok() {
-            multi.shared.spent.store(true, Ordering::Relaxed);
+            shared.spent.store(true, Ordering::Relaxed);
         }
         aborted
     }
@@ -939,6 +941,7 @@ impl<T: Transport> Upload for S3Upload<T> {
 #[cfg(test)]
 #[cfg(feature = "testing")]
 mod part_cap_tests {
+    use lsr_core::conformance::block_on;
     use lsr_core::{FakeClock, Level};
 
     use super::*;
@@ -979,7 +982,7 @@ mod part_cap_tests {
         let mut upload =
             S3Upload::new(Arc::clone(&store.inner), key, at, WriteMode::New, None).unwrap();
         // Part 1, and then as if 9998 more had been sent.
-        upload.seal().unwrap();
+        block_on(upload.seal()).unwrap();
         let multi = upload.multi.as_mut().unwrap();
         assert_eq!(multi.etags.len(), 1);
         multi.etags.resize(9_999, Some("\"etag\"".to_owned()));
@@ -1023,7 +1026,6 @@ mod part_cap_tests {
             ),
             id: UploadId::new("dropped".to_owned()),
             ends: Mutex::new(Ends::default()),
-            ended: Condvar::new(),
             stop: AtomicBool::new(true),
             spent: AtomicBool::new(false),
         });
@@ -1035,8 +1037,8 @@ mod part_cap_tests {
             bytes: None,
             sent: None,
         };
-        let count = lock(&store.inner.parts);
-        assert_eq!(*count, 1);
+        let count = store.inner.parts();
+        assert_eq!(count.count, 1);
         std::thread::scope(|scope| {
             drop(scope.spawn(move || drop(report)));
             while store.inner.orphans.len() == 0 {
@@ -1044,7 +1046,7 @@ mod part_cap_tests {
             }
             drop(count);
         });
-        assert_eq!(*lock(&store.inner.parts), 0);
+        assert_eq!(store.inner.parts().count, 0);
         assert_eq!(store.pending_orphans(), 1);
     }
 }

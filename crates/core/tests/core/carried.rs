@@ -26,8 +26,8 @@ use lsr_core::conformance::block_on;
 use lsr_core::{
     Actor, ActorConfig, CheckpointConfig, CreatedAt, Env, Event, FakeCheckpointer, FakeClock,
     FakeWal, FileInfo, FileKey, Level, ListedTime, Listing, MaintainedEvent, Maintenance,
-    MaxUnreplicatedAge, ObjectStore, PageLimit, PageSource, ReadLen, Responses, SourceError,
-    StoreError, StoreOp, Tick, Upload, UploadConfig, WriteMode, build_listing, file_name,
+    ObjectStore, PageLimit, PageSource, ReadLen, SourceError, StoreError, StoreOp, Tick, Upload,
+    UploadConfig, WriteMode, build_listing, file_name,
 };
 use lsr_ltx::{DbPages, PageNo, Timestamp, TxidRange};
 use lsr_wal::Salts;
@@ -264,8 +264,6 @@ impl Rig {
             maintenance: Maintenance::go_default(),
             retry_interval: Duration::from_secs(1),
             shutdown_grace: Duration::from_secs(10),
-            responses: Responses::GO_LIKE,
-            max_unreplicated_age: MaxUnreplicatedAge::DEFAULT,
         };
         let reads = Arc::new(AtomicU64::new(0));
         Self {
@@ -350,10 +348,9 @@ fn ended(tick: &Tick) -> Option<u8> {
     match event {
         MaintainedEvent::Compacted(info) => Some(info.key.level().get()),
         MaintainedEvent::Snapshot(_) => Some(9),
-        MaintainedEvent::Deleted(_)
-        | MaintainedEvent::Replan
-        | MaintainedEvent::Repaired(_)
-        | MaintainedEvent::Waiting { .. } => None,
+        MaintainedEvent::Deleted(_) | MaintainedEvent::Replan | MaintainedEvent::Waiting { .. } => {
+            None
+        }
     }
 }
 
@@ -516,7 +513,7 @@ const NO_COMMITS: Shape = Shape {
 };
 
 /// The level-9 snapshot read from the database file, sliced over thousands of ticks, carries
-/// the checksum table it pins, the plan and the encoder's index: linear in pages at the
+/// the plan and the encoder's index: linear in pages at the
 /// pinned coefficient of a one-call snapshot, with a fixed part of its own. A copy of each
 /// page it read, which is 4096 bytes a page, breaks the first law.
 #[test]

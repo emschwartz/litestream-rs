@@ -8,18 +8,15 @@ use crate::maintain::{ShortDecided, Tail, due_short};
 pub(super) struct ShortPass {
     pub(super) due: Due,
     pub(super) after_delete: Option<Option<Timestamp>>,
-    pub(super) created_at_read: u64,
 }
 
 impl Actor {
     /// Whether the next maintenance pass may list a tail instead of the whole replica: the
     /// remembered newest files are valid and recent enough, and nothing needs a whole view
-    /// (the boot read-back, a pinned restore point, a distrusted output).
+    /// (a pinned restore point).
     pub(super) fn short_pass_ok(&self, now: Timestamp) -> bool {
         let maintain = &self.engine.maintain;
         maintain.remembered.short_ok(now)
-            && !maintain.read_back_owed
-            && !maintain.state.has_distrusted()
             && self.kept.kept_restore_point().is_none()
             && !self.doubt_open()
     }
@@ -60,7 +57,6 @@ impl Actor {
                     held: None,
                 },
                 after_delete: Some(wake),
-                created_at_read: 0,
             });
         }
         let loaded = Tail::load(
@@ -95,45 +91,34 @@ impl Actor {
             .maintain
             .state
             .settle_damage(tail.planning(), false);
-        let decided = {
-            let (cfg, state) = (&self.kept.cfg.maintenance, &self.engine.maintain.state);
-            let mut step = |resolved: &ResolvedCreatedAt| {
-                due_short(&tail, now, cfg, confirmed, state, resolved)
-            };
-            resolve_knowing(env.remote, &mut self.engine.known, &mut step).await
-        };
-        let decided = match decided {
-            Ok(decided) => decided,
-            Err(err) => {
-                return Err(Box::new(self.fault(
-                    Task::Maintenance,
-                    Fault::from_created_at(&err),
-                    now,
-                )));
-            }
-        };
+        let decided = due_short(
+            &tail,
+            now,
+            &self.kept.cfg.maintenance,
+            confirmed,
+            &self.engine.maintain.state,
+        );
         let maintain = &mut self.engine.maintain;
-        if decided.value.whole {
+        if decided.whole {
             // Nothing was planned from this listing and nothing is learned from it: the
             // next tick lists the whole replica and decides there.
             maintain.relist();
             return Ok(ShortPass {
-                due: decided.value.due,
+                due: decided.due,
                 after_delete: None,
-                created_at_read: decided.created_at_read,
             });
         }
         maintain.remembered.learn_short(
             &tail,
             &self.kept.cfg.maintenance,
-            &decided.value,
+            &decided,
             now,
             confirmed,
         );
         let wake = maintain
             .remembered
             .next_wake(&self.kept.cfg.maintenance, now);
-        let ShortDecided { due, until, .. } = decided.value;
+        let ShortDecided { due, until, .. } = decided;
         let until = [until, wake].into_iter().flatten().min();
         let due = match due {
             Due::Wait { until: wait, held } => Due::Wait {
@@ -149,7 +134,6 @@ impl Actor {
         Ok(ShortPass {
             due,
             after_delete: Some(until),
-            created_at_read: decided.created_at_read,
         })
     }
 
@@ -161,7 +145,6 @@ impl Actor {
         env: &mut Env<'_, W, P, C, L, R>,
         due: Due,
         after_delete: Option<Option<Timestamp>>,
-        created_at_read: u64,
         now: Timestamp,
     ) -> Tick {
         match due {
@@ -170,18 +153,14 @@ impl Actor {
                 self.note_hole(held.as_ref(), after_delete.is_none(), now);
                 let wake = self.engine.maintain.remembered.retention_wake();
                 self.engine.maintain.until = [until, wake].into_iter().flatten().min();
-                self.ran_maintained(MaintainedEvent::Waiting { held }, created_at_read, now)
+                self.ran_maintained(MaintainedEvent::Waiting { held }, now)
             }
             // A snapshot's last transaction must be at most what was published: with
             // uploads busy it waits, and the next listing with them.
             Due::Run(Job::Snapshot(_)) if !self.uploads_idle() => {
                 self.engine.maintain.stale = true;
                 self.engine.maintain.snapshot_waits = true;
-                self.ran_maintained(
-                    MaintainedEvent::Waiting { held: None },
-                    created_at_read,
-                    now,
-                )
+                self.ran_maintained(MaintainedEvent::Waiting { held: None }, now)
             }
             Due::Run(job) => {
                 // Whatever the job does, the next listing is what to plan from.
@@ -194,7 +173,7 @@ impl Actor {
                 {
                     return self.fault(Task::Maintenance, bug, now);
                 }
-                let tick = self.run_job(env, &job, now, created_at_read).await;
+                let tick = self.run_job(env, &job, now).await;
                 self.after_job(&job, &tick, after_delete, now);
                 tick
             }
@@ -265,7 +244,14 @@ impl Actor {
                     self.engine.maintain.until = until;
                 }
             }
-            _ => {}
+            // Nothing to learn: a snapshot or a repair leaves the remembered files as they are,
+            // and a delete cut at the limit leaves more to plan.
+            (
+                MaintainedEvent::Snapshot(_)
+                | MaintainedEvent::Deleted(_)
+                | MaintainedEvent::Waiting { .. },
+                _,
+            ) => {}
         }
     }
 }

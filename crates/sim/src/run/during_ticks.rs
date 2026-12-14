@@ -16,7 +16,9 @@
 //!   fell inside a file compacted since ([`lsr_core::Restored::inside_file`]), or the run put a
 //!   file stamped before the instant during the restore's life, or the run's level-0
 //!   stamps run backwards across the instant (`Runner::stamps_straddle`, docs/decisions/D338.md);
-//!   those answers are held to the history judge's as-of bound alone.
+//!   those answers are held to the history judge's as-of bound alone, past a key that holds the
+//!   older of two contents with that content's newer bytes put back, as every history judgment
+//!   is (docs/decisions/D463.md, D585.md).
 //! - `Latest`: a state the history holds, reached no earlier than the replica's newest
 //!   transaction at the start and no later than at the end.
 //!
@@ -370,10 +372,18 @@ impl Runner {
                 } else {
                     return Err(fault(DuringFault::Differs));
                 }
-                self.w
-                    .history
-                    .judge_as_of(at.unix_millis(), digest)
-                    .map_err(Violation::History)
+                let older = crate::oracle::older_held(
+                    &self.w.remote_raw,
+                    &crate::oracle::replica_files(&self.w.remote_raw),
+                    &self.w.sent_twice_outside(),
+                )?;
+                self.w.history.judge_as_of(
+                    &self.w.remote_raw,
+                    older,
+                    at.unix_millis(),
+                    digest,
+                    restored.reached(),
+                )
             }
             Expect::Latest {
                 digest: began,

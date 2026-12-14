@@ -496,7 +496,6 @@ fn outcome(event: Option<&Event>) -> String {
             MaintainedEvent::Snapshot(_) => "snapshot".to_owned(),
             MaintainedEvent::Deleted(_) => "deleted".to_owned(),
             MaintainedEvent::Replan => "replan".to_owned(),
-            MaintainedEvent::Repaired(_) => "repaired".to_owned(),
             MaintainedEvent::Waiting { .. } => "waited".to_owned(),
         },
         Some(other) => format!("{other:?}")
@@ -869,7 +868,6 @@ fn a_compaction_that_finds_an_input_gone_owes_a_whole_listing() {
     let tick = Tick::Ran {
         event: Event::Maintained {
             event: MaintainedEvent::Replan,
-            created_at_read: 0,
         },
         next: Next::Now,
     };

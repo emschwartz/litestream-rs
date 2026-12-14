@@ -2,9 +2,11 @@
 //!
 //! Retention measures ages from an anchor that is never later than the
 //! engine's clock, and the engine's clock is never later than the latest time
-//! it was told, which the recorder notes with every delete. So a file whose
-//! created-at time is within a window of that latest time is within the
-//! window of the anchor too, and retention keeps it: a snapshot created less
+//! it was told, which the recorder notes with every delete. It ages a file by the time the
+//! listing gives it (`docs/decisions/D605.md`), which is never earlier than the file's
+//! created-at time cut to the second (a bucket lists whole seconds, the upload is begun
+//! after the file is stamped). So a file whose created-at time cut to the second is within a
+//! window of that latest time is within the window of the anchor too, and retention keeps it: a snapshot created less
 //! than the snapshot retention before it (every snapshot from the first one
 //! not created before `anchor - retention` is kept), and a level-0 file
 //! created after `latest - l0 retention` (a level-0 file goes only once it is
@@ -25,12 +27,7 @@
 //! this allows.
 //!
 //! The engine also deletes a file it put and could not trust (the store
-//! reported the commit failed or the bytes wrong), and a file it repaired;
-//! such keys are passed in and exempt. A repair is known by the event that
-//! announces it, or, when the delete's answer was lost, by a delete of that
-//! key alone with no answer after two bad reads of it
-//! (`World::repaired_unheard`). A lost retention delete of one key with two
-//! bad reads is excused too: the two cannot be told apart from outside.
+//! reported the commit failed or the bytes wrong); such keys are passed in and exempt.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -51,6 +48,11 @@ pub struct Windows {
     pub snapshots: Duration,
     /// How long a level-0 file is kept, when retention deletes level 0.
     pub level_zero: Option<Duration>,
+}
+
+/// The earliest time a listing can give a file created at `at`: the second it falls in.
+fn listed_floor(at: Timestamp) -> Timestamp {
+    Timestamp::from_unix_millis(at.unix_millis().div_euclid(1000).saturating_mul(1000))
 }
 
 fn before(high: Timestamp, window: Duration) -> Timestamp {
@@ -141,7 +143,7 @@ pub fn deletes(
                     };
                     if let Some(kept_after) = kept_after {
                         judged.aged = judged.aged.saturating_add(1);
-                        if created_at > kept_after {
+                        if listed_floor(created_at) > kept_after {
                             return Err(Violation::RetentionTooEager {
                                 key,
                                 created_at,

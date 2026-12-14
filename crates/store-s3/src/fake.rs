@@ -22,12 +22,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lsr_core::Clock;
+use lsr_core::{BoxFuture, Clock};
 use lsr_ltx::Timestamp;
 use md5::{Digest as _, Md5};
 use percent_encoding::{AsciiSet, percent_decode_str, utf8_percent_encode};
@@ -83,17 +83,17 @@ struct State {
     parts_after_the_end: u64,
 }
 
-/// What [`FakeS3::heads_under`] reports of one object.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObjectHead {
+/// What [`FakeS3::scan_under`] reports of one object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectHead<'a> {
     /// The object's key.
-    pub key: String,
+    pub key: &'a str,
     /// Its length in bytes.
     pub size: usize,
     /// What LIST and HEAD report as its last-modified time.
     pub modified: Timestamp,
     /// Its metadata as stored, names lower-cased.
-    pub meta: Vec<(String, String)>,
+    pub meta: &'a [(String, String)],
 }
 
 /// An in-memory bucket behind the [`Transport`] trait.
@@ -200,24 +200,33 @@ impl FakeS3 {
         }
     }
 
-    /// Every object whose key starts with `prefix`, in listing order, as one look at the bucket:
-    /// what a LIST and a HEAD of each would report, without a copy of every other key.
-    #[must_use]
-    pub fn heads_under(&self, prefix: &str) -> Vec<ObjectHead> {
-        self.state()
+    /// Shows `visit` each object whose key starts with `prefix` and sorts after `after`, in
+    /// listing order, as one look at the bucket: what a LIST and a HEAD of each would report,
+    /// with no copy of any key. It stops at the first object `visit` breaks on, so a page of a
+    /// listing costs the page and not the level.
+    pub fn scan_under(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        mut visit: impl FnMut(ObjectHead<'_>) -> ControlFlow<()>,
+    ) {
+        let start = after.map_or(Bound::Included(prefix), Bound::Excluded);
+        let state = self.state();
+        let heads = state
             .objects
-            .range::<str, _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
-            ))
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .map(|(key, object)| ObjectHead {
-                key: key.clone(),
+            .range::<str, _>((start, Bound::Unbounded))
+            .take_while(|(key, _)| key.starts_with(prefix));
+        for (key, object) in heads {
+            let head = ObjectHead {
+                key,
                 size: object.body.len(),
                 modified: object.modified,
-                meta: object.meta.clone(),
-            })
-            .collect()
+                meta: &object.meta,
+            };
+            if visit(head).is_break() {
+                break;
+            }
+        }
     }
 
     /// Every key, in listing order.
@@ -491,8 +500,8 @@ impl FakeS3 {
 }
 
 impl Transport for FakeS3 {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        Ok(self.handle(&request))
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        Box::pin(std::future::ready(Ok(self.handle(&request))))
     }
 }
 

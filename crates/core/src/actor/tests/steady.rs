@@ -34,18 +34,6 @@ fn cost(event: Option<&Event>) -> i64 {
     }
 }
 
-/// A replica whose listings carry only a last-modified time, as S3's do, and whose answer to
-/// a put carries the created-at time it stored.
-fn s3_like() -> Rig {
-    let mut rig = Rig::new();
-    rig.remote = Counting {
-        inner: MemStore::with_listed_last_modified(),
-        commit_says_created: true,
-        ..Counting::default()
-    };
-    rig
-}
-
 /// Runs `actor` under a writer that commits every [`COMMIT_EVERY`] milliseconds from `from`
 /// until `until`, as the replicator thread would drive it. Returns the time it stopped at.
 fn drive(rig: &mut Rig, actor: &mut Actor, from: i64, until: i64) -> i64 {
@@ -81,14 +69,14 @@ fn bill(rig: &Rig, from: usize) -> BTreeMap<(Request, u8), usize> {
 fn paced() -> ActorConfig {
     ActorConfig {
         sync_interval: Duration::from_millis(1000),
-        ..go_like()
+        ..cfg()
     }
 }
 
 /// The replica's bill for two minutes of a steady writer under `config`, counted once
 /// levels 1 and 2 hold files and level-0 retention has begun (six minutes in).
 fn two_steady_minutes(config: ActorConfig) -> BTreeMap<(Request, u8), usize> {
-    let mut rig = s3_like();
+    let mut rig = Rig::new();
     let mut actor = Actor::new(config);
     let start = 600_000_000;
     let now = drive(&mut rig, &mut actor, start, start + 360_000);
@@ -116,7 +104,7 @@ fn a_steady_writer_reads_no_level_zero_file_back() {
 /// per whole listing before.
 #[test]
 fn after_the_boot_a_steady_writer_never_lists_the_empty_levels_above_the_top() {
-    let mut rig = s3_like();
+    let mut rig = Rig::new();
     let mut actor = Actor::new(paced());
     let start = 600_000_000;
     rig.commit(1);
@@ -140,7 +128,7 @@ fn after_the_boot_a_steady_writer_never_lists_the_empty_levels_above_the_top() {
 /// token go, so the set stays a compaction window's worth however long the engine runs.
 #[test]
 fn sent_tokens_are_let_go_when_their_staged_files_are_pruned() {
-    let mut rig = s3_like();
+    let mut rig = Rig::new();
     let mut actor = Actor::new(paced());
     let start = 600_000_000;
     drive(&mut rig, &mut actor, start, start + 180_000);
@@ -159,7 +147,7 @@ fn sent_tokens_are_let_go_when_their_staged_files_are_pruned() {
 /// files after that cost none.
 #[test]
 fn after_a_restart_only_the_files_left_staged_are_read_back() {
-    let mut rig = s3_like();
+    let mut rig = Rig::new();
     let mut actor = Actor::new(paced());
     let start = 600_000_000;
     let now = drive(&mut rig, &mut actor, start, start + 100_000);
@@ -211,7 +199,7 @@ fn a_steady_writer_stages_one_file_per_poll_interval() {
     let bill = two_steady_minutes(paced());
     let puts = bill.get(&(Request::Put, 0)).copied().unwrap_or(0);
     assert!((118..=121).contains(&puts), "{bill:?}");
-    let unpaced = two_steady_minutes(go_like());
+    let unpaced = two_steady_minutes(cfg());
     let puts = unpaced.get(&(Request::Put, 0)).copied().unwrap_or(0);
     assert!(puts > 150, "{unpaced:?}");
 }
@@ -314,57 +302,6 @@ fn count(bill: &BTreeMap<(Request, u8), usize>, kind: Request) -> usize {
         .sum()
 }
 
-/// Level-0 retention ages each file it deletes by the created-at time the file's put was
-/// answered with, and its anchors by those of the newest files this process put: no HEAD.
-/// Go ages by the listed last-modified time and asks nothing.
-#[test]
-fn retention_reads_no_created_at_time_of_a_file_this_process_put() {
-    let mut rig = s3_like();
-    let mut actor = Actor::new(paced());
-    let start = 600_000_000;
-    // Seven minutes in, level-0 retention (five minutes) has made its first delete.
-    let now = drive(&mut rig, &mut actor, start, start + 420_000);
-    let mark = rig.remote.requests_made();
-    drive(&mut rig, &mut actor, now, now + 240_000);
-    let bill = bill(&rig, mark);
-    assert!(bill.contains_key(&(Request::Delete, 0)), "{bill:?}");
-    assert_eq!(count(&bill, Request::Head), 0, "{bill:?}");
-    // What is remembered is let go with the files: about five minutes of them.
-    assert!(
-        actor.engine.known.len() < 450,
-        "{}",
-        actor.engine.known.len()
-    );
-}
-
-/// A new process knows no created-at time of the files the one before it put: each of
-/// those costs one HEAD when retention reaches it, and the files it puts itself none.
-#[test]
-fn after_a_restart_retention_reads_the_created_at_times_it_does_not_know() {
-    let mut rig = s3_like();
-    let mut actor = Actor::new(paced());
-    let start = 600_000_000;
-    let now = drive(&mut rig, &mut actor, start, start + 420_000);
-    let left = Rig::files(&rig.remote, Level::ZERO).len();
-    let mark = rig.remote.requests_made();
-    let mut restarted = Actor::new(paced());
-    // Long enough for retention to pass every file the first process left: those whose cover the
-    // boot did not read wait, unread, for the next level's compaction and a whole listing.
-    let now = drive(&mut rig, &mut restarted, now, now + 1_380_000);
-    let first = bill(&rig, mark);
-    let heads = first.get(&(Request::Head, 0)).copied().unwrap_or(0);
-    assert!(heads > 0 && heads <= left + 24, "{left} left: {first:?}");
-    let zero = Rig::files(&rig.remote, Level::ZERO).len();
-    assert!(zero < 450, "{zero} level-0 files: the held ones went");
-    let mark = rig.remote.requests_made();
-    drive(&mut rig, &mut restarted, now, now + 240_000);
-    let second = bill(&rig, mark);
-    assert!(second.contains_key(&(Request::Delete, 0)), "{second:?}");
-    // Two level-0 files the first process left stay (the first files, which level 1 starts
-    // above). No level-1 file will ever cover them, so no check reads their times.
-    let again = second.get(&(Request::Head, 0)).copied().unwrap_or(0);
-    assert_eq!(again, 0, "{second:?}");
-}
 /// A compaction asks the replica nothing about its output key before it writes: the write
 /// is create-only, and the bucket's refusal is the answer the read gave. Go asks nothing
 /// either, and writes over whatever the key holds.
@@ -403,13 +340,10 @@ fn a_level_is_compacted_once_in_each_window() {
 /// - level-0 DELETE, 1 or 2: one batched delete per retention check.
 /// - no GET: a level-1 compaction reads staged level-0 files, as Go reads its local copies;
 ///   a level-2 compaction reads level 1 back in both, outside these two minutes.
-/// - no HEAD: retention uses the created-at time of files this process put.
+/// - no HEAD: retention ages files by the listing's time, as Go does (`docs/decisions/D605.md`).
 ///
-/// Extras that remain outside this scenario, each guarding a Go defect: after a restart one
-/// HEAD per level-0 file an earlier process put, once, because Go ages files by the listed
-/// last-modified time (`s3/replica_client.go:1756-1764`, a time a bucket copy rewrites) and
-/// only reads the exact timestamp metadata in its accurate mode (`s3/replica_client.go:678`,
-/// `1641-1646`), see `docs/decisions/D238.md`; after a restart one 17-byte GET per staged
+/// Extras that remain outside this scenario, each guarding a Go defect: after a restart one 17-byte
+/// GET per staged
 /// level-0 file, once, to compare a staged copy with the replica's object, which Go never
 /// does (`compactor.go` opens the local file and trusts it), see
 /// `docs/decisions/D236.md`.
@@ -456,7 +390,7 @@ fn short_intervals() -> ActorConfig {
 
 /// The bill of 330 seconds of a steady writer under [`short_intervals`], after four minutes.
 fn short_bill() -> BTreeMap<(Request, u8), usize> {
-    let mut rig = s3_like();
+    let mut rig = Rig::new();
     let mut actor = Actor::new(short_intervals());
     let start = 600_000_000;
     let now = drive(&mut rig, &mut actor, start, start + 240_000);
@@ -519,7 +453,7 @@ fn a_steady_writer_with_short_intervals_pays_the_bill_and_no_more() {
 /// (`store.go`, `CompactDB`).
 #[test]
 fn a_first_start_lists_the_replica_at_boot_and_after_its_first_snapshot_only() {
-    let mut rig = s3_like();
+    let mut rig = Rig::new();
     let mut actor = Actor::new(short_intervals());
     let start = 600_000_000;
     drive(&mut rig, &mut actor, start, start + 5_000);
@@ -534,7 +468,7 @@ fn a_first_start_lists_the_replica_at_boot_and_after_its_first_snapshot_only() {
 /// another process left is not known from this engine's own puts.
 #[test]
 fn a_restart_lists_the_replica_before_its_first_maintenance_pass() {
-    let mut rig = s3_like();
+    let mut rig = Rig::new();
     let mut actor = Actor::new(short_intervals());
     let start = 600_000_000;
     let now = drive(&mut rig, &mut actor, start, start + 5_000);
@@ -573,7 +507,7 @@ fn a_minute_at_level_one() -> ActorConfig {
 /// ones.
 #[test]
 fn a_minute_of_level_zero_files_is_one_level_one_file() {
-    let mut rig = s3_like();
+    let mut rig = Rig::new();
     let mut actor = Actor::new(a_minute_at_level_one());
     let start = 600_000_000;
     let now = drive(&mut rig, &mut actor, start, start + 360_000);

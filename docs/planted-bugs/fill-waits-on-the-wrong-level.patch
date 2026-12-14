@@ -1,7 +1,9 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index b8b4d0644..99bfdf70f 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -800,7 +800,7 @@
-     }
+@@ -812,7 +812,7 @@ fn plan_fill(
+     let hole = first_hole(dst_max, inventory.level(src_level).iter())?;
      let job = fill(inventory, src_level, hole)?;
      // The fill may start at a lower level than the hole's: it waits out the level it writes.
 -    Some(match state.backing_off_until(job.level(), now) {

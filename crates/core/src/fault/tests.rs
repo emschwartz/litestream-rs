@@ -8,7 +8,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::layout::{FileKey, Level};
-use crate::store::{Denied, RootRefusal, StoreOp};
+use crate::store::{Denial, RootRefusal, StoreOp};
 use lsr_ltx::{Txid, TxidRange};
 
 fn ps() -> PageSize {
@@ -65,38 +65,16 @@ policy_is!(
     Fault::StoreThrottled { retry_after: None },
     doubling()
 );
-/// Every kind of access refusal is persistent under its own cause: they need
-/// different fixes, so one is never reported as another.
+/// Every access refusal is one persistent cause; the store's words say which fix it needs
+/// (`docs/decisions/D611.md`).
 #[test]
-fn store_denied_is_persistent_under_its_own_kind() {
-    for why in DENIED {
-        assert_eq!(
-            policy(&Fault::StoreDenied(why)),
-            persistent(DegradedCause::StoreDenied(why))
-        );
-    }
+fn store_denied_is_persistent() {
+    assert_eq!(
+        policy(&Fault::StoreDenied),
+        persistent(DegradedCause::StoreDenied)
+    );
 }
 
-const DENIED: [Denied; 5] = [
-    Denied::Credentials,
-    Denied::Permission,
-    Denied::ClockSkew,
-    Denied::BucketMissing,
-    Denied::Tls,
-];
-
-/// Ties [`DENIED`] to the enum: a new kind breaks this match first.
-#[test]
-fn every_denied_kind_is_listed() {
-    let listed = |why: Denied| match why {
-        Denied::Credentials
-        | Denied::Permission
-        | Denied::ClockSkew
-        | Denied::BucketMissing
-        | Denied::Tls => true,
-    };
-    assert!(DENIED.into_iter().all(listed));
-}
 policy_is!(
     remote_object_missing_retries,
     Fault::RemoteObjectMissing,
@@ -209,11 +187,6 @@ policy_is!(
     Policy::Shutdown
 );
 policy_is!(
-    a_database_page_mismatch_is_persistent,
-    Fault::DatabasePageMismatch { pgno: page_two() },
-    persistent(DegradedCause::DatabasePageMismatch { pgno: page_two() })
-);
-policy_is!(
     a_store_without_create_only_writes_is_persistent,
     Fault::CreateOnlyUnsupported,
     persistent(DegradedCause::ConditionalWritesUnsupported)
@@ -230,7 +203,7 @@ fn every_fault_has_a_named_policy_test() {
     let tested = |fault: &Fault| match fault {
         Fault::StoreTransient
         | Fault::StoreThrottled { .. }
-        | Fault::StoreDenied(_)
+        | Fault::StoreDenied
         | Fault::RemoteObjectMissing
         | Fault::UploadAmbiguous
         | Fault::UploadChecksumMismatch
@@ -258,7 +231,6 @@ fn every_fault_has_a_named_policy_test() {
         | Fault::WalTruncatedBelowCommitted
         | Fault::WalUnlinked
         | Fault::WalSyncFailed
-        | Fault::DatabasePageMismatch { .. }
         | Fault::CreateOnlyUnsupported
         | Fault::ShutdownDeadline
         | Fault::Bug(_) => true,
@@ -266,19 +238,11 @@ fn every_fault_has_a_named_policy_test() {
     assert!(tested(&Fault::Bug(BugSite::PageMap)));
 }
 
-fn page_two() -> PageNo {
-    PageNo::new(2, PageSize::MIN).unwrap()
-}
-
 const DROPS_SLASH: RootRefusal = RootRefusal::DropsSlash;
 
-fn every_persistent_cause() -> [DegradedCause; 18] {
+fn every_persistent_cause() -> [DegradedCause; 13] {
     [
-        DegradedCause::StoreDenied(Denied::Credentials),
-        DegradedCause::StoreDenied(Denied::Permission),
-        DegradedCause::StoreDenied(Denied::ClockSkew),
-        DegradedCause::StoreDenied(Denied::BucketMissing),
-        DegradedCause::StoreDenied(Denied::Tls),
+        DegradedCause::StoreDenied,
         DegradedCause::StoreRefused,
         DegradedCause::RemoteCorrupt,
         DegradedCause::RootRefused(DROPS_SLASH),
@@ -292,7 +256,6 @@ fn every_persistent_cause() -> [DegradedCause; 18] {
             was: PageSize::MIN,
             now: ps(),
         },
-        DegradedCause::DatabasePageMismatch { pgno: page_two() },
         DegradedCause::ConditionalWritesUnsupported,
         DegradedCause::Bug,
     ]
@@ -302,13 +265,7 @@ fn every_persistent_cause() -> [DegradedCause; 18] {
 #[test]
 fn every_persistent_cause_is_listed() {
     let listed = |cause: DegradedCause| match cause {
-        DegradedCause::StoreDenied(
-            Denied::Credentials
-            | Denied::Permission
-            | Denied::ClockSkew
-            | Denied::BucketMissing
-            | Denied::Tls,
-        )
+        DegradedCause::StoreDenied
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
         | DegradedCause::RootRefused(_)
@@ -319,7 +276,6 @@ fn every_persistent_cause_is_listed() {
         | DegradedCause::WalUnlinked
         | DegradedCause::WalSyncFailed
         | DegradedCause::PageSizeChanged { .. }
-        | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
         | DegradedCause::Bug => true,
         // Not configurable: `every_retried_fault_stalls_and_no_stall_stops` covers it.
@@ -332,39 +288,16 @@ fn every_persistent_cause_is_listed() {
     assert!(every_persistent_cause().into_iter().all(listed));
 }
 
+/// Another writer stops the engine and nothing else does. A bug rebuilds it, a replica that
+/// went backwards is listed again, and every other cause retries the same step.
 #[test]
-fn go_like_keeps_trying_on_every_cause_but_a_second_writer() {
-    for cause in every_persistent_cause() {
-        assert_eq!(
-            Responses::GO_LIKE.stops(cause),
-            cause == DegradedCause::OtherWriter,
-            "{cause:?}"
-        );
-    }
-    assert_eq!(Responses::default(), Responses::GO_LIKE);
-}
-
-#[test]
-fn strict_stops_on_every_cause() {
-    for cause in every_persistent_cause() {
-        assert!(Responses::STRICT.stops(cause), "{cause:?}");
-    }
-}
-
-/// Keeping trying on a bug, or past another writer, never resumes the state
-/// the failure left: both rebuild. A replica that went backwards is listed
-/// again; every other cause retries the same step.
-#[test]
-fn keeping_trying_rebuilds_where_the_state_cannot_be_trusted() {
-    let all = Responses {
-        other_writer: OtherWriter::ContinueAndInterleaveHistories,
-        ..Responses::GO_LIKE
-    };
+fn only_another_writer_stops_and_each_cause_has_its_action() {
     for cause in every_persistent_cause() {
         let want = match cause {
-            DegradedCause::Bug | DegradedCause::OtherWriter => Action::Rebuild,
+            DegradedCause::OtherWriter => Action::Stop,
+            DegradedCause::Bug => Action::Rebuild,
             DegradedCause::RemoteRegressed => Action::Relist,
-            DegradedCause::StoreDenied(_)
+            DegradedCause::StoreDenied
             | DegradedCause::StoreRefused
             | DegradedCause::RemoteCorrupt
             | DegradedCause::RootRefused(_)
@@ -373,68 +306,17 @@ fn keeping_trying_rebuilds_where_the_state_cannot_be_trusted() {
             | DegradedCause::WalUnlinked
             | DegradedCause::WalSyncFailed
             | DegradedCause::PageSizeChanged { .. }
-            | DegradedCause::DatabasePageMismatch { .. }
             | DegradedCause::ConditionalWritesUnsupported
             | DegradedCause::PendingCapReached
             | DegradedCause::ReplicaHole
             | DegradedCause::Stalled(_) => Action::Retry,
         };
-        assert_eq!(all.action(cause), want, "{cause:?}");
-    }
-}
-
-/// Each field answers for its own cause only.
-#[test]
-fn each_field_names_one_cause() {
-    for cause in every_persistent_cause() {
-        let mut one = Responses::GO_LIKE;
-        match cause {
-            DegradedCause::StoreDenied(why) => match why {
-                Denied::Credentials => one.credentials = Response::Stop,
-                Denied::Permission => one.permission_denied = Response::Stop,
-                Denied::ClockSkew => one.clock_skew = Response::Stop,
-                Denied::BucketMissing => one.bucket_missing = Response::Stop,
-                Denied::Tls => one.tls = Response::Stop,
-            },
-            DegradedCause::StoreRefused => one.store_refused = Response::Stop,
-            DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_) => {
-                one.remote_corrupt = Response::Stop;
-            }
-            DegradedCause::OtherWriter => {
-                one.other_writer = OtherWriter::ContinueAndInterleaveHistories;
-            }
-            DegradedCause::RemoteRegressed => one.remote_regressed = Response::Stop,
-            DegradedCause::WalCorrupt => one.wal_corrupt = Response::Stop,
-            DegradedCause::WalTruncated => one.wal_truncated = Response::Stop,
-            DegradedCause::WalUnlinked => one.wal_unlinked = Response::Stop,
-            DegradedCause::WalSyncFailed => one.wal_sync_failed = Response::Stop,
-            DegradedCause::PageSizeChanged { .. } => one.page_size_changed = Response::Stop,
-            DegradedCause::DatabasePageMismatch { .. } => {
-                one.database_page_mismatch = Response::Stop;
-            }
-            DegradedCause::ConditionalWritesUnsupported => {
-                one.conditional_writes_unsupported = Response::Stop;
-            }
-            DegradedCause::Bug => one.bug = Response::Stop,
-            DegradedCause::Stalled(_)
-            | DegradedCause::PendingCapReached
-            | DegradedCause::ReplicaHole => {}
-        }
-        for other in every_persistent_cause() {
-            let flipped = Responses::GO_LIKE.stops(other) != one.stops(other);
-            // A refused bucket has no field of its own.
-            let one_field = [cause, other].iter().all(|c| {
-                matches!(
-                    c,
-                    DegradedCause::RemoteCorrupt | DegradedCause::RootRefused(_)
-                )
-            });
-            assert_eq!(
-                flipped,
-                other == cause || one_field,
-                "{cause:?} changed {other:?}"
-            );
-        }
+        assert_eq!(cause.action(), want, "{cause:?}");
+        assert_eq!(
+            cause.stops(),
+            cause == DegradedCause::OtherWriter,
+            "{cause:?}"
+        );
     }
 }
 
@@ -448,15 +330,11 @@ fn a_persistent_cause_and_its_stop_cause_round_trip() {
 
 /// Every fault, pinned by the match in [`every_fault_has_a_named_policy_test`]'s spirit: the
 /// array's length breaks when a variant is added.
-pub(crate) fn every_fault() -> [Fault; 37] {
+pub(crate) fn every_fault() -> [Fault; 32] {
     [
         Fault::StoreTransient,
         Fault::StoreThrottled { retry_after: None },
-        Fault::StoreDenied(Denied::Credentials),
-        Fault::StoreDenied(Denied::Permission),
-        Fault::StoreDenied(Denied::ClockSkew),
-        Fault::StoreDenied(Denied::BucketMissing),
-        Fault::StoreDenied(Denied::Tls),
+        Fault::StoreDenied,
         Fault::RemoteObjectMissing,
         Fault::UploadAmbiguous,
         Fault::UploadChecksumMismatch,
@@ -487,7 +365,6 @@ pub(crate) fn every_fault() -> [Fault; 37] {
         Fault::WalCorruptBelowCommitted,
         Fault::WalTruncatedBelowCommitted,
         Fault::WalUnlinked,
-        Fault::DatabasePageMismatch { pgno: page_two() },
         Fault::ShutdownDeadline,
         Fault::Bug(BugSite::PageMap),
     ]
@@ -511,8 +388,8 @@ fn every_retried_fault_stalls_and_no_stall_stops() {
         assert!(ends_degraded, "{fault:?}");
         if let Some(stall) = Stall::of(&fault) {
             let cause = DegradedCause::Stalled(stall);
-            assert!(!Responses::STRICT.stops(cause), "{fault:?}");
-            assert_eq!(Responses::STRICT.action(cause), Action::Retry);
+            assert!(!cause.stops(), "{fault:?}");
+            assert_eq!(cause.action(), Action::Retry);
             assert_eq!(cause.stop(), None);
         }
     }
@@ -560,13 +437,13 @@ fn from_remote_throttled_without_or_with_a_zero_wait_names_none() {
 }
 
 #[test]
-fn from_remote_keeps_the_kind_of_denial() {
-    for why in DENIED {
+fn from_remote_denial_is_one_fault_whatever_it_said() {
+    for words in [Denial::said(""), Denial::new(Some("NoSuchBucket"), "gone")] {
         let err = StoreError::Denied {
             op: StoreOp::Upload,
-            why,
+            denial: words,
         };
-        assert_eq!(store_fault(&err), Fault::StoreDenied(why));
+        assert_eq!(store_fault(&err), Fault::StoreDenied);
     }
 }
 
@@ -624,7 +501,7 @@ fn from_staging_names_the_local_fault_for_every_store_error() {
         (
             StoreError::Denied {
                 op: StoreOp::Read,
-                why: Denied::Credentials,
+                denial: crate::store::Denial::said("denied"),
             },
             Fault::LocalIo,
         ),
@@ -672,7 +549,7 @@ fn a_full_staging_disk_is_disk_full() {
 fn no_staging_error_is_blamed_on_the_replica() {
     let remote_only = [
         Fault::StoreTransient,
-        Fault::StoreDenied(Denied::Credentials),
+        Fault::StoreDenied,
         Fault::RemoteObjectMissing,
         Fault::UploadAmbiguous,
         Fault::UploadChecksumMismatch,
@@ -682,7 +559,7 @@ fn no_staging_error_is_blamed_on_the_replica() {
     let errs = [
         StoreError::Denied {
             op: StoreOp::Read,
-            why: Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
         StoreError::Refused {
             op: StoreOp::Read,

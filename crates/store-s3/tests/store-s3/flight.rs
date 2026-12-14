@@ -3,7 +3,7 @@
 //! the result; a part that fails with others in flight ends the upload and the rest are not
 //! sent; and no upload id is completed, aborted or swept with a part of it still started.
 //!
-//! The lanes here are [`Manual`]: a part started is in flight until the test lands it, or
+//! The parts here are [`Manual`]: a part started is in flight until the test lands it, or
 //! until the upload has to wait for one and lands the one the test's pick names.
 
 use std::io::ErrorKind;
@@ -13,29 +13,33 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
 use lsr_core::conformance::block_on;
-use lsr_core::{FakeClock, Flight, ObjectStore, Rest, StoreError, StoreOp, Upload};
+use lsr_core::{BoxFuture, FakeClock, Flight, ObjectStore, Rest, StoreError, StoreOp, Upload};
 use lsr_store_s3::{
-    FakeS3, Fault, FaultTransport, HttpRequest, HttpResponse, Lanes, Manual, PartSize, S3Store,
-    S3Upload, Shape, Transport, TransportError, object_key,
+    FakeS3, Fault, FaultTransport, HttpRequest, HttpResponse, Manual, PartSize, S3Store, S3Upload,
+    Shape, Task, Transport, TransportError, object_key,
 };
 
 use crate::common::*;
 use crate::rig::{count, shapes};
 use crate::sourced::{CELL, PART, Source, begin, body};
 
-/// The fault layer over the fake, with lanes the test drives.
+/// The fault layer over the fake, with parts the test drives.
 struct Laned {
     wire: Arc<FaultTransport<FakeS3>>,
     lanes: Arc<Manual>,
 }
 
 impl Transport for Laned {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
         self.wire.send(request)
     }
 
-    fn lanes(&self, _most: NonZeroUsize) -> Arc<dyn Lanes> {
-        Arc::<Manual>::clone(&self.lanes)
+    fn spawn(&self, task: Task) {
+        self.lanes.start(task);
+    }
+
+    fn help(&self) -> bool {
+        self.lanes.help()
     }
 }
 
@@ -256,7 +260,7 @@ fn a_part_that_fails_with_others_in_flight_ends_the_upload_and_the_rest_are_not_
     assert_eq!(source.reads(), reads, "nor read");
     assert_eq!(count(&rig.wire, Shape::Abort), 0);
     assert_eq!(rig.store.pending_orphans(), 1);
-    assert_eq!(rig.store.abort_orphans().unwrap(), 1);
+    assert_eq!(block_on(rig.store.abort_orphans()).unwrap(), 1);
     assert_eq!(rig.wire.inner().open_uploads(), 0);
 }
 
@@ -328,13 +332,13 @@ fn a_dropped_uploads_id_is_orphaned_when_its_last_part_ends() {
     drop(upload);
     assert_eq!(rig.lanes.started(), 2, "the drop waited for nothing");
     assert_eq!(rig.store.pending_orphans(), 0);
-    assert_eq!(rig.store.abort_orphans().unwrap(), 0);
+    assert_eq!(block_on(rig.store.abort_orphans()).unwrap(), 0);
     assert!(rig.lanes.land(0));
     assert_eq!(rig.store.pending_orphans(), 0, "a part is still started");
     assert!(rig.lanes.land(0));
     assert_eq!(rig.store.pending_orphans(), 1);
     assert_eq!(shapes(&rig.wire), [Some(Shape::CreateMultipart)]);
-    assert_eq!(rig.store.abort_orphans().unwrap(), 1);
+    assert_eq!(block_on(rig.store.abort_orphans()).unwrap(), 1);
     assert_eq!(rig.wire.inner().open_uploads(), 0);
 }
 

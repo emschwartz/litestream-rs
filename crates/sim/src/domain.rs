@@ -26,7 +26,7 @@ use std::io::ErrorKind;
 use std::time::Duration;
 
 use lsr_core::{
-    CorruptCause, Denied, Entropy, SeededEntropy, SourceError, SourceOp, StopCause, StoreError,
+    CorruptCause, Denial, Entropy, SeededEntropy, SourceError, SourceOp, StopCause, StoreError,
     StoreOp,
 };
 use lsr_ltx::{PageNo, PageSize};
@@ -407,7 +407,7 @@ pub fn possible_store(target: Target, op: StoreOp, err: StoreError) -> StoreErro
     }
 }
 
-/// The stop a source error legitimately causes under the default responses, if any: written
+/// The stop a source error legitimately causes, if any: written
 /// from the engine's contract (BEHAVIOR's stop conditions), not taken from its policy.
 #[must_use]
 pub const fn source_stop(err: SourceError) -> Option<StopCause> {
@@ -424,15 +424,15 @@ pub const fn source_stop(err: SourceError) -> Option<StopCause> {
     }
 }
 
-/// The classes of [`StoreError`], without their payloads; a denial keeps its kind.
+/// The classes of [`StoreError`], without their payloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreClass {
     /// [`StoreError::Transient`].
     Transient,
     /// [`StoreError::Throttled`].
     Throttled,
-    /// [`StoreError::Denied`], of one kind.
-    Denied(Denied),
+    /// [`StoreError::Denied`].
+    Denied,
     /// [`StoreError::NotFound`].
     NotFound,
     /// [`StoreError::AlreadyExists`].
@@ -459,15 +459,11 @@ pub const STORE_OPS: [StoreOp; 4] = [
     StoreOp::Delete,
 ];
 
-/// Every store error class, every denial kind among them ([`store_class`] checks it).
-pub const STORE_CLASSES: [StoreClass; 15] = [
+/// Every store error class ([`store_class`] checks it).
+pub const STORE_CLASSES: [StoreClass; 11] = [
     StoreClass::Transient,
     StoreClass::Throttled,
-    StoreClass::Denied(Denied::Credentials),
-    StoreClass::Denied(Denied::Permission),
-    StoreClass::Denied(Denied::ClockSkew),
-    StoreClass::Denied(Denied::BucketMissing),
-    StoreClass::Denied(Denied::Tls),
+    StoreClass::Denied,
     StoreClass::NotFound,
     StoreClass::AlreadyExists,
     StoreClass::ScratchExhausted,
@@ -498,13 +494,7 @@ pub const fn store_class(err: &StoreError) -> StoreClass {
     match err {
         StoreError::Transient { .. } => StoreClass::Transient,
         StoreError::Throttled { .. } => StoreClass::Throttled,
-        StoreError::Denied { why, .. } => StoreClass::Denied(match why {
-            Denied::Credentials => Denied::Credentials,
-            Denied::Permission => Denied::Permission,
-            Denied::ClockSkew => Denied::ClockSkew,
-            Denied::BucketMissing => Denied::BucketMissing,
-            Denied::Tls => Denied::Tls,
-        }),
+        StoreError::Denied { .. } => StoreClass::Denied,
         StoreError::NotFound { .. } => StoreClass::NotFound,
         StoreError::AlreadyExists { .. } => StoreClass::AlreadyExists,
         StoreError::ScratchExhausted { .. } => StoreClass::ScratchExhausted,
@@ -543,7 +533,8 @@ pub const fn store_cell(target: Target, op: StoreOp, class: StoreClass) -> Cell 
             Target::Remote => Cell::Drawn,
             Target::Staging => Cell::Impossible("a filesystem never asks to slow down"),
         },
-        StoreClass::Denied(why) => denied_cell(target, why),
+        // Compaction routes its local reads through `Fault::from_staging`.
+        StoreClass::Denied => Cell::Drawn,
         StoreClass::NotFound => match op {
             StoreOp::Read => Cell::Impossible(NOT_FOUND_IS_STALE),
             StoreOp::List | StoreOp::Upload | StoreOp::Delete => Cell::Impossible(NOT_FOUND_NEVER),
@@ -582,17 +573,6 @@ pub const fn store_cell(target: Target, op: StoreOp, class: StoreClass) -> Cell 
     }
 }
 
-const fn denied_cell(target: Target, why: Denied) -> Cell {
-    match (target, why) {
-        // Compaction routes its local reads through `Fault::from_staging`.
-        (Target::Staging, Denied::Permission) | (Target::Remote, _) => Cell::Drawn,
-        (
-            Target::Staging,
-            Denied::Credentials | Denied::ClockSkew | Denied::BucketMissing | Denied::Tls,
-        ) => Cell::Impossible("a local directory has only permissions to deny"),
-    }
-}
-
 /// A concrete error of `class` for `op`, its payload drawn.
 fn store_error(
     entropy: &SeededEntropy,
@@ -628,7 +608,10 @@ fn store_error(
             op,
             retry_after: (below(entropy, 2) == 0).then_some(Duration::from_secs(2)),
         },
-        StoreClass::Denied(why) => StoreError::Denied { op, why },
+        StoreClass::Denied => StoreError::Denied {
+            op,
+            denial: Denial::said("denied"),
+        },
         StoreClass::Refused => StoreError::Refused {
             op,
             status: pick(entropy, &[400, 405, 411, 501], 400),
@@ -663,7 +646,7 @@ fn placeholder_error(op: StoreOp, class: StoreClass) -> StoreError {
         },
         StoreClass::Transient
         | StoreClass::Throttled
-        | StoreClass::Denied(_)
+        | StoreClass::Denied
         | StoreClass::NotFound
         | StoreClass::AlreadyExists
         | StoreClass::CreateOnlyUnsupported
@@ -692,7 +675,7 @@ pub fn draw_store(entropy: &SeededEntropy, target: Target, op: StoreOp) -> Store
 #[must_use]
 pub const fn refused_before_acting(err: &StoreError) -> bool {
     match store_class(err) {
-        StoreClass::Denied(_)
+        StoreClass::Denied
         | StoreClass::Refused
         | StoreClass::ObjectTooLarge
         | StoreClass::RootRefused
@@ -711,7 +694,7 @@ pub const fn refused_before_acting(err: &StoreError) -> bool {
 #[must_use]
 pub const fn store_stop(target: Target, err: &StoreError) -> Option<StopCause> {
     match (target, store_class(err)) {
-        (Target::Remote, StoreClass::Denied(why)) => Some(StopCause::StoreDenied(why)),
+        (Target::Remote, StoreClass::Denied) => Some(StopCause::StoreDenied),
         (Target::Remote, StoreClass::Refused) => Some(StopCause::StoreRefused),
         // A refusal is drawn by no run ([`ROOT_IS_LAYOUT`]).
         (Target::Remote, StoreClass::RootRefused) => None,

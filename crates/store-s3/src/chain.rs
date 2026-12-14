@@ -1,148 +1,107 @@
-//! Where S3 credentials come from when the caller does not hand them over: the
-//! AWS default credential chain as Go Litestream (041a8c3, with the AWS SDK for Go
-//! v2, config v1.32.6) runs it, except the sources listed as not built below.
+//! Where S3 credentials come from when the caller does not hand them over: the AWS SDK for
+//! Rust's credential providers (`aws-config`), tried in the order Go Litestream's SDK (the AWS
+//! SDK for Go v2's default chain) tries them.
 //!
-//! 0. **The shared files, first, whatever source wins.** The SDK loads the shared
-//!    config file (`AWS_CONFIG_FILE`, else `~/.aws/config`) and credentials file
-//!    (`AWS_SHARED_CREDENTIALS_FILE`, else `~/.aws/credentials`), combines them
-//!    (`shared` module) and picks the profile `AWS_PROFILE`, else
-//!    `AWS_DEFAULT_PROFILE`, else `default`, before it looks at any credentials. So
-//!    these stop every resolution, explicit and environment keys included, as they
-//!    stop Go's start: a profile a non-empty `AWS_PROFILE` names that no file has
-//!    ([`CredentialError::ProfileNotFound`]); a chosen profile holding only one of
-//!    the key id and secret ([`CredentialError::PartialProfile`]); a file that opens
-//!    but cannot be read ([`CredentialError::ReadFailed`]). A file that cannot be
-//!    opened is skipped, as in Go.
-//! 1. Explicit values (a library caller's [`CredentialChain::with_explicit`], and
-//!    the daemon's `access-key-id` and `secret-access-key`).
-//! 2. The environment: the key id from `AWS_ACCESS_KEY_ID`, else
-//!    `AWS_ACCESS_KEY`; the secret from `AWS_SECRET_ACCESS_KEY`, else
-//!    `AWS_SECRET_KEY`; with both, `AWS_SESSION_TOKEN` if set. An empty
-//!    variable counts as unset. `LITESTREAM_ACCESS_KEY_ID` and
-//!    `LITESTREAM_SECRET_ACCESS_KEY` stand in for their `AWS_*` names only when those
-//!    are unset, as Go copies them; an empty `AWS_*` variable blocks the copy.
-//! 3. Web identity from the environment: `AWS_WEB_IDENTITY_TOKEN_FILE`, with the role
-//!    from `AWS_ROLE_ARN` (refused when unset) and the session name from
-//!    `AWS_ROLE_SESSION_NAME`.
-//! 4. The chosen profile, as the SDK's `resolveCredsFromProfile` reads it: its static
-//!    keys when it holds a non-empty key id and secret; else `web_identity_token_file`
-//!    with `role_arn`; else `credential_process`. The SDK's load-time checks come
-//!    first and stop every resolution: one credential kind per profile, and `role_arn`
-//!    where the kind needs it ([`CredentialError::ProfileInvalid`]).
-//! 5. Container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, else
-//!    `_FULL_URI`), then the EC2 instance metadata service unless
-//!    `AWS_EC2_METADATA_DISABLED` is `true`. Both need the HTTP client
-//!    ([`CredentialChain::with_transport`]); without one the chain ends before them.
+//! 0. **The shared files, first, whatever source wins.** Go loads the shared config and
+//!    credentials files before it looks at any credentials, so a file that cannot be parsed or
+//!    read, a profile a non-empty `AWS_PROFILE` names that neither file has, or a chosen
+//!    profile that fails the SDK's checks (half a static key in one file, two credential kinds,
+//!    no `role_arn` where one is needed) stops every resolution, explicit and environment keys
+//!    included ([`CredentialError::Invalid`]). aws-config makes none of these checks up front, so
+//!    they are made here, once: a refresh does not make them again, as Go loads the files once.
+//! 1. Explicit values (a library caller's [`CredentialChain::with_explicit`], and the daemon's
+//!    `access-key-id` and `secret-access-key`).
+//! 2. The environment's keys, by Go's names: the key id from `AWS_ACCESS_KEY_ID`, else
+//!    `AWS_ACCESS_KEY`; the secret from `AWS_SECRET_ACCESS_KEY`, else `AWS_SECRET_KEY`; with
+//!    both, `AWS_SESSION_TOKEN`. An empty variable counts as unset. `LITESTREAM_ACCESS_KEY_ID`
+//!    and `LITESTREAM_SECRET_ACCESS_KEY` stand in for their `AWS_*` names only when those are
+//!    unset, as Go Litestream copies them. Read here, not by aws-config's environment provider,
+//!    which knows neither short name nor the copy.
+//! 3. Web identity from the environment (`AWS_WEB_IDENTITY_TOKEN_FILE`), before the profile as
+//!    in Go; aws-config's own default chain tries the profile first.
+//! 4. The profile (`AWS_PROFILE`, else `AWS_DEFAULT_PROFILE`, else `default`): static keys,
+//!    an assumed role (`source_profile` or `credential_source`, through STS `AssumeRole`), web
+//!    identity, IAM Identity Center (`sso_*`) and `credential_process`. Login sessions
+//!    (`login_session`) are not built: aws-config's `credentials-login` feature is off.
+//! 5. Container credentials, then the EC2 instance metadata service.
 //!
-//! Steps 3 to 5 fetch temporary credentials (the `remote` and `process` modules); the
-//! [`Resolved`] keeps the source so the store fetches again before they expire (the
-//! `signer` module). When no source has keys, [`CredentialError::Missing`] names every
-//! source and why it gave nothing; no error or `Debug` output holds a value. A line in a
-//! shared file that is not INI is refused, where Go skips it (see the `ini` module and
-//! `docs/decisions.md` D43).
-//!
-//! Not built yet (#176): assumed roles (`role_arn` with `source_profile` or
-//! `credential_source`), IAM Identity Center (`sso_*`) and login sessions
-//! (`login_session`). The chosen profile holding one is refused as
-//! [`CredentialError::NotBuilt`] where the SDK would use it, rather than skipped, so the
-//! chain never signs with credentials Go would not have chosen.
-//!
-//! The process environment is read only by [`CredentialChain::from_process`]; tests hand
-//! the resolver their own, so none mutates the process's.
+//! The shared files are read here, once per resolution, as Go reads them: a file that cannot be
+//! opened is skipped, one that opens and cannot be read (a directory) or is larger than
+//! [`MAX_SHARED_FILE_BYTES`] refuses, and aws-config parses the text. Steps 3 to 5 are
+//! aws-config's providers, built for each resolution: their HTTP clients pool connections on
+//! the runtime that made them, and each resolution runs on a runtime of its own (the store's
+//! futures ask from inside the runtime that polls them), cut off after [`FETCH_DEADLINE`].
+//! aws-config's own retries inside it are bounded (`docs/decisions/D620.md`). Temporary
+//! credentials carry their expiry, and the [`Resolved`] keeps the chain so the store fetches again
+//! before they run out (the `signer` module).
 
-mod ini;
-mod process;
-mod remote;
-mod shared;
-#[cfg(test)]
-mod sources_tests;
-#[cfg(test)]
-mod tests;
-
-use std::fmt;
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_config::ecs::EcsCredentialsProvider;
+use aws_config::imds::client::error::ImdsError;
+use aws_config::imds::credentials::ImdsCredentialsProvider;
+use aws_config::profile::{Profile, ProfileFileCredentialsProvider};
+use aws_config::provider_config::ProviderConfig;
+use aws_config::web_identity_token::WebIdentityTokenCredentialsProvider;
+use aws_credential_types::Credentials;
+use aws_credential_types::provider::error::CredentialsError;
+use aws_credential_types::provider::{ProvideCredentials as _, SharedCredentialsProvider};
+use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+use aws_sdk_sso::operation::get_role_credentials::GetRoleCredentialsError;
+use aws_sdk_sts::operation::assume_role::AssumeRoleError;
+use aws_sdk_sts::operation::assume_role_with_web_identity::AssumeRoleWithWebIdentityError;
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
+use aws_types::os_shim_internal::{Env, Fs};
+use aws_types::region::Region;
+use lsr_ltx::Timestamp;
 use thiserror::Error;
-use zeroize::Zeroizing;
 
 use crate::credentials::{S3Credentials, SecretString};
 use crate::source::{CredentialSource, Expiring};
-use crate::transport::Transport;
-use ini::Sections;
-use lsr_core::Clock;
-use shared::Profile;
 
-/// The variables tried for the access key id, in order.
-pub(crate) const ACCESS_KEY_ID_VARS: [&str; 3] = [
-    "AWS_ACCESS_KEY_ID",
-    "LITESTREAM_ACCESS_KEY_ID",
-    "AWS_ACCESS_KEY",
-];
-/// The variables tried for the secret access key, in order.
-pub(crate) const SECRET_ACCESS_KEY_VARS: [&str; 3] = [
-    "AWS_SECRET_ACCESS_KEY",
-    "LITESTREAM_SECRET_ACCESS_KEY",
-    "AWS_SECRET_KEY",
-];
-/// The variable holding a session token, read with environment keys only.
-pub(crate) const SESSION_TOKEN_VAR: &str = "AWS_SESSION_TOKEN";
-/// The variable naming the profile; a profile it names must exist.
-pub(crate) const PROFILE_VAR: &str = "AWS_PROFILE";
-/// The profile variable read when [`PROFILE_VAR`] is unset; not checked.
-pub(crate) const DEFAULT_PROFILE_VAR: &str = "AWS_DEFAULT_PROFILE";
-/// The variable overriding the shared credentials file's path.
-pub(crate) const SHARED_CREDENTIALS_FILE_VAR: &str = "AWS_SHARED_CREDENTIALS_FILE";
-/// The variable overriding the shared config file's path.
-pub(crate) const CONFIG_FILE_VAR: &str = "AWS_CONFIG_FILE";
-/// The variable holding the home directory the default paths sit under.
-#[cfg(windows)]
-pub const HOME_VAR: &str = "USERPROFILE";
-/// The variable holding the home directory the default paths sit under.
-#[cfg(not(windows))]
-pub(crate) const HOME_VAR: &str = "HOME";
-/// The profile read when no variable names one.
-pub(crate) const DEFAULT_PROFILE: &str = "default";
-/// The largest shared file read; real ones are a few hundred bytes.
-pub(crate) const MAX_SHARED_FILE_BYTES: u64 = 1024 * 1024;
+/// The longest one fetch of credentials may take, aws-config's own retries included.
+pub const FETCH_DEADLINE: Duration = Duration::from_secs(60);
 
-type Env = dyn Fn(&str) -> Option<String> + Send + Sync;
+/// The largest shared file read; a larger one refuses rather than fill memory.
+pub const MAX_SHARED_FILE_BYTES: u64 = 1024 * 1024;
 
-/// The sources credentials are looked for in, and the environment they read.
+/// The sources credentials are looked for in.
+#[derive(Debug, Clone)]
 pub struct CredentialChain {
     explicit: Option<S3Credentials>,
-    env: Box<Env>,
-    /// The client the sources that need a network call use; without one they are skipped.
-    http: Option<remote::Http>,
     /// The signing region, for STS's regional endpoint.
     region: Option<String>,
 }
 
-impl fmt::Debug for CredentialChain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CredentialChain")
-            .field("explicit", &self.explicit)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A source that resolves the whole chain each time it is asked, for a store opened before the
-/// chain could answer (`S3Store::deferred`). A failed fetch is the chain's error, which the
-/// signer classifies as it does any failed fetch: `Transient` when waiting may fix it,
-/// `Denied(Credentials)` otherwise.
+/// A source that resolves the chain's sources each time it is asked, without the load-time
+/// checks of the shared files: the refresh of temporary credentials, and a store opened before
+/// the chain could answer (`S3Store::deferred`), whose open made those checks.
 #[derive(Debug)]
 pub(crate) struct Deferred(pub(crate) CredentialChain);
 
 impl CredentialSource for Deferred {
     fn fetch(&self) -> Result<Expiring, CredentialError> {
-        self.0.resolve().map(|resolved| resolved.expiring())
+        self.0
+            .resolve_with(Load::Done)
+            .map(|resolved| resolved.expiring())
     }
 
     fn name(&self) -> &'static str {
         "credential chain"
     }
+}
+
+/// Whether a resolution makes Go's load-time checks of the shared files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Load {
+    Check,
+    Done,
 }
 
 impl CredentialChain {
@@ -151,30 +110,8 @@ impl CredentialChain {
     pub fn from_process() -> Self {
         Self {
             explicit: None,
-            env: Box::new(|var| std::env::var(var).ok()),
-            http: default_http(),
             region: None,
         }
-    }
-
-    /// The chain over an environment the caller supplies, for tests.
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    pub fn with_env(env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
-        Self {
-            explicit: None,
-            env: Box::new(env),
-            http: None,
-            region: None,
-        }
-    }
-
-    /// The client the web-identity, container and instance-metadata sources use, and the
-    /// clock that caps an instance-metadata expiry.
-    #[must_use]
-    pub fn with_transport(mut self, transport: Arc<dyn Transport>, clock: Arc<dyn Clock>) -> Self {
-        self.http = Some(remote::Http { transport, clock });
-        self
     }
 
     /// The replica's signing region, which picks STS's regional endpoint.
@@ -194,317 +131,256 @@ impl CredentialChain {
     /// The first source's credentials.
     ///
     /// # Errors
-    /// [`CredentialError::Missing`] when no source has both a key id and a
-    /// secret; the other variants for a shared file that cannot be used.
+    /// [`CredentialError`]: no source has credentials, the configuration cannot yield them, or a
+    /// source failed to answer.
     pub fn resolve(&self) -> Result<Resolved, CredentialError> {
-        let (profile, named) = self.profile();
-        let environment = self.env_keys();
-        let files = self.shared_files(&profile)?;
-        let gap = match &environment {
-            Ok(_) => EnvGap::Both,
-            Err(gap) => *gap,
-        };
-        let tried = Tried {
-            environment: gap,
-            profile: profile.clone(),
-            credentials_file: files.credentials_look,
-            config_file: files.config_look,
-            instance_metadata: MetadataLook::NotReached,
-        };
-        let section = match shared::choose(files.merged, &profile) {
-            Profile::Absent if named => return Err(CredentialError::ProfileNotFound(tried)),
-            Profile::Absent => None,
-            Profile::Partial(path) => {
-                return Err(CredentialError::PartialProfile { path, profile });
-            }
-            Profile::Present(section) => Some(section),
-        };
-        if let Some(section) = &section {
-            validate(section, &profile)?;
+        self.resolve_with(Load::Check)
+    }
+
+    fn resolve_with(&self, load: Load) -> Result<Resolved, CredentialError> {
+        crate::transport::block(async { Ok(self.resolve_now(load).await) })
+            .map_err(|_not_run| CredentialError::NotRun)?
+    }
+
+    /// [`Self::resolve`], on the runtime of its own that `resolve` starts.
+    async fn resolve_now(&self, load: Load) -> Result<Resolved, CredentialError> {
+        let shared = SharedFiles::read()?;
+        if load == Load::Check {
+            shared.check().await?;
         }
         if let Some(credentials) = &self.explicit {
             return Ok(Resolved::fixed(credentials.clone(), Source::Explicit));
         }
-        if let Ok(credentials) = environment {
+        if let Some(credentials) = env_keys() {
             return Ok(Resolved::fixed(credentials, Source::Environment));
         }
-        if let Some(file) = self.var("AWS_WEB_IDENTITY_TOKEN_FILE") {
-            let role = self.var("AWS_ROLE_ARN");
-            return self.web_identity(file, role, self.var("AWS_ROLE_SESSION_NAME"));
+        // Go takes a web identity token from the environment as the source, and refuses it
+        // without a role; aws-config would skip it and try the next.
+        if var("AWS_WEB_IDENTITY_TOKEN_FILE").is_some() && var("AWS_ROLE_ARN").is_none() {
+            return Err(CredentialError::Invalid(
+                "AWS_WEB_IDENTITY_TOKEN_FILE is set and AWS_ROLE_ARN is not".to_owned(),
+            ));
         }
-        if let Some(section) = &section
-            && let Some(resolved) =
-                self.profile_source(section, &files.credentials_path, &profile)?
+        let fetched = tokio::time::timeout(FETCH_DEADLINE, self.fetch(&shared))
+            .await
+            .map_err(|_elapsed| CredentialError::TimedOut)??;
+        let values = [fetched.access_key_id(), fetched.secret_access_key()];
+        if values
+            .into_iter()
+            .chain(fetched.session_token())
+            .any(garbled)
         {
-            return Ok(resolved);
+            return Err(CredentialError::Invalid(
+                "a credential is empty or holds a quote, a space or a line break: a shared \
+                 file's value is empty, quoted, commented or continued on the next line, which \
+                 Go reads differently"
+                    .to_owned(),
+            ));
         }
-        self.host_source(tried)
-    }
-
-    /// Go's `resolveCredsFromProfile` for the chosen profile, up to the sources that
-    /// belong to the host (container and instance metadata).
-    fn profile_source(
-        &self,
-        section: &ini::Section,
-        credentials_path: &Option<PathBuf>,
-        profile: &str,
-    ) -> Result<Option<Resolved>, CredentialError> {
-        let key = |name: &str| nonempty(Some(section.string(name))).map(str::to_owned);
-        if key("source_profile").is_some() {
-            return Err(not_built("an assumed role (source_profile)"));
-        }
-        if let Some((credentials, from_credentials, path)) = profile_keys(section, credentials_path)
-        {
-            let profile = profile.to_owned();
-            let source = if from_credentials {
-                Source::SharedCredentialsFile { path, profile }
-            } else {
-                Source::SharedConfigFile { path, profile }
-            };
-            return Ok(Some(Resolved::fixed(credentials, source)));
-        }
-        if key("credential_source").is_some() {
-            return Err(not_built("an assumed role (credential_source)"));
-        }
-        if let Some(file) = key("web_identity_token_file") {
-            let resolved = self.web_identity(file, key("role_arn"), key("role_session_name"))?;
-            return Ok(Some(resolved));
-        }
-        if SSO_KEYS.iter().any(|name| key(name).is_some()) {
-            return Err(not_built("IAM Identity Center (sso_*)"));
-        }
-        if key("login_session").is_some() {
-            return Err(not_built("a login session (login_session)"));
-        }
-        match key("credential_process") {
-            Some(command) => Ok(Some(remote_resolved(Arc::new(process::Process {
-                command,
-            }))?)),
-            None => Ok(None),
-        }
-    }
-
-    /// The container credentials, then the instance metadata service, as Go tries them
-    /// last; without an HTTP client, neither. The metadata service is what the chain reaches
-    /// when nothing is configured, so its failure is reported with every other source tried.
-    fn host_source(&self, mut tried: Tried) -> Result<Resolved, CredentialError> {
-        let Some(http) = self.http.clone() else {
-            tried.instance_metadata = MetadataLook::NoClient;
-            return Err(CredentialError::Missing(tried));
-        };
-        let relative = self.var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
-        let full = self.var("AWS_CONTAINER_CREDENTIALS_FULL_URI");
-        if let Some(url) = remote::Container::uri(relative, full) {
-            return remote_resolved(Arc::new(remote::Container {
-                http,
-                url: url?,
-                token: self.var("AWS_CONTAINER_AUTHORIZATION_TOKEN"),
-                token_file: self.var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"),
-            }));
-        }
-        if self
-            .var(IMDS_DISABLED_VAR)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        {
-            tried.instance_metadata = MetadataLook::Disabled;
-            return Err(CredentialError::Missing(tried));
-        }
-        let endpoint = remote::InstanceMetadata::endpoint(
-            self.var("AWS_EC2_METADATA_SERVICE_ENDPOINT"),
-            self.var("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE"),
+        let credentials = S3Credentials::new(
+            fetched.access_key_id().to_owned(),
+            SecretString::new(fetched.secret_access_key().to_owned()),
         );
-        let v1_disabled = self
-            .var("AWS_EC2_METADATA_V1_DISABLED")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        match remote_resolved(Arc::new(remote::InstanceMetadata {
-            http,
-            endpoint,
-            v1_disabled,
-        })) {
-            Err(CredentialError::Source(error)) => {
-                tried.instance_metadata = MetadataLook::Failed(Box::new(error));
-                Err(CredentialError::Missing(tried))
-            }
-            other => other,
-        }
-    }
-
-    fn web_identity(
-        &self,
-        token_file: String,
-        role_arn: Option<String>,
-        session_name: Option<String>,
-    ) -> Result<Resolved, CredentialError> {
-        let config = |why: &str| {
-            CredentialError::Source(SourceError::Config {
-                provider: "web identity",
-                why: why.to_owned(),
-            })
-        };
-        let role_arn = role_arn.ok_or_else(|| config("role ARN is not set"))?;
-        let http = self.http.clone().ok_or_else(|| config("no HTTP client"))?;
-        let region = self.region.clone().unwrap_or_default();
-        let endpoint = self
-            .var("AWS_ENDPOINT_URL_STS")
-            .or_else(|| self.var("AWS_ENDPOINT_URL"))
-            .unwrap_or_else(|| format!("https://sts.{region}.amazonaws.com"));
-        remote_resolved(Arc::new(remote::WebIdentity {
-            http,
-            endpoint,
-            token_file,
-            role_arn,
-            session_name,
-        }))
-    }
-
-    fn var(&self, name: &str) -> Option<String> {
-        (self.env)(name).filter(|value| !value.is_empty())
-    }
-
-    /// An `AWS_*` variable as the SDK sees it in Go Litestream, whose `Run` first
-    /// copies `LITESTREAM_*` into it only when it is unset (an empty `AWS_*` stays).
-    fn aws_var(&self, aws: &str, litestream: &str) -> Option<String> {
-        (self.env)(aws)
-            .or_else(|| (self.env)(litestream))
-            .filter(|value| !value.is_empty())
-    }
-
-    fn env_keys(&self) -> Result<S3Credentials, EnvGap> {
-        let [id_var, litestream_id, short_id] = ACCESS_KEY_ID_VARS;
-        let [secret_var, litestream_secret, short_secret] = SECRET_ACCESS_KEY_VARS;
-        let id = self
-            .aws_var(id_var, litestream_id)
-            .or_else(|| self.var(short_id));
-        let secret = self
-            .aws_var(secret_var, litestream_secret)
-            .or_else(|| self.var(short_secret));
-        let (id, secret) = match (id, secret) {
-            (Some(id), Some(secret)) => (id, SecretString::new(secret)),
-            (None, Some(_)) => return Err(EnvGap::KeyId),
-            (Some(_), None) => return Err(EnvGap::Secret),
-            (None, None) => return Err(EnvGap::Both),
-        };
-        let credentials = S3Credentials::new(id, secret);
-        Ok(match self.var(SESSION_TOKEN_VAR) {
-            Some(token) => credentials.with_session_token(SecretString::new(token)),
+        let credentials = match fetched.session_token() {
+            Some(token) => credentials.with_session_token(SecretString::new(token.to_owned())),
             None => credentials,
+        };
+        Ok(Resolved {
+            credentials,
+            source: Source::Provider,
+            expires: fetched.expiry().map(timestamp),
+            refresh: Some(Arc::new(Deferred(self.clone()))),
         })
     }
 
-    /// The profile and whether [`PROFILE_VAR`] named it.
-    fn profile(&self) -> (String, bool) {
-        match self.var(PROFILE_VAR) {
-            Some(profile) => (profile, true),
-            None => (
-                self.var(DEFAULT_PROFILE_VAR)
-                    .unwrap_or_else(|| DEFAULT_PROFILE.to_owned()),
-                false,
+    /// The first of aws-config's providers to answer, in Go's order. A provider with nothing
+    /// to offer passes to the next; any other failure ends the search, as in Go.
+    async fn fetch(&self, shared: &SharedFiles) -> Result<Credentials, CredentialError> {
+        let config = ProviderConfig::default().with_region(self.region.clone().map(Region::new));
+        let mut profile = ProfileFileCredentialsProvider::builder()
+            .configure(&config)
+            .profile_files(shared.files(None));
+        if var(PROFILE_VAR).is_none() {
+            profile = profile.profile_name(unnamed_profile());
+        }
+        let web_identity = WebIdentityTokenCredentialsProvider::builder().configure(&config);
+        let sources = [
+            (
+                "web identity",
+                SharedCredentialsProvider::new(web_identity.build()),
             ),
+            ("profile", SharedCredentialsProvider::new(profile.build())),
+            (
+                "container",
+                SharedCredentialsProvider::new(
+                    EcsCredentialsProvider::builder().configure(&config).build(),
+                ),
+            ),
+        ];
+        let mut tried = Vec::new();
+        for (name, source) in sources {
+            match source.provide_credentials().await {
+                Ok(credentials) => return Ok(credentials),
+                Err(err) if matches!(err, CredentialsError::CredentialsNotLoaded(_)) => {
+                    tried.push(format!("{name}: {}", chain_text(&err)));
+                }
+                Err(err) => return Err(CredentialError::from_sdk(&err)),
+            }
         }
-    }
-
-    fn path_of(&self, kind: FileKind) -> Option<PathBuf> {
-        match self.var(kind.override_var()) {
-            Some(path) => Some(PathBuf::from(path)),
-            None => self
-                .var(HOME_VAR)
-                .map(|home| Path::new(&home).join(".aws").join(kind.file_name())),
-        }
-    }
-
-    /// Both files, read and combined as the SDK does at load.
-    fn shared_files(&self, profile: &str) -> Result<Files, CredentialError> {
-        let (config, config_look) = self.one_file(FileKind::Config, profile)?;
-        let (credentials, credentials_look) = self.one_file(FileKind::Credentials, profile)?;
-        let credentials_path = match &credentials_look {
-            FileLook::At { path, .. } => Some(path.clone()),
-            FileLook::NoHome => None,
+        let metadata = ImdsCredentialsProvider::builder()
+            .configure(&config)
+            .build();
+        let err = match metadata.provide_credentials().await {
+            Ok(credentials) => return Ok(credentials),
+            Err(err) if matches!(err, CredentialsError::CredentialsNotLoaded(_)) => err,
+            Err(err) => return Err(CredentialError::from_sdk(&err)),
         };
-        Ok(Files {
-            merged: shared::merge(config, credentials),
-            credentials_path,
-            credentials_look,
-            config_look,
+        tried.push(format!("instance metadata: {}", chain_text(&err)));
+        let off = var(IMDS_DISABLED_VAR).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        Err(CredentialError::Missing {
+            why: format!("{}; tried {}", env_gap(), tried.join("; ")),
+            metadata: Metadata::after(&err, off),
         })
-    }
-
-    fn one_file(
-        &self,
-        kind: FileKind,
-        profile: &str,
-    ) -> Result<(Sections, FileLook), CredentialError> {
-        let Some(path) = self.path_of(kind) else {
-            return Ok((Sections::new(), FileLook::NoHome));
-        };
-        let text = match read_bounded(&path)? {
-            Ok(text) => text,
-            Err(outcome) => return Ok((Sections::new(), FileLook::At { path, outcome })),
-        };
-        let parsed = match kind {
-            FileKind::Config => shared::config_file(&text, &path),
-            FileKind::Credentials => shared::credentials_file(&text, &path),
-        };
-        let sections = parsed.map_err(|bad| CredentialError::MalformedLine {
-            path: path.clone(),
-            line: bad.line,
-        })?;
-        let outcome = if sections.contains_key(profile) {
-            FileOutcome::NoKeys
-        } else {
-            FileOutcome::NoProfile
-        };
-        Ok((sections, FileLook::At { path, outcome }))
     }
 }
 
+/// The shared files' text, by Go's paths and rules (the module doc).
+struct SharedFiles {
+    config: Option<(PathBuf, String)>,
+    credentials: Option<(PathBuf, String)>,
+}
+
+impl SharedFiles {
+    fn read() -> Result<Self, CredentialError> {
+        Ok(Self {
+            config: read_shared("AWS_CONFIG_FILE", "config")?,
+            credentials: read_shared("AWS_SHARED_CREDENTIALS_FILE", "credentials")?,
+        })
+    }
+
+    /// Both files, or `only` one, for aws-config. A missing file is an empty one, as
+    /// aws-config refuses a set of no files.
+    fn files(&self, only: Option<Only>) -> EnvConfigFiles {
+        let mut files = EnvConfigFiles::builder()
+            .include_default_config_file(false)
+            .include_default_credentials_file(false);
+        let kinds = [
+            (Only::Config, EnvConfigFileKind::Config, &self.config),
+            (
+                Only::Credentials,
+                EnvConfigFileKind::Credentials,
+                &self.credentials,
+            ),
+        ];
+        for (which, kind, text) in kinds {
+            if only.is_none_or(|only| only == which) {
+                let text = text
+                    .as_ref()
+                    .map_or_else(String::new, |(_, text)| text.clone());
+                files = files.with_contents(kind, text);
+            }
+        }
+        files.build()
+    }
+
+    /// Go's load of the shared files, which refuses every source, explicit keys included: a
+    /// file it cannot parse, a profile `AWS_PROFILE` names that is not there, or a chosen profile
+    /// that fails the SDK's checks: half a static key in either file (Go checks each file before
+    /// it merges them), and `check_profile`.
+    async fn check(&self) -> Result<(), CredentialError> {
+        let named = var(PROFILE_VAR);
+        let fallback = match named {
+            Some(_) => None,
+            None => Some(Cow::Owned(unnamed_profile())),
+        };
+        let load = async |files: EnvConfigFiles| {
+            aws_config::profile::load(&Fs::real(), &Env::real(), &files, fallback.clone()).await
+        };
+        let alone = [
+            (Only::Credentials, &self.credentials),
+            (Only::Config, &self.config),
+        ];
+        for (which, read) in alone {
+            let Some((path, _)) = read else { continue };
+            let refuse =
+                |why: String| CredentialError::Invalid(format!("{}: {why}", path.display()));
+            let profiles = load(self.files(Some(which)))
+                .await
+                .map_err(|err| refuse(chain_text(&err)))?;
+            if let Some(half) = profiles.get_profile(profiles.selected_profile())
+                && half.get(KEY_ID).is_some() != half.get(SECRET).is_some()
+            {
+                return Err(refuse(format!(
+                    "profile {:?} holds only one of {KEY_ID} and {SECRET}",
+                    profiles.selected_profile()
+                )));
+            }
+        }
+        let profiles = load(self.files(None))
+            .await
+            .map_err(|err| CredentialError::Invalid(chain_text(&err)))?;
+        let chosen = profiles.selected_profile();
+        match (profiles.get_profile(chosen), named) {
+            (Some(profile), _) => check_profile(profile, chosen),
+            (None, Some(_)) => Err(CredentialError::Invalid(format!(
+                "profile {chosen:?} named by {PROFILE_VAR} is in neither shared file"
+            ))),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
+/// A shared file's path and text: `AWS_CONFIG_FILE` or `AWS_SHARED_CREDENTIALS_FILE` (an empty one
+/// counts as unset, as in Go), else the file under `~/.aws`. Go skips a file it cannot open,
+/// and fails its load on one it opens and cannot read (a directory).
+fn read_shared(name: &str, file: &str) -> Result<Option<(PathBuf, String)>, CredentialError> {
+    let path = var(name)
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".aws").join(file)));
+    let Some(path) = path else { return Ok(None) };
+    Ok(read_path(&path)?.map(|text| (path, text)))
+}
+
+/// A shared file's text; `None` when it cannot be opened.
+fn read_path(path: &Path) -> Result<Option<String>, CredentialError> {
+    let Ok(opened) = File::open(path) else {
+        return Ok(None);
+    };
+    let refuse = |why: String| CredentialError::Invalid(format!("{}: {why}", path.display()));
+    let mut bytes = Vec::new();
+    opened
+        .take(MAX_SHARED_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| refuse(err.to_string()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SHARED_FILE_BYTES {
+        return Err(refuse(format!("larger than {MAX_SHARED_FILE_BYTES} bytes")));
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// One of the two shared files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Only {
+    Config,
+    Credentials,
+}
+
+/// A static key's two halves in a shared file.
+const KEY_ID: &str = "aws_access_key_id";
+const SECRET: &str = "aws_secret_access_key";
+/// The variable naming the profile; a profile it names must exist.
+const PROFILE_VAR: &str = "AWS_PROFILE";
+/// The profile variable Go reads when [`PROFILE_VAR`] is unset, and aws-config does not.
+const DEFAULT_PROFILE_VAR: &str = "AWS_DEFAULT_PROFILE";
 /// The variable that turns the instance metadata service off.
 const IMDS_DISABLED_VAR: &str = "AWS_EC2_METADATA_DISABLED";
-/// The keys that make a profile an IAM Identity Center one (`hasSSOConfiguration`).
-const SSO_KEYS: [&str; 5] = [
-    "sso_session",
-    "sso_account_id",
-    "sso_region",
-    "sso_role_name",
-    "sso_start_url",
-];
 
-/// The HTTP client the remote sources use by default: a short deadline, since a host
-/// without the instance metadata service should fail fast.
-fn default_http() -> Option<remote::Http> {
-    #[cfg(feature = "ureq")]
-    {
-        let transport: Arc<dyn Transport> =
-            Arc::new(crate::UreqTransport::new(std::time::Duration::from_secs(5)).ok()?);
-        Some(remote::Http {
-            transport,
-            clock: Arc::new(crate::SystemClock),
-        })
-    }
-    #[cfg(not(feature = "ureq"))]
-    {
-        None
-    }
-}
-
-fn not_built(what: &'static str) -> CredentialError {
-    CredentialError::NotBuilt { what }
-}
-
-/// Fetches from a source and keeps it for refreshes.
-fn remote_resolved(source: Arc<dyn CredentialSource>) -> Result<Resolved, CredentialError> {
-    let fetched = source.fetch()?;
-    Ok(Resolved {
-        credentials: fetched.credentials().clone(),
-        source: Source::Remote(source.name()),
-        expires: fetched.expires(),
-        refresh: Some(source),
-    })
-}
-
-/// Go's load-time checks of the chosen profile (`validateCredentialsRequireARN`,
-/// `validateCredentialType`), which stop the load whatever source would win.
-fn validate(section: &ini::Section, profile: &str) -> Result<(), CredentialError> {
-    let has = |name: &str| !section.string(name).is_empty();
+/// The SDK's load-time checks of the chosen profile (`validateCredentialType`,
+/// `validateCredentialsRequireARN`), which aws-config makes only once it reaches the profile,
+/// after the explicit and environment keys.
+fn check_profile(profile: &Profile, name: &str) -> Result<(), CredentialError> {
+    let has = |key: &str| profile.get(key).is_some_and(|value| !value.is_empty());
+    let invalid = |why: &str| Err(CredentialError::Invalid(format!("profile {name:?}: {why}")));
     let kinds = [
         "source_profile",
         "credential_source",
@@ -512,106 +388,89 @@ fn validate(section: &ini::Section, profile: &str) -> Result<(), CredentialError
         "web_identity_token_file",
     ];
     if kinds.iter().filter(|kind| has(kind)).count() > 1 {
-        return Err(CredentialError::ProfileInvalid {
-            profile: profile.to_owned(),
-            why: "only one credential type may be specified per profile: source profile, credential source, credential process, web identity token",
-        });
+        return invalid("only one credential type may be specified per profile");
     }
-    let needs_arn =
+    let needs_role =
         has("source_profile") || has("credential_source") || has("web_identity_token_file");
-    if needs_arn && !has("role_arn") {
-        return Err(CredentialError::ProfileInvalid {
-            profile: profile.to_owned(),
-            why: "this credential type requires role_arn",
-        });
+    if needs_role && !has("role_arn") {
+        return invalid("this credential type requires role_arn");
     }
     Ok(())
 }
 
-/// The two files, combined, and what each gave.
-struct Files {
-    merged: Sections,
-    credentials_path: Option<PathBuf>,
-    credentials_look: FileLook,
-    config_look: FileLook,
+/// Whether a credential is empty or holds what no AWS key, secret or token does, and what
+/// aws-config keeps where Go strips it: the quotes around a value, an inline comment, an indented
+/// next line. Go skips a profile with an empty key; aws-config signs with it.
+fn garbled(value: &str) -> bool {
+    value.is_empty() || value.contains(|ch: char| ch == '"' || ch.is_whitespace())
 }
 
-/// A profile's static keys when it holds both, with whether they came from the
-/// credentials file, and that file's path.
-fn profile_keys(
-    section: &ini::Section,
-    credentials_path: &Option<PathBuf>,
-) -> Option<(S3Credentials, bool, PathBuf)> {
-    let id = nonempty(Some(section.string(ini::ACCESS_KEY_ID)))?;
-    let secret = nonempty(Some(section.string(ini::SECRET_ACCESS_KEY)))?;
-    let credentials = S3Credentials::new(id.to_owned(), SecretString::new(secret.to_owned()));
-    let credentials = match nonempty(Some(section.string(ini::SESSION_TOKEN))) {
-        Some(token) => credentials.with_session_token(SecretString::new(token.to_owned())),
+/// The profile when `AWS_PROFILE` names none (unset or empty): `AWS_DEFAULT_PROFILE`, else
+/// `default`. aws-config reads neither the second variable nor an empty first one as Go does.
+fn unnamed_profile() -> String {
+    var(DEFAULT_PROFILE_VAR).unwrap_or_else(|| "default".to_owned())
+}
+
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// An `AWS_*` variable as the SDK sees it in Go Litestream, whose `Run` first copies
+/// `LITESTREAM_*` into it only when it is unset (an empty `AWS_*` stays).
+fn aws_var(aws: &str, litestream: &str) -> Option<String> {
+    std::env::var(aws)
+        .or_else(|_unset| std::env::var(litestream))
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// Which of the environment's two keys is missing, for an operator who meant to set them.
+fn env_gap() -> &'static str {
+    let id = aws_var("AWS_ACCESS_KEY_ID", "LITESTREAM_ACCESS_KEY_ID")
+        .or_else(|| var("AWS_ACCESS_KEY"))
+        .is_some();
+    let secret = aws_var("AWS_SECRET_ACCESS_KEY", "LITESTREAM_SECRET_ACCESS_KEY")
+        .or_else(|| var("AWS_SECRET_KEY"))
+        .is_some();
+    match (id, secret) {
+        (true, false) => "AWS_ACCESS_KEY_ID is set and AWS_SECRET_ACCESS_KEY is not",
+        (false, true) => "AWS_SECRET_ACCESS_KEY is set and AWS_ACCESS_KEY_ID is not",
+        (false, false) | (true, true) => {
+            "neither AWS_ACCESS_KEY_ID nor AWS_SECRET_ACCESS_KEY is set"
+        }
+    }
+}
+
+/// The environment's keys by Go's names, when both are set.
+fn env_keys() -> Option<S3Credentials> {
+    let id = aws_var("AWS_ACCESS_KEY_ID", "LITESTREAM_ACCESS_KEY_ID")
+        .or_else(|| var("AWS_ACCESS_KEY"))?;
+    let secret = aws_var("AWS_SECRET_ACCESS_KEY", "LITESTREAM_SECRET_ACCESS_KEY")
+        .or_else(|| var("AWS_SECRET_KEY"))?;
+    let credentials = S3Credentials::new(id, SecretString::new(secret));
+    Some(match var("AWS_SESSION_TOKEN") {
+        Some(token) => credentials.with_session_token(SecretString::new(token)),
         None => credentials,
-    };
-    let path = section.keys_from.clone().unwrap_or_default();
-    let from_credentials = credentials_path.as_ref() == Some(&path);
-    Some((credentials, from_credentials, path))
+    })
 }
 
-/// The file's text in a buffer zeroed on drop, or why there is none.
-fn read_bounded(path: &Path) -> Result<Result<Zeroizing<String>, FileOutcome>, CredentialError> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Err(FileOutcome::NotFound)),
-        Err(err) => return Ok(Err(FileOutcome::Unreadable(err.kind()))),
-    };
-    let too_large = || CredentialError::FileTooLarge {
-        path: path.to_owned(),
-        limit: MAX_SHARED_FILE_BYTES,
-    };
-    let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    if size > MAX_SHARED_FILE_BYTES {
-        return Err(too_large());
-    }
-    // Sized up front so a growing buffer leaves no unzeroed copy behind.
-    let capacity = usize::try_from(size.saturating_add(1)).unwrap_or(0);
-    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-    let read = (&mut file)
-        .take(MAX_SHARED_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes);
-    match read {
-        Ok(_) if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SHARED_FILE_BYTES => {
-            Err(too_large())
-        }
-        Ok(_) => Ok(Ok(Zeroizing::new(
-            String::from_utf8_lossy(&bytes).into_owned(),
-        ))),
-        // Go skips a file it cannot open, but a read that fails after the open
-        // (a directory) fails its load.
-        Err(err) => Err(CredentialError::ReadFailed {
-            path: path.to_owned(),
-            kind: err.kind(),
-        }),
-    }
+fn timestamp(at: SystemTime) -> Timestamp {
+    let millis = at.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+    });
+    Timestamp::from_unix_millis(millis)
 }
 
-/// One of the two shared files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileKind {
-    Credentials,
-    Config,
-}
-
-impl FileKind {
-    fn override_var(self) -> &'static str {
-        match self {
-            Self::Credentials => SHARED_CREDENTIALS_FILE_VAR,
-            Self::Config => CONFIG_FILE_VAR,
-        }
+/// An error and every cause under it, in one line: aws-config's top-level messages are terse.
+fn chain_text(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
     }
-
-    fn file_name(self) -> &'static str {
-        match self {
-            Self::Credentials => "credentials",
-            Self::Config => "config",
-        }
-    }
+    text
 }
 
 /// Credentials and the source that gave them.
@@ -619,7 +478,7 @@ impl FileKind {
 pub struct Resolved {
     credentials: S3Credentials,
     source: Source,
-    expires: Option<lsr_ltx::Timestamp>,
+    expires: Option<Timestamp>,
     refresh: Option<Arc<dyn CredentialSource>>,
 }
 
@@ -674,319 +533,167 @@ pub enum Source {
     Explicit,
     /// The environment variables.
     Environment,
-    /// A profile in the shared credentials file.
-    SharedCredentialsFile {
-        /// The file read.
-        path: PathBuf,
-        /// The profile used.
-        profile: String,
-    },
-    /// A profile in the shared config file.
-    SharedConfigFile {
-        /// The file read.
-        path: PathBuf,
-        /// The profile used.
-        profile: String,
-    },
-    /// A source that fetches temporary credentials: `web identity`, `container`,
-    /// `instance metadata` or `credential_process`.
-    Remote(&'static str),
+    /// One of aws-config's providers: the profile, web identity, the container or the instance
+    /// metadata service. Their credentials are temporary, except a profile's static keys.
+    Provider,
 }
 
-/// Which environment variables were missing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnvGap {
-    /// No key id variable was set.
-    KeyId,
-    /// No secret variable was set.
-    Secret,
-    /// Neither was set.
-    Both,
-}
-
-/// What looking in one shared file found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileLook {
-    /// No override variable and no home directory, so no path to try.
-    NoHome,
-    /// The file at `path`.
-    At {
-        /// The path tried.
-        path: PathBuf,
-        /// Why it gave nothing.
-        outcome: FileOutcome,
-    },
-}
-
-/// Why a shared file gave no credentials.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileOutcome {
-    /// There is no such file.
-    NotFound,
-    /// The file exists but could not be read; skipped, as Go skips it.
-    Unreadable(io::ErrorKind),
-    /// No section names the profile.
-    NoProfile,
-    /// The profile's section has no key id and no secret.
-    NoKeys,
-}
-
-/// Every source tried and why each gave nothing. Explicit values are always
-/// first, and were not given, or the chain would have stopped there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tried {
-    environment: EnvGap,
-    profile: String,
-    credentials_file: FileLook,
-    config_file: FileLook,
-    instance_metadata: MetadataLook,
-}
-
-/// What the instance metadata service gave, the chain's last source.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MetadataLook {
-    /// The chain stopped before it.
-    NotReached,
-    /// The chain was built without an HTTP client.
-    NoClient,
-    /// `AWS_EC2_METADATA_DISABLED` is `true`.
-    Disabled,
-    /// It was asked and gave no credentials.
-    Failed(Box<SourceError>),
-}
-
-impl Tried {
-    /// What the instance metadata service gave.
-    #[must_use]
-    pub fn instance_metadata(&self) -> &MetadataLook {
-        &self.instance_metadata
-    }
-
-    /// What the environment lacked.
-    #[must_use]
-    pub fn environment(&self) -> EnvGap {
-        self.environment
-    }
-
-    /// The profile looked for in the shared files.
-    #[must_use]
-    pub fn profile(&self) -> &str {
-        &self.profile
-    }
-
-    /// What the shared credentials file gave.
-    #[must_use]
-    pub fn credentials_file(&self) -> &FileLook {
-        &self.credentials_file
-    }
-
-    /// What the shared config file gave.
-    #[must_use]
-    pub fn config_file(&self) -> &FileLook {
-        &self.config_file
-    }
-}
-
-impl fmt::Display for Tried {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let list = |names: &[&str]| names.join(", ");
-        let unset = match self.environment {
-            EnvGap::KeyId => list(&ACCESS_KEY_ID_VARS),
-            EnvGap::Secret => list(&SECRET_ACCESS_KEY_VARS),
-            EnvGap::Both => format!(
-                "{}, {}",
-                list(&ACCESS_KEY_ID_VARS),
-                list(&SECRET_ACCESS_KEY_VARS)
-            ),
-        };
-        write!(
-            f,
-            "explicit values (none given); environment ({unset} unset); "
-        )?;
-        let profile = &self.profile;
-        let credentials = ("shared credentials file", SHARED_CREDENTIALS_FILE_VAR);
-        write_look(f, credentials, &self.credentials_file, profile)?;
-        f.write_str("; ")?;
-        let config = ("shared config file", CONFIG_FILE_VAR);
-        write_look(f, config, &self.config_file, profile)?;
-        match &self.instance_metadata {
-            MetadataLook::NotReached => Ok(()),
-            MetadataLook::NoClient => f.write_str("; instance metadata service (not asked)"),
-            MetadataLook::Disabled => {
-                write!(f, "; instance metadata service (off: {IMDS_DISABLED_VAR})")
-            }
-            MetadataLook::Failed(error) => write!(f, "; instance metadata service ({error})"),
-        }
-    }
-}
-
-fn write_look(
-    f: &mut fmt::Formatter<'_>,
-    (name, var): (&str, &str),
-    look: &FileLook,
-    profile: &str,
-) -> fmt::Result {
-    match look {
-        FileLook::NoHome => write!(f, "{name} (neither {var} nor {HOME_VAR} set)"),
-        FileLook::At { path, outcome } => {
-            let why = match outcome {
-                FileOutcome::NotFound => "not found".to_owned(),
-                FileOutcome::Unreadable(kind) => format!("unreadable: {kind}"),
-                FileOutcome::NoProfile => format!("no profile {profile:?}"),
-                FileOutcome::NoKeys => format!("profile {profile:?} has no static keys"),
-            };
-            write!(f, "{name} {} ({why})", path.display())
-        }
-    }
-}
-
-/// Why the chain gave no credentials. No variant holds a value read from a
-/// source.
+/// Why the chain gave no credentials. No variant holds a credential.
 #[derive(Debug, Error)]
 pub enum CredentialError {
-    /// No source had both a key id and a secret.
-    #[error("no S3 credentials found; looked at {0}")]
-    Missing(Tried),
-    /// `AWS_PROFILE` names a profile neither shared file has.
-    #[error("profile {:?} named by {PROFILE_VAR} not found; looked at {}", .0.profile, .0)]
-    ProfileNotFound(Tried),
-    /// A profile has a key id without a secret or a secret without a key id.
-    #[error(
-        "profile {profile:?} in {} has only one of aws_access_key_id and aws_secret_access_key",
-        path.display()
-    )]
-    PartialProfile {
-        /// The file.
-        path: PathBuf,
-        /// The profile.
-        profile: String,
+    /// No source had credentials. `metadata` says what the instance metadata service, the
+    /// last source, did, which decides whether a later try may change it.
+    #[error("no S3 credentials found: {why}")]
+    Missing {
+        /// Which of the environment's keys is missing, and every source tried.
+        why: String,
+        /// What the instance metadata service did.
+        metadata: Metadata,
     },
-    /// A line of a shared file is not INI. The line's text is not kept.
-    #[error("{}: line {line} is not a [section], a key = value pair or a comment", path.display())]
-    MalformedLine {
-        /// The file.
-        path: PathBuf,
-        /// The line, counting from 1.
-        line: usize,
+    /// The configuration cannot yield credentials: a shared file that cannot be read or parsed, a
+    /// profile that is not there or cannot be used.
+    #[error("S3 credentials cannot be resolved: {0}")]
+    Invalid(String),
+    /// A source that fetches credentials failed.
+    #[error("an S3 credential source failed: {why}")]
+    Source {
+        /// The source's error and its causes.
+        why: String,
+        /// Whether asking again may answer: the source could not be reached or did not answer in
+        /// time, or answered with a server error or throttling, not a refusal.
+        transient: bool,
     },
-    /// A source the chain does not build yet (#176): an assumed role, IAM Identity Center
-    /// or a login session. Go's SDK resolves these.
-    #[error("{what} is not built in litestream-rs yet; Go resolves it (issue #176)")]
-    NotBuilt {
-        /// Which source.
-        what: &'static str,
-    },
-    /// The chosen profile fails one of the SDK's load-time checks.
-    #[error("profile {profile:?}: {why}")]
-    ProfileInvalid {
-        /// The profile.
-        profile: String,
-        /// Which check.
-        why: &'static str,
-    },
-    /// A source that fetches credentials gave none.
-    #[error(transparent)]
-    Source(SourceError),
-    /// A shared file opened but could not be read (it is a directory, say). Go
-    /// skips a file it cannot open but fails on one it cannot read.
-    #[error("{} could not be read: {kind}", path.display())]
-    ReadFailed {
-        /// The file.
-        path: PathBuf,
-        /// What the file system said.
-        kind: io::ErrorKind,
-    },
-    /// A shared file is larger than `MAX_SHARED_FILE_BYTES`.
-    #[error("{} is larger than {limit} bytes", path.display())]
-    FileTooLarge {
-        /// The file.
-        path: PathBuf,
-        /// The limit.
-        limit: u64,
-    },
+    /// The fetch took longer than [`FETCH_DEADLINE`].
+    #[error("no S3 credentials within {} s", FETCH_DEADLINE.as_secs())]
+    TimedOut,
+    /// The fetch could not run to its end: no runtime could be started for it, or it panicked.
+    #[error("the S3 credential fetch could not run: no runtime, or it panicked")]
+    NotRun,
+}
+
+/// What the instance metadata service did when no source had credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Metadata {
+    /// It is turned off (`AWS_EC2_METADATA_DISABLED`).
+    Off,
+    /// It could not be reached or did not answer in time.
+    Unreachable,
+    /// It answered without credentials: no role is attached to the instance.
+    NoCredentials,
+}
+
+impl Metadata {
+    /// What the service did, from its provider's "nothing here" error.
+    fn after(error: &CredentialsError, off: bool) -> Self {
+        if off {
+            Self::Off
+        } else if passing(error) {
+            Self::Unreachable
+        } else {
+            Self::NoCredentials
+        }
+    }
 }
 
 impl CredentialError {
-    /// Why a source that fetches credentials gave none, when that is why the chain failed: a
-    /// source's own failure, or the instance metadata service, the last source, failing with
-    /// nothing else configured. Everything else is about the configuration or the files (no
-    /// source named, a profile that cannot be used), which another try cannot change.
-    #[must_use]
-    pub fn fetch_failure(&self) -> Option<&SourceError> {
-        match self {
-            Self::Source(error) => Some(error),
-            Self::Missing(tried) => match tried.instance_metadata() {
-                MetadataLook::Failed(error) => Some(error),
-                MetadataLook::NotReached | MetadataLook::NoClient | MetadataLook::Disabled => None,
+    fn from_sdk(error: &CredentialsError) -> Self {
+        let why = chain_text(error);
+        match error {
+            CredentialsError::CredentialsNotLoaded(_) => Self::Missing {
+                why,
+                metadata: Metadata::Off,
             },
-            Self::ProfileNotFound(_)
-            | Self::PartialProfile { .. }
-            | Self::MalformedLine { .. }
-            | Self::NotBuilt { .. }
-            | Self::ProfileInvalid { .. }
-            | Self::ReadFailed { .. }
-            | Self::FileTooLarge { .. } => None,
+            CredentialsError::InvalidConfiguration(_) => Self::Invalid(why),
+            CredentialsError::ProviderTimedOut(_) => Self::TimedOut,
+            CredentialsError::ProviderError(_) | CredentialsError::Unhandled(_) | _ => {
+                Self::Source {
+                    why,
+                    transient: passing(error),
+                }
+            }
         }
     }
-}
 
-/// Why a source that fetches credentials gave none. No variant holds a credential.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum SourceError {
-    /// The source did not answer.
-    #[error("{provider} could not be reached: {why}")]
-    Unreachable {
-        /// Which source.
-        provider: &'static str,
-        /// What the transport said.
-        why: String,
-    },
-    /// The source answered with an error status.
-    #[error("{provider} answered {status} {code}")]
-    Status {
-        /// Which source.
-        provider: &'static str,
-        /// The HTTP status.
-        status: u16,
-        /// The error code it gave, if any.
-        code: String,
-    },
-    /// The answer holds no credentials.
-    #[error("{provider} answered something that is not credentials")]
-    Malformed {
-        /// Which source.
-        provider: &'static str,
-    },
-    /// The source refused, with its code.
-    #[error("{provider} refused: {code}")]
-    Refused {
-        /// Which source.
-        provider: &'static str,
-        /// Its code.
-        code: String,
-    },
-    /// The source cannot be asked as configured.
-    #[error("{provider}: {why}")]
-    Config {
-        /// Which source.
-        provider: &'static str,
-        /// Why.
-        why: String,
-    },
-}
+    /// Whether a source failed to answer, so asking again later may succeed: a store can open
+    /// and fetch with its requests (`docs/decisions/D209.md`). The rest is about the
+    /// configuration, which another try cannot change.
+    #[must_use]
+    pub fn deferrable(&self) -> bool {
+        match self {
+            Self::Missing { metadata, .. } => match metadata {
+                Metadata::Unreachable | Metadata::NoCredentials => true,
+                Metadata::Off => false,
+            },
+            Self::Source { .. } | Self::TimedOut | Self::NotRun => true,
+            Self::Invalid(_) => false,
+        }
+    }
 
-impl SourceError {
-    /// Whether waiting may fix it: no answer, or a server-side status.
+    /// Whether waiting may fix it: a source that did not answer, not one that refused.
     #[must_use]
     pub fn transient(&self) -> bool {
         match self {
-            Self::Unreachable { .. } => true,
-            Self::Status { status, .. } => *status >= 500 || *status == 429,
-            Self::Malformed { .. } | Self::Refused { .. } | Self::Config { .. } => false,
+            Self::Missing { metadata, .. } => match metadata {
+                Metadata::Unreachable => true,
+                Metadata::Off | Metadata::NoCredentials => false,
+            },
+            Self::Source { transient, .. } => *transient,
+            Self::TimedOut | Self::NotRun => true,
+            Self::Invalid(_) => false,
         }
     }
 }
 
-fn nonempty(value: Option<&str>) -> Option<&str> {
-    value.filter(|value| !value.is_empty())
+/// Whether an aws-config error says asking again may answer: somewhere in its causes, a
+/// connection that failed, an answer that did not come in time, or a server error or throttling
+/// from the metadata service, STS or IAM Identity Center. The container provider reports its
+/// status only in words, so its server errors read as refusals (`docs/decisions/D620.md`).
+fn passing(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(error);
+    while let Some(err) = next {
+        if err.is::<ConnectorError>() || imds_passing(err) || sdk_passing(err) {
+            return true;
+        }
+        next = err.source();
+    }
+    false
 }
+
+fn imds_passing(err: &(dyn std::error::Error + 'static)) -> bool {
+    match err.downcast_ref::<ImdsError>() {
+        Some(ImdsError::IoError(_)) => true,
+        Some(ImdsError::ErrorResponse(answer)) => server_side(answer.response().status().as_u16()),
+        Some(ImdsError::FailedToLoadToken(_) | ImdsError::Unexpected(_) | _) | None => false,
+    }
+}
+
+fn sdk_passing(err: &(dyn std::error::Error + 'static)) -> bool {
+    fn judged<E>(err: &SdkError<E, HttpResponse>) -> bool {
+        matches!(
+            err,
+            SdkError::TimeoutError(_) | SdkError::DispatchFailure(_)
+        ) || err
+            .raw_response()
+            .is_some_and(|answer| server_side(answer.status().as_u16()))
+    }
+    let sts = err
+        .downcast_ref::<SdkError<AssumeRoleError, HttpResponse>>()
+        .map(judged);
+    let web = || {
+        err.downcast_ref::<SdkError<AssumeRoleWithWebIdentityError, HttpResponse>>()
+            .map(judged)
+    };
+    let sso = || {
+        err.downcast_ref::<SdkError<GetRoleCredentialsError, HttpResponse>>()
+            .map(judged)
+    };
+    sts.or_else(web).or_else(sso).unwrap_or(false)
+}
+
+/// A status that says the server, not the request, is at fault: a server error or throttling.
+fn server_side(status: u16) -> bool {
+    status >= 500 || status == 429
+}
+
+#[cfg(test)]
+mod tests;

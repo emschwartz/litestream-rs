@@ -39,7 +39,7 @@ final run 3 missed (all equivalent, below), 503 caught, 68 unviable, 7 timeouts 
 | `checksum.rs` `DbChecksum::toggle` | `FLAG \| (a ^ b)` becomes `FLAG ^ (a ^ b)` | Both operands carry bit 63 (the type only holds flagged values), so `a ^ b` has it clear and OR and XOR of the flag agree. |
 | `identity/counter.rs` `be16`, `varint`, `serial_int` | `(x << n) \| byte` becomes `^` | The shift leaves the low bits zero and the byte fits them, so the operands never overlap. |
 | `identity/counter.rs` `locate` | `reads > MAX_SCHEMA_PAGES` becomes `==` | `reads` grows by one and the walk returns at the first read past the cap, so it is never above the cap without having been equal to it first. |
-| `identity.rs` `local_against_replica`, `Check::begin` | the guards `reader.header().page_size() != page_size` becomes `false` and `last.page_size() == page_size` becomes `true` | The boot stops with `PageSizeChanged` before it calls the check when the WAL's page size is not the replica's, and `page_size` is read from the same replica prefix the restore reads, so neither guard fails on a path the actor reaches. Kept as a typed refusal rather than a read at the wrong size. |
+| `identity.rs` `older_by_counter` | the guard `reader.header().page_size() != page_size` becomes `false` | The boot stops with `PageSizeChanged` before it calls the walk when the WAL's page size is not the replica's, so the guard never fails on a path the tests reach; it is a kept defensive check. |
 | `ids.rs` `Txid::from_str` | `(raw << 4) \| digit` becomes `^` | The shift leaves the low nibble zero and `digit` is below 16, so the operands never overlap. |
 | `index.rs` `put_uvarint` | `(v & 0x7f) \| 0x80` becomes `^` | `v & 0x7f` has bit 7 clear, so OR and XOR of `0x80` agree. |
 
@@ -100,7 +100,6 @@ also caught by a core test) and missed `actor.rs:573:13`. The second run execute
 
 | Where | Mutation | Why |
 | --- | --- | --- |
-| `pages.rs` `PageChecksumTable::truncate` | `keep < self.top` becomes `<=` | At `keep == top` nothing is held above `keep`, so cutting or not leaves the same slots; only a spare chunk of zeros stays allocated. |
 | `layout.rs` `FileKey::from_str` | `(raw << 4) \| digit` becomes `^` | The shift leaves the low nibble zero and `digit` is below 16, so the operands never overlap. |
 | `plan.rs` `extend` | `>` becomes `>=` in the preference and reach comparisons | `preference` ends in the file's own range, so two distinct files never tie; a file ending at the reach can win only when nothing passes it, and `push` then refuses it as the original's `None` does. |
 | `plan.rs` `Sweep::next` | `<` becomes `<=` | `sweep_order` ends in the key, unique per file, so two heads never compare equal. |
@@ -199,7 +198,7 @@ No survivor revealed a bug.
 
 | Where | Mutation | Why |
 | --- | --- | --- |
-| `actor.rs:931:54` | `Actor::prune_unit`: `keys.len() == listing.files.len() && listing.next.is_some()` becomes `\|\|` | The two differ only when the page holds a key past the bound and another page follows. `through` is then the last prunable key's end instead of the bound, which costs one more staging listing on the next tick (it finds nothing left at or below the bound and records the bound); no file is deleted or kept differently. They cannot differ at all while each prune bound is the end of a staged level-0 file (the confirmed transaction, the level-1 end compacted from those files) or one below the newest staged file (the newest staged file is then the page's last key and no page follows). A bound that is not a staged end needs staging and the replica to disagree on key boundaries, a state no test builds; the cost if wrong is one listing. |
+| `actor/maintain.rs:931:54` | `Actor::prune_unit`: `keys.len() == listing.files.len() && listing.next.is_some()` becomes `\|\|` | The two differ only when the page holds a key past the bound and another page follows. `through` is then the last prunable key's end instead of the bound, which costs one more staging listing on the next tick (it finds nothing left at or below the bound and records the bound); no file is deleted or kept differently. They cannot differ at all while each prune bound is the end of a staged level-0 file (the confirmed transaction, the level-1 end compacted from those files) or one below the newest staged file (the newest staged file is then the page's last key and no page follows). A bound that is not a staged end needs staging and the replica to disagree on key boundaries, a state no test builds; the cost if wrong is one listing. |
 
 #### Harness (7)
 
@@ -368,7 +367,7 @@ The classes are the same:
 | `verify/against.rs:202:17` | `compare`: guard `commit == live.commit.get()` becomes `true` | Both sides hold every page up to their own commit (`read_live` reads the whole plan, the restore sink holds what the chain wrote), so pages that all agree mean the commits agree. Kept as a runtime check. |
 | `verify/dry_run.rs:37:9` | `DigestSink::reset` becomes `Ok(())` | As before: the chain applied after a reset rewrites or truncates every page an earlier attempt wrote. |
 | `verify/dry_run.rs:120:9` | the dry run's `Counting::delete` becomes `Ok(())` | As before: a restore never deletes. |
-| `actor.rs:1591:54` | `prune_unit`: `more`'s `&&` becomes `\|\|` | The newest staged file is listed and is above the bound, so a whole page taken implies a next page. The two differ only on a listing past one page (1000 files) whose bound stops mid-page, and then only by one extra listing on the next tick. |
+| `actor/maintain.rs:1591:54` | `prune_unit`: `more`'s `&&` becomes `\|\|` | The newest staged file is listed and is above the bound, so a whole page taken implies a next page. The two differ only on a listing past one page (1000 files) whose bound stops mid-page, and then only by one extra listing on the next tick. |
 
 ### Kept test helpers: `mem.rs` and `conformance.rs`
 
@@ -404,13 +403,6 @@ The four-job run filled the disk after 70 mutants and reported four of them unvi
 (`conformance.rs:65:9`, `71:5`, `504:12`, `mem.rs:103:9` with 0). They were run again at one job, with the
 three it had not reached, and the tally above counts the second result.
 
-### Fail-stop (#115): equivalent survivors of `just mutants-diff`
-
-| Where | Mutation | Why |
-| --- | --- | --- |
-| `pages.rs` `Seeding::add` | `min() > from` becomes `>=` | The extra file it calls pending is the confirmed one; a quiet mark at or below the confirmed transaction is trimmed in `Actor::observe_lag` before any read. |
-| `actor/lag.rs` `Actor::observe_lag` | `retain(txid > replicated)` becomes `>=` | `only_quiet_pending` reads the marks from the transaction after the replicated one, so a kept mark equal to it is never read. |
-
 ### Catch-up over the 2026-11-24 merges: equivalent survivors of `just mutants-diff`
 
 `just mutants-diff a5ee2d837~1` over pull requests 330 to 357: 322 mutants, 196 caught, 80 unviable, 44 missed, 2
@@ -421,7 +413,16 @@ listing replacement, seeded quiet marks, the provider names of `needs.rs`).
 | --- | --- | --- |
 | `maintain/short.rs` `Remembered::starts` | `<` becomes `<=` in the above-top test | `above` is read only when `plan.active` holds the level, and `plan()` builds `active` from levels at or below the top. |
 | `maintain/short.rs` `lowest` | `>` becomes `>=` | `lowest` is `None` on the first iteration, so the `at > 0` check is redundant there. |
-| `identity.rs` `local_against_replica` | the guard `reader.header().page_size() != page_size` becomes `false` | The only caller, `Actor::boot`, already stops with `PageSizeChanged` when the WAL header's page size differs from the replica's; the guard is a kept defensive check. |
+
+### Boot functions moved to `actor/boot.rs`: equivalent survivors of `just mutants-diff`
+
+The move made every line of the boot's code a changed line. Of the three mutants it missed, the gate's
+`held` got a test (`the_gate_holds_the_newer_of_staging_and_the_takeover_record`); these two are equivalent.
+
+| Where | Mutation | Why |
+| --- | --- | --- |
+| `actor/boot.rs` `boot_recover` | `behind`'s `<` becomes `<=` | The staged file is the newest one left in staging after the boot's drops, so its id is at most `gate.local`, the newest id staging held when the boot began. Where it equals the tip, `gate.above(tip)` (`local < tip`) is false and `wanted` is `None` as before. |
+| `actor/boot.rs` `boot_recover` | the guard `matches!(verdict, Some(Recovered::Continue(_)))` becomes `true` | `vouched` holds for `Continue` and `WalRestarted`; `WalRestarted` comes only from a running position (`recover.rs` `restarted`), and the boot judges a `PositionSource::Boot`, so the verdict is always `Continue` here. |
 
 ## wal
 

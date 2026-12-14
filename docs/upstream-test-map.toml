@@ -38,7 +38,7 @@ go-slog = "Go-only helper: slog handler setup and source-path cleaning in intern
 provider-hosts = "Rust tells apart only Tigris, AWS, R2 and MinIO-like hosts (crates/store-s3/src/config.rs, Provider); any other provider gets the generic S3 behaviour. Go's per-provider host detection and defaults for this provider have no counterpart (v1 targets Tigris, docs/spikes.md)."
 backend-gcs = "Google Cloud Storage backend: backends other than S3 and a local directory are not in v1 (docs/PLAN.md section 1)."
 go-ltx-error = "Go-only: the LTXError type and its operator hints, which point at `litestream reset` and auto-recover. Auto-recover is not in v1 (docs/PLAN.md section 1); Rust errors are typed enums per crate (lsr-core fault::tests::from_staging_names_the_local_fault_for_every_store_error)."
-go-aws-sdk = "Go-only: configuration of the AWS SDK for Go (its retryer, uploader manager, checksum middleware or HTTP client). lsr-store-s3 signs its own requests with rusty-s3 over ureq or reqwest and has no SDK to configure."
+go-aws-sdk = "Go-only: configuration of the AWS SDK for Go (its retryer, uploader manager, checksum middleware or HTTP client). lsr-store-s3 signs its own requests with rusty-s3 over reqwest and has no SDK to configure."
 go-soak = "A long-running soak of the Go binary (minutes to hours, Docker or cloud credentials). Rust's counterpart is the simulator's nightly rotating seeds (just sim-nightly) and the 72-hour Tigris soak run by hand; neither is a test in this listing."
 go-test-helper = "Go-only: a test of upstream's own integration-test helper code, with no product behaviour behind it."
 go-replica-helper = "Go-only helper: Replica.TimeBounds computes a replica's oldest and newest created-at times for restore -timestamp. Rust's as-of planner answers the restore question directly (lsr-core::plan_lazy plan_as_of_equals_the_exact_planner)."
@@ -54,7 +54,7 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 go-cache = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs."
 go-warn-once = "Go-only: a log warning Go repeats at most once per process when compaction or position calculation passes a gap that a snapshot covers. The Rust library has no logger; it reports through EventSink events (docs/PLAN.md section 3), and verify reports a hole behind the newest snapshot as older history, not a finding (lsr-core::verify::tests::a_hole_behind_the_newest_snapshot_is_older_history_and_the_newest_staged_file_is_fine)."
 go-failed-open = "Go-only: a failed DB.Open must drop the half-built local state it kept (file handle, read transaction, page size). A Rust replicator builds nothing until its meta directory and database open, a database path that is a directory is refused at load (lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused), and a meta directory that cannot be used fails the start (lsr-replica::meta::tests::a_meta_directory_that_cannot_hold_the_lock_file_fails)."
-go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fetches again at the exact offset when the guess fell short. Rust reads the index by the size field in exact ranged reads (lsr-ltx::index::tests::region_len_reads_the_size_field; lsr-core::maintain::audit::tests::the_reads_are_a_header_and_the_tail_past_the_index), and a size field that lies is refused (lsr-ltx::ltx::errors::index_size_field)."
+go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fetches again at the exact offset when the guess fell short. Rust reads the index by the size field in exact ranged reads (lsr-ltx::index::tests::region_len_reads_the_size_field; lsr-core::maintain::ends::tests::the_reads_are_a_header_and_the_tail_past_the_index), and a size field that lies is refused (lsr-ltx::ltx::errors::index_size_field)."
 
 ["litestream/_examples/library/library_example_test.go"]
 "TestLibraryExampleFileBackend" = { counterpart = "lsr-compat::compat::live_source::live_sync_chain_restores" }
@@ -565,7 +565,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestCompactor_CompactSnapshotBaseline" = { counterpart = ["lsr-core::maintain::tests::level_one_starts_above_the_snapshot_and_stays_contiguous", "lsr-core::maintain::tests::a_level_with_files_takes_what_the_snapshot_holds_too"] }
 "TestCompactor_CompactSnapshotBaselineWithoutDestination" = { counterpart = ["lsr-core::maintain::tests::a_hole_in_the_source_is_the_same_hole_in_the_destination", "lsr-core::maintain::tests::level_one_starts_above_the_snapshot_and_stays_contiguous"] }
 "TestCompactor_CompactWithVerification" = { counterpart = "lsr-core::maintain::tests::an_output_taken_at_another_size_is_deleted_by_the_executor" }
-"TestCompactor_CompactWithVerification/VerificationEnabled" = { counterpart = ["lsr-core::maintain::tests::an_output_taken_at_another_size_is_deleted_by_the_executor", "lsr-core::actor::tests::audit::a_damaged_output_the_store_refused_is_read_back_and_rebuilt", "lsr-core::actor::tests::audit::a_boot_reads_back_the_newest_file_of_each_level_once"] }
+"TestCompactor_CompactWithVerification/VerificationEnabled" = { counterpart = ["lsr-core::maintain::tests::an_output_taken_at_another_size_is_deleted_by_the_executor"] }
 "TestCompactor_EnforceL0Retention" = { counterpart = "lsr-core::maintain::retain::tests::a_covered_level_zero_file_wakes_when_it_is_old_enough" }
 "TestCompactor_EnforceL0Retention/DeletesCompactedFiles" = { counterpart = "lsr-core::maintain::retain::tests::a_covered_level_zero_file_wakes_when_it_is_old_enough" }
 "TestCompactor_EnforceL0Retention/SkipsIfNoL1" = { counterpart = "lsr-core::maintain::retain::tests::level_zero_files_the_levels_do_not_cover_stay" }
@@ -905,7 +905,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestResumableReader_ContextCancelAbortsBackoff" = { reason = "@go-resumable-reader" }
 "TestResumableReader_ContextCancelDuringReopen" = { reason = "@go-resumable-reader" }
 "TestResumableReader_PreopenedStreamStalls" = { reason = "@go-resumable-reader" }
-"TestResumableReader_ReconnectsOnStalledStream" = { counterpart = "lsr-store-s3::reqwest_transport::tests::the_deadline_bounds_a_silent_server" }
+"TestResumableReader_ReconnectsOnStalledStream" = { counterpart = "lsr-store-s3::reqwest_transport::tests::a_server_that_never_answers_times_out_at_the_stall_bound" }
 "TestResumableReader_ResetsRetriesAfterCompleteRead" = { reason = "@go-resumable-reader" }
 "TestResumableReader_StalledReadIsNotAUserCancel" = { reason = "@go-resumable-reader" }
 
@@ -968,7 +968,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestReplicaClient_BareBucketRootPrefix/LTXFilesIgnoresNestedSubdirectoryLTX" = { reason = "@backend-oss" }
 
 ["litestream/replica_client_test.go"]
-"TestFetchPageIndex_CorruptFooterSize" = { counterpart = ["lsr-core::maintain::audit::tests::an_index_size_that_is_zero_or_runs_into_the_header_fails", "lsr-ltx::ltx::errors::index_size_field"] }
+"TestFetchPageIndex_CorruptFooterSize" = { counterpart = ["lsr-core::maintain::ends::tests::an_index_size_that_is_zero_or_runs_into_the_header_fails", "lsr-ltx::ltx::errors::index_size_field"] }
 "TestFetchPageIndex_ExactBoundaryAndFallback" = { reason = "@go-fetch-page-index" }
 "TestFetchPageIndex_ExactBoundaryAndFallback/exact boundary off==0 avoids second fetch" = { reason = "@go-fetch-page-index" }
 "TestFetchPageIndex_ExactBoundaryAndFallback/fallback fetch uses exact positive page index offset" = { reason = "@go-fetch-page-index" }
@@ -1266,7 +1266,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestNewReplicaClientFromURL_InvalidUploadParams" = { counterpart = "lsr-config::config::s3url::each_bad_shape_is_refused" }
 "TestNewReplicaClientFromURL_NeonExplicitEndpoint" = { reason = "@provider-hosts" }
 "TestNewReplicaClientFromURL_QueryParamAliases" = { counterpart = ["lsr-config::config::s3url::reads_the_documented_form", "lsr-config::config::s3url::each_bad_shape_is_refused", "lsr-config::config::map::no_effect_query_keys_are_noted"] }
-"TestNewReplicaClientFromURL_SessionToken" = { counterpart = ["lsr-store-s3::chain::tests::environment_alone", "lsr-store-s3::chain::tests::values_never_print"] }
+"TestNewReplicaClientFromURL_SessionToken" = { counterpart = ["lsr-compat::compat::dropin_creds::go_and_rust_resolve_the_same_credentials", "lsr-store-s3::secrets::credentials_never_print"] }
 "TestNewReplicaClientFromURL_SignAcceptEncoding" = { counterpart = "lsr-config::config::map::no_effect_query_keys_are_noted" }
 "TestParseHost" = { counterpart = ["lsr-config::config::map::provider_hosts_go_splits", "lsr-cli::bin/lsr::args::tests::go_s_host_spellings_read_as_the_daemon_reads_them"] }
 "TestParseURL" = { counterpart = "lsr-config::config::s3url::reads_the_documented_form" }
@@ -1281,9 +1281,9 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestReplicaClient_AccessPointARN/ARNRejectsPathStyle" = { reason = "@s3-access-points" }
 "TestReplicaClient_AccessPointARN/ARNWithPath" = { reason = "@s3-access-points" }
 "TestReplicaClient_ConfigureEndpoint" = { counterpart = "lsr-config::config::s3url::reads_the_documented_form" }
-"TestReplicaClient_CredentialConfiguration" = { counterpart = "lsr-store-s3::chain::tests::precedence_is_explicit_environment_credentials_file_config_file" }
-"TestReplicaClient_CredentialConfiguration/WithDefaultCredentialChain" = { counterpart = ["lsr-store-s3::chain::tests::shared_credentials_file_alone", "lsr-store-s3::chain::tests::shared_config_file_alone", "lsr-store-s3::chain::tests::the_missing_error_names_every_source_tried", "lsr-cli::cli::s3::credentials_come_from_a_shared_credentials_file"] }
-"TestReplicaClient_CredentialConfiguration/WithStaticCredentials" = { counterpart = ["lsr-store-s3::chain::tests::explicit_values_alone", "lsr-store-s3::chain::tests::environment_alone"] }
+"TestReplicaClient_CredentialConfiguration" = { counterpart = "lsr-compat::compat::dropin_creds::go_and_rust_resolve_the_same_credentials" }
+"TestReplicaClient_CredentialConfiguration/WithDefaultCredentialChain" = { counterpart = ["lsr-compat::compat::dropin_creds::go_and_rust_resolve_the_same_credentials", "lsr-cli::cli::s3::credentials_come_from_a_shared_credentials_file"] }
+"TestReplicaClient_CredentialConfiguration/WithStaticCredentials" = { counterpart = "lsr-compat::compat::dropin_creds::go_and_rust_resolve_the_same_credentials" }
 "TestReplicaClient_CustomEndpoint_DisablesChecksumFeatures" = { counterpart = "lsr-store-s3::request::tests::provider_headers_and_no_checksum_headers" }
 "TestReplicaClient_DefaultRegionUsage" = { counterpart = "lsr-config::config::s3url::a_bare_url_is_aws_in_virtual_host_style" }
 "TestReplicaClient_DefaultRegionUsage/ParseHost_MinIO" = { counterpart = "lsr-store-s3::config::tests::provider_comes_from_the_host" }
@@ -1431,7 +1431,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestStore_CompactDB" = { counterpart = "lsr-core::maintain::tests::level_one_goes_before_level_two_and_both_before_the_snapshot" }
 "TestStore_CompactDB/DBNotReady" = { counterpart = "lsr-core::maintain::tests::an_empty_replica_with_nothing_published_has_nothing_to_do" }
 "TestStore_CompactDB/L1" = { counterpart = "lsr-core::maintain::tests::level_one_compacts_the_whole_source_when_the_destination_is_empty" }
-"TestStore_CompactDB/L1NoProgress" = { counterpart = ["lsr-core::maintain::tests::a_level_with_nothing_above_its_destination_is_idle_with_no_wake_time", "lsr-core::maintain::tests::schedule_reads_only_lasts_with_work"] }
+"TestStore_CompactDB/L1NoProgress" = { counterpart = ["lsr-core::maintain::tests::a_level_with_nothing_above_its_destination_is_idle_with_no_wake_time"] }
 "TestStore_CompactDB/Snapshot" = { counterpart = "lsr-core::maintain::tests::a_first_snapshot_is_due_at_once" }
 "TestStore_CompactDB/SnapshotNoProgress" = { counterpart = "lsr-core::maintain::tests::an_idle_database_writes_no_snapshot_however_old_the_last_one" }
 "TestStore_Integration" = { counterpart = ["lsr-sim::sim::fixed_seeds::fixed::seeds_1_to_8", "lsr-compat::compat::live_source::live_sync_chain_restores"] }
@@ -1532,10 +1532,10 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestS3AccessPointLocalStack" = { reason = "@s3-access-points" }
 
 ["litestream/tests/integration/s3_restore_connection_drop_test.go"]
-"TestRestore_S3ConnectionDrop" = { counterpart = ["lsr-store-s3::store-s3::faults::cases::a_truncated_get_is_transient_never_a_short_read", "lsr-store-s3::store-s3::faults::cases::connection_reset_is_transient_and_tls_failure_is_named_tls"] }
+"TestRestore_S3ConnectionDrop" = { counterpart = ["lsr-store-s3::store-s3::faults::cases::a_truncated_get_is_transient_never_a_short_read", "lsr-store-s3::store-s3::faults::cases::connection_reset_is_transient_and_tls_failure_is_denied"] }
 
 ["litestream/tests/integration/scenario_test.go"]
-"TestDatabaseDeletion" = { counterpart = ["lsr-sqlite::sqlite::faults::a_deleted_database_stops_and_the_replica_keeps_its_history", "lsr-sqlite::sqlite::faults::a_wal_deleted_by_another_process_while_pinned_stops_the_engine"] }
+"TestDatabaseDeletion" = { counterpart = ["lsr-sqlite::sqlite::faults::a_deleted_database_degrades_and_the_replica_keeps_its_history", "lsr-sqlite::sqlite::faults::a_wal_deleted_by_another_process_while_pinned_degrades_the_engine"] }
 "TestDatabaseIntegrity" = { counterpart = "lsr-compat::compat::live_source::live_sync_chain_restores" }
 "TestFreshStart" = { counterpart = "lsr-core::recover::tests::rule_1_no_newest_staged_file_is_a_first_sync" }
 

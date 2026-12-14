@@ -1,7 +1,7 @@
 //! Reading one LTX object from a store, in bounded chunks, through one decoder.
 //!
 //! Every reader of whole files goes through [`LtxRead`]: restore, compaction,
-//! verify, the newest staged file's recovery check and the page table's seeding.
+//! verify, the newest staged file's recovery check.
 //! It owns three rules:
 //! - The listed size is advisory: only the decoder knows where a file ends.
 //! - A chunk shorter than asked is the end of the object (the read contract
@@ -137,6 +137,9 @@ pub(crate) struct LtxRead {
     /// The store returned a short chunk: no more reads.
     ended: bool,
     header: Option<Header>,
+    /// Chunks asked of the stream so far, whatever came back: a read at the end of the object
+    /// returns no bytes and is still a request.
+    asks: u64,
 }
 
 impl LtxRead {
@@ -151,6 +154,7 @@ impl LtxRead {
             offset: 0,
             ended: false,
             header: None,
+            asks: 0,
         }
     }
 
@@ -171,6 +175,11 @@ impl LtxRead {
     /// Bytes read from the store so far, counted whether or not they decoded.
     pub(crate) const fn bytes_read(&self) -> u64 {
         self.offset
+    }
+
+    /// Chunks asked of the stream so far, answered or not.
+    pub(crate) const fn asks(&self) -> u64 {
+        self.asks
     }
 
     /// The header, once decoded. `None` again after the bytes failed to
@@ -209,6 +218,7 @@ impl LtxRead {
                 if self.offset >= until {
                     return Ok(Next::Stopped);
                 }
+                self.asks = self.asks.saturating_add(1);
                 let chunk = stream.next(self.len).await;
                 self.take(chunk.map_err(ReadFault::Store)?);
                 continue;

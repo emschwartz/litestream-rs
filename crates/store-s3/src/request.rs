@@ -75,7 +75,8 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
-    /// An unsigned request, for the credential sources (STS, container, instance metadata).
+    /// An unsigned request: one a test server read, or one a transport test sends.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn new(
         method: Method,
         url: Url,
@@ -150,6 +151,11 @@ impl HttpRequest {
     /// The body.
     #[must_use]
     pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// The body, shared: a client sends it without a copy.
+    pub(crate) fn shared_body(&self) -> &Arc<Vec<u8>> {
         &self.body
     }
 

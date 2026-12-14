@@ -185,11 +185,10 @@ pub enum L0Retention {
 ///
 /// With [`Self::Off`], maintenance still compacts and snapshots on the same
 /// schedule, and the staged copies on local disk are still pruned once level
-/// 1 covers them (Go: "Local file cleanup still occurs"). Two deletes are not
-/// retention and still run: removing a file this process wrote that the store
-/// rejected, and the boot read-back's repair of a newest file that does not
-/// verify. Both remove bytes that do not decode, never history, and without
-/// them compaction of that level would stop; Go does neither.
+/// 1 covers them (Go: "Local file cleanup still occurs"). One delete is not
+/// retention and still runs: removing a file this process wrote that the store
+/// rejected. It removes bytes that do not decode, never history, and without
+/// it compaction of that level would stop; Go does neither.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum RetentionMode {
     /// Delete what the snapshot retention and [`L0Retention`] allow. Go's

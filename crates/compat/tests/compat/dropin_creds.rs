@@ -14,8 +14,8 @@
 //! or at nothing; and files with key spellings in any case, spaces, comments, blank values,
 //! repeated keys and sections, `[profile x]` in either file, and lines that are not INI.
 //! Profiles that need a network service or a subprocess are the roles differential's
-//! (`dropin_roles`); the ones litestream-rs does not build yet (an assumed role, SSO) are the
-//! known gap of CFG-7, asserted as a gap in `go_resolves_what_rust_does_not_build`.
+//! (`dropin_roles`), and `go_and_rust_assume_a_role_over_another_profile` compares one assumed
+//! role here too.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -437,6 +437,43 @@ fn not_ini_in_a_read_file(case: &Case) -> bool {
     })
 }
 
+/// Whether litestream-rs may refuse a case Go signs in: a file that is read holds syntax that
+/// aws-config's parser, which follows the AWS SDKs' shared-file format, reads differently from
+/// Go's INI parser, or an empty key. In each, litestream-rs refuses rather than sign with what
+/// Go would not; it never signs with other keys (docs/decisions/D620.md).
+fn refusal_allowed(case: &Case) -> bool {
+    let read = [
+        (&case.credentials, &case.credentials_var),
+        (&case.config, &case.config_var),
+    ];
+    let mut read = read
+        .into_iter()
+        .filter(|(file, setting)| file.present && !matches!(setting, FileVar::Missing));
+    read.any(|(file, _)| {
+        file.sections.iter().any(|section| {
+            // A comment after a section header is part of the name to aws-config.
+            let header = match section.header {
+                Header::Commented => true,
+                Header::Bare | Header::Prefixed | Header::Padded => false,
+            };
+            header
+                || section.lines.iter().any(|line| match line.what {
+                    // aws-config appends an indented line to the value before it.
+                    LineKind::Continuation => true,
+                    LineKind::Key(_) => match line.value {
+                        // `Spaced` indents the key: a continuation to aws-config. It keeps
+                        // quotes and a trailing comment in the value, and an empty one signs.
+                        Value::Spaced | Value::Empty | Value::TrailingComment | Value::Quoted => {
+                            true
+                        }
+                        Value::Plain => false,
+                    },
+                    LineKind::Comment | LineKind::Blank | LineKind::NotIni => false,
+                })
+        })
+    })
+}
+
 /// Whether one replica's credentials are a refusal.
 fn credentials_refused(dump: &Dump) -> bool {
     match dump {
@@ -466,6 +503,9 @@ fn compare(go: &Path, case: &Case) -> Result<(), TestCaseError> {
         );
         return Ok(());
     }
+    if credentials_refused(&rust_out) && !credentials_refused(&go_out) && refusal_allowed(case) {
+        return Ok(());
+    }
     prop_assert!(
         go_out.agrees_with(&rust_out),
         "Go and Rust disagree\n{report}\nGo:   {go_out:?}\nRust: {rust_out:?}"
@@ -490,12 +530,12 @@ fn go_and_rust_resolve_the_same_credentials() {
     }
 }
 
-/// The known gap (CFG-7): a profile whose credentials come from an assumed role over another
-/// profile's keys. Go's SDK calls STS `AssumeRole`; litestream-rs refuses the profile as not
-/// built yet (issue #176). Asserted as a difference, so closing the gap shows here.
+/// A profile whose credentials come from an assumed role over another profile's keys: both
+/// sides call STS `AssumeRole` on the fake, signed with the base profile's keys, and sign with
+/// what it answers. Once a gap (issue #176), now aws-config's assume-role provider.
 #[test]
 #[ignore = "runs the pinned Go dumper; just compat"]
-fn go_resolves_what_rust_does_not_build() {
+fn go_and_rust_assume_a_role_over_another_profile() {
     let go = must(Resource::GoBuilds, || {
         go_dump_binary().map_err(|e| e.to_string())
     });
@@ -549,11 +589,5 @@ fn go_resolves_what_rust_does_not_build() {
             .is_some_and(|(id, error)| id == "sts-id" && error.is_empty()),
         "{go_out:?}"
     );
-    let rust_key = key(&rust_out);
-    assert!(
-        rust_key.as_ref().is_some_and(
-            |(id, error)| id.is_empty() && error.contains("not built in litestream-rs yet")
-        ),
-        "{rust_out:?}"
-    );
+    assert_eq!(key(&rust_out), go_key, "{rust_out:?}");
 }

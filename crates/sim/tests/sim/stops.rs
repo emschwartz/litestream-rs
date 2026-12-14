@@ -106,8 +106,6 @@ fn until_idle(mut ops: Vec<Op>, opts: &Opts) -> Vec<Op> {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => sending,
         };
@@ -191,8 +189,6 @@ fn middles(ops: &[Op], opts: &Opts) -> Vec<(Work, usize)> {
             | Event::Clamped(_)
             | Event::TakeoverWanted(_)
             | Event::CounterUncompared { .. }
-            | Event::CheckingIdentity { .. }
-            | Event::StagingShort { .. }
             | Event::Replaced { .. }
             | Event::CorruptInput { .. } => continue,
         };
@@ -306,50 +302,11 @@ fn a_stop_before_the_boot_snapshot_counts_only_the_wal_that_is_left() {
     }
 }
 
-/// A boot with its meta directory gone restores the replica to compare it with the database,
-/// over several ticks, and is stopped part-way. The next boots begin the restore again, and
-/// the replica ends up whole. (The report has the gap above: the WAL is empty here too.)
+/// A process that starts while the replica cannot be listed stages commits from local state.
+/// A stop then counts every one of those files and the file below them, which no listing has
+/// shown the replica holds.
 #[test]
-fn a_stop_inside_the_restore_at_boot_is_carried_on_by_the_next_process() {
-    let mut ops = vec![first_commit(), Op::Settle];
-    for _ in 0..4 {
-        ops.extend([commit(2), Op::Settle]);
-    }
-    ops.extend([
-        Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::Upload,
-            ahead: 0,
-            shape: FaultShape::Error(StoreError::Transient {
-                op: StoreOp::Upload,
-                kind: std::io::ErrorKind::ConnectionReset,
-            }),
-        },
-        commit(2),
-        Op::Tick,
-        Op::EnvFault(EnvFault::WipeStaging),
-        Op::OurReader { begin: false },
-        Op::OtherProcessCheckpoint(OtherProcessMode::Truncate),
-    ]);
-    for _ in 0..3 {
-        ops.extend([Op::Tick, Op::Tick, NOW]);
-    }
-    ops.extend([Op::Settle, Op::Restore]);
-    let report = run(&ops, &opts());
-    assert_eq!(report.cut_drains.len(), 3);
-    let checks = report
-        .seen
-        .iter()
-        .filter(|seen| matches!(seen, Seen::Event(Event::CheckingIdentity { .. })))
-        .count();
-    assert!(checks >= 6, "{checks} ticks of the restore");
-}
-
-/// A process that starts while the replica cannot be listed stages commits from local state and
-/// keeps those files apart until it can (`lsr_sim::slot`). A stop then counts every one of them,
-/// and the file below them, which no listing has shown the replica holds.
-#[test]
-fn a_stop_while_the_replica_cannot_be_listed_counts_the_files_kept_apart() {
+fn a_stop_while_the_replica_cannot_be_listed_counts_the_files_it_staged() {
     let mut ops = vec![first_commit(), Op::Settle, Op::Shutdown];
     ops.push(Op::StoreFault {
         target: Target::Remote,

@@ -9,14 +9,13 @@ use crate::maintain::{DeleteJob, Job, MAX_DELETE};
 /// with `wake` as the time the short pass said to ask again; returns whether it still lists
 /// at once and when it waits until.
 fn after_delete(count: usize, wake: i64) -> (bool, Option<Timestamp>) {
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     actor.engine.maintain.stale = true;
     actor.engine.maintain.until = None;
     let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(1).unwrap()));
     let job = Job::Delete(DeleteJob::new(vec![key]).unwrap());
     let event = Event::Maintained {
         event: MaintainedEvent::Deleted(count),
-        created_at_read: 0,
     };
     let tick = actor.ran(event, ts(T0));
     actor.after_job(&job, &tick, Some(Some(ts(wake))), ts(T0));

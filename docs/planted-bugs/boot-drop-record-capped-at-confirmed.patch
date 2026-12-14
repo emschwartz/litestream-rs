@@ -1,7 +1,7 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
 index f25789abb..f7bca8dbc 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
 @@ -3553,7 +3553,7 @@ impl BootGate {
          // (https://github.com/llvm/llvm-project/issues/245656, tracked for rustc at
          // https://github.com/rust-lang/rust/issues/166505). `just test-opt` runs the scenarios

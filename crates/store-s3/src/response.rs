@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use lsr_core::{
-    CorruptCause, FileKey, Level, StoreError, StoreOp, is_scratch_name, parse_file_name,
+    CorruptCause, Denial, FileKey, Level, StoreError, StoreOp, is_scratch_name, parse_file_name,
 };
 use lsr_ltx::Timestamp;
 #[cfg(feature = "testing")]
@@ -241,14 +241,19 @@ pub fn parse_delete_failures(r: &HttpResponse) -> Result<usize, ResponseError> {
 ///
 /// # Errors
 /// [`ResponseError::Malformed`].
-pub fn parse_delete_failure_codes(r: &HttpResponse) -> Result<Vec<S3Code>, ResponseError> {
+pub fn parse_delete_failure_codes(
+    r: &HttpResponse,
+) -> Result<Vec<(S3Code, Denial)>, ResponseError> {
     let text = std::str::from_utf8(r.body()).map_err(|_bytes| ResponseError::Malformed)?;
     let parsed = DeleteObjectsResponse::parse(text).map_err(|_xml| ResponseError::Malformed)?;
     Ok(parsed
         .errors
         .iter()
-        .map(|entry| S3Code::from_name(&entry.code))
-        .filter(|code| *code != S3Code::NoSuchKey)
+        .map(|entry| {
+            let denial = Denial::new(Some(&entry.code), &entry.message);
+            (S3Code::from_name(&entry.code), denial)
+        })
+        .filter(|(code, _)| *code != S3Code::NoSuchKey)
         .collect())
 }
 

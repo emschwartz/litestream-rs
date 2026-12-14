@@ -27,18 +27,34 @@ lsr-store-fs = { path = "crates/store-fs" }
 lsr-store-s3 = { path = "crates/store-s3" }
 lsr-wal = { path = "crates/wal" }
 arbitrary = { version = "1.4", default-features = false }
+# The AWS credential providers Go's SDK has (profile files, assumed roles, web identity, IAM
+# Identity Center, credential_process, container and instance metadata), on Tokio, with its HTTPS
+# client on rustls and aws-lc-rs, the one crypto provider in the build. Login sessions
+# (`credentials-login`) stay off. See docs/decisions/D620.md and D621.md.
+aws-config = { version = "1.14", default-features = false, features = ["rt-tokio", "sso", "credentials-process", "default-https-client"] }
+aws-credential-types = { version = "1.3", default-features = false }
+aws-runtime = { version = "1.11", default-features = false }
+# Only their error types, to tell a server error from a refusal; aws-config already builds them.
+aws-sdk-sso = { version = "1.125", default-features = false }
+aws-sdk-sts = { version = "1.133", default-features = false }
+aws-smithy-types = { version = "1.10", default-features = false }
+aws-smithy-runtime-api = { version = "1.22", default-features = false, features = ["client"] }
+aws-types = { version = "1.8", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+bytes = { version = "1.12", default-features = false, features = ["std"] }
 clap = { version = "4", default-features = false, features = ["std", "error-context"] }
 crc = "3.4.0"
 crc-fast = { version = "1.10.0", default-features = false, features = ["std"] }
 jiff = { version = "1.0", default-features = false, features = ["std"] }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
+http-body = { version = "1.1", default-features = false }
 hmac = { version = "0.13", default-features = false }
 md-5 = { version = "0.11", default-features = false }
 native-tls = { version = "0.2.16", default-features = false }
 percent-encoding = { version = "2", default-features = false, features = ["alloc"] }
-# `rustls-no-provider` (here and on ureq): the store supplies the provider rustls resolves, so
+# `rustls-no-provider`: the store supplies the provider rustls resolves, so
 # neither client pulls in its own default (aws-lc-rs or ring). See docs/decisions/D249.md.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false }
@@ -63,7 +79,6 @@ tempfile = { version = "3", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
 toml = { version = "1.1", default-features = false, features = ["parse", "serde", "std"] }
-ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url = { version = "2.5.4", default-features = false, features = ["std"] }
 webpki-roots = { version = "1", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }

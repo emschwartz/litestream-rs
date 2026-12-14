@@ -59,3 +59,14 @@ pub(crate) fn empty_counter_page(size: PageSize) -> Vec<u8> {
     page[0] = 0x0d;
     page
 }
+
+/// Page 1 of a database whose schema names no table at all: SQLite's header naming `size`, and
+/// a table leaf with no cell.
+#[must_use]
+pub(crate) fn empty_schema_page(size: PageSize) -> Vec<u8> {
+    let mut page = vec![0_u8; size.bytes()];
+    let named = u16::try_from(size.bytes()).unwrap_or(1);
+    page[16..18].copy_from_slice(&named.to_be_bytes());
+    page[100] = 0x0d;
+    page
+}

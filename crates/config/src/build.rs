@@ -16,8 +16,7 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
-use lsr_core::{OtherWriter, Response, Responses};
-use lsr_replica::{IfReplicationStops, MaxUnreplicatedAge};
+use lsr_replica::IfReplicationStops;
 
 use crate::config::{
     DbConfig, DbSource, DirSource, GoConfig, LogFormat, LogLevel, Logging, ReplicaConfig,
@@ -529,15 +528,9 @@ fn unsupported(fields: &Fields, name: &str, value: String, allowed: String, walk
 }
 
 fn rust_settings(fields: Option<&Fields>, walk: &mut Walk) -> RustSettings {
-    let responses = fields
-        .and_then(|f| f.map("responses", walk))
-        .map(|r| responses(r, walk))
-        .unwrap_or(Responses::GO_LIKE);
     RustSettings {
         app_autocheckpoint: app_autocheckpoint(fields, walk),
-        responses,
         if_replication_stops: if_replication_stops(fields, walk),
-        max_unreplicated_age: max_unreplicated_age(fields, walk),
         snapshot_read_limit: snapshot_read_limit(fields, walk),
     }
 }
@@ -565,24 +558,8 @@ fn if_replication_stops(fields: Option<&Fields>, walk: &mut Walk) -> IfReplicati
     let table = [
         ("report", IfReplicationStops::Report),
         ("hold-start", IfReplicationStops::HoldStart),
-        ("stop-app", IfReplicationStops::StopApp),
     ];
     choice(fields, "if-replication-stops", &table, walk).unwrap_or(IfReplicationStops::HoldStart)
-}
-
-/// `max-unreplicated-age` (decision D22): 10 minutes when absent; below 5 minutes is refused,
-/// so one retry at the backoff cap always fits inside it.
-fn max_unreplicated_age(fields: Option<&Fields>, walk: &mut Walk) -> MaxUnreplicatedAge {
-    let name = "max-unreplicated-age";
-    let Some((fields, value)) = fields.and_then(|f| Some((f, f.duration(name, walk)?))) else {
-        return MaxUnreplicatedAge::DEFAULT;
-    };
-    if let Some(bound) = value.to_std().and_then(MaxUnreplicatedAge::new) {
-        return bound;
-    }
-    let allowed = "a duration of at least 5m".to_owned();
-    unsupported(fields, name, value.to_string(), allowed, walk);
-    MaxUnreplicatedAge::DEFAULT
 }
 
 /// `app-autocheckpoint`: frames, or `0` and `off` for none; SQLite's 1000 when absent.
@@ -605,62 +582,6 @@ fn app_autocheckpoint(fields: Option<&Fields>, walk: &mut Walk) -> Option<NonZer
         walk,
     );
     NonZeroU32::new(SQLITE_AUTOCHECKPOINT)
-}
-
-fn responses(fields: &Fields, walk: &mut Walk) -> Responses {
-    let base = Responses::GO_LIKE;
-    let mut one = |name: &'static str, default: Response| {
-        let table = [
-            ("keep-trying", Response::KeepTrying),
-            ("stop", Response::Stop),
-        ];
-        choice(Some(fields), name, &table, walk).unwrap_or(default)
-    };
-    let credentials = one("credentials", base.credentials);
-    let permission_denied = one("permission-denied", base.permission_denied);
-    let clock_skew = one("clock-skew", base.clock_skew);
-    let bucket_missing = one("bucket-missing", base.bucket_missing);
-    let tls = one("tls", base.tls);
-    let store_refused = one("store-refused", base.store_refused);
-    let remote_corrupt = one("remote-corrupt", base.remote_corrupt);
-    let remote_regressed = one("remote-regressed", base.remote_regressed);
-    let wal_corrupt = one("wal-corrupt", base.wal_corrupt);
-    let wal_truncated = one("wal-truncated", base.wal_truncated);
-    let wal_unlinked = one("wal-unlinked", base.wal_unlinked);
-    let wal_sync_failed = one("wal-sync-failed", base.wal_sync_failed);
-    let page_size_changed = one("page-size-changed", base.page_size_changed);
-    let conditional_writes_unsupported = one(
-        "conditional-writes-unsupported",
-        base.conditional_writes_unsupported,
-    );
-    let bug = one("bug", base.bug);
-    let other_writer = [
-        ("stop", OtherWriter::Stop),
-        (
-            "continue-and-interleave-histories",
-            OtherWriter::ContinueAndInterleaveHistories,
-        ),
-    ];
-    Responses {
-        credentials,
-        permission_denied,
-        clock_skew,
-        bucket_missing,
-        tls,
-        store_refused,
-        remote_corrupt,
-        remote_regressed,
-        wal_corrupt,
-        wal_truncated,
-        wal_unlinked,
-        wal_sync_failed,
-        page_size_changed,
-        database_page_mismatch: base.database_page_mismatch,
-        conditional_writes_unsupported,
-        bug,
-        other_writer: choice(Some(fields), "other-writer", &other_writer, walk)
-            .unwrap_or(base.other_writer),
-    }
 }
 
 #[cfg(test)]

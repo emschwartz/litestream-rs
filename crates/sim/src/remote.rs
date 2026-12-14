@@ -36,20 +36,21 @@
 //!   uploads to abort is gone, so the next boot has only the bucket's listing.
 
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lsr_core::conformance::block_on;
 use lsr_core::{
-    BatchKind, Clock, CreatedAt, Entropy, FakeClock, FileInfo, FileKey, Flight, Level, ListAt,
-    Listing, MemStore, ObjectStore, PageLimit, ReadLen, Reread, Rest, SeededEntropy, StoreError,
-    Upload, WriteMode, parse_file_name,
+    BatchKind, BoxFuture, Clock, CreatedAt, Entropy, FakeClock, FileInfo, FileKey, Flight, Level,
+    ListAt, Listing, MemStore, ObjectStore, PageLimit, ReadLen, Reread, Rest, SeededEntropy,
+    StoreError, Upload, WriteMode, parse_file_name,
 };
 use lsr_ltx::{Timestamp, TxidRange};
 use lsr_store_s3::{
-    BucketName, Endpoint, FakeS3, Fault, FaultTransport, HttpRequest, HttpResponse, Inline, Lanes,
-    Manual, PartSize, Prefix, S3Config, S3Credentials, S3Store, S3Upload, SecretString, Shape,
-    Transport, TransportError,
+    BucketName, Endpoint, FakeS3, Fault, FaultTransport, HttpRequest, HttpResponse, Manual,
+    PartSize, Prefix, S3Config, S3Credentials, S3Store, S3Upload, SecretString, Shape, Task,
+    Transport, TransportError, run_inline,
 };
 
 use crate::generate::{DenialCode, HttpFault, HttpShape};
@@ -69,20 +70,26 @@ pub struct WireTransport {
 }
 
 impl Transport for WireTransport {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        let answer = self.wire.send(request);
-        if matches!(answer, Err(TransportError::Timeout)) {
-            self.stall
-                .add(u64::try_from(client_timeout().as_millis()).unwrap_or(u64::MAX));
-        }
-        answer
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, TransportError>> {
+        Box::pin(async move {
+            let answer = self.wire.send(request).await;
+            if matches!(answer, Err(TransportError::Timeout)) {
+                self.stall
+                    .add(u64::try_from(client_timeout().as_millis()).unwrap_or(u64::MAX));
+            }
+            answer
+        })
     }
 
-    fn lanes(&self, _most: NonZeroUsize) -> Arc<dyn Lanes> {
+    fn spawn(&self, task: Task) {
         match &self.lanes {
-            Some(lanes) => Arc::<Manual>::clone(lanes),
-            None => Arc::new(Inline),
+            Some(lanes) => lanes.start(task),
+            None => run_inline(task),
         }
+    }
+
+    fn help(&self) -> bool {
+        self.lanes.as_ref().is_some_and(|lanes| lanes.help())
     }
 }
 
@@ -532,19 +539,17 @@ const fn head_answer(code: DenialCode) -> (u16, Option<&'static str>) {
     }
 }
 
-/// The refusal a fired fault answered with, when it was one.
+/// Whether a fired fault answered with a refusal. The simulator's own reading of AWS's codes,
+/// kept apart from the store's classifier so a misreading there is not agreed with.
 #[must_use]
-pub fn denial_of(fault: &Fault) -> Option<lsr_core::Denied> {
+pub fn refuses(fault: &Fault) -> bool {
     let Fault::Status { status, code, .. } = fault else {
-        return None;
+        return false;
     };
-    if (*status, *code) == (403, None) {
-        return Some(lsr_core::Denied::Permission);
-    }
-    ALL_DENIALS
-        .iter()
-        .find(|denial| denial_answer(**denial) == (*status, *code))
-        .map(|denial| expected_denial(*denial))
+    (*status, *code) == (403, None)
+        || ALL_DENIALS
+            .iter()
+            .any(|denial| denial_answer(*denial) == (*status, *code))
 }
 
 const ALL_DENIALS: [DenialCode; 10] = [
@@ -559,27 +564,6 @@ const ALL_DENIALS: [DenialCode; 10] = [
     DenialCode::KmsDisabled,
     DenialCode::KmsNotFound,
 ];
-
-/// What an operator must fix for each refusal, as the engine must report it: the simulator's
-/// own reading of AWS's codes, kept apart from the store's classifier so a misreading there is
-/// not agreed with. A KMS key that is disabled or gone is the bucket owner's to fix, as a
-/// policy refusal is.
-#[must_use]
-pub const fn expected_denial(code: DenialCode) -> lsr_core::Denied {
-    use lsr_core::Denied;
-    match code {
-        DenialCode::AccessDenied
-        | DenialCode::AllAccessDisabled
-        | DenialCode::KmsDisabled
-        | DenialCode::KmsNotFound => Denied::Permission,
-        DenialCode::InvalidAccessKeyId
-        | DenialCode::SignatureDoesNotMatch
-        | DenialCode::ExpiredToken
-        | DenialCode::Unauthorized => Denied::Credentials,
-        DenialCode::RequestTimeTooSkewed => Denied::ClockSkew,
-        DenialCode::NoSuchBucket => Denied::BucketMissing,
-    }
-}
 
 const fn shape(on: HttpShape) -> Shape {
     match on {
@@ -639,10 +623,10 @@ impl Stored {
     }
 
     /// [`Self::of`] from what one look at the bucket reported of the object.
-    fn of_head(head: &lsr_store_s3::ObjectHead) -> Option<Self> {
-        let key = replica_key(&head.key)?;
+    fn of_head(head: &lsr_store_s3::ObjectHead<'_>) -> Option<Self> {
+        let key = replica_key(head.key)?;
         let size = u64::try_from(head.size).ok()?;
-        Some(Self::from_parts(key, size, head.modified, &head.meta))
+        Some(Self::from_parts(key, size, head.modified, head.meta))
     }
 
     fn from_parts(key: FileKey, size: u64, modified: Timestamp, meta: &[(String, String)]) -> Self {
@@ -666,22 +650,147 @@ impl Stored {
     }
 }
 
+/// The files of a level of the bucket, and the names in it that are not replica keys, in key
+/// order, strictly after `after`. With `stop` it reads one file past that page and no more: a
+/// name past the page's last file is not the page's, so a restore that lists a level page by
+/// page reads each file once, not the whole level once a page.
+fn scan_level(
+    fake: &FakeS3,
+    level: Level,
+    after: Option<TxidRange>,
+    stop: Option<PageLimit>,
+) -> (Vec<FileInfo>, Vec<String>) {
+    let prefix = format!("{PREFIX}/{:04x}/", level.get());
+    let after_key = after.map(|range| object_key(&FileKey::new(level, range)));
+    let mut files = Vec::new();
+    let mut unrecognized = Vec::new();
+    fake.scan_under(&prefix, after_key.as_deref(), |head| {
+        if let Some(name) = head.key.strip_prefix(&prefix) {
+            match Stored::of_head(&head) {
+                Some(stored) => files.push(stored.info()),
+                None => unrecognized.push(name.to_owned()),
+            }
+        }
+        if stop.is_some_and(|page| files.len() > page.get()) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    (files, unrecognized)
+}
+
 /// A level of the bucket, as `MemStore` lists one: the replica files in it, and the names in
 /// it that are not replica keys.
 fn list_bucket(fake: &FakeS3, level: Level, after: Option<TxidRange>, limit: PageLimit) -> Listing {
-    let prefix = format!("{PREFIX}/{:04x}/", level.get());
-    let mut files = Vec::new();
-    let mut unrecognized = Vec::new();
-    for head in fake.heads_under(&prefix) {
-        let Some(name) = head.key.strip_prefix(&prefix) else {
-            continue;
+    let (files, unrecognized) = scan_level(fake, level, after, Some(limit));
+    lsr_core::build_listing(files, &unrecognized, after, limit)
+}
+
+/// What one level of the bucket held when [`Bucket::freeze`] looked.
+#[derive(Debug)]
+pub struct FrozenLevel {
+    level: Level,
+    files: Vec<FileInfo>,
+    unrecognized: Vec<String>,
+}
+
+impl Bucket {
+    /// What every level holds now, for a [`Frozen`] view of a bucket nothing writes to while
+    /// it is used (a check's restores, one after another, each of which would list the whole
+    /// replica again). `None` for a bucket whose listings are not the S3 one's.
+    #[must_use]
+    pub fn freeze(&self) -> Option<Vec<FrozenLevel>> {
+        let Self::S3(wire) = self else {
+            return None;
         };
-        match Stored::of_head(&head) {
-            Some(stored) => files.push(stored.info()),
-            None => unrecognized.push(name.to_owned()),
+        Some(
+            Level::ALL
+                .iter()
+                .map(|&level| {
+                    let (files, unrecognized) = scan_level(wire.inner(), level, None, None);
+                    FrozenLevel {
+                        level,
+                        files,
+                        unrecognized,
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
+/// A [`Bucket`] that lists from what [`Bucket::freeze`] saw, pages cut as `list_bucket` cuts
+/// them, and does everything else as the bucket does.
+#[derive(Debug)]
+pub struct Frozen<'a> {
+    bucket: &'a Bucket,
+    levels: &'a [FrozenLevel],
+}
+
+impl<'a> Frozen<'a> {
+    /// `bucket` listed as `levels` saw it.
+    #[must_use]
+    pub const fn new(bucket: &'a Bucket, levels: &'a [FrozenLevel]) -> Self {
+        Self { bucket, levels }
+    }
+}
+
+impl ObjectStore for Frozen<'_> {
+    type Upload = BucketUpload;
+
+    async fn list(
+        &self,
+        level: Level,
+        after: Option<TxidRange>,
+        limit: PageLimit,
+    ) -> Result<Listing, StoreError> {
+        match self.levels.iter().find(|held| held.level == level) {
+            Some(held) => Ok(lsr_core::build_listing(
+                held.files.clone(),
+                &held.unrecognized,
+                after,
+                limit,
+            )),
+            None => self.bucket.list(level, after, limit).await,
         }
     }
-    lsr_core::build_listing(files, &unrecognized, after, limit)
+
+    async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
+        self.bucket.read(key, offset, len).await
+    }
+
+    async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
+        self.bucket.created_at(file).await
+    }
+
+    async fn read_with_created_at(
+        &self,
+        file: &FileInfo,
+        len: ReadLen,
+    ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
+        self.bucket.read_with_created_at(file, len).await
+    }
+
+    async fn begin_sized_upload(
+        &self,
+        key: &FileKey,
+        created_at: Timestamp,
+        mode: WriteMode,
+        len: Option<u64>,
+    ) -> Result<BucketUpload, StoreError> {
+        self.bucket
+            .begin_sized_upload(key, created_at, mode, len)
+            .await
+    }
+
+    async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
+        self.bucket.delete(keys).await
+    }
+
+    async fn remove_scratch(&self) -> Result<u64, StoreError> {
+        self.bucket.remove_scratch().await
+    }
 }
 
 fn read_bucket(
@@ -804,7 +913,7 @@ impl Bucket {
         } else {
             WriteMode::Replace
         };
-        let _answer = wire.land_late(at)?;
+        let _answer = block_on(wire.land_late(at))?;
         let after = held();
         let mut changes = Vec::new();
         for object in before.keys().filter(|object| !after.contains_key(*object)) {

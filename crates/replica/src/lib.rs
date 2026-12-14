@@ -1,6 +1,6 @@
 //! Replicate a live SQLite database in the application's process, Litestream-compatible.
 //!
-//! An application builds a store (`S3Store` over ureq or reqwest, `FsStore`, or its own), wraps it once
+//! An application builds a store (`S3Store` over reqwest, `FsStore`, or its own), wraps it once
 //! in an `Arc`, and starts one [`Replicator`] per database ([`Replicator::start`]) before its connection pool
 //! opens. The replicator owns one OS thread and three SQLite connections, holds a read
 //! transaction that pins the WAL from before the application's first write, and returns a handle.
@@ -24,9 +24,6 @@
 //! - The boot is judged once it has listed the replica and decided how to start. A first
 //!   snapshot it asks for is taken after, while the application writes
 //!   (`docs/decisions/D201.md`).
-//! - A start with an empty meta directory first compares the database with the replica's newest
-//!   state, which takes as long as a restore, and holds writes through it
-//!   ([`WhyBlocked::CheckingIdentity`]).
 //! - [`Replicator::ready`] (a future that needs no runtime) and [`Replicator::wait_booted`] say
 //!   when writes go through. [`Health::writes`] and the `WritesBlocked` and `WritesAllowed`
 //!   events say whether they are held, and why.
@@ -55,8 +52,9 @@
 //! # TLS
 //!
 //! An `S3Store`'s TLS provider is the one the application installed as rustls's process default,
-//! else the one provider rustls's features enable in the application's build; `lsr-store-s3`
-//! enables none. When rustls cannot pick, building the store is `ConfigError::NoTlsProvider`.
+//! else aws-lc-rs, which `lsr-store-s3` enables and its credential sources use. An application
+//! whose build also enables rustls's ring must install one, or building the store is
+//! `ConfigError::NoTlsProvider`.
 //!
 //! # Stopping
 //!
@@ -89,8 +87,7 @@
 //!
 //! Go takes no lock, so a Go process on the same meta directory is not refused; nor is a
 //! second writer on the bucket prefix (`start` makes no store call). Either is caught when the
-//! replica shows files above everything this engine staged, which stops the replicator by
-//! default (`Responses::GO_LIKE`, `other_writer: Stop`). A restart stops again while the
+//! replica shows files above everything this engine staged, which stops the replicator. A restart stops again while the
 //! other writer's files are on the replica, since the boot refuses replica files nothing local
 //! vouches for. It replicates once an operator has done one of three things:
 //!
@@ -138,23 +135,21 @@
 //!   to four GiB in `crates/core/tests/core/mem_big.rs`). A restore into a file ([`local::FileSink`])
 //!   adds its 1 MiB run of pages (`RUN_BYTES`; `docs/decisions/D453.md`), held once, and
 //!   `consecutive_pages_are_written_in_runs` pins that a run is one write.
-//! - **Idle:** a replicator on a quiet database holds about 1 MiB of live heap (the page
-//!   checksum table and the HTTP client's idle connections: up to 16, 160 KiB of buffers each, which only a
-//!   16-wide batch leaves open).
-//! - **Snapshot:** 18 bytes a page on top of the above, 4 MiB at 1 GiB of 4 KiB pages and 74 MiB
-//!   at 16 GiB: an 8-byte slot a page in the page checksum table, which a replicator holds for
-//!   good, and about 9 bytes of the file's page index, which it holds while the snapshot is
-//!   written (`snapshot_peak_heap_is_linear_in_pages_with_a_pinned_coefficient`; issue #64 and
+//! - **Idle:** a replicator on a quiet database holds about 1 MiB of live heap (the HTTP
+//!   client's idle connections: up to 16, 160 KiB of buffers each, which only a 16-wide batch
+//!   leaves open).
+//! - **Snapshot:** 8 bytes a page on top of the above, 2 MiB at 1 GiB of 4 KiB pages and 32 MiB
+//!   at 16 GiB: the file's page index, which it holds while the snapshot is written (`snapshot_peak_heap_is_linear_in_pages_with_a_pinned_coefficient`; issue #64 and
 //!   `docs/decisions/D213.md`). A copy of the database file also holds one read-ahead buffer of at
 //!   most 256 KiB, whatever its size, kept for the source's life and served only under the read
 //!   transaction it was read in
 //!   (`crates/sqlite/tests/sqlite/read_ahead.rs`, `a_sequential_copy_is_one_read_per_run_and_the_pages_are_the_same`;
 //!   `docs/decisions/D454.md`).
 //!
-//! Not in these bounds: SQLite's own page cache, the `reqwest` transport (the gates run the `ureq` one that
-//! `S3Store::new` builds), and what the process's allocator keeps after a free: a resident
-//! size can sit well above the live heap (about three times on macOS, where freed large blocks
-//! stay mapped), which no gate here sees.
+//! Not in these bounds: SQLite's own page cache, hyper's read buffer in the `reqwest`
+//! transport (about 400 KiB a connection at most, `docs/decisions/D589.md`), and what the
+//! process's allocator keeps after a free: a resident size can sit well above the live heap
+//! (about three times on macOS, where freed large blocks stay mapped), which no gate here sees.
 
 #![forbid(unsafe_code)]
 
@@ -205,12 +200,12 @@ pub use store::{BoxFuture, DynStore, DynUpload};
 
 pub use lsr_core::{
     AppCheckpoint, AppCheckpoints, AsOfInside, CallTotals, CheckpointConfig, CheckpointMode, Clock,
-    Degraded, DegradedCause, Denied, Depth, Entropy, Event as EngineEvent, Fault, FileFault,
+    Degraded, DegradedCause, Denial, Depth, Entropy, Event as EngineEvent, Fault, FileFault,
     FileKey, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfReplicationStops,
-    InventoryError, L0Retention, Maintenance, MaxUnreplicatedAge, NoPlan, OtherWriter, PlanOutcome,
-    Report, Response, Responses, RestoreError as EngineRestoreError, RestoreOptions, RestoreTarget,
-    Restored, RootRefusal, Severity, SinkOp, SnapshotCause, SnapshotCauseKind, SnapshotCounts,
-    Stall, StopCause, StoreError, Task, Trip, Unfinished, VerifyError, WhyBlocked, WorkCounts,
+    InventoryError, L0Retention, Maintenance, NoPlan, PlanOutcome, Report,
+    RestoreError as EngineRestoreError, RestoreOptions, RestoreTarget, Restored, RootRefusal,
+    Severity, SinkOp, SnapshotCause, SnapshotCauseKind, SnapshotCounts, Stall, StopCause,
+    StoreError, Task, Trip, Unfinished, VerifyError, WhyBlocked, WorkCounts,
 };
 pub use lsr_ltx::{DbChecksum, Timestamp, Txid};
 pub use lsr_sqlite::{ConnectionSetup, Refusal, SetupError, ffi};

@@ -1,28 +1,21 @@
 //! The maintenance planner and its executor.
 //!
 //! [`due`] is a function of a listing, an instant, a schedule and a small
-//! [`MaintainState`] (backoff, distrusted outputs and the windows this engine's
+//! [`MaintainState`] (backoff and the windows this engine's
 //! own compactions closed; see `state`). A fresh state plans from the listing alone,
 //! so a restarted process reading the same listing plans the same job. It
 //! returns one job; the caller runs it, records the outcome, lists again and
 //! asks again.
 //!
-//! Created-at times are read lazily. The schedule asks for the destination level's last
-//! file only when the source has files above it, and for the newest snapshot
-//! only when one is otherwise due; retention's reads are listed in its module
-//! doc. Each ask is a [`Resolve::Need`], so a listing that carries no exact
-//! created-at times costs a request per ask and the job sequence is the one a listing that
-//! carries every created-at time gives.
+//! Ages come from the time the listing gives each file, so the schedule sends no request of
+//! its own (`docs/decisions/D605.md`).
 //!
 //! A level whose last job failed is skipped until its retry time, so one
 //! failing level never keeps the snapshot or the deletes from being planned.
 //!
 //! Order: compaction of level 1, then 2, up to the top level, then the
 //! snapshot. Lower levels first so a higher level compacts what the one below
-//! just produced. A level holding a distrusted output (one the store rejected
-//! and that could not be removed) plans that key's delete before anything else;
-//! so does the snapshot, whose rejected file would otherwise stay listed as
-//! the base of every restore between it and the next one.
+//! just produced.
 //!
 //! A level compacts when its destination's newest file was not created inside
 //! the current window (`go_truncate(now, interval)`) and this engine has not
@@ -82,11 +75,6 @@
 //! levels together. The actor checks the rule once more before a short pass's compaction is
 //! written ([`crate::BugSite::CompactionLeavesAHole`]).
 //!
-//! The first listing after a boot is read back before anything is planned
-//! from it (`audit`): the newest file of each level above 0 must verify, so
-//! an output that a crashed process published with wrong bytes is neither an
-//! input nor cover.
-//!
 //! Deletes come last: when no compaction or snapshot is ready, `retain` plans
 //! one delete job against a listing that already holds the newest coverage, or
 //! says why it refuses (`Due::Wait { held }`). With retention switched off
@@ -99,8 +87,8 @@
 //! there and the output is either visible or absent. Deletion is a separate
 //! [`DeleteJob`], built by retention.
 
-mod audit;
-pub(crate) use audit::sound_ends;
+mod ends;
+pub(crate) use ends::sound_ends;
 mod config;
 mod retain;
 mod short;
@@ -112,7 +100,6 @@ use lsr_ltx::{TRAILER_LEN, Timestamp, Txid, TxidRange};
 use thiserror::Error;
 
 use crate::compact::{CompactError, Compacted, Compacting, CompactionInputs, MAX_INPUTS};
-use crate::created_at::{Need, Resolve, ResolvedCreatedAt};
 use crate::fault::role::Role;
 use crate::inventory::{Inventory, is_snapshot_start};
 use crate::layout::{FileInfo, FileKey, Level};
@@ -129,10 +116,6 @@ pub use config::{
 pub(crate) use short::FULL_LISTING_INTERVAL;
 pub(crate) use short::{Gate, Remembered, ShortDecided, Tail, due_short};
 pub use state::MaintainState;
-
-#[cfg(test)]
-pub(crate) use audit::restores_without;
-pub(crate) use audit::{ReadBack, read_back};
 
 #[cfg(test)]
 #[expect(
@@ -167,18 +150,16 @@ pub(crate) fn once_retention(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Resolve<Option<OnceRetention>> {
+) -> Option<OnceRetention> {
     match config.retention() {
-        RetentionMode::Off => Resolve::Done(None),
+        RetentionMode::Off => None,
         RetentionMode::Enforce => {
             let config = config.without_level_zero();
-            match retention(inventory, now, &config, published, state, resolved) {
-                Ok(Retention::Delete(job)) => Resolve::Done(Some(OnceRetention::Delete(job))),
-                Ok(Retention::Wait { .. }) => Resolve::Done(Some(OnceRetention::Done)),
-                Ok(Retention::Held(hold)) => Resolve::Done(Some(OnceRetention::Held(hold))),
-                Err(file) => Resolve::Need(file),
-            }
+            Some(match retention(inventory, now, &config, published, state) {
+                Retention::Delete(job) => OnceRetention::Delete(job),
+                Retention::Wait { .. } => OnceRetention::Done,
+                Retention::Held(hold) => OnceRetention::Held(hold),
+            })
         }
     }
 }
@@ -395,13 +376,6 @@ pub enum RetentionHold {
         /// Why; never a plan.
         outcome: PlanOutcome,
     },
-    /// A compaction output the store rejected and that could not be deleted:
-    /// until it is gone the listing holds a file that may not decode.
-    #[error("{key} was rejected by the store and is still listed")]
-    OutputDistrusted {
-        /// The output.
-        key: FileKey,
-    },
     /// A snapshot or level-0 file with no usable created-at time.
     #[error("{key} has no creation time")]
     NoCreatedAt {
@@ -549,26 +523,16 @@ pub(crate) enum View {
     Tail,
 }
 
-/// The next job, or when to ask again, or the one created-at time needed first. See the
-/// module docs for the rules.
-///
-/// A created-at time the listing does not carry is asked for through [`Resolve::Need`];
-/// the caller resolves it and calls again from the start, so everything here is
-/// restartable. Writes to the state only to forget distrusted keys the listing
-/// no longer holds, which is idempotent.
+/// The next job, or when to ask again. See the module docs for the rules.
 #[must_use]
 pub fn due(
     inventory: &Inventory,
     now: Timestamp,
     config: &Maintenance,
     published: Option<Txid>,
-    state: &mut MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Resolve<Due> {
-    match due_full(inventory, now, config, published, state, resolved) {
-        Resolve::Done(decided) => Resolve::Done(decided.due),
-        Resolve::Need(file) => Resolve::Need(file),
-    }
+    state: &MaintainState,
+) -> Due {
+    due_full(inventory, now, config, published, state).due
 }
 
 /// [`due`] with what a whole listing also shows: whether the retention gate was clear and when
@@ -579,10 +543,9 @@ pub(crate) fn due_full(
     now: Timestamp,
     config: &Maintenance,
     published: Option<Txid>,
-    state: &mut MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Resolve<Decided> {
-    decide(inventory, now, config, published, state, resolved).into()
+    state: &MaintainState,
+) -> Decided {
+    decide(inventory, now, config, published, state)
 }
 
 /// A decision on a whole listing, with what the short listings that follow it rely on.
@@ -612,14 +575,12 @@ fn decide(
     now: Timestamp,
     config: &Maintenance,
     published: Option<Txid>,
-    state: &mut MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Result<Decided, Need> {
-    state.forget_unlisted(|key| inventory.level(key.level()).iter().any(|f| f.key == *key));
+    state: &MaintainState,
+) -> Decided {
     // What the short listings that follow rely on: asked of every whole listing, so a job
     // that comes before retention does not leave it unknown.
     let gate = if config.retention() == RetentionMode::Off
-        || retain::gate_is_clear(inventory, published, state)
+        || retain::gate_is_clear(inventory, published)
     {
         Gate::Clear
     } else {
@@ -629,11 +590,10 @@ fn decide(
     // With no snapshot and no level 1 file yet, the first snapshot goes before any level, so
     // the levels start above it (D224) and the database is not carried through levels 1 to 3.
     let first = (snapshot_end(inventory).is_none() && inventory.level(Level::ONE).is_empty())
-        .then(|| snapshot_step(inventory, now, config, published, state, resolved))
-        .transpose()?;
+        .then(|| snapshot_step(inventory, now, config, published, state));
     let first_planned = first.is_some();
     if let Some(job) = first.and_then(|step| absorb(step, &mut until)) {
-        return Ok(Decided::job(job, gate));
+        return Decided::job(job, gate);
     }
     let levels = Level::COMPACTION
         .iter()
@@ -643,32 +603,32 @@ fn decide(
     for level in levels.clone() {
         let fill = plan_fill(inventory, now, *level, state);
         if let Some(job) = fill.and_then(|step| absorb(step, &mut until)) {
-            return Ok(Decided::job(job, gate));
+            return Decided::job(job, gate);
         }
     }
     for level in levels {
-        let step = plan_level(inventory, now, config, *level, state, resolved, View::Whole)?;
+        let step = plan_level(inventory, now, config, *level, state, View::Whole);
         if let Some(job) = absorb(step, &mut until) {
-            return Ok(Decided::job(job, gate));
+            return Decided::job(job, gate);
         }
     }
     if !first_planned {
-        let step = snapshot_step(inventory, now, config, published, state, resolved)?;
+        let step = snapshot_step(inventory, now, config, published, state);
         if let Some(job) = absorb(step, &mut until) {
-            return Ok(Decided::job(job, gate));
+            return Decided::job(job, gate);
         }
     }
     let retained = match config.retention() {
         RetentionMode::Off => {
-            return Ok(Decided {
+            return Decided {
                 due: Due::Wait { until, held: None },
                 gate: Gate::Clear,
                 retention_wake: None,
-            });
+            };
         }
-        RetentionMode::Enforce => retention(inventory, now, config, published, state, resolved)?,
+        RetentionMode::Enforce => retention(inventory, now, config, published, state),
     };
-    Ok(match retained {
+    match retained {
         Retention::Delete(job) => Decided {
             due: Due::Run(Job::Delete(job)),
             gate: Gate::Clear,
@@ -690,7 +650,7 @@ fn decide(
             gate: Gate::Held,
             retention_wake: None,
         },
-    })
+    }
 }
 
 /// The last transaction of the newest snapshot a restore can start from.
@@ -709,16 +669,10 @@ fn snapshot_step(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Result<Step, Need> {
-    match (
-        state.backing_off_until(Level::SNAPSHOT, now),
-        state.distrusted_at(Level::SNAPSHOT),
-    ) {
-        (Some(retry), _) => Ok(Step::Wait(retry)),
-        // A rejected snapshot goes before the next one is written.
-        (None, Some(bad)) => Ok(delete_first(bad)),
-        (None, None) => plan_snapshot(inventory, now, config, published, state, resolved),
+) -> Step {
+    match state.backing_off_until(Level::SNAPSHOT, now) {
+        Some(retry) => Step::Wait(retry),
+        None => plan_snapshot(inventory, now, config, published, state),
     }
 }
 
@@ -748,24 +702,16 @@ fn plan_level(
     config: &Maintenance,
     dst: Level,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
     view: View,
-) -> Result<Step, Need> {
+) -> Step {
     let (Some(src_level), Some(interval)) = (
         Level::new(dst.get().saturating_sub(1)),
         config.interval(dst),
     ) else {
-        return Ok(Step::Idle);
+        return Step::Idle;
     };
     if let Some(retry) = state.backing_off_until(dst, now) {
-        return Ok(Step::Wait(retry));
-    }
-    // A rejected output is never an input: its own level deletes it first.
-    if state.distrusted_at(src_level).is_some() {
-        return Ok(Step::Idle);
-    }
-    if let Some(bad) = state.distrusted_at(dst) {
-        return Ok(delete_first(bad));
+        return Step::Wait(retry);
     }
     let dst_files = inventory.level(dst);
     let dst_last = dst_files.last();
@@ -780,23 +726,23 @@ fn plan_level(
         .filter(|info| dst_max.is_none_or(|max| info.key.range().min() > max))
         .peekable();
     let Some(first) = above.peek().copied() else {
-        return Ok(Step::Idle);
+        return Step::Idle;
     };
     // A hole a fill can close is never planned past: the fill, or the wait for its level.
     if view == View::Whole
         && let Some(step) = plan_fill(inventory, now, dst, state)
     {
-        return Ok(step);
+        return step;
     }
     let (start, next) = next_window(now, interval);
     // This engine's own compaction closed the window, whatever time its output carries.
     if state.drained_since(dst, start) {
-        return Ok(Step::Wait(next));
+        return Step::Wait(next);
     }
     if let Some(info) = dst_last
-        && created_after(resolved, info, start)?
+        && created_after(info, start)
     {
-        return Ok(Step::Wait(next));
+        return Step::Wait(next);
     }
     // The rule in "Holes": a tail that shows otherwise is not planned from.
     // An empty level may start anywhere, so the snapshot's end is not its newest file.
@@ -810,19 +756,17 @@ fn plan_level(
             .filter(|level| **level <= src_level)
             .filter_map(|level| state.backing_off_until(*level, now))
             .min();
-        return Ok(retry.map_or(Step::Whole, Step::Wait));
+        return retry.map_or(Step::Whole, Step::Wait);
     }
     let run = contiguous_run(above);
-    Ok(
-        match CompactionInputs::new(run)
-            .ok()
-            .and_then(|inputs| CompactJob::new(inputs, dst).ok())
-        {
-            Some(job) => Step::Run(Job::Compact(job)),
-            // Unreachable for a run built above; a property test pins it.
-            None => Step::Idle,
-        },
-    )
+    match CompactionInputs::new(run)
+        .ok()
+        .and_then(|inputs| CompactJob::new(inputs, dst).ok())
+    {
+        Some(job) => Step::Run(Job::Compact(job)),
+        // Unreachable for a run built above; a property test pins it.
+        None => Step::Idle,
+    }
 }
 
 /// The step that closes the first hole in `dst`'s sources above its newest file, whatever
@@ -843,12 +787,6 @@ fn plan_fill(
     // starts at or below it and ends above holds the transactions between, and a fill would
     // be written under it.
     let hole = first_hole(dst_max, inventory.level(src_level).iter())?;
-    // A rejected output is never an input, and its level gains nothing before its delete.
-    // A fill may read or write any level up to the hole's, so the hole waits for the delete.
-    let rejected = |level: &Level| *level <= src_level && state.distrusted_at(*level).is_some();
-    if Level::ALL.iter().any(rejected) {
-        return Some(Step::Idle);
-    }
     let job = fill(inventory, src_level, hole)?;
     // The fill may start at a lower level than the hole's: it waits out the level it writes.
     Some(match state.backing_off_until(job.level(), now) {
@@ -913,10 +851,6 @@ fn fill(inventory: &Inventory, level: Level, hole: TxidRange) -> Option<CompactJ
     }
 }
 
-fn delete_first(bad: FileKey) -> Step {
-    DeleteJob::new(vec![bad]).map_or(Step::Idle, |job| Step::Run(Job::Delete(job)))
-}
-
 fn contiguous_run<'a>(files: impl Iterator<Item = &'a FileInfo>) -> Vec<FileInfo> {
     let mut run: Vec<FileInfo> = Vec::new();
     for info in files {
@@ -950,10 +884,9 @@ fn plan_snapshot(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Result<Step, Need> {
+) -> Step {
     let Some(pos) = inventory.newest().max(published) else {
-        return Ok(Step::Idle);
+        return Step::Idle;
     };
     let Some(snap) = inventory
         .level(Level::SNAPSHOT)
@@ -965,25 +898,25 @@ fn plan_snapshot(
             .then(|| level_zero_from_one(inventory))
             .flatten();
         let through = from.as_ref().map_or(pos, |inputs| inputs.range().max());
-        return Ok(Step::Run(Job::Snapshot(SnapshotJob {
+        return Step::Run(Job::Snapshot(SnapshotJob {
             after: None,
             through,
             from,
-        })));
+        }));
     };
     let after = snap.key.range().max();
     if pos <= after {
-        return Ok(Step::Idle);
+        return Step::Idle;
     }
     let (start, next) = next_window(now, config.snapshot_interval());
-    if created_after(resolved, snap, start)? {
-        return Ok(Step::Wait(next));
+    if created_after(snap, start) {
+        return Step::Wait(next);
     }
-    Ok(Step::Run(Job::Snapshot(SnapshotJob {
+    Step::Run(Job::Snapshot(SnapshotJob {
         after: Some(after),
         through: pos,
         from: None,
-    })))
+    }))
 }
 
 /// The level-0 files from transaction 1 to the replica's newest transaction, as one
@@ -998,16 +931,9 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
     (Some(inputs.range().max()) >= inventory.newest()).then_some(inputs)
 }
 
-/// Whether the file was recorded as created after `start`, or the request for its created-at time.
-fn created_after(
-    resolved: &ResolvedCreatedAt,
-    info: &FileInfo,
-    start: Timestamp,
-) -> Result<bool, Need> {
-    resolved
-        .exact(info)
-        .map(|created_at| created_at.at() > start)
-        .ok_or_else(|| Need::one(*info))
+/// Whether the listing dates the file after `start`.
+fn created_after(info: &FileInfo, start: Timestamp) -> bool {
+    info.listed_at().at() > start
 }
 
 /// Why a job did not finish.
@@ -1017,17 +943,6 @@ pub enum MaintainError {
     /// visible; the next [`due`] on a fresh listing settles it.
     #[error("compaction: {0}")]
     Compact(#[source] CompactError),
-    /// The store rejected the output (size or checksum mismatch) and deleting
-    /// it failed too: it may be listed and undecodable. [`MaintainState`]
-    /// remembers the key.
-    #[error("compaction output {key} is corrupt and could not be removed: {source}")]
-    OutputDistrusted {
-        /// The output key.
-        key: FileKey,
-        /// The commit error.
-        #[source]
-        source: CompactError,
-    },
     /// The delete call failed.
     #[error("delete: {0}")]
     Delete(#[source] StoreError),
@@ -1069,7 +984,7 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
     sent: &Sent,
     mode: WriteMode,
 ) -> Outcome {
-    let mut merging = match Merging::begin(inputs, level, (local, replica), sent, mode).await {
+    let mut merging = match Merging::begin(inputs, level, (local, replica), sent).await {
         Ok(merging) => merging,
         Err(outcome) => return outcome,
     };
@@ -1136,7 +1051,6 @@ impl Merging {
         level: Level,
         (local, replica): (&L, &R),
         sent: &Sent,
-        mode: WriteMode,
     ) -> Result<Self, Outcome> {
         let output = FileKey::new(level, inputs.range());
         let zero = inputs
@@ -1150,7 +1064,7 @@ impl Merging {
                 Ok(staged) => staged,
                 Err(err) => return Err(judge(Err(err), output, replica).await),
             };
-        match open(staged, inputs, level, (local, replica), mode).await {
+        match open(staged, inputs, level, (local, replica)).await {
             Ok((job, staged)) => Ok(Self {
                 job,
                 checked: if zero { checked } else { 0 },
@@ -1166,7 +1080,7 @@ impl Merging {
     /// inputs that turn out missing or unreadable start it again from the replica's copies, from
     /// its first page. An output not begun yet is written under `mode`, the engine's guard
     /// now: a store can say it cannot make create-only writes after the merge was planned
-    /// ([`Compacting::unbegun_writes_as`]).
+    /// ([`Compacting::slice`]).
     ///
     /// # Errors
     /// How the merge ended.
@@ -1178,7 +1092,7 @@ impl Merging {
         mode: WriteMode,
     ) -> Result<Self, Outcome> {
         let output = FileKey::new(self.level, self.inputs.range());
-        self.job.unbegun_writes_as(mode);
+        self.job.handoff.begin_slice();
         if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
             // The store said it cannot make create-only writes after this output began as one,
             // so it would refuse the output once every byte of it was sent. Once its parts are
@@ -1199,17 +1113,13 @@ impl Merging {
                     return Err(judge(Err(err), output, replica).await);
                 }
                 Ok(Parts::Settled) => {
-                    let reopened = open(
-                        self.staged,
-                        &self.inputs,
-                        self.level,
-                        (local, replica),
-                        mode,
-                    );
+                    let reopened = open(self.staged, &self.inputs, self.level, (local, replica));
                     let refused = match reopened.await {
                         Ok((job, staged)) => {
                             self.staged = staged;
-                            std::mem::replace(&mut self.job, job)
+                            let refused = std::mem::replace(&mut self.job, job);
+                            self.job.handoff.work();
+                            refused
                         }
                         Err(err) => {
                             self.job.abort().await;
@@ -1222,9 +1132,11 @@ impl Merging {
         }
         let budget = budget.saturating_sub(std::mem::take(&mut self.checked));
         let sliced = if self.staged {
-            self.job.slice(local, replica, budget, patient).await
+            self.job.slice(local, replica, budget, patient, mode).await
         } else {
-            self.job.slice(replica, replica, budget, patient).await
+            self.job
+                .slice(replica, replica, budget, patient, mode)
+                .await
         };
         let ended = match sliced {
             Ok(None) => return Ok(self),
@@ -1237,7 +1149,7 @@ impl Merging {
                         CompactError::InputVanished { .. } | CompactError::Input { .. }
                     );
                 if again {
-                    let reopened = open(false, &self.inputs, self.level, (local, replica), mode);
+                    let reopened = open(false, &self.inputs, self.level, (local, replica));
                     match reopened.await {
                         Ok((job, staged)) => {
                             return Ok(Self {
@@ -1280,17 +1192,16 @@ async fn open<L: Role, R: Role>(
     inputs: &CompactionInputs,
     level: Level,
     (local, replica): (&L, &R),
-    mode: WriteMode,
 ) -> Result<(Compacting, bool), CompactError> {
     if staged {
         // The source is staging here, so a failed read is staging's error
         // (`CompactError::Local`), by its role.
-        match Compacting::begin(local, inputs, level, mode).await {
+        match Compacting::begin(local, inputs, level).await {
             Err(CompactError::InputVanished { .. } | CompactError::Input { .. }) => {}
             begun => return begun.map(|job| (job, true)),
         }
     }
-    let begun = Compacting::begin(replica, inputs, level, mode).await;
+    let begun = Compacting::begin(replica, inputs, level).await;
     begun.map(|job| (job, false))
 }
 
@@ -1436,14 +1347,12 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
     }
 }
 
+/// One delete of the rejected output, whose answer changes nothing: the job failed either way and
+/// is planned again, and a delete that fails leaves the key for the retry to write over
+/// (`docs/decisions/D612.md`).
 async fn remove_rejected<R: ObjectStore>(replica: &R, key: FileKey, err: StoreError) -> Outcome {
-    match crate::publish::remove_one(replica, key, crate::publish::Why::RejectedOutput).await {
-        Ok(()) => Outcome::Failed(MaintainError::Compact(CompactError::Dest(err))),
-        Err(_unremoved) => Outcome::Failed(MaintainError::OutputDistrusted {
-            key,
-            source: CompactError::Dest(err),
-        }),
-    }
+    drop(crate::publish::remove_one(replica, key, crate::publish::Why::RejectedOutput).await);
+    Outcome::Failed(MaintainError::Compact(CompactError::Dest(err)))
 }
 
 /// Runs one delete call. A key already gone is not an error.

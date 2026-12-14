@@ -21,8 +21,7 @@
 //!
 //! [`Remembered::short_ok`] is false, and the pass lists everything and decides with [`super::due`]
 //! at boot and after any fault (the actor calls `forget`), after a refused or
-//! listed upload, a step back of the clock, a compaction that found an input gone, a level whose sources no longer follow its newest file or a compaction that closed such a hole (see "Holes" in [`super`]), while a restore point is pinned, a rejected output is distrusted or the boot
-//! read-back is owed, after a retention delete or a snapshot, when the last whole listing did not
+//! listed upload, a step back of the clock, a compaction that found an input gone, a level whose sources no longer follow its newest file or a compaction that closed such a hole (see "Holes" in [`super`]), while a restore point is pinned, after a retention delete or a snapshot, when the last whole listing did not
 //! pass the retention gate ([`Gate::Held`]), when snapshot retention next has
 //! something to delete ([`Remembered::retention_wake`]), and at the latest [`FULL_LISTING_INTERVAL`]
 //! after the last whole listing. On a first start (the boot listed an empty replica) the whole
@@ -38,7 +37,6 @@
 //! | Level-0 retention | level 0 whole, level 1 to 8 files after the cursor | [`super::retain::short_level_zero`]: Go's check (levels 1 and 0, no snapshot read) plus a cover: a level-0 file goes only when level 1 to 8 files listed in this pass cover it whole, and ages against an anchor that reads the newest known file of every level 1 to 8 (a remembered one for its age only, never as a cover). The whole listing keeps the floor and the snapshots (`docs/decisions/D254.md`). |
 //! | Snapshot retention (rule 1) | whole listing only | It deletes by age against every snapshot and the floor moves by it. |
 //! | Level 1 to 8 prefix deletes (rule 2) | whole listing only | They are decided against the floor and the whole level. |
-//! | Delete of a rejected output, read-back repair | whole listing only | They are decided against what the whole level holds. |
 //!
 //! The level-0 rule skips the whole gate's walk of history (no hole after the newest snapshot,
 //! the newest state plans) and the self-check, which need every file. It runs only while the
@@ -85,7 +83,6 @@ use super::{
     Decided, DeleteJob, Due, Job, MaintainState, Maintenance, RetentionMode, Step, View, absorb,
     plan_level, snapshot_step, soonest, window_closed_by,
 };
-use crate::created_at::{Need, Resolve, ResolvedCreatedAt};
 use crate::inventory::{Inventory, InventoryError};
 use crate::layout::{FileInfo, Level, cmp_range};
 use crate::store::{ListAt, ObjectStore};
@@ -847,9 +844,8 @@ pub(crate) fn due_short(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Resolve<ShortDecided> {
-    decide(tail, now, config, published, state, resolved).into()
+) -> ShortDecided {
+    decide(tail, now, config, published, state)
 }
 
 fn decide(
@@ -858,46 +854,37 @@ fn decide(
     config: &Maintenance,
     published: Option<Txid>,
     state: &MaintainState,
-    resolved: &ResolvedCreatedAt,
-) -> Result<ShortDecided, Need> {
+) -> ShortDecided {
     let mut quiet = Vec::new();
     let mut snapshot_quiet = None;
     let run = |job, quiet| ShortDecided::new(Due::Run(job), None, quiet, None);
     let mut until: Option<Timestamp> = None;
     for level in compaction_levels(config).filter(|level| tail.plan.active.contains(level)) {
-        let step = plan_level(
-            &tail.planning,
-            now,
-            config,
-            level,
-            state,
-            resolved,
-            View::Tail,
-        )?;
+        let step = plan_level(&tail.planning, now, config, level, state, View::Tail);
         match step {
             Step::Wait(at) => quiet.push((level, at)),
             Step::Whole => {
                 let mut decided = ShortDecided::wait(Some(now), quiet, None);
                 decided.whole = true;
-                return Ok(decided);
+                return decided;
             }
             Step::Run(_) | Step::Idle => {}
         }
         if let Some(job) = absorb(step, &mut until) {
-            return Ok(run(job, quiet));
+            return run(job, quiet);
         }
     }
     if tail.plan.snapshot {
-        let step = snapshot_step(&tail.planning, now, config, published, state, resolved)?;
+        let step = snapshot_step(&tail.planning, now, config, published, state);
         if let Step::Wait(at) = step {
             snapshot_quiet = Some(at);
         }
         if let Some(job) = absorb(step, &mut until) {
-            return Ok(run(job, quiet));
+            return run(job, quiet);
         }
     }
     if config.retention() == RetentionMode::Off || !tail.plan.retention {
-        return Ok(ShortDecided::wait(until, quiet, snapshot_quiet));
+        return ShortDecided::wait(until, quiet, snapshot_quiet);
     }
     let zero = short_level_zero(
         &tail.listed,
@@ -906,8 +893,7 @@ fn decide(
         config,
         published,
         state,
-        resolved,
-    )?;
+    );
     let settled_min = zero.settled_min;
     let until = soonest(until, zero.wake);
     let mut decided = match DeleteJob::new(zero.keys) {
@@ -917,5 +903,5 @@ fn decide(
     decided.settled_min = settled_min;
     decided.retention_decided = true;
     decided.retention_settled = zero.settled;
-    Ok(decided)
+    decided
 }

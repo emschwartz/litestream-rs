@@ -1,8 +1,9 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2685,7 +2685,6 @@ impl Actor {
-                 return self.ran_maintained(event, created_at_read, now);
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index a21d42d11..143416bb3 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -441,7 +441,6 @@ impl Actor {
+                 return self.ran_maintained(event, now);
              }
              Ok((files, _)) => {
 -                self.engine.maintain.snapshot_retry = Some(job.clone());

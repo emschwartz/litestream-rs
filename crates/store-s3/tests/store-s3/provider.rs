@@ -29,17 +29,17 @@ use std::sync::{Barrier, Mutex};
 use lsr_core::conformance::block_on;
 use lsr_core::needs::real_bucket;
 use lsr_core::{
-    Class, Clock, Denied, FileKey, Level, ObjectStore, PageLimit, ReadLen, StoreError, StoreOp,
-    Upload, WriteMode, classify as class_of,
+    Class, Clock, FileKey, Level, ObjectStore, PageLimit, ReadLen, StoreError, StoreOp, Upload,
+    WriteMode, classify as class_of,
 };
 use lsr_ltx::{Timestamp, Txid, TxidRange};
 use lsr_store_s3::{
     BucketName, Endpoint, HttpRequest, Precondition, Prefix, Region, RequestBuilder, S3Config,
-    S3Credentials, S3Store, SecretString, Transport, UploadId, UreqTransport, abort_upload,
-    classify, error_in_ok_body, open_uploads,
+    S3Credentials, S3Store, SecretString, Transport, UploadId, abort_upload, classify,
+    error_in_ok_body, open_uploads,
 };
 
-use crate::real::{Counting, Raw, RealHarness, Server, WallClock};
+use crate::real::{Counting, OnRuntime, Raw, RealHarness, Server, WallClock};
 
 /// The run's bucket, from the variables `scripts/provider.sh` exports.
 pub fn server() -> Server {
@@ -623,10 +623,10 @@ fn listing_order_of_names_that_extend_one_another_is_recorded() {
 // Check 6: error classification for the faults that can be produced for real.
 
 /// A store over the run's bucket with other credentials or another bucket.
-fn store_with(h: &RealHarness, access: &str, secret: &str, bucket: &str) -> S3Store<UreqTransport> {
+fn store_with(h: &RealHarness, access: &str, secret: &str, bucket: &str) -> S3Store<OnRuntime> {
     let config = other_config(h, bucket);
     let credentials = S3Credentials::new(access.to_owned(), SecretString::new(secret.to_owned()));
-    let transport = UreqTransport::new(config.deadline()).expect("a TLS provider");
+    let transport = OnRuntime::new(config.deadline());
     S3Store::with_transport(config, credentials, transport, WallClock).unwrap()
 }
 
@@ -643,9 +643,8 @@ fn other_config(h: &RealHarness, bucket: &str) -> S3Config {
 fn get_as(h: &RealHarness, what: &str, access: &str, secret: &str, bucket: &str) {
     let config = other_config(h, bucket);
     let credentials = S3Credentials::new(access.to_owned(), SecretString::new(secret.to_owned()));
-    let answer = UreqTransport::new(config.deadline())
-        .expect("a TLS provider")
-        .send(
+    let answer = block_on(
+        OnRuntime::new(config.deadline()).send(
             RequestBuilder::new(&config, &credentials)
                 .unwrap()
                 .get_range(
@@ -655,21 +654,22 @@ fn get_as(h: &RealHarness, what: &str, access: &str, secret: &str, bucket: &str)
                     ReadLen::new(16).unwrap(),
                 )
                 .unwrap(),
-        )
-        .unwrap();
+        ),
+    )
+    .unwrap();
     obs_response(h, what, &answer);
 }
 
 /// What a read and a list of the store answer, as errors.
-fn read_and_list_errors(store: &S3Store<UreqTransport>, key: &FileKey) -> (StoreError, StoreError) {
+fn read_and_list_errors(store: &S3Store<OnRuntime>, key: &FileKey) -> (StoreError, StoreError) {
     let read = block_on(store.read(key, 0, ReadLen::new(16).unwrap())).unwrap_err();
     let list = block_on(store.list(Level::ZERO, None, PageLimit::ONE)).unwrap_err();
     eprintln!("OBS classified: read {read:?}, list {list:?}");
     (read, list)
 }
 
-fn denied(why: Denied) -> impl Fn(&StoreError) -> bool {
-    move |err| matches!(err, StoreError::Denied { why: got, .. } if *got == why)
+fn denied() -> impl Fn(&StoreError) -> bool {
+    |err| matches!(err, StoreError::Denied { .. })
 }
 
 #[test]
@@ -690,8 +690,8 @@ fn a_wrong_secret_key_is_denied_as_credentials() {
         &h.server.bucket,
     );
     let (read, list) = read_and_list_errors(&store, &h.key(0, 1, 1));
-    assert!(denied(Denied::Credentials)(&read), "{read:?}");
-    assert!(denied(Denied::Credentials)(&list), "{list:?}");
+    assert!(denied()(&read), "{read:?}");
+    assert!(denied()(&list), "{list:?}");
 }
 
 #[test]
@@ -713,8 +713,8 @@ fn an_unknown_access_key_id_is_denied_as_credentials() {
     );
     let store = store_with(&h, &unknown, secret, &h.server.bucket);
     let (read, list) = read_and_list_errors(&store, &h.key(0, 1, 1));
-    assert!(denied(Denied::Credentials)(&read), "{read:?}");
-    assert!(denied(Denied::Credentials)(&list), "{list:?}");
+    assert!(denied()(&read), "{read:?}");
+    assert!(denied()(&list), "{list:?}");
 }
 
 #[test]
@@ -738,22 +738,22 @@ fn a_missing_bucket_is_denied_as_bucket_missing() {
         h.server.access.clone(),
         SecretString::new(h.server.secret.clone()),
     );
-    let head = UreqTransport::new(config.deadline())
-        .expect("a TLS provider")
-        .send(
+    let head = block_on(
+        OnRuntime::new(config.deadline()).send(
             RequestBuilder::new(&config, &credentials)
                 .unwrap()
                 .head(WallClock.now(), &h.key(0, 1, 1))
                 .unwrap(),
-        )
-        .unwrap();
+        ),
+    )
+    .unwrap();
     eprintln!(
         "OBS HEAD of a key in a missing bucket: status {} read as {:?}",
         head.status(),
         classify(StoreOp::Read, Some(&h.key(0, 1, 1)), None, &head)
     );
-    assert!(denied(Denied::BucketMissing)(&read), "{read:?}");
-    assert!(denied(Denied::BucketMissing)(&list), "{list:?}");
+    assert!(denied()(&read), "{read:?}");
+    assert!(denied()(&list), "{list:?}");
 }
 
 #[test]
@@ -799,7 +799,7 @@ fn a_signature_made_an_hour_ago_or_an_hour_ahead_is_denied_and_never_retried() {
     for signed_at in [now.saturating_sub(3_600_000), now.saturating_add(3_600_000)] {
         let err = read_signed_at(&h, signed_at);
         eprintln!("OBS classified: {err:?}");
-        assert!(denied(Denied::ClockSkew)(&err), "{err:?}");
+        assert!(denied()(&err), "{err:?}");
         assert_eq!(class_of(&err), Class::Permanent);
     }
 }
@@ -820,7 +820,7 @@ fn a_wrong_signature_is_denied_as_credentials_and_a_malformed_one_is_never_retri
         classify(StoreOp::Read, Some(&key), None, &response).unwrap_err()
     };
     let wrong = read(&"0".repeat(64));
-    assert!(denied(Denied::Credentials)(&wrong), "{wrong:?}");
+    assert!(denied()(&wrong), "{wrong:?}");
     let malformed = read("not-a-signature");
     eprintln!("OBS classified: malformed signature {malformed:?}");
     assert_eq!(class_of(&malformed), Class::Permanent, "{malformed:?}");
@@ -838,10 +838,11 @@ fn abandoned_multipart_uploads_are_listed_by_prefix_and_swept_by_the_next_boot()
         open_with_one_part(&h, &k1, b"two"),
         open_with_one_part(&h, &k2, b"three"),
     ];
-    let transport = UreqTransport::new(h.config.deadline()).expect("a TLS provider");
+    let transport = OnRuntime::new(h.config.deadline());
     let prefix = format!("{}/", h.prefix.as_str());
-    let listed =
-        |h: &RealHarness| open_uploads(&transport, &h.builder(), &WallClock, &prefix).unwrap();
+    let listed = |h: &RealHarness| {
+        block_on(open_uploads(&transport, &h.builder(), &WallClock, &prefix)).unwrap()
+    };
     let open = listed(&h);
     eprintln!(
         "OBS abandoned: {} open uploads listed under the prefix",
@@ -859,7 +860,7 @@ fn abandoned_multipart_uploads_are_listed_by_prefix_and_swept_by_the_next_boot()
     );
     // One is aborted by hand, as an operator would; the next process's boot sweeps the rest.
     let first = open.first().unwrap();
-    abort_upload(&transport, &h.builder(), &WallClock, first).unwrap();
+    block_on(abort_upload(&transport, &h.builder(), &WallClock, first)).unwrap();
     assert_eq!(listed(&h).len(), abandoned.len().saturating_sub(1));
     let next = h.next_process();
     assert_eq!(block_on(next.remove_scratch()), Ok(2));

@@ -10,7 +10,6 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::conformance::block_on;
-use crate::created_at::{Resolve, ResolvedCreatedAt};
 use crate::fault::Fault;
 use crate::fault::role::{Replica, Staging};
 use crate::layout::{CreatedAt, ListedTime};
@@ -83,7 +82,7 @@ pub(super) fn due(
     )
 }
 
-/// `super::due` on a listing that carries every created-at time, so nothing is asked.
+/// `super::due` on a listing.
 pub(super) fn due_state(
     inventory: &Inventory,
     now: Timestamp,
@@ -91,17 +90,7 @@ pub(super) fn due_state(
     published: Option<Txid>,
     state: &mut MaintainState,
 ) -> Due {
-    match super::due(
-        inventory,
-        now,
-        config,
-        published,
-        state,
-        &ResolvedCreatedAt::default(),
-    ) {
-        Resolve::Done(due) => due,
-        Resolve::Need(file) => panic!("a stored listing asked for a created-at time: {file:?}"),
-    }
+    super::due(inventory, now, config, published, state)
 }
 
 /// `run_compaction` for a compaction job.
@@ -1045,18 +1034,7 @@ proptest! {
 // Holes: a level never gains a file that leaves a hole a lower level could have closed.
 
 fn level_step(inventory: &Inventory, now: i64, dst: u8, state: &MaintainState, view: View) -> Step {
-    match plan_level(
-        inventory,
-        at(now),
-        &defaults(),
-        level(dst),
-        state,
-        &ResolvedCreatedAt::default(),
-        view,
-    ) {
-        Ok(step) => step,
-        Err(_) => panic!("a stored listing asked for a created-at time"),
-    }
+    plan_level(inventory, at(now), &defaults(), level(dst), state, view)
 }
 
 fn compaction(step: Step) -> CompactJob {
@@ -1262,40 +1240,6 @@ fn a_fill_that_waits_leaves_the_other_levels_to_compact() {
     state.record(at(T0), &Job::Compact(fill), &failed);
     let job = run_job(due_state(&files, at(T0 + 2), &defaults(), None, &mut state));
     assert_eq!(compact_job(&job).output_key(), key(1, 31, 33));
-}
-
-/// A rejected output is never an input, of a fill as of any compaction, and a level that holds
-/// one gains nothing before its delete: while the fill's level or one below holds one, the
-/// hole is neither closed nor planned past.
-#[test]
-fn a_fill_waits_for_the_delete_of_a_rejected_output_at_or_below_its_level() {
-    let files = inv(level_two_with_a_hole(T0 - 100_000));
-    let reject = |dst: u8, inputs: Vec<FileInfo>| {
-        let job = CompactJob::new(CompactionInputs::new(inputs).unwrap(), level(dst)).unwrap();
-        let mut state = MaintainState::default();
-        let failed = Outcome::Failed(MaintainError::OutputDistrusted {
-            key: job.output_key(),
-            source: CompactError::Dest(delete_fails()),
-        });
-        state.record(at(T0), &Job::Compact(job), &failed);
-        state
-    };
-    let fill = plan_fill(&files, at(T0), level(3), &MaintainState::default());
-    assert_eq!(compaction(fill.unwrap()).output_key(), key(2, 11, 20));
-    // In the level the fill reads.
-    let below = reject(1, l0_run(31, 33, T0));
-    assert_eq!(
-        plan_fill(&files, at(T0), level(3), &below),
-        Some(Step::Idle)
-    );
-    assert_eq!(level_step(&files, T0, 3, &below, View::Whole), Step::Idle);
-    // In the level the fill writes: the delete goes first.
-    let own = reject(2, level_one(&[(31, 40)]));
-    assert_eq!(plan_fill(&files, at(T0), level(3), &own), Some(Step::Idle));
-    // In the level above, which the fill neither reads nor writes.
-    let above = reject(3, vec![file(2, 31, 40, T0)]);
-    let fill = plan_fill(&files, at(T0), level(3), &above);
-    assert_eq!(compaction(fill.unwrap()).output_key(), key(2, 11, 20));
 }
 
 /// A fill that keeps failing waits out its own level's backoff: it is neither planned again at
@@ -1527,151 +1471,6 @@ proptest! {
         if deletes_l0 {
             let millis = i64::try_from(check).unwrap() * 1000;
             prop_assert!(wake <= at(now + millis));
-        }
-    }
-}
-
-// The schedule on a listing that carries only last-modified times.
-
-/// A lazy store holding `files` (one byte each, recorded as created as listed).
-fn lazy_store(files: &[FileInfo]) -> MemStore {
-    let store = MemStore::with_listed_last_modified();
-    block_on(async {
-        for f in files {
-            let created_at = f.created_at().unwrap().at();
-            let mut up = store
-                .begin_upload(&f.key, created_at, WriteMode::Replace)
-                .await
-                .unwrap();
-            up.write(b"x").await.unwrap();
-            up.commit().await.unwrap();
-        }
-    });
-    store
-}
-
-/// `due` over a lazy listing of `files`: the decision and the keys whose
-/// created-at times it asked for.
-pub(super) fn lazy_due(
-    files: &[FileInfo],
-    now: i64,
-    cfg: &Maintenance,
-    published: Option<Txid>,
-) -> (Due, Vec<FileKey>) {
-    let store = lazy_store(files);
-    let listing = load(&store);
-    let mut state = MaintainState::default();
-    let mut asked = Vec::new();
-    let mut step = |resolved: &ResolvedCreatedAt| {
-        let got = super::due(&listing, at(now), cfg, published, &mut state, resolved);
-        if let Resolve::Need(file) = &got {
-            asked.push(file.first().key);
-        }
-        got
-    };
-    let done = block_on(crate::created_at::resolve(&store, &mut step)).unwrap();
-    assert_eq!(done.created_at_read, store.created_at_calls());
-    assert_eq!(done.created_at_read, u64::try_from(asked.len()).unwrap());
-    (done.value, asked)
-}
-
-#[test]
-fn schedule_reads_only_lasts_with_work() {
-    // L1 has files above its last, so its last file's created-at time is needed and
-    // no other: L2 is empty, L0 and the snapshot decide without a created-at time.
-    let mut files = l0_run(1, 5, T0 - 100_000);
-    files.push(file(1, 1, 3, T0 - 1));
-    let (got, asked) = lazy_due(&files, T0 + 1, &defaults(), None);
-    assert_eq!(compact_job(&run_job(got)).level(), level(1));
-    assert_eq!(asked, vec![key(1, 1, 3)]);
-
-    // Every level caught up and no snapshot yet: the snapshot is due
-    // without any created-at time.
-    let mut files = l0_run(1, 3, T0 - 100_000);
-    files.extend([
-        file(1, 1, 3, T0 - 1),
-        file(2, 1, 3, T0 - 1),
-        file(3, 1, 3, T0 - 1),
-    ]);
-    let (got, asked) = lazy_due(&files, T0 + 1, &defaults(), None);
-    assert!(matches!(got, Due::Run(Job::Snapshot(_))), "{got:?}");
-    assert!(asked.is_empty(), "{asked:?}");
-
-    // Only an otherwise-due snapshot asks for the newest snapshot's created-at time.
-    let due_files = converged(T0 - 1000, 3, 4).files().to_vec();
-    let (got, asked) = lazy_due(&due_files, T0 + 5000, &defaults(), None);
-    assert!(matches!(got, Due::Run(Job::Snapshot(_))), "{got:?}");
-    assert_eq!(asked, vec![key(9, 1, 3)]);
-    // Idle, nothing is due: the schedule asks for no snapshot created-at time, so every
-    // created-at time read is retention's (lasts, snapshot starts, scanned level 0).
-    let idle_files = converged(T0 - 5 * 86_400_000, 4, 4).files().to_vec();
-    let (got, asked) = lazy_due(&idle_files, T0, &defaults(), None);
-    assert_eq!(
-        got,
-        Due::Wait {
-            until: None,
-            held: None
-        }
-    );
-    assert!(
-        asked.contains(&key(9, 1, 4)),
-        "retention reads snapshot starts"
-    );
-}
-
-/// Two decisions agree: a compaction is the same when it reads the same
-/// keys, whatever created-at time kind its inputs were listed with.
-fn same_decision(a: &Due, b: &Due) -> bool {
-    match (a, b) {
-        (Due::Run(Job::Compact(x)), Due::Run(Job::Compact(y))) => {
-            x.output_key() == y.output_key() && input_keys(x) == input_keys(y)
-        }
-        (Due::Run(Job::Snapshot(x)), Due::Run(Job::Snapshot(y))) => {
-            let keys = |job: &SnapshotJob| {
-                job.from.as_ref().map(|inputs| {
-                    inputs
-                        .files()
-                        .iter()
-                        .map(|info| info.key)
-                        .collect::<Vec<_>>()
-                })
-            };
-            (x.after, x.through, keys(x)) == (y.after, y.through, keys(y))
-        }
-        _ => a == b,
-    }
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
-
-    /// A lazy listing decides what the stored one does at every tick of a
-    /// write history, and never asks for a created-at time it could do without.
-    #[test]
-    fn due_matches_main_on_stored_listings((which, events) in history()) {
-        let cfg = if which == 0 { defaults() } else { small() };
-        let mut model = Model::default();
-        let (mut now, mut next) = (T0, 1u64);
-        for (kind, gap) in events {
-            now += i64::from(gap);
-            if kind < 7 {
-                model.files.push(file(0, next, next, now));
-                next += 1;
-                continue;
-            }
-            for _ in 0..5000 {
-                let want = due(&model.inv(), at(now), &cfg, None);
-                let (got, asked) = lazy_due(&model.files, now, &cfg, None);
-                prop_assert!(same_decision(&got, &want), "{got:?} vs {want:?}");
-                let mut sorted = asked.clone();
-                sorted.sort();
-                sorted.dedup();
-                prop_assert_eq!(sorted.len(), asked.len());
-                match want {
-                    Due::Run(job) => model.apply(&job, now),
-                    Due::Wait { .. } => break,
-                }
-            }
         }
     }
 }
@@ -2093,7 +1892,7 @@ fn a_local_source_read_error_is_failed_and_publishes_nothing() {
     let job = l1_job(&replica);
     let fault = StoreError::Denied {
         op: StoreOp::Read,
-        why: crate::store::Denied::Credentials,
+        denial: crate::store::Denial::said("denied"),
     };
     local.inject_failure(StoreOp::Read, fault);
     let out = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
@@ -2218,13 +2017,7 @@ fn a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing() {
     let job = l1_job(&replica);
     let (from, to) = (Staging(&local), Replica(&replica));
     let sent = Sent::default();
-    let begin = Merging::begin(
-        job.inputs(),
-        job.level(),
-        (&from, &to),
-        &sent,
-        WriteMode::New,
-    );
+    let begin = Merging::begin(job.inputs(), job.level(), (&from, &to), &sent);
     let mut merging = block_on(begin).unwrap();
     while merging.job.begun_as().is_none() {
         merging = block_on(merging.slice((&from, &to), 1, true, WriteMode::New)).unwrap();
@@ -2322,7 +2115,7 @@ fn run_delete_counts_tolerates_gone_keys_and_maps_a_store_error() {
         StoreOp::Delete,
         StoreError::Denied {
             op: StoreOp::Delete,
-            why: crate::store::Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
     );
     let failed = block_on(run_delete(&job, &replica));
@@ -2336,97 +2129,6 @@ fn run_delete_counts_tolerates_gone_keys_and_maps_a_store_error() {
 }
 
 const REVIEW_DAY: i64 = 86_400_000;
-
-/// Rewrites `out` at half its length, as a store that acknowledged a short commit holds it.
-fn truncate_to_half(replica: &MemStore, out: &FileKey) {
-    block_on(async {
-        let whole = replica
-            .read(
-                out,
-                0,
-                crate::store::ReadLen::new(crate::store::ReadLen::MAX_RAW).unwrap(),
-            )
-            .await
-            .unwrap();
-        let created = load(replica).level(level(1))[0].created_at().unwrap().at();
-        let mut up = replica
-            .begin_upload(out, created, WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(&whole[..whole.len() / 2]).await.unwrap();
-        up.commit().await.unwrap();
-    });
-}
-
-/// A Retrying destination whose post-commit delete failed leaves a short
-/// object listed under the output key ("removed: false": compact.rs says the
-/// caller must not trust a listing of it). The next plan trusts it anyway:
-/// level 1 counts as done and retention deletes the inputs it "covers", so the
-/// only copy of transactions 2 to 4 is an object that does not decode.
-#[test]
-fn review_a_short_compaction_output_left_by_a_failed_commit_does_not_license_deleting_its_inputs() {
-    let (local, replica) = (MemStore::new(), MemStore::new());
-    // A snapshot this window, so no snapshot job is due today.
-    put(&replica, 9, 1, T0 + 1);
-    for n in 2..=5u64 {
-        let created = T0 + i64::try_from(n).unwrap() * 600_000;
-        put(&local, 0, n, created);
-        put(&replica, 0, n, created);
-    }
-    let cfg = Maintenance::new(
-        vec![secs(30)],
-        secs(24 * 3600),
-        secs(24 * 3600),
-        L0Retention::After(secs(300)),
-    )
-    .unwrap();
-    let now = at(T0 + 2 * 3_600_000);
-    let mut state = MaintainState::default();
-    let due = due_state(&load(&replica), now, &cfg, None, &mut state);
-    let Due::Run(Job::Compact(job)) = due else {
-        panic!("expected the level-1 job, got {due:?}")
-    };
-    let out = job.output_key();
-    replica.inject_failure_after_publish(StoreError::Corrupt {
-        key: Some(out),
-        cause: crate::store::CorruptCause::CommitSizeMismatch {
-            wrote: 1,
-            stored: 0,
-            removed: false,
-        },
-    });
-    // The executor's delete of the rejected output fails too.
-    replica.inject_failure(
-        StoreOp::Delete,
-        StoreError::Transient {
-            op: StoreOp::Delete,
-            kind: std::io::ErrorKind::TimedOut,
-        },
-    );
-    let ran = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
-    assert!(matches!(ran, Outcome::Failed(_)), "{ran:?}");
-    state.record(now, &Job::Compact(job.clone()), &ran);
-    // What the store holds after a size mismatch it could not remove.
-    truncate_to_half(&replica, &out);
-    let inputs: Vec<FileKey> = job.inputs().files().iter().map(|f| f.key).collect();
-    for _ in 0..10 {
-        match due_state(&load(&replica), now, &cfg, None, &mut state) {
-            Due::Run(Job::Delete(d)) => {
-                let doomed: Vec<&FileKey> =
-                    d.keys().iter().filter(|k| inputs.contains(k)).collect();
-                assert!(
-                    doomed.is_empty(),
-                    "deletes {doomed:?}, covered only by {out}, which the store holds short"
-                );
-                block_on(run_delete(&d, &replica));
-            }
-            Due::Run(Job::Compact(c)) => {
-                block_on(run_compact(&c, &Staging(&local), &Replica(&replica)));
-            }
-            Due::Run(Job::Snapshot(_)) | Due::Wait { .. } => break,
-        }
-    }
-}
 
 /// Go runs each level and the snapshot on their own tickers, so one failing
 /// level never stops a snapshot. Here `due` returns the first ready job, and a
@@ -2570,9 +2272,9 @@ fn an_output_joined_from_another_number_of_parts_is_deleted_by_the_executor() {
 }
 
 /// An output the store refused against its checksum is never deleted by the executor, whole or
-/// by part, in either mode (`docs/decisions/D280.md`): the actor's read-back judges it.
+/// by part, in either mode (`docs/decisions/D280.md`).
 #[test]
-fn an_output_refused_against_its_checksum_is_left_for_the_read_back() {
+fn an_output_refused_against_its_checksum_is_not_deleted() {
     let whole_object = StoreError::Corrupt {
         key: None,
         cause: crate::store::CorruptCause::ChecksumMismatch { part: None },
@@ -2637,97 +2339,6 @@ fn a_create_only_output_refused_before_its_key_never_deletes_the_output_there() 
         "{again:?}"
     );
     assert_eq!(whole(&replica, &job.output_key()), held);
-}
-
-#[test]
-fn a_distrusted_output_holds_retention_until_deleted() {
-    let (local, replica, mut state, job) = rejected_setup();
-    replica.inject_failure_after_publish(corrupt_output_error(false));
-    replica.inject_failure(StoreOp::Delete, delete_fails());
-    let ran = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
-    assert!(
-        matches!(ran, Outcome::Failed(MaintainError::OutputDistrusted { .. })),
-        "{ran:?}"
-    );
-    let now = at(T0 + 3_600_000);
-    state.record(now, &Job::Compact(job.clone()), &ran);
-    let out = job.output_key();
-    // The level's delete is the next job once its backoff has passed.
-    let later = at(T0 + 3_700_000);
-    let Due::Run(Job::Delete(delete)) =
-        due_state(&load(&replica), later, &defaults(), None, &mut state)
-    else {
-        panic!("expected the output's delete")
-    };
-    assert_eq!(delete.keys(), [out]);
-    // While it is listed, retention holds (level 1 is backing off, so it is reached).
-    let held = due_state(
-        &load(&replica),
-        at(T0 + 3_605_000),
-        &defaults(),
-        None,
-        &mut state,
-    );
-    assert!(
-        matches!(&held, Due::Wait { held: Some(RetentionHold::OutputDistrusted { key }), .. } if *key == out),
-        "{held:?}"
-    );
-    let done = block_on(run_delete(&delete, &replica));
-    state.record(later, &Job::Delete(delete), &done);
-    let after = due_state(&load(&replica), later, &defaults(), None, &mut state);
-    assert!(
-        !matches!(
-            after,
-            Due::Wait {
-                held: Some(RetentionHold::OutputDistrusted { .. }),
-                ..
-            }
-        ),
-        "{after:?}"
-    );
-}
-
-/// A level holding a distrusted output, after the delete that should remove it.
-fn distrusted_setup() -> (MemStore, MaintainState, DeleteJob, Timestamp) {
-    let (local, replica, mut state, job) = rejected_setup();
-    replica.inject_failure_after_publish(corrupt_output_error(false));
-    replica.inject_failure(StoreOp::Delete, delete_fails());
-    let ran = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
-    state.record(at(T0 + 3_600_000), &Job::Compact(job), &ran);
-    let later = at(T0 + 3_700_000);
-    let Due::Run(Job::Delete(delete)) =
-        due_state(&load(&replica), later, &defaults(), None, &mut state)
-    else {
-        panic!("expected the output's delete")
-    };
-    (replica, state, delete, later)
-}
-
-/// A failed delete of a distrusted output backs its level off, as a failed
-/// compaction does: the second failure at the level waits twenty seconds.
-#[test]
-fn a_failed_delete_of_a_distrusted_output_backs_its_level_off() {
-    let (_replica, mut state, delete, later) = distrusted_setup();
-    let job = Job::Delete(delete);
-    let failed = Outcome::Failed(MaintainError::Delete(delete_fails()));
-    state.record(later, &job, &failed);
-    assert_eq!(
-        state.retry_at(&job, later),
-        Some(at(T0 + 3_700_000 + 20_000))
-    );
-}
-
-/// A distrusted output that is gone from the listing, however it went, is
-/// forgotten: its delete is not planned again.
-#[test]
-fn a_distrusted_output_gone_from_the_listing_is_forgotten() {
-    let (replica, mut state, delete, later) = distrusted_setup();
-    block_on(replica.delete(delete.keys())).unwrap();
-    let after = due_state(&load(&replica), later, &defaults(), None, &mut state);
-    assert!(
-        !matches!(&after, Due::Run(Job::Delete(job)) if job.keys() == delete.keys()),
-        "{after:?}"
-    );
 }
 
 fn level_one_run(due: &Due) -> Option<(u64, u64)> {
@@ -2952,7 +2563,7 @@ fn local_read_errors() -> [(StoreError, Fault); 3] {
         (
             StoreError::Denied {
                 op: StoreOp::Read,
-                why: crate::store::Denied::Permission,
+                denial: crate::store::Denial::said("denied"),
             },
             Fault::LocalIo,
         ),
@@ -3096,17 +2707,14 @@ fn a_local_read_error_while_compacting_is_a_staging_fault() {
 /// published up to `published`.
 fn gate_of(config: &Maintenance, published: Option<Txid>) -> Gate {
     let inventory = inv([file(0, 1, 1, T0)]);
-    match due_full(
+    due_full(
         &inventory,
         at(T0 + 1_000),
         config,
         published,
-        &mut MaintainState::default(),
-        &ResolvedCreatedAt::default(),
-    ) {
-        Resolve::Done(decided) => decided.gate,
-        Resolve::Need(file) => panic!("a stored listing asked for a created-at time: {file:?}"),
-    }
+        &MaintainState::default(),
+    )
+    .gate
 }
 
 /// A listing behind what was published fails the retention gate, unless retention is off, when
@@ -3119,16 +2727,6 @@ fn a_whole_decision_reports_whether_its_listing_passed_the_retention_gate() {
     assert_eq!(gate_of(&enforcing, Some(txid(2))), Gate::Held);
     let off = defaults().with_retention(RetentionMode::Off);
     assert_eq!(gate_of(&off, Some(txid(2))), Gate::Clear);
-}
-
-#[test]
-fn an_output_that_could_not_be_deleted_is_reported_as_distrusted_until_it_is_forgotten() {
-    let mut state = MaintainState::default();
-    assert!(!state.has_distrusted());
-    state.distrust_snapshot(key(9, 1, 5));
-    assert!(state.has_distrusted());
-    state.forget_unlisted(|_| false);
-    assert!(!state.has_distrusted());
 }
 
 /// The next window opens after an output created inside the current one, and not after one
@@ -3207,7 +2805,7 @@ fn a_staged_copy_bad_at_its_end_starts_the_merge_again_from_the_replica() {
 
 /// A hold over a damaged input ends only on what a listing shows of that input, never on the
 /// level planning nothing for another reason (`docs/decisions/D458.md`): here level 1 waits out
-/// a distrusted output, so level 2 has no inputs it may read, while the damaged one stands.
+/// a failed merge, so level 2 has no inputs it may read, while the damaged one stands.
 #[test]
 fn a_hold_over_a_damaged_input_ends_only_on_what_a_listing_shows() {
     let damaged = key(1, 5, 5);
@@ -3224,12 +2822,9 @@ fn a_hold_over_a_damaged_input_ends_only_on_what_a_listing_shows() {
         file(2, 1, 4, T0),
     ]);
     let mut state = held();
-    let distrusted = CompactJob::new(inputs(&[file(0, 6, 6, T0)]), level(1)).unwrap();
-    let failed = Outcome::Failed(MaintainError::OutputDistrusted {
-        key: key(1, 6, 6),
-        source: CompactError::Dest(delete_fails()),
-    });
-    state.record(at(T0 + 299_000), &Job::Compact(distrusted), &failed);
+    let one = CompactJob::new(inputs(&[file(0, 6, 6, T0)]), level(1)).unwrap();
+    let failed = Outcome::Failed(MaintainError::Compact(CompactError::Dest(delete_fails())));
+    state.record(at(T0 + 299_000), &Job::Compact(one), &failed);
     drop(due_state(
         &listed,
         at(T0 + 300_000),
@@ -3288,6 +2883,91 @@ fn a_transient_failure_of_a_held_level_keeps_its_hold() {
     );
     state.settle_damage(&inv(vec![file(1, 5, 5, T0), file(2, 1, 4, T0)]), true);
     assert!(state.held_over_damage(), "the input still stands");
+}
+
+/// What can happen to a level held over a damaged input without ending the hold.
+#[derive(Clone, Debug)]
+enum Keeps {
+    /// A transient failure of the held level's merge.
+    Fails,
+    /// A failure at level 1 and at the snapshot's slot, and a merge into level 1 that worked.
+    OtherLevels,
+    /// A merge that found its inputs gone, and a delete of other files that failed.
+    Nothing,
+    /// A listing that shows the input standing, or a short one that shows nothing of it.
+    ListingsThatSettleNothing,
+}
+
+fn keeps() -> impl Strategy<Value = Keeps> {
+    prop_oneof![
+        Just(Keeps::Fails),
+        Just(Keeps::OtherLevels),
+        Just(Keeps::Nothing),
+        Just(Keeps::ListingsThatSettleNothing),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// A held level stays held over the same input under any sequence of failures and waits,
+    /// until it merges, its input is deleted, or a listing shows the input gone or covered
+    /// (`docs/decisions/D458.md`): each of those ends it, and nothing else does.
+    #[test]
+    fn a_held_level_stays_held_until_a_fact_ends_it(
+        steps in prop::collection::vec((keeps(), 0i64..400_000), 0..24),
+        ends in 0..4usize,
+    ) {
+        let damaged = key(1, 5, 5);
+        let held = || {
+            let mut state = MaintainState::default();
+            fail_a_compaction_at(&mut state, 2, vec![file(1, 5, 5, T0)]);
+            state.hold_over_damage(level(2), at(T0 + 300_000), Some(damaged));
+            state
+        };
+        let merge = || Job::Compact(CompactJob::new(inputs(&[file(1, 5, 5, T0)]), level(2)).unwrap());
+        let failed = || Outcome::Failed(MaintainError::Compact(CompactError::Dest(delete_fails())));
+        let standing = inv(vec![file(1, 5, 5, T0), file(1, 6, 6, T0), file(2, 1, 4, T0)]);
+        let mut state = held();
+        let mut now = T0;
+        for (step, wait) in steps {
+            now += wait;
+            match step {
+                Keeps::Fails => state.record(at(now), &merge(), &failed()),
+                Keeps::OtherLevels => {
+                    let one = CompactJob::new(inputs(&[file(0, 6, 6, T0)]), level(1)).unwrap();
+                    state.record(at(now), &Job::Compact(one.clone()), &failed());
+                    state.record_snapshot(at(now), Some(&Fault::RemoteCorrupt));
+                    let done = Outcome::Compacted { info: file(1, 6, 6, T0), bytes_read: 0 };
+                    state.record(at(now), &Job::Compact(one), &done);
+                }
+                Keeps::Nothing => {
+                    state.record(at(now), &merge(), &Outcome::Replan { key: damaged });
+                    let delete = Job::Delete(DeleteJob::new(vec![key(1, 9, 9)]).unwrap());
+                    state.record(at(now), &delete, &Outcome::Failed(MaintainError::Delete(delete_fails())));
+                }
+                Keeps::ListingsThatSettleNothing => {
+                    state.settle_damage(&standing, true);
+                    state.settle_damage(&inv(vec![snap(9, T0)]), false);
+                }
+            }
+            prop_assert!(state.held_over_damage(), "{step:?} ended the hold");
+        }
+        // Each fact that ends it.
+        match ends {
+            0 => {
+                let done = Outcome::Compacted { info: file(2, 5, 5, T0), bytes_read: 0 };
+                state.record(at(now), &merge(), &done);
+            }
+            1 => {
+                let delete = Job::Delete(DeleteJob::new(vec![damaged]).unwrap());
+                state.record(at(now), &delete, &Outcome::Deleted { count: 1 });
+            }
+            2 => state.settle_damage(&inv(vec![file(2, 1, 5, T0)]), false),
+            _ => state.settle_damage(&inv(vec![snap(4, T0), file(1, 6, 6, T0), file(2, 1, 4, T0)]), true),
+        }
+        prop_assert!(!state.held_over_damage(), "fact {ends} left the hold");
+    }
 }
 
 /// A damaged input that a level-2 file reaches into, from its first transaction on, is no input

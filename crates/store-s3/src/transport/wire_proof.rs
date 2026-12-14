@@ -5,8 +5,6 @@
 //! (the `url` type, the `http` crate, a client) may collapse it. Each transport's tests send
 //! every request form to a real socket with [`sent_by`] and compare what arrived.
 
-#![cfg(any(feature = "ureq", feature = "reqwest"))]
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -176,7 +174,7 @@ pub(crate) fn sent_by(transport: &impl Transport, style: UrlStyle) -> Vec<Arrive
             url.set_host(Some("127.0.0.1")).expect("host");
             url.set_port(Some(port)).expect("port");
             let redirected = request.with_url(url);
-            let response = transport.send(redirected).expect("send");
+            let response = crate::transport::block(transport.send(redirected)).expect("send");
             assert_eq!(response.status(), 200, "{form}");
             let target = seen.recv().expect("the server saw a request");
             let (path, query) = target.split_once('?').unwrap_or((&target, ""));

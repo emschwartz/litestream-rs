@@ -3,11 +3,10 @@
 
 use super::{Opts, Runner};
 
-/// The refusal a drawn fault must come back as, when it is one.
-const fn expected(fault: HttpFault) -> Option<Denied> {
+/// Whether a drawn fault is a refusal, which the engine must report as one.
+const fn refuses(fault: HttpFault) -> bool {
     match fault {
-        HttpFault::Denied(_, code) => Some(crate::remote::expected_denial(code)),
-        HttpFault::DenyDeletes => Some(Denied::Permission),
+        HttpFault::Denied(..) | HttpFault::DenyDeletes => true,
         HttpFault::SlowDown(_)
         | HttpFault::TooManyRequests(_)
         | HttpFault::Internal(_)
@@ -18,13 +17,13 @@ const fn expected(fault: HttpFault) -> Option<Denied> {
         | HttpFault::BodyMismatch(_)
         | HttpFault::ConnectionReset(_)
         | HttpFault::Hang(_)
-        | HttpFault::LandsLate(_) => None,
+        | HttpFault::LandsLate(_) => false,
     }
 }
 use lsr_store_s3::{Fault, Shape};
 
 use lsr_core::{
-    CorruptCause, Degraded, DegradedCause, Denied, Event, Fault as EngineFault, Stall, StopCause,
+    CorruptCause, Degraded, DegradedCause, Event, Fault as EngineFault, Stall, StopCause,
     StoreError, Task, Tick, Waits,
 };
 
@@ -128,8 +127,8 @@ impl Runner {
                     Some(provider) => wire.push(provider),
                     None => self.w.remote_raw.deny_deletes(),
                 }
-                if let Some(why) = expected(fault) {
-                    self.expect(StopCause::StoreDenied(why));
+                if refuses(fault) {
+                    self.expect(StopCause::StoreDenied);
                 }
                 true
             }
@@ -160,8 +159,10 @@ impl Runner {
     /// SQLite failed; the upload task's are its reads of level-0 files, staged or on the replica
     /// (it reads its own upload back when an answer could not be trusted), and its puts of
     /// level-0 files to the replica, by the object store's faults and the wire's. A wait a task
-    /// announces is kept only past one of its own (`docs/decisions/D461.md`).
-    pub(super) fn task_faults(&self) -> (u64, u64) {
+    /// announces is kept only past one of its own (`docs/decisions/D461.md`). The third count is
+    /// the failed listings of either store, which name no key: a boot attempt's, while the engine
+    /// has not booted, back the wait it announces (`docs/decisions/D583.md`).
+    pub(super) fn task_faults(&self) -> (u64, u64, u64) {
         use crate::generate::Target;
         use lsr_core::StoreOp;
         let failed = (self.w.staging_faults.failed().into_iter())
@@ -181,7 +182,8 @@ impl Runner {
                         | Shape::UploadPart
                         | Shape::Complete => StoreOp::Upload,
                         Shape::Get | Shape::Head => StoreOp::Read,
-                        Shape::List | Shape::Abort | Shape::DeleteObjects | Shape::ListUploads => {
+                        Shape::List => StoreOp::List,
+                        Shape::Abort | Shape::DeleteObjects | Shape::ListUploads => {
                             return None;
                         }
                     };
@@ -191,14 +193,18 @@ impl Runner {
         });
         let taken = self.w.sqlite.taken_injections().len();
         let (mut sync, mut upload) = (u64::try_from(taken).unwrap_or(u64::MAX), 0_u64);
+        let mut lists = 0_u64;
         for (store, op, key) in failed.chain(wire) {
+            if op == StoreOp::List {
+                lists = lists.saturating_add(1);
+            }
             match super::task_of_failure(store, op, key) {
                 Some(Task::Sync) => sync = sync.saturating_add(1),
                 Some(Task::Upload) => upload = upload.saturating_add(1),
                 Some(Task::Checkpoint | Task::Prune | Task::Maintenance) | None => {}
             }
         }
-        (sync, upload)
+        (sync, upload, lists)
     }
 
     /// The replica's fault fires for the fail-stop judge (`crate::failstop::fired`): the
@@ -221,7 +227,7 @@ impl Runner {
             doubtful: object.doubtful,
         };
         provider.iter().fold(object, |was, fault| {
-            let refused = crate::remote::denial_of(fault).is_some();
+            let refused = crate::remote::refuses(fault);
             // Every variant named, so a new one must be classified here.
             let doubtful = match fault {
                 Fault::AfterPublish { .. } => true,
@@ -296,9 +302,9 @@ impl Runner {
                 });
             }
         }
-        let Some(first) = owed.first else {
+        if owed.refusals == 0 {
             return Ok(());
-        };
+        }
         if owed.masked || matches!(ended, TickEnd::Crashed { .. }) {
             self.report.reach.bump("http_fault.denial_masked");
             return Ok(());
@@ -311,12 +317,10 @@ impl Runner {
             reported.extend(DegradedCause::of(*cause));
         }
         // A task standing degraded on the WAL or the database says nothing of a request the
-        // store refused in this tick: a read-ahead HEAD (maintenance's created-at reads) the
-        // engine drops by design is not a failure the engine owed a report of.
+        // store refused in this tick.
         //
         // A degradation that stood unchanged since before the tick (the same cause, the same
-        // count of failures) is no failure of this tick's requests: a later tick that only reads
-        // ahead must still be allowed to drop its refused HEAD while an earlier, unrelated
+        // count of failures) is no failure of this tick's requests: an earlier, unrelated
         // refusal keeps a task degraded.
         let failed = fresh_causes(&self.degraded_before, |task| self.actor.degraded(task))
             .into_iter()
@@ -335,10 +339,6 @@ impl Runner {
                     ..
                 }) if !says_nothing_of_requests(*cause)
             );
-        if owed.may_drop && !failed {
-            self.report.reach.bump("http_fault.denial_read_ahead");
-            return Ok(());
-        }
         // A part's request is sent while the upload goes on: its refusal reaches the engine when
         // the upload is next polled, which this tick has not done when it ended with the upload
         // still sending or in another task's step. The refusal stays owed.
@@ -385,16 +385,11 @@ impl Runner {
             return Ok(());
         }
         // Requests sent as one batch can meet several refusals; the engine reports the first.
-        if owed
-            .kinds
-            .iter()
-            .any(|why| reported.contains(&DegradedCause::StoreDenied(*why)))
-        {
+        if reported.contains(&DegradedCause::StoreDenied) {
             self.report.reach.bump("http_fault.denial_reported");
             return Ok(());
         }
         Err(Violation::DenialMisreported {
-            expected: first,
             got: format!("{reported:?}"),
         })
     }
@@ -417,12 +412,12 @@ impl Runner {
             self.actor.degraded(*task).is_some_and(|degraded| {
                 self.denial_in_flight
                     .iter()
-                    .any(|part| degraded.cause == DegradedCause::StoreDenied(part.why))
+                    .any(|_| degraded.cause == DegradedCause::StoreDenied)
             })
         });
         let others = self.other_failures();
         // A job that ends before its step met a part's answer aborts the part's upload: a drain,
-        // which runs no maintenance (`end_sliced` in `crates/core/src/actor.rs`), a failure of
+        // which runs no maintenance (`end_sliced` in `crates/core/src/actor/maintain.rs`), a failure of
         // the job on something else, or a replan. The S3 store sends no abort for an upload whose
         // failure the engine already collected, so an abort is never a refusal met and dropped.
         let aborted: Vec<String> = match self.w.remote_raw.wire() {
@@ -450,10 +445,7 @@ impl Runner {
                 CarriedEnd::Settled(counter) => self.report.reach.bump(counter),
                 CarriedEnd::Excused => self.report.reach.bump("http_fault.denial_carried.excused"),
                 CarriedEnd::Wrong(got) => {
-                    return Err(Violation::DenialMisreported {
-                        expected: part.why,
-                        got,
-                    });
+                    return Err(Violation::DenialMisreported { got });
                 }
             }
         }
@@ -478,19 +470,18 @@ impl Runner {
         };
         if let Some(wire) = self.w.remote_raw.wire() {
             for fault in wire.fired().get(self.denials_seen.0..).unwrap_or_default() {
-                match crate::remote::denial_of(fault) {
-                    Some(why) => others.persistent.push(DegradedCause::StoreDenied(why)),
+                if crate::remote::refuses(fault) {
+                    others.persistent.push(DegradedCause::StoreDenied);
+                } else {
                     // Every other provider fault the simulator draws is a throttle, a server
                     // error, a timeout, a reset, a cut body, a wrong ETag or a body the store
                     // refused against its checksum: each a retry (UP-5, UP-8).
-                    None => others.transient = true,
+                    others.transient = true;
                 }
             }
         }
         if self.w.remote_raw.refused_deletes() > self.denials_seen.1 {
-            others
-                .persistent
-                .push(DegradedCause::StoreDenied(Denied::Permission));
+            others.persistent.push(DegradedCause::StoreDenied);
         }
         let [remote_seen, staging_seen] = &self.fault_hits_seen;
         for shape in new_hits(remote_seen, &self.w.remote_faults.hits()) {
@@ -515,8 +506,7 @@ impl Runner {
     /// [`Violation::DenialMisreported`].
     pub(super) fn denial_unresolved(&self) -> Result<(), Violation> {
         match self.denial_in_flight.first() {
-            Some(part) => Err(Violation::DenialMisreported {
-                expected: part.why,
+            Some(_) => Err(Violation::DenialMisreported {
                 got: "nothing: a refused part was never reported, overtaken or published over"
                     .to_owned(),
             }),
@@ -533,8 +523,8 @@ impl Runner {
         let new_paths = fired_paths.get(self.denials_seen.0..).unwrap_or_default();
         let deletes_refused = refused > self.denials_seen.1;
         // The start-up sweep of open uploads is the only sender of ListMultipartUploads, and of
-        // the aborts in the boot's phase: a permission refusal of either is D206's skip. Any
-        // other refusal, of another operation, in another phase or of another kind, is owed.
+        // the aborts in the boot's phase: a refusal of either is D206's skip. Any
+        // other refusal, of another operation or in another phase, is owed.
         let sweeping = self.denials_unbooted;
         let sweep = |fault: &Fault| {
             sweeping
@@ -545,51 +535,28 @@ impl Runner {
                         ..
                     }
                 )
-                && crate::remote::denial_of(fault) == Some(Denied::Permission)
+                && crate::remote::refuses(fault)
         };
         let swept = new.iter().filter(|fault| sweep(fault)).count();
         let denials: Vec<&Fault> = new
             .iter()
-            .filter(|fault| !sweep(fault) && crate::remote::denial_of(fault).is_some())
+            .filter(|fault| !sweep(fault) && crate::remote::refuses(fault))
             .collect();
         // Each refused part with the file its upload was writing: the transport logs the path of
         // the request each fault met.
         let refused_parts: Vec<CarriedPart> = new
             .iter()
             .zip(new_paths)
-            .filter(|(fault, _)| fault.on() == Shape::UploadPart)
-            .filter_map(|(fault, path)| {
-                crate::remote::denial_of(fault).map(|why| CarriedPart {
-                    why,
-                    path: path.clone(),
-                })
-            })
+            .filter(|(fault, _)| fault.on() == Shape::UploadPart && crate::remote::refuses(fault))
+            .map(|(_, path)| CarriedPart { path: path.clone() })
             .collect();
-        let mut kinds: Vec<Denied> = denials
-            .iter()
-            .filter_map(|fault| crate::remote::denial_of(fault))
-            .collect();
-        if deletes_refused {
-            kinds.push(Denied::Permission);
-        }
-        // A HEAD may be a created-at time read ahead, whose failure is dropped by design (see
-        // `lsr_core::created_at`): it may go unreported, never misreported.
-        let may_drop = !deletes_refused
-            && denials.iter().all(|fault| {
-                matches!(
-                    fault,
-                    Fault::Status {
-                        on: Shape::Head,
-                        ..
-                    }
-                )
-            });
+        let refusals = denials.len().saturating_add(usize::from(deletes_refused));
         // Another fault met in the same tick may be the one the engine reports: it reports the
         // first failure a step meets, and which request fails first is not the judge's to pin.
         let masked =
             others > self.denials_seen.2 || new.len() > denials.len().saturating_add(swept);
         self.denials_seen = (fired_now.len(), refused, others);
-        if kinds.is_empty() && swept == 0 {
+        if refusals == 0 && swept == 0 {
             return None;
         }
         let part_paths: Vec<String> = wire
@@ -611,13 +578,11 @@ impl Runner {
                 )
             });
         Some(Owed {
-            first: kinds.first().copied(),
             parts_only,
             part_paths,
             refused_parts,
             sweep: swept,
-            kinds,
-            may_drop,
+            refusals,
             masked,
         })
     }
@@ -657,13 +622,12 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
         | DegradedCause::WalUnlinked
         | DegradedCause::WalSyncFailed
         | DegradedCause::PageSizeChanged { .. }
-        | DegradedCause::DatabasePageMismatch { .. }
         | DegradedCause::ConditionalWritesUnsupported
         // The count of pending staged files, whatever kept them from going up.
         | DegradedCause::PendingCapReached
         // What a listing shows of the history, whatever removed the file.
         | DegradedCause::ReplicaHole => true,
-        DegradedCause::StoreDenied(_)
+        DegradedCause::StoreDenied
         | DegradedCause::StoreRefused
         | DegradedCause::RemoteCorrupt
         | DegradedCause::RootRefused(_)
@@ -702,8 +666,6 @@ const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
         | Event::Resnapshot(_)
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
-        | Event::CheckingIdentity { .. }
-        | Event::StagingShort { .. }
         | Event::Replaced { .. }
         | Event::CorruptInput { .. } => false,
     }
@@ -829,8 +791,8 @@ impl OtherFailures {
             | StoreError::NotFound { .. }
             | StoreError::AlreadyExists { .. }
             | StoreError::ScratchExhausted { .. } => self.transient = true,
-            StoreError::Denied { why, .. } => {
-                self.persistent.push(DegradedCause::StoreDenied(*why));
+            StoreError::Denied { .. } => {
+                self.persistent.push(DegradedCause::StoreDenied);
             }
             StoreError::Refused { .. } | StoreError::ObjectTooLarge { .. } => {
                 self.persistent.push(DegradedCause::StoreRefused);
@@ -869,7 +831,7 @@ impl OtherFailures {
                 | EngineFault::LocalIo
                 | EngineFault::LocalFsyncFailed => self.transient,
                 EngineFault::CreateOnlyUnsupported => create_only,
-                EngineFault::StoreDenied(_)
+                EngineFault::StoreDenied
                 | EngineFault::StoreRefused
                 | EngineFault::RemoteCorrupt
                 | EngineFault::RootRefused(_)
@@ -890,7 +852,6 @@ impl OtherFailures {
                 | EngineFault::WalCorruptBelowCommitted
                 | EngineFault::WalTruncatedBelowCommitted
                 | EngineFault::WalUnlinked
-                | EngineFault::DatabasePageMismatch { .. }
                 | EngineFault::ShutdownDeadline
                 | EngineFault::Bug(_) => false,
             },
@@ -917,7 +878,7 @@ impl OtherFailures {
                             | Stall::ReadTxLost => false,
                         }
                 }
-                DegradedCause::StoreDenied(_)
+                DegradedCause::StoreDenied
                 | DegradedCause::StoreRefused
                 | DegradedCause::RemoteCorrupt
                 | DegradedCause::RootRefused(_) => self.persistent.contains(cause),
@@ -928,7 +889,6 @@ impl OtherFailures {
                 | DegradedCause::WalUnlinked
                 | DegradedCause::WalSyncFailed
                 | DegradedCause::PageSizeChanged { .. }
-                | DegradedCause::DatabasePageMismatch { .. }
                 | DegradedCause::PendingCapReached
                 | DegradedCause::ReplicaHole
                 | DegradedCause::Bug => false,
@@ -1031,11 +991,10 @@ fn stops_for_an_operator(ended: &TickEnd<Tick>) -> bool {
 
 /// The refusals one tick met, as [`Runner::judge_denials`] weighs them.
 struct Owed {
-    first: Option<Denied>,
-    /// Permission refusals of the boot's sweep of open uploads.
+    /// Refusals other than the boot sweep's, as the tick's requests met them.
+    refusals: usize,
+    /// Refusals of the boot's sweep of open uploads.
     sweep: usize,
-    kinds: Vec<Denied>,
-    may_drop: bool,
     masked: bool,
     /// Every refusal was of a part request, whose answer the engine meets at its next poll.
     parts_only: bool,
@@ -1050,7 +1009,6 @@ struct Owed {
 /// file, a maintenance job's for any other (docs/decisions/D464.md).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CarriedPart {
-    why: Denied,
     path: String,
 }
 
@@ -1100,7 +1058,6 @@ mod tests {
 
     fn part(path: &str) -> CarriedPart {
         CarriedPart {
-            why: Denied::Permission,
             path: path.to_owned(),
         }
     }
@@ -1143,7 +1100,6 @@ mod tests {
         );
         let snapshot_put = ran(Event::Maintained {
             event: lsr_core::MaintainedEvent::Snapshot(info(9, 1, 3)),
-            created_at_read: 0,
         });
         assert!(matches!(
             carried_end(&snapshot_put, &job_part, false, false, &none),
@@ -1151,7 +1107,6 @@ mod tests {
         ));
         let other_snapshot = ran(Event::Maintained {
             event: lsr_core::MaintainedEvent::Snapshot(info(9, 1, 9)),
-            created_at_read: 0,
         });
         assert_eq!(
             carried_end(&other_snapshot, &job_part, false, false, &none),
@@ -1267,10 +1222,10 @@ mod tests {
         ));
         // A new refusal in the tick explains the access it names, and only that one.
         let new_refusal = OtherFailures {
-            persistent: vec![DegradedCause::StoreDenied(Denied::Credentials)],
+            persistent: vec![DegradedCause::StoreDenied],
             ..OtherFailures::default()
         };
-        let credentials = upload_degraded(DegradedCause::StoreDenied(Denied::Credentials));
+        let credentials = upload_degraded(DegradedCause::StoreDenied);
         assert_eq!(
             carried_end(&credentials, &upload_part, false, false, &new_refusal),
             CarriedEnd::Excused
@@ -1279,7 +1234,7 @@ mod tests {
             carried_end(&credentials, &upload_part, false, false, &transient),
             CarriedEnd::Wrong(_)
         ));
-        let right = upload_degraded(DegradedCause::StoreDenied(Denied::Permission));
+        let right = upload_degraded(DegradedCause::StoreDenied);
         assert_eq!(
             carried_end(&right, &upload_part, true, false, &none),
             CarriedEnd::Settled("http_fault.denial_reported_later")
@@ -1337,9 +1292,7 @@ mod tests {
         assert!(says_nothing_of_requests(
             DegradedCause::ConditionalWritesUnsupported
         ));
-        assert!(!says_nothing_of_requests(DegradedCause::StoreDenied(
-            Denied::Permission
-        )));
+        assert!(!says_nothing_of_requests(DegradedCause::StoreDenied));
         assert!(!says_nothing_of_requests(DegradedCause::StoreRefused));
     }
 
@@ -1356,24 +1309,24 @@ mod tests {
     /// the standing state is no failure of that tick; a task that failed again in the tick is.
     #[test]
     fn a_standing_degradation_is_no_failure_of_a_later_tick() {
-        let standing = degraded(DegradedCause::StoreDenied(Denied::BucketMissing), 1);
+        let standing = degraded(DegradedCause::StoreDenied, 1);
         let before = [(Task::Maintenance, standing)];
         let unchanged = |task| (task == Task::Maintenance).then_some(standing);
         assert!(fresh_causes(&before, unchanged).is_empty());
 
-        let again = degraded(DegradedCause::StoreDenied(Denied::BucketMissing), 2);
+        let again = degraded(DegradedCause::StoreDenied, 2);
         assert_eq!(
             fresh_causes(&before, |task| (task == Task::Maintenance).then_some(again)),
-            [DegradedCause::StoreDenied(Denied::BucketMissing)]
+            [DegradedCause::StoreDenied]
         );
-        let other = degraded(DegradedCause::StoreDenied(Denied::Permission), 1);
+        let other = degraded(DegradedCause::StoreDenied, 1);
         assert_eq!(
             fresh_causes(&before, |task| match task {
                 Task::Maintenance => Some(standing),
                 Task::Upload => Some(other),
                 Task::Sync | Task::Checkpoint | Task::Prune => None,
             }),
-            [DegradedCause::StoreDenied(Denied::Permission)]
+            [DegradedCause::StoreDenied]
         );
     }
 }

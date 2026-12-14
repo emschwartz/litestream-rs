@@ -63,7 +63,13 @@ fn before_a_long_compaction() -> (Rig, Actor) {
 }
 
 fn compacting(actor: &Actor) -> bool {
-    matches!(&actor.engine.sliced, Some((Job::Compact(_), _)))
+    matches!(
+        &actor.engine.sliced,
+        Some(SlicedJob {
+            job: Job::Compact(_),
+            ..
+        })
+    )
 }
 
 /// The compaction is part-way when a tick ends with its upload open: a commit made then is
@@ -191,15 +197,12 @@ fn a_compaction_whose_upload_waits_for_its_parts_is_no_slice() {
     let (mut rig, mut actor) = before_a_long_compaction();
     let now = T0 + 60_000;
     part_way(&mut rig, &mut actor, now);
-    let sent = actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    let sent = actor.engine.slicing().map(|s| s.handoff().sent);
     rig.remote.flights.lock().unwrap().extend([Flight::Full; 3]);
     let tick = rig.tick(&mut actor, now);
     assert!(actor.awaits_parts(), "{tick:?}");
     assert_ne!(next_of(&tick), Some(Next::Now), "{tick:?}");
-    assert_eq!(
-        actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent),
-        sent
-    );
+    assert_eq!(actor.engine.slicing().map(|s| s.handoff().sent), sent);
     assert!(
         until_compacted(&mut rig, &mut actor, now, 2_000).is_some(),
         "a compaction that waited for its parts was never written"
@@ -245,7 +248,7 @@ fn a_slice_that_hands_bytes_over_before_it_waits_is_the_ticks_unit() {
         if newest(&rig, Level::ONE).is_some() {
             break;
         }
-        let before = actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+        let before = actor.engine.slicing().map(|s| s.handoff().sent);
         // The slice's first question about its parts finds room; any after it, a part.
         rig.remote
             .flights
@@ -254,7 +257,7 @@ fn a_slice_that_hands_bytes_over_before_it_waits_is_the_ticks_unit() {
             .extend([Flight::Idle, Flight::Full]);
         let tick = rig.tick(&mut actor, now);
         rig.remote.flights.lock().unwrap().clear();
-        let Some((_, sliced)) = actor.engine.sliced.as_ref() else {
+        let Some(sliced) = actor.engine.slicing() else {
             continue;
         };
         if sliced.handoff().waits && Some(sliced.handoff().sent) != before {
@@ -281,7 +284,7 @@ fn the_staging_prune_waits_for_a_merge_reading_staged_copies() {
     let (mut rig, mut actor) = before_a_long_compaction();
     let now = T0 + 60_000;
     part_way(&mut rig, &mut actor, now);
-    let reads_staging = |actor: &Actor| matches!(&actor.engine.sliced, Some((_, s)) if matches!(&**s, Sliced::Merge(m) if m.reads_staging()));
+    let reads_staging = |actor: &Actor| matches!(actor.engine.slicing(), Some(Sliced::Merge(m)) if m.reads_staging());
     assert!(reads_staging(&actor));
     // As if level 1 already held the newest staged file and no prune had run since: the files
     // below it may go, but for the merge reading them.
@@ -300,9 +303,9 @@ fn a_staged_copy_lost_part_way_starts_the_merge_again_from_the_replica() {
     let now = T0 + 60_000;
     part_way(&mut rig, &mut actor, now);
     rig.tick(&mut actor, now);
-    let reads_staging = |actor: &Actor| matches!(&actor.engine.sliced, Some((_, s)) if matches!(&**s, Sliced::Merge(m) if m.reads_staging()));
+    let reads_staging = |actor: &Actor| matches!(actor.engine.slicing(), Some(Sliced::Merge(m)) if m.reads_staging());
     assert!(reads_staging(&actor));
-    let sent = actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    let sent = actor.engine.slicing().map(|s| s.handoff().sent);
     assert!(sent > Some(0));
     let key = Rig::files(&rig.remote, Level::ZERO)
         .iter()
@@ -321,7 +324,7 @@ fn a_staged_copy_lost_part_way_starts_the_merge_again_from_the_replica() {
     }
     assert!(compacting(&actor), "the merge ended");
     assert!(!reads_staging(&actor));
-    assert!(actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent) < sent);
+    assert!(actor.engine.slicing().map(|s| s.handoff().sent) < sent);
     assert!(until_compacted(&mut rig, &mut actor, now, 2_000).is_some());
     assert_eq!(
         rig.remote.inner.scratch(),
@@ -358,4 +361,169 @@ fn a_file_put_whole_beside_a_compaction_counts_ahead_of_the_wal_step() {
         assert!(ahead <= state::FAIR_SHARE, "{ahead} ticks in a row sent");
     }
     assert!(uploads > 1, "no file went up beside the compaction");
+}
+/// A compaction's slice leaves the turn flag set for as long as the compaction is part-way, and
+/// the flag is false once it has ended.
+#[test]
+fn a_compactions_slice_sets_the_turn_flag_and_its_end_drops_it() {
+    let (mut rig, mut actor) = before_a_long_compaction();
+    let mut slices = 0;
+    for _ in 0..2_000 {
+        let tick = rig.tick(&mut actor, T0 + 60_000);
+        if !compacting(&actor) {
+            assert!(!went_last(&actor), "{tick:?}");
+            if newest(&rig, Level::ONE).is_some() {
+                assert!(slices > 8, "{slices} slices");
+                return;
+            }
+            continue;
+        }
+        slices += 1;
+        assert!(
+            matches!(event(&tick), Some(Event::Sending { .. })),
+            "{tick:?}"
+        );
+        assert!(went_last(&actor), "{tick:?}");
+    }
+    panic!("the compaction never ended");
+}
+
+/// A tick that asked the store for a job part-way is never reported idle, however it ended: a
+/// slice that read inputs and then found its upload's parts in the way sent nothing and still
+/// spent the tick (an idle tick is the one that asks the store nothing).
+#[test]
+fn a_tick_that_asked_the_store_for_a_compaction_is_not_idle() {
+    let (mut rig, mut actor) = before_a_long_compaction();
+    let now = T0 + 60_000;
+    part_way(&mut rig, &mut actor, now);
+    let mut asked_and_sent_nothing = 0;
+    for n in 0..2_000 {
+        if !compacting(&actor) {
+            break;
+        }
+        // After a send the parts are in the way once more; a tick after one that waited finds
+        // them in the way, then clear.
+        let script: &[Flight] = if !actor.awaits_parts() && n % 4 < 2 {
+            &[Flight::Idle, Flight::Full, Flight::Full, Flight::Full]
+        } else if n % 2 == 0 {
+            &[Flight::Full; 4]
+        } else {
+            &[]
+        };
+        rig.remote.flights.lock().unwrap().extend(script);
+        let (calls, sent) = (store_calls(&rig), handed(&actor));
+        let tick = rig.tick(&mut actor, now);
+        rig.remote.flights.lock().unwrap().clear();
+        if store_calls(&rig) > calls {
+            assert_ne!(event(&tick), Some(&Event::Idle), "{tick:?}");
+            asked_and_sent_nothing += usize::from(handed(&actor) == sent);
+        }
+    }
+    assert!(
+        asked_and_sent_nothing > 0,
+        "no tick asked the store and sent nothing"
+    );
+}
+
+/// Simulator seed 0x4bb59f6e2f3cf022: a small merge whose output was all sent, create-only, and
+/// waits for its last part when the store refuses create-only writes. The next slice aborts the
+/// output, reads the inputs again, begins it as a replace and sends the same bytes: that tick
+/// asked the store for reads, a begin and a part, and is not idle (docs/decisions/D479.md).
+#[test]
+fn a_merge_begun_again_as_a_replace_that_sends_what_it_sent_is_not_idle() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(cfg());
+    rig.settle(&mut actor, T0);
+    rig.follow(&mut actor, T0, 20);
+    let pages: Vec<_> = (1..=3).map(|n| (pg(n), noise(n))).collect();
+    rig.wal.append_tx(&pages, nz(3));
+    rig.settle(&mut actor, T0 + 1);
+    let now = T0 + 60_000;
+    // The first output is sent whole and its last part is in the way.
+    for _ in 0..100 {
+        rig.remote
+            .flights
+            .lock()
+            .unwrap()
+            .extend([Flight::Idle, Flight::Full, Flight::Full]);
+        rig.tick(&mut actor, now);
+        rig.remote.flights.lock().unwrap().clear();
+        if compacting(&actor) && actor.awaits_parts() {
+            break;
+        }
+    }
+    assert!(compacting(&actor) && actor.awaits_parts());
+    let (calls, sent) = (store_calls(&rig), handed(&actor));
+    assert!(sent > Some(0), "the refused output sent its bytes");
+    actor.kept.create_only.upload_refused(ts(now));
+    // The parts are answered, so the output begins again, and its last part is in the way again.
+    rig.remote.flights.lock().unwrap().extend([
+        Flight::Idle,
+        Flight::Idle,
+        Flight::Full,
+        Flight::Full,
+        Flight::Full,
+    ]);
+    let tick = rig.tick(&mut actor, now);
+    assert!(compacting(&actor), "{tick:?}");
+    assert!(store_calls(&rig) > calls, "{tick:?}");
+    // The output sent again what the refused one had sent: the counts are equal, which is
+    // what once made the tick read as one that handed nothing over.
+    assert_eq!(handed(&actor), sent, "{tick:?}");
+    assert_ne!(event(&tick), Some(&Event::Idle), "{tick:?}");
+}
+
+/// An engine whose replica holds its first snapshot and a level-0 file of exactly one read
+/// window of staging (128 KiB): its merge reads it whole in one request, and learns that it
+/// ended only from a second that returns no bytes.
+fn before_a_compaction_whose_input_fills_its_window() -> (Rig, Actor) {
+    let mut config = cfg();
+    config.upload.bytes_per_tick = NonZeroU64::new(SLICE).unwrap();
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(config);
+    rig.settle(&mut actor, T0);
+    rig.follow(&mut actor, T0, 20);
+    // Found by search: 246 pages that do not compress and one that does, in part, make the
+    // file 131072 bytes.
+    let mut pages: Vec<_> = (1..=246).map(|n| (pg(n), noise(n))).collect();
+    let mut last = noise(247);
+    last.iter_mut().skip(195).for_each(|byte| *byte = 0);
+    pages.push((pg(247), last));
+    rig.wal.append_tx(&pages, nz(247));
+    rig.settle(&mut actor, T0 + 1);
+    let size = Rig::files(&rig.remote, Level::ZERO)
+        .iter()
+        .map(|f| f.size)
+        .max();
+    assert_eq!(size, Some(131_072), "the input is one window");
+    (rig, actor)
+}
+
+/// A merge whose input ends on its read window's edge reads once more, for no bytes, to learn
+/// it: a slice that does so and then finds its upload's parts in the way asked the store and is
+/// not idle, though it raised no count of bytes read.
+#[test]
+fn a_read_that_returns_no_bytes_is_a_request_that_ends_an_idle_tick() {
+    let (mut rig, mut actor) = before_a_compaction_whose_input_fills_its_window();
+    let now = T0 + 60_000;
+    let mut asked_and_sent_nothing = 0;
+    for n in 0..200 {
+        if newest(&rig, Level::ONE).is_some() {
+            break;
+        }
+        let script: &[Flight] = if n < 4 || n % 2 == 0 {
+            &[Flight::Full; 4]
+        } else {
+            &[]
+        };
+        rig.remote.flights.lock().unwrap().extend(script);
+        let (calls, sent) = (store_calls(&rig), handed(&actor));
+        let tick = rig.tick(&mut actor, now);
+        rig.remote.flights.lock().unwrap().clear();
+        if compacting(&actor) && store_calls(&rig) > calls {
+            assert_ne!(event(&tick), Some(&Event::Idle), "{tick:?}");
+            asked_and_sent_nothing += usize::from(handed(&actor) == sent);
+        }
+    }
+    assert!(asked_and_sent_nothing > 0, "no tick asked and sent nothing");
 }

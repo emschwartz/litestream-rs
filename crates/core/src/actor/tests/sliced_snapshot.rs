@@ -174,7 +174,6 @@ fn a_drain_ends_the_snapshot_part_way() {
         "{ticks:?}"
     );
     assert!(actor.engine.sliced.is_none());
-    assert!(!actor.engine.pages.pinned());
     assert_eq!(newest(&rig, Level::SNAPSHOT), None);
 }
 
@@ -190,10 +189,10 @@ fn a_snapshot_part_way_reads_no_staged_copy() {
     assert!(!sliced.reads_staging());
 }
 
-/// A failed slice ends the snapshot and lets the pin go; the job is retried from its first
+/// A failed slice ends the snapshot; the job is retried from its first
 /// page on its own schedule.
 #[test]
-fn a_failed_slice_ends_the_snapshot_and_lets_the_pin_go() {
+fn a_failed_slice_ends_the_snapshot() {
     let (mut rig, mut actor) = before_a_long_snapshot();
     part_way(&mut rig, &mut actor);
     rig.remote
@@ -209,7 +208,6 @@ fn a_failed_slice_ends_the_snapshot_and_lets_the_pin_go() {
     }
     assert!(failed);
     assert!(actor.engine.sliced.is_none());
-    assert!(!actor.engine.pages.pinned());
     assert_eq!(newest(&rig, Level::SNAPSHOT), None);
 }
 
@@ -220,7 +218,7 @@ fn a_failed_slice_ends_the_snapshot_and_lets_the_pin_go() {
 fn a_snapshot_whose_upload_waits_for_its_parts_is_no_slice() {
     let (mut rig, mut actor) = before_a_long_snapshot();
     part_way(&mut rig, &mut actor);
-    let sent = actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    let sent = actor.engine.slicing().map(|s| s.handoff().sent);
     rig.remote.flights.lock().unwrap().extend([Flight::Full; 3]);
     let tick = rig.tick(&mut actor, T0);
     assert!(actor.awaits_parts(), "{tick:?}");
@@ -229,10 +227,7 @@ fn a_snapshot_whose_upload_waits_for_its_parts_is_no_slice() {
         "{tick:?}"
     );
     assert_ne!(next_of(&tick), Some(Next::Now), "{tick:?}");
-    assert_eq!(
-        actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent),
-        sent
-    );
+    assert_eq!(actor.engine.slicing().map(|s| s.handoff().sent), sent);
     for _ in 0..200 {
         if newest(&rig, Level::SNAPSHOT).is_some() {
             break;
@@ -297,60 +292,6 @@ fn a_snapshot_leaves_the_wal_step_a_tick_after_each_share_of_slices() {
     rig.tick(&mut actor, T0);
 }
 
-/// After a boot the read-back reads only the header and the tail (the index size field and the
-/// trailer) of each level's newest file: two ranged reads a file, and nothing of a long
-/// snapshot's body (`docs/decisions/D272.md`).
-#[test]
-fn a_boot_reads_back_only_the_header_and_tail_of_each_newest_file() {
-    let (mut rig, mut actor) = before_a_long_snapshot();
-    for _ in 0..1_000 {
-        if newest(&rig, Level::SNAPSHOT).is_some() {
-            break;
-        }
-        rig.tick(&mut actor, T0);
-    }
-    let snapshot = *Rig::files(&rig.remote, Level::SNAPSHOT).last().unwrap();
-    assert!(snapshot.size > 20 * SLICE, "{snapshot:?}");
-    let files = Level::ALL
-        .iter()
-        .skip(1)
-        .filter(|level| !Rig::files(&rig.remote, **level).is_empty())
-        .count();
-    let mut actor = Actor::new(cfg());
-    // The boot's own tick compares the newest staged file with the replica's copy, whole.
-    for _ in 0..100 {
-        rig.tick(&mut actor, T0 + 1);
-        if actor.booted() {
-            break;
-        }
-    }
-    let (bytes, requests) = (rig.remote.read_bytes(), rig.remote.requests_made());
-    for _ in 0..100 {
-        if !actor.engine.maintain.read_back_owed {
-            break;
-        }
-        rig.tick(&mut actor, T0 + 1);
-    }
-    assert!(
-        !actor.engine.maintain.read_back_owed,
-        "the read-back never ended"
-    );
-    let gets: usize = rig
-        .remote
-        .requests_from(requests)
-        .iter()
-        .filter(|((request, _), _)| *request == Request::Get)
-        .map(|(_, n)| *n)
-        .sum();
-    assert_eq!(gets, 2 * files);
-    let most = u64::try_from(files * (lsr_ltx::HEADER_LEN + lsr_ltx::INDEX_TAIL_LEN + 1)).unwrap();
-    assert!(
-        rig.remote.read_bytes() - bytes <= most,
-        "{} bytes",
-        rig.remote.read_bytes() - bytes
-    );
-}
-
 /// A file of many slices put in flight while the snapshot is part-way: the WAL step has staged
 /// it, and the next tick sends its first slice.
 fn file_in_flight_beside_the_snapshot(rig: &mut Rig, actor: &mut Actor) {
@@ -404,7 +345,7 @@ fn a_file_in_flight_and_a_snapshot_part_way_take_turns() {
     let (mut rig, mut actor) = before_a_long_snapshot();
     part_way(&mut rig, &mut actor);
     file_in_flight_beside_the_snapshot(&mut rig, &mut actor);
-    let job_sent = |actor: &Actor| actor.engine.sliced.as_ref().map(|(_, s)| s.handoff().sent);
+    let job_sent = |actor: &Actor| actor.engine.slicing().map(|s| s.handoff().sent);
     let mut turns = Vec::new();
     for _ in 0..12 {
         let (file, job) = (actor.engine.in_flight.sent(), job_sent(&actor));
@@ -421,4 +362,55 @@ fn a_file_in_flight_and_a_snapshot_part_way_take_turns() {
     // The file sent its first slice last; the snapshot has the next, and so on.
     let expected: Vec<_> = (0..12).map(|n| (n % 2 == 1, n % 2 == 0)).collect();
     assert_eq!(turns, expected);
+}
+/// The turn flag is the job's own: its slice leaves it set, a slice of the file in flight clears
+/// it, and it is false whenever no job is part-way, so a job that ended on its own slice leaves
+/// no turn for the next one.
+#[test]
+fn a_jobs_slice_sets_the_turn_flag_a_files_slice_clears_it_and_the_jobs_end_drops_it() {
+    let (mut rig, mut actor) = before_a_long_snapshot();
+    part_way(&mut rig, &mut actor);
+    assert!(went_last(&actor), "the slice that began it went last");
+    file_in_flight_beside_the_snapshot(&mut rig, &mut actor);
+    let job_sent = |actor: &Actor| actor.engine.slicing().map(|s| s.handoff().sent);
+    for _ in 0..12 {
+        let (file, job) = (actor.engine.in_flight.sent(), job_sent(&actor));
+        rig.tick(&mut actor, T0);
+        let job_went = job_sent(&actor) != job;
+        assert_ne!(actor.engine.in_flight.sent() != file, job_went);
+        assert_eq!(went_last(&actor), job_went);
+    }
+    for _ in 0..2_000 {
+        let job = job_sent(&actor);
+        let tick = rig.tick(&mut actor, T0);
+        if actor.engine.sliced.is_none() {
+            assert!(!went_last(&actor), "{tick:?}");
+            return;
+        }
+        if job_sent(&actor) != job {
+            assert!(went_last(&actor), "{tick:?}");
+        }
+    }
+    panic!("the snapshot never ended");
+}
+
+/// A job dropped part-way, by the abort the engine runs before a rebuild, a stop or a request
+/// that replaces it, leaves no job and no turn.
+#[test]
+fn a_job_dropped_part_way_leaves_no_turn() {
+    let part_way_job = || {
+        let (mut rig, mut actor) = before_a_long_snapshot();
+        part_way(&mut rig, &mut actor);
+        assert!(went_last(&actor));
+        (rig, actor)
+    };
+    let (_rig, mut actor) = part_way_job();
+    block_on(actor.end_sliced());
+    assert!(actor.engine.sliced.is_none() && !went_last(&actor));
+    let (_rig, mut actor) = part_way_job();
+    actor.rebuild();
+    assert!(actor.engine.sliced.is_none() && !went_last(&actor));
+    let (_rig, mut actor) = part_way_job();
+    actor.stop(StopCause::StoreRefused);
+    assert!(actor.engine.sliced.is_none() && !went_last(&actor));
 }

@@ -70,9 +70,6 @@ pub enum Bound {
     DrainTicks,
     /// Ticks in one drain that sent a slice of a staged file ([`crate::run`]'s `drain_slices`).
     DrainSlices,
-    /// Ticks in a row of one identity check after the last boot: each reads a tick's bytes of
-    /// the replica or finishes a file of it (`docs/decisions/D510.md`).
-    IdentityCheckTicks,
     /// Times a drain was asked again after its deadline.
     DrainsAskedAgain,
     /// Attempts a commit took to reach the replica under a rate of failing requests.
@@ -129,7 +126,6 @@ impl fmt::Display for Bound {
             Self::UploadBuffer => "upload buffer",
             Self::DrainTicks => "ticks to drain",
             Self::DrainSlices => "slices to drain",
-            Self::IdentityCheckTicks => "ticks of one identity check",
             Self::DrainsAskedAgain => "drains asked again",
             Self::DrainAttempts => "attempts to drain",
             Self::CleanAttemptsUnpublished => {
@@ -282,14 +278,6 @@ pub enum Violation {
         /// The first page that differs, or one past the shorter database.
         first_diff: u32,
     },
-    /// The engine deleted a replica object as rotten whose stored bytes are
-    /// sound, after fewer than two reads that returned other bytes: one bad
-    /// read is evidence about the read, not the object.
-    #[error("{key} was deleted as rotten on one bad read of sound bytes")]
-    DeletedOnOneRead {
-        /// The object.
-        key: String,
-    },
     /// The engine announced or staged a snapshot that no fault, damage or
     /// request since the evidence it overturns forces: a needless full upload
     /// (see `crate::needless_snapshot`).
@@ -310,14 +298,10 @@ pub enum Violation {
         /// The forcings in effect.
         window: Vec<crate::forcing::Forcing>,
     },
-    /// A provider refused a request with an answer an operator fixes one way
-    /// ([`crate::remote::expected_denial`]), and the engine reported no refusal, or another.
-    #[error(
-        "the store refused with what an operator fixes as {expected:?}; the engine reported {got}"
-    )]
+    /// A provider refused a request ([`crate::remote::refuses`]), and the engine reported no
+    /// refusal.
+    #[error("the store refused a request; the engine reported {got}")]
     DenialMisreported {
-        /// The refusal the answer means.
-        expected: lsr_core::Denied,
         /// What the engine's tasks reported after the tick.
         got: String,
     },
@@ -1117,9 +1101,6 @@ pub struct Ground<'a> {
     /// Keys the engine may delete whatever their age: commits the store
     /// reported failed or wrong.
     pub exempt: &'a [FileKey],
-    /// Keys the engine may have deleted as a repair it could not announce: the deletes' judge
-    /// excuses these too, and no other check does.
-    pub repaired_unheard: &'a [FileKey],
     /// Transactions taken from the replica for good from outside (a bucket
     /// rollback): a gap over one of them is the loss, not a bug.
     pub lost: &'a BTreeSet<Txid>,
@@ -1159,7 +1140,6 @@ impl Default for Ground<'_> {
             staging: None,
             retention: None,
             exempt: &[],
-            repaired_unheard: &[],
             lost: &NONE_LOST,
             taint: None,
             damaged: &[],
@@ -1258,8 +1238,7 @@ pub fn check_with(
         out.stamps = as_of::stamps(recorder, staging, span)?;
     }
     if let Some(windows) = ground.retention {
-        let exempt = [ground.exempt, ground.repaired_unheard].concat();
-        out.deletes = retention::deletes(recorder.events(), windows, &exempt)?;
+        out.deletes = retention::deletes(recorder.events(), windows, ground.exempt)?;
     }
     judge.all(latest, &mut out)?;
     judge.paths(latest, &mut out)?;

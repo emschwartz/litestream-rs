@@ -1,23 +1,24 @@
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2841,10 +2841,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index a21d42d11..eeb6589cd 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -252,10 +252,7 @@ impl Actor {
                  }
                  MaintainedEvent::Deleted(count)
              }
 -            // The job did nothing, so it ends no degraded state.
 -            Outcome::Replan { .. } => {
--                return self.ran_maintained(MaintainedEvent::Replan, created_at_read, now);
+-                return self.ran_maintained(MaintainedEvent::Replan, now);
 -            }
 +            Outcome::Replan { .. } => MaintainedEvent::Replan,
              Outcome::Failed(err) => {
                  let fault = Fault::from_maintain(&err);
-                 self.owe_read_back(fault);
-@@ -2965,6 +2962,7 @@ impl Actor {
+                 // Running a merge over a damaged input again reads every input again; Go does
+@@ -399,6 +396,7 @@ impl Actor {
              // The listing changed under the job; the next listing is what to plan from.
              Outcome::Replan { .. } | Outcome::Deleted { .. } => {
                  self.engine.maintain.remembered.owe_full();
 +                self.maintained(now);
                  let event = MaintainedEvent::Replan;
-                 self.ran_maintained(event, created_at_read, now)
+                 self.ran_maintained(event, now)
              }
- 

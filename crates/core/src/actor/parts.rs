@@ -18,11 +18,10 @@
 use std::num::NonZeroU32;
 
 use lsr_ltx::{PageSize, Timestamp, Txid};
-use lsr_wal::CommittedEnd;
+use lsr_wal::{CommittedEnd, Salts};
 
 use super::ActorConfig;
 use super::clock::EngineClock;
-use super::lag::OwnFrame;
 use super::local::{LocalAt, LocalTry};
 use super::once::FinalSnapshot;
 use super::once_retention::FinalRetention;
@@ -30,18 +29,15 @@ use super::state::{Live, Maintain, Phase, Tasks};
 use crate::app::AppCheckpointObserver;
 use crate::checkpoint::CheckpointState;
 use crate::counts::WorkCounts;
-use crate::created_at::Known;
-use crate::failstop::{Lag, QuietFiles, WalMark};
 use crate::fault::{Next, SnapshotCause, SnapshotCounts, StopCause};
-use crate::identity::Check;
+use crate::known::Known;
 use crate::layout::FileKey;
 use crate::maintain::{Job, Merging};
-use crate::pages::PageChecksumTable;
-use crate::position::Position;
+use crate::position::{Position, WalFileLen};
 use crate::publish::Handoff;
 use crate::reach::{ReplicaReach, Takeovers};
 use crate::snapshot::Snapshotting;
-use crate::store::Denied;
+use crate::source::CommittedRead;
 use crate::upload::InFlight;
 use crate::witness::{Sent, Witnesses};
 
@@ -193,14 +189,15 @@ pub(super) struct Kept {
     /// The replica's newest transaction when a boot refused to build on files
     /// nothing vouched for: what the stop reports.
     pub(super) refused_through: Option<Txid>,
-    /// The fail-stop clock (`crate::failstop`): reports, kept across boots so a rebuild does not
-    /// restart it.
-    pub(super) lag: Lag,
+    /// The stamp of the oldest staged file the replica lacked at the last booted tick: the
+    /// unreplicated-since gauge. Kept across rebuilds, so a rebuilt engine that has not booted
+    /// yet does not report the lag as gone.
+    pub(super) unreplicated_since: Option<Timestamp>,
     /// Whether any engine of this process has booted, so listed the replica once. A rebuild
     /// keeps it: fail-stop's refusal at boot is about this process, not this engine.
     pub(super) listed: bool,
     /// The last boot failure before the first listing was the store refusing access.
-    pub(super) refused_at_boot: Option<Denied>,
+    pub(super) refused_at_boot: bool,
     /// When the current run of boot attempts that failed, none by a refusal, began (the first
     /// failure after the last refusal, or after the start). Only a run that outlasts
     /// `BOOT_UNDECIDED_BOUND` without a decision judges the boot and lets the application
@@ -209,17 +206,6 @@ pub(super) struct Kept {
     /// The run above has outlasted the bound and the last failure was not a refusal, as of
     /// the last tick: the boot is judged without having decided.
     pub(super) boot_overdue: bool,
-    /// Pending staged files that hold no commit of the application's: a file that changes no
-    /// page, or a snapshot for a doubt alone staged while nothing was off the replica. They are
-    /// not lag (`actor::lag`). At most one per pending file, so bounded by the witness tokens.
-    pub(super) quiet: QuietFiles,
-    /// Where the WAL ended when a snapshot owed for a doubt alone was first observed, with
-    /// every staged file on the replica: frames up to it are not lag (`actor::lag`).
-    pub(super) doubt_baseline: Option<WalMark>,
-    /// Where the synced position and the WAL ended just after a PASSIVE checkpoint of the
-    /// engine's own that restarted nothing: the frames between are the engine's bump frame, no
-    /// commit of the application's, so they are not lag (`actor::lag`).
-    pub(super) own_frame: Option<OwnFrame>,
     /// Recoveries that found a commit abandoned after the read lock was taken: a report,
     /// kept across rebuilds, since the snapshot that follows names only the generation change.
     pub(super) read_lock_violations: u64,
@@ -227,9 +213,6 @@ pub(super) struct Kept {
     /// permission, and the process does not ask again: the sweep is best effort. Kept across
     /// rebuilds.
     pub(super) scratch_sweep_denied: bool,
-    /// Since when the staging disk had less free space than the newest whole-database copy
-    /// could take, while that copy may still be in staging: a report (`Actor::degraded`).
-    pub(super) staging_short: Option<Timestamp>,
     /// Whether this process may still try the local course (`super::local`). Kept across
     /// rebuilds: the try reads every staged file, so it is made once.
     pub(super) local: LocalTry,
@@ -255,17 +238,13 @@ impl Kept {
             final_retention: FinalRetention::NotAsked,
             takeovers: Takeovers::default(),
             refused_through: None,
-            lag: Lag::default(),
+            unreplicated_since: None,
             listed: false,
-            refused_at_boot: None,
+            refused_at_boot: false,
             boot_failing_since: None,
             boot_overdue: false,
-            quiet: QuietFiles::new(),
-            doubt_baseline: None,
-            own_frame: None,
             read_lock_violations: 0,
             scratch_sweep_denied: false,
-            staging_short: None,
             local: LocalTry::Open,
         }
     }
@@ -293,17 +272,13 @@ impl Kept {
             final_retention,
             takeovers,
             refused_through,
-            lag,
+            unreplicated_since,
             listed,
             refused_at_boot,
             boot_failing_since,
             boot_overdue,
-            quiet: _,
-            doubt_baseline: _,
-            own_frame,
             read_lock_violations,
             scratch_sweep_denied,
-            staging_short,
             local,
         } = self;
         Self {
@@ -326,20 +301,13 @@ impl Kept {
             final_retention: final_retention.clone(),
             takeovers: takeovers.rebuilt(),
             refused_through: *refused_through,
-            lag: *lag,
+            unreplicated_since: *unreplicated_since,
             listed: *listed,
             refused_at_boot: *refused_at_boot,
             boot_failing_since: *boot_failing_since,
             boot_overdue: *boot_overdue,
-            // Beliefs about staged files: the rebuilt engine's boot judges them again.
-            quiet: QuietFiles::new(),
-            doubt_baseline: None,
-            // A fact about the WAL, not a belief about staged files: it holds while the
-            // rebuilt engine's synced position is where it was noted (`actor::lag`).
-            own_frame: *own_frame,
             read_lock_violations: *read_lock_violations,
             scratch_sweep_denied: *scratch_sweep_denied,
-            staging_short: *staging_short,
             local: *local,
         }
     }
@@ -357,6 +325,32 @@ impl Kept {
     pub(super) fn asked(&self) -> Option<SnapshotCause> {
         self.snapshot_asked
             .then_some(SnapshotCause::OperatorRequested)
+    }
+}
+
+/// The reads of a step that found the wal-index reset ahead of the WAL header: the index, the
+/// header's salts and the file's length. Recovery finding the same again after a snapshot taken
+/// under them (the old generation's frames still in the file) is a verdict that snapshot acted
+/// on. Built only from such a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResetRead {
+    committed: CommittedRead,
+    header: Salts,
+    len: Option<WalFileLen>,
+}
+
+impl ResetRead {
+    /// The reads, if the index read is reset ahead of a header with these salts.
+    pub(super) fn of(
+        committed: CommittedRead,
+        header: Salts,
+        len: Option<WalFileLen>,
+    ) -> Option<Self> {
+        committed.reset_ahead_of(header).then_some(Self {
+            committed,
+            header,
+            len,
+        })
     }
 }
 
@@ -399,7 +393,31 @@ pub(super) enum Course {
         tail: Tail,
         /// Set when the next sync is a snapshot all the same.
         snapshot: Option<SnapshotCause>,
+        /// The cap the newest staged file owes.
+        cap: Cap,
     },
+}
+
+/// The cap a bridge owes (`crate::sync::Step::Cap`). Only a course that follows a position can
+/// owe one: a snapshot to come stages its own file, and a course not yet booted has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cap {
+    /// The newest staged file names one id: nothing is owed.
+    Settled,
+    /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
+    /// holds nothing new.
+    Owed,
+}
+
+impl Cap {
+    /// What a staged file owes: the cap, when it takes more than one id.
+    pub(super) fn after(file: &FileKey) -> Self {
+        if file.range().min() == file.range().max() {
+            Self::Settled
+        } else {
+            Self::Owed
+        }
+    }
 }
 
 impl Course {
@@ -445,6 +463,15 @@ impl Course {
         }
     }
 
+    /// The cap owed. A local course stages from what it knows of the WAL and never a bridge,
+    /// which needs the replica's newest id.
+    pub(super) const fn cap(&self) -> Cap {
+        match self {
+            Self::At { cap, .. } => *cap,
+            Self::Unbooted | Self::Local(_) | Self::Snapshot { .. } => Cap::Settled,
+        }
+    }
+
     /// Makes the next sync a snapshot for `cause`; with `keep`, a cause
     /// already pending stays. An unbooted engine has no next sync yet, and a
     /// local course leaves its snapshots to the boot.
@@ -463,15 +490,24 @@ impl Course {
     }
 
     /// The position moved, by a sync step or a checkpoint's; a pending
-    /// snapshot goes when `wrote_pending` says the step staged it.
-    pub(super) fn moved(&mut self, position: Position, tail: Tail, wrote_pending: bool) {
+    /// snapshot goes when `wrote_pending` says the step staged it. The cap stands as it was
+    /// unless the move staged a file, and `staged` says what that file owes.
+    pub(super) fn moved(
+        &mut self,
+        position: Position,
+        tail: Tail,
+        wrote_pending: bool,
+        staged: Option<Cap>,
+    ) {
         let snapshot = self.pending().filter(|_| !wrote_pending);
+        let cap = staged.unwrap_or_else(|| self.cap());
         *self = match self {
             Self::Local(at) => Self::Local(at.moved(position, tail)),
             Self::Unbooted | Self::Snapshot { .. } | Self::At { .. } => Self::At {
                 position,
                 tail,
                 snapshot,
+                cap,
             },
         };
     }
@@ -494,8 +530,6 @@ pub(super) struct Engine {
     /// The replica's page size, one per prefix; `None` while the replica and
     /// staging are both empty.
     pub(super) page_size: Option<PageSize>,
-    /// What each database-file page should hold (`crate::pages`).
-    pub(super) pages: PageChecksumTable,
     pub(super) checkpoint: CheckpointState,
     pub(super) gate: Next,
     /// Checkpoints in a row that found the write lock busy at their barrier
@@ -509,9 +543,9 @@ pub(super) struct Engine {
     pub(super) maintain: Maintain,
     /// Staged level-0 files through this transaction were pruned (W3).
     pub(super) pruned: Option<Txid>,
-    /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
-    /// holds nothing new (the cap, [`crate::sync::Step::Cap`]).
-    pub(super) cap_owed: bool,
+    /// What the last snapshot step read, when the wal-index was reset ahead of the WAL header
+    /// then; `None` after a snapshot under any other read.
+    pub(super) snapshot_read: Option<ResetRead>,
     /// The uploader's tokens for the pending staged files (`crate::witness`):
     /// held in memory only, so a new engine witnesses again at boot.
     pub(super) witnesses: Witnesses,
@@ -539,15 +573,8 @@ pub(super) struct Engine {
     /// WAL until it is whole, and one counted apart from the other would take the turn the
     /// other left.
     pub(super) slices_ahead: u32,
-    /// The maintenance job part-way to the replica, if any, and the job it is. In memory
-    /// only, as a send is.
-    pub(super) sliced: Option<(Job, Box<Sliced>)>,
-    /// The job's slice was the upload step's last turn: an upload with work goes before the
-    /// job's next slice, so the two take turns inside a share and neither waits for the
-    /// other to end.
-    pub(super) job_went_last: bool,
-    /// The boot's identity check across its ticks (`crate::identity`). In memory only.
-    pub(super) identity: Option<Check>,
+    /// The maintenance job part-way to the replica, if any. In memory only, as a send is.
+    pub(super) sliced: Option<SlicedJob>,
 }
 
 /// A maintenance job that goes to the replica a slice a tick, the engine syncing and uploading
@@ -594,9 +621,44 @@ impl Sliced {
     }
 }
 
+/// A maintenance job part-way to the replica: the job, what it has sent, and whose turn it
+/// left. One value, so nothing of the job outlives it.
+#[derive(Debug)]
+pub(super) struct SlicedJob {
+    pub(super) job: Job,
+    pub(super) sliced: Box<Sliced>,
+    /// The job's slice was the upload step's last turn: an upload with work goes before the
+    /// job's next slice, so the two take turns inside a share and neither waits for the
+    /// other to end.
+    pub(super) went_last: bool,
+}
+
+impl SlicedJob {
+    /// A job just begun: no slice has gone yet.
+    pub(super) fn begun(job: Job, sliced: Sliced) -> Self {
+        Self {
+            job,
+            sliced: Box::new(sliced),
+            went_last: false,
+        }
+    }
+}
+
 impl Engine {
     pub(super) fn slicing(&self) -> Option<&Sliced> {
-        self.sliced.as_ref().map(|(_, sliced)| &**sliced)
+        self.sliced.as_ref().map(|job| &*job.sliced)
+    }
+
+    /// Whether a job part-way sent the last slice.
+    pub(super) fn job_went_last(&self) -> bool {
+        self.sliced.as_ref().is_some_and(|job| job.went_last)
+    }
+
+    /// Records whose turn the last was, when a job is part-way.
+    pub(super) fn set_job_went_last(&mut self, went_last: bool) {
+        if let Some(job) = &mut self.sliced {
+            job.went_last = went_last;
+        }
     }
 
     /// An engine that knows nothing and boots on its first tick.
@@ -604,7 +666,6 @@ impl Engine {
         Self {
             course: Course::Unbooted,
             page_size: None,
-            pages: PageChecksumTable::new(),
             // Replaced at boot, when the time is known.
             checkpoint: CheckpointState::boot(Timestamp::from_unix_millis(0)),
             gate: Next::Now,
@@ -613,7 +674,7 @@ impl Engine {
             in_flight: InFlight::default(),
             maintain: Maintain::default(),
             pruned: None,
-            cap_owed: false,
+            snapshot_read: None,
             witnesses: Witnesses::new(),
             held_at_cap: None,
             sent: Sent::default(),
@@ -623,8 +684,6 @@ impl Engine {
             syncs_ahead: 0,
             slices_ahead: 0,
             sliced: None,
-            job_went_last: false,
-            identity: None,
         }
     }
 }

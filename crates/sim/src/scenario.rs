@@ -7,17 +7,11 @@
 //! arm per [`SnapshotCause`] and no wildcard: a new cause does not compile
 //! until it names its scenarios.
 //!
-//! A scenario runs under one set of [`Responses`], the default unless
-//! [`Scenario::under`] says otherwise. [`Expect::Stopped`] reads that set: a
-//! cause whose response is to stop must stop the engine, one whose response
-//! is to keep trying must degrade a task, and [`Expect::Recovered`] then asks
-//! for that task to recover once the fault clears (it is skipped where the
-//! engine stops). So one list of expectations states both behaviours, and the
-//! fault tests run each persistent fault's scenarios under both presets.
+//! [`Expect::Stopped`] reads [`DegradedCause::stops`]: a cause that stops the engine must stop
+//! it, any other must degrade a task, and [`Expect::Recovered`] then asks for that task to
+//! recover once the fault clears (it is skipped where the engine stops).
 
-use lsr_core::{
-    CheckpointMode, DegradedCause, Level, MaintainedEvent, Responses, SnapshotCause, StopCause,
-};
+use lsr_core::{CheckpointMode, DegradedCause, Level, SnapshotCause, StopCause};
 use lsr_ltx::PageSize;
 
 use crate::generate::{EnvFault, MetaOp, Op, RemoteOp, WalOp};
@@ -55,9 +49,6 @@ pub enum EventMatch {
     WritesHeld,
     /// The clock read earlier than the last time used and was clamped.
     Clamped,
-    /// The read-back after a boot deleted a file of this level that did not
-    /// verify.
-    Repaired(Level),
 }
 
 /// A judgment of a whole run that the expectations cannot make.
@@ -68,25 +59,24 @@ pub type Check = fn(&RunReport) -> Result<(), String>;
 pub enum Expect {
     /// An event.
     Event(EventMatch),
-    /// The engine met this cause: it stopped for it where the scenario's
-    /// responses stop on it, and a task is degraded by it where they keep
-    /// trying.
+    /// The engine met this cause: it stopped for it where the cause stops the engine, and a
+    /// task is degraded by it otherwise.
     Stopped(StopCause),
     /// A task that a kept-trying cause degraded recovered on the same
-    /// engine. Skipped where the scenario's responses stop.
+    /// engine. Skipped where the cause stops the engine.
     Recovered,
     /// The oracle restored and judged the replica and found nothing wrong.
     Oracle,
 }
 
-/// Whether `responses` stop the engine on `cause`; the end of a drain always does.
+/// Whether `cause` stops the engine; the end of a drain always does.
 #[must_use]
-pub fn stops(responses: &Responses, cause: StopCause) -> bool {
-    DegradedCause::of(cause).is_none_or(|cause| responses.stops(cause))
+pub fn stops(cause: StopCause) -> bool {
+    DegradedCause::of(cause).is_none_or(DegradedCause::stops)
 }
 
 impl Expect {
-    fn matches(&self, seen: &Seen, responses: &Responses) -> bool {
+    fn matches(&self, seen: &Seen) -> bool {
         use lsr_core::Event;
         match (self, seen) {
             (
@@ -112,16 +102,9 @@ impl Expect {
                 Self::Event(EventMatch::CheckpointDeferred),
                 Seen::Event(Event::CheckpointDeferred { .. }),
             ) => true,
-            (
-                Self::Event(EventMatch::Repaired(want)),
-                Seen::Event(Event::Maintained {
-                    event: MaintainedEvent::Repaired(key),
-                    ..
-                }),
-            ) => key.level() == *want,
-            (Self::Stopped(want), Seen::Stop(got)) => stops(responses, *want) && want == got,
+            (Self::Stopped(want), Seen::Stop(got)) => stops(*want) && want == got,
             (Self::Stopped(want), Seen::Event(Event::Degraded { cause, .. })) => {
-                !stops(responses, *want) && Some(*want) == cause.stop()
+                !stops(*want) && Some(*want) == cause.stop()
             }
             (Self::Recovered, Seen::Recovered(_)) | (Self::Oracle, Seen::Oracle) => true,
             (Self::Event(_) | Self::Stopped(_) | Self::Recovered | Self::Oracle, _) => false,
@@ -143,28 +126,18 @@ pub struct Scenario {
     /// A judgment of the whole run, for what no single event shows: a call
     /// that must not happen, an order of calls.
     pub check: Option<Check>,
-    /// What each persistent fault does in this run.
-    pub responses: Responses,
     /// The replicator holds the application's writes under this fail-stop setting
     /// ([`crate::run::Opts::write_gate`]); `None` runs no write gate.
     pub write_gate: Option<lsr_core::IfReplicationStops>,
 }
 
 impl Scenario {
-    /// The same scenario under other responses.
-    #[must_use]
-    pub const fn under(mut self, responses: Responses) -> Self {
-        self.responses = responses;
-        self
-    }
-
-    /// Whether the scenario's persistent fault keeps a task trying under its
-    /// responses.
+    /// Whether the scenario's persistent fault keeps a task trying.
     #[must_use]
     pub fn keeps_trying(&self) -> bool {
         self.expect
             .iter()
-            .any(|want| matches!(want, Expect::Stopped(cause) if !stops(&self.responses, *cause)))
+            .any(|want| matches!(want, Expect::Stopped(cause) if !stops(*cause)))
     }
 }
 
@@ -180,7 +153,6 @@ pub fn run_scenario(scenario: &Scenario) -> Result<RunReport, String> {
             .expect
             .iter()
             .any(|e| matches!(e, Expect::Stopped(_))),
-        responses: scenario.responses,
         write_gate: scenario.write_gate,
         ..Opts::default()
     };
@@ -202,7 +174,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<RunReport, String> {
         .enumerate()
         .filter(|(_, want)| keeps_trying || **want != Expect::Recovered);
     for (index, want) in wanted {
-        if !seen.any(|got| want.matches(got, &scenario.responses)) {
+        if !seen.any(|got| want.matches(got)) {
             return Err(format!(
                 "{}: expectation {index} ({want:?}) never showed; seen {:?}",
                 scenario.name, report.seen
@@ -240,9 +212,7 @@ pub fn scenario_of(cause: SnapshotCause) -> &'static [fn() -> Scenario] {
             truncate_failed_after_the_index_reset,
         ],
         SnapshotCause::PrevFrameMismatch => &[wal_rewritten_same_length],
-        SnapshotCause::LastPageMismatch => {
-            &[wal_regrown_same_salts_diff_bytes, meta_wiped_wal_regrown]
-        }
+        SnapshotCause::LastPageMismatch => &[wal_regrown_same_salts_diff_bytes],
         SnapshotCause::LocalRewound { .. } => &[power_loss_wal_rewind],
         SnapshotCause::OperatorRequested => &[cli_snapshot],
         SnapshotCause::StagedUnverified { .. } => &[pending_file_that_does_not_chain],
@@ -290,7 +260,6 @@ fn build(name: &'static str, ops: Vec<Vec<Op>>, expect: Vec<Expect>) -> Scenario
         ops: ops.into_iter().flatten().collect(),
         expect,
         check: None,
-        responses: Responses::GO_LIKE,
         write_gate: None,
     }
 }
@@ -442,22 +411,6 @@ pub fn meta_wiped_wal_restarted() -> Scenario {
     )
 }
 
-/// The staging directory is wiped and the WAL's frames are regrown in the
-/// same generation with other bytes: only the newest staged file's page bytes, read back from
-/// the replica, show it.
-#[must_use]
-pub fn meta_wiped_wal_regrown() -> Scenario {
-    let regrown = vec![
-        Op::Wal(WalOp::RegrowSameSalts(3)),
-        Op::EnvFault(EnvFault::WipeStaging),
-    ];
-    after_restart(
-        "meta_wiped_wal_regrown",
-        regrown,
-        CauseKind::LastPageMismatch,
-    )
-}
-
 /// Issue 329: the replica refuses an upload, so a commit is staged and not uploaded; the process
 /// dies with its meta directory (`WipeStaging`); the application's last close checkpoints
 /// and empties the WAL; the replicator starts with a brand-new meta directory. Nothing local
@@ -501,17 +454,6 @@ pub fn meta_lost_with_commits_not_uploaded() -> Scenario {
 /// replicated; then the backup goes back in place of the database and the working folder is
 /// gone. The expectations are the caller's.
 fn older_copy_history(name: &'static str, later_seq: u32, adopt: bool) -> Scenario {
-    older_copy_history_with(name, later_seq, adopt, true)
-}
-
-/// [`older_copy_history`], with the working folder wiped before the copy goes back or kept.
-fn older_copy_history_with(
-    name: &'static str,
-    later_seq: u32,
-    adopt: bool,
-    wipe_staging: bool,
-) -> Scenario {
-    let wipe = wipe_staging.then_some(Op::EnvFault(EnvFault::WipeStaging));
     build(
         name,
         vec![
@@ -524,12 +466,11 @@ fn older_copy_history_with(
                 },
                 Op::Shutdown,
             ],
-            wipe.into_iter()
-                .chain([
-                    Op::OurReader { begin: false },
-                    Op::PutBackDatabase { adopt },
-                ])
-                .collect(),
+            vec![
+                Op::EnvFault(EnvFault::WipeStaging),
+                Op::OurReader { begin: false },
+                Op::PutBackDatabase { adopt },
+            ],
             vec![Op::Tick],
             ticks(SETTLE),
             vec![Op::Restore],

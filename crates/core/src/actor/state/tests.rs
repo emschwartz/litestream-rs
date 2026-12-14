@@ -1,8 +1,6 @@
 //! One task's retry memory, on its own: what it counts, what a success keeps,
 //! and what a level's own wait clears.
 
-use lsr_ltx::{PageNo, PageSize};
-
 use super::*;
 
 fn ts(n: i64) -> Timestamp {
@@ -26,14 +24,13 @@ fn a_degraded_count_follows_the_retries_after_it() {
     assert_eq!(retry.degraded().map(|d| d.retries), Some(3));
 }
 
-/// A success ends every degradation but a mismatched database page, which
+/// A success ends every degradation but a store without create-only writes, which
 /// stays reported with its count started again.
 #[test]
-fn a_success_keeps_only_a_page_mismatch_and_counts_it_from_one() {
-    let pgno = PageNo::new(3, PageSize::MIN).unwrap();
+fn a_success_keeps_only_a_missing_create_only_write_and_counts_it_from_one() {
     let cases = [
         (DegradedCause::StoreRefused, None),
-        (DegradedCause::DatabasePageMismatch { pgno }, Some(1)),
+        (DegradedCause::ConditionalWritesUnsupported, Some(1)),
     ];
     for (cause, kept) in cases {
         let mut retry = Retry::default();

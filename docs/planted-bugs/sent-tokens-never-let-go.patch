@@ -1,7 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -2233,7 +2233,6 @@
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..2f1f92fe3 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -50,7 +50,6 @@ impl Actor {
          }
          self.kept.tasks.get_mut(Task::Prune).succeed();
          self.engine.pruned = Some(through);

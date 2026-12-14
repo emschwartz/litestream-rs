@@ -357,7 +357,7 @@ fn act_on_short(rig: &mut Rig, actor: &mut Actor, due: Due, now: i64) -> Tick {
         clock: &FakeClock::new(ts(now)),
         notice: &mut |_| {},
     };
-    block_on(actor.act_on(&mut env, due, Some(None), 0, ts(now)))
+    block_on(actor.act_on(&mut env, due, Some(None), ts(now)))
 }
 
 /// The check before the write: a short pass's compaction that would not start right after
@@ -396,7 +396,7 @@ fn a_short_pass_compaction_that_would_leave_a_hole_is_a_bug_and_writes_nothing()
         );
         act_on_short(&mut rig, &mut actor, Due::Run(skipping), T0 + 4000)
     });
-    assert!(matches!(tick, Tick::Stopped(_)), "{tick:?}");
+    assert!(super::degraded_by(&tick, DegradedCause::Bug), "{tick:?}");
     assert_eq!(ranges_at(&rig, 1), one, "the job ran");
     assert_eq!(actor.follows_its_level(&job(&zero)), Ok(()));
 }

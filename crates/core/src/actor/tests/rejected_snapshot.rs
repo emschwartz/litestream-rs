@@ -64,9 +64,9 @@ fn is_rejection(tick: &Tick) -> bool {
 
 /// A snapshot the store took and then refused against its checksum is not deleted: S3 checks
 /// the body before the key, so the key may hold an earlier attempt's sound snapshot
-/// (`docs/decisions/D280.md`). The read-back the refusal owes finds this one sound.
+/// (`docs/decisions/D280.md`).
 #[test]
-fn a_refused_snapshot_is_kept_and_read_back() {
+fn a_refused_snapshot_is_kept() {
     let (mut rig, mut actor) = before_first_snapshot();
     rig.remote
         .inner
@@ -76,62 +76,9 @@ fn a_refused_snapshot_is_kept_and_read_back() {
     let [kept] = Rig::files(&rig.remote, Level::SNAPSHOT)[..] else {
         panic!("the refused snapshot is still listed");
     };
-    assert!(
-        actor.engine.maintain.read_back_owed,
-        "the refusal owes a read-back"
-    );
-    let reads = rig.remote.reads_of(&kept.key);
     let seen = rig.follow(&mut actor, T0, 200);
     no_stop(&seen);
-    assert!(rig.remote.reads_of(&kept.key) > reads, "it was read back");
     assert!(!rig.remote.deleted().contains(&kept.key));
-    assert!(!actor.engine.maintain.read_back_owed);
-    assert_eq!(restored(&rig), 1);
-}
-
-/// The same, for a snapshot read from the database (the first one is built from level 0).
-#[test]
-fn a_refused_database_snapshot_is_kept_and_owes_a_read_back() {
-    let (mut rig, mut actor) = before_first_snapshot();
-    actor.engine.maintain.state.refuse_seed();
-    rig.remote
-        .inner
-        .inject_failure_after_publish(rejected(None));
-    let reads = rig.db.reads();
-    let tick = rig.tick(&mut actor, T0);
-    assert!(is_rejection(&tick), "{tick:?}");
-    assert!(rig.db.reads() > reads, "it read the database");
-    assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
-    assert!(actor.engine.maintain.read_back_owed);
-}
-
-/// A snapshot the store took damaged and then refused: the read-back finds it rotten,
-/// deletes it (the levels below still cover it) and the snapshot is taken again.
-#[test]
-fn a_damaged_snapshot_the_store_refused_is_read_back_and_taken_again() {
-    let (mut rig, mut actor) = before_first_snapshot();
-    rig.remote
-        .inner
-        .inject_failure_after_publish(rejected(None));
-    let tick = rig.tick(&mut actor, T0);
-    assert!(is_rejection(&tick), "{tick:?}");
-    let [bad] = Rig::files(&rig.remote, Level::SNAPSHOT)[..] else {
-        panic!("the refused snapshot is still listed");
-    };
-    super::audit::rot(&rig, &bad);
-    let seen = rig.follow(&mut actor, T0, 200);
-    no_stop(&seen);
-    let repaired = seen.iter().any(|tick| {
-        matches!(
-            event(tick),
-            Some(Event::Maintained {
-                event: MaintainedEvent::Repaired(key),
-                ..
-            }) if *key == bad.key
-        )
-    });
-    assert!(repaired, "{seen:?}");
-    assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
     assert_eq!(restored(&rig), 1);
 }
 
@@ -185,87 +132,6 @@ fn a_snapshot_that_fails_before_its_commit_deletes_nothing() {
         "{tick:?}"
     );
     assert_eq!(rig.remote.deleted(), before);
-}
-
-/// A snapshot the store took at another size than the one sent is this attempt's own, so it
-/// is deleted; when that delete fails, it goes first and holds retention.
-#[test]
-fn a_short_snapshot_that_cannot_be_deleted_goes_first_and_holds_retention() {
-    let (mut rig, mut actor) = before_first_snapshot();
-    rig.remote
-        .inner
-        .inject_failure_after_publish(StoreError::Corrupt {
-            key: None,
-            cause: CorruptCause::CommitSizeMismatch {
-                wrote: 1,
-                stored: 0,
-                removed: false,
-            },
-        });
-    rig.remote
-        .inner
-        .inject_failure(StoreOp::Delete, transient(StoreOp::Delete));
-    let tick = rig.tick(&mut actor, T0);
-    assert!(
-        matches!(
-            event(&tick),
-            Some(Event::Retrying {
-                fault: Fault::UploadAmbiguous,
-                ..
-            })
-        ),
-        "{tick:?}"
-    );
-    let listed = Rig::files(&rig.remote, Level::SNAPSHOT);
-    let [bad] = listed.as_slice() else {
-        panic!("the rejected snapshot is still listed: {listed:?}");
-    };
-    // A later transaction gives the next snapshot another key, so only a
-    // delete removes the rejected one.
-    rig.commit(2);
-    let seen = rig.follow(&mut actor, T0 + 1, 200);
-    no_stop(&seen);
-    let held = seen.iter().any(|tick| {
-        matches!(
-            event(tick),
-            Some(Event::Maintained {
-                event: MaintainedEvent::Waiting {
-                    held: Some(RetentionHold::OutputDistrusted { key }),
-                },
-                ..
-            }) if *key == bad.key
-        )
-    });
-    assert!(held, "retention holds while it is listed: {seen:?}");
-    let deleted = seen
-        .iter()
-        .position(|tick| {
-            matches!(
-                event(tick),
-                Some(Event::Maintained {
-                    event: MaintainedEvent::Deleted(1),
-                    ..
-                })
-            )
-        })
-        .unwrap_or_else(|| panic!("no delete: {seen:?}"));
-    let snapshot = seen
-        .iter()
-        .position(|tick| {
-            matches!(
-                event(tick),
-                Some(Event::Maintained {
-                    event: MaintainedEvent::Snapshot(_),
-                    ..
-                })
-            )
-        })
-        .unwrap_or_else(|| panic!("no snapshot: {seen:?}"));
-    assert!(deleted < snapshot, "{seen:?}");
-    let after = Rig::files(&rig.remote, Level::SNAPSHOT);
-    assert!(!after.contains(bad), "{after:?}");
-    assert_eq!(after.len(), 1);
-    assert_eq!(restored(&rig), 2);
 }
 
 fn created(info: &FileInfo) -> i64 {

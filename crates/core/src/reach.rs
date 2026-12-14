@@ -25,9 +25,8 @@
 
 use lsr_ltx::{Txid, TxidRange};
 
-use crate::layout::FileKey;
 use crate::takeover::TakeoverRecord;
-use crate::upload::UploadState;
+use crate::upload::{MayHaveLanded, UploadState};
 
 /// Whose a listed id is, as far as this engine can tell without reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,10 +204,10 @@ impl ReplicaReach {
         self.upload = state;
     }
 
-    /// This engine asked the store to commit `key`: whatever the answer, the replica may now
+    /// This engine asked the store to commit a file: whatever the answer, the replica may now
     /// hold it.
-    pub(crate) fn asked(&mut self, key: FileKey) {
-        self.sent = self.sent.max(Some(key.range().max()));
+    pub(crate) fn asked(&mut self, landed: MayHaveLanded) {
+        self.sent = self.sent.max(Some(landed.key().range().max()));
     }
 
     /// What the replica was known to hold is gone from it: a listing first, from nothing.
@@ -283,8 +282,6 @@ pub(crate) enum Remember<'a> {
     /// A boot's drop: the takeover record its gate asked for first keeps it, and the engine the
     /// boot builds starts from that record.
     Record,
-    /// A local course's drop: nothing staged on it was ever uploaded.
-    NothingSent,
 }
 
 impl Remember<'_> {
@@ -293,7 +290,7 @@ impl Remember<'_> {
         match self {
             Self::Ledger(reach, vouch) if done => reach.dropped(vouch),
             Self::Ledger(reach, vouch) => reach.drop_failed(vouch.from),
-            Self::Record | Self::NothingSent => {}
+            Self::Record => {}
         }
     }
 }

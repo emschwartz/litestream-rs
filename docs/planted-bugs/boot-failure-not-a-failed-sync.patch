@@ -1,8 +1,8 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 143825550..7d1da78d6 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -1205,7 +1205,7 @@ impl Actor {
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 98a604577..d64edc667 100644
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
+@@ -847,7 +847,7 @@ impl Actor {
      /// `litestream_sync_error_count`; Go's later upload failures are only logged. `took` is the
      /// attempt's time on the engine's clock.
      fn boot_failed(&mut self, fault: Fault, took: Duration, now: Timestamp) -> Tick {

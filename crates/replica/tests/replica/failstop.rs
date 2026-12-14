@@ -17,15 +17,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use lsr_core::Denied;
 use lsr_replica::StartOptions;
 use lsr_replica::{
-    CheckpointConfig, Config, DynStore, Event, EventSink, Gate, IfReplicationStops, Phase,
-    Readiness, Replicator, Response, Responses, StopCause, Task, Trip, WhyBlocked, Writes,
+    Config, DynStore, Event, EventSink, Gate, IfReplicationStops, Phase, Readiness, Replicator,
+    Trip, WhyBlocked, Writes,
 };
 use rusqlite::Connection;
 
-use crate::common::{self, PATIENCE, Site, config, fake, moved_until, wait};
+use crate::common::{self, PATIENCE, Site, config, fake, wait};
 
 const POLL: Duration = Duration::from_secs(1);
 
@@ -81,9 +80,7 @@ impl EventSink for Gates {
             Event::WritesBlocked { .. }
                 | Event::WritesAllowed
                 | Event::Engine(
-                    lsr_core::Event::WritesHeld { .. }
-                        | lsr_core::Event::Checkpointed { .. }
-                        | lsr_core::Event::CheckingIdentity { .. }
+                    lsr_core::Event::WritesHeld { .. } | lsr_core::Event::Checkpointed { .. }
                 )
         );
         if keep {
@@ -101,28 +98,6 @@ impl Gates {
             .filter(|e| matches!(e, Event::WritesBlocked { .. } | Event::WritesAllowed))
             .cloned()
             .collect()
-    }
-
-    fn any(&self, want: impl Fn(&Event) -> bool) -> bool {
-        self.0.0.lock().unwrap().iter().any(want)
-    }
-
-    /// Every event kept so far.
-    fn events(&self) -> Vec<Event> {
-        self.0.0.lock().unwrap().clone()
-    }
-
-    /// Waits until `want` holds of the events kept. Health is published before the event that
-    /// reports the same change is sent, so a test that waited on health may not yet see the
-    /// event; it waits on the event instead.
-    fn wait_for(&self, want: impl Fn(&[Event]) -> bool) {
-        let events = self.0.0.lock().unwrap();
-        let (events, timeout) = self
-            .0
-            .1
-            .wait_timeout_while(events, PATIENCE, |events| !want(events))
-            .unwrap();
-        assert!(!timeout.timed_out(), "the events never came: {events:?}");
     }
 }
 
@@ -172,7 +147,7 @@ fn a_refusal_at_boot_blocks_every_writer_until_the_first_listing() {
     replicator.app_connection(&site.app).unwrap();
     let raw = raw(&site, &replicator);
     let probe = probe(&site);
-    let refused = WhyBlocked::Tripped(Trip::RefusedAtStart(Denied::Credentials));
+    let refused = WhyBlocked::Tripped(Trip::RefusedAtStart);
     let held = wait(&replicator, |h| h.writes == Writes::Blocked(refused));
     assert!(matches!(held.fail_stop.gate(), Gate::Held(_)));
     assert!(replicator.connection_setup().writes_held());
@@ -331,222 +306,6 @@ fn writes_go_through_before_the_boot_snapshot_is_staged() {
     site.assert_restores(site.store().as_ref());
 }
 
-/// A start over a brand-new meta directory compares the database with the replica before it
-/// decides, as long as a restore takes, inside one engine tick: the thread names that hold while
-/// the tick runs, in health and as an event right after the engine's own notice, and lets writes
-/// go once the check has decided (`docs/decisions/D201.md`).
-#[test]
-fn a_start_over_a_new_meta_directory_names_the_identity_check_while_it_holds() {
-    let site = Site::new();
-    site.commit(2);
-    let (runtime, _clock) = fake();
-    let first = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: config(),
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    let stopped = first.stop(PATIENCE).wait().outcome;
-    assert!(
-        matches!(stopped, lsr_replica::StopOutcome::Drained { .. }),
-        "{stopped:?}"
-    );
-    drop(first);
-    // No frame left to vouch for the replica's files, and no meta directory to vouch for them.
-    site.app
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-        .unwrap();
-    std::fs::remove_dir_all(site.dir.path().join(".app.db-litestream")).unwrap();
-    let (runtime, _clock) = fake();
-    let gates = Gates::default();
-    let replicator = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: config(),
-            runtime: Some(runtime),
-            events: Some(Box::new(gates.clone())),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(block_on(replicator.ready(PATIENCE)), Readiness::Ready);
-    gates.wait_for(|events| events.contains(&Event::WritesAllowed));
-    let seen: Vec<Event> = gates.events();
-    let checking = WhyBlocked::CheckingIdentity;
-    let at = seen
-        .iter()
-        .position(|e| matches!(e, Event::Engine(lsr_core::Event::CheckingIdentity { .. })))
-        .unwrap_or_else(|| panic!("no identity check: {seen:?}"));
-    assert_eq!(
-        seen.get(at.saturating_add(1)),
-        Some(&Event::WritesBlocked { why: checking }),
-        "{seen:?}"
-    );
-    assert_eq!(
-        gates.changes(),
-        vec![
-            Event::WritesBlocked {
-                why: WhyBlocked::Booting
-            },
-            Event::WritesBlocked { why: checking },
-            Event::WritesAllowed,
-        ]
-    );
-    drop(replicator);
-}
-
-/// Replicates `site` at 4096-byte pages and stops, then rewrites the database at 8192. With
-/// `keep_wal` a commit leaves a WAL at the new size, which the next boot reads before it decides;
-/// without, the WAL has no header, the boot decides on a snapshot, and only the snapshot's step
-/// meets the new size.
-fn resize(site: &Site, keep_wal: bool) {
-    let (runtime, _clock) = fake();
-    site.commit(2);
-    let first = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: config(),
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    let stopped = first.stop(PATIENCE).wait().outcome;
-    assert!(
-        matches!(stopped, lsr_replica::StopOutcome::Drained { .. }),
-        "{stopped:?}"
-    );
-    drop(first);
-    site.app
-        .execute_batch(
-            "PRAGMA journal_mode = DELETE; PRAGMA page_size = 8192; VACUUM; PRAGMA journal_mode = WAL;",
-        )
-        .unwrap();
-    if keep_wal {
-        site.commit(1);
-    }
-}
-
-fn resize_stops(mode: IfReplicationStops) -> Config {
-    Config {
-        responses: Responses {
-            page_size_changed: Response::Stop,
-            ..Responses::GO_LIKE
-        },
-        if_replication_stops: mode,
-        ..config()
-    }
-}
-
-/// A stop the boot finds before it decides (here a WAL at a page size the replica does not
-/// hold) still holds the start: the boot answers the stop, and writes are never let through.
-#[test]
-fn a_stop_found_before_the_decision_still_holds_the_start() {
-    let site = Site::new();
-    resize(&site, true);
-    let (runtime, _clock) = fake();
-    let gates = Gates::default();
-    let replicator = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: resize_stops(IfReplicationStops::HoldStart),
-            runtime: Some(runtime),
-            events: Some(Box::new(gates.clone())),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    let trip = Trip::Stopped(StopCause::PageSizeChanged {
-        was: lsr_ltx::PageSize::new(4096).unwrap(),
-        now: lsr_ltx::PageSize::new(8192).unwrap(),
-    });
-    assert_eq!(
-        block_on(replicator.ready(PATIENCE)),
-        Readiness::Stopped(StopCause::PageSizeChanged {
-            was: lsr_ltx::PageSize::new(4096).unwrap(),
-            now: lsr_ltx::PageSize::new(8192).unwrap(),
-        })
-    );
-    wait(&replicator, |h| {
-        h.writes == Writes::Blocked(WhyBlocked::Tripped(trip))
-    });
-    gates.wait_for(|events| {
-        events.contains(&Event::WritesBlocked {
-            why: WhyBlocked::Tripped(trip),
-        })
-    });
-    assert!(
-        !gates.any(|e| matches!(e, Event::WritesAllowed)),
-        "{:?}",
-        gates.changes()
-    );
-    let err = insert(&probe(&site)).unwrap_err();
-    assert!(locked(&err), "{err}");
-}
-
-/// A stop only the boot snapshot can find comes after the release, and is handled as any later
-/// stop: health says the replicator stopped and why, and under `stop-app` writes are blocked
-/// again, with the stop's own reason.
-#[test]
-fn a_stop_the_boot_snapshot_finds_blocks_writes_again_under_stop_app() {
-    let site = Site::new();
-    resize(&site, false);
-    let (runtime, _clock) = fake();
-    let gates = Gates::default();
-    let replicator = Replicator::start(
-        &site.db,
-        site.store(),
-        StartOptions {
-            config: resize_stops(IfReplicationStops::StopApp),
-            runtime: Some(runtime),
-            events: Some(Box::new(gates.clone())),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(block_on(replicator.ready(PATIENCE)), Readiness::Ready);
-    let trip = Trip::Stopped(StopCause::PageSizeChanged {
-        was: lsr_ltx::PageSize::new(4096).unwrap(),
-        now: lsr_ltx::PageSize::new(8192).unwrap(),
-    });
-    let health = wait(&replicator, |h| {
-        h.writes == Writes::Blocked(WhyBlocked::Tripped(trip))
-    });
-    assert!(
-        matches!(
-            health.phase,
-            Phase::Stopped(StopCause::PageSizeChanged { .. })
-        ),
-        "{health:?}"
-    );
-    gates.wait_for(|events| {
-        events.contains(&Event::WritesBlocked {
-            why: WhyBlocked::Tripped(trip),
-        })
-    });
-    assert_eq!(
-        gates.changes(),
-        vec![
-            Event::WritesBlocked {
-                why: WhyBlocked::Booting
-            },
-            Event::WritesAllowed,
-            Event::WritesBlocked {
-                why: WhyBlocked::Tripped(trip)
-            },
-        ]
-    );
-    let err = insert(&probe(&site)).unwrap_err();
-    assert!(locked(&err), "{err}");
-}
-
 /// Under `report` writes are never held, not even while the boot is pending, though health
 /// says why it tripped.
 #[test]
@@ -579,155 +338,6 @@ fn report_never_blocks_a_write() {
     assert_eq!(tripped.fail_stop.gate(), Gate::Allowed);
     assert_eq!(tripped.writes, Writes::Allowed);
     insert(&probe).unwrap();
-}
-
-/// A replicator that started cleanly and then stops for an unsafe cause: `hold-start` has
-/// released the application and only reports; `stop-app` blocks every writer at once.
-#[test]
-fn an_unsafe_stop_while_running_blocks_writes_only_under_stop_app() {
-    for (mode, blocks) in [
-        (IfReplicationStops::HoldStart, false),
-        (IfReplicationStops::StopApp, true),
-    ] {
-        let site = Site::new();
-        let faulty = site.faulty();
-        let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-        let (runtime, clock) = fake();
-        let strict = Config {
-            responses: Responses::STRICT,
-            if_replication_stops: mode,
-            ..config()
-        };
-        let replicator = Replicator::start(
-            &site.db,
-            store,
-            StartOptions {
-                config: strict,
-                runtime: Some(runtime),
-                ..StartOptions::default()
-            },
-        )
-        .unwrap();
-        let probe = probe(&site);
-        wait(&replicator, |h| h.fail_stop.gate() == Gate::Allowed);
-        // A commit to upload, made before the store refuses: once it does, a stop can hold
-        // writes at any moment.
-        insert(&probe).unwrap();
-        faulty.refuse.store(true, Ordering::SeqCst);
-        clock.advance(POLL);
-        let stopped = wait(&replicator, |h| matches!(h.phase, Phase::Stopped(_)));
-        let trip = Trip::Stopped(StopCause::StoreDenied(Denied::Credentials));
-        assert_eq!(stopped.fail_stop.trip(), Some(trip));
-        let health = wait(&replicator, |h| {
-            h.writes != Writes::Blocking(WhyBlocked::Tripped(trip))
-        });
-        let held = health.writes == Writes::Blocked(WhyBlocked::Tripped(trip));
-        assert_eq!(held, blocks, "{mode:?}: {:?}", health.writes);
-        let result = insert(&probe);
-        assert_eq!(
-            result.as_ref().is_err_and(locked),
-            blocks,
-            "{mode:?}: {result:?}"
-        );
-    }
-}
-
-/// A panic that stops the replicator under `stop-app` (`bug: stop`) keeps writes blocked: the
-/// lock is the thread's own, not the engine's, and outlives it.
-#[test]
-fn a_panic_that_stops_the_replicator_keeps_writes_blocked_under_stop_app() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, clock) = fake();
-    let strict = Config {
-        responses: Responses {
-            bug: Response::Stop,
-            ..Responses::GO_LIKE
-        },
-        if_replication_stops: IfReplicationStops::StopApp,
-        ..config()
-    };
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: strict,
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    let probe = probe(&site);
-    wait(&replicator, |h| h.writes == Writes::Allowed);
-    insert(&probe).unwrap();
-    faulty.panic_always.store(true, Ordering::SeqCst);
-    clock.advance(POLL);
-    let health = wait(&replicator, |h| {
-        matches!(
-            h.writes,
-            Writes::Blocked(WhyBlocked::Tripped(Trip::Stopped(StopCause::Bug)))
-        )
-    });
-    assert!(health.counters.panics >= 1, "{health:?}");
-    let err = insert(&probe).unwrap_err();
-    assert!(locked(&err), "{err}");
-}
-
-/// While writes are held the engine's checkpoint waits: no checkpoint task degraded and no
-/// checkpoint counted, only the engine's `WritesHeld` event. Once writes go through it checkpoints.
-#[test]
-fn a_checkpoint_waits_while_writes_are_held_and_runs_after() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    faulty.fail_uploads.store(true, Ordering::SeqCst);
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, clock) = fake();
-    // The first checkpoint comes due 20 minutes in, after the trip at 10, while writes are held.
-    let stop_app = Config {
-        if_replication_stops: IfReplicationStops::StopApp,
-        checkpoint: CheckpointConfig {
-            interval: Some(Duration::from_secs(20 * 60)),
-            min_pages: None,
-            ..CheckpointConfig::default()
-        },
-        ..config()
-    };
-    let gates = Gates::default();
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: stop_app,
-            runtime: Some(runtime),
-            events: Some(Box::new(gates.clone())),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    wait(&replicator, |h| h.writes == Writes::Allowed);
-    site.commit(2);
-    let held = moved_until(&replicator, &clock, (POLL * 30, 120), |h| {
-        matches!(
-            h.writes,
-            Writes::Blocked(WhyBlocked::Tripped(Trip::UnreplicatedTooLong { .. }))
-        )
-    });
-    let checkpoints = held.counters.checkpoints;
-    let waited = moved_until(&replicator, &clock, (POLL * 30, 120), |_| {
-        gates.any(|e| matches!(e, Event::Engine(lsr_core::Event::WritesHeld { .. })))
-    });
-    assert!(waited.task(Task::Checkpoint).is_none(), "{waited:?}");
-    assert_eq!(waited.counters.checkpoints, checkpoints);
-
-    faulty.fail_uploads.store(false, Ordering::SeqCst);
-    moved_until(&replicator, &clock, (POLL * 30, 120), |h| {
-        h.writes == Writes::Allowed
-    });
-    site.commit(1);
-    moved_until(&replicator, &clock, (POLL * 30, 120), |h| {
-        h.counters.checkpoints > checkpoints
-    });
 }
 
 /// Health's lag survives a restart: a commit staged and never uploaded keeps its age when the

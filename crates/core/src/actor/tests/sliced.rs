@@ -459,8 +459,7 @@ fn a_stop_drops_the_file_in_flight_and_the_next_start_clears_what_it_left() {
 /// boot removes the scratch and the file goes up again from its first byte.
 #[test]
 fn a_rebuild_drops_the_file_in_flight() {
-    let mut config = slicing(SLICE);
-    config.responses = Responses::GO_LIKE;
+    let config = slicing(SLICE);
     let (mut rig, mut actor) = caught_up_with(config);
     in_flight(&mut rig, &mut actor, 2, T0 + 1);
     let failed = actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(T0 + 2));

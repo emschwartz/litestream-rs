@@ -1,12 +1,13 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index ee6bf6143..9a85a8ced 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -3031,7 +3031,7 @@
+@@ -2363,7 +2363,7 @@ impl Actor {
              Some(_) => true,
-             None => self.job_went_last() || self.engine.syncs_ahead >= state::FAIR_SHARE,
+             None => self.engine.job_went_last() || self.engine.syncs_ahead >= state::FAIR_SHARE,
          };
 -        turn && self.engine.slices_ahead < state::FAIR_SHARE
 +        turn
      }
  
-     /// Whether the job part-way sent the last slice, so an upload with work has the next.
+     /// `tick`, from the WAL step, counted: the upload step resets the count when it runs, and

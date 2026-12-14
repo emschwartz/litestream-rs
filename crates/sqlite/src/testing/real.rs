@@ -381,9 +381,6 @@ impl SqliteSide for RealSide {
         false
     }
     fn empty_database_once(&self) {}
-    fn flip_db_page(&self, _pgno: u32) -> bool {
-        false
-    }
     fn put_back_database(&self, _image: &[u8]) -> bool {
         false
     }

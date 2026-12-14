@@ -1,13 +1,11 @@
-diff --git a/crates/store-s3/src/reqwest_transport.rs b/crates/store-s3/src/reqwest_transport.rs
-index 05ae72787..aaac10cdb 100644
 --- a/crates/store-s3/src/reqwest_transport.rs
 +++ b/crates/store-s3/src/reqwest_transport.rs
-@@ -403,7 +403,7 @@ async fn exchange(
+@@ -217,7 +217,7 @@
+                 }
              }
-         }
-     };
--    tokio::time::timeout(bounds.cap(declared.expected()), read)
-+    tokio::time::timeout(bounds.stall(), read)
-         .await
-         .map_err(|_elapsed| TransportError::Timeout)??;
-     let complete = declared.complete(body.len());
+         };
+-        tokio::time::timeout(self.bounds.cap(declared.expected()), read)
++        tokio::time::timeout(self.bounds.stall(), read)
+             .await
+             .map_err(|_elapsed| TransportError::Timeout)??;
+         let complete = declared.complete(whole.len());

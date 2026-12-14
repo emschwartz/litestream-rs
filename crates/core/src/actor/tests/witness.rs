@@ -174,9 +174,9 @@ fn a_boot_after_a_confirmed_upload_reads_each_pending_staged_file_once() {
     assert_eq!(again, vec![1, 1]);
     let size: u64 = staged.iter().map(|info| info.size).sum();
     assert_eq!(rig.staging.read_bytes() - before, size);
-    // The listing verifies the replica's newest file, the pass reads it for its link and
-    // the seed reads its header: none of them a read of staging.
-    assert_eq!(rig.remote.reads_of(&tail) - tail_reads, 3);
+    // The listing verifies the replica's newest file and the pass reads it for its link:
+    // neither is a read of staging.
+    assert_eq!(rig.remote.reads_of(&tail) - tail_reads, 2);
 }
 
 /// A pending file that is torn, with a whole file after it, is never uploaded: the boot
@@ -325,7 +325,7 @@ fn the_takeover_before_a_refused_copy_drop_covers_a_torn_looking_tail() {
     misplace_staged_tail(&rig);
     rig.wal.force_restart();
     rig.commit(4);
-    let mut actor = Actor::new(go_like());
+    let mut actor = Actor::new(cfg());
     rig.tick(&mut actor, T0 + 2);
     rig.settle(&mut actor, T0 + 2);
     let record = rig.takeover.expect("a takeover was kept before the drop");
@@ -826,4 +826,65 @@ fn one_lying_read_of_the_newest_staged_pages_retries_the_boot() {
     });
     assert_eq!(booted, Some(None), "the next boot continues: {seen:?}");
     assert!(replica_holds(&rig, 5, &stored));
+}
+
+/// Staged 4, 5 and 6 over a replica that holds through 3. A test then makes the boot's one read
+/// of the newest file left answer with another valid file, whose last page disagrees with the
+/// WAL's: on its own that makes the boot doubt the read (`StagedLost`).
+fn staged_4_5_6() -> Rig {
+    let (mut rig, mut actor) = caught_up();
+    stage_held(&mut rig, &mut actor, &[2, 3, 4], T0 + 1);
+    assert_eq!(staged(&rig), vec![4, 5, 6]);
+    rig
+}
+
+/// A boot that deleted staged files already has the reason for its snapshot: the one read of
+/// the newest file left that disagrees with the WAL is not doubted on top of it. Here 5 stays
+/// torn on the second boot's read, so it goes with 6, and the read of 4 lies.
+#[test]
+fn a_boot_that_dropped_a_torn_file_does_not_doubt_the_newest_read_left() {
+    let mut rig = staged_4_5_6();
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    tear(&rig, 5, truncated);
+    let mut actor = Actor::new(cfg());
+    let again = first_bad_read(&mut rig, &mut actor, T0 + 2);
+    let other = replace_staged(&rig, 4, 0xEE);
+    let nth = rig.staging.reads_of(&key) + 1;
+    rig.staging.other_bytes_on_read(key, nth, other);
+    let boot = rig.tick(&mut actor, again);
+    assert_eq!(
+        event(&boot),
+        Some(&Event::Booted {
+            cause: Some(SnapshotCause::NewestStagedFileUnreadable)
+        }),
+        "{boot:?}"
+    );
+    assert_eq!(staged(&rig), vec![4]);
+}
+
+/// As above for a pending file the boot refuses (it does not follow the one before it) rather
+/// than one it drops as torn: the refusal explains the snapshot, so the read of the newest file
+/// left is not doubted. File 6 is put back under 7, which skips 6.
+#[test]
+fn a_boot_that_refused_a_pending_file_does_not_doubt_the_newest_read_left() {
+    let mut rig = staged_4_5_6();
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let six = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(6).unwrap()));
+    let bytes = block_on(rig.staging.inner.read(&six, 0, all)).unwrap();
+    block_on(rig.staging.inner.delete(&[six])).unwrap();
+    put_l0(&rig.staging.inner, 7, &relabelled(&bytes, 7));
+    let five = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
+    let other = replace_staged(&rig, 5, 0xEE);
+    rig.staging.other_bytes_on_read(five, 1, other);
+    let mut actor = Actor::new(cfg());
+    let boot = rig.tick(&mut actor, T0 + 2);
+    assert_eq!(
+        event(&boot),
+        Some(&Event::Booted {
+            cause: Some(SnapshotCause::StagedUnverified {
+                from: Txid::new(7).unwrap()
+            })
+        }),
+        "{boot:?}"
+    );
 }

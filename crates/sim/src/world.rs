@@ -341,6 +341,13 @@ pub struct World {
     /// such a put may yet land at. These keys, and no other, are excused from the laws on one
     /// id and one key ([`World::sent_twice_outside`]).
     pub staged_deleted: Vec<FileKey>,
+    /// Level-0 keys the engine put with other bytes over a whole replica object that a read had
+    /// shown it torn, after an outside hand deleted the staged file under the key (or wiped
+    /// staging) while the replica held it. A local course then stages the id again from other
+    /// commits, and the boot takes the object for its own torn upload: the accepted limit of
+    /// docs/decisions/D604.md. These keys join [`World::staged_deleted`] in the excuse from the
+    /// laws on one id and one key ([`World::sent_twice_outside`]).
+    pub torn_replaced: Vec<FileKey>,
     /// The keys another hand changed at the store, each with the replica recorder's length then:
     /// every put of the other writer's, and every late put that landed over a file of the other
     /// writer's. A merge that read one of them may be sent again with other pages
@@ -355,8 +362,6 @@ pub struct World {
     /// Objects another writer put over a key the engine had written, and their sizes
     /// ([`Self::remote_put_over_below_newest`]): one stands while the key is listed at that size.
     pub put_over: Vec<(FileKey, u64)>,
-    /// Files the engine deleted as a repair, after they failed to verify.
-    pub repaired: Vec<FileKey>,
     /// The replica's store has no conditional writes: every create-only commit is refused
     /// ([`lsr_core::MemStore::refuse_create_only`], D79).
     pub no_create_only: bool,
@@ -438,6 +443,7 @@ fn remote_stack(
     }
     let log = recorder.log();
     let store = Faults::new(YieldEachCall::new(recorder), Vec::new(), seed)
+        .positioned_by(log.clone())
         .corrupting_through(raw.clone())
         .hanging_through(stall.clone(), crate::remote::client_timeout());
     (store, log)
@@ -536,12 +542,12 @@ impl World {
             restores: crate::restores::Restores::default(),
             lost: BTreeSet::new(),
             staged_deleted: Vec::new(),
+            torn_replaced: Vec::new(),
             foreign: Vec::new(),
             resurrected: 0,
             go: crate::go_writer::GoWriter::default(),
             taint: crate::taint::Taint::default(),
             put_over: Vec::new(),
-            repaired: Vec::new(),
             no_create_only: false,
             crash_entropy: SeededEntropy::new(seed.stream(5)),
             in_tick: None,
@@ -981,32 +987,36 @@ impl World {
         Some((commit, origin))
     }
 
-    /// The staged files that hold commits: level 0's, and those a local course keeps in its slot
-    /// (`crate::slot`), oldest first and each transaction once.
+    /// Whether staging's newest level-0 file holds a commit a power loss cut from the local
+    /// database ([`crate::model::Model::cut_by`]): a disk that lied about the engine's sync of
+    /// the WAL, or a failed sync whose frames were staged after it (docs/decisions/D173.md), let
+    /// the loss take frames the file was made from, so the WAL no longer holds what it holds.
+    #[must_use]
+    pub fn newest_staged_cut(&self) -> bool {
+        self.newest_staged_commit()
+            .is_some_and(|(commit, _)| self.model.cut_by(commit, usize::MAX))
+    }
+
+    /// The staged files, oldest first.
     ///
     /// # Errors
     /// The store's error when it cannot list.
-    pub fn staged_and_slot(&self) -> Result<Vec<FileKey>, StoreError> {
-        use lsr_core::Level;
-        let mut files = std::collections::BTreeMap::new();
-        for level in Level::ALL {
-            if level == Level::ZERO || level.get() == crate::slot::LEVEL {
-                for info in block_on(crate::store::list_whole(&self.staging_raw, level))?.files {
-                    files.entry(info.key.range().max()).or_insert(info.key);
-                }
-            }
-        }
-        Ok(files.into_values().collect())
+    pub fn staged_keys(&self) -> Result<Vec<FileKey>, StoreError> {
+        let page = block_on(crate::store::list_whole(
+            &self.staging_raw,
+            lsr_core::Level::ZERO,
+        ))?;
+        Ok(page.files.into_iter().map(|info| info.key).collect())
     }
 
-    /// The commit the newest file holds that is staged, in a local course's slot or at level 0 of
+    /// The commit the newest file holds that is staged, at level 0 of
     /// the replica, and the WAL end its header names. The replica's copy stands for a staged one
     /// of the same transaction, which may be damaged or gone. Where both hold the transaction,
     /// the newer commit of the two counts: the replica may hold an earlier upload of the id whose
     /// answer was lost, and staging the file the engine made of it again since.
     #[must_use]
     pub fn newest_commit_held(&self) -> Option<(CommitId, Option<crate::model::WalEnd>)> {
-        let staged = self.staged_and_slot().ok()?.last().copied();
+        let staged = self.staged_keys().ok()?.last().copied();
         let sent = self.remote_level_zero().ok()?.last().map(|info| info.key);
         let held = |key: FileKey, bytes: Vec<u8>| {
             let origin = crate::store::wal_end(&bytes);
@@ -1279,12 +1289,11 @@ impl World {
     }
 
     /// The replica keys the engine may distrust so far: a commit the store reported failed or
-    /// wrong, or a file the engine repaired (its own `Repaired` event).
+    /// wrong.
     #[must_use]
     pub fn distrusted(&self) -> Vec<FileKey> {
         let mut distrusted = self.remote_faults.rejected();
         distrusted.extend(self.remote_recorder.rejected());
-        distrusted.extend(&self.repaired);
         distrusted
     }
 
@@ -1496,6 +1505,29 @@ impl World {
             (Some(staged), Some(remote)) => staged != remote,
             (None, Some(_)) => true,
             (Some(_) | None, None) => false,
+        })
+    }
+
+    /// Whether staging holds `key` as one whole LTX file that verifies, at another length than
+    /// the replica's object under the same key: what a boot reads as a put over the key, as
+    /// `lsr_core`'s `staged_replaced` does (a torn copy is local damage, docs/decisions/D329.md).
+    /// A key only one side holds is no such put.
+    ///
+    /// # Errors
+    /// Either store's error other than a missing key.
+    pub fn staged_copy_put_over(&self, key: FileKey) -> Result<bool, StoreError> {
+        let found = |read: Result<Vec<u8>, StoreError>| match read {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StoreError::NotFound { .. }) => Ok(None),
+            Err(other) => Err(other),
+        };
+        let staged = found(read_all(&self.staging_raw, &key))?;
+        let remote = found(read_all(&self.remote_raw, &key))?;
+        Ok(match (staged, remote) {
+            (Some(staged), Some(remote)) => {
+                staged.len() != remote.len() && decoded(&staged).is_some()
+            }
+            (Some(_) | None, None) | (None, Some(_)) => false,
         })
     }
 
@@ -1822,7 +1854,6 @@ impl World {
     pub fn image_of(&self, txid: Txid) -> Result<std::rc::Rc<PageImage>, Violation> {
         let mut exempt = self.remote_faults.rejected();
         exempt.extend(self.remote_recorder.rejected());
-        exempt.extend(&self.repaired);
         let sent_twice = self.sent_twice_outside();
         let damaged = self.remote_faults.damaged();
         let ground = Ground {
@@ -1849,12 +1880,10 @@ impl World {
     /// # Errors
     /// The first [`Violation`].
     pub fn check(&self, retention: Option<Windows>) -> Result<Checked, Violation> {
-        let exempt = self.deletable()?;
+        let exempt = self.deletable();
         let sent_twice = self.sent_twice_outside();
-        let repaired_unheard = self.repaired_unheard();
         let damaged = self.remote_faults.damaged();
         let ground = Ground {
-            repaired_unheard: &repaired_unheard,
             staging: Some(&self.staging_recorder),
             retention,
             exempt: &exempt,
@@ -1882,52 +1911,30 @@ impl World {
     /// # Errors
     /// The first [`Violation`].
     pub fn check_deletes(&self, retention: Windows) -> Result<DeletesJudged, Violation> {
-        let mut exempt = self.deletable()?;
-        exempt.extend(self.repaired_unheard());
-        deletes(self.remote_recorder.events(), retention, &exempt)
+        deletes(self.remote_recorder.events(), retention, &self.deletable())
     }
 
-    /// The keys whose delete may be a repair the engine could not announce, because its answer
-    /// was lost or a crash cut it off: deleted alone with no answer, and read wrong at least
-    /// twice (the evidence a repair needs). Passed to the deletes' judge only.
-    fn repaired_unheard(&self) -> Vec<FileKey> {
-        let dealt = self.remote_faults.dealt();
-        let flipped = self.remote_faults.flipped();
-        let mut keys = self.remote_recorder.unanswered();
-        keys.retain(|key| seen_bad(key, &dealt, &flipped));
-        keys
-    }
-
-    /// The keys of [`World::staged_deleted`] that the replica was sent with two contents, each
-    /// with the contents: after the deletion nothing says which one the key holds.
+    /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`] that the replica was
+    /// sent with two contents, each with the contents: after the deletion nothing says which one
+    /// the key holds.
     #[must_use]
     pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
-        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.staged_deleted)
+        let keys: Vec<FileKey> = self
+            .staged_deleted
+            .iter()
+            .chain(&self.torn_replaced)
+            .copied()
+            .collect();
+        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &keys)
     }
 
     /// The keys the engine may delete whatever retention keeps: those whose commit the store
-    /// reported failed or wrong, and those repaired on the evidence a repair needs.
-    fn deletable(&self) -> Result<Vec<FileKey>, Violation> {
+    /// reported failed or wrong.
+    fn deletable(&self) -> Vec<FileKey> {
         let mut exempt = self.remote_faults.rejected();
         exempt.extend(self.remote_recorder.rejected());
-        let dealt = self.remote_faults.dealt();
-        let flipped = self.remote_faults.flipped();
-        for key in &self.repaired {
-            if !seen_bad(key, &dealt, &flipped) {
-                return Err(Violation::DeletedOnOneRead {
-                    key: key.to_string(),
-                });
-            }
-        }
-        exempt.extend(&self.repaired);
-        Ok(exempt)
+        exempt
     }
-}
-
-/// Whether a repair of `key` has the evidence it needs: the store damaged the object, or two
-/// reads of it came back wrong.
-fn seen_bad(key: &FileKey, dealt: &[FileKey], flipped: &[FileKey]) -> bool {
-    dealt.contains(key) || flipped.iter().filter(|seen| *seen == key).count() >= 2
 }
 
 mod in_tick;

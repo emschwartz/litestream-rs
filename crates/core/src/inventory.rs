@@ -426,7 +426,7 @@ impl Listing {
 
 /// An [`Inventory`] with some keys left out, borrowed rather than copied.
 ///
-/// Retention and the audit ask "would a restore still plan if these files were
+/// Retention asks "would a restore still plan if these files were
 /// gone". Building a second inventory without them copies and re-sorts every
 /// file; this view answers the same question by skipping the few keys as it
 /// reads, so a plan costs the inventory once, not once more per question.

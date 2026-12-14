@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use lsr_core::{DegradedCause, Event, Fault as EngineFault, Responses, SnapshotCause, Task, Tick};
+use lsr_core::{DegradedCause, Event, Fault as EngineFault, SnapshotCause, Task, Tick};
 use lsr_ltx::PageSize;
 use lsr_sim::RecorderEvent;
 use lsr_sqlite::Sqlite;
@@ -241,11 +241,9 @@ fn a_power_cut_after_a_settle_leaves_the_database_at_least_as_far_as_the_replica
     rig.check().unwrap();
 }
 
-/// [`config`] under the default responses, where a failed WAL sync degrades instead of stopping.
-fn go_like() -> RigConfig {
-    let mut cfg = config();
-    cfg.actor.responses = Responses::GO_LIKE;
-    cfg
+/// [`config`], where a failed WAL sync degrades instead of stopping.
+fn cfg() -> RigConfig {
+    config()
 }
 
 /// Every WAL range a level-0 file was staged from: its generation's salts and the byte offset
@@ -268,10 +266,10 @@ fn staged_ranges<B: Backend>(rig: &Rig<B>) -> Vec<((u32, u32), u64)> {
         .collect()
 }
 
-/// A rig caught up under the default responses whose engine's next sync of the WAL fails, with
+/// A rig caught up whose engine's next sync of the WAL fails, with
 /// one more transaction committed: the WAL range staged before.
 fn failing_wal_sync(dir: &TempDir) -> (Rig<Sqlite>, ((u32, u32), u64)) {
-    let mut rig = Rig::<Sqlite>::new(dir.path(), go_like()).unwrap();
+    let mut rig = Rig::<Sqlite>::new(dir.path(), cfg()).unwrap();
     rig.settle().unwrap();
     rig.insert(2500).unwrap();
     rig.settle().unwrap();

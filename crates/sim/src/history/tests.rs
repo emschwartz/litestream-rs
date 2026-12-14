@@ -2,8 +2,9 @@ use lsr_core::MemStore;
 use lsr_ltx::{PageNo, Timestamp};
 
 use super::*;
+use crate::oracle::OlderHeld;
 use crate::sqlite::AppCommit;
-use crate::testkit::{PAGE, SALTS, pgno, ps, put, wal_end};
+use crate::testkit::{PAGE, SALTS, fkey, ltx_pages, origin, pgno, ps, put, txid, wal_end};
 
 fn page(fill: u8) -> Vec<u8> {
     vec![fill; usize::try_from(PAGE).unwrap()]
@@ -63,6 +64,113 @@ fn a_restore_of_a_state_adopted_from_damage_fails() {
             Violation::CorruptionRestored {
                 target: RestoreTarget::Latest
             }
+        ),
+        "{got:?}"
+    );
+}
+
+/// Commits of two pages: 1 writes both, 2 writes both again, 3 writes page 1 only, so a restore
+/// past id 2 takes page 2 from whatever key 2 holds. The replica holds id 1, the older of key 2's
+/// two contents (commit 1's pages, the late put that landed over the newer one), and id 3 as
+/// `three` gives it. Returns the history, the replica, and key 2 as `older_held` reports it with
+/// its newer bytes kept.
+fn older_two(three: &[(u32, u8)]) -> (History, crate::remote::Bucket, OlderHeld) {
+    let commits: [&[(u32, u8)]; 3] = [&[(1, 10), (2, 20)], &[(1, 11), (2, 21)], &[(1, 12)]];
+    let mut model = Model::new(PageImage::from_bytes(ps(), &[]));
+    let mut history = History::new(&model, NOW, 1, AheadMode::Count);
+    for (n, written) in (1..=3_u32).zip(commits) {
+        let pages: Vec<(PageNo, Vec<u8>)> = written
+            .iter()
+            .map(|(p, fill)| (pgno(*p), page(*fill)))
+            .collect();
+        let app = AppCommit {
+            salts: SALTS,
+            end: wal_end(n),
+        };
+        model.commit(&pages, 2, app, 0);
+    }
+    history.log_commits(&model, NOW);
+    let remote = MemStore::new();
+    put(
+        &remote,
+        0,
+        1,
+        1,
+        &ltx_pages(1, 1, commits[0], Some(origin(1, 1))),
+    );
+    put(
+        &remote,
+        0,
+        2,
+        2,
+        &ltx_pages(2, 2, commits[0], Some(origin(1, 1))),
+    );
+    put(
+        &remote,
+        0,
+        3,
+        3,
+        &ltx_pages(3, 3, three, Some(origin(3, 3))),
+    );
+    let newer = ltx_pages(2, 2, commits[1], Some(origin(2, 2)));
+    let held = OlderHeld {
+        key: fkey(0, 2, 2),
+        newer: Some(std::sync::Arc::new(newer)),
+        until: None,
+    };
+    (history, crate::remote::Bucket::Mem(remote), held)
+}
+
+/// What a restore of `AsOf(instant)` builds from `remote` and the transaction it reaches.
+fn as_of(remote: &crate::remote::Bucket, instant: i64) -> (Digest, Txid) {
+    let target = RestoreTarget::AsOf(Timestamp::from_unix_millis(instant));
+    restored_digest(remote, target).unwrap().unwrap()
+}
+
+/// A restore polled across ticks can read a key after the older of its two contents landed over
+/// the newer, which the list of such keys taken at the last oracle check does not show (fresh
+/// simulator seed 0x40a33b89b34083ac: "restoring AsOf(1700014222320) gave a state no commit
+/// made"). Its answer is judged with the newer content put back, from the list as of the
+/// judgment (docs/decisions/D463.md); without that list it is a state no commit made.
+#[test]
+fn a_concurrent_as_of_past_a_key_holding_its_older_content_is_judged_with_the_newer() {
+    let instant = NOW.unix_millis().saturating_add(1);
+    let (mut history, remote, held) = older_two(&[(1, 12)]);
+    let (digest, reached) = as_of(&remote, instant);
+    assert_eq!(reached, txid(3));
+    assert!(
+        history.log().find(&digest).is_empty(),
+        "the restore built a commit's state"
+    );
+    let stale = history
+        .judge_as_of(&remote, Vec::new(), instant, digest, reached)
+        .unwrap_err();
+    assert!(
+        matches!(
+            stale,
+            Violation::History(lsr_history::Anomaly::NotInHistory { .. })
+        ),
+        "{stale:?}"
+    );
+    history
+        .judge_as_of(&remote, vec![held], instant, digest, reached)
+        .unwrap();
+    assert_eq!((history.past_older, history.through_older), (1, 1));
+}
+
+/// With the newer content of key 2 put back, a wrong file later on the same path still fails.
+#[test]
+fn a_concurrent_as_of_past_a_key_holding_its_older_content_still_fails_on_a_wrong_file() {
+    let instant = NOW.unix_millis().saturating_add(1);
+    let (mut history, remote, held) = older_two(&[(1, 99)]);
+    let (digest, reached) = as_of(&remote, instant);
+    let got = history
+        .judge_as_of(&remote, vec![held], instant, digest, reached)
+        .unwrap_err();
+    assert!(
+        matches!(
+            got,
+            Violation::History(lsr_history::Anomaly::NotInHistory { .. })
         ),
         "{got:?}"
     );

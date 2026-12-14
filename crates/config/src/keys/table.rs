@@ -3,8 +3,8 @@
 //! removed, or a missing "what it sets" line fails it. `LSR_CONFIG_KEYS_WRITE=1` rewrites the file.
 
 use super::{
-    AGE, DB, Key, LEVEL, LOGGING, OffValue, REPLICA, RESPONSES, RETENTION, RUST, Rule, SETTINGS,
-    SNAPSHOT, SOCKET, TOP, VALIDATION,
+    AGE, DB, Key, LEVEL, LOGGING, OffValue, REPLICA, RETENTION, RUST, Rule, SETTINGS, SNAPSHOT,
+    SOCKET, TOP, VALIDATION,
 };
 
 /// One group of keys: the heading, the tag that names it in [`SETS`], and its table.
@@ -37,7 +37,6 @@ const GROUPS: &[(&str, &str, &[Key])] = &[
         "rust",
         RUST,
     ),
-    ("`litestream-rs.responses`", "responses", RESPONSES),
 ];
 
 const DAEMON: &str = "Daemon only; no field in a plan.";
@@ -206,14 +205,9 @@ const SETS: &[(&str, &str)] = &[
         "rust.app-autocheckpoint",
         "`Config.app_autocheckpoint`: the `wal_autocheckpoint` the application's connections run, in frames (`0` or `off` for none; SQLite's 1000 when unset). It decides nothing: health uses it to tell when the application's own checkpoints cannot run.",
     ),
-    ("rust.responses", CONTAINER),
     (
         "rust.if-replication-stops",
-        "`Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report`, `hold-start` (the default) or `stop-app` (docs/running.md).",
-    ),
-    (
-        "rust.max-unreplicated-age",
-        "`Config.max_unreplicated_age`: how long a commit may wait for the replica before `stop-app` holds the application; 10 minutes by default, at least 5.",
+        "`Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report` or `hold-start` (the default) (docs/running.md).",
     ),
     (
         "rust.snapshot-read-limit",
@@ -222,17 +216,6 @@ const SETS: &[(&str, &str)] = &[
 ];
 
 fn sets(tag: &str, name: &str) -> Option<String> {
-    if tag == "responses" {
-        let field = name.replace('-', "_");
-        let values = if name == "other-writer" {
-            "`stop` (the default) or `continue-and-interleave-histories`"
-        } else {
-            "`keep-trying` (the default) or `stop`"
-        };
-        return Some(format!(
-            "`Config.responses.{field}`: what this failure does when it persists, {values}."
-        ));
-    }
     let id = format!("{tag}.{name}");
     SETS.iter()
         .find(|(known, _)| *known == id)
@@ -326,7 +309,7 @@ fn the_groups_cover_every_section() {
     let covered: usize = GROUPS.iter().map(|(_, _, keys)| keys.len()).sum();
     let all: usize = [
         TOP, SETTINGS, SNAPSHOT, RETENTION, SOCKET, VALIDATION, LOGGING, LEVEL, DB, REPLICA, AGE,
-        RUST, RESPONSES,
+        RUST,
     ]
     .iter()
     .map(|keys| keys.len())

@@ -31,14 +31,14 @@ pub const SLICES_AHEAD: u64 = 8;
 /// (1 MiB) and a page of slack.
 pub const WRITE_CHUNK_LIMIT: u64 = (1 << 20) + (1 << 16);
 
-/// Listing calls one tick may make: ten levels (`Level::ALL`) listed once each, three times
-/// over, so 30. A boot into a brand-new meta directory makes the three: its own listing, the page
-/// size's prefix, and the identity check's restore, which makes one attempt and lists once
-/// (`docs/decisions/D176.md`). Every other boot makes two (the first two).
-pub const LIST_CALLS_PER_TICK: u64 = 30;
+/// Listing calls one tick may make: a boot lists every one of the ten levels (`Level::ALL`) for
+/// its own inventory and again for the page size's prefix, and level 0 once more for the replica's
+/// newest file when it drops staged files it must first take a takeover for (`Boot::vouch`), so 21. The identity check's restore, which made
+/// this 30, is gone (`docs/decisions/D609.md`).
+pub const LIST_CALLS_PER_TICK: u64 = 21;
 
 /// Listing calls one tick may make, given per level the most files the replica held there at
-/// any point of the tick: each of the three passes of [`LIST_CALLS_PER_TICK`] lists a level in
+/// any point of the tick: each of the three scans of level 0 in [`LIST_CALLS_PER_TICK`] lists it in
 /// as many calls as it has pages, never fewer than one. A page is the engine's full-scan page,
 /// one key short of [`PageLimit::MAX`] (`lsr_core`'s inventory asks 999 so a store that proves
 /// "more follows" with one key past the page fills one request), so a level of 1000 files or
@@ -205,8 +205,6 @@ const fn lists_allowed(event: &Event) -> bool {
         | Event::Clamped(_)
         | Event::TakeoverWanted(_)
         | Event::CounterUncompared { .. }
-        | Event::CheckingIdentity { .. }
-        | Event::StagingShort { .. }
         | Event::Replaced { .. }
         | Event::CorruptInput { .. } => false,
     }
@@ -358,8 +356,6 @@ impl SendTurns {
             Some(
                 Event::Booted { .. }
                 | Event::CounterUncompared { .. }
-                | Event::CheckingIdentity { .. }
-                | Event::StagingShort { .. }
                 | Event::Replaced { .. }
                 | Event::CorruptInput { .. }
                 | Event::Synced { .. }

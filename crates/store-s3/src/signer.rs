@@ -7,12 +7,12 @@
 //! A failed fetch keeps the credentials in hand while they are still valid, so an outage of
 //! the source shorter than the refresh margin changes nothing; once they have expired the
 //! request fails with the fetch's error, `Transient` when waiting may fix it and
-//! `Denied { Credentials }` otherwise, so the replica's health reports it.
+//! `Denied` otherwise, so the replica's health reports it.
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lsr_core::{Denied, StoreError, StoreOp};
+use lsr_core::{Denial, StoreError, StoreOp};
 use lsr_ltx::Timestamp;
 
 use crate::chain::CredentialError;
@@ -77,15 +77,16 @@ impl Signer {
 
 /// A failed fetch, once the credentials in hand have expired.
 fn fetch_error(op: StoreOp, err: &CredentialError) -> StoreError {
-    match err.fetch_failure() {
-        Some(source) if source.transient() => StoreError::Transient {
+    if err.transient() {
+        StoreError::Transient {
             op,
             kind: io::ErrorKind::NotConnected,
-        },
-        Some(_) | None => StoreError::Denied {
+        }
+    } else {
+        StoreError::Denied {
             op,
-            why: Denied::Credentials,
-        },
+            denial: Denial::said("the credentials could not be refreshed"),
+        }
     }
 }
 
@@ -98,7 +99,7 @@ mod tests {
     use lsr_ltx::{Txid, TxidRange};
 
     use super::*;
-    use crate::chain::SourceError;
+    use crate::chain::Metadata;
     use crate::config::{BucketName, Endpoint, Prefix};
     use crate::credentials::{S3Credentials, SecretString};
 
@@ -170,10 +171,10 @@ mod tests {
     }
 
     fn unreachable() -> CredentialError {
-        CredentialError::Source(SourceError::Unreachable {
-            provider: "listed",
+        CredentialError::Source {
             why: String::new(),
-        })
+            transient: true,
+        }
     }
 
     #[test]
@@ -221,24 +222,33 @@ mod tests {
         assert_eq!(source.fetched.load(Ordering::SeqCst), 2);
     }
 
+    /// Expired credentials fail a request transient when asking again may answer: a source that
+    /// cannot be reached or timed out, or a chain that found nothing because the instance
+    /// metadata service did not answer. A refusal, or nothing found with the service off or
+    /// answering that no role is attached, is denied.
     #[test]
     fn expired_credentials_fail_by_the_fetch_error() {
-        let refused = CredentialError::Source(SourceError::Status {
-            provider: "listed",
-            status: 403,
-            code: "AccessDenied".to_owned(),
-        });
-        let server = CredentialError::Source(SourceError::Status {
-            provider: "listed",
-            status: 503,
-            code: String::new(),
-        });
-        let source = listed(vec![Err(unreachable()), Err(server), Err(refused)]);
+        let refused = CredentialError::Source {
+            why: "AccessDenied".to_owned(),
+            transient: false,
+        };
+        let missing = |metadata| CredentialError::Missing {
+            why: String::new(),
+            metadata,
+        };
+        let source = listed(vec![
+            Err(unreachable()),
+            Err(CredentialError::TimedOut),
+            Err(missing(Metadata::Unreachable)),
+            Err(refused),
+            Err(missing(Metadata::Off)),
+            Err(missing(Metadata::NoCredentials)),
+        ]);
         let signer = signer(
             Expiring::until(keys("first"), at(HOUR)),
             Some(Arc::clone(&source)),
         );
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert!(matches!(
                 signs_with(&signer, at(HOUR)),
                 Err(StoreError::Transient {
@@ -247,12 +257,11 @@ mod tests {
                 })
             ));
         }
-        assert!(matches!(
-            signs_with(&signer, at(HOUR)),
-            Err(StoreError::Denied {
-                why: Denied::Credentials,
-                ..
-            })
-        ));
+        for _ in 0..3 {
+            assert!(matches!(
+                signs_with(&signer, at(HOUR)),
+                Err(StoreError::Denied { .. })
+            ));
+        }
     }
 }

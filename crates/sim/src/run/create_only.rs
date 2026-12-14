@@ -26,7 +26,7 @@ use super::{Runner, Step};
 use crate::oracle::Violation;
 use crate::oracle::bug_fault;
 use crate::sqlite::CrashKind;
-use crate::store::{RecorderEvent, SentAgain};
+use crate::store::{KeyCall, RecorderEvent, Saw, SentAgain};
 
 /// One request kept to land late, as the runner saw it when it was sent.
 #[derive(Clone, Debug)]
@@ -150,7 +150,150 @@ fn inputs_replaced(again: &SentAgain, foreign: &[(usize, FileKey)]) -> bool {
         })
 }
 
+/// A level-0 staged file an outside hand deleted ([`crate::generate::MetaOp::DeleteNewest`] or
+/// [`crate::generate::MetaOp::DeleteAll`]) while the replica held this engine's own put of its
+/// key, as the simulator saw it then, below the engine.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StagedGone {
+    key: FileKey,
+    /// The digest of the replica's object under the key at the deletion: this engine's put.
+    held: u64,
+    /// The replica recorder's length at the deletion.
+    events: usize,
+    /// The staging recorder's length at the deletion.
+    staged: usize,
+    /// How many replica calls the fault layer had kept at the deletion
+    /// ([`crate::store::FaultHandle::seen`]).
+    seen: usize,
+}
+
 impl Runner {
+    /// Notes each of `keys`, staged files an outside hand just deleted, whose key the replica
+    /// holds as this engine put it: the bytes of the engine's last put of the key (the replica
+    /// recorder sees only the engine's puts), with no put of another writer's since.
+    pub(super) fn note_staged_gone(&mut self, keys: &[FileKey]) {
+        let landed = self.w.remote_raw.landed();
+        let events = self.w.remote_recorder.events();
+        let staged = self.w.staging_recorder.events().len();
+        let seen = self.w.remote_faults.seen().len();
+        for key in keys.iter().filter(|key| key.level() == Level::ZERO) {
+            let Some(held) = landed(key) else { continue };
+            let last_put = events
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(at, event)| match event {
+                    RecorderEvent::Put {
+                        key: put, digest, ..
+                    } if put == key => Some((at, *digest)),
+                    RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
+                });
+            let own = last_put.is_some_and(|(at, digest)| {
+                digest == held
+                    && !self.w.go.holds(key, held)
+                    && !self
+                        .w
+                        .foreign
+                        .iter()
+                        .any(|(len, foreign)| foreign == key && *len > at)
+            });
+            if own {
+                self.staged_gone.push(StagedGone {
+                    key: *key,
+                    held,
+                    events: events.len(),
+                    staged,
+                    seen,
+                });
+            }
+        }
+    }
+
+    /// The accepted limit of docs/decisions/D604.md, judged from the simulator's own record. A
+    /// staging folder an outside hand set behind the replica, a local course that stages the
+    /// ids again from other commits, and a replica object at one of them that the engine's
+    /// reads showed torn: the boot takes the object for its own torn upload and puts the
+    /// course's file over it, so the id holds two contents. A level-0 replace with other bytes
+    /// is excused ([`World::torn_replaced`](crate::world::World)) only when, below the engine:
+    /// - an outside deletion took the staged file under the key while the replica held this
+    ///   engine's own put of it ([`Runner::note_staged_gone`]);
+    /// - the replace is the first event at the key since (no put, delete or other writer's put
+    ///   between), so it went over those bytes, and the store dealt the key no damage;
+    /// - the replace is this engine's (the replica recorder sees no other writer's puts) and its
+    ///   bytes are a file staged under the key since the deletion;
+    /// - the replace answers an upload begun after the deletion, and the last two calls on the
+    ///   key before that upload began are reads that returned flipped bytes, made by the process
+    ///   that began it ([`torn_twice_before`], docs/decisions/D623.md).
+    ///
+    /// Every other replace stays for the laws on one id and one key to fail, and a key is
+    /// excused for one replace only, so a third content fails too.
+    pub(super) fn judge_torn_replaced(&mut self) {
+        let events = self.w.remote_recorder.events();
+        let from = self.torn_replaced_seen.min(events.len());
+        self.torn_replaced_seen = events.len();
+        let seen = self.w.remote_faults.seen();
+        let damaged = self.w.remote_faults.dealt();
+        let staging = self.w.staging_recorder.events();
+        for (at, event) in events.iter().enumerate().skip(from) {
+            let RecorderEvent::Put {
+                key,
+                mode: WriteMode::Replace,
+                digest,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let Some(gone) = self
+                .staged_gone
+                .iter()
+                .rev()
+                .find(|gone| gone.key == *key && gone.events <= at)
+                .copied()
+            else {
+                continue;
+            };
+            if *digest == gone.held {
+                continue;
+            }
+            self.report.reach.bump("judge.torn_replace.judged");
+            let first = !events
+                .get(gone.events..at)
+                .unwrap_or_default()
+                .iter()
+                .any(|event| match event {
+                    RecorderEvent::Put { key: put, .. } => put == key,
+                    RecorderEvent::Delete { keys, .. } => keys.contains(key),
+                })
+                && !self
+                    .w
+                    .foreign
+                    .iter()
+                    .any(|(len, foreign)| foreign == key && *len >= gone.events);
+            let staged = staging
+                .get(gone.staged..)
+                .unwrap_or_default()
+                .iter()
+                .any(|event| {
+                    matches!(event, RecorderEvent::Put { key: put, digest: d, .. }
+                        if put == key && d == digest)
+                });
+            let lied = torn_twice_before(&seen, gone.seen, *key, at);
+            let excused = first
+                && staged
+                && lied
+                && !damaged.contains(key)
+                && !self.w.torn_replaced.contains(key)
+                && !self.w.staged_deleted.contains(key);
+            if excused {
+                self.w.torn_replaced.push(*key);
+                self.report
+                    .reach
+                    .bump("judge.torn_replace.outside_staged_delete");
+            }
+        }
+    }
+
     /// From now on the replica's store refuses every create-only commit; the engine's stop on it
     /// is legitimate.
     pub(super) fn refuse_create_only(&mut self) {
@@ -461,6 +604,42 @@ fn guarded(key: FileKey, reported: bool) -> Result<(), Violation> {
     Err(Violation::UnguardedReplace {
         key: key.to_string(),
     })
+}
+
+/// The reads of one object that D604's tail judge needs to come back torn before it takes the
+/// object for its own torn upload.
+const TORN_READS: usize = 2;
+
+/// Whether the put of `key` at replica recorder index `put` answers an upload begun after
+/// `from` in `seen` whose last `TORN_READS` calls on the key before it began are reads that
+/// returned flipped bytes, made by the process that began it. An upload attempt, an honest read
+/// or a failed read between them breaks the run; an upload another process began, or one begun before the
+/// reads, was judged on no two reads; a put that landed late or under an error answers to no
+/// upload the fault layer saw (docs/decisions/D623.md).
+fn torn_twice_before(seen: &[KeyCall], from: usize, key: FileKey, put: usize) -> bool {
+    let Some(begun) = seen.iter().find_map(|call| match call.what {
+        Saw::Landed { begun } if call.key == key && call.at.checked_sub(1) == Some(put) => {
+            Some(begun)
+        }
+        Saw::Landed { .. } | Saw::HonestRead | Saw::TornRead | Saw::FailedRead | Saw::Begin => None,
+    }) else {
+        return false;
+    };
+    let Some(begin) = seen.get(begun) else {
+        return false;
+    };
+    let last: Vec<&KeyCall> = seen
+        .get(from..begun)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .filter(|call| call.key == key && !matches!(call.what, Saw::Landed { .. }))
+        .take(TORN_READS)
+        .collect();
+    last.len() == TORN_READS
+        && last
+            .iter()
+            .all(|call| call.what == Saw::TornRead && call.life == begin.life)
 }
 
 #[cfg(test)]

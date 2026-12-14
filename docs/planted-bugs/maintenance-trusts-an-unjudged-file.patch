@@ -1,9 +1,9 @@
-diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index f25789abb..4849bdcf6 100644
---- a/crates/core/src/actor.rs
-+++ b/crates/core/src/actor.rs
-@@ -3036,7 +3036,7 @@ impl Actor {
-     fn listing_untrusted(&mut self, listed: Option<Txid>, now: Timestamp) -> Option<Tick> {
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 2bf0f6a71..43c124e84 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -394,7 +394,7 @@ impl Actor {
+     ) -> Option<Tick> {
          match self.engine.reach.owner(listed, self.staged()) {
              Owner::Foreign => Some(self.fault(Task::Maintenance, Fault::RemoteAheadOfLocal, now)),
 -            Owner::Unjudged => Some(self.list_again_later(now)),

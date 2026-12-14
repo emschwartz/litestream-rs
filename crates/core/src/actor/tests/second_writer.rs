@@ -7,7 +7,7 @@ use lsr_ltx::{Encoder, Header, HeaderFields};
 use super::*;
 
 fn go_like_actor() -> Actor {
-    Actor::new(go_like())
+    Actor::new(cfg())
 }
 
 /// A valid level-0 file for transaction `n` that this engine never staged.
@@ -121,23 +121,6 @@ fn a_restart_replicates_once_the_other_writers_files_are_gone() {
         newest_l0(&rig),
         Some(foreign),
         "the next upload took the freed id"
-    );
-}
-
-/// An operator who chose to continue past another writer gets that: the
-/// boot builds above its files, as Go does.
-#[test]
-fn continuing_past_another_writer_boots_above_its_files() {
-    let mut rig = Rig::new();
-    stopped_by_other_writer(&mut rig);
-    let mut config = go_like();
-    config.responses.other_writer = crate::OtherWriter::ContinueAndInterleaveHistories;
-    let mut next = Actor::new(config);
-    let seen = rig.follow(&mut next, T0 + 20, 50);
-    assert!(
-        seen.iter()
-            .any(|t| matches!(event(t), Some(Event::Booted { .. }))),
-        "{seen:?}"
     );
 }
 

@@ -20,9 +20,6 @@ use crate::store::WriteMode;
 use crate::store::{Flight, Listing, PageLimit, ReadLen, Rest, StoreError, StoreOp, Upload};
 
 mod after_delete;
-mod ahead;
-mod apart;
-mod audit;
 mod older_copy;
 mod steady;
 
@@ -59,8 +56,6 @@ enum Request {
 /// An upload to a [`Counting`] store: the wrapped store's, with the answer a commit gives.
 struct CountingUpload {
     inner: <MemStore as ObjectStore>::Upload,
-    /// The created-at time a commit answers with as exact, if the store does that.
-    created: Option<Timestamp>,
     /// What the next questions about the upload's parts are answered, in order.
     flights: Arc<std::sync::Mutex<std::collections::VecDeque<Flight>>>,
     /// The upload's key, and where a commit records it as the store's newest file.
@@ -71,18 +66,6 @@ struct CountingUpload {
     /// The store's `cuts_at_commit` and `cut_off`: when the first is set, the commit fails
     /// unpublished and cuts the store off.
     cuts: (Arc<AtomicBool>, Arc<AtomicBool>),
-}
-
-impl CountingUpload {
-    fn answer(created: Option<Timestamp>, info: FileInfo) -> FileInfo {
-        match created {
-            Some(at) => FileInfo {
-                listed: crate::layout::ListedTime::Created(CreatedAt::metadata(at)),
-                ..info
-            },
-            None => info,
-        }
-    }
 }
 
 impl Upload for CountingUpload {
@@ -118,7 +101,7 @@ impl Upload for CountingUpload {
         if let Some(store) = self.drops {
             store.delete(&[self.key]).await?;
         }
-        Ok(Self::answer(self.created, info))
+        Ok(info)
     }
 
     fn abort(self) -> impl Future<Output = Result<(), StoreError>> + Send {
@@ -133,9 +116,6 @@ struct Counting {
     calls: Arc<AtomicU32>,
     /// Every call in order, as the request it would send and the level it names.
     requests: Arc<std::sync::Mutex<Vec<(Request, Level)>>>,
-    /// A committed upload answers with the exact created-at time it stored, as S3's does,
-    /// whatever a listing would say.
-    commit_says_created: bool,
     /// The listing calls among them.
     lists: Arc<AtomicU32>,
     /// The file entries those listings returned, summed.
@@ -154,10 +134,6 @@ struct Counting {
     /// A WAL whose read-lock hold the next upload begun moves, as a checkpoint
     /// by another connection would mid-step.
     moves_epoch: Arc<std::sync::Mutex<Option<FakeWal>>>,
-    /// A WAL whose epoch the next read that finds a key above level 0 moves:
-    /// a checkpoint by another connection that lands while a restore reads the
-    /// replica's compacted files (a boot's probes above level 0 find nothing).
-    moves_epoch_on_read: Arc<std::sync::Mutex<Option<FakeWal>>>,
     /// A WAL the application commits a transaction to (page 1 filled with the byte)
     /// as the next upload begins: a commit that lands after a sync step read
     /// the committed end.
@@ -197,6 +173,9 @@ struct Counting {
     /// What every `remove_scratch` answers instead of sweeping, while set: a store that
     /// refuses the boot's first call.
     scratch_error: Arc<std::sync::Mutex<Option<StoreError>>>,
+    /// What every `list` answers instead of listing, while set: a store that refuses the
+    /// replica's listing for good.
+    list_error: Arc<std::sync::Mutex<Option<StoreError>>>,
     /// `remove_scratch` calls made.
     scratch_calls: Arc<AtomicU32>,
     /// What an upload's next questions about its parts are answered, in order; with none
@@ -208,6 +187,9 @@ struct Counting {
     /// While set, the next commit fails as a dropped connection before it publishes, and the
     /// store is cut off from then on: a host that lost the store in the middle of a put.
     cuts_at_commit: Arc<AtomicBool>,
+    /// Deletes that go through before the next one fails, once: a drop of several files that
+    /// loses the store after it deleted some of them.
+    deletes_before_failure: Arc<std::sync::Mutex<Option<u32>>>,
 }
 
 /// A listing call: the level it lists and the key it lists after, if any.
@@ -215,6 +197,16 @@ type ListCall = (Level, Option<TxidRange>);
 
 /// The clock a hanging call moves on, and by how much.
 type Hang = (Arc<FakeClock>, Duration);
+
+/// Store calls made so far, on staging and on the replica.
+fn store_calls(rig: &Rig) -> u32 {
+    rig.staging.calls().saturating_add(rig.remote.calls())
+}
+
+/// Bytes the job part-way has handed to the replica.
+fn handed(actor: &Actor) -> Option<u64> {
+    actor.engine.slicing().map(|sliced| sliced.handoff().sent)
+}
 
 impl Counting {
     fn calls(&self) -> u32 {
@@ -328,10 +320,6 @@ impl Counting {
 impl ObjectStore for Counting {
     type Upload = CountingUpload;
 
-    fn free_bytes(&self) -> Option<u64> {
-        self.inner.free_bytes()
-    }
-
     /// Forwards to the store it wraps, unless a test made it fail.
     async fn remove_scratch(&self) -> Result<u64, StoreError> {
         self.scratch_calls.fetch_add(1, Ordering::SeqCst);
@@ -348,7 +336,9 @@ impl ObjectStore for Counting {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> impl Future<Output = Result<Listing, StoreError>> + Send {
-        let cut = self.request(Request::List, level);
+        let cut = self
+            .request(Request::List, level)
+            .or_else(|| self.list_error.lock().unwrap().clone());
         self.lists.fetch_add(1, Ordering::SeqCst);
         self.list_log.lock().unwrap().push((level, after));
         let cap = self.page_cap.load(Ordering::SeqCst);
@@ -398,7 +388,6 @@ impl ObjectStore for Counting {
         len: ReadLen,
     ) -> impl Future<Output = Result<Vec<u8>, StoreError>> + Send {
         let cut = self.request(Request::Get, key.level());
-        let moves = (key.level() != Level::ZERO).then(|| self.moves_epoch_on_read.clone());
         if offset == 0 {
             self.reads.lock().unwrap().push(*key);
         }
@@ -428,9 +417,6 @@ impl ObjectStore for Counting {
             let got = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             tally.fetch_add(got, Ordering::SeqCst);
             log.lock().unwrap().push((logged, offset, got));
-            if let Some(wal) = moves.and_then(|armed| armed.lock().unwrap().take()) {
-                wal.set_epoch(wal.epoch().next());
-            }
             if let Some(other) = other {
                 bytes = other;
             }
@@ -507,7 +493,6 @@ impl ObjectStore for Counting {
             }
         };
         let inner = self.inner.clone();
-        let created = self.commit_says_created.then_some(created_at);
         let flights = Arc::clone(&self.flights);
         let (key, newest) = (*key, Arc::clone(&self.newest));
         let cuts = (Arc::clone(&self.cuts_at_commit), Arc::clone(&self.cut_off));
@@ -530,7 +515,6 @@ impl ObjectStore for Counting {
                 .await?;
             Ok(CountingUpload {
                 inner,
-                created,
                 flights,
                 key,
                 newest,
@@ -545,6 +529,16 @@ impl ObjectStore for Counting {
             Request::Delete,
             keys.first().map_or(Level::ZERO, FileKey::level),
         );
+        let failing = {
+            let mut left = self.deletes_before_failure.lock().unwrap();
+            let failing = *left == Some(0);
+            *left = match *left {
+                Some(0) | None => None,
+                Some(n) => Some(n.saturating_sub(1)),
+            };
+            failing
+        };
+        let cut = cut.or(failing.then_some(transient(StoreOp::Delete)));
         let (inner, keys) = (self.inner.clone(), keys.to_vec());
         if cut.is_none() {
             self.deletes.lock().unwrap().extend_from_slice(&keys);
@@ -567,18 +561,11 @@ struct Rig {
     /// The takeover record a driver would keep in the meta directory: what an
     /// actor asked for ([`Actor::takeover_wanted`]), handed back at once.
     takeover: Option<crate::TakeoverRecord>,
-    /// Boots that said they compare the database with the replica before deciding
-    /// ([`Event::CheckingIdentity`], told through [`Env::notice`]), each with the replica
-    /// transaction it named.
-    announced: Vec<Txid>,
-    /// Whole-database copies that said they may not fit ([`Event::StagingShort`], told through
-    /// [`Env::notice`]): the bytes the copy can take and the bytes free.
-    short: Vec<(u64, u64)>,
     /// Files a listing showed at another length than this process put them
     /// ([`Event::Replaced`], told through [`Env::notice`]): the key, the length put and the
     /// length listed.
     replaced: Vec<(FileKey, u64, u64)>,
-    /// Boots that kept their working folder and could not compare the replicator's counter
+    /// Boots that could not compare the replicator's counter
     /// ([`Event::CounterUncompared`], told through [`Env::notice`]): the tip each named.
     uncompared: Vec<Txid>,
 }
@@ -606,8 +593,6 @@ impl Rig {
             staging: Counting::default(),
             remote: Counting::default(),
             takeover: None,
-            announced: Vec::new(),
-            short: Vec::new(),
             replaced: Vec::new(),
             uncompared: Vec::new(),
         };
@@ -620,8 +605,6 @@ impl Rig {
     }
 
     fn tick(&mut self, actor: &mut Actor, now: i64) -> Tick {
-        let announced = &mut self.announced;
-        let short = &mut self.short;
         let replaced = &mut self.replaced;
         let uncompared = &mut self.uncompared;
         let env = Env {
@@ -632,12 +615,6 @@ impl Rig {
             remote: &self.remote,
             clock: &FakeClock::new(ts(now)),
             notice: &mut |event| {
-                if let Event::CheckingIdentity { tip } = event {
-                    announced.push(*tip);
-                }
-                if let Event::StagingShort { needed, free } = event {
-                    short.push((*needed, *free));
-                }
                 if let Event::Replaced { key, put, listed } = event {
                     replaced.push((*key, *put, *listed));
                 }
@@ -734,16 +711,6 @@ fn cfg() -> ActorConfig {
         maintenance: Maintenance::go_default(),
         retry_interval: Duration::from_secs(1),
         shutdown_grace: Duration::from_secs(10),
-        responses: Responses::STRICT,
-        max_unreplicated_age: crate::failstop::MaxUnreplicatedAge::DEFAULT,
-    }
-}
-
-/// [`cfg`] with the default responses: keep trying, stop on another writer.
-fn go_like() -> ActorConfig {
-    ActorConfig {
-        responses: Responses::GO_LIKE,
-        ..cfg()
     }
 }
 
@@ -774,6 +741,25 @@ fn caught_up() -> (Rig, Actor) {
     let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     (rig, actor)
+}
+
+/// Whether the cap a bridge is owed is still to be staged: the one place the tests read it.
+const fn cap_owed(actor: &Actor) -> bool {
+    matches!(actor.engine.course.cap(), Cap::Owed)
+}
+
+/// Marks the cap owed on a course that follows a position, as a bridge staged just now would
+/// leave it.
+fn owe_cap(actor: &mut Actor) {
+    let Course::At { cap, .. } = &mut actor.engine.course else {
+        panic!("no cap is owed on this course");
+    };
+    *cap = Cap::Owed;
+}
+
+/// Whether the job part-way sent the last slice: the one place the tests read the flag.
+fn went_last(actor: &Actor) -> bool {
+    actor.engine.job_went_last()
 }
 
 /// A restart whose staged copy of the replica's newest file matches it reads
@@ -1140,32 +1126,18 @@ fn throttle_retry_after_honored() {
 #[test]
 fn stop_is_terminal() {
     let (mut rig, mut actor) = caught_up();
-    rig.remote.inner.inject_failure(
-        StoreOp::Upload,
-        StoreError::Denied {
-            op: StoreOp::Upload,
-            why: crate::store::Denied::Credentials,
-        },
-    );
-    rig.commit(2);
-    rig.tick(&mut actor, T0 + 10);
+    let stop = Tick::Stopped(StopCause::OtherWriter);
     assert_eq!(
-        rig.tick(&mut actor, T0 + 10),
-        Tick::Stopped(StopCause::StoreDenied(crate::store::Denied::Credentials))
+        actor.fault(Task::Upload, Fault::RemoteAheadOfLocal, ts(T0 + 10)),
+        stop
     );
     let io = rig.io();
     rig.commit(3);
     for at in [T0 + 10, T0 + 100_000] {
-        assert_eq!(
-            rig.tick(&mut actor, at),
-            Tick::Stopped(StopCause::StoreDenied(crate::store::Denied::Credentials))
-        );
+        assert_eq!(rig.tick(&mut actor, at), stop);
     }
     assert_eq!(rig.io(), io, "a stopped actor does no I/O");
-    assert_eq!(
-        actor.phase(),
-        Phase::Stopped(StopCause::StoreDenied(crate::store::Denied::Credentials))
-    );
+    assert_eq!(actor.phase(), Phase::Stopped(StopCause::OtherWriter));
 }
 
 fn big() -> PageSize {
@@ -1193,11 +1165,17 @@ fn resize(rig: &mut Rig, size: PageSize) {
         .append_tx(&[(page(1), vec![9; size.bytes()])], nz(3));
 }
 
-fn page_size_changed() -> Tick {
-    Tick::Stopped(StopCause::PageSizeChanged {
-        was: PS,
-        now: big(),
-    })
+/// Whether `tick` degrades a task by `cause`.
+fn degraded_by(tick: &Tick, cause: DegradedCause) -> bool {
+    matches!(event(tick), Some(Event::Degraded { cause: got, .. }) if *got == cause)
+}
+
+fn page_size_changed(tick: &Tick) -> bool {
+    matches!(
+        event(tick),
+        Some(Event::Degraded { cause, .. })
+            if *cause == DegradedCause::PageSizeChanged { was: PS, now: big() }
+    )
 }
 
 /// Every key at every level of both stores.
@@ -1233,7 +1211,7 @@ fn a_page_size_change_stops_at_boot_before_anything_is_staged() {
     let before = everything(&rig);
     resize(&mut rig, big());
     let mut actor = Actor::new(cfg());
-    assert_eq!(rig.tick(&mut actor, T0 + 10), page_size_changed());
+    assert!(page_size_changed(&rig.tick(&mut actor, T0 + 10)));
     assert_eq!(everything(&rig), before);
 }
 
@@ -1244,7 +1222,7 @@ fn with_staging_gone_the_replica_names_the_page_size() {
     let before = everything(&rig);
     resize(&mut rig, big());
     let mut actor = Actor::new(cfg());
-    assert_eq!(rig.tick(&mut actor, T0 + 10), page_size_changed());
+    assert!(page_size_changed(&rig.tick(&mut actor, T0 + 10)));
     assert_eq!(everything(&rig), before);
 }
 
@@ -1289,7 +1267,7 @@ fn a_newest_replica_header_that_does_not_decode_still_names_the_page_size() {
             .all(|tick| !matches!(event(tick), Some(Event::Uploaded(_)))),
         "{ticks:?}"
     );
-    assert_eq!(ticks.last(), Some(&page_size_changed()), "{ticks:?}");
+    assert!(ticks.last().is_some_and(page_size_changed), "{ticks:?}");
     assert_eq!(everything(&rig).1, before.1, "nothing reaches the replica");
 }
 
@@ -1312,7 +1290,7 @@ fn a_replica_ahead_of_staging_names_the_page_size() {
     resize(&mut rig, big());
     let mut actor = Actor::new(cfg());
     let ticks = rig.follow(&mut actor, T0 + 20, 50);
-    assert_eq!(ticks.last(), Some(&page_size_changed()), "{ticks:?}");
+    assert!(ticks.last().is_some_and(page_size_changed), "{ticks:?}");
     assert_eq!(everything(&rig).1, before.1, "nothing reaches the replica");
 }
 
@@ -1324,7 +1302,7 @@ fn a_replica_ahead_of_staging_names_the_page_size() {
 /// snapshot above 2. When that delete failed, the uploader had already taken
 /// 2 as confirmed and uploaded the staged 3, built on the staged 2, onto the
 /// other object (seed 0xd79).
-fn a_divergence_at_two_whose_drop_fails() -> (Rig, Vec<Tick>) {
+fn a_divergence_at_two_before_its_failing_drop(deleted_first: u32) -> (Rig, Actor, i64) {
     let two = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
     let other_two = |n: u8| {
         let (mut other, mut writer) = caught_up();
@@ -1359,10 +1337,13 @@ fn a_divergence_at_two_whose_drop_fails() -> (Rig, Vec<Tick>) {
             up.commit().await.unwrap();
         });
     }
-    rig.staging
-        .inner
-        .inject_failure(StoreOp::Delete, transient(StoreOp::Delete));
+    *rig.staging.deletes_before_failure.lock().unwrap() = Some(deleted_first);
     rig.commit(3);
+    (rig, actor, now)
+}
+
+fn a_divergence_at_two_whose_drop_fails() -> (Rig, Vec<Tick>) {
+    let (mut rig, mut actor, now) = a_divergence_at_two_before_its_failing_drop(0);
     let ticks = rig.follow(&mut actor, now, 60);
     (rig, ticks)
 }
@@ -1415,7 +1396,7 @@ fn a_failed_drop_after_a_divergence_takes_no_snapshot_at_the_diverged_id() {
 
 /// BOOT-21 and BOOT-22 (D9 in `docs/BEHAVIOR.md`). A running engine whose ambiguous commit makes
 /// it list the replica finds another writer's file above its own newest staged file and stops on
-/// `OtherWriter`, the one stop the default responses make. A restart must not forget the stop:
+/// `OtherWriter`, the one stop the engine makes. A restart must not forget the stop:
 /// a boot that took the other writer's file as history it is behind (`behind_remote`)
 /// would snapshot after it and interleave two databases in one history. The boot refuses replica
 /// files nothing vouches for (`crate::takeover`), so the restart stops again.
@@ -1487,7 +1468,7 @@ fn a_wal_that_returns_at_another_page_size_stops_before_staging() {
     let before = everything(&rig);
     resize(&mut rig, big());
     let ticks = rig.follow(&mut actor, T0 + 20, 50);
-    assert_eq!(ticks.last(), Some(&page_size_changed()), "{ticks:?}");
+    assert!(ticks.last().is_some_and(page_size_changed), "{ticks:?}");
     assert_eq!(everything(&rig), before);
 }
 
@@ -2036,7 +2017,7 @@ fn routed(seen: &[Tick]) -> usize {
             matches!(t, Tick::Stopped(_))
                 || matches!(
                     event(t),
-                    Some(Event::Retrying { .. } | Event::Resnapshot(_))
+                    Some(Event::Retrying { .. } | Event::Degraded { .. } | Event::Resnapshot(_))
                 )
         })
         .count()
@@ -2058,7 +2039,7 @@ fn store_errors(op: StoreOp) -> Vec<StoreError> {
         },
         StoreError::Denied {
             op,
-            why: crate::store::Denied::Credentials,
+            denial: crate::store::Denial::said("denied"),
         },
         StoreError::Refused { op, status: 500 },
     ]
@@ -2138,16 +2119,58 @@ proptest::proptest! {
     }
 }
 
+/// The non-test Rust sources of the actor: every `.rs` file under `actor/` outside the test
+/// files, so a module moved out of `actor.rs` is scanned without a list to update.
+fn actor_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if name != "tests" {
+                actor_sources(&path, out);
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn job_match_is_exhaustive() {
-    for (name, source) in [
-        ("actor.rs", include_str!("../actor.rs")),
-        ("actor/state.rs", include_str!("state.rs")),
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![src.join("actor.rs")];
+    actor_sources(&src.join("actor"), &mut files);
+    for known in [
+        "actor.rs",
+        "boot.rs",
+        "checkpoint.rs",
+        "clock.rs",
+        "drain.rs",
+        "drive.rs",
+        "lag.rs",
+        "local.rs",
+        "once.rs",
+        "once_retention.rs",
+        "parts.rs",
+        "short.rs",
+        "state.rs",
     ] {
-        for (line, text) in source.lines().enumerate() {
+        assert!(
+            files
+                .iter()
+                .any(|f| f.file_name().and_then(|n| n.to_str()) == Some(known)),
+            "the walk missed {known}"
+        );
+    }
+    for path in files {
+        let source = std::fs::read_to_string(&path).unwrap();
+        // An inline test module closes the file's non-test code.
+        let non_test = source.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+        for (line, text) in non_test.lines().enumerate() {
             assert!(
                 !text.contains(concat!("_ ", "=>")),
-                "{name}:{}: a wildcard arm hides a variant",
+                "{}:{}: a wildcard arm hides a variant",
+                path.display(),
                 line + 1
             );
         }
@@ -2550,115 +2573,6 @@ fn switching_retention_on_deletes_at_the_same_instant() {
     assert!(!rig.remote.deleted().is_empty(), "nothing deleted at {now}");
 }
 
-impl Rig {
-    /// A rig whose replica lists last-modified times, so every created-at time a
-    /// decision needs is a request.
-    fn lazy() -> Self {
-        let mut rig = Self::new();
-        rig.remote = Counting {
-            inner: MemStore::with_listed_last_modified(),
-            ..Counting::default()
-        };
-        rig
-    }
-}
-
-/// Commits `n`, syncs and uploads it, and stops before the tick that would
-/// list the replica for maintenance.
-fn stage_and_upload(rig: &mut Rig, actor: &mut Actor, n: u8, now: i64) {
-    rig.commit(n);
-    assert_eq!(
-        event(&rig.tick(actor, now)),
-        Some(&Event::Synced { files: 1 })
-    );
-    assert!(matches!(
-        event(&rig.tick(actor, now)),
-        Some(Event::Uploaded(_))
-    ));
-    // The staged copy is pruned before maintenance lists.
-    assert!(matches!(
-        event(&rig.tick(actor, now)),
-        Some(Event::Maintained {
-            event: MaintainedEvent::Deleted(1),
-            ..
-        })
-    ));
-}
-
-#[test]
-fn created_at_failure_is_a_maintain_fault() {
-    let mut rig = Rig::lazy();
-    let mut actor = Actor::new(cfg());
-    rig.settle(&mut actor, T0);
-    // A level-1 file, so the next level-1 decision reads its created-at time (an empty level
-    // starts above the snapshot and needs none).
-    rig.commit(2);
-    rig.settle(&mut actor, T0 + 1);
-    rig.settle(&mut actor, listing_due(T0 + 1));
-    assert!(level_one_max(&rig).is_some());
-    stage_and_upload(&mut rig, &mut actor, 3, T0 + 60_010);
-    let before = Rig::files(&rig.remote, Level::ZERO);
-    // A throttle hint longer than the 1 s backoff, then one shorter than the 2 s.
-    for millis in [30_000, 500] {
-        rig.remote
-            .inner
-            .inject_failure(StoreOp::Read, throttled(StoreOp::Read, millis));
-    }
-    let at = listing_due(T0 + 60_010);
-    let tick = rig.tick(&mut actor, at);
-    let until = ts(at + 30_000);
-    assert!(
-        matches!(event(&tick), Some(Event::Retrying { until: u, .. }) if *u == until),
-        "{tick:?}"
-    );
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO), before, "a job ran");
-    // Before its wait the task neither relists nor reads a created-at time.
-    let io = rig.io();
-    let idle = rig.tick(&mut actor, at + 29_000);
-    assert_eq!(event(&idle), Some(&Event::Idle), "{idle:?} at {at}");
-    assert_eq!(rig.io(), io);
-    // At the wait it lists again and the next failure doubles the wait.
-    let second = rig.tick(&mut actor, until.unix_millis());
-    assert!(
-        matches!(event(&second), Some(Event::Retrying { until: u, .. }) if *u == ts(until.unix_millis() + 2_000)),
-        "{second:?}"
-    );
-    // Faults spent, the same tick succeeds: the listing was still owed.
-    let again = rig.tick(&mut actor, until.unix_millis() + 2_000);
-    assert!(
-        matches!(event(&again), Some(Event::Maintained { created_at_read, .. }) if *created_at_read > 0),
-        "{again:?}"
-    );
-}
-
-#[test]
-fn the_maintenance_event_counts_the_created_at_it_read() {
-    let run = |mut rig: Rig| {
-        let mut actor = Actor::new(cfg());
-        let mut ticks = rig.settle(&mut actor, T0);
-        for n in 2..=4 {
-            rig.commit(n);
-            ticks.extend(rig.settle(&mut actor, T0 + i64::from(n) * 10));
-        }
-        let waits: Vec<u64> = ticks
-            .iter()
-            .filter_map(|tick| match event(tick) {
-                Some(Event::Maintained {
-                    created_at_read, ..
-                }) => Some(*created_at_read),
-                Some(_) | None => None,
-            })
-            .collect();
-        (waits, rig.remote.inner.created_at_calls())
-    };
-    let (stored, stored_calls) = run(Rig::new());
-    assert!(stored.iter().all(|read| *read == 0), "{stored:?}");
-    assert_eq!(stored_calls, 0);
-    let (lazy, lazy_calls) = run(Rig::lazy());
-    assert!(lazy.iter().any(|read| *read > 0), "{lazy:?}");
-    assert!(lazy_calls > 0);
-}
-
 /// The level-0 files of `store` as (first, last) transactions.
 fn ranges(store: &Counting) -> Vec<(u64, u64)> {
     Rig::files(store, Level::ZERO)
@@ -2889,6 +2803,7 @@ mod blocked_truncate;
 mod boot_reads_newest_once;
 mod boot_truncated;
 mod checkpoint_failed;
+mod course_cap;
 mod create_only;
 mod degraded;
 mod fence_after_retention;
@@ -2907,7 +2822,6 @@ mod once;
 mod once_retention;
 mod one_off;
 mod own_checkpoint;
-mod pages;
 mod rejected_snapshot;
 mod requested_snapshot_after_restart;
 mod retry_after_hang;
@@ -2916,8 +2830,8 @@ mod second_writer;
 mod sliced;
 mod sliced_compaction;
 mod sliced_snapshot;
-mod staging_space;
 mod stamp;
+mod sync_forced;
 mod tasks;
 mod vouch;
 mod wal_barrier;
