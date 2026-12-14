@@ -1599,8 +1599,12 @@ struct TapState {
     read_keys: BTreeSet<FileKey>,
     // When each upload began whose commit failed and whose request the bucket holds to land late,
     // by key and digest: a request that lands late is stamped by when its upload began, not by
-    // when it lands. An entry leaves when its request lands, or when the bucket holds none.
-    unlanded: BTreeMap<(FileKey, u64), Timestamp>,
+    // when it lands. Each request held has its own time: the same bytes sent again while the
+    // first is held add one, and the request that lands takes the earliest, since which of them
+    // landed is not known and the bucket may date it from its start (a multipart object is
+    // dated from the request that began it). An entry leaves when its last request lands, or
+    // when the bucket holds none.
+    unlanded: BTreeMap<(FileKey, u64), Vec<Timestamp>>,
     // The newest transaction of each level-0 upload begun, in order, noted before the store
     // answers: a put whose answer is lost may still hold its id on the replica.
     begun_level_zero: Vec<Txid>,
@@ -1648,6 +1652,19 @@ impl TapState {
         {
             self.bodies.insert((key, digest), bytes);
         }
+    }
+
+    /// The earliest begun time of a held request for `key` with `digest`, which has landed.
+    fn landed_unlanded(&mut self, key: FileKey, digest: u64) -> Option<Timestamp> {
+        let times = self.unlanded.get_mut(&(key, digest))?;
+        let earliest = times.iter().copied().min();
+        if let Some(position) = times.iter().position(|time| Some(*time) == earliest) {
+            times.swap_remove(position);
+        }
+        if times.is_empty() {
+            self.unlanded.remove(&(key, digest));
+        }
+        earliest
     }
 
     /// Drops the bytes kept for `keys`, the bucket having deleted them, except for a key with a
@@ -1940,7 +1957,7 @@ impl RecorderLog {
                     Some((bytes, created_at, mode)) => {
                         let header = bytes.get(..HEADER_LEN).and_then(parse_header);
                         let digest = content_digest(&bytes);
-                        let begun = s.unlanded.remove(&(key, digest)).unwrap_or(at);
+                        let begun = s.landed_unlanded(key, digest).unwrap_or(at);
                         s.landed_body(key, digest, || Some(Arc::new(bytes.clone())));
                         if s.multi_sent
                             .get(&(key, digest))
@@ -2613,7 +2630,7 @@ impl<S: ObjectStore> TapUpload<S> {
             if beneath == Some(Beneath::HeldLate)
                 && outcome.as_ref().is_err_and(|err| may_land(err, beneath))
             {
-                s.unlanded.insert((key, digest), begun);
+                s.unlanded.entry((key, digest)).or_default().push(begun);
             }
             let held = |s: &TapState| {
                 s.events
