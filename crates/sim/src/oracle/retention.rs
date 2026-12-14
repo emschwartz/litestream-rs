@@ -3,9 +3,12 @@
 //! Retention measures ages from an anchor that is never later than the
 //! engine's clock, and the engine's clock is never later than the latest time
 //! it was told, which the recorder notes with every delete. It ages a file by the time the
-//! listing gives it (`docs/decisions/D605.md`), which is never earlier than the file's
-//! created-at time cut to the second (a bucket lists whole seconds, the upload is begun
-//! after the file is stamped). So a file whose created-at time cut to the second is within a
+//! listing gives it (`docs/decisions/D605.md`): the created-at time, or the bucket's
+//! last-modified time cut to the second. That is never earlier than the second of the earlier
+//! of the file's created-at time and the moment its upload began: S3 dates a multipart object
+//! from the request that began it, which can come just before the snapshot is stamped, and an
+//! engine whose clock stepped back stamps its files with the newest time it read, ahead of the
+//! bucket's clock (`docs/decisions/D624.md`). So a file whose earliest listed time is within a
 //! window of that latest time is within the window of the anchor too, and retention keeps it: a snapshot created less
 //! than the snapshot retention before it (every snapshot from the first one
 //! not created before `anchor - retention` is kept), and a level-0 file
@@ -50,9 +53,11 @@ pub struct Windows {
     pub level_zero: Option<Duration>,
 }
 
-/// The earliest time a listing can give a file created at `at`: the second it falls in.
-fn listed_floor(at: Timestamp) -> Timestamp {
-    Timestamp::from_unix_millis(at.unix_millis().div_euclid(1000).saturating_mul(1000))
+/// The earliest time a listing can give a file created at `created_at` whose upload began at
+/// `begun`: the second the earlier of the two falls in (see the module doc).
+fn listed_floor(created_at: Timestamp, begun: Timestamp) -> Timestamp {
+    let earliest = created_at.unix_millis().min(begun.unix_millis());
+    Timestamp::from_unix_millis(earliest.div_euclid(1000).saturating_mul(1000))
 }
 
 fn before(high: Timestamp, window: Duration) -> Timestamp {
@@ -74,8 +79,8 @@ pub struct DeletesJudged {
 struct Snapshots {
     /// Where each ever taken ends.
     ends: BTreeSet<Txid>,
-    /// The created-at time of each not deleted since, as a listing gives it: the engine ages a
-    /// snapshot from that second, never from the millisecond it was put.
+    /// The earliest listed time of each not deleted since: the engine ages a snapshot by its
+    /// listed time.
     held: BTreeMap<Txid, Timestamp>,
 }
 
@@ -101,20 +106,23 @@ pub fn deletes(
     windows: Windows,
     exempt: &[FileKey],
 ) -> Result<DeletesJudged, Violation> {
-    let mut created: BTreeMap<FileKey, Timestamp> = BTreeMap::new();
+    // Each file's created-at time, and the earliest time a listing can give it.
+    let mut created: BTreeMap<FileKey, (Timestamp, Timestamp)> = BTreeMap::new();
     let mut snapshots = Snapshots::default();
     let mut judged = DeletesJudged::default();
     for event in remote {
         match event {
             RecorderEvent::Put {
-                key, created_at, ..
+                key,
+                created_at,
+                begun,
+                ..
             } => {
-                created.insert(key, created_at);
+                let listed = listed_floor(created_at, begun);
+                created.insert(key, (created_at, listed));
                 if key.level().is_snapshot() {
                     snapshots.ends.insert(key.range().max());
-                    snapshots
-                        .held
-                        .insert(key.range().max(), listed_floor(created_at));
+                    snapshots.held.insert(key.range().max(), listed);
                 }
             }
             RecorderEvent::Delete { keys, high, .. } => {
@@ -124,7 +132,7 @@ pub fn deletes(
                     if key.level().is_snapshot() {
                         snapshots.held.remove(&key.range().max());
                     }
-                    let Some(created_at) = created.remove(&key) else {
+                    let Some((created_at, listed)) = created.remove(&key) else {
                         continue;
                     };
                     if exempt.contains(&key) {
@@ -146,7 +154,7 @@ pub fn deletes(
                     };
                     if let Some(kept_after) = kept_after {
                         judged.aged = judged.aged.saturating_add(1);
-                        if listed_floor(created_at) > kept_after {
+                        if listed > kept_after {
                             return Err(Violation::RetentionTooEager {
                                 key,
                                 created_at,

@@ -134,10 +134,13 @@ fn a_file_created_in_the_second_the_window_ends_may_go() {
     let snapshot = |created_at: i64| {
         let mut event = put(9, 1, 5, 0);
         if let RecorderEvent::Put {
-            created_at: time, ..
+            created_at: time,
+            begun,
+            ..
         } = &mut event
         {
             *time = Timestamp::from_unix_millis(created_at);
+            *begun = *time;
         }
         event
     };
@@ -165,50 +168,104 @@ fn a_file_created_in_the_second_the_window_ends_may_go() {
     ));
 }
 
-/// A listing gives a file the second it was created in, and the engine ages it by that time:
-/// a snapshot put 600 ms into a second is aged from the second's start. The files below it go
-/// when the window counts from there, and the judge agrees (a fresh simulator seed failed on it
-/// by 270 ms, `docs/decisions/D614.md`).
-#[test]
-fn a_snapshot_is_aged_from_the_second_a_listing_gives_it() {
-    let millis = |ms: i64| Timestamp::from_unix_millis(ms);
-    let put_at = |level, min, max, ms| RecorderEvent::Put {
-        key: fkey(level, min, max),
+/// A file at `level` stamped at `created` ms whose upload began, and landed, at `begun` ms.
+fn stamped(level: u8, created: i64, begun: i64) -> RecorderEvent {
+    let millis = Timestamp::from_unix_millis;
+    RecorderEvent::Put {
+        key: fkey(level, 1, 5),
         mode: WriteMode::New,
         header: None,
         origin: None,
-        created_at: millis(ms),
+        created_at: millis(created),
         size: 0,
         digest: 0,
-        begun: millis(ms),
-        at: millis(ms),
-        high: millis(ms),
+        begun: millis(begun),
+        at: millis(begun),
+        high: millis(created),
+    }
+}
+
+/// Judges deleting the file [`stamped`] puts, at `high` ms.
+fn judged_at(put: RecorderEvent, high: i64, windows: Windows) -> Result<DeletesJudged, Violation> {
+    let keys = match &put {
+        RecorderEvent::Put { key, .. } => vec![*key],
+        RecorderEvent::Delete { keys, .. } => keys.clone(),
     };
+    let delete = RecorderEvent::Delete {
+        keys,
+        at: Timestamp::from_unix_millis(high),
+        high: Timestamp::from_unix_millis(high),
+    };
+    deletes(vec![put, delete], windows, &[])
+}
+
+/// An engine whose clock stepped back stamps its files with the newest time it read, ahead of
+/// the clock the bucket dates the upload by, and ages them by the bucket's date. A level-0 file
+/// stamped at 36.7 s but uploaded at 27.1 s, deleted at 46.8 s under a 15.2 s window, aged as
+/// the bucket dates it (a fresh simulator seed failed on it). One uploaded at 32.0 s may not go.
+#[test]
+fn a_file_stamped_ahead_of_a_stepped_back_clock_is_aged_by_its_upload() {
     let windows = Windows {
-        snapshots: Duration::from_millis(60_400),
+        snapshots: Duration::from_secs(3_600),
+        level_zero: Some(Duration::from_millis(15_168)),
+    };
+    judged_at(stamped(0, 36_700, 27_121), 46_822, windows).unwrap();
+    assert!(matches!(
+        judged_at(stamped(0, 36_700, 32_000), 46_822, windows),
+        Err(Violation::RetentionTooEager { .. })
+    ));
+}
+
+/// S3 dates a multipart object from the request that began it, which can come just before the
+/// snapshot is stamped. A snapshot stamped at 476.020 s whose upload began at 475.992 s lists
+/// at 475 s, so at 486.753 s a 10.8 s window no longer keeps it (a fresh simulator seed failed
+/// on it). Begun at 476.000 s it lists at 476 s and stays.
+#[test]
+fn a_snapshot_is_aged_from_the_second_its_upload_began() {
+    let windows = Windows {
+        snapshots: Duration::from_millis(10_800),
         level_zero: None,
     };
-    let delete_at_160_9 = |keys: &[FileKey]| RecorderEvent::Delete {
-        keys: keys.to_vec(),
-        at: millis(160_900),
-        high: millis(160_900),
-    };
-    let mut events = vec![
-        put_at(9, 1, 10, 0),
-        put_at(1, 11, 15, 1_000),
-        put_at(9, 1, 20, 100_600),
-        put_at(1, 21, 25, 100_700),
-        put_at(9, 1, 30, 200_000),
-    ];
-    // At 160.9 s the window reaches back to 100.5 s. The snapshot ending at 20 was put at
-    // 100.6 s but counts from 100.0 s, so it is outside the window, the one ending at 30 is the
-    // oldest kept, and the files up to 20 are free; 21 to 25 are not.
-    let mut freed = events.clone();
-    freed.push(delete_at_160_9(&[fkey(1, 11, 15)]));
-    deletes(freed, windows, &[]).unwrap();
-    events.push(delete_at_160_9(&[fkey(1, 21, 25)]));
+    judged_at(stamped(9, 476_020, 475_992), 486_753, windows).unwrap();
     assert!(matches!(
-        deletes(events, windows, &[]),
-        Err(Violation::RetentionCutsRestores { .. })
+        judged_at(stamped(9, 476_020, 476_000), 486_753, windows),
+        Err(Violation::RetentionTooEager { .. })
     ));
+}
+
+/// The same second's grace holds for the snapshot that bounds what restores still read: a
+/// snapshot created 900 ms inside the window, in the second the window begins, goes with a
+/// level-1 file below its end in one delete, and the newer snapshot is then the oldest kept one.
+/// The bound once read the raw created-at time and still counted the snapshot as kept, so the
+/// level-1 file seemed to lie under a promised restore (fresh seeds 0x4497a5cdf77841a5 and
+/// 0x4497a5cdf7784235).
+#[test]
+fn a_snapshot_deleted_in_the_second_the_window_ends_frees_the_files_below_it() {
+    let put_at = |level: u8, min: u64, max: u64, millis: i64| {
+        let mut event = put(level, min, max, 0);
+        if let RecorderEvent::Put {
+            created_at, begun, ..
+        } = &mut event
+        {
+            *created_at = Timestamp::from_unix_millis(millis);
+            *begun = *created_at;
+        }
+        event
+    };
+    let window = 24 * HOUR;
+    let high = 10 * window;
+    let boundary = high - window;
+    let events = vec![
+        put_at(9, 1, 5, boundary - 2 * HOUR),
+        put_at(1, 6, 8, boundary - HOUR),
+        put_at(9, 1, 10, boundary + 900),
+        put_at(9, 1, 20, boundary + HOUR),
+        RecorderEvent::Delete {
+            keys: vec![fkey(9, 1, 10), fkey(1, 6, 8)],
+            at: Timestamp::from_unix_millis(high),
+            high: Timestamp::from_unix_millis(high),
+        },
+    ];
+    let judged = deletes(events, WINDOWS, &[]).unwrap();
+    assert_eq!((judged.aged, judged.compacted), (1, 1));
 }
