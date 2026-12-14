@@ -289,9 +289,9 @@ impl Worker {
             sqlite: Some(sqlite),
             database: database.to_owned(),
             staging: if config.write_behind {
-                FsStore::new(meta).with_write_behind()
+                FsStore::new(meta).with_wal_checksum().with_write_behind()
             } else {
-                FsStore::new(meta)
+                FsStore::new(meta).with_wal_checksum()
             },
             remote,
             actor,

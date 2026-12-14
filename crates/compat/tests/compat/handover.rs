@@ -595,10 +595,9 @@ mod live {
 
         /// Go replicates over the Rust run's meta and replica; the app commits three more
         /// transactions; Go's first new file is the next transaction, read from the same WAL
-        /// generation past its first frame, and no snapshot is taken. With `record`, the test
-        /// first writes Go's WAL continuity record for lsr's newest file into the meta
-        /// directory, as Go would have after staging it.
-        fn resumes(build: &GoBuild, truncate: bool, record: bool) {
+        /// generation past its first frame, and no snapshot is taken. lsr's staging left Go's
+        /// WAL continuity record for its newest file, byte for byte as Go would have.
+        fn resumes(build: &GoBuild, truncate: bool) {
             let version = build.name();
             let bin = build.binary().expect("the build under test is present");
             let mut written = rust_run(60, truncate);
@@ -607,13 +606,12 @@ mod live {
                 .expect("l0")
                 .expect("a staged file");
             let position_salts = position_head.fields().wal.expect("origin").salts();
-            if record {
-                fs::write(
-                    written.fixture.meta.join("ltx").join("wal-checksum"),
-                    wal_checksum_record(&position_head),
-                )
-                .expect("write the record");
-            }
+            assert_eq!(
+                fs::read(written.fixture.meta.join("ltx").join("wal-checksum"))
+                    .expect("lsr wrote Go's record"),
+                wal_checksum_record(&position_head),
+                "{version}: lsr's record for its newest file"
+            );
             let snapshots = l9(&written.fixture.replica);
             let config = written.fixture.dir().join("go.yml");
             write_config_no_scheduled_snapshot(
@@ -678,22 +676,13 @@ mod live {
         #[test]
         #[ignore = "runs the pinned Go binary; just compat"]
         fn go_resumes_from_rust_meta() {
-            for_blocks(|build| resumes(build, false, false));
-        }
-
-        /// Go's WAL continuity record (upstream 8d4bccd) beside lsr's staged files: the pinned
-        /// Go ignores the file, and a Go that reads it continues from lsr's position with no
-        /// snapshot, which proves the record's format before lsr writes it.
-        #[test]
-        #[ignore = "runs the pinned Go binary; just compat"]
-        fn go_resumes_from_rust_meta_holding_its_wal_checksum_record() {
-            for_blocks(|build| resumes(build, false, true));
+            for_blocks(|build| resumes(build, false));
         }
 
         #[test]
         #[ignore = "runs the pinned Go binary; just compat"]
         fn go_resumes_after_rust_checkpoint() {
-            for_blocks(|build| resumes(build, true, false));
+            for_blocks(|build| resumes(build, true));
         }
 
         /// Every build under test, frame page encoding included, writes a replica from a live database that
