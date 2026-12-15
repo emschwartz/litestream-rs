@@ -93,7 +93,7 @@ impl Actor {
         let FinalSnapshot::Asked { tries } = self.kept.final_snapshot else {
             return None;
         };
-        let stepped = self.step(env, now).await;
+        let stepped = self.step(env).await;
         let proof = match stepped {
             Ok(Stepped::Synced {
                 files: 0,

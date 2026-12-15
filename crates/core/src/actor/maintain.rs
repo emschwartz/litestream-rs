@@ -420,7 +420,7 @@ impl Actor {
             return self.ran_maintained(event, now);
         }
         let began = self.step_began(env.clock);
-        let stepped = self.step(env, now).await;
+        let stepped = self.step(env).await;
         self.step_ended(env.clock, began, &stepped);
         let proof = match self.stepped(stepped, now) {
             Ok((0, Some(proof))) => proof,

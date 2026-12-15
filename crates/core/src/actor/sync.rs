@@ -50,7 +50,7 @@ impl Actor {
         }
         self.engine.synced_at = Some(now);
         let began = self.step_began(env.clock);
-        let stepped = self.step(env, now).await;
+        let stepped = self.step(env).await;
         self.step_ended(env.clock, began, &stepped);
         let (files, proof) = match self.stepped(stepped, now) {
             Ok(synced) => synced,
@@ -155,7 +155,6 @@ impl Actor {
     pub(super) async fn step<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
-        now: Timestamp,
     ) -> Result<Stepped, Fault> {
         let (mut reader, committed, len) = match self.open_wal(env)? {
             Ok(opened) => opened,
