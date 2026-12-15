@@ -568,6 +568,9 @@ struct Rig {
     /// Boots that could not compare the replicator's counter
     /// ([`Event::CounterUncompared`], told through [`Env::notice`]): the tip each named.
     uncompared: Vec<Txid>,
+    /// The latest time any tick of this rig ran at: a test that follows a host past its own
+    /// `now` carries on from here, so its clock never runs back.
+    reached: i64,
 }
 
 impl Rig {
@@ -595,6 +598,7 @@ impl Rig {
             takeover: None,
             replaced: Vec::new(),
             uncompared: Vec::new(),
+            reached: i64::MIN,
         };
         rig.commit(1);
         rig
@@ -665,6 +669,7 @@ impl Rig {
     fn follow(&mut self, actor: &mut Actor, mut now: i64, limit: usize) -> Vec<Tick> {
         let mut seen = Vec::new();
         for _ in 0..limit {
+            self.reached = self.reached.max(now);
             let tick = self.tick(actor, now);
             let next = match &tick {
                 Tick::Ran { next, .. } => *next,
@@ -1294,106 +1299,6 @@ fn a_replica_ahead_of_staging_names_the_page_size() {
     assert_eq!(everything(&rig).1, before.1, "nothing reaches the replica");
 }
 
-/// An upload's commit is ambiguous, and before the listing that follows a
-/// verifying object replaces transaction 2 on the replica, while the staged 2
-/// is replaced too (a staging backup put back), so the divergence is no proof
-/// of another writer. The listing finds the replica's object unlike the
-/// staged file: the staged files from 2 on must go and the next file is a
-/// snapshot above 2. When that delete failed, the uploader had already taken
-/// 2 as confirmed and uploaded the staged 3, built on the staged 2, onto the
-/// other object (seed 0xd79).
-fn a_divergence_at_two_before_its_failing_drop(deleted_first: u32) -> (Rig, Actor, i64) {
-    let two = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
-    let other_two = |n: u8| {
-        let (mut other, mut writer) = caught_up();
-        other.commit(n);
-        other.follow(&mut writer, T0 + 10, 20);
-        block_on(other.remote.inner.read(&two, 0, ReadLen::CHUNK)).unwrap()
-    };
-    let (theirs, restored) = (other_two(9), other_two(7));
-    let (mut rig, mut actor) = caught_up();
-    rig.remote
-        .inner
-        .inject_failure_after_publish(transient(StoreOp::Upload));
-    rig.commit(2);
-    let mut now = T0 + 10;
-    for _ in 0..20 {
-        let tick = rig.tick(&mut actor, now);
-        if let Some(Event::Retrying { until, .. }) = event(&tick) {
-            now = until.unix_millis();
-            break;
-        }
-    }
-    for (store, bytes) in [
-        (&rig.remote.inner, &theirs),
-        (&rig.staging.inner, &restored),
-    ] {
-        block_on(async {
-            let mut up = store
-                .begin_upload(&two, ts(T0), WriteMode::Replace)
-                .await
-                .unwrap();
-            up.write(bytes).await.unwrap();
-            up.commit().await.unwrap();
-        });
-    }
-    *rig.staging.deletes_before_failure.lock().unwrap() = Some(deleted_first);
-    rig.commit(3);
-    (rig, actor, now)
-}
-
-fn a_divergence_at_two_whose_drop_fails() -> (Rig, Vec<Tick>) {
-    let (mut rig, mut actor, now) = a_divergence_at_two_before_its_failing_drop(0);
-    let ticks = rig.follow(&mut actor, now, 60);
-    (rig, ticks)
-}
-
-#[test]
-fn a_failed_drop_after_a_divergence_uploads_nothing_built_on_it() {
-    let (_rig, ticks) = a_divergence_at_two_whose_drop_fails();
-    let put_three = ticks.iter().position(|tick| {
-        matches!(event(tick), Some(Event::Uploaded(Did::Put(info))) if info.key.range().max() == Txid::new(5).unwrap())
-    });
-    let resnapshot = ticks
-        .iter()
-        .position(|tick| matches!(event(tick), Some(Event::Resnapshot(_))));
-    let (Some(put_three), Some(resnapshot)) = (put_three, resnapshot) else {
-        panic!("{ticks:?}");
-    };
-    assert!(resnapshot < put_three, "{ticks:?}");
-}
-
-/// The same divergence, with the listing that follows the failed drop: no snapshot of this
-/// engine takes the id the divergence started from (the replica's object there may be compacted
-/// into higher levels already), so no id holds two contents.
-#[test]
-fn a_failed_drop_after_a_divergence_takes_no_snapshot_at_the_diverged_id() {
-    let (rig, ticks) = a_divergence_at_two_whose_drop_fails();
-    let put_max = |tick: &Tick| match event(tick) {
-        Some(Event::Uploaded(Did::Put(info))) => Some(info.key.range().max()),
-        _ => None,
-    };
-    let two = Txid::new(4).unwrap();
-    assert!(
-        ticks.iter().filter_map(put_max).all(|put| put > two),
-        "{ticks:?}"
-    );
-    assert!(
-        ticks
-            .iter()
-            .any(|tick| matches!(event(tick), Some(Event::Resnapshot(_)))),
-        "{ticks:?}"
-    );
-    let staged: Vec<Txid> = Rig::files(&rig.staging, Level::ZERO)
-        .iter()
-        .map(|info| info.key.range().max())
-        .collect();
-    assert!(
-        !staged.contains(&two),
-        "no snapshot took the diverged id: {staged:?}"
-    );
-}
-
 /// BOOT-21 and BOOT-22 (D9 in `docs/BEHAVIOR.md`). A running engine whose ambiguous commit makes
 /// it list the replica finds another writer's file above its own newest staged file and stops on
 /// `OtherWriter`, the one stop the engine makes. A restart must not forget the stop:
@@ -1498,9 +1403,8 @@ fn clock_back_clamped_once() {
 }
 
 /// A clock stepped back by an hour does not freeze a one-second retry for
-/// that hour: engine time keeps moving with the wall clock (at half speed
-/// until the wall clock catches up), the wake it asks for is seconds of wall
-/// clock away, and the upload goes through.
+/// that hour: engine time keeps moving with the clock at its full rate, the
+/// wake it asks for is a second of clock away, and the upload goes through.
 #[test]
 fn a_backward_clock_step_does_not_freeze_a_retry_wait() {
     let (mut rig, mut actor) = caught_up();
@@ -1526,10 +1430,10 @@ fn a_backward_clock_step_does_not_freeze_a_retry_wait() {
     let waiting = rig.settle(&mut actor, back);
     assert_eq!(
         waiting.last().and_then(next_of),
-        Some(Next::At(ts(back + 2_000))),
+        Some(Next::At(ts(back + 1_000))),
         "{waiting:?}"
     );
-    let seen = rig.settle(&mut actor, back + 2_000);
+    let seen = rig.settle(&mut actor, back + 1_000);
     assert!(
         seen.iter()
             .any(|tick| matches!(event(tick), Some(Event::Uploaded(Did::Put(_))))),
@@ -1538,11 +1442,10 @@ fn a_backward_clock_step_does_not_freeze_a_retry_wait() {
     assert_eq!(restored(&rig), 2);
 }
 
-/// After a step back the engine's time slews back onto the wall clock:
-/// once the wall clock has run twice the step, the two agree again, and a
-/// retry wait takes its own length of wall clock.
+/// After a step back the engine's time stays ahead of the clock by the step,
+/// at the same rate: a retry wait is its own length, set from engine time.
 #[test]
-fn engine_time_rejoins_the_wall_clock_after_a_step_back() {
+fn engine_time_stays_ahead_by_the_step_after_a_step_back() {
     let (mut rig, mut actor) = caught_up();
     let back = T0 - 10_000;
     rig.tick(&mut actor, back);
@@ -1555,7 +1458,7 @@ fn engine_time_rejoins_the_wall_clock_after_a_step_back() {
     rig.tick(&mut actor, at);
     let failed = rig.tick(&mut actor, at);
     assert!(
-        matches!(event(&failed), Some(Event::Retrying { until, .. }) if *until == ts(at + 1_000)),
+        matches!(event(&failed), Some(Event::Retrying { until, .. }) if *until == ts(at + 10_000 + 1_000)),
         "{failed:?}"
     );
 }

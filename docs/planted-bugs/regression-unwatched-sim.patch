@@ -1,10 +1,12 @@
+diff --git a/crates/core/src/actor/short.rs b/crates/core/src/actor/short.rs
+index 7655eac0b..c8f09cd6d 100644
 --- a/crates/core/src/actor/short.rs
 +++ b/crates/core/src/actor/short.rs
-@@ -79,7 +79,7 @@
+@@ -81,7 +81,7 @@ impl Actor {
          if let Some(tick) = self.listing_untrusted(listed, now) {
              return Err(Box::new(tick));
          }
--        if listed < tail.baseline() {
+-        if listed < confirmed {
 +        if listed < None::<lsr_ltx::Txid> {
              return Err(Box::new(self.fault(
                  Task::Upload,

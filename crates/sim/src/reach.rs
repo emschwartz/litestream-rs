@@ -91,7 +91,7 @@ pub const REQUIRED: &[&str] = &[
     "put.level.9",
     "delete.calls",
     // A compaction with more than one file to take, where one that takes only the newest
-    // leaves a hole (LevelHole; ledger: level-jumps-to-the-newest-input).
+    // leaves a hole (LevelHole; ledger: short-pass-plans-past-a-hole).
     "levels.Joins",
     // Retried faults the ledger's fixes handle: a staged file read again before it is
     // deleted (delete-on-one-failed-read-boot), an upload whose outcome is unknown
@@ -265,6 +265,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "judge.torn_replace.judged",
         "a level-0 replace with other bytes of a key whose staged file an outside hand deleted while the replica held it, judged for the accepted limit of docs/decisions/D604.md whatever the verdict; `torn_tail::a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused` holds it, and a random run draws it rarely",
+    ),
+    (
+        "judge.torn_replace.outside_staged_damage",
+        "a local course's file put over a whole replica object that reads showed torn, after an outside edit damaged the staged copy and the engine deleted it, setting staging behind the replica: the accepted limit of docs/decisions/D604.md as docs/decisions/D631.md reads it; `stripped_origin_torn::a_landed_file_whose_staged_origin_is_stripped_and_put_again_under_lying_reads_is_excused` holds it, and a random run draws it rarely",
     ),
     (
         "judge.torn_replace.outside_staged_delete",

@@ -33,12 +33,11 @@
 //!
 //! Each staged file is streamed through the LTX decoder while it is copied. The
 //! bytes are written to an upload that no listing can see, and the upload is
-//! committed only after the decoder verified the whole file, its header names
-//! exactly the key, and its length and trailer checksum are the ones its
-//! [`Witnessed`] token was minted for (`crate::witness`). Otherwise the upload
-//! is aborted and the staged file is reported lost (`Fault::StagedLost`): a
-//! bad staged file, one with no token, or one replaced after it got its token
-//! never becomes visible. One failed read is evidence about the read, not the
+//! committed only after the decoder verified the whole file (its own trailer checksum) and its
+//! header names exactly the key. Otherwise the upload is aborted and the staged file is
+//! reported lost (`Fault::StagedLost`): a file that does not verify never becomes visible. A
+//! file that verifies is sent as it is, as Go sends what it finds in its local directory
+//! (`docs/decisions/D602.md`). One failed read is evidence about the read, not the
 //! file, so the actor retries; when a read on a later tick fails too, it
 //! deletes the file and everything staged after it ([`drop_staged_from`]) and
 //! snapshots in its place. At boot, the one pass over the staged files
@@ -81,7 +80,7 @@
 //! of the step that finds the header whole), begun (the upload's writer holds the mode the
 //! store fixed), or read to its last byte and waiting for its parts (`docs/decisions/D587.md`). The next step reads on from where the last
 //! stopped, so every byte sent is still verified on the read that produced it, and the
-//! upload is committed only when the whole file verified against its token. Nothing of a
+//! upload is committed only when the whole file verified. Nothing of a
 //! send is on disk: a fault, a restart or a rebuild starts the file again from its first
 //! byte, and the upload it had begun is aborted, or left as scratch the next boot clears.
 //! Whatever deletes staged files asks the [`InFlight`] first ([`Unsent`]), so a file is
@@ -93,9 +92,8 @@
 //! every chunk) is asked for it at the send's first byte, and every chunk of every slice is
 //! read through what it gave, kept in the [`Sending`] and dropped with it. What is held is
 //! the file that was opened. A file renamed over the staged one under a send is therefore
-//! not read: the file the send began with goes up, verified chunk by chunk and whole against
-//! its token, where a store read by range reads the new file and refuses the send
-//! (`docs/decisions/D234.md`). The second read a store with parts asks for ([`Staged`]) is
+//! not read: the file the send began with goes up, verified chunk by chunk and whole, where
+//! a store read by range reads the new file and refuses the send (`docs/decisions/D234.md`). The second read a store with parts asks for ([`Staged`]) is
 //! a read by name either way, so it still refuses a file that is no longer the one first
 //! read.
 
@@ -104,20 +102,19 @@ use std::marker::PhantomData;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lsr_ltx::{Decoder, Txid, TxidRange, Verified};
+use lsr_ltx::{Decoder, Timestamp, Txid, TxidRange, Verified};
 
 use crate::fault::role::{Replica, Role, Staging};
 use crate::fault::{BugSite, Fault};
 use crate::inventory::{EmptyLevels, Inventory, InventoryError};
-use crate::layout::{FileInfo, FileKey, Level};
+use crate::layout::{FileInfo, FileKey, Level, ListedTime};
 use crate::ltx_read::verified;
 use crate::publish::{self, Open, Parts, Unpublished, Writer};
 use crate::reach::{Remember, ReplicaReach};
 use crate::store::{
-    Again, BoxFuture, Flight, ListAt, ObjectStore, Opened, PageLimit, ReadLen, Reread, Rest,
-    Seeing, Seen, StoreError, StoreOp, WriteMode,
+    Again, BoxFuture, Flight, ListAt, ObjectStore, Opened, PageLimit, ReadLen, Reread, Rest, Seen,
+    StoreError, StoreOp, WriteMode,
 };
-use crate::witness::{Witnessed, Witnesses};
 
 /// How much of a staged file is read at once.
 const CHUNK: ReadLen = ReadLen::or_chunk(256 * 1024);
@@ -208,8 +205,8 @@ pub enum Did {
     /// transaction). It stands and is confirmed, since it may already be
     /// compacted into higher levels and writing over it would give one
     /// transaction two contents. Whether the staged files after it continue
-    /// the replica is not a listing's to judge: each needs its witness
-    /// (`crate::witness`), which a boot takes from the live WAL.
+    /// the replica is not a listing's to judge: the boot's pass over them is
+    /// (`crate::witness`).
     Diverged {
         /// The newest transaction the replica holds, now confirmed: also the first staged
         /// transaction that cannot follow it.
@@ -236,21 +233,18 @@ pub struct UploadFailed {
     pub fault: Fault,
 }
 
-/// The next step from a state, given the newest staged transaction and the pending files'
-/// tokens, which name the file that starts at the next id (one id, or two for a bridge). Pure.
+/// The next step from a state, given the newest staged transaction. The file named is the
+/// single-id key at the next id; the step finds the staged file that starts there, one id or two
+/// for a bridge ([`staged_at`]). Pure.
 #[must_use]
-pub(crate) fn plan_upload(
-    state: &UploadState,
-    newest_staged: Option<Txid>,
-    witnesses: &Witnesses,
-) -> UploadPlan {
+pub(crate) fn plan_upload(state: &UploadState, newest_staged: Option<Txid>) -> UploadPlan {
     match state {
         UploadState::Unknown | UploadState::ListFirst { .. } => UploadPlan::List,
         UploadState::At(confirmed) => {
             let next = confirmed.map_or(Some(Txid::MIN), Txid::next);
             match (next, newest_staged) {
                 (Some(next), Some(position)) if next <= position => {
-                    UploadPlan::Upload(witnesses.starting_at(next).unwrap_or(FileKey::staged(next)))
+                    UploadPlan::Upload(FileKey::staged(next))
                 }
                 _ => UploadPlan::Idle,
             }
@@ -261,8 +255,7 @@ pub(crate) fn plan_upload(
 /// Runs one step of [`plan_upload`]: a listing, one upload, or nothing.
 ///
 /// `staging` holds the staged L0 files; `remote` is the replica. A file is
-/// uploaded only with its token in `witnesses`, and only when the bytes read
-/// for the upload are the bytes the token was minted for (`crate::witness`).
+/// uploaded as it is, once its own bytes verify on the read that sends it.
 ///
 /// # Errors
 /// [`UploadFailed`] with the state to continue from and the fault. A listing
@@ -274,10 +267,9 @@ pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
     staging: &L,
     remote: &S,
     newest_staged: Option<Txid>,
-    witnesses: &Witnesses,
 ) -> Result<Uploaded, UploadFailed> {
     let (staging, remote) = (&Staging(staging), &Replica(remote));
-    let with = (witnesses, WriteMode::New);
+    let with = WriteMode::New;
     let mut in_flight = InFlight::default();
     let mut reach = ReplicaReach::at(state);
     loop {
@@ -306,16 +298,27 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
     reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
     newest_staged: Option<Txid>,
-    (witnesses, mode): (&Witnesses, WriteMode),
+    mode: WriteMode,
     (in_flight, budget): (&mut InFlight, &mut u64),
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
-    let plan = plan_upload(&state, newest_staged, witnesses);
-    let token = match plan {
-        UploadPlan::Upload(key) => witnesses.get(&key),
+    let plan = plan_upload(&state, newest_staged);
+    let file = match plan {
+        // A send in flight reads on from the file it holds, which may be gone from staging by
+        // now (`Opened` follows the file, not the name), so the listing is made only for one
+        // not begun.
+        UploadPlan::Upload(key) => match in_flight.holding(&key) {
+            Some(file) => Some(file),
+            None => staged_at(staging, key.range().min())
+                .await
+                .map_err(|fault| fail(state, fault))?,
+        },
         UploadPlan::Idle | UploadPlan::List => None,
     };
-    let sending = in_flight.take_for(token).await;
+    if let Some(file) = &file {
+        in_flight.oldest = Some(file.staged_at());
+    }
+    let sending = in_flight.take_for(file).await;
     match (plan, sending) {
         (UploadPlan::Idle, _) => Ok(Some(Uploaded {
             state,
@@ -336,8 +339,45 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             let flight = (in_flight, budget);
             put_step(reach, stores, sending, newest_staged, flight, mode).await
         }
-        // No witness: the file is refused unread, as a lost one is.
+        // No staged file starts at the next id: refused as a lost one is.
         (UploadPlan::Upload(_), None) => Err(fail(state, Fault::StagedLost)),
+    }
+}
+
+/// The staged level-0 file that starts at `next`, one id or two for a bridge, with its length;
+/// `None` when staging holds none. One listing page of two entries, past the id before it.
+async fn staged_at<L: Role>(staging: &L, next: Txid) -> Result<Option<Pending>, Fault> {
+    let after = next.prev().map(TxidRange::single);
+    let limit = PageLimit::new(2).unwrap_or(PageLimit::ONE);
+    let page = staging
+        .list(Level::ZERO, after, limit)
+        .await
+        .map_err(|err| L::fault(&err))?;
+    Ok(page
+        .files
+        .iter()
+        .find(|info| info.key.range().min() == next)
+        .map(|info| Pending {
+            key: info.key,
+            size: info.size,
+            listed: info.listed,
+        }))
+}
+
+/// A staged file about to be sent: its key and the length it had when listed, which the upload
+/// takes as the plan of its request shape and never as a promise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pending {
+    key: FileKey,
+    size: u64,
+    /// What the listing says of when the file was staged.
+    listed: ListedTime,
+}
+
+impl Pending {
+    /// When the file was staged, as the listing says.
+    fn staged_at(&self) -> Timestamp {
+        self.listed.shown()
     }
 }
 
@@ -874,28 +914,6 @@ pub async fn staged_past<S: ObjectStore>(
     count
 }
 
-/// The first `most` staged level-0 files whose last transaction is at least `from`, oldest
-/// first; the listing is read no further than they need.
-///
-/// # Errors
-/// As [`StagedPages::next`].
-#[cfg(test)]
-pub(crate) async fn staged_from<L: Role>(
-    staging: &L,
-    from: Option<Txid>,
-    most: usize,
-) -> Result<Vec<FileInfo>, Fault> {
-    let mut files = Vec::new();
-    let mut pages = StagedPages::from(from);
-    while files.len() < most
-        && let Some(page) = pages.next(staging).await?
-    {
-        let room = most.saturating_sub(files.len());
-        files.extend(page.into_iter().take(room));
-    }
-    Ok(files)
-}
-
 /// Deletes every staged level-0 file whose last transaction is at least
 /// `from`, newest first and one at a time, so a crash part way leaves the
 /// oldest of them in place and the next boot finds it again. It holds one
@@ -1021,8 +1039,8 @@ impl Phase {
 /// slices. It is in memory only.
 #[derive(Debug)]
 pub(crate) struct Sending {
-    /// The file, and the bytes a whole read of it must turn out to be.
-    token: Witnessed,
+    /// The file being sent.
+    file: Pending,
     phase: Phase,
     /// Fed every byte read so far, in order.
     decoder: Decoder,
@@ -1031,7 +1049,6 @@ pub(crate) struct Sending {
     /// The staged file held open since its first read, by a store that has something to hold
     /// (a file store, which would otherwise open the file again for every chunk).
     source: Option<Box<dyn Opened>>,
-    tally: Seeing,
     /// Second reads that gave nothing, noted by the readers the upload's parts hold.
     notes: Notes,
 }
@@ -1040,6 +1057,7 @@ pub(crate) struct Sending {
 #[derive(Debug, Default)]
 pub(crate) struct InFlight {
     sending: Option<Box<Sending>>,
+    oldest: Option<Timestamp>,
 }
 
 /// The upload task's word that no send in flight is reading the staged files a caller is
@@ -1075,22 +1093,41 @@ impl InFlight {
     pub(crate) fn unsent_through(&mut self, through: Txid) -> Option<Unsent<'_>> {
         self.sending
             .as_ref()
-            .is_none_or(|sending| sending.token.key().range().min() > through)
+            .is_none_or(|sending| sending.file.key.range().min() > through)
             .then_some(Unsent(PhantomData))
     }
 
-    /// The send in flight when it is of `token`'s file, as witnessed; any other is ended, and
-    /// a new send of `token`'s file, when there is one, starts at its first byte.
-    async fn take_for(&mut self, token: Option<&Witnessed>) -> Option<Box<Sending>> {
-        match (self.sending.take(), token) {
-            (Some(sending), Some(token)) if sending.token == *token => Some(sending),
-            (stale, token) => {
+    /// The file the send in flight is of, when that is the one under `key`.
+    fn holding(&self, key: &FileKey) -> Option<Pending> {
+        self.sending
+            .as_ref()
+            .map(|sending| sending.file)
+            .filter(|file| file.key.range().min() == key.range().min())
+    }
+
+    /// The send in flight when it is of `file`, as listed; any other is ended, and a new send
+    /// of `file`, when there is one, starts at its first byte.
+    async fn take_for(&mut self, file: Option<Pending>) -> Option<Box<Sending>> {
+        match (self.sending.take(), file) {
+            (Some(sending), Some(file)) if sending.file == file => Some(sending),
+            (stale, file) => {
                 if let Some(stale) = stale {
                     stale.abort().await;
                 }
-                token.map(|token| Sending::start(*token, Begin::Guarded))
+                file.map(|file| Sending::start(file, Begin::Guarded))
             }
         }
+    }
+
+    /// When the oldest staged file the replica lacks was staged, as the last upload step saw it
+    /// (the unreplicated-since gauge): `None` before a step, and once nothing is pending.
+    pub(crate) const fn oldest(&self) -> Option<Timestamp> {
+        self.oldest
+    }
+
+    /// Notes that nothing staged is left to send.
+    pub(crate) const fn drained(&mut self) {
+        self.oldest = None;
     }
 
     /// `sending` as the guard `guard` allows: `None` when it waits, kept in flight. A send
@@ -1122,9 +1159,9 @@ impl InFlight {
         };
         match parts {
             Ok(Parts::Settled) => {
-                let token = sending.token;
+                let file = sending.file;
                 sending.abort().await;
-                Ok(Some(Sending::start(token, Begin::Guarded)))
+                Ok(Some(Sending::start(file, Begin::Guarded)))
             }
             Ok(Parts::Busy) => {
                 if let Phase::Body { stopped, .. } = &mut sending.phase {
@@ -1152,7 +1189,7 @@ async fn put_step<L: Role, S: Role>(
     guard: WriteMode,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
-    let token = sending.token;
+    let file = sending.file;
     let outcome = match sending.advance(staging, remote, (budget, guard)).await {
         Ok(Reached::Kept) => {
             in_flight.sending = Some(sending);
@@ -1167,9 +1204,9 @@ async fn put_step<L: Role, S: Role>(
     match outcome {
         Err(PutError::Taken) => {
             let stores = (staging, remote);
-            taken(reach, stores, (&token, newest_staged), in_flight).await
+            taken(reach, stores, (&file, newest_staged), in_flight).await
         }
-        outcome => settle_put(state, token.key(), outcome).map(Some),
+        outcome => settle_put(state, file.key, outcome).map(Some),
     }
 }
 
@@ -1209,11 +1246,11 @@ fn list_first(state: UploadState) -> UploadState {
 async fn taken<L: Role, S: Role>(
     reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),
-    (token, newest_staged): (&Witnessed, Option<Txid>),
+    (file, newest_staged): (&Pending, Option<Txid>),
     in_flight: &mut InFlight,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
-    let key = token.key();
+    let key = file.key;
     let relist = |fault| fail(list_first(state), fault);
     let already = Uploaded {
         state: UploadState::At(Some(key.range().max())),
@@ -1221,7 +1258,7 @@ async fn taken<L: Role, S: Role>(
     };
     // Most often this process's own put, whose answer was lost: equal ends say so without
     // reading a body that may be the whole database (D405). A difference is read again.
-    let size = token.len();
+    let size = file.size;
     for _ in 0..2 {
         if same_ends(staging, remote, &key, size, Length::Unlisted)
             .await
@@ -1241,7 +1278,7 @@ async fn taken<L: Role, S: Role>(
     }
     if remote_torn(remote, &key).await.map_err(relist)? {
         // The staged file replaces it, sent a slice a step from its first byte as any file is.
-        in_flight.sending = Some(Sending::start(*token, Begin::Replacing));
+        in_flight.sending = Some(Sending::start(*file, Begin::Replacing));
         return Ok(None);
     }
     // Both verify: a second compare decides, as the listing's read-back does.
@@ -1426,10 +1463,10 @@ enum Reached {
 }
 
 impl Sending {
-    /// A send of `token`'s file from its first byte.
-    fn start(token: Witnessed, begin: Begin) -> Box<Self> {
+    /// A send of `file` from its first byte.
+    fn start(file: Pending, begin: Begin) -> Box<Self> {
         Box::new(Self {
-            token,
+            file,
             phase: Phase::Header {
                 held: Vec::new(),
                 begin,
@@ -1437,7 +1474,6 @@ impl Sending {
             decoder: Decoder::new(),
             offset: 0,
             source: None,
-            tally: Seeing::new(),
             notes: Notes::default(),
         })
     }
@@ -1458,18 +1494,17 @@ impl Sending {
     /// bytes it writes; its commit checks the store holds them ([`Writer`]).
     ///
     /// The file's end is verified here, on the read that reached it: the decoder's verdict
-    /// on the whole file, and its length and trailer checksum against the token. A file
-    /// replaced after it was witnessed is refused then and its upload aborted: one replaced
-    /// before the first slice always, one replaced between two slices when the store reads
-    /// it by range (a file held open is still the file that was opened, and goes up if that
-    /// one is what was witnessed).
+    /// on the whole file, which covers its trailer checksum. A file that does not verify
+    /// is refused then and its upload aborted. One replaced between two slices is read by a
+    /// store that reads by range as the new file, and refused if the two do not join into
+    /// one that verifies; a file held open is still the file that was opened.
     async fn advance<L: Role, S: Role>(
         &mut self,
         staging: &L,
         remote: &S,
         (budget, guard): (&mut u64, WriteMode),
     ) -> Result<Reached, PutError> {
-        let key = &self.token.key();
+        let key = &self.file.key;
         let again = Staged {
             staging,
             key: *key,
@@ -1520,7 +1555,6 @@ impl Sending {
                 None => staging.read(key, self.offset, len).await,
             };
             let chunk = read.map_err(|err| PutError::Before(L::fault(&err)))?;
-            self.tally.add(&chunk);
             if !feed_all(&mut self.decoder, &chunk).map_err(PutError::Before)? {
                 return Err(PutError::Before(Fault::StagedLost));
             }
@@ -1544,7 +1578,7 @@ impl Sending {
                                 Begin::Guarded => guard,
                                 Begin::Replacing => WriteMode::Replace,
                             };
-                            let len = Some(self.token.len());
+                            let len = Some(self.file.size);
                             let begun =
                                 Writer::begin(remote, key, header.fields().timestamp, mode, len)
                                     .await
@@ -1566,12 +1600,9 @@ impl Sending {
             }
             if read < len.get() {
                 let decoder = std::mem::replace(&mut self.decoder, Decoder::new());
-                let sound = decoder.finish().is_ok_and(|verified| {
-                    verified.header().txids() == key.range()
-                        && self
-                            .token
-                            .matches(self.tally, verified.trailer().file_checksum())
-                });
+                let sound = decoder
+                    .finish()
+                    .is_ok_and(|verified| verified.header().txids() == key.range());
                 if !sound {
                     return Err(PutError::Before(Fault::StagedLost));
                 }
@@ -1602,12 +1633,9 @@ impl Sending {
         reach: &mut ReplicaReach,
     ) -> Result<FileInfo, PutError> {
         let Self {
-            token,
-            phase,
-            notes,
-            ..
+            file, phase, notes, ..
         } = *self;
-        let key = token.key();
+        let key = file.key;
         let Phase::Whole { open } = phase else {
             return Err(PutError::Before(BugSite::UploadNeverOpened.hit()));
         };

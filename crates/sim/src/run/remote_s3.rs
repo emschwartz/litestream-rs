@@ -623,8 +623,6 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
         | DegradedCause::WalSyncFailed
         | DegradedCause::PageSizeChanged { .. }
         | DegradedCause::ConditionalWritesUnsupported
-        // The count of pending staged files, whatever kept them from going up.
-        | DegradedCause::PendingCapReached
         // What a listing shows of the history, whatever removed the file.
         | DegradedCause::ReplicaHole => true,
         DegradedCause::StoreDenied
@@ -889,7 +887,6 @@ impl OtherFailures {
                 | DegradedCause::WalUnlinked
                 | DegradedCause::WalSyncFailed
                 | DegradedCause::PageSizeChanged { .. }
-                | DegradedCause::PendingCapReached
                 | DegradedCause::ReplicaHole
                 | DegradedCause::Bug => false,
             },

@@ -93,8 +93,8 @@ fn under_fault(
 /// degraded. Once a staged file was replaced by a snapshot under the hidden id, the refusal,
 /// the read-back and the relist repeated inside one tick. Now each round is a regression, the
 /// upload task stays degraded by it until a listing shows the replica whole, and its wait
-/// doubles: in the fault's second minute the engine lists the replica and sends a file only a
-/// handful of times.
+/// doubles: in the fault's second minute the engine lists the replica a bounded number of times
+/// and sends each file it lacks once a round.
 #[test]
 fn a_listing_that_hides_the_newest_file_degrades_and_backs_off() {
     let mut rig = Rig::new();
@@ -118,7 +118,9 @@ fn assert_backed_off(lists: usize, puts: usize, causes: &[Option<DegradedCause>]
     // A listing is one request a level, ten levels at most: the uploader's relist and
     // maintenance's listing each round, and maintenance's short pass about once a second.
     assert!(lists <= 600, "{lists} listing requests in a minute");
-    assert!(puts <= 12, "{puts} uploads in a minute");
+    // Each round sends the files the replica lacks once, the new ones and the ones the fault
+    // took (the commits of a minute are 120); a send with no wait would be one a tick, 2,000.
+    assert!(puts <= 240, "{puts} uploads in a minute");
     // From the first regression on, the health handle says so at every sample.
     let first = causes
         .iter()

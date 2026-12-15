@@ -1,12 +1,11 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 2fb16a382..98b31df3d 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1171,6 +1171,7 @@ async fn put_step<L: Role, S: Role>(
+@@ -1190,6 +1190,7 @@ async fn put_step<L: Role, S: Role>(
  ) -> Result<Option<Uploaded>, UploadFailed> {
      let state = reach.state();
-     let token = sending.token;
-+    reach.asked(MayHaveLanded(token.key()));
+     let file = sending.file;
++    reach.asked(MayHaveLanded(file.key));
      let outcome = match sending.advance(staging, remote, (budget, guard)).await {
          Ok(Reached::Kept) => {
              in_flight.sending = Some(sending);

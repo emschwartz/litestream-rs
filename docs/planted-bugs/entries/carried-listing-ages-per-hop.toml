@@ -1,9 +1,0 @@
-# A carried listing is saved again with the time of the pass that stood on it, not the time it
-# was made, so a run of own compactions keeps it alive past its age limit.
-name = "carried-listing-ages-per-hop"
-fix = "plant"
-package = "lsr-core"
-tests = [
-    "maintain::short::tests::a_carried_listing_keeps_its_real_age_and_never_decides_a_delete",
-]
-unaided_miss = "The compaction, listing or retention state it breaks needs a backlog, a stale carried listing or a hole in a level that the swarm's short runs do not build; only core unit tests set that state directly."

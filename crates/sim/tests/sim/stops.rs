@@ -368,7 +368,8 @@ fn a_stop_after_a_drop_of_staged_files_ended_part_way_counts_the_wal_they_held()
         Op::Tick,
         list_fails(0, std::io::ErrorKind::Other),
         commit(1),
-        list_fails(2, std::io::ErrorKind::ConnectionReset),
+        // Each upload step lists staging once for the file it sends (`docs/decisions/D602.md`).
+        list_fails(5, std::io::ErrorKind::ConnectionReset),
         Op::Tick,
         Op::Meta(MetaOp::DeleteAll),
         Op::RequestSnapshot,

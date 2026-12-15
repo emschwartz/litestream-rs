@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/maintain/retain.rs b/crates/core/src/maintain/retain.rs
-index 301ac71dd..e508db345 100644
+index 9925d6efa..c447b5529 100644
 --- a/crates/core/src/maintain/retain.rs
 +++ b/crates/core/src/maintain/retain.rs
-@@ -168,7 +168,7 @@ pub(super) fn retention(
+@@ -160,7 +160,7 @@ pub(super) fn retention(
      let Some(newest_created_at) = newest_created_at else {
          return Retention::Wait { until: None };
      };
@@ -11,7 +11,19 @@ index 301ac71dd..e508db345 100644
      let found = match candidates(inventory, anchor, newest_created_at, config) {
          Ok(found) => found,
          Err(hold) => return Retention::Held(hold),
-@@ -541,7 +541,7 @@ fn level_zero(
+@@ -351,9 +351,8 @@ impl Found {
+     fn wake_at(&mut self, at: Timestamp, newest_created_at: Timestamp) {
+         // The anchor never passes the newest created-at time, so a later instant is
+         // never reached without a new write.
+-        if at <= newest_created_at {
+-            self.wake = Some(self.wake.map_or(at, |soonest| soonest.min(at)));
+-        }
++        let _ = newest_created_at;
++        self.wake = Some(self.wake.map_or(at, |soonest| soonest.min(at)));
+     }
+ }
+ 
+@@ -533,7 +532,7 @@ fn level_zero(
      let cover = merged_ranges(kept);
      let files = inventory.level(Level::ZERO);
      let mut chosen = 0_usize;
@@ -20,7 +32,7 @@ index 301ac71dd..e508db345 100644
          if !by_keys(scan, &cover, info) {
              continue;
          }
-@@ -662,7 +662,7 @@ pub(super) fn short_level_zero(
+@@ -648,7 +647,7 @@ pub(super) fn short_level_zero(
      let Some(newest_created_at) = newest else {
          return nothing;
      };
@@ -29,7 +41,7 @@ index 301ac71dd..e508db345 100644
      // One run per level: `merged_ranges` folds each run in one ascending pass.
      let listed_levels: Vec<&[FileInfo]> = Level::COMPACTION
          .iter()
-@@ -687,7 +687,7 @@ pub(super) fn short_level_zero(
+@@ -671,7 +670,7 @@ pub(super) fn short_level_zero(
      let level_one_start = Level::new(1)
          .and_then(|one| listed.level(one).first())
          .map(|info| info.key.range().min());
@@ -38,3 +50,12 @@ index 301ac71dd..e508db345 100644
          if keys.len() == MAX_DELETE {
              settled_min = info.key.range().min();
              break;
+@@ -686,7 +685,7 @@ pub(super) fn short_level_zero(
+         };
+         let by_keys = by_keys(&scan, &cover, info);
+         if after(created, anchor, age) {
+-            let aged = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
++            let aged = Some(aged_at(created, age));
+             if by_keys {
+                 wake = aged;
+             }

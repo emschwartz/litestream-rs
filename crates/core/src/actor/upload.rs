@@ -54,18 +54,14 @@ impl Actor {
         let mut budget = self.kept.cfg.upload.bytes_per_tick.get();
         let tick_budget = budget;
         for _ in 0..limit {
-            let plan = plan_upload(
-                &self.engine.reach.state(),
-                self.staged(),
-                &self.engine.witnesses,
-            );
+            let plan = plan_upload(&self.engine.reach.state(), self.staged());
             let bound = self.upload_bound(plan);
-            let with = (&self.engine.witnesses, self.guard());
+            let guard = self.guard();
             let uploaded = upload_step(
                 &mut self.engine.reach,
                 (env.staging, env.remote),
                 bound,
-                with,
+                guard,
                 (&mut self.engine.in_flight, &mut budget),
             )
             .await;
@@ -95,7 +91,6 @@ impl Actor {
                     if let Did::Diverged { confirmed } = uploaded.did {
                         return Some(self.diverged(env, uploaded.state, confirmed, now).await);
                     }
-                    // Before the confirmed position lets the token go.
                     match &uploaded.did {
                         Did::Put(info) => self.engine.maintain.remembered.note_put(*info),
                         // A key this engine did not see itself put: a listing says what it holds.
@@ -104,9 +99,6 @@ impl Actor {
                     }
                     if let Did::Put(info) = &uploaded.did {
                         self.engine.known.put(*info);
-                        if let Some(token) = self.engine.witnesses.get(&info.key) {
-                            self.engine.sent.put(*token);
-                        }
                     }
                     self.set_upload(uploaded.state);
                     last = uploaded.did;
@@ -129,6 +121,7 @@ impl Actor {
                 break;
             }
             if self.uploads_idle() {
+                self.engine.in_flight.drained();
                 break;
             }
         }
@@ -196,16 +189,14 @@ impl Actor {
     }
 
     /// A listing while running found the replica's object at `from` verifying
-    /// and other than the staged file. If the staged file is still the bytes
-    /// this process witnessed, the object is another writer's: this process
-    /// uploads a key only from its witnessed copy, so nothing it wrote can differ from that copy.
-    /// That is the stop for another writer, never a snapshot above its file,
-    /// which would interleave the two histories; the stop's record leaves the
-    /// contested id out, so a restart stops again while the object stands.
-    /// A staged file that changed under the engine (a backup put back) says
-    /// nothing about writers, and the divergence goes as before
-    /// ([`Self::lose_staged`]). A boot's divergence is recovery's: it cannot
-    /// tell an earlier run's upload from another writer's.
+    /// and other than the staged file. Unless one of this engine's own drops or a takeover record
+    /// vouches for the id, the object is another writer's: this engine uploads a key only from
+    /// the staged copy it staged, so nothing it wrote can differ from that copy. That is the stop
+    /// for another writer, never a snapshot above its file, which would interleave the two
+    /// histories; the stop's record leaves the contested id out, so a restart stops again while
+    /// the object stands. A staged file that changed under the engine (a backup put back) cannot
+    /// be told from that any more (`docs/decisions/D602.md`). A boot's divergence is recovery's:
+    /// it cannot tell an earlier run's upload from another writer's.
     pub(super) async fn diverged<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
@@ -213,36 +204,22 @@ impl Actor {
         from: Txid,
         now: Timestamp,
     ) -> Tick {
-        let key = self
-            .engine
-            .witnesses
-            .ending_at(from)
-            .unwrap_or(FileKey::staged(from));
-        let token = self.engine.witnesses.get(&key).copied();
         // An id one of this engine's own drops vouched for holds its own
         // earlier upload on the replica (one whose answer was lost), not
         // another writer's: that object stands, and the staged file that
-        // took its id goes, as for a staged file that changed. So does an id
-        // the held takeover record covers, as the boot judges it: a bridge's
-        // record keeps its ids this engine's own across a restart, and a
+        // took its id goes. So does an id the held takeover record covers, as the boot
+        // judges it: a bridge's record keeps its ids this engine's own across a restart, and a
         // bridge staged again after a drop meets its own earlier bridge there
         // (docs/decisions/D495.md).
         let vouched = self.engine.reach.vouches(from) || self.kept.takeovers.covers(from);
-        let ours = match token {
-            Some(token) if !vouched => still_holds(env.staging, &token).await,
-            Some(_) | None => Ok(false),
-        };
-        match ours {
-            Ok(true) => self.fault(Task::Upload, Fault::RemoteAheadOfLocal, now),
-            Ok(false) => {
-                if let Some(tick) = self.vouch_before_drop(Task::Upload, from, Some(from), now) {
-                    return tick;
-                }
-                self.set_upload(state);
-                self.lose_staged(env, from, Some(from), now).await
-            }
-            Err(fault) => self.fault(Task::Upload, fault, now),
+        if !vouched {
+            return self.fault(Task::Upload, Fault::RemoteAheadOfLocal, now);
         }
+        if let Some(tick) = self.vouch_before_drop(Task::Upload, from, Some(from), now) {
+            return tick;
+        }
+        self.set_upload(state);
+        self.lose_staged(env, from, Some(from), now).await
     }
 
     /// The staged file `from` is missing, does not verify, or differs from the
@@ -271,7 +248,6 @@ impl Actor {
         // `ReplicaReach::own_reach` cannot hold its own upload, so a file there is another
         // writer's.
         let vouch = self.engine.reach.vouch_drop(self.staged(), from, cap);
-        self.engine.witnesses.drop_from(from);
         let unsent = self.engine.in_flight.stop().await;
         // The ids the drop vouched for stay this engine's own, the file at `from` may be on its
         // way to the replica, and a listing confirms what landed before maintenance or a
@@ -283,9 +259,6 @@ impl Actor {
             // following it. The ledger lists first, from below `from`, so the
             // listing judges the divergence again and this runs again before
             // anything is uploaded.
-            self.engine
-                .witnesses
-                .confirmed(self.engine.reach.confirmed());
             return self.fault(Task::Upload, fault, now);
         }
         // The position is past `from`; a snapshot after it would leave a hole.

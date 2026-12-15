@@ -93,7 +93,7 @@ impl Actor {
         let FinalSnapshot::Asked { tries } = self.kept.final_snapshot else {
             return None;
         };
-        let stepped = self.step(env, now).await;
+        let stepped = self.step(env).await;
         let proof = match stepped {
             Ok(Stepped::Synced {
                 files: 0,
@@ -121,10 +121,7 @@ impl Actor {
             }
         };
         self.kept.tasks.get_mut(Task::Sync).succeed();
-        let stamp = self
-            .kept
-            .clock
-            .map_or(now, super::clock::EngineClock::stamp_floor);
+        let stamp = self.stamp(env.clock.wall());
         let written = write_snapshot(&proof, &mut *env.wal, &mut *env.db, env.remote, stamp).await;
         Some(match written {
             Ok(info) => {

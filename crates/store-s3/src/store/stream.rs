@@ -4,21 +4,24 @@
 //! The GET goes out at the first piece. A success's body is read from the connection a piece
 //! at a time, so memory is one piece whatever the object's size, and the transport bounds the
 //! body by progress and by its declared length at the floor rate (`Bounds`), never by
-//! `MAX_BODY`. Any other answer is read whole and judged as a ranged read's is. The body must
+//! `MAX_BODY`. Any other answer is read whole by the SDK and judged as a ranged read's is. The body must
 //! reach the length it declared: a connection that ends before is `Transient`, never the end
 //! of the object, so a retry goes on from the bytes already handed out instead of taking a
 //! short file. A server that ignores the `Range` of a stream opened past the start sends the
 //! whole object, and the bytes before the offset are skipped.
 
+use futures_util::FutureExt as _;
 use std::io;
 use std::sync::Arc;
 
+use aws_sdk_s3::primitives::ByteStream;
+use bytes::Bytes;
 use lsr_core::{BoxFuture, FileKey, ReadLen, ReadStream, SPAN_TO_END, StoreError, StoreOp};
 use tokio::sync::mpsc;
 
 use super::Inner;
-use crate::classify::classify_transport;
-use crate::transport::{Body, MAX_BODY, Transport};
+use crate::sdk::{body_failure, failure};
+use crate::transport::Transport;
 
 /// One object read through one GET. It borrows nothing, so a reader can hold it between
 /// ticks ([`ObjectStore::hold_stream`](lsr_core::ObjectStore::hold_stream)).
@@ -35,7 +38,7 @@ enum State {
     Unsent,
     /// The body, and how much of it the response declared that is still to come.
     Open {
-        body: Box<dyn Body>,
+        body: Opened,
         left: Option<u64>,
     },
     /// The object ended, or a failure spent the stream.
@@ -67,35 +70,39 @@ impl<T: Transport> S3Stream<T> {
     async fn open(&self) -> Result<State, StoreError> {
         let op = StoreOp::Read;
         let key = self.key;
-        let request = self
+        // No `Range` from the first byte to the end, as Go's whole-object GET sends; an empty
+        // span asks for its first byte.
+        let range = match self.end {
+            None => (self.from > 0).then(|| format!("bytes={}-", self.from)),
+            Some(end) => Some(format!(
+                "bytes={}-{}",
+                self.from,
+                end.saturating_sub(1).max(self.from)
+            )),
+        };
+        self.inner.ready(op).await?;
+        let got = self
             .inner
-            .request(op, |b, now| match self.end {
-                None => b.get_from(now, &key, self.from),
-                Some(end) => b.get_span(now, &key, self.from, end),
-            })
-            .await?;
-        let (mut head, mut body) = self
-            .inner
-            .transport
-            .open(request)
+            .s3()
+            .get_object()
+            .bucket(self.inner.bucket())
+            .key(self.inner.object(&key))
+            .set_range(range)
+            .send()
+            .boxed()
             .await
-            .map_err(|err| classify_transport(op, &err))?;
-        if !(200..300).contains(&head.status()) {
-            // An error's body names its code.
-            consume(&mut *body, MAX_BODY, |bytes| {
-                head.body.extend_from_slice(bytes)
-            })
-            .await?;
-        }
-        let Some(partial) = Inner::<T>::range_head(&key, self.from, &head)? else {
+            .map_err(|err| failure(op, err));
+        let Some((partial, out)) = Inner::<T>::range_head(&key, self.from, got)? else {
             return Ok(State::Done);
         };
-        let mut left = head
-            .header("content-length")
-            .and_then(|value| value.trim().parse::<u64>().ok());
+        let mut left = out.content_length().and_then(|len| u64::try_from(len).ok());
+        let mut body = Opened {
+            stream: out.body,
+            rest: Bytes::new(),
+        };
         if !partial && self.from > 0 {
             // A server that ignored the Range header sends the whole object.
-            consume(&mut *body, self.from, |_| {}).await?;
+            body.consume(self.from, |_| {}).await?;
             left = left.map(|declared| declared.saturating_sub(self.from));
         }
         if let Some(end) = self.end {
@@ -118,13 +125,20 @@ impl<T: Transport> S3Stream<T> {
         };
         let want = left.map_or(len.get(), |left| left.min(len.get()));
         let mut out = Vec::with_capacity(usize::try_from(want).unwrap_or(0));
-        let read = consume(&mut **body, want, |bytes| out.extend_from_slice(bytes)).await;
+        let read = body
+            .consume(want, |bytes| out.extend_from_slice(bytes))
+            .await;
         let got = u64::try_from(out.len()).unwrap_or(u64::MAX);
         *left = left.map(|left| left.saturating_sub(got));
         let ended = got < want;
-        if read.is_err() || (ended && left.is_some_and(|left| left > 0)) {
+        // A body short of its `Content-Length` fails in the read (`sdk::Reading`); one with no
+        // length that ends short of the span asked for fails here.
+        if let Err(err) = read {
             self.state = State::Done;
-            read?;
+            return Err(err);
+        }
+        if ended && left.is_some_and(|left| left > 0) {
+            self.state = State::Done;
             return Err(StoreError::Transient {
                 op: StoreOp::Read,
                 kind: io::ErrorKind::UnexpectedEof,
@@ -143,31 +157,36 @@ impl<T: Transport> ReadStream for S3Stream<T> {
     }
 }
 
-/// Reads up to `count` bytes of `body` into `sink`; fewer only when the body ends first.
-async fn consume(
-    body: &mut dyn Body,
-    count: u64,
-    mut sink: impl FnMut(&[u8]) + Send,
-) -> Result<(), StoreError> {
-    // On the heap: a future that holds it across a read would be as large.
-    let mut buf = vec![0_u8; 16 * 1024];
-    let mut left = count;
-    while left > 0 {
-        let take = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
-        let Some(window) = buf.get_mut(..take) else {
-            break;
-        };
-        let read = body
-            .read(window)
-            .await
-            .map_err(|err| classify_transport(StoreOp::Read, &err))?;
-        let Some(bytes) = window.get(..read).filter(|bytes| !bytes.is_empty()) else {
-            break;
-        };
-        sink(bytes);
-        left = left.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
+/// An answer's body as it is read: the SDK's stream, and what is left of its last piece.
+struct Opened {
+    stream: ByteStream,
+    rest: Bytes,
+}
+
+impl Opened {
+    /// Reads up to `count` bytes into `sink`; fewer only when the body ends first.
+    async fn consume(
+        &mut self,
+        count: u64,
+        mut sink: impl FnMut(&[u8]) + Send,
+    ) -> Result<(), StoreError> {
+        let mut left = count;
+        while left > 0 {
+            if self.rest.is_empty() {
+                match self.stream.next().await {
+                    None => break,
+                    Some(Err(err)) => return Err(body_failure(StoreOp::Read, &err)),
+                    Some(Ok(piece)) => self.rest = piece,
+                }
+                continue;
+            }
+            let take =
+                usize::try_from(left).map_or(self.rest.len(), |left| left.min(self.rest.len()));
+            sink(&self.rest.split_to(take));
+            left = left.saturating_sub(u64::try_from(take).unwrap_or(u64::MAX));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The most pieces a span's task reads ahead: a restore's 8 MiB span whole, so it downloads

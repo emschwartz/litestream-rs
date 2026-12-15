@@ -154,8 +154,9 @@ fn a_backlog_sent_in_parts_reaches_the_replica_within_the_lag_bound() {
 }
 
 /// A store whose listings fail keeps the engine at its longest retry wait while the clock is set
-/// back 30 s four times. The set-backs add up in the engine's own time, so its 300 s wait ends
-/// 330 s after the latest time the engine was told: true, and the retry check must allow it.
+/// back 30 s four times. The set-backs add up in the engine's own time, which then runs 120 s
+/// ahead of the clock, so the next 300 s wait it sets ends 420 s after the latest time the engine
+/// was told: true, and the retry check must allow it.
 #[test]
 fn clock_set_backs_during_a_capped_retry_wait_add_up() {
     let mut ops = vec![Op::Commit {
@@ -183,5 +184,6 @@ fn clock_set_backs_during_a_capped_retry_wait_add_up() {
         Op::Tick,
         Op::Tick,
     ]);
+    ops.extend((0..12).map(|_| Op::Tick));
     run_ops(Seed::new(1), &ops, &Opts::default()).expect("the run passes");
 }

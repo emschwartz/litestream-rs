@@ -1,0 +1,10 @@
+# A GET whose body ends before its Content-Length is handed to the SDK as a clean end, so the
+# read fails as the SDK's own length check words it, not as the UnexpectedEof the restore's
+# retry goes on from.
+name = "opened-body-short-taken-as-end"
+fix = "claude/s3-sdk"
+package = "lsr-store-s3"
+tests = [
+    "stream::cases::a_body_short_of_its_length_fails",
+    "store::cases::a_stream_cut_short_fails_where_the_body_ends",
+]

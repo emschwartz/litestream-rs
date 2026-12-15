@@ -50,7 +50,6 @@ impl Actor {
         }
         self.kept.tasks.get_mut(Task::Prune).succeed();
         self.engine.pruned = Some(through);
-        self.engine.sent.pruned_through(through);
         if keys.is_empty() {
             return None;
         }
@@ -192,15 +191,9 @@ impl Actor {
         now: Timestamp,
     ) -> Tick {
         let outcome = if let Some((inputs, level)) = job.merge() {
-            let sent = &self.engine.sent;
             // Boxed, as the merge's slices are below: a merge's futures are the deepest the
             // replicator thread polls (`lsr_replica::stack`).
-            let begun = Box::pin(Merging::begin(
-                inputs,
-                level,
-                (env.staging, env.remote),
-                sent,
-            ));
+            let begun = Box::pin(Merging::begin(inputs, level, (env.staging, env.remote)));
             match begun.await {
                 Ok(merging) => {
                     let sliced = Sliced::Merge(merging);
@@ -427,7 +420,7 @@ impl Actor {
             return self.ran_maintained(event, now);
         }
         let began = self.step_began(env.clock);
-        let stepped = self.step(env, now).await;
+        let stepped = self.step(env).await;
         self.step_ended(env.clock, began, &stepped);
         let proof = match self.stepped(stepped, now) {
             Ok((0, Some(proof))) => proof,
@@ -454,7 +447,7 @@ impl Actor {
                 return tick;
             }
         };
-        let stamp = self.kept.clock.map_or(now, EngineClock::stamp_floor);
+        let stamp = self.stamp(env.clock.wall());
         match Snapshotting::begin(&proof, &mut *env.wal, env.remote, stamp).await {
             Ok(snapshot) => {
                 let sliced = Sliced::Snapshot(snapshot);
@@ -523,7 +516,7 @@ impl Actor {
                     Err(outcome) => {
                         notice_refused_input(&mut *env.notice, &outcome);
                         let tick = self.job_ended(&job, outcome, now);
-                        self.after_job(&job, &tick, None, now);
+                        self.after_job(&job, &tick, None);
                         return Some(tick);
                     }
                 }

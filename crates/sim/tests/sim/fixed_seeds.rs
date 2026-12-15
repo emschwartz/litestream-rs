@@ -724,20 +724,23 @@ mod replaced_staging {
     }
 
     /// A staging backup holds the pending transaction 2. The file is then
-    /// deleted, so the engine snapshots the database again as transaction 2
-    /// and gives the new file a token; its upload fails too. The backup is
-    /// put back under the running engine: the file under key 2 no longer
-    /// matches its token, so the upload refuses it and the engine snapshots
-    /// again.
+    /// deleted, so the engine snapshots the database again as transaction 2;
+    /// its upload fails too. The backup is put back under the running engine:
+    /// nothing remembers the bytes staged, so the file under key 2 goes up as
+    /// it is found, as Go sends what its directory holds (`docs/decisions/D602.md`).
     #[test]
-    fn a_staging_backup_put_back_under_a_running_engine_is_refused_by_its_token() {
+    fn a_staging_backup_put_back_under_a_running_engine_is_uploaded_as_found() {
         let mut then = vec![Op::Meta(MetaOp::Save), Op::Meta(MetaOp::DeleteNewest)];
         then.extend(std::iter::repeat_n(Op::Tick, 4));
         then.extend([failed_upload(), Op::Tick, Op::Meta(MetaOp::Restore)]);
         let trace = pending_traced(&then);
         assert!(
-            trace.iter().any(|line| line.contains("fault: StagedLost")),
-            "the put-back file was not refused: {trace:#?}"
+            !trace.iter().any(|line| line.contains("fault: StagedLost")),
+            "the put-back file was refused: {trace:#?}"
+        );
+        assert!(
+            trace.iter().any(|line| line.contains("Uploaded(Put(")),
+            "the put-back file was not uploaded: {trace:#?}"
         );
     }
 

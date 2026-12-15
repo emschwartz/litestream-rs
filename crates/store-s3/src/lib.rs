@@ -1,11 +1,12 @@
 //! ObjectStore on an S3-compatible bucket.
 //!
-//! Two halves. The sans-IO half is configuration, credentials that cannot print, signed
-//! requests as data, response
-//! parsers and the error classification: pure and testable without a network. The I/O half is
-//! the [`S3Store`] itself (the `store`, `list`, `upload` and `multipart` modules) over a
-//! [`Transport`], the HTTP client, [`ReqwestTransport`], and the [`CredentialChain`] that
-//! finds credentials the caller does not hand over, through aws-config's providers.
+//! Two halves. The sans-IO half is configuration, credentials that cannot print and the error
+//! classification: pure and testable without a network. The requests themselves are built,
+//! signed and parsed by the AWS SDK for Rust (`aws-sdk-s3`, the `sdk` module), which hands
+//! each to the store's transport. The I/O half is the [`S3Store`] itself (the `store`, `list`,
+//! `upload` and `multipart` modules) over a [`Transport`], the HTTP client,
+//! [`ReqwestTransport`], and the [`CredentialChain`] that finds credentials the caller does
+//! not hand over, through aws-config's providers.
 //!
 //! The store's futures run on Tokio: the client is reqwest, a part of an upload is a task on
 //! the runtime that polls the store, and its bounds are that runtime's timers. An application
@@ -29,13 +30,15 @@ mod list;
 mod multipart;
 mod orphans;
 mod part_plan;
+mod payload;
+#[cfg(any(test, feature = "testing"))]
+mod probe;
 mod request;
 mod reqwest_transport;
-mod response;
+mod sdk;
 #[cfg(test)]
 mod secrets;
 mod signer;
-mod sigv4;
 mod source;
 mod store;
 mod transport;
@@ -57,23 +60,22 @@ pub use config::{
 };
 pub use credentials::{S3Credentials, SecretString};
 #[cfg(feature = "testing")]
+pub use fake::quoted_md5;
+#[cfg(feature = "testing")]
 pub use fake::{FakeS3, ObjectHead};
 #[cfg(feature = "testing")]
 pub use fault::{Fault, FaultTransport, RequestShape, Shape};
-pub use request::{
-    HttpRequest, Method, Precondition, RequestBuilder, RequestError, UploadId, level_prefix,
-    object_key,
+pub use list::{ListPage, ListedFile, Unrecognized};
+pub use payload::PayloadHash;
+#[cfg(feature = "testing")]
+pub use probe::{
+    Head, RequestBuilder, RequestError, ResponseError, parse_complete, parse_create,
+    parse_delete_failure_codes, parse_delete_failures, parse_head, parse_list,
 };
+pub use request::{HttpRequest, Method, Precondition, UploadId, level_prefix, object_key};
 #[cfg(feature = "testing")]
 pub use request::{OpenUpload, abandon_upload, abort_upload, open_uploads};
 pub use reqwest_transport::ReqwestTransport;
-pub use response::{
-    Head, ListPage, ListedFile, ResponseError, Unrecognized, parse_complete, parse_create,
-    parse_delete_failure_codes, parse_head, parse_list,
-};
-#[cfg(feature = "testing")]
-pub use response::{parse_delete_failures, quoted_md5};
-pub use sigv4::PayloadHash;
 pub use source::{CredentialSource, Expiring, REFRESH_BEFORE};
 pub use store::{ListStats, S3Store, SystemClock, WriteStats};
 #[cfg(feature = "testing")]

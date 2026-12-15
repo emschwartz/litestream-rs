@@ -84,7 +84,7 @@ fn no_restore_is_polled_unless_the_run_draws_one() {
 /// and its cap (`docs/decisions/D431.md`). Transaction 8 is uploaded at 16 s and the process
 /// crashes before level 1 takes it. After a net step back of 15 s, transactions 9 to 11 are
 /// stamped at about 3 s and 4 s, so transaction 8 is stamped after the instant (transaction 7's
-/// stamp plus 1 ms) and 9 to 11 at or before it. The restore starts ten ticks after transaction
+/// stamp plus 1 ms) and 9 to 11 at or before it. The restore starts thirteen ticks after transaction
 /// 11 is put and is polled once a tick: it lists level 0 before the compaction folds 8 to 11 into
 /// one level-1 file stamped at about 4 s, and level 1 after it, so it reaches 11 where the restore
 /// made at its start stopped at 7.
@@ -92,7 +92,7 @@ fn no_restore_is_polled_unless_the_run_draws_one() {
 fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
     let reach = backwards_stamps_across_a_crash(ScriptedRestore {
         after_txid: 11,
-        wait_ticks: 10,
+        wait_ticks: 13,
         as_of_txid: 7,
         plus_millis: 1,
         polls: 1,
@@ -112,7 +112,7 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
 fn backwards_stamps_count_a_file_stamped_at_the_instant_as_past_it() {
     let reach = backwards_stamps_across_a_crash(ScriptedRestore {
         after_txid: 11,
-        wait_ticks: 10,
+        wait_ticks: 13,
         as_of_txid: 8,
         plus_millis: 0,
         polls: 1,

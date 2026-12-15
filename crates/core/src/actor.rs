@@ -162,7 +162,7 @@ use crate::upload::{
     drop_staged_from, inventory_fault, plan_upload, staged_past, upload_step,
 };
 use crate::verify::LivePages;
-use crate::witness::{Bad, Base, Scan, Witnessed, scan, still_holds};
+use crate::witness::{Bad, Base, Scan, scan};
 
 /// What one tick may touch, lent for that tick only.
 pub struct Env<'a, W, P, C, L, R> {
@@ -254,12 +254,8 @@ pub enum MaintainedEvent {
     },
 }
 
-/// The most files one tick stages: a sync step's one, then a checkpoint's
-/// seal and the new generation it follows (a TRUNCATE stages one of its two).
-const MOST_STAGED_PER_TICK: usize = 3;
-
 /// What a tick did. Times in an event are engine time, which runs ahead of
-/// the wall clock for a while after it steps back (`clock`).
+/// the host's clock by the sum of its steps back (`clock`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// The replica was listed and the local position recovered; `cause` is
@@ -443,10 +439,6 @@ enum Stepped {
     Resnapshot(SnapshotCause),
     /// Recovery names a stop cause; the configured response decides.
     Stop(StopCause),
-    /// Nothing was staged: the pending files hold as many tokens as allowed
-    /// (`crate::witness::MAX_WITNESSED`). The position holds, the WAL keeps
-    /// the frames, and staging resumes once uploads let tokens go.
-    Held,
 }
 
 /// The replication engine for one database.
@@ -706,19 +698,6 @@ impl Actor {
                 retries: blocked.count.get(),
             });
         }
-        // Staging held at the cap is a report too: the WAL keeps the commits, and it ends when
-        // uploads drain the backlog below the cap (`docs/decisions/D403.md`).
-        if task == Task::Sync
-            && own.is_none()
-            && let Some(since) = self.engine.held_at_cap
-            && !self.staging_has_room()
-        {
-            return Some(Degraded {
-                cause: DegradedCause::PendingCapReached,
-                since,
-                retries: 1,
-            });
-        }
         // A hole in the replica's history is a report too: replication goes on, and nothing
         // repairs it but the next snapshot (`docs/decisions/D423.md`).
         if task == Task::Maintenance
@@ -787,12 +766,6 @@ impl Actor {
                 self.engine.course.pending()
             }
         }
-    }
-
-    /// Whether a tick may stage: every file it can stage (`MOST_STAGED_PER_TICK`)
-    /// would get a token.
-    fn staging_has_room(&self) -> bool {
-        self.engine.witnesses.has_room(MOST_STAGED_PER_TICK)
     }
 
     /// The last sync stopped at the cap: more is committed.
@@ -1023,7 +996,7 @@ impl Actor {
         }
     }
 
-    /// Engine time for the wall reading `now` (`clock`): never earlier than
+    /// Engine time for the host's reading `now` (`clock`): never earlier than
     /// the last, never stopped. A reading earlier than the last is reported
     /// and ends the tick.
     fn clock(&mut self, now: Timestamp) -> Result<Timestamp, Clamped> {
@@ -1033,8 +1006,8 @@ impl Actor {
             .map_or((EngineClock::start(now), false), |clock| clock.read(now));
         self.kept.clock = Some(clock);
         if stepped {
-            // The 15-minute backstop for a whole listing runs on engine time, which holds and
-            // then slews after a step back: the next pass lists everything rather than wait.
+            // The 15-minute backstop for a whole listing runs on engine time, which a step
+            // back moves ahead of the clock: the next pass lists everything rather than wait.
             self.engine.maintain.remembered.owe_full();
             return Err(Clamped {
                 prev: clock.now(),
@@ -1059,10 +1032,12 @@ impl Actor {
             .map_or(wall, |clock| clock.engine_when(wall))
     }
 
-    /// The earliest stamp for a file made in a tick at engine time `now`: the
-    /// highest wall reading, never engine time (`clock`).
-    fn stamp_floor(&self, now: Timestamp) -> Timestamp {
-        self.kept.clock.map_or(now, EngineClock::stamp_floor)
+    /// The stamp for a file made when the wall clock reads `wall`: the wall clock, never
+    /// earlier than the last stamp (`clock`).
+    fn stamp(&mut self, wall: Timestamp) -> Timestamp {
+        let stamp = self.kept.last_stamp.map_or(wall, |last| last.max(wall));
+        self.kept.last_stamp = Some(stamp);
+        stamp
     }
 
     /// The tick with its wake moved to the wall clock the host sleeps on.
@@ -1407,11 +1382,7 @@ impl Actor {
     }
 
     fn uploads_idle(&self) -> bool {
-        plan_upload(
-            &self.engine.reach.state(),
-            self.staged(),
-            &self.engine.witnesses,
-        ) == UploadPlan::Idle
+        plan_upload(&self.engine.reach.state(), self.staged()) == UploadPlan::Idle
     }
 
     /// The newest transaction anything has, or had: a snapshot follows it.
@@ -1478,7 +1449,6 @@ impl Actor {
 
     fn set_upload(&mut self, state: UploadState) {
         self.engine.reach.answered(state);
-        self.engine.witnesses.confirmed(state.confirmed());
     }
 
     /// The checkpoint the policy wants now, when its task and the sync task
@@ -1529,7 +1499,6 @@ impl Actor {
     /// change it does not know of is the caller's to wake on.
     fn ready_work(&self, now: Timestamp) -> bool {
         let sync = self.kept.tasks.ready(Task::Sync, now)
-            && self.staging_has_room()
             && (self.pending().is_some()
                 || self.more_wal()
                 || self.cap_due()
