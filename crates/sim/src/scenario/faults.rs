@@ -486,14 +486,24 @@ fn throttle_waits(report: &RunReport) -> Result<(), String> {
     let mut began = None;
     let mut waiting: Option<lsr_ltx::Timestamp> = None;
     let mut early = 0_u32;
+    // How far the engine's time runs ahead of the tick times: the sum of the clock's steps back.
+    let mut lead = 0_i64;
     for seen in &report.seen {
         match seen {
+            Seen::Event(Event::Clamped(clamped)) => {
+                lead = lead.saturating_add(
+                    clamped
+                        .prev
+                        .unix_millis()
+                        .saturating_sub(clamped.now.unix_millis()),
+                );
+            }
             Seen::Tick {
                 at, remote_calls, ..
             } => {
                 began = Some(*at);
                 if let Some(until) = waiting {
-                    if *at < until {
+                    if at.unix_millis().saturating_add(lead) < until.unix_millis() {
                         early = early.saturating_add(1);
                         if *remote_calls != 0 {
                             return Err(format!(
@@ -514,6 +524,8 @@ fn throttle_waits(report: &RunReport) -> Result<(), String> {
                 ..
             }) => {
                 let at = began.ok_or("a retry with no tick before it")?;
+                let at =
+                    lsr_ltx::Timestamp::from_unix_millis(at.unix_millis().saturating_add(lead));
                 let wait = backoff_wait(
                     Backoff::After(*named),
                     std::num::NonZeroU32::MIN,
@@ -1139,10 +1151,8 @@ pub fn bucket_rolled_back() -> Scenario {
 /// the maintenance listing that follows it. The settling ticks first give the engine a whole
 /// listing, so the listing that follows is a short pass, whose own check reports it (a whole
 /// listing is checked separately, and would report it first on a fresh engine): the listing ends below what the engine confirmed,
-/// the regression is reported and, as configured, replication goes on. The engine let go of
-/// the confirmed file's token, so it drops the staged copy; it had sent that id, so the
-/// snapshot that follows takes two ids and a cap follows (`docs/decisions/D425.md`), and a
-/// restore finds the replica whole.
+/// the regression is reported and, as configured, replication goes on: the staged copy of the lost
+/// file is sent again as it is (`docs/decisions/D602.md`), and a restore finds the replica whole.
 #[must_use]
 pub fn bucket_rolled_back_while_idle() -> Scenario {
     build(

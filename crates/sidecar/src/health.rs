@@ -170,7 +170,6 @@ pub(crate) const fn cause_name(cause: DegradedCause) -> &'static str {
         DegradedCause::WalSyncFailed => "wal_sync_failed",
         DegradedCause::PageSizeChanged { .. } => "page_size_changed",
         DegradedCause::ConditionalWritesUnsupported => "conditional_writes_unsupported",
-        DegradedCause::PendingCapReached => "pending_cap_reached",
         DegradedCause::ReplicaHole => "replica_hole",
         DegradedCause::Bug => "bug",
         DegradedCause::Stalled(stall) => stall_name(stall),

@@ -1,8 +1,7 @@
 diff --git a/crates/store-s3/src/upload.rs b/crates/store-s3/src/upload.rs
-index 7ce6bde..7166c71 100644
 --- a/crates/store-s3/src/upload.rs
 +++ b/crates/store-s3/src/upload.rs
-@@ -528,7 +528,6 @@ impl<T: Transport> S3Upload<T> {
+@@ -668,13 +668,12 @@
              return Ok(());
          };
          let mut done = std::mem::take(&mut multi.shared.ends().done);
@@ -10,10 +9,8 @@ index 7ce6bde..7166c71 100644
          let mut failed = None;
          for part in done {
              multi.flying = multi.flying.saturating_sub(1);
-@@ -536,7 +535,7 @@ impl<T: Transport> S3Upload<T> {
-             let judged = part
-                 .sent
-                 .and_then(|response| judge_part(&self.key, part.number, &response));
+             multi.flying_held = multi.flying_held.saturating_sub(part.held);
+             let judged = part.sent;
 -            let slot = usize::from(part.number.get()).checked_sub(1);
 +            let slot = multi.etags.iter().position(Option::is_none);
              match (judged, slot.and_then(|at| multi.etags.get_mut(at))) {

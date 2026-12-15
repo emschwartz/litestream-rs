@@ -368,9 +368,8 @@ fn the_steady_hours_list_requests_by_cause() {
     }
 }
 
-/// The causes of the steady hour's LIST requests and how many each made when measured: 266 in
-/// all. The pass after this engine's own level-1 compaction lists nothing
-/// (`docs/decisions/D456.md`); before, it made 119 more.
+/// The causes of the steady hour's LIST requests and how many each made when measured: 255 in
+/// all. A pass lists for itself: none reuses the listing before it (`docs/decisions/D614.md`).
 const CAUSES: &[(&str, u32)] = &[
     (
         "short pass, then compacted into L1, after deleted: L0 whole",
@@ -378,10 +377,6 @@ const CAUSES: &[(&str, u32)] = &[
     ),
     (
         "short pass, then compacted into L1, after deleted: L1 tail",
-        1,
-    ),
-    (
-        "short pass, then compacted into L1, after deleted: L9 whole",
         1,
     ),
     (
@@ -397,6 +392,10 @@ const CAUSES: &[(&str, u32)] = &[
         1,
     ),
     (
+        "short pass, then compacted into L2, after compacted into L1: L1 tail",
+        1,
+    ),
+    (
         "short pass, then compacted into L2, after compacted into L1: L2 tail",
         1,
     ),
@@ -406,7 +405,7 @@ const CAUSES: &[(&str, u32)] = &[
     ),
     (
         "short pass, then compacted into L2, after deleted: L1 tail",
-        4,
+        12,
     ),
     (
         "short pass, then compacted into L2, after deleted: L2 tail",
@@ -414,11 +413,7 @@ const CAUSES: &[(&str, u32)] = &[
     ),
     (
         "short pass, then compacted into L2, after deleted: L3 tail",
-        4,
-    ),
-    (
-        "short pass, then compacted into L2, after deleted: L9 whole",
-        4,
+        1,
     ),
     (
         "short pass, then compacted into L3, after deleted: L0 whole",
@@ -437,10 +432,6 @@ const CAUSES: &[(&str, u32)] = &[
         1,
     ),
     (
-        "short pass, then compacted into L3, after deleted: L9 whole",
-        1,
-    ),
-    (
         "short pass, then deleted, after compacted into L3: L0 whole",
         1,
     ),
@@ -448,18 +439,10 @@ const CAUSES: &[(&str, u32)] = &[
         "short pass, then deleted, after compacted into L3: L1 tail",
         1,
     ),
-    (
-        "short pass, then deleted, after compacted into L3: L9 whole",
-        1,
-    ),
     ("short pass, then deleted, after deleted: L0 whole", 30),
     ("short pass, then deleted, after deleted: L1 tail", 30),
-    ("short pass, then deleted, after deleted: L2 tail", 3),
-    ("short pass, then deleted, after deleted: L3 tail", 3),
-    ("short pass, then deleted, after deleted: L9 whole", 3),
     ("short pass, then waited, after deleted: L0 whole", 1),
     ("short pass, then waited, after deleted: L1 tail", 1),
-    ("short pass, then waited, after deleted: L3 tail", 1),
     (
         "whole pass, then compacted into L1, after waited: L0 whole",
         4,
@@ -676,16 +659,15 @@ fn an_hour_with_a_level_zero_file_that_stays_lists_a_bounded_number_of_requests(
 
 /// A minute of writes, then an idle hour, with a level-0 file that stays. While nothing is
 /// written, no level-0 file can age out: ages are measured from the newest file's created-at
-/// time, and the files of the last five minutes stay young until the next write. Once a check
-/// finds that only a write (or this engine's own job, or the next whole listing) can change its
-/// answer, it books no further check. Measured: 55 LIST requests in the hour, 91 when every
-/// check booked the next one two minutes later.
+/// time, and the files of the last five minutes stay young until the next write. The check still
+/// books the next one at each interval, as Go's does (`docs/decisions/D614.md`): a listing of
+/// level 0 and a level-1 tail every two minutes, and the whole listings between.
 #[test]
-fn an_idle_hour_with_a_level_zero_file_that_stays_stops_checking() {
+fn an_idle_hour_with_a_level_zero_file_that_stays_lists_a_bounded_number_of_requests() {
     an_hour_stays_within_the_bounds(&Hour {
         writes: |s| s < 60,
         stuck_level_zero: true,
-        requests: 70,
+        requests: 92,
         ..STEADY
     });
 }
@@ -871,7 +853,7 @@ fn a_compaction_that_finds_an_input_gone_owes_a_whole_listing() {
         },
         next: Next::Now,
     };
-    actor.after_job(&job, &tick, None, ts(at));
+    actor.after_job(&job, &tick, None);
     assert!(
         !actor.short_pass_ok(ts(at)),
         "the next pass is a whole listing"

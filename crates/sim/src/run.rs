@@ -129,6 +129,10 @@ const SPIN_STEP: Duration = Duration::from_millis(50);
 const PART_STEP: Duration = Duration::from_millis(1);
 /// Idle ticks the idle property watches.
 const IDLE_TICKS: u32 = 100;
+
+/// Retention checks in a row, with nothing else between them, that end a drain whose budget is
+/// spent: the engine has only its periodic check left.
+const PERIODIC_CHECKS: u32 = 5;
 /// The WAL bytes a sync step stops at: small, so a step often splits a backlog.
 const SYNC_CAP: u64 = 1 << 14;
 /// Frames at which the engine truncates.
@@ -551,11 +555,11 @@ struct Runner {
     /// The latest time the current engine has been told: its retry waits are
     /// measured from it, since an earlier reading is clamped.
     latest: Option<Timestamp>,
-    // After the clock stepped back, the engine's own time holds and then slews at half speed
-    // until the wall clock rejoins it, so it may run ahead of the wall by half the step: a
-    // retry wait the engine sets from its own time is judged with that slack, until a tick
-    // begins past the latest time seen before the step.
-    slew: Option<(Timestamp, u64)>,
+    // After the clock stepped back, the engine's own time held for the reading and then ran on
+    // at the clock's rate, so it stays ahead of the clock by the sum of the steps back: a retry
+    // wait the engine sets from its own time is judged with that lead, for the life of the
+    // engine.
+    lead: u64,
     saved: Option<StagedCopy>,
     /// The takeover record an operator's `lsr trust-local` left in the meta
     /// directory ([`lsr_core::TakeoverRecord`]), handed to every new actor.
@@ -803,7 +807,7 @@ impl Runner {
             degraded_before: Vec::new(),
             reads_lying: false,
             sites: SeededEntropy::new(seed.stream(19)),
-            slew: None,
+            lead: 0,
             overlap: None,
             error_domain: false,
             truncate_pages: None,
@@ -968,7 +972,7 @@ impl Runner {
         self.degraded = [false; 5];
         self.latest = None;
         // A new process's engine starts its clock at the wall reading: no lead to allow for.
-        self.slew = None;
+        self.lead = 0;
         self.forcings.rebooted();
         self.gate_restarted();
     }
@@ -1716,15 +1720,13 @@ impl Runner {
         self.latest = Some(began);
         // A wait runs from the engine's own last reading, which under
         // `ClockLaw::EachRead` is later than the tick's first, and after a step
-        // back may be ahead of the wall by half the step.
-        if self
-            .slew
-            .is_some_and(|(held, slack)| slew_over(held, slack, self.now()))
-        {
-            self.slew = None;
-        }
-        let slack = self.slew.map_or(0, |(_, slack)| slack);
-        capped(event, self.w.high.at_least(began), slack, self.corrupt_wait)?;
+        // back is ahead of the clock by the step.
+        capped(
+            event,
+            self.w.high.at_least(began),
+            self.lead,
+            self.corrupt_wait,
+        )?;
         self.note_recovered()?;
         if let Event::Uploaded(did) = event {
             self.w.acked.on_did(did);
@@ -2709,12 +2711,10 @@ impl Runner {
             .any(|info| damaged.contains(&info.key))
     }
 
-    /// Whether `cause` is maintenance's `RemoteCorrupt` over a level-1 or higher file the other
-    /// writer compacted: the tick's merge named the input it could not take
-    /// (`Event::CorruptInput`) and [`Self::foreign_compaction_refused`] proves the refusal
-    /// true from the store's bytes. A level-0 file of the other writer's is no excuse: the
-    /// engine stops at another writer's files, so no merge runs over one. Another task's
-    /// `RemoteCorrupt` excuses nothing. Each excuse is counted.
+    /// Whether `cause` is maintenance's `RemoteCorrupt` over a file the other writer put: the
+    /// tick's merge named the input it could not take (`Event::CorruptInput`) and
+    /// [`Self::foreign_compaction_refused`] proves the refusal true from the store's bytes.
+    /// Another task's `RemoteCorrupt` excuses nothing. Each excuse is counted.
     fn foreign_input_refused(&self, cause: DegradedCause) -> bool {
         let maintenance = self
             .actor
@@ -2734,8 +2734,14 @@ impl Runner {
         excused
     }
 
-    /// Whether the merge that named `key` refused a level-1 or higher file the other writer
-    /// compacted, for a page its own chain dropped (`docs/decisions/D530.md`). The other writer
+    /// Whether the merge that named `key` refused a file the other writer put, for a page its own
+    /// chain dropped. At level 0 the file must sit at ids a takeover record of this process
+    /// covers, no further than the run's own record allows ([`Self::record_allows`]): the
+    /// engine took the file as its own by that record and built on it, the limit of one
+    /// replicator per path (`docs/decisions/D588.md`, D633). Never by what the engine staged or
+    /// confirmed, its word about the very ids in question. Above level 0 it is a compaction of
+    /// the other writer's (`docs/decisions/D530.md`).
+    /// The other writer
     /// compacts level-0 files into level 1 with its own copies where it has them, so its level-1
     /// file can hold a commit the engine's files at the same ids never shrank to; a merge of it
     /// with a later input that regrew past a page and never rewrote it refuses
@@ -2748,7 +2754,9 @@ impl Runner {
     /// defect, not the other writer's, and one below that dropped it turns the refusal the
     /// engine's file would have drawn into one naming the other writer's.
     fn foreign_compaction_refused(&self, key: FileKey) -> bool {
-        if key.level() == lsr_core::Level::ZERO {
+        if key.level() == lsr_core::Level::ZERO
+            && self.taken_through.min(self.record_allows()) < Some(key.range().max())
+        {
             return false;
         }
         let read = |key: &FileKey| crate::world::read_all(&self.w.remote_raw, key).ok();
@@ -3048,9 +3056,7 @@ impl Runner {
         // of, or what it was handed (`Self::handed_through`). The confirmed tip is the same
         // belief: a drop that vouched further would otherwise have the engine confirm, and the
         // judge excuse, the file it should stop for (docs/decisions/D550.md).
-        let begun = self.w.remote_recorder.newest_level_zero_begun(0);
-        let allowed = two_past(begun.max(self.handed_through));
-        let claimed = self.actor.replicated().max(self.taken_through).min(allowed);
+        let claimed = (self.actor.replicated().max(self.taken_through)).min(self.record_allows());
         let ours = self.actor.staged().max(sent).max(claimed);
         Ok(held.files().iter().find_map(|info| {
             if !self.w.go.stands(&info.key, info.size) || !shown.contains(&(info.key, info.size)) {
@@ -3063,6 +3069,14 @@ impl Runner {
                 .owes(&info.key, info.size, &self.w.remote_recorder);
             (past || over).then_some(info.key)
         }))
+    }
+
+    /// The furthest a takeover record or the confirmed tip, the engine's own word, may make an
+    /// id the engine's: a bridge's two ids past what any of its processes began a put of, or
+    /// what it was handed (`docs/decisions/D550.md`).
+    fn record_allows(&self) -> Option<lsr_ltx::Txid> {
+        let begun = self.w.remote_recorder.newest_level_zero_begun(0);
+        two_past(begun.max(self.handed_through))
     }
 
     /// The operator resolves a stop for another writer: with that writer stopped, it runs
@@ -3344,10 +3358,7 @@ impl Runner {
 
     fn clock_jump(&mut self, millis: i64) {
         if millis < 0 {
-            let held = self
-                .latest
-                .map_or(self.now(), |latest| latest.max(self.now()));
-            self.slew = Some(slew_after(self.slew, held, millis.unsigned_abs()));
+            self.lead = self.lead.saturating_add(millis.unsigned_abs());
         }
         self.jumped = self.jumped.saturating_add(millis);
         let to = Timestamp::from_unix_millis(self.now().unix_millis().saturating_add(millis));
@@ -3594,6 +3605,16 @@ impl Runner {
         .ok()
         .flatten()
         .map(|info| info.key);
+        // The file an edit damages in place, for the excuse of docs/decisions/D631.md.
+        let damaged = match op {
+            MetaOp::FlipNewestByte | MetaOp::TruncateNewest => newest,
+            MetaOp::StripNewestOrigin => self.w.newest_staged().ok().flatten().map(|info| info.key),
+            MetaOp::Save
+            | MetaOp::Restore
+            | MetaOp::DeleteNewest
+            | MetaOp::DeleteAll
+            | MetaOp::FlipOldestByte => None,
+        };
         let gone = match op {
             MetaOp::DeleteNewest => newest.into_iter().collect(),
             MetaOp::DeleteAll => self.w.staged_level_zero(),
@@ -3674,7 +3695,9 @@ impl Runner {
             }
         }
         if matches!(done, Ok(true)) {
-            self.note_staged_gone(&gone);
+            self.note_staged_gone(&gone, create_only::Taken::Deleted);
+            let damaged: Vec<_> = damaged.into_iter().collect();
+            self.note_staged_gone(&damaged, create_only::Taken::Damaged);
         }
         if matches!(done, Ok(true))
             && let Some(key) = newest
@@ -4028,6 +4051,10 @@ impl Runner {
         // for a part is part of the same sending (the store wakes a real driver when the part
         // lands), so it counts as a slice too (docs/decisions/D284.md).
         let (mut ticks, mut slices) = (0_u32, 0_u32);
+        // The ticks at the end that only waited: an engine that holds a level-0 file checks
+        // retention at every interval for good (`docs/decisions/D614.md`), so it never ends a
+        // tick idle. It has drained when the budget ends on such checks and nothing else.
+        let mut checks = 0_u32;
         let settle_ticks = self.settle_ticks();
         while ticks < settle_ticks && slices < DRAIN_TICKS {
             let spins = self.report.spins;
@@ -4041,12 +4068,24 @@ impl Runner {
             } else {
                 ticks = ticks.saturating_add(1);
             }
+            let waited = matches!(
+                stats.event,
+                Some(Event::Maintained {
+                    event: lsr_core::MaintainedEvent::Waiting { .. }
+                })
+            );
+            checks = if waited && self.report.spins == spins {
+                checks.saturating_add(1)
+            } else {
+                0
+            };
             if matches!(stats.event, Some(Event::Idle)) && self.report.spins == spins && self.quiet
             {
                 settled = true;
                 break;
             }
         }
+        settled |= checks >= PERIODIC_CHECKS;
         self.no_stall_left(&Task::ALL)?;
         within(Bound::DrainTicks, u64::from(!settled), 0)?;
         let limit = u64::from(TRUNCATE_PAGES)
@@ -4107,8 +4146,6 @@ impl Runner {
     fn excused(&self, cause: DegradedCause) -> bool {
         match cause {
             DegradedCause::Stalled(stall) if self.settling => still_imposed(stall),
-            // Once every fault has healed the uploads drain the backlog, so the hold must end.
-            DegradedCause::PendingCapReached => !self.settling,
             // A hole stands until the next snapshot, which may be a day away.
             DegradedCause::ReplicaHole => true,
             DegradedCause::Stalled(_)
@@ -4430,36 +4467,6 @@ impl Runner {
     }
 }
 
-/// The allowance after a step back of `back` milliseconds at `held`, on top of the one `before`
-/// it. Each step adds half of itself to the engine's lead as the wall reaches `held`. The lead
-/// left from before the step stays, less half of what the wall has run past its own `held`: set-backs
-/// add up, so keeping only the larger one called a true wait too long. A second step that comes
-/// before the wall is back at the first's `held` keeps that `held`: the engine's time stood
-/// there, held plus the lead, and the wall's lower reading at the second step would put the bound
-/// under it (the fail-stop judge reads engine time from it, `run::fail_stop`).
-fn slew_after(before: Option<(Timestamp, u64)>, held: Timestamp, back: u64) -> (Timestamp, u64) {
-    let (held, left) = before.map_or((held, 0), |(was, slack)| {
-        let ran = held.unix_millis().saturating_sub(was.unix_millis());
-        (
-            held.max(was),
-            slack.saturating_sub(u64::try_from(ran).unwrap_or(0) / 2),
-        )
-    });
-    (held, left.saturating_add(back.div_ceil(2)))
-}
-
-/// Whether the engine's time has rejoined the wall clock after a step back that left it
-/// `slack` (half the step) ahead once the wall reached `held`, the latest reading from before
-/// the step. Engine time then closes the gap at half the wall's rate, so the lead is still
-/// `slack` as the wall passes `held` and is gone only after the wall has run another step
-/// (twice `slack`) past it (`lsr_core::actor::clock`).
-fn slew_over(held: Timestamp, slack: u64, now: Timestamp) -> bool {
-    let rejoins = held
-        .unix_millis()
-        .saturating_add(i64::try_from(slack.saturating_mul(2)).unwrap_or(i64::MAX));
-    now.unix_millis() > rejoins
-}
-
 /// Whether `event` ends a maintenance job, so the next attempt's reads start from nothing: a
 /// pass that maintained, or one that failed before or during its job, degraded or retried. A
 /// failed slice aborts its merge
@@ -4766,7 +4773,6 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         | DegradedCause::PageSizeChanged { .. }
         | DegradedCause::ConditionalWritesUnsupported
         | DegradedCause::Bug
-        | DegradedCause::PendingCapReached
         | DegradedCause::Stalled(_) => false,
     }
 }

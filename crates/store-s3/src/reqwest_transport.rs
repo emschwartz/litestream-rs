@@ -140,7 +140,7 @@ impl ReqwestTransport {
         // given length (it equals the body's), and without it an empty PUT goes
         // out with no length at all, which Tigris refuses with 411.
         for (name, value) in request.headers() {
-            builder = builder.header(*name, value.as_str());
+            builder = builder.header(name.as_str(), value.as_str());
         }
         builder
     }
@@ -285,18 +285,9 @@ impl Outgoing {
 
     /// The body `request` holds, shared with it rather than copied.
     fn held(request: &HttpRequest) -> Self {
-        let bytes = Bytes::from_owner(Shared(Arc::clone(request.shared_body())));
+        let bytes = request.shared_body().clone();
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         Self::new(Source::Held(bytes), len)
-    }
-}
-
-/// A request's body, shared.
-struct Shared(Arc<Vec<u8>>);
-
-impl AsRef<[u8]> for Shared {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
     }
 }
 
@@ -690,7 +681,7 @@ mod tests {
     }
 
     fn upload(url: &str, len: usize) -> HttpRequest {
-        HttpRequest::new(
+        HttpRequest::with_body(
             Method::Put,
             Url::parse(url).expect("url"),
             vec![("content-length", len.to_string())],
@@ -751,7 +742,7 @@ mod tests {
             .with_floor(floor());
         let len = 32 * MIB;
         let request = upload(&url, 0);
-        let request = HttpRequest::new(
+        let request = HttpRequest::with_body(
             Method::Put,
             request.url().clone(),
             vec![("content-length", len.to_string())],
@@ -781,7 +772,7 @@ mod tests {
         }
         let (url, served) =
             crate::transport::slow_servers::serve_paced_reader(20, Duration::from_millis(1));
-        let request = HttpRequest::new(
+        let request = HttpRequest::with_body(
             Method::Put,
             Url::parse(&url).expect("url"),
             vec![("content-length", "20".to_owned())],

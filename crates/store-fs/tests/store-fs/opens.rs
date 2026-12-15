@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use lsr_core::conformance::block_on;
 use lsr_core::{
     Did, Fault, FileKey, Level, ObjectStore, PageLimit, UploadFailed, UploadState, Uploaded,
-    Witnesses, upload_next,
+    upload_next,
 };
 use lsr_ltx::TxidRange;
 use lsr_store_fs::{DirEntryInfo, Fs, FsFile, FsStore, Meta, RealFs};
@@ -167,19 +167,17 @@ struct Rig {
     staging: FsStore<Watched>,
     watched: Watched,
     replica: FsStore,
-    witnesses: Witnesses,
     size: u64,
 }
 
 fn rig() -> Rig {
-    let (dir, _staged, witnesses, size) = staged_database(3_000);
+    let (dir, _staged, size) = staged_database(3_000);
     let watched = Watched::default();
     let to = tempfile::tempdir().unwrap();
     Rig {
         staging: FsStore::with_fs(dir.path(), watched.clone()),
         watched,
         replica: FsStore::new(to.path()),
-        witnesses,
         size,
         _dirs: (dir, to),
     }
@@ -196,7 +194,6 @@ impl Rig {
             &self.staging,
             &self.replica,
             Some(txid(1)),
-            &self.witnesses,
         ))
     }
 
@@ -224,7 +221,9 @@ fn a_send_opens_its_staged_file_once_however_many_chunks_it_reads() {
     assert!(chunks > 40, "{chunks}");
     let calls = rig.watched.calls();
     assert_eq!(calls.opens, 1, "{calls:?}");
-    assert_eq!(calls.stats, 1, "{calls:?}");
+    // One stat for the listing that finds the file and its length, one for the open; a reopen per
+    // chunk would add two a chunk.
+    assert_eq!(calls.stats, 2, "{calls:?}");
     assert_eq!(calls.reads, chunks, "{calls:?}");
     // Asked once whether what was opened is a regular file.
     assert_eq!(calls.file_stats, 1, "{calls:?}");

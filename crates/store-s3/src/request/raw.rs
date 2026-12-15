@@ -1,46 +1,17 @@
-//! Test-only: requests the store never makes, signed exactly as the store signs its own
-//! (the same credentials, base headers and the provider's consistency header), for suites
-//! against a real server; and the listing of open multipart uploads a cleanup needs, which no
-//! store call does. The S3 conformance suite and the Tigris runs of `lsr` share these, so their
+//! Test-only: requests the store never makes, built and signed by the SDK as the store's own
+//! are (`probe.rs`), for suites against a real server; and the listing of open multipart
+//! uploads a cleanup needs, which no store call does. The S3 conformance suite and the Tigris runs of `lsr` share these, so their
 //! signing cannot drift apart.
 
 use lsr_core::Clock;
-use lsr_ltx::Timestamp;
 use thiserror::Error;
 
-use super::{HttpRequest, Method, RequestBuilder, RequestError, UploadId};
-use crate::response::parse_create;
-use crate::response::xml_text;
-use crate::sigv4::PayloadHash;
+use super::{Method, UploadId};
+use crate::probe::{RequestBuilder, RequestError, parse_create, parse_uploads};
 use crate::transport::{HttpResponse, Transport, TransportError};
 
 /// The most pages of open uploads [`open_uploads`] follows before it gives up.
 pub(super) const MAX_UPLOAD_PAGES: usize = 100;
-
-impl RequestBuilder {
-    /// A signed request the builder has no call for: any method and query, `headers`
-    /// after the store's own. `object` is a full key; `None` addresses the bucket.
-    ///
-    /// # Errors
-    /// [`RequestError::ClockOutOfRange`].
-    pub fn raw(
-        &self,
-        now: Timestamp,
-        method: Method,
-        object: Option<&str>,
-        query: &[(&str, &str)],
-        headers: Vec<(&'static str, String)>,
-        body: Vec<u8>,
-    ) -> Result<HttpRequest, RequestError> {
-        self.sign(
-            now,
-            (method, object),
-            query,
-            headers,
-            (PayloadHash::of(&body), body),
-        )
-    }
-}
 
 /// Why a raw request or the upload listing failed.
 #[derive(Debug, Error)]
@@ -127,24 +98,17 @@ pub async fn open_uploads(
             Vec::new(),
         )
         .await?;
-        let xml = std::str::from_utf8(response.body()).map_err(|_bytes| RawError::Malformed)?;
-        for upload in xml_text(xml, "Upload") {
-            let key = xml_text(&upload, "Key").pop().ok_or(RawError::Malformed)?;
-            let id = xml_text(&upload, "UploadId")
-                .pop()
-                .ok_or(RawError::Malformed)?;
-            if key.starts_with(prefix) {
-                open.push(OpenUpload {
-                    key,
-                    id: UploadId::new(id),
-                });
-            }
-        }
-        if xml_text(xml, "IsTruncated").first().map(String::as_str) != Some("true") {
+        let (listed, next) = parse_uploads(&response).map_err(|_bad| RawError::Malformed)?;
+        open.extend(
+            listed
+                .into_iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, id)| OpenUpload { key, id }),
+        );
+        let Some(next) = next else {
             return Ok(open);
-        }
-        let next = |tag: &str| xml_text(xml, tag).pop().ok_or(RawError::Malformed);
-        markers = Some((next("NextKeyMarker")?, next("NextUploadIdMarker")?));
+        };
+        markers = Some(next);
     }
     Err(RawError::TooManyPages)
 }
@@ -213,55 +177,4 @@ pub async fn abandon_upload(
         key: key.to_owned(),
         id,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{BucketName, Endpoint, Prefix, S3Config};
-    use crate::credentials::{S3Credentials, SecretString};
-
-    /// A raw request carries the store's own headers, each one signed, as the store's
-    /// requests do; the query reaches the URL whatever order it was given in.
-    #[test]
-    fn a_raw_request_is_signed_as_the_store_signs() {
-        let config = S3Config::new(
-            Endpoint::new("https://fly.storage.tigris.dev").unwrap(),
-            BucketName::new("b").unwrap(),
-            Prefix::new("p").unwrap(),
-        );
-        let credentials = S3Credentials::new("AK".to_owned(), SecretString::new("s".to_owned()));
-        let builder = RequestBuilder::new(&config, &credentials).unwrap();
-        let request = builder
-            .raw(
-                Timestamp::from_unix_millis(1_700_000_000_000),
-                Method::Get,
-                None,
-                &[("uploads", ""), ("prefix", "p/")],
-                vec![("x-extra", "1".to_owned())],
-                Vec::new(),
-            )
-            .unwrap();
-        assert_eq!(request.header("x-tigris-consistent"), Some("true"));
-        assert_eq!(request.header("x-extra"), Some("1"));
-        let signed = request.signed_headers();
-        for (name, _) in request.headers() {
-            assert!(
-                *name == "authorization" || signed.contains(name),
-                "{name} unsigned: {signed:?}"
-            );
-        }
-        let query = request.url().query().unwrap();
-        assert!(
-            query.contains("prefix=p%2F") && query.contains("uploads"),
-            "{query}"
-        );
-    }
-
-    #[test]
-    fn xml_text_reads_each_element_unescaped() {
-        let xml = "<a><Key>x&amp;y</Key></a><a><Key>&lt;z&gt;</Key></a><Key>unclosed";
-        assert_eq!(xml_text(xml, "Key"), ["x&y", "<z>"]);
-        assert!(xml_text(xml, "Missing").is_empty());
-    }
 }

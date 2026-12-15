@@ -1,14 +1,13 @@
 //! The credentials the store signs with, fetched again before they expire.
 //!
-//! Static keys build one [`RequestBuilder`] for the store's life. Temporary credentials
+//! Static keys sign for the store's life. Temporary credentials
 //! (from the chain's web-identity, container, instance-metadata or process sources) come
 //! with their source: each request first checks whether they are due
-//! ([`Expiring::due`]) and, if so, fetches once under the lock and rebuilds the builder.
+//! ([`Expiring::due`]) and, if so, fetches once under the lock and hands the SDK the new keys.
 //! A failed fetch keeps the credentials in hand while they are still valid, so an outage of
 //! the source shorter than the refresh margin changes nothing; once they have expired the
 //! request fails with the fetch's error, `Transient` when waiting may fix it and
 //! `Denied` otherwise, so the replica's health reports it.
-
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,65 +15,51 @@ use lsr_core::{Denial, StoreError, StoreOp};
 use lsr_ltx::Timestamp;
 
 use crate::chain::CredentialError;
-use crate::config::{ConfigError, Prefix, S3Config};
-use crate::request::RequestBuilder;
+use crate::sdk::Keys;
 use crate::source::{CredentialSource, Expiring};
 
-/// The builder for the credentials in hand, and how to replace them.
+/// The credentials in hand, the SDK's copy of them, and how to replace them.
 pub(crate) struct Signer {
-    state: Mutex<State>,
+    current: Mutex<Expiring>,
+    keys: Keys,
     source: Option<Arc<dyn CredentialSource>>,
 }
 
-struct State {
-    builder: Arc<RequestBuilder>,
-    current: Expiring,
-}
-
 impl Signer {
-    pub(crate) fn new(
-        config: &S3Config,
-        current: Expiring,
-        source: Option<Arc<dyn CredentialSource>>,
-    ) -> Result<Self, ConfigError> {
-        let builder = Arc::new(RequestBuilder::new(config, current.credentials())?);
-        Ok(Self {
-            state: Mutex::new(State { builder, current }),
+    pub(crate) fn new(current: Expiring, source: Option<Arc<dyn CredentialSource>>) -> Self {
+        Self {
+            keys: Keys::new(current.credentials().clone()),
+            current: Mutex::new(current),
             source,
-        })
+        }
     }
 
-    /// Builds every request from now on under `prefix`, the bare bucket's settled layout.
-    pub(crate) fn settle(&self, prefix: Prefix) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.builder = Arc::new(state.builder.with_prefix(prefix));
+    /// What the SDK reads the credentials from.
+    pub(crate) fn keys(&self) -> Keys {
+        self.keys.clone()
     }
 
-    /// The builder to sign a request made at `now` with.
-    pub(crate) fn builder(
-        &self,
-        op: StoreOp,
-        now: Timestamp,
-    ) -> Result<Arc<RequestBuilder>, StoreError> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Makes the credentials a request made at `now` signs with current: fetched again when
+    /// they are due, kept while still valid when the fetch fails.
+    pub(crate) fn ready(&self, op: StoreOp, now: Timestamp) -> Result<(), StoreError> {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(source) = &self.source else {
-            return Ok(Arc::clone(&state.builder));
+            return Ok(());
         };
-        if !state.current.due(now) {
-            return Ok(Arc::clone(&state.builder));
+        if !current.due(now) {
+            return Ok(());
         }
         match source.fetch() {
             Ok(fresh) => {
-                state.builder = Arc::new(state.builder.with_credentials(fresh.credentials()));
-                state.current = fresh;
-                Ok(Arc::clone(&state.builder))
+                self.keys.set(fresh.credentials().clone());
+                *current = fresh;
+                Ok(())
             }
-            Err(_) if state.current.valid(now) => Ok(Arc::clone(&state.builder)),
+            Err(_) if current.valid(now) => Ok(()),
             Err(err) => Err(fetch_error(op, &err)),
         }
     }
 }
-
 /// A failed fetch, once the credentials in hand have expired.
 fn fetch_error(op: StoreOp, err: &CredentialError) -> StoreError {
     if err.transient() {
@@ -89,18 +74,15 @@ fn fetch_error(op: StoreOp, err: &CredentialError) -> StoreError {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use lsr_core::{FileKey, Level};
-    use lsr_ltx::{Txid, TxidRange};
+    use aws_credential_types::provider::ProvideCredentials as _;
 
     use super::*;
     use crate::chain::Metadata;
-    use crate::config::{BucketName, Endpoint, Prefix};
     use crate::credentials::{S3Credentials, SecretString};
 
     const START_MS: i64 = 1_700_000_000_000;
@@ -143,31 +125,21 @@ mod tests {
     }
 
     fn signer(current: Expiring, source: Option<Arc<Listed>>) -> Signer {
-        let config = S3Config::new(
-            Endpoint::new("http://localhost:9000").unwrap(),
-            BucketName::new("bucket").unwrap(),
-            Prefix::new("db").unwrap(),
-        );
         let source: Option<Arc<dyn CredentialSource>> = match source {
             Some(listed) => Some(listed),
             None => None,
         };
-        Signer::new(&config, current, source).unwrap()
+        Signer::new(current, source)
     }
 
-    /// The key id a request signed now carries.
+    /// The key id a request made now signs with: the one the SDK reads.
     fn signs_with(signer: &Signer, now: Timestamp) -> Result<String, StoreError> {
-        let builder = signer.builder(StoreOp::Read, now)?;
-        Ok(key_of(&builder, now))
-    }
-
-    fn key_of(builder: &RequestBuilder, now: Timestamp) -> String {
-        let one = Txid::new(1).unwrap();
-        let key = FileKey::new(Level::ZERO, TxidRange::new(one, one).unwrap());
-        let request = builder.head(now, &key).unwrap();
-        let auth = request.header("authorization").unwrap();
-        let credential = auth.split_once("Credential=").unwrap().1;
-        credential.split('/').next().unwrap().to_owned()
+        signer.ready(StoreOp::Read, now)?;
+        let keys = futures_util::FutureExt::now_or_never(signer.keys().provide_credentials());
+        Ok(keys
+            .and_then(Result::ok)
+            .map(|keys| keys.access_key_id().to_owned())
+            .unwrap_or_default())
     }
 
     fn unreachable() -> CredentialError {

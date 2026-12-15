@@ -177,36 +177,6 @@ impl Inventory {
         }
     }
 
-    /// This inventory with the files and unrecognized-name counts of `levels` taken from
-    /// `fetched` instead: a kept listing refreshed where a newer one was made.
-    ///
-    /// # Errors
-    /// As [`Self::from_files`].
-    pub(crate) fn replacing_levels(
-        &self,
-        levels: &[Level],
-        fetched: &Self,
-    ) -> Result<Self, InventoryError> {
-        let kept = self
-            .files
-            .iter()
-            .filter(|info| !levels.contains(&info.key.level()))
-            .chain(fetched.files.iter())
-            .copied()
-            .collect();
-        let mut skipped: BTreeMap<Level, usize> = self
-            .skipped
-            .iter()
-            .filter(|(level, _)| !levels.contains(level))
-            .map(|(level, count)| (*level, *count))
-            .collect();
-        for (level, count) in &fetched.skipped {
-            let entry = skipped.entry(*level).or_default();
-            *entry = entry.saturating_add(*count);
-        }
-        Self::from_parts(kept, skipped)
-    }
-
     /// Records the unrecognized names a level held, as a store's listings counted them.
     #[must_use]
     #[cfg(test)]
@@ -515,28 +485,6 @@ mod tests {
             .unwrap();
         up.write(b"x").await.unwrap();
         up.commit().await.unwrap();
-    }
-
-    /// A refreshed level takes the fetched files and unrecognized-name count; every other level
-    /// keeps its own.
-    #[test]
-    fn replacing_levels_swaps_those_levels_and_keeps_the_rest() {
-        let kept = Inventory::from_files([info(0, 1, 1), info(1, 1, 4), info(2, 1, 8)])
-            .unwrap()
-            .with_skipped(Level::ZERO, 5)
-            .with_skipped(Level::new(1).unwrap(), 3);
-        let fetched = Inventory::from_files([info(0, 1, 1), info(0, 2, 2)])
-            .unwrap()
-            .with_skipped(Level::ZERO, 2);
-        let merged = kept.replacing_levels(&[Level::ZERO], &fetched).unwrap();
-        let keys: Vec<FileKey> = merged.files().iter().map(|f| f.key).collect();
-        assert_eq!(
-            keys,
-            vec![key(0, 1, 1), key(0, 2, 2), key(1, 1, 4), key(2, 1, 8)]
-        );
-        assert_eq!(merged.skipped(Level::ZERO), 2);
-        assert_eq!(merged.skipped(Level::new(1).unwrap()), 3);
-        assert_eq!(merged.skipped_total(), 5);
     }
 
     #[test]

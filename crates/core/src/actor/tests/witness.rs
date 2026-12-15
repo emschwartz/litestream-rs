@@ -5,7 +5,6 @@
 use lsr_ltx::Encoder;
 
 use super::*;
-use crate::witness::Witnesses;
 
 /// Rewrites staged `n` as a whole, valid LTX file under the same key and
 /// header, with page 1 filled with `fill`: what a staging backup put back,
@@ -69,25 +68,18 @@ fn replica_holds(rig: &Rig, n: u64, bytes: &[u8]) -> bool {
         })
 }
 
-/// A file staged by this engine and replaced, while it waits for its upload,
-/// by another valid file under the same key: the upload's own read does not
-/// match the witness, the file is dropped like a lost one, and a snapshot
-/// takes its place.
+/// A file staged by this engine and replaced, while it waits for its upload, by another valid
+/// file under the same key goes up as it is found: nothing remembers the bytes this engine
+/// staged, as Go remembers none (`docs/decisions/D602.md`).
 #[test]
-fn a_staged_file_replaced_under_a_running_engine_is_never_uploaded() {
+fn a_staged_file_replaced_under_a_running_engine_is_uploaded_as_found() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2], T0 + 1);
     assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3)]);
     let other = replace_staged(&rig, 4, 0xEE);
     let seen = rig.follow(&mut actor, T0 + 2, 50);
     no_stop(&seen);
-    assert!(!replica_holds(&rig, 4, &other), "{seen:?}");
-    assert!(seen.iter().any(|tick| matches!(
-        event(tick),
-        Some(Event::Resnapshot(SnapshotCause::NewestStagedFileUnreadable))
-    )));
-    // Maintenance may have compacted level 0 meanwhile.
-    assert_eq!(restored(&rig), 2);
+    assert!(replica_holds(&rig, 4, &other), "{seen:?}");
 }
 
 /// A plain crash with files pending in the live WAL: every one is witnessed
@@ -623,27 +615,24 @@ fn a_staged_file_below_the_newest_that_the_wal_rewrote_costs_a_snapshot() {
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
 }
 
-/// A replica outage longer than the witness cap: the engine stops staging at
-/// the cap and holds its position (the WAL keeps the frames) instead of
-/// staging a file no token vouches for, which the uploader would refuse and a
-/// snapshot would replace. When the replica returns, the pending files drain,
-/// staging resumes from the held position, and nothing is snapshotted.
+/// A replica outage stages on: with no cap on pending files, every commit of the outage is
+/// staged while the replica fails, the WAL is never held, and when the replica returns the
+/// backlog drains in order with no snapshot (`docs/decisions/D602.md`).
 #[test]
-fn a_replica_outage_past_the_witness_cap_holds_the_position_and_costs_no_snapshot() {
+fn a_replica_outage_keeps_staging_and_drains_with_no_snapshot() {
     let (mut rig, mut actor) = caught_up();
-    let cap = crate::witness::MAX_WITNESSED;
     // The last commit's byte appears nowhere else, so restoring it proves it reached the replica.
-    let mut commits: Vec<u8> = (0..cap.saturating_add(5))
-        .map(|n| u8::try_from(n % 200).unwrap().saturating_add(2))
-        .collect();
+    let mut commits: Vec<u8> = (0..60_u8).map(|n| n.saturating_add(2)).collect();
     commits.push(255);
     stage_held(&mut rig, &mut actor, &commits, T0 + 1);
-    assert!(staged(&rig).len() <= cap, "{} staged", staged(&rig).len());
-    assert!(actor.engine.witnesses.len() <= cap);
-    let last = *commits.last().unwrap();
+    assert!(
+        staged(&rig).len() >= commits.len(),
+        "{} staged",
+        staged(&rig).len()
+    );
     let mut seen = Vec::new();
     let mut now = T0 + 10_000;
-    while restored(&rig) != last {
+    while restored(&rig) != 255 {
         let more = rig.follow(&mut actor, now, 20_000);
         assert!(!more.is_empty());
         seen.extend(more);
@@ -651,99 +640,12 @@ fn a_replica_outage_past_the_witness_cap_holds_the_position_and_costs_no_snapsho
         assert!(now < T0 + 10_000_000, "never drained: {:?}", seen.last());
     }
     no_stop(&seen);
-    assert_eq!(restored(&rig), last);
     assert!(
         !seen.iter().any(|tick| matches!(
             event(tick),
             Some(Event::Resnapshot(_) | Event::Booted { .. })
         )),
-        "{:?}",
-        seen.iter()
-            .filter(|tick| matches!(event(tick), Some(Event::Resnapshot(_))))
-            .collect::<Vec<_>>()
-    );
-}
-
-/// Staging held at the witness cap is reported on the sync task as `PendingCapReached`, dated
-/// from the first step it held, while new commits stay in the WAL. The report ends as soon as
-/// uploads make room, before the next step stages (`docs/decisions/D403.md`).
-#[test]
-fn staging_held_at_the_cap_is_reported_until_the_backlog_drains_below_it() {
-    let (mut rig, mut actor) = caught_up();
-    let cap = crate::witness::MAX_WITNESSED;
-    let fill = |n: usize| u8::try_from(n % 200).unwrap().saturating_add(2);
-    // Room for one more tick's files: the step after these still stages.
-    let below: Vec<u8> = (0..cap.saturating_sub(MOST_STAGED_PER_TICK))
-        .map(fill)
-        .collect();
-    stage_held(&mut rig, &mut actor, &below, T0 + 1);
-    assert_eq!(actor.degraded(Task::Sync), None, "below the cap");
-    rig.commit(2);
-    rig.settle(&mut actor, T0 + 2);
-    assert!(!actor.staging_has_room(), "the last step filled the cap");
-    assert_eq!(actor.degraded(Task::Sync), None, "no step has held yet");
-    let staged_before = staged(&rig).len();
-    for (n, now) in [(3, T0 + 3), (4, T0 + 4)] {
-        rig.commit(n);
-        rig.settle(&mut actor, now);
-        let held = actor.degraded(Task::Sync);
-        assert_eq!(
-            held.map(|held| (held.cause, held.since)),
-            Some((DegradedCause::PendingCapReached, ts(T0 + 3))),
-            "{held:?}"
-        );
-    }
-    assert_eq!(
-        staged(&rig).len(),
-        staged_before,
-        "the held commits stayed in the WAL"
-    );
-    let mut now = T0 + 10_000;
-    while actor.degraded(Task::Sync).is_some() {
-        assert!(!actor.staging_has_room(), "reported with room to stage");
-        rig.tick(&mut actor, now);
-        now = now.saturating_add(1_000);
-        assert!(now < T0 + 10_000_000, "never drained");
-    }
-    assert!(actor.staging_has_room());
-}
-
-/// A staging directory holding more pending files than the witness cap (left
-/// by Go, which has no cap): boot witnesses up to the
-/// cap and deletes the rest as it deletes a file the WAL does not vouch for.
-/// The WAL still holds their frames, so they are staged again once uploads
-/// make room, and nothing is snapshotted.
-#[test]
-fn pending_files_past_the_cap_at_boot_are_regenerated_from_the_wal() {
-    let (mut rig, mut actor) = caught_up();
-    let cap = crate::witness::MAX_WITNESSED;
-    let fill = |n: usize| u8::try_from(n % 200).unwrap().saturating_add(2);
-    let first: Vec<u8> = (0..cap).map(fill).collect();
-    stage_held(&mut rig, &mut actor, &first, T0 + 1);
-    // Forget the tokens, so staging goes past the cap as it would without them.
-    actor.engine.witnesses = Witnesses::new();
-    let more: Vec<u8> = (0..10).map(fill).chain([255]).collect();
-    stage_held(&mut rig, &mut actor, &more, T0 + 1);
-    let pending = staged(&rig).len().saturating_sub(1);
-    assert!(pending > cap, "{pending} pending");
-    let mut actor = Actor::new(cfg());
-    let boot = rig.tick(&mut actor, T0 + 2);
-    assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
-    assert!(actor.engine.witnesses.len() <= cap);
-    assert!(staged(&rig).len() <= cap.saturating_add(1));
-    let mut seen = Vec::new();
-    let mut now = T0 + 10_000;
-    while restored(&rig) != 255 {
-        seen.extend(rig.follow(&mut actor, now, 20_000));
-        now = now.saturating_add(10_000);
-        assert!(now < T0 + 10_000_000, "never drained: {:?}", seen.last());
-    }
-    no_stop(&seen);
-    assert!(
-        !seen
-            .iter()
-            .any(|tick| matches!(event(tick), Some(Event::Resnapshot(_)))),
-        "a snapshot was taken"
+        "a snapshot or a reboot"
     );
 }
 

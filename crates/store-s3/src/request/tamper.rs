@@ -7,9 +7,9 @@ impl HttpRequest {
     /// Sets (or with `None` removes) a header, leaving the signature as it was.
     #[must_use]
     pub fn tamper_header(mut self, name: &'static str, value: Option<String>) -> Self {
-        self.headers.retain(|(have, _)| *have != name);
+        self.headers.retain(|(have, _)| have != name);
         if let Some(value) = value {
-            self.headers.push((name, value));
+            self.headers.push((name.to_owned(), value));
         }
         self
     }

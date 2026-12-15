@@ -466,7 +466,7 @@ fn a_staged_file_that_does_not_verify_ends_the_pass() {
     });
     let found = block_on(boot_pass(&rig.store)).unwrap();
     assert_eq!(found.bad, Some((first, crate::witness::Bad::Unreadable)));
-    assert!(found.tokens.is_empty());
+    assert_eq!(found.through, None);
 }
 
 // A wal-index reset ahead of the WAL header (#26).

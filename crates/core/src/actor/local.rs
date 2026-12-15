@@ -46,7 +46,7 @@ use crate::position::Position;
 use crate::recover::{NewestStagedFile, PositionSource, Recovered, recover_traced};
 use crate::source::{Checkpointer, PageSource, WalSource};
 use crate::store::exists;
-use crate::witness::{Base, Witnessed, scan};
+use crate::witness::{Base, scan};
 
 /// Whether this process may still try the local course.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,9 +63,6 @@ pub(super) enum LocalTry {
 /// and continues from its end. Only [`agree`] makes one.
 struct Agreed {
     position: Position,
-    /// A token for every staged file after the oldest: they count toward the cap on staged
-    /// files, and none of them is ever shown to an upload.
-    tokens: Vec<Witnessed>,
 }
 
 /// Where a local course stands in the WAL. Made only from an [`Agreed`], and moved only by
@@ -133,10 +130,7 @@ async fn agree<W: WalSource, L: Role, R: Role>(
     // No replica: the verdict rests on the staged file and the WAL alone.
     let verdict = recover_traced(newest.as_ref().map(PositionSource::Boot), &view, None);
     Ok(match verdict.recovered {
-        Recovered::Continue(position) => Some(Agreed {
-            position,
-            tokens: found.tokens,
-        }),
+        Recovered::Continue(position) => Some(Agreed { position }),
         Recovered::WalRestarted(_) | Recovered::Snapshot { .. } | Recovered::Stop(_) => None,
     })
 }
@@ -235,7 +229,6 @@ impl Actor {
         self.engine = Engine {
             course: Course::local(&agreed),
             checkpoint: CheckpointState::boot(now),
-            witnesses: agreed.tokens.into_iter().collect(),
             ..Engine::fresh()
         };
         self.kept.tasks.hand(Task::Sync, Task::Upload);

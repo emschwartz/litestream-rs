@@ -17,8 +17,8 @@
 //! conditional writes instead, which answers 501 `NotImplemented`.
 //!
 //! It does not check signatures. It checks the signing rule MinIO enforces both
-//! ways: every header sent but `authorization` must be named in its `SignedHeaders`, and
-//! every header named there (but `host`) must be sent, else 400 AccessDenied.
+//! ways: every `x-amz-*` header and `Content-MD5` sent must be named in its `SignedHeaders`,
+//! and every header named there (but `host`) must be sent, else 400 AccessDenied.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -34,10 +34,22 @@ use percent_encoding::{AsciiSet, percent_decode_str, utf8_percent_encode};
 
 use crate::config::{S3Config, UrlStyle};
 use crate::fault::{Shape, error_response};
+use crate::payload::PayloadHash;
 use crate::request::HttpRequest;
-use crate::response::quoted_md5;
-use crate::sigv4::{PayloadHash, UNRESERVED};
 use crate::transport::{HttpResponse, Transport, TransportError};
+
+/// What a query or a listed key encodes (RFC 3986): every byte but the unreserved characters.
+const UNRESERVED: &AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+/// The quoted hex MD5 of `body`, as a part's ETag reads on S3.
+#[must_use]
+pub fn quoted_md5(body: &[u8]) -> String {
+    format!("\"{}\"", hex::encode(Md5::digest(body)))
+}
 
 /// S3's smallest part, the last one excepted.
 const MIN_PART: usize = 5 * 1024 * 1024;
@@ -539,11 +551,9 @@ fn check_signed_headers(request: &HttpRequest) -> Result<(), HttpResponse> {
         .and_then(|(_, rest)| rest.split(',').next())
         .ok_or_else(denied)?;
     let named: BTreeSet<&str> = signed.split(';').collect();
-    if request
-        .headers()
-        .iter()
-        .any(|(name, _)| *name != "authorization" && !named.contains(name))
-    {
+    if request.headers().iter().any(|(name, _)| {
+        (name.starts_with("x-amz-") || name == "content-md5") && !named.contains(name.as_str())
+    }) {
         return Err(denied());
     }
     if named

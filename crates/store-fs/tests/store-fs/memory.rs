@@ -35,7 +35,7 @@ use lsr_core::conformance::block_on;
 use lsr_core::{
     CommittedRead, CompactionInputs, Did, FakeWal, FileKey, Level, MAX_INPUTS, ObjectStore,
     PageLimit, PageSource, SnapshotCause, SourceError, Step, SyncConfig, Synced, Upload,
-    UploadState, Witnesses, compact, compact_staged, sync_step, upload_next,
+    UploadState, compact, compact_staged, sync_step, upload_next,
 };
 use lsr_ltx::{
     DbPages, Encoder, Header, HeaderFields, PageNo, PageSize, Timestamp, Txid, TxidRange,
@@ -262,7 +262,7 @@ impl PageSource for GeneratedDb {
 
 /// A database of `pages` pages staged in a directory by the sync step, as the engine stages
 /// its first file, with the token the uploader needs for it.
-pub(crate) fn staged_database(pages: u32) -> (tempfile::TempDir, FsStore, Witnesses, u64) {
+pub(crate) fn staged_database(pages: u32) -> (tempfile::TempDir, FsStore, u64) {
     let size = PageSize::new(4096).unwrap();
     let wal = FakeWal::new(
         size,
@@ -294,17 +294,15 @@ pub(crate) fn staged_database(pages: u32) -> (tempfile::TempDir, FsStore, Witnes
         &SyncConfig::default(),
         Timestamp::from_unix_millis(1_700_000_000_000),
     ));
-    let Synced::Wrote { file, witness, .. } = synced.unwrap() else {
+    let Synced::Wrote { file, .. } = synced.unwrap() else {
         panic!("the sync step staged no file");
     };
-    let mut witnesses = Witnesses::new();
-    witnesses.insert(witness);
-    (dir, staging, witnesses, file.size)
+    (dir, staging, file.size)
 }
 
 /// The most heap an upload of a staged database of `pages` pages holds, and the file's size.
 fn upload_peak(pages: u32) -> (usize, u64) {
-    let (_dir, staging, witnesses, size) = staged_database(pages);
+    let (_dir, staging, size) = staged_database(pages);
     let to = tempfile::tempdir().unwrap();
     let replica = FsStore::new(to.path());
     let (done, peak) = peak_of(|| {
@@ -313,7 +311,6 @@ fn upload_peak(pages: u32) -> (usize, u64) {
             &staging,
             &replica,
             Some(txid(1)),
-            &witnesses,
         ))
     });
     assert!(matches!(done.unwrap().did, Did::Put(_)));

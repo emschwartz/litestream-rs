@@ -1,9 +1,8 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index 3ce5447b2..3c1344f5d 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1138,6 +1138,11 @@ impl Merging {
-         sent: &Sent,
+@@ -1080,6 +1080,11 @@ impl Merging {
+         (local, replica): (&L, &R),
      ) -> Result<Self, Outcome> {
          let output = FileKey::new(level, inputs.range());
 +        match crate::store::exists(replica, &output).await {

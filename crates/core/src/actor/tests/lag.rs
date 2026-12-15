@@ -42,6 +42,30 @@ fn first_trip(seen: &[(i64, Option<Trip>)]) -> Option<i64> {
         .map(|(at, _)| *at)
 }
 
+/// The unreplicated-since gauge names when the oldest staged file the replica lacks was staged,
+/// from the first tick that sees it pending to the tick that finds nothing left to send.
+#[test]
+fn the_oldest_pending_file_is_reported_until_the_replica_has_it() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(cfg());
+    rig.settle(&mut actor, T0);
+    assert_eq!(
+        actor.unreplicated_since(),
+        None,
+        "everything is on the replica"
+    );
+
+    rig.remote.cut_off.store(true, Ordering::SeqCst);
+    rig.commit(2);
+    let staged_at = T0 + 10;
+    rig.follow(&mut actor, staged_at, 5);
+    assert_eq!(actor.unreplicated_since(), Some(ts(staged_at)));
+
+    rig.remote.cut_off.store(false, Ordering::SeqCst);
+    rig.follow(&mut actor, staged_at + 60_000, 50);
+    assert_eq!(actor.unreplicated_since(), None, "the replica has it");
+}
+
 /// A refusal before the first listing trips; a timeout does not; the first listing ends it.
 #[test]
 fn a_refusal_at_boot_trips_until_the_first_listing() {

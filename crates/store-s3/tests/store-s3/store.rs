@@ -1087,6 +1087,64 @@ mod cases {
         assert_eq!(count(&h.wire, Shape::Head), 1);
     }
 
+    /// The HEAD that settles a spent upload gets no answer: the failure is reported as itself,
+    /// so health names the outage, never an ambiguous answer.
+    #[test]
+    fn a_settling_head_that_gets_no_answer_reports_why() {
+        let h = FakeHarness::new();
+        h.wire.push(Fault::SpentAfterPublish {
+            on: Shape::Complete,
+        });
+        h.wire.push(Fault::Transport {
+            on: Shape::Head,
+            err: lsr_store_s3::TransportError::Timeout,
+        });
+        let k = key(0, 1, 1);
+        let err = write_new(&h.store, &k, &body(PART * 2), PART).unwrap_err();
+        assert_eq!(
+            err,
+            lsr_store_s3::classify_transport(
+                StoreOp::Upload,
+                &lsr_store_s3::TransportError::Timeout
+            )
+        );
+    }
+
+    /// Answers every request with one scripted response.
+    struct Always(lsr_store_s3::HttpResponse);
+
+    impl lsr_store_s3::Transport for Always {
+        fn send(
+            &self,
+            _request: lsr_store_s3::HttpRequest,
+        ) -> lsr_core::BoxFuture<'_, Result<lsr_store_s3::HttpResponse, lsr_store_s3::TransportError>>
+        {
+            Box::pin(std::future::ready(Ok(self.0.clone())))
+        }
+    }
+
+    /// A delete result whose failed entry names no code is not the result S3 sends: refused as
+    /// a malformed answer, never read as some other failure.
+    #[test]
+    fn a_delete_result_entry_with_no_code_is_refused() {
+        let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Error><Key>k</Key><Message>m</Message></Error></DeleteResult>";
+        let answer = lsr_store_s3::HttpResponse::new(200, Vec::new(), body.to_vec(), true);
+        let store = S3Store::with_transport(
+            config(),
+            credentials(),
+            Always(answer),
+            lsr_core::FakeClock::new(now()),
+        )
+        .unwrap();
+        assert_eq!(
+            block_on(store.delete(&[key(0, 1, 1)])),
+            Err(StoreError::Transient {
+                op: StoreOp::Delete,
+                kind: io::ErrorKind::InvalidData
+            })
+        );
+    }
+
     /// The id is spent and the object under the key is not this upload's:
     /// neither a success nor a refusal, so the caller lists and reads back.
     #[test]

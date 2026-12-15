@@ -18,7 +18,7 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lsr_core::{Clock, Entropy};
 use lsr_ltx::Timestamp;
@@ -70,7 +70,7 @@ impl Runtime {
     /// keyed hasher for chance.
     #[must_use]
     pub fn system() -> Self {
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::start());
         Self {
             park: Arc::new(SystemPark::new(Arc::clone(&clock))),
             clock,
@@ -111,20 +111,47 @@ pub(crate) fn later(at: Timestamp, wait: Duration) -> Timestamp {
     at.saturating_add(wait)
 }
 
-/// The wall clock.
+/// The host's clock: the wall clock read once at start and then moved by the monotonic clock,
+/// so a step of the wall clock never reaches a timer, as in Go's `time.Now()`. Stamps read the
+/// wall clock itself ([`Clock::wall`]).
 #[derive(Debug)]
-struct SystemClock;
+struct SystemClock {
+    wall: Timestamp,
+    began: Instant,
+}
 
-impl Clock for SystemClock {
+impl SystemClock {
     #[expect(
         clippy::disallowed_methods,
         reason = "this is the real clock every other site takes as a `Clock`"
     )]
+    fn start() -> Self {
+        let began = Instant::now();
+        Self {
+            wall: wall_now(),
+            began,
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is the real clock every other site takes as a `Clock`"
+)]
+fn wall_now() -> Timestamp {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    Timestamp::from_unix_millis(i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+}
+
+impl Clock for SystemClock {
     fn now(&self) -> Timestamp {
-        let since = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO);
-        Timestamp::from_unix_millis(i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+        self.wall.saturating_add(self.began.elapsed())
+    }
+
+    fn wall(&self) -> Timestamp {
+        wall_now()
     }
 }
 

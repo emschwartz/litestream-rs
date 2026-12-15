@@ -36,7 +36,6 @@
 //! boot the actor also stops when the newest staged file is not readable but the replica's
 //! newest file names another size than the WAL, before `recover` runs.
 
-use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 use std::num::NonZeroU32;
 
@@ -203,7 +202,7 @@ impl NewestStagedFile {
         // The view comes from a read that verified the file whole: a header read on its own is
         // covered by no checksum and decides nothing.
         let view = match scanned.get(&txid) {
-            Some((_, view)) => *view,
+            Some(view) => view,
             None => match read_staged(staging, newest.key, wal).await? {
                 Some(read) => read.view,
                 None => unreadable,
@@ -340,10 +339,30 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
     }
 }
 
-/// The staged files a boot's pass read (`crate::witness::scan`), by transaction: each one's
-/// header and what it is as a position. A file that names no usable WAL origin is held as
-/// [`NewestStagedFile::Unreadable`].
-pub(crate) type Scanned = BTreeMap<Txid, (Header, NewestStagedFile)>;
+/// The newest staged file a boot's pass read (`crate::witness::scan`): what it is as a position.
+/// A file that names no usable WAL origin is held as [`NewestStagedFile::Unreadable`]. Only the
+/// newest is kept, so a long outage's backlog costs the pass no memory.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Scanned(Option<(Txid, NewestStagedFile)>);
+
+impl Scanned {
+    /// Nothing read.
+    pub(crate) const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Keeps the file at `txid`, which the pass reads in ascending order, in place of the last.
+    pub(crate) fn keep(&mut self, txid: Txid, view: NewestStagedFile) {
+        self.0 = Some((txid, view));
+    }
+
+    /// What the pass read of the file at `txid`, if it is the newest it read.
+    pub(crate) fn get(&self, txid: &Txid) -> Option<NewestStagedFile> {
+        self.0
+            .filter(|(kept, _)| kept == txid)
+            .map(|(_, view)| view)
+    }
+}
 
 /// The WAL a boot reads and the committed end its one wal-index read gave: every range a
 /// boot proves ends at or before it. Frames past the committed end may still verify (residue

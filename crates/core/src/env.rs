@@ -11,10 +11,18 @@ use std::time::Duration;
 
 use lsr_ltx::Timestamp;
 
-/// Wall-clock time.
+/// The time the engine runs on.
 pub trait Clock: Send + Sync {
-    /// The current time.
+    /// The current time for timers: it never goes back, as Go's timers (the monotonic reading
+    /// of `time.Now()`) never do. A host starts it at the wall clock and moves it by a
+    /// monotonic clock, so a step of the wall clock does not reach a timer.
     fn now(&self) -> Timestamp;
+
+    /// The wall clock, for the stamps of files the engine writes. A clock with one timeline
+    /// (a test's, the simulator's) has no other to give.
+    fn wall(&self) -> Timestamp {
+        self.now()
+    }
 }
 
 /// Suspends the calling future. Retry waits are the only caller in core.

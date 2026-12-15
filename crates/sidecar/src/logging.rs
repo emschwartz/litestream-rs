@@ -514,7 +514,6 @@ fn degraded_line(task: Task, cause: DegradedCause, until: Timestamp) -> Line {
         | DegradedCause::WalSyncFailed
         | DegradedCause::PageSizeChanged { .. }
         | DegradedCause::ConditionalWritesUnsupported
-        | DegradedCause::PendingCapReached
         | DegradedCause::ReplicaHole
         | DegradedCause::Bug
         | DegradedCause::RootRefused(_)

@@ -12,15 +12,15 @@ pub(super) fn chunks(bytes: &[u8]) -> u32 {
 }
 
 /// The big staged file behind a probe that counts and scripts its reads.
-pub(super) fn probed() -> (Probe, Witnesses, Vec<u8>) {
-    let (inner, witnesses, bytes) = staged_big();
+pub(super) fn probed() -> (Probe, Vec<u8>) {
+    let (inner, bytes) = staged_big();
     let staging = Probe {
         inner,
         ..Probe::default()
     };
     // The store that holds a staged file open is the one whose parts are read again.
     staging.log().hold_open = true;
-    (staging, witnesses, bytes)
+    (staging, bytes)
 }
 
 /// A read the staging directory refuses: its permissions, where the same refusal from the
@@ -35,9 +35,9 @@ pub(super) fn refused_read() -> StoreError {
 #[test]
 fn a_store_that_reads_the_staged_file_again_publishes_what_the_send_verified() {
     for when in [When::Commit, When::Write] {
-        let (staging, witnesses, bytes) = probed();
+        let (staging, bytes) = probed();
         let remote = Rereads::reading_at(when);
-        let put = next_with(UploadState::At(None), &staging, &remote, 1, &witnesses).unwrap();
+        let put = next_with(UploadState::At(None), &staging, &remote, 1).unwrap();
         assert!(matches!(put.did, Did::Put(_)), "{when:?}");
         assert_eq!(read_all(&remote.inner, &key(1)), bytes, "{when:?}");
         // Every chunk once to verify it and once more for the store, each through a file
@@ -52,17 +52,17 @@ fn a_store_that_reads_the_staged_file_again_publishes_what_the_send_verified() {
 /// can tell, and it must: the changed bytes never reach the replica.
 #[test]
 fn a_staged_file_changed_behind_the_send_is_lost_and_nothing_is_published() {
-    let (staging, witnesses, bytes) = staged_big();
+    let (staging, bytes) = staged_big();
     let remote = Rereads::default();
     let stores = (&staging, &remote);
     let state = UploadState::At(None);
     let mut in_flight = InFlight::default();
-    let (first, _) = step(state, stores, &witnesses, &mut in_flight, QUARTER_MIB);
+    let (first, _) = step(state, stores, &mut in_flight, QUARTER_MIB);
     assert_eq!(first, Ok(None));
     let mut changed = bytes;
     changed[1000] ^= 0x40;
     put_bytes(&staging, key(1), &changed);
-    let (ended, _) = finish(state, stores, &witnesses, &mut in_flight, QUARTER_MIB);
+    let (ended, _) = finish(state, stores, &mut in_flight, QUARTER_MIB);
     let failed = ended.unwrap_err();
     assert_eq!(failed.fault, Fault::StagedLost);
     // Nothing was published, so no listing is owed and nothing is deleted.
@@ -74,17 +74,11 @@ fn a_staged_file_changed_behind_the_send_is_lost_and_nothing_is_published() {
 /// The same inside a write: a store whose batch of parts filled reads back at once.
 #[test]
 fn a_second_read_that_differs_inside_a_write_ends_the_send_as_a_lost_staged_file() {
-    let (staging, witnesses, _) = probed();
+    let (staging, _) = probed();
     // The second read is the store's.
     staging.log().flip_held_read = Some(2);
     let remote = Rereads::reading_at(When::Write);
-    let failed = failure(next_with(
-        UploadState::At(None),
-        &staging,
-        &remote,
-        1,
-        &witnesses,
-    ));
+    let failed = failure(next_with(UploadState::At(None), &staging, &remote, 1));
     assert_eq!(failed.fault, Fault::StagedLost);
     assert_eq!(failed.state, UploadState::At(None));
     assert!(files(&remote.inner).is_empty());
@@ -98,20 +92,14 @@ fn a_second_read_that_fails_is_the_staging_directorys_fault() {
     let ours = Staging::<MemStore>::fault(&err);
     assert_ne!(ours, Replica::<MemStore>::fault(&err), "the test's error");
     for when in [When::Commit, When::Write] {
-        let (staging, witnesses, bytes) = probed();
+        let (staging, bytes) = probed();
         let nth = match when {
             When::Commit => chunks(&bytes) + 1,
             When::Write | When::Flight => 2,
         };
         staging.log().fail_held_read = Some((nth, err.clone()));
         let remote = Rereads::reading_at(when);
-        let failed = failure(next_with(
-            UploadState::At(None),
-            &staging,
-            &remote,
-            1,
-            &witnesses,
-        ));
+        let failed = failure(next_with(UploadState::At(None), &staging, &remote, 1));
         assert_eq!(failed.fault, ours, "{when:?}");
         assert_eq!(failed.state, UploadState::At(None), "{when:?}");
         assert!(files(&remote.inner).is_empty(), "{when:?}");
@@ -124,7 +112,7 @@ fn a_second_read_that_fails_is_the_staging_directorys_fault() {
 /// that id, which the next listing then confirms as the engine's own.
 #[test]
 fn a_commit_that_failed_before_publishing_reaches_nothing() {
-    let (staging, witnesses, bytes) = probed();
+    let (staging, bytes) = probed();
     staging.log().fail_held_read = Some((chunks(&bytes) + 1, refused_read()));
     let remote = Rereads::reading_at(When::Commit);
     let stores = (&Staging(&staging), &Replica(&remote));
@@ -133,7 +121,7 @@ fn a_commit_that_failed_before_publishing_reaches_nothing() {
     let mut ended = None;
     for _ in 0..1000 {
         let mut budget = SLICE.get();
-        let with = (&witnesses, WriteMode::New);
+        let with = WriteMode::New;
         let flight = (&mut in_flight, &mut budget);
         match block_on(upload_step(&mut reach, stores, Some(txid(1)), with, flight)) {
             Ok(None) => {}
@@ -154,17 +142,11 @@ fn a_commit_that_failed_before_publishing_reaches_nothing() {
 /// commit's outcome is unknown, as any failed commit's is, and a listing settles it.
 #[test]
 fn a_commit_the_store_failed_for_its_own_reason_is_the_replicas_fault() {
-    let (staging, witnesses, bytes) = probed();
+    let (staging, bytes) = probed();
     staging.log().fail_held_read = Some((chunks(&bytes) + 1, refused_read()));
     let remote = Rereads::default();
     remote.asked().own = Some(transient());
-    let failed = failure(next_with(
-        UploadState::At(None),
-        &staging,
-        &remote,
-        1,
-        &witnesses,
-    ));
+    let failed = failure(next_with(UploadState::At(None), &staging, &remote, 1));
     assert_eq!(failed.fault, Replica::<MemStore>::fault(&transient()));
     assert_eq!(failed.state, UploadState::ListFirst { confirmed: None });
 }
@@ -174,7 +156,7 @@ fn a_commit_the_store_failed_for_its_own_reason_is_the_replicas_fault() {
 /// send keeps.
 #[test]
 fn a_second_read_is_one_bounded_read_that_must_be_what_was_seen() {
-    let (staging, _, bytes) = staged_big();
+    let (staging, bytes) = staged_big();
     let role = Staging(&staging);
     let notes = Notes::default();
     let again = Staged {
@@ -244,7 +226,7 @@ fn a_source_with_no_file_to_open_gives_no_reader() {
 
 #[test]
 fn the_reads_that_gave_nothing_are_remembered_up_to_a_bound() {
-    let (staging, _, _) = staged_big();
+    let (staging, _) = staged_big();
     let role = Staging(&staging);
     let notes = Notes::default();
     let again = Staged {
