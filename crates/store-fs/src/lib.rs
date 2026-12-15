@@ -86,7 +86,7 @@ use lsr_core::{
     BoxFuture, CorruptCause, CreatedAt, FileInfo, FileKey, Level, ListedTime, Listing, ObjectStore,
     Opened, PageLimit, ReadLen, StoreError, StoreOp, Upload, build_listing, parse_file_name,
 };
-use lsr_ltx::{Timestamp, TxidRange};
+use lsr_ltx::{HEADER_LEN, Header, Timestamp, TxidRange};
 
 /// A stored file held open for a run of reads ([`ObjectStore::open`]). It follows the file it
 /// opened, not the name.
@@ -113,6 +113,47 @@ impl<T: FsFile> Opened for Held<T> {
 
 /// Where Go's file replica keeps LTX files, under the replica path.
 const LTX_DIR: &str = "ltx";
+
+/// Go's WAL continuity record (upstream `wal_continuity.go`), under [`LTX_DIR`].
+const WAL_CHECKSUM: &str = "wal-checksum";
+
+/// Go's WAL continuity record for a level 0 file whose header is `head`: version 1, the
+/// newest txid, the WAL offset past the file's frames, the WAL salts and the cumulative frame
+/// checksum, all big-endian. lsr keeps that checksum in the header's `node_id`
+/// (`docs/decisions/D449.md`). `None` for a file read from no WAL, or a header that does not
+/// decode.
+fn wal_checksum_record(head: &[u8]) -> Option<Vec<u8>> {
+    let head: &[u8; HEADER_LEN] = head.try_into().ok()?;
+    let fields = Header::decode(head).ok()?.fields();
+    let wal = fields.wal?;
+    // Go reads the offset as an i64.
+    let offset = wal
+        .offset()
+        .checked_add(wal.size())
+        .filter(|offset| i64::try_from(*offset).is_ok())?;
+    let (salt1, salt2) = wal.salts();
+    Some(
+        [1].into_iter()
+            .chain(fields.txids.max().get().to_be_bytes())
+            .chain(offset.to_be_bytes())
+            .chain(salt1.to_be_bytes())
+            .chain(salt2.to_be_bytes())
+            .chain(fields.node_id.to_be_bytes())
+            .collect(),
+    )
+}
+
+/// Replaces the record at `path` through a temporary file beside it, as Go does, with no
+/// sync: the record is advisory.
+fn put_wal_checksum(fs: &impl Fs, path: &Path, record: &[u8]) -> io::Result<()> {
+    let temp = path.with_extension("tmp");
+    match fs.remove_file(&temp) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    fs.create_new(&temp)?.write_all(record)?;
+    rename(fs, &temp, path)
+}
 
 /// How many scratch names an upload tries before giving up.
 const SCRATCH_TRIES: u32 = 64;
@@ -207,6 +248,7 @@ pub struct FsStore<F: Fs = RealFs> {
     fs: F,
     scratch_counter: AtomicU64,
     behind: bool,
+    wal_checksum: bool,
 }
 
 impl FsStore {
@@ -226,6 +268,7 @@ impl<F: Fs> FsStore<F> {
             fs,
             scratch_counter: AtomicU64::new(0),
             behind: false,
+            wal_checksum: false,
         }
     }
 
@@ -236,6 +279,17 @@ impl<F: Fs> FsStore<F> {
     #[must_use]
     pub const fn with_write_behind(mut self) -> Self {
         self.behind = true;
+        self
+    }
+
+    /// Has each level 0 upload, once published, replace Go's WAL continuity record
+    /// (`ltx/wal-checksum`) with the position its header names, so a Go that checks the record
+    /// at boot continues from this store's files rather than taking a snapshot. Off by default:
+    /// only staging, which Go reads as its meta directory, holds the record. See
+    /// `docs/decisions/D632.md`.
+    #[must_use]
+    pub const fn with_wal_checksum(mut self) -> Self {
+        self.wal_checksum = true;
         self
     }
 
@@ -388,6 +442,9 @@ impl<F: Fs> FsStore<F> {
             created_at,
             mode,
             written: 0,
+            record: (self.wal_checksum && key.level() == Level::ZERO)
+                .then(|| self.root.join(LTX_DIR).join(WAL_CHECKSUM)),
+            head: Vec::new(),
         })
     }
 
@@ -635,6 +692,10 @@ pub struct FsUpload<F: Fs = RealFs> {
     created_at: Timestamp,
     mode: WriteMode,
     written: u64,
+    /// Where Go's WAL continuity record goes after this upload, if it writes one.
+    record: Option<PathBuf>,
+    /// The first [`HEADER_LEN`] bytes written, gathered only when `record` is set.
+    head: Vec<u8>,
 }
 
 impl<F: Fs> FsUpload<F> {
@@ -704,6 +765,11 @@ impl<F: Fs> FsUpload<F> {
             }
             Ok(Ok(size)) => {
                 note(|| Step::Committed(self.target.clone()));
+                if let Some(path) = &self.record {
+                    // Advisory, as in Go: a missing or stale record only costs Go a snapshot.
+                    let _put = wal_checksum_record(&self.head)
+                        .map(|record| put_wal_checksum(&self.fs, path, &record));
+                }
                 Ok(FileInfo {
                     key: self.key,
                     size,
@@ -723,6 +789,10 @@ impl<F: Fs> Upload for FsUpload<F> {
         ready(match self.sink.write(chunk) {
             Ok(()) => {
                 note(|| Step::Write(self.scratch.clone()));
+                if self.record.is_some() {
+                    let wanted = HEADER_LEN.saturating_sub(self.head.len());
+                    self.head.extend(chunk.iter().take(wanted));
+                }
                 self.written = self
                     .written
                     .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));

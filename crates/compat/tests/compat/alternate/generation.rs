@@ -26,6 +26,11 @@
 //!   checkpoint, which no boot has, so after a restart or a truncation its first sync is
 //!   always a snapshot with one of those two reasons. With the salts unchanged it does what
 //!   the earlier builds do.
+//! - Go from upstream 8d4bccd on (after the pin) also checks its WAL continuity record,
+//!   `<meta>/ltx/wal-checksum`, which both engines rewrite after each staged level-0 file.
+//!   A process stopped between staging a file and rewriting the record leaves a record for an
+//!   older file, and Go snapshots with "wal continuity checksum mismatch or unavailable",
+//!   inside the WAL's generation too (`record_names_newest`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,6 +81,31 @@ pub fn newest_staged_origin(fixture: &AppFixture) -> Option<(Txid, Option<WalOri
         (a, b) => a.or(b),
     }?;
     Some((newest.0, newest.1.fields().wal))
+}
+
+/// The reason a Go that checks its WAL continuity record gives when the record is missing
+/// or names another position (`wal_continuity.go`, upstream 8d4bccd).
+pub const UNRECORDED: &str = "wal continuity checksum mismatch or unavailable";
+
+/// Whether Go's WAL continuity record names the newest staged file's position: its last
+/// txid, WAL end and salts. True when nothing staged names a WAL range. The checksum is not
+/// compared: Go checks it against the WAL itself, so a wrong one lsr wrote still fails the run.
+pub fn record_names_newest(fixture: &AppFixture) -> bool {
+    let Some((txid, Some(origin))) = newest_staged_origin(fixture) else {
+        return true;
+    };
+    let Ok(record) = fs::read(fixture.meta.join("ltx").join("wal-checksum")) else {
+        return false;
+    };
+    let (salt1, salt2) = origin.salts();
+    let position: Vec<u8> = [1]
+        .into_iter()
+        .chain(txid.get().to_be_bytes())
+        .chain((origin.offset() + origin.size()).to_be_bytes())
+        .chain(salt1.to_be_bytes())
+        .chain(salt2.to_be_bytes())
+        .collect();
+    record.get(..position.len()) == Some(position.as_slice())
 }
 
 /// What the next boot must do, read with no process running.

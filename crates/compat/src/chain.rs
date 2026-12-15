@@ -400,7 +400,7 @@ impl Chain {
         }
         let live = Sqlite::open(&fixture.db)?;
         Ok(Self {
-            staging: FsStore::new(&fixture.meta),
+            staging: FsStore::new(&fixture.meta).with_wal_checksum(),
             remote: FsStore::new(&fixture.replica),
             actor: Actor::new(config(maintenance)),
             fixture,

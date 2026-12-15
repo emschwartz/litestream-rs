@@ -574,9 +574,29 @@ mod live {
             chain.finish().expect("finish")
         }
 
+        /// Go's `<meta>/ltx/wal-checksum` record (upstream 8d4bccd, `wal_continuity.go`) for
+        /// the newest level-0 file `newest`: version 1, its last transaction id, its WAL end,
+        /// its salts and the WAL's chain checksum there, all big-endian. Go from that commit
+        /// snapshots at boot when the record is missing or differs; the checksum is the one lsr
+        /// records in the node id (docs/decisions/D449.md), the first accumulator in the high half.
+        fn wal_checksum_record(newest: &Header) -> Vec<u8> {
+            let fields = newest.fields();
+            let origin = fields.wal.expect("origin");
+            let (salt1, salt2) = origin.salts();
+            let mut record = vec![1];
+            record.extend(fields.txids.max().get().to_be_bytes());
+            record.extend((origin.offset() + origin.size()).to_be_bytes());
+            record.extend(salt1.to_be_bytes());
+            record.extend(salt2.to_be_bytes());
+            record.extend(fields.node_id.to_be_bytes());
+            assert_eq!(record.len(), 33, "Go's record is 33 bytes");
+            record
+        }
+
         /// Go replicates over the Rust run's meta and replica; the app commits three more
         /// transactions; Go's first new file is the next transaction, read from the same WAL
-        /// generation past its first frame, and no snapshot is taken.
+        /// generation past its first frame, and no snapshot is taken. lsr's staging left Go's
+        /// WAL continuity record for its newest file, byte for byte as Go would have.
         fn resumes(build: &GoBuild, truncate: bool) {
             let version = build.name();
             let bin = build.binary().expect("the build under test is present");
@@ -586,6 +606,12 @@ mod live {
                 .expect("l0")
                 .expect("a staged file");
             let position_salts = position_head.fields().wal.expect("origin").salts();
+            assert_eq!(
+                fs::read(written.fixture.meta.join("ltx").join("wal-checksum"))
+                    .expect("lsr wrote Go's record"),
+                wal_checksum_record(&position_head),
+                "{version}: lsr's record for its newest file"
+            );
             let snapshots = l9(&written.fixture.replica);
             let config = written.fixture.dir().join("go.yml");
             write_config_no_scheduled_snapshot(

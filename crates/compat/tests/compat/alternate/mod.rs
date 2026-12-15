@@ -22,7 +22,9 @@
 //! and died before it staged anything in the new generation: then both engines' rules take a
 //! snapshot, and the test asserts that this is the situation and that the cause the process
 //! logged is the one those rules give (`generation.rs`; Rust's is read from its boot line in
-//! `Run::boot_cause`). The turn then ends at its kill point:
+//! `Run::boot_cause`). A Go that checks its WAL continuity record may also snapshot when the
+//! previous process stopped after staging a file and before rewriting the record
+//! (`generation::record_names_newest`). The turn then ends at its kill point:
 //! - `AfterCommit`: at once after a commit, while the process may be reading the WAL;
 //! - `Staged`: once the meta directory holds a level-0 file the replica does not. The test
 //!   polls without sleeping and stops the process with SIGSTOP the moment it sees one, then
@@ -233,6 +235,9 @@ struct Run {
     /// kill (`generation::unpublished_across_restart`): the next Rust boot uploads it as
     /// staged, so its first file is no snapshot though the boot's snapshot follows.
     crossed: Option<Txid>,
+    /// Whether Go's WAL continuity record names the newest staged file, read after the last
+    /// kill (`generation::record_names_newest`).
+    recorded: bool,
     /// Application commits SQLite refused busy and the run tried again.
     busy: u32,
     /// The database file and wal-index, open for the whole run (`oracle.rs`).
@@ -307,6 +312,7 @@ impl Run {
             schedule,
             expect: Expect::First,
             crossed: None,
+            recorded: true,
             busy: 0,
             held,
             fixed: build.reads_wal_index_end(),
@@ -578,7 +584,7 @@ impl Run {
             return None;
         }
         assert!(
-            expect.may_snapshot(),
+            expect.may_snapshot() || (process.kind() == Kind::Go && !self.recorded),
             "{at}: the boot snapshotted after {prev} ({cause:?}): its first file {}-{} holds {} \
              of {} pages, and the position was in the WAL's generation",
             fields.txids.min(),
@@ -650,10 +656,14 @@ impl Run {
     /// Checks a boot snapshot's logged cause against the engines' rules for what the previous
     /// kill left (`generation.rs`); returns it for the report.
     fn expected_cause(&self, kind: Kind, cause: Option<String>, at: &str) -> String {
-        let allowed = match kind {
+        let mut allowed = match kind {
             Kind::Rust => self.expect.rust_causes(),
             Kind::Go => self.expect.go_reasons(self.reset_proof),
-        };
+        }
+        .to_vec();
+        if kind == Kind::Go && !self.recorded {
+            allowed.push(generation::UNRECORDED);
+        }
         match (kind, self.launch, cause) {
             (Kind::Rust, Launch::Arguments | Launch::ConfigFile, None) => {
                 format!("{:?} (rule 6 or 4; not logged)", self.expect)
@@ -986,6 +996,7 @@ impl Run {
         process.kill().unwrap_or_else(|e| panic!("{at}: {e}"));
         self.expect = generation::expect(&self.fixture);
         self.crossed = generation::unpublished_across_restart(&self.fixture);
+        self.recorded = generation::record_names_newest(&self.fixture);
         self.check_snapshots(&at);
         let checked = self.check_acknowledged(&at);
         let report = TurnReport {
