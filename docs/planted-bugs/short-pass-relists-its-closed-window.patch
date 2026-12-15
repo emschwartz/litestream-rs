@@ -1,12 +1,13 @@
-diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
---- a/crates/core/src/maintain.rs
-+++ b/crates/core/src/maintain.rs
-@@ -491,7 +491,7 @@ fn window_closed_by(
-     let created = output
-         .created_at()
-         .is_some_and(|created| created.at() > start);
--    (created || state.drained_since(output.key.level(), start)).then_some(next)
-+    (created || (false && state.drained_since(output.key.level(), start))).then_some(next)
- }
- 
- /// When maintenance next lists the replica after an upload at `now`: the
+diff --git a/crates/core/src/maintain/short.rs b/crates/core/src/maintain/short.rs
+index 4333ae39c..586c7c8ad 100644
+--- a/crates/core/src/maintain/short.rs
++++ b/crates/core/src/maintain/short.rs
+@@ -390,7 +390,7 @@ impl Remembered {
+         now: Timestamp,
+     ) -> Option<Timestamp> {
+         let (start, next) = next_window(now, config.interval(level)?);
+-        let closed = state.drained_since(level, start)
++        let closed = (false && state.drained_since(level, start))
+             || self
+                 .newest
+                 .get(&level)

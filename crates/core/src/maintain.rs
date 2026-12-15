@@ -449,25 +449,6 @@ fn next_window(now: Timestamp, interval: Interval) -> (Timestamp, Timestamp) {
     (start, next)
 }
 
-/// When the window of a level that compacts every `interval` next opens, if `output` (a file
-/// this engine just wrote there) closed the current one: it was created inside it
-/// ([`created_after`]), or the compaction that wrote it took every source file the level had
-/// (`state`, which records the job first). The planner then waits for the next window, so a
-/// short pass needs no listing to learn it. `None` when the window stays open, as after a job
-/// of [`MAX_INPUTS`] files that may have left a backlog.
-fn window_closed_by(
-    output: &FileInfo,
-    state: &MaintainState,
-    now: Timestamp,
-    interval: Interval,
-) -> Option<Timestamp> {
-    let (start, next) = next_window(now, interval);
-    let created = output
-        .created_at()
-        .is_some_and(|created| created.at() > start);
-    (created || state.drained_since(output.key.level(), start)).then_some(next)
-}
-
 /// When maintenance next lists the replica after an upload at `now`: the
 /// earliest of the next window of every compaction level and of the snapshot,
 /// and, while retention deletes level 0, `now` plus the level-0 retention

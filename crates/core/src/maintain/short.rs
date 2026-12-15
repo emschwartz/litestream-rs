@@ -7,14 +7,10 @@
 //! report of the same shape). The engine remembers, in memory only, the newest file it knows at each level 1 to 8 ([`Remembered`]), and between
 //! whole listings a pass asks the store only for what its decision reads ([`Plan`], [`Tail`]): level 0,
 //! the tail of a compaction level whose window is open and the level below it, level 1 after the
-//! cover cursor when level-0 retention is due, and level 9 when the snapshot window is open. A pass with nothing due lists nothing, and the
-//! passes after this engine's own jobs reuse a listing at most five seconds old ([`Carry`], which keeps the time it was really made, gains every output this engine confirms meanwhile, and is never used by a pass that may delete).
-//! A level whose window this engine's own compaction closed (its output was created inside it, or
-//! the job took every source file, `docs/decisions/D456.md`) is quiet until the next window, with
-//! no listing to learn it; level-0 retention is
-//! checked every [`Maintenance::retention_check_every`], until a check finds that only a write, this
-//! engine's own compaction or the next whole listing can change its answer
-//! ([`super::retain::ShortZero::settled`]): then no further check is booked. Nothing is written to disk and nothing survives a fault,
+//! cover cursor when level-0 retention is due, and level 9 when the snapshot window is open. A pass with nothing due lists nothing, and every pass that lists
+//! makes its own listing (`docs/decisions/D614.md`): it keeps no earlier one, and it does not
+//! remember which windows it has seen closed. Level-0 retention is
+//! checked every [`Maintenance::retention_check_every`]. Nothing is written to disk and nothing survives a fault,
 //! a stop or a restart: [`Remembered::forget`] drops it all and the next pass is whole.
 //!
 //! # When a pass is whole
@@ -81,7 +77,7 @@ use lsr_ltx::{Timestamp, Txid, TxidRange};
 use super::retain::short_level_zero;
 use super::{
     Decided, DeleteJob, Due, Job, MaintainState, Maintenance, RetentionMode, Step, View, absorb,
-    plan_level, snapshot_step, soonest, window_closed_by,
+    created_after, is_snapshot_start, next_window, plan_level, snapshot_step, soonest,
 };
 use crate::inventory::{Inventory, InventoryError};
 use crate::layout::{FileInfo, Level, cmp_range};
@@ -99,10 +95,6 @@ pub(crate) const FULL_LISTING_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// uploads can take; past it the pass lists.
 pub(crate) const FIRST_START_FILES: usize = 1024;
 
-/// How old a listing may be and still stand in for the one a pass directly after this engine's
-/// own job would make: the job changed nothing it listed but the output it noted.
-const CARRY_MAX_AGE_MILLIS: i64 = 5_000;
-
 /// What the last whole listing said about the retention gate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Gate {
@@ -118,6 +110,9 @@ pub(crate) enum Gate {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Remembered {
     newest: BTreeMap<Level, FileInfo>,
+    /// The newest snapshot that starts a history: whether its window is still open is read
+    /// from its time, as a level's is from its newest file's.
+    snapshot: Option<FileInfo>,
     cover: Option<TxidRange>,
     /// The first level-0 transaction the last listing showed: while it stays the same (a file the
     /// rules never delete), a whole listing keeps the cursor a short pass advanced past it.
@@ -126,24 +121,8 @@ pub(crate) struct Remembered {
     retention_wake: Option<Timestamp>,
     gate: Gate,
     full_owed: bool,
-    /// Levels whose compaction window this engine has seen closed (the destination's newest file
-    /// was created inside it, or this engine's own compaction took every source file), until the
-    /// next one opens: no listing is needed for them before.
-    quiet: BTreeMap<Level, Timestamp>,
-    /// The same for the snapshot window.
-    snapshot_quiet: Option<Timestamp>,
     /// When a pass last decided level-0 retention.
     checked_at: Option<Timestamp>,
-    /// The last short pass decided level-0 retention and found that time alone cannot change
-    /// its answer: no further check is booked until a write, this engine's own compaction or
-    /// the next whole listing. Without it an idle engine checked every interval until a whole
-    /// listing happened to end in a wait, which can take two of them (30 minutes).
-    settled: bool,
-    /// Levels whose newest file is an output this engine confirmed since the last pass: that
-    /// pass need not list them again to learn it.
-    fresh: BTreeSet<Level>,
-    /// The listing the last pass made, for the pass that directly follows this engine's own job.
-    carry: Option<Carry>,
     /// Levels whose newest file is one this engine's own job confirmed and no listing has
     /// replaced: the destination's last file is known without listing the level after it.
     own: BTreeSet<Level>,
@@ -156,31 +135,9 @@ pub(crate) struct Remembered {
     first_start: Option<Vec<FileInfo>>,
 }
 
-/// A listing kept for the pass right after this engine's own job (see
-/// [`Remembered::starts`]), and what it covers. It stands in for a listing made now, so every
-/// output confirmed after it was made is added to it ([`Self::with`]): a pass that knew only
-/// the newest output of a level would plan the level above from that file alone.
-#[derive(Clone, Debug)]
-struct Carry {
-    listed: Inventory,
-    covers: Vec<ListAt>,
-    confirmed: Option<Txid>,
-    at: Timestamp,
-}
-
-impl Carry {
-    /// The listing with a file this engine has confirmed since it was made. `None` when the
-    /// listing shows another object under that key (the output replaced it): it no longer
-    /// stands in for the store, and the next pass lists.
-    fn with(mut self, info: FileInfo) -> Option<Self> {
-        let output = Inventory::from_files([info]).ok()?;
-        self.listed = self.listed.replacing_levels(&[], &output).ok()?;
-        Some(self)
-    }
-}
-
-/// What a short pass needs to decide, given what is known: the compaction levels whose window is
-/// open, whether the snapshot's is, and whether level-0 retention is due.
+/// What a short pass needs to decide, given what is known: the compaction levels with sources
+/// above their newest file and a window that is open, whether the snapshot's window is open, and
+/// whether level-0 retention is due.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
     /// Compaction levels to plan.
@@ -299,6 +256,12 @@ impl Remembered {
                 self.newest.insert(level, *last);
             }
         }
+        self.snapshot = inventory
+            .level(Level::SNAPSHOT)
+            .iter()
+            .rev()
+            .find(|info| is_snapshot_start(info))
+            .copied();
         let first_zero = inventory
             .level(Level::ZERO)
             .first()
@@ -323,13 +286,8 @@ impl Remembered {
         self.zero_min = first_zero;
         self.first_snapshot_owed =
             super::snapshot_end(inventory).is_none() && inventory.level(Level::ONE).is_empty();
-        self.quiet.clear();
-        self.snapshot_quiet = None;
-        self.fresh.clear();
-        self.carry = None;
-        self.own.clear();
         self.checked_at = matches!(decided.due, Due::Wait { .. }).then_some(now);
-        self.settled = false;
+        self.own.clear();
         self.full_by = Some(now.saturating_add(FULL_LISTING_INTERVAL));
         // A compaction that comes first leaves retention unplanned on this listing, which says
         // nothing new about when it is next due: keep the wake an earlier whole listing found.
@@ -360,20 +318,28 @@ impl Remembered {
         };
     }
 
-    /// Learns from a short pass: what it listed, what it found quiet, and whether it decided
-    /// retention. `settled_min` is [`super::retain::ShortZero::settled_min`].
+    /// Learns from a short pass: what it listed, and whether it decided retention.
+    /// `settled_min` is [`super::retain::ShortZero::settled_min`].
     pub(crate) fn learn_short(
         &mut self,
         tail: &Tail,
         config: &Maintenance,
         decided: &ShortDecided,
         now: Timestamp,
-        confirmed: Option<Txid>,
     ) {
         for level in compaction_levels(config) {
             if let Some(last) = tail.listed.level(level).last() {
                 self.note(*last);
             }
+        }
+        if let Some(snap) = tail
+            .listed
+            .level(Level::SNAPSHOT)
+            .iter()
+            .rev()
+            .find(|info| is_snapshot_start(info))
+        {
+            self.snapshot = Some(*snap);
         }
         let first_zero = tail
             .listed
@@ -387,58 +353,19 @@ impl Remembered {
             self.newest.get(&Level::ONE),
         );
         self.zero_min = first_zero;
-        for (level, until) in &decided.quiet {
-            self.quiet.insert(*level, *until);
-        }
-        if let Some(until) = decided.snapshot_quiet {
-            self.snapshot_quiet = Some(until);
-        }
         if decided.retention_decided {
             self.checked_at = Some(now);
         }
-        self.settled = decided.retention_settled;
-        self.fresh.clear();
-        self.carry = Some(Carry {
-            listed: tail.listed.clone(),
-            covers: tail.covers.clone(),
-            confirmed,
-            at: tail.made_at,
-        });
     }
 
-    /// A pass that asked for nothing consumed what the last job taught it.
-    pub(crate) fn settle(&mut self) {
-        self.fresh.clear();
-    }
-
-    /// A compaction output this engine confirmed: the newest file of its level, and when it
-    /// closes the level's window (its time, that of its last input, is inside it, or its job
-    /// took every source file, as `state` records), the level is quiet until the next one.
-    pub(crate) fn note_output(
-        &mut self,
-        info: FileInfo,
-        config: &Maintenance,
-        state: &MaintainState,
-        now: Timestamp,
-    ) {
-        // A new cover may make a level-0 file deletable.
-        self.settled = false;
-        let level = info.key.level();
+    /// A compaction output this engine confirmed: the newest file of its level, known without
+    /// listing the level after it.
+    pub(crate) fn note_output(&mut self, info: FileInfo) {
         self.note(info);
-        // The carried listing stands in for one made now, which would show this file: a pass
-        // that plans from it must see every output since, not only the newest of each level.
-        self.carry = self.carry.take().and_then(|carry| carry.with(info));
-        self.own.insert(level);
-        self.fresh.insert(level);
-        if let Some(next) = config
-            .interval(level)
-            .and_then(|interval| window_closed_by(&info, state, now, interval))
-        {
-            self.quiet.insert(level, next);
-        }
+        self.own.insert(info.key.level());
     }
 
-    /// A compaction output this engine confirmed.
+    /// A file a listing showed or this engine confirmed.
     pub(crate) fn note(&mut self, info: FileInfo) {
         let level = info.key.level();
         if self
@@ -451,14 +378,30 @@ impl Remembered {
         }
     }
 
-    /// Whether level `level`'s compaction needs a look at `now`: its window is not known closed
-    /// and it has sources above its newest file as far as is known.
-    fn active(&self, level: Level, now: Timestamp, confirmed: Option<Txid>) -> bool {
-        if self.quiet.get(&level).is_some_and(|until| now < *until) {
-            return false;
-        }
-        // Sources above the destination's last file: what this engine uploaded (level 0) or
-        // compacted (the levels above) past it. Another writer's files wait for a listing.
+    /// When level `level`'s next window opens, if the current one is closed: this engine's
+    /// compaction took every source file, or the level's newest file is dated inside the
+    /// window. The planner would only wait for the next window, so no listing is needed to
+    /// learn that.
+    fn closed_until(
+        &self,
+        config: &Maintenance,
+        state: &MaintainState,
+        level: Level,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let (start, next) = next_window(now, config.interval(level)?);
+        let closed = state.drained_since(level, start)
+            || self
+                .newest
+                .get(&level)
+                .is_some_and(|info| created_after(info, start));
+        closed.then_some(next)
+    }
+
+    /// Whether level `level` has sources above its newest file as far as is known: what this
+    /// engine uploaded (level 0) or compacted (the levels above) past it. Another writer's
+    /// files wait for a listing.
+    fn has_sources(&self, level: Level, confirmed: Option<Txid>) -> bool {
         let frontier = match Level::new(level.get().saturating_sub(1)) {
             Some(below) if below == Level::ZERO => confirmed,
             Some(below) => self.newest.get(&below).map(|info| info.key.range().max()),
@@ -466,6 +409,14 @@ impl Remembered {
         };
         let dest = self.newest.get(&level).map(|info| info.key.range().max());
         !matches!((frontier, dest), (Some(source), Some(dest)) if source <= dest)
+    }
+
+    /// When the snapshot's window opens, if the current one is closed.
+    fn snapshot_closed_until(&self, config: &Maintenance, now: Timestamp) -> Option<Timestamp> {
+        let (start, next) = next_window(now, config.snapshot_interval());
+        self.snapshot
+            .is_some_and(|info| created_after(&info, start))
+            .then_some(next)
     }
 
     /// Whether the last whole listing found a file at a level above the configured top. A short
@@ -480,11 +431,15 @@ impl Remembered {
     pub(crate) fn plan(
         &self,
         config: &Maintenance,
+        state: &MaintainState,
         now: Timestamp,
         confirmed: Option<Txid>,
     ) -> Plan {
         let active: Vec<Level> = compaction_levels(config)
-            .filter(|level| self.active(*level, now, confirmed))
+            .filter(|level| {
+                self.has_sources(*level, confirmed)
+                    && self.closed_until(config, state, *level, now).is_none()
+            })
             .collect();
         // A compaction that comes first leaves retention undecided and the next pass lists it
         // all again: at the default interval retention waits for a pass with no compaction to
@@ -498,7 +453,7 @@ impl Remembered {
             })
         };
         Plan {
-            snapshot: self.snapshot_quiet.is_none_or(|until| now >= until),
+            snapshot: self.snapshot_closed_until(config, now).is_none(),
             retention: matches!(
                 (config.retention(), config.l0_retention()),
                 (RetentionMode::Enforce, super::L0Retention::After(_))
@@ -520,43 +475,51 @@ impl Remembered {
     }
 
     /// The earliest time a quiet pass has something to look at: a window opening, the next
-    /// retention check (none while the last one settled), a retention wake or the whole
-    /// listing's backstop.
-    pub(crate) fn next_wake(&self, config: &Maintenance, now: Timestamp) -> Option<Timestamp> {
+    /// retention check, a retention wake or the whole listing's backstop.
+    pub(crate) fn next_wake(
+        &self,
+        config: &Maintenance,
+        state: &MaintainState,
+        now: Timestamp,
+        confirmed: Option<Txid>,
+    ) -> Option<Timestamp> {
         let check = |times: i64| {
-            self.checked_at.filter(|_| !self.settled).map(|at| {
+            self.checked_at.map(|at| {
                 Timestamp::from_unix_millis(
                     at.unix_millis()
                         .saturating_add(self.check_millis(config, times)),
                 )
             })
         };
-        self.quiet
-            .values()
-            .copied()
-            .chain(self.snapshot_quiet)
-            .chain(check(1))
-            .chain(check(2))
-            .chain(self.retention_wake)
-            .chain(self.full_by)
-            .filter(|at| *at > now)
-            .min()
+        let windows = compaction_levels(config)
+            .filter(|level| self.has_sources(*level, confirmed))
+            .filter_map(|level| self.closed_until(config, state, level, now));
+        [
+            check(1),
+            check(2),
+            self.retention_wake,
+            self.full_by,
+            self.snapshot_closed_until(config, now),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(windows)
+        .filter(|at| *at > now)
+        .min()
     }
 
-    /// The first pages a short pass asks for. Level 0 always, whole. A compaction level is listed
-    /// after its newest file when its window is open (to see what follows the destination's last
-    /// file) unless this engine confirmed that file a moment ago, after the level above's last
-    /// transaction when that level's window is open (its sources), and, for level 1 when
-    /// retention is due, after the cover cursor. Level 9 when the snapshot's window is open.
+    /// The first pages a short pass asks for. Level 0 always, whole. A compaction level with
+    /// sources above its newest file is listed after that file (to see what follows the
+    /// destination's last file), after the level above's last transaction when that level has
+    /// sources too (its sources), and, for level 1 when retention is due, after the cover
+    /// cursor. Level 9 when the snapshot's window is open.
     pub(crate) fn starts(&self, config: &Maintenance, plan: &Plan) -> Vec<ListAt> {
         let top = config.top().get();
         let mut starts = vec![ListAt::first(Level::ZERO)];
         for n in 1..=top {
             let Some(level) = Level::new(n) else { continue };
             let above = Level::new(n.saturating_add(1)).filter(|_| n < top);
-            let own = plan.active.contains(&level)
-                && !self.fresh.contains(&level)
-                && !self.own.contains(&level);
+            let own = plan.active.contains(&level) && !self.own.contains(&level);
             let source = above.is_some_and(|above| plan.active.contains(&above));
             let cover = n == 1 && plan.retention;
             if !(own || source || cover) {
@@ -642,33 +605,13 @@ mod tests;
 /// levels its plan reads.
 #[derive(Debug)]
 pub(crate) struct Tail {
-    /// Only what the store returned, or the pass right before returned and this engine has
-    /// confirmed since (see [`Carry`]).
+    /// Only what the store returned.
     listed: Inventory,
     /// The listed files and the remembered newest file of each level when the listing did not
     /// return it again: what compaction and snapshot planning read. Never used as a cover.
     planning: Inventory,
     /// What the pass decides.
     pub(crate) plan: Plan,
-    /// The pages `listed` covers.
-    covers: Vec<ListAt>,
-    /// What this engine had confirmed when level 0 in `listed` was listed: the replica may not
-    /// be judged to have lost files below what was confirmed since.
-    baseline: Option<Txid>,
-    /// When the oldest part of `listed` was really listed.
-    made_at: Timestamp,
-}
-
-/// Whether the pages listed from `have` include everything a listing from `want` returns.
-fn covered(have: &[ListAt], want: &ListAt) -> bool {
-    have.iter().any(|at| {
-        at.level == want.level
-            && match (at.after, want.after) {
-                (None, _) => true,
-                (Some(_), None) => false,
-                (Some(has), Some(wants)) => cmp_range(has, wants).is_le(),
-            }
-    })
 }
 
 impl Tail {
@@ -677,10 +620,7 @@ impl Tail {
         &self.planning
     }
 
-    /// Lists what `remembered` says the plan needs. Right after this engine's own job the
-    /// listing the last pass made stands in for the levels it covered (the job changed nothing
-    /// it listed but the output the engine noted); level 0 is listed again when an upload was
-    /// confirmed since.
+    /// Lists what `remembered` says the plan needs.
     ///
     /// # Errors
     /// As [`Inventory::load`].
@@ -689,63 +629,24 @@ impl Tail {
         remembered: &Remembered,
         config: &Maintenance,
         plan: Plan,
-        now: Timestamp,
-        confirmed: Option<Txid>,
     ) -> Result<Self, InventoryError> {
-        let wanted = remembered.starts(config, &plan);
-        // Never for a pass that may delete: a delete is decided from a listing made in the same
-        // pass. A carried listing keeps the time it was really made (a pass that stands on it
-        // saves it again with that time), so a run of this engine's own jobs cannot stretch
-        // its age past [`CARRY_MAX_AGE_MILLIS`].
-        let carried = remembered.carry.as_ref().filter(|carry| {
-            !remembered.fresh.is_empty()
-                && !plan.retention
-                && now >= carry.at
-                && now.unix_millis().saturating_sub(carry.at.unix_millis()) <= CARRY_MAX_AGE_MILLIS
-        });
-        let mut baseline = confirmed;
-        let carried_at = carried.map(|carry| carry.at);
-        let (listed, covers) = match carried {
-            Some(carry) => {
-                let missing: Vec<ListAt> = wanted
+        let starts = remembered.starts(config, &plan);
+        let listed = Inventory::load_from(store, &starts).await?;
+        let known = remembered
+            .newest
+            .values()
+            .chain(&remembered.snapshot)
+            .filter(|info| {
+                !listed
+                    .level(info.key.level())
                     .iter()
-                    .filter(|want| {
-                        !covered(&carry.covers, want)
-                            || (want.level == Level::ZERO && carry.confirmed != confirmed)
-                    })
-                    .copied()
-                    .collect();
-                let fetched = Inventory::load_from(store, &missing).await?;
-                let replaced: Vec<Level> = missing.iter().map(|at| at.level).collect();
-                if !replaced.contains(&Level::ZERO) {
-                    baseline = carry.confirmed;
-                }
-                let listed = carry.listed.replacing_levels(&replaced, &fetched)?;
-                let mut covers: Vec<ListAt> = carry
-                    .covers
-                    .iter()
-                    .filter(|at| !replaced.contains(&at.level))
-                    .copied()
-                    .collect();
-                covers.extend(missing);
-                (listed, covers)
-            }
-            None => (Inventory::load_from(store, &wanted).await?, wanted),
-        };
-        let known = remembered.newest.values().filter(|info| {
-            !listed
-                .level(info.key.level())
-                .iter()
-                .any(|seen| seen.key == info.key)
-        });
+                    .any(|seen| seen.key == info.key)
+            });
         let planning = Inventory::from_files(listed.files().iter().copied().chain(known.copied()))?;
         Ok(Self {
             listed,
             planning,
             plan,
-            covers,
-            baseline,
-            made_at: carried_at.unwrap_or(now),
         })
     }
 
@@ -756,11 +657,6 @@ impl Tail {
             .into_iter()
             .filter_map(|level| self.planning.level(level).last().copied())
             .collect()
-    }
-
-    /// What the engine had confirmed when level 0 was listed.
-    pub(crate) const fn baseline(&self) -> Option<Txid> {
-        self.baseline
     }
 
     /// The listed files only: what the replaced-file check judges, never a remembered record.
@@ -784,54 +680,29 @@ pub(crate) struct ShortDecided {
     pub(crate) settled_min: Option<Txid>,
     /// When to ask again if the pass runs nothing, or after a level-0 delete.
     pub(crate) until: Option<Timestamp>,
-    /// Levels whose destination was created inside the current window: nothing to plan before
-    /// the instant.
-    pub(crate) quiet: Vec<(Level, Timestamp)>,
-    /// The same for the snapshot.
-    pub(crate) snapshot_quiet: Option<Timestamp>,
     /// Level-0 retention was decided on this listing (no compaction or snapshot came first).
     pub(crate) retention_decided: bool,
-    /// It was decided, and time alone cannot change the answer
-    /// (see [`super::retain::ShortZero::settled`]).
-    pub(crate) retention_settled: bool,
     /// Nothing was decided: a level's sources do not follow its newest file as far as this
     /// listing shows, and the pass is made again on a whole one.
     pub(crate) whole: bool,
 }
 
 impl ShortDecided {
-    /// A decision of `due` that asks again at `until`, with the windows it found closed, and
-    /// that neither decided retention nor asks for a whole listing.
-    fn new(
-        due: Due,
-        until: Option<Timestamp>,
-        quiet: Vec<(Level, Timestamp)>,
-        snapshot_quiet: Option<Timestamp>,
-    ) -> Self {
+    /// A decision of `due` that asks again at `until`, and that neither decided retention nor
+    /// asks for a whole listing.
+    const fn new(due: Due, until: Option<Timestamp>) -> Self {
         Self {
             due,
             settled_min: None,
             until,
-            quiet,
-            snapshot_quiet,
             retention_decided: false,
-            retention_settled: false,
             whole: false,
         }
     }
 
     /// Nothing to run: wait until `until`.
-    fn wait(
-        until: Option<Timestamp>,
-        quiet: Vec<(Level, Timestamp)>,
-        snapshot_quiet: Option<Timestamp>,
-    ) -> Self {
-        Self::new(
-            Due::Wait { until, held: None },
-            until,
-            quiet,
-            snapshot_quiet,
-        )
+    const fn wait(until: Option<Timestamp>) -> Self {
+        Self::new(Due::Wait { until, held: None }, until)
     }
 }
 
@@ -855,36 +726,27 @@ fn decide(
     published: Option<Txid>,
     state: &MaintainState,
 ) -> ShortDecided {
-    let mut quiet = Vec::new();
-    let mut snapshot_quiet = None;
-    let run = |job, quiet| ShortDecided::new(Due::Run(job), None, quiet, None);
+    let run = |job| ShortDecided::new(Due::Run(job), None);
     let mut until: Option<Timestamp> = None;
     for level in compaction_levels(config).filter(|level| tail.plan.active.contains(level)) {
         let step = plan_level(&tail.planning, now, config, level, state, View::Tail);
-        match step {
-            Step::Wait(at) => quiet.push((level, at)),
-            Step::Whole => {
-                let mut decided = ShortDecided::wait(Some(now), quiet, None);
-                decided.whole = true;
-                return decided;
-            }
-            Step::Run(_) | Step::Idle => {}
+        if matches!(step, Step::Whole) {
+            let mut decided = ShortDecided::wait(Some(now));
+            decided.whole = true;
+            return decided;
         }
         if let Some(job) = absorb(step, &mut until) {
-            return run(job, quiet);
+            return run(job);
         }
     }
     if tail.plan.snapshot {
         let step = snapshot_step(&tail.planning, now, config, published, state);
-        if let Step::Wait(at) = step {
-            snapshot_quiet = Some(at);
-        }
         if let Some(job) = absorb(step, &mut until) {
-            return run(job, quiet);
+            return run(job);
         }
     }
     if config.retention() == RetentionMode::Off || !tail.plan.retention {
-        return ShortDecided::wait(until, quiet, snapshot_quiet);
+        return ShortDecided::wait(until);
     }
     let zero = short_level_zero(
         &tail.listed,
@@ -897,11 +759,10 @@ fn decide(
     let settled_min = zero.settled_min;
     let until = soonest(until, zero.wake);
     let mut decided = match DeleteJob::new(zero.keys) {
-        Ok(job) => ShortDecided::new(Due::Run(Job::Delete(job)), until, quiet, snapshot_quiet),
-        Err(_) => ShortDecided::wait(until, quiet, snapshot_quiet),
+        Ok(job) => ShortDecided::new(Due::Run(Job::Delete(job)), until),
+        Err(_) => ShortDecided::wait(until),
     };
     decided.settled_min = settled_min;
     decided.retention_decided = true;
-    decided.retention_settled = zero.settled;
     decided
 }

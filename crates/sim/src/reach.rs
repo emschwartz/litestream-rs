@@ -91,7 +91,7 @@ pub const REQUIRED: &[&str] = &[
     "put.level.9",
     "delete.calls",
     // A compaction with more than one file to take, where one that takes only the newest
-    // leaves a hole (LevelHole; ledger: level-jumps-to-the-newest-input).
+    // leaves a hole (LevelHole; ledger: short-pass-plans-past-a-hole).
     "levels.Joins",
     // Retried faults the ledger's fixes handle: a staged file read again before it is
     // deleted (delete-on-one-failed-read-boot), an upload whose outcome is unknown

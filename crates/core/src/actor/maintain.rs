@@ -523,7 +523,7 @@ impl Actor {
                     Err(outcome) => {
                         notice_refused_input(&mut *env.notice, &outcome);
                         let tick = self.job_ended(&job, outcome, now);
-                        self.after_job(&job, &tick, None, now);
+                        self.after_job(&job, &tick, None);
                         return Some(tick);
                     }
                 }

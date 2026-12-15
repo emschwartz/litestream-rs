@@ -2729,29 +2729,6 @@ fn a_whole_decision_reports_whether_its_listing_passed_the_retention_gate() {
     assert_eq!(gate_of(&off, Some(txid(2))), Gate::Clear);
 }
 
-/// The next window opens after an output created inside the current one, and not after one
-/// created before the window began (nor at the very instant it began).
-#[test]
-fn an_output_closes_the_window_only_when_created_after_its_start() {
-    let interval = iv(30);
-    let now = at(T0 + 10_000);
-    let before = file(1, 1, 1, T0 - 1);
-    let on_the_start = file(1, 1, 1, T0);
-    let inside = file(1, 1, 1, T0 + 1);
-    assert_eq!(
-        window_closed_by(&before, &MaintainState::default(), now, interval),
-        None
-    );
-    assert_eq!(
-        window_closed_by(&on_the_start, &MaintainState::default(), now, interval),
-        None
-    );
-    assert_eq!(
-        window_closed_by(&inside, &MaintainState::default(), now, interval),
-        Some(at(T0 + 30_000))
-    );
-}
-
 /// A one-off schedule is the same settings with the run switched off; nothing else changes,
 /// since the retention pass a `-once` drain ends with reads them.
 #[test]
