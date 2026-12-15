@@ -662,12 +662,11 @@ fn roll_back_to_before(rig: &Rig, newest: Txid) {
 }
 
 /// The bucket rolls back past two confirmed transactions while the put of the newer one had
-/// its answer lost. The engine reports `RemoteRegressed` and goes on: the staged copy of the lost
-/// id is dropped once, a snapshot is staged, and the uploads resume with it, with no spin on
-/// `StagedLost`. The snapshot takes the id the rollback freed, as the next snapshot makes the
-/// replica whole (`docs/decisions/D173.md`), so a restore of the latest state is whole.
+/// its answer lost. The engine reports `RemoteRegressed` and goes on: the staged copies of the
+/// lost ids are sent again as they are (nothing remembers what was sent, `docs/decisions/D602.md`),
+/// with no snapshot and no spin on `StagedLost`, and a restore of the latest state is whole.
 #[test]
-fn uploads_resume_with_a_snapshot_after_a_rollback_took_confirmed_ids() {
+fn uploads_resume_from_staging_after_a_rollback_took_confirmed_ids() {
     let mut rig = Rig::new();
     let mut actor = go_like_actor();
     rig.settle(&mut actor, T0);
@@ -697,9 +696,8 @@ fn uploads_resume_with_a_snapshot_after_a_rollback_took_confirmed_ids() {
     });
     let resnapshot = seen
         .iter()
-        .position(|tick| matches!(event(tick), Some(Event::Resnapshot(_))));
-    let after = &seen[resnapshot.unwrap_or(seen.len())..];
-    let lost = after.iter().any(|tick| {
+        .any(|tick| matches!(event(tick), Some(Event::Resnapshot(_))));
+    let lost = seen.iter().any(|tick| {
         matches!(
             event(tick),
             Some(Event::Retrying {
@@ -709,7 +707,7 @@ fn uploads_resume_with_a_snapshot_after_a_rollback_took_confirmed_ids() {
         )
     });
     assert!(regressed, "{seen:?}");
-    assert!(resnapshot.is_some() && !lost, "{seen:?}");
+    assert!(!resnapshot && !lost, "{seen:?}");
     assert!(
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
         "{seen:?}"

@@ -1,16 +1,17 @@
 diff --git a/crates/store-s3/src/multipart.rs b/crates/store-s3/src/multipart.rs
-index d1c1584fc..790948d08 100644
 --- a/crates/store-s3/src/multipart.rs
 +++ b/crates/store-s3/src/multipart.rs
-@@ -104,7 +104,10 @@ pub(crate) fn judge_part(
+@@ -105,7 +105,12 @@
      number: PartNumber,
-     response: &HttpResponse,
+     sent: Result<Option<String>, Failure>,
  ) -> Result<String, StoreError> {
--    classify(StoreOp::Upload, Some(key), Some(number), response)?;
-+    classify(StoreOp::Upload, Some(key), Some(number), response).map_err(|err| match err {
-+        StoreError::Denied { op, .. } => StoreError::Refused { op, status: 403 },
-+        other => other,
-+    })?;
-     response
-         .header("etag")
-         .map(str::to_owned)
+-    sent.map_err(|failed| judge(StoreOp::Upload, Some(key), Some(number), failed))?
++    sent.map_err(|failed| {
++        match judge(StoreOp::Upload, Some(key), Some(number), failed) {
++            StoreError::Denied { op, .. } => StoreError::Refused { op, status: 403 },
++            other => other,
++        }
++    })?
+         .ok_or(StoreError::Corrupt {
+             key: Some(*key),
+             cause: CorruptCause::ChecksumMismatch { part: Some(number) },

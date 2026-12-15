@@ -1894,6 +1894,21 @@ impl World {
         crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.resent_keys())
     }
 
+    /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`] that the replica was
+    /// sent with two contents, each with the contents: after the outside deletion nothing says
+    /// which one the key holds. A subset of [`Self::sent_twice`], without the keys a later
+    /// process sent again (docs/decisions/D600.md).
+    #[must_use]
+    pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
+        let keys: Vec<FileKey> = self
+            .staged_deleted
+            .iter()
+            .chain(&self.torn_replaced)
+            .copied()
+            .collect();
+        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &keys)
+    }
+
     /// The level-0 keys that may hold either of two contents, as an accepted limit: the keys of
     /// [`World::staged_deleted`] and [`World::torn_replaced`] (docs/decisions/D604.md), and those a later process sent again with other pages while
     /// an earlier process's put of them may still land. A process that lost what staging held

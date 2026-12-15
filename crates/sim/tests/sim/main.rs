@@ -104,6 +104,8 @@ mod stall_liveness;
 #[cfg(test)]
 mod stops;
 #[cfg(test)]
+mod stripped_origin_torn;
+#[cfg(test)]
 mod survival;
 #[cfg(test)]
 mod tally;

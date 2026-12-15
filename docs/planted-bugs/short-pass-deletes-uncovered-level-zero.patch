@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/maintain/retain.rs b/crates/core/src/maintain/retain.rs
-index 301ac71dd..c6acde2c4 100644
+index 9925d6efa..f692a2152 100644
 --- a/crates/core/src/maintain/retain.rs
 +++ b/crates/core/src/maintain/retain.rs
-@@ -700,7 +700,7 @@ pub(super) fn short_level_zero(
+@@ -684,7 +684,7 @@ pub(super) fn short_level_zero(
          let Some(created) = created_at_of(info) else {
              return nothing;
          };
@@ -10,4 +10,4 @@ index 301ac71dd..c6acde2c4 100644
 +        let by_keys = by_keys(&scan, &cover, info) || true;
          if after(created, anchor, age) {
              let aged = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
-             ages = aged.is_some();
+             if by_keys {

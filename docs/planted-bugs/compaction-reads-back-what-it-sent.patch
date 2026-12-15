@@ -1,12 +1,15 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1311,7 +1311,7 @@
-         if ours.len() != TRAILER_LEN {
-             return Ok(false);
-         }
--        if let Some(token) = sent.get(&info.key) {
-+        if let Some(token) = sent.get(&info.key).filter(|_| false) {
-             // A staged copy that changed is read from the replica.
-             if token.ends_as(info.size, &ours) {
-                 continue;
+@@ -1086,6 +1086,11 @@ impl Merging {
+             .all(|info| info.key.level() == Level::ZERO);
+         let files = u64::try_from(inputs.files().len()).unwrap_or(u64::MAX);
+         let checked = files.saturating_mul(TAIL.get());
++        if zero {
++            for info in inputs.files() {
++                drop(replica.read(&info.key, 0, TAIL).await);
++            }
++        }
+         let staged = zero
+             && match local_is_replica(local, inputs).await {
+                 Ok(staged) => staged,

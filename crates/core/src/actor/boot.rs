@@ -232,8 +232,6 @@ pub(super) struct BootStaged {
     /// The first pending file deleted, with those after it, for not following the file
     /// before it.
     pub(super) refused: Option<Txid>,
-    /// The tokens of the pending files left.
-    pub(super) tokens: Vec<Witnessed>,
     /// The files the pass read, for recovery.
     pub(super) scanned: Scanned,
 }
@@ -287,7 +285,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         drop_staged_from(staging, from, unsent, Remember::Record).await?;
     }
     let Scan {
-        tokens,
+        through: _,
         bad,
         scanned,
     } = scan(
@@ -335,7 +333,6 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         upload,
         dropped,
         refused,
-        tokens,
         scanned,
     })
 }
@@ -621,22 +618,9 @@ pub(super) const fn step_of(recovered: Recovered) -> Result<Step, Stepped> {
     }
 }
 
-/// Names, through `notice`, the input a failed merge could not take: another writer's file put
-/// over one of this process's ([`Event::Replaced`]) or one that could not be merged
+/// Names, through `notice`, the input a failed merge could not take
 /// ([`Event::CorruptInput`]), so the log says which before the tick reports the fault.
 pub(super) fn notice_refused_input(notice: &mut dyn FnMut(&Event), outcome: &Outcome) {
-    if let Outcome::Failed(MaintainError::Compact(CompactError::InputReplaced {
-        key,
-        put,
-        listed,
-    })) = outcome
-    {
-        notice(&Event::Replaced {
-            key: *key,
-            put: *put,
-            listed: *listed,
-        });
-    }
     if let Outcome::Failed(MaintainError::Compact(CompactError::Input { key, .. })) = outcome {
         notice(&Event::CorruptInput { key: *key });
     }
@@ -752,7 +736,6 @@ impl Actor {
                     upload,
                     dropped,
                     refused,
-                    tokens,
                     scanned: _,
                 },
             booted:
@@ -794,7 +777,6 @@ impl Actor {
             course,
             page_size,
             checkpoint: CheckpointState::boot(now),
-            witnesses: tokens.into_iter().collect(),
             maintain: state::Maintain {
                 empty,
                 ..state::Maintain::default()

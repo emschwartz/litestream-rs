@@ -415,6 +415,11 @@ fn store_down_and_the_course_truncates() {
 }
 
 #[test]
+fn store_returns_after_a_course_began_behind_the_replica() {
+    run(scenario::store_returns_after_a_course_began_behind_the_replica);
+}
+
+#[test]
 fn store_returns_with_another_writers_file() {
     run(scenario::store_returns_with_another_writers_file);
 }

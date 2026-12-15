@@ -106,7 +106,6 @@ use crate::layout::{FileInfo, FileKey, Level};
 use crate::plan::PlanOutcome;
 use crate::publish::{Handoff, Parts};
 use crate::store::{CorruptCause, ObjectStore, ReadLen, StoreError, WriteMode};
-use crate::witness::Sent;
 use retain::{Retention, retention};
 
 pub use config::{
@@ -447,25 +446,6 @@ fn next_window(now: Timestamp, interval: Interval) -> (Timestamp, Timestamp) {
     let step = i64::try_from(interval.millis()).unwrap_or(i64::MAX);
     let next = Timestamp::from_unix_millis(start.unix_millis().saturating_add(step));
     (start, next)
-}
-
-/// When the window of a level that compacts every `interval` next opens, if `output` (a file
-/// this engine just wrote there) closed the current one: it was created inside it
-/// ([`created_after`]), or the compaction that wrote it took every source file the level had
-/// (`state`, which records the job first). The planner then waits for the next window, so a
-/// short pass needs no listing to learn it. `None` when the window stays open, as after a job
-/// of [`MAX_INPUTS`] files that may have left a backlog.
-fn window_closed_by(
-    output: &FileInfo,
-    state: &MaintainState,
-    now: Timestamp,
-    interval: Interval,
-) -> Option<Timestamp> {
-    let (start, next) = next_window(now, interval);
-    let created = output
-        .created_at()
-        .is_some_and(|created| created.at() > start);
-    (created || state.drained_since(output.key.level(), start)).then_some(next)
 }
 
 /// When maintenance next lists the replica after an upload at `now`: the
@@ -970,10 +950,9 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
     level: Level,
     local: &L,
     replica: &R,
-    sent: &Sent,
     mode: WriteMode,
 ) -> Outcome {
-    let mut merging = match Merging::begin(inputs, level, (local, replica), sent).await {
+    let mut merging = match Merging::begin(inputs, level, (local, replica)).await {
         Ok(merging) => merging,
         Err(outcome) => return outcome,
     };
@@ -995,9 +974,8 @@ pub(crate) async fn run_compaction<L: Role, R: Role>(
 /// what its end is judged by. The engine runs it a slice a tick, syncing and uploading between
 /// (`docs/decisions/D259.md`).
 ///
-/// A merge of level-0 files reads `local` when every input's local copy is the replica's object
-/// ([`local_is_replica`], which asks the replica nothing about a file `sent` holds a token
-/// for), and the replica otherwise or once when an input is missing or does not
+/// A merge of level-0 files reads `local` when every input's local copy is the listed length
+/// ([`local_is_replica`], which reads the last 17 bytes of each from staging), and the replica otherwise or once when an input is missing or does not
 /// decode locally (the local copy may be gone after a restart, or rotten); every other level
 /// reads the replica. The output always goes to the replica. Inputs are never
 /// deleted.
@@ -1039,7 +1017,6 @@ impl Merging {
         inputs: &CompactionInputs,
         level: Level,
         (local, replica): (&L, &R),
-        sent: &Sent,
     ) -> Result<Self, Outcome> {
         let output = FileKey::new(level, inputs.range());
         let zero = inputs
@@ -1049,7 +1026,7 @@ impl Merging {
         let files = u64::try_from(inputs.files().len()).unwrap_or(u64::MAX);
         let checked = files.saturating_mul(TAIL.get());
         let staged = zero
-            && match local_is_replica(local, replica, inputs, sent).await {
+            && match local_is_replica(local, inputs).await {
                 Ok(staged) => staged,
                 Err(err) => return Err(judge(Err(err), output, replica).await),
             };
@@ -1216,7 +1193,6 @@ async fn judge<R: Role>(
             err @ (CompactError::Source(_)
             | CompactError::Local(_)
             | CompactError::Dest(_)
-            | CompactError::InputReplaced { .. }
             | CompactError::Input { .. }
             | CompactError::Encode(_)
             | CompactError::SnapshotLevel { .. }
@@ -1231,74 +1207,28 @@ async fn judge<R: Role>(
 const TAIL: ReadLen = ReadLen::or_chunk(17);
 const _: () = assert!(matches!(TRAILER_LEN.checked_add(1), Some(17)));
 
-/// Whether every input's local copy is the replica's object under the same
-/// key: the same trailer (which holds the checksum of the whole file) at the
-/// listed size, and nothing after it. A staged file can verify and still
-/// differ (a staging backup put back, a file staged again after the replica
-/// took the first): building level 1 from it would leave the replica with two
-/// contents for one transaction, since restores read level 0 from the
-/// replica. One read of 17 bytes per input from staging; a local copy that
-/// is gone or differs answers false.
+/// Whether every input's local copy ends where the replica's object does, at the size the
+/// listing shows: one read of 17 bytes per input from staging, answered by a trailer only when
+/// the local file is that long. A local copy that is gone or of another length answers false and
+/// the merge reads the replica's files instead, as one that does not decode does.
 ///
-/// What the replica holds under a key is not read back when this process put it there
-/// itself: `sent` holds the token the put was checked against, on the read that produced
-/// the bytes, and the store acknowledged the put (`docs/decisions/D236.md`). A file with no
-/// token (a process before this one staged and sent it, or the put's answer was lost) costs
-/// one read of 17 bytes from the replica, where an object that is gone is
-/// [`CompactError::InputVanished`]. A listed length other than the one a token holds is
-/// another writer's object put over this process's own: [`CompactError::InputReplaced`].
-///
-/// That replica read is the one request here Go does not make. Go merges any
-/// local level-0 file that opens (`compactor.go:139-147`, `LocalFileOpener`),
-/// with no check that it is the object the replica holds, so a stale staged copy
-/// becomes the level-1 file restores read while the replica's level 0 says
-/// otherwise. One 17-byte read per input is what tells the two apart.
-async fn local_is_replica<L: Role, R: Role>(
+/// The replica is asked nothing: Go merges any local level-0 file that opens
+/// (`compactor.go:139-147`, `LocalFileOpener`), and this check is the part of its trust that
+/// costs nothing. A staged copy of the same length with other content (a staging backup put back
+/// under a running engine) is merged as it is found (`docs/decisions/D602.md`).
+async fn local_is_replica<L: Role>(
     local: &L,
-    replica: &R,
     inputs: &CompactionInputs,
-    sent: &Sent,
 ) -> Result<bool, CompactError> {
     let trailer = u64::try_from(TRAILER_LEN).unwrap_or(u64::MAX);
     for info in inputs.files() {
-        // The listed size is the replica's: an object of another length than this process
-        // put is another writer's, and neither copy goes into the output.
-        if let Some(put) = sent.get(&info.key).map(|token| token.len())
-            && put != info.size
-        {
-            return Err(CompactError::InputReplaced {
-                key: info.key,
-                put,
-                listed: info.size,
-            });
-        }
         let Some(at) = info.size.checked_sub(trailer) else {
             return Ok(false);
         };
-        let ours = match local.read(&info.key, at, TAIL).await {
-            Ok(bytes) => bytes,
-            Err(StoreError::NotFound { .. }) => return Ok(false),
+        match local.read(&info.key, at, TAIL).await {
+            Ok(bytes) if bytes.len() == TRAILER_LEN => {}
+            Ok(_) | Err(StoreError::NotFound { .. }) => return Ok(false),
             Err(err) => return Err(L::compact_input(err)),
-        };
-        if ours.len() != TRAILER_LEN {
-            return Ok(false);
-        }
-        if let Some(token) = sent.get(&info.key) {
-            // A staged copy that changed is read from the replica.
-            if token.ends_as(info.size, &ours) {
-                continue;
-            }
-            return Ok(false);
-        }
-        let theirs = match replica.read(&info.key, at, TAIL).await {
-            Ok(bytes) => bytes,
-            Err(StoreError::NotFound { .. }) => {
-                return Err(CompactError::InputVanished { key: info.key });
-            }
-            Err(err) => return Err(R::compact_input(err)),
-        };
-        if ours != theirs {
-            return Ok(false);
         }
     }
     Ok(true)

@@ -1,16 +1,13 @@
 diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
+index 8d3d34ca1..7b41484fa 100644
 --- a/crates/core/src/actor/upload.rs
 +++ b/crates/core/src/actor/upload.rs
-@@ -214,10 +214,8 @@
-         // An id one of this engine's own drops vouched for holds its own
-         // earlier upload on the replica (one whose answer was lost), not
+@@ -209,7 +209,7 @@ impl Actor {
          // another writer's: that object stands, and the staged file that
--        // took its id goes, as for a staged file that changed. So does an id
--        // the held takeover record covers, as the boot judges it
--        // (docs/decisions/D495.md).
+         // took its id goes. So does an id the held takeover record covers, as the boot judges it
+         // (docs/decisions/D495.md).
 -        let vouched = self.engine.reach.vouches(from) || self.kept.takeovers.covers(from);
-+        // took its id goes, as for a staged file that changed.
 +        let vouched = self.engine.reach.vouches(from);
-         let ours = match token {
-             Some(token) if !vouched => still_holds(env.staging, &token).await,
-             Some(_) | None => Ok(false),
+         if !vouched {
+             return self.fault(Task::Upload, Fault::RemoteAheadOfLocal, now);
+         }

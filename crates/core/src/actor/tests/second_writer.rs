@@ -152,9 +152,9 @@ fn regressed(seen: &[Tick]) -> bool {
 }
 
 /// A replica that lost its newest file while the engine ran: the next maintenance listing ends
-/// below what the engine confirmed, the regression is reported, and replication goes on. The
-/// engine let go of the confirmed file's token, so it drops the staged copy and snapshots at the
-/// lost id. A hole below the newest file is not watched here (restore reports it,
+/// below what the engine confirmed, the regression is reported, and replication goes on: the
+/// staged copy of the lost file is sent again, as it was (`docs/decisions/D602.md`). A hole
+/// below the newest file is not watched here (restore reports it,
 /// `docs/decisions/D173.md`).
 #[test]
 fn a_rollback_while_running_is_seen_by_the_next_maintenance_listing() {
@@ -174,7 +174,7 @@ fn a_rollback_while_running_is_seen_by_the_next_maintenance_listing() {
     assert_eq!(
         newest_l0(&rig),
         Some(lost),
-        "the snapshot takes the lost id: {seen:?}"
+        "the lost id is sent again: {seen:?}"
     );
     assert_eq!(restored(&rig), 2);
 }
@@ -266,8 +266,11 @@ fn a_running_engine_stops_when_another_writer_took_its_next_id() {
     assert_eq!(newest_l0(&rig), Some(next.get()), "nothing went over it");
 }
 
+/// A staged copy replaced by another file under the same id looks, to a listing that finds the
+/// engine's own object on the replica, like another writer's put: the engine stops
+/// (`docs/decisions/D602.md`).
 #[test]
-fn a_divergence_from_a_replaced_staged_file_is_not_another_writer() {
+fn a_divergence_from_a_replaced_staged_file_stops_as_another_writer() {
     let mut rig = Rig::new();
     let mut actor = go_like_actor();
     rig.settle(&mut actor, T0);
@@ -290,8 +293,9 @@ fn a_divergence_from_a_replaced_staged_file_is_not_another_writer() {
     put_whole(&rig.staging.inner, &key, &other);
     put_whole(&rig.remote.inner, &key, &own);
     let seen = rig.follow(&mut actor, T0 + 10, 50);
-    assert!(
-        !seen.contains(&Tick::Stopped(StopCause::OtherWriter)),
+    assert_eq!(
+        seen.last(),
+        Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
 }

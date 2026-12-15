@@ -16,7 +16,8 @@ use url::Url;
 
 use crate::config::{BucketName, Endpoint, Prefix, Provider, S3Config, UrlStyle};
 use crate::credentials::{S3Credentials, SecretString};
-use crate::request::{HttpRequest, RequestBuilder, UploadId};
+use crate::probe::RequestBuilder;
+use crate::request::{HttpRequest, UploadId};
 use crate::transport::Transport;
 
 /// The one file every object request names.

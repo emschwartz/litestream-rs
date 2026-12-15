@@ -83,7 +83,7 @@ fn no_restore_is_polled_unless_the_run_draws_one() {
 /// Every part of the geometry is placed, none drawn. Transaction 6 is uploaded at 15 s and
 /// the process crashes before level 1 takes it. After a net step back of 14 s, transactions 7
 /// to 9 are stamped at about 3 s and 4 s, so transaction 6 is stamped after the instant
-/// (transaction 5's stamp plus 1 ms) and 7 to 9 at or before it. The restore starts eight ticks
+/// (transaction 5's stamp plus 1 ms) and 7 to 9 at or before it. The restore starts eleven ticks
 /// after transaction 9 is put and is polled once a tick: it lists level 0 before the
 /// compaction folds 6 to 9 into one level-1 file stamped at about 4 s, and level 1 after it,
 /// so it reaches 9 where the restore made at its start stopped at 5.
@@ -91,7 +91,7 @@ fn no_restore_is_polled_unless_the_run_draws_one() {
 fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
     let reach = backwards_stamps_across_a_crash(ScriptedRestore {
         after_txid: 9,
-        wait_ticks: 8,
+        wait_ticks: 11,
         as_of_txid: 5,
         plus_millis: 1,
         polls: 1,
@@ -111,7 +111,7 @@ fn an_as_of_restore_across_a_compaction_of_backwards_stamps_is_not_a_failure() {
 fn backwards_stamps_count_a_file_stamped_at_the_instant_as_past_it() {
     let reach = backwards_stamps_across_a_crash(ScriptedRestore {
         after_txid: 9,
-        wait_ticks: 8,
+        wait_ticks: 11,
         as_of_txid: 6,
         plus_millis: 0,
         polls: 1,

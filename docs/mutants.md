@@ -339,10 +339,9 @@ subsection are those of `7feee08`.
 
 The classes are the same:
 
-- **Behaviour no test asked for.** A snapshot job whose step the witness cap holds stays due
-  (`snapshot_job`'s reset guard); the created-at batch takes each unresolved file once and only the needed
+- **Behaviour no test asked for.** The created-at batch takes each unresolved file once and only the needed
   file's failure ends a resolve (`resolve_counted`, `read_batch`); a staged file longer than one read is
-  decoded whole (`witness.rs` `decode`); `env_text` reads a variable that is set.
+  decoded whole (`witness.rs` `walk`); `env_text` reads a variable that is set.
 - **Text nothing read.** `created_at_many_agrees_with_created_at` put distinct created-at times but compared
   the store only with itself; it now also checks each slot holds its own file's time.
 - **Rules stated twice.** `level_zero_need` searched the level again for the file the scan was on; the scan

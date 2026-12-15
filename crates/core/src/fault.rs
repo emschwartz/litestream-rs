@@ -34,7 +34,7 @@
 //! a maintenance level keeps does not stall: maintenance blocks no write's way to the replica.
 //!
 //! Two things are deliberately not faults. A clock that steps backwards is
-//! reported as [`Clamped`]; engine time never goes back and keeps moving
+//! reported as [`Clamped`]; engine time never goes back and keeps moving at the clock's rate
 //! (`actor::clock`). A power-loss WAL rewind is a snapshot
 //! with cause [`SnapshotCause::LocalRewound`]: it is expected under
 //! `synchronous=NORMAL`, and stopping would leave every later write unreplicated.
@@ -505,11 +505,6 @@ pub enum DegradedCause {
     /// second writer under the same key is no longer refused by the bucket. Stands until the
     /// process restarts, whatever succeeds after it (D79).
     ConditionalWritesUnsupported,
-    /// The pending staged files hold as many upload tokens as allowed (4,096,
-    /// `crate::witness`): the sync step stages nothing, and new commits stay in the WAL until
-    /// uploads drain the backlog below the cap. Never configurable and never a stop: a report on
-    /// the sync task that ends by itself (`docs/decisions/D403.md`).
-    PendingCapReached,
     /// A transaction after the newest snapshot that no file of the replica covers (a file was
     /// deleted or expired from outside, which `lsr` never does: its uploads are ordered and
     /// confirmed): a restore of the latest state refuses with a gap until the next snapshot.
@@ -665,7 +660,7 @@ impl DegradedCause {
             Self::PageSizeChanged { was, now } => StopCause::PageSizeChanged { was, now },
             Self::ConditionalWritesUnsupported => StopCause::ConditionalWritesUnsupported,
             Self::Bug => StopCause::Bug,
-            Self::Stalled(_) | Self::PendingCapReached | Self::ReplicaHole => return None,
+            Self::Stalled(_) | Self::ReplicaHole => return None,
         })
     }
 }
@@ -692,7 +687,6 @@ impl DegradedCause {
             | Self::PageSizeChanged { .. }
             | Self::ConditionalWritesUnsupported
             | Self::Stalled(_)
-            | Self::PendingCapReached
             | Self::ReplicaHole => Action::Retry,
             Self::RemoteRegressed => Action::Relist,
             Self::Bug => Action::Rebuild,
@@ -961,7 +955,6 @@ impl Fault {
     pub(crate) fn from_compact(err: &CompactError) -> Self {
         match err {
             CompactError::InputVanished { .. } => Self::RemoteObjectMissing,
-            CompactError::InputReplaced { .. } => Self::OwnFileReplaced,
             CompactError::Source(err) | CompactError::Dest(err) => Self::from_remote(err),
             CompactError::Local(err) => Self::from_staging(err),
             CompactError::Input { .. } | CompactError::Encode(_) => Self::RemoteCorrupt,

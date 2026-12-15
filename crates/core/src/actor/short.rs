@@ -37,17 +37,21 @@ impl Actor {
         now: Timestamp,
     ) -> Result<ShortPass, Box<Tick>> {
         let confirmed = self.engine.reach.confirmed();
-        let (plan, wake) = {
-            let (remembered, cfg) = (&self.engine.maintain.remembered, &self.kept.cfg.maintenance);
-            (
-                remembered.plan(cfg, now, confirmed),
-                remembered.next_wake(cfg, now),
-            )
-        };
+        let plan = self.engine.maintain.remembered.plan(
+            &self.kept.cfg.maintenance,
+            &self.engine.maintain.state,
+            now,
+            confirmed,
+        );
         if plan.is_empty() {
-            // Nothing is due, or nothing a listing could change: no request at all.
+            // Nothing is due: no request at all.
             let maintain = &mut self.engine.maintain;
-            maintain.remembered.settle();
+            let wake = maintain.remembered.next_wake(
+                &self.kept.cfg.maintenance,
+                &maintain.state,
+                now,
+                confirmed,
+            );
             maintain.stale = false;
             return Ok(ShortPass {
                 due: Due::Wait {
@@ -62,8 +66,6 @@ impl Actor {
             &self.engine.maintain.remembered,
             &self.kept.cfg.maintenance,
             plan,
-            now,
-            confirmed,
         )
         .await;
         let tail = match loaded.map_err(|err| inventory_fault::<R>(&err)) {
@@ -77,7 +79,7 @@ impl Actor {
         if let Some(tick) = self.listing_untrusted(listed, now) {
             return Err(Box::new(tick));
         }
-        if listed < tail.baseline() {
+        if listed < confirmed {
             return Err(Box::new(self.fault(
                 Task::Upload,
                 Fault::RemoteRegressed,
@@ -106,16 +108,15 @@ impl Actor {
                 after_delete: None,
             });
         }
-        maintain.remembered.learn_short(
-            &tail,
+        maintain
+            .remembered
+            .learn_short(&tail, &self.kept.cfg.maintenance, &decided, now);
+        let wake = maintain.remembered.next_wake(
             &self.kept.cfg.maintenance,
-            &decided,
+            &maintain.state,
             now,
             confirmed,
         );
-        let wake = maintain
-            .remembered
-            .next_wake(&self.kept.cfg.maintenance, now);
         let ShortDecided { due, until, .. } = decided;
         let until = [until, wake].into_iter().flatten().min();
         let due = match due {
@@ -172,7 +173,7 @@ impl Actor {
                     return self.fault(Task::Maintenance, bug, now);
                 }
                 let tick = self.run_job(env, &job, now).await;
-                self.after_job(&job, &tick, after_delete, now);
+                self.after_job(&job, &tick, after_delete);
                 tick
             }
         }
@@ -217,7 +218,6 @@ impl Actor {
         job: &Job,
         tick: &Tick,
         after_delete: Option<Option<Timestamp>>,
-        now: Timestamp,
     ) {
         let Tick::Ran {
             event: Event::Maintained { event, .. },
@@ -228,10 +228,7 @@ impl Actor {
         };
         match (event, job) {
             (MaintainedEvent::Compacted(info), _) => {
-                let (cfg, maintain) = (&self.kept.cfg.maintenance, &mut self.engine.maintain);
-                maintain
-                    .remembered
-                    .note_output(*info, cfg, &maintain.state, now);
+                self.engine.maintain.remembered.note_output(*info);
             }
             // An input is gone, or the output's key already holds an object the listing did not
             // show: someone else is changing the replica, and the next listing is a whole one.

@@ -34,6 +34,10 @@ arbitrary = { version = "1.4", default-features = false }
 aws-config = { version = "1.14", default-features = false, features = ["rt-tokio", "sso", "credentials-process", "default-https-client"] }
 aws-credential-types = { version = "1.3", default-features = false }
 aws-runtime = { version = "1.11", default-features = false }
+# The S3 requests: built, signed and parsed by the SDK, sent by the store's own transport
+# (docs/decisions/D625.md). Its HTTPS client is not built: the store supplies the connector.
+aws-sdk-s3 = { version = "1.165", default-features = false, features = ["http-1x"] }
+aws-smithy-async = { version = "1.3", default-features = false }
 # Only their error types, to tell a server error from a refusal; aws-config already builds them.
 aws-sdk-sso = { version = "1.125", default-features = false }
 aws-sdk-sts = { version = "1.133", default-features = false }
@@ -50,7 +54,6 @@ lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "s
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
 http-body = { version = "1.1", default-features = false }
-hmac = { version = "0.13", default-features = false }
 md-5 = { version = "0.11", default-features = false }
 native-tls = { version = "0.2.16", default-features = false }
 percent-encoding = { version = "2", default-features = false, features = ["alloc"] }
@@ -67,7 +70,6 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 libsqlite3-sys = ">=0.37, <0.41"
 rusqlite = { version = ">=0.39, <0.44", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
-rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto", "full"] }
 saphyr-parser = { version = "0.3.4", default-features = false }
 shuttle = { version = "0.9.10", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }

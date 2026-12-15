@@ -1,12 +1,12 @@
 diff --git a/crates/store-s3/src/store.rs b/crates/store-s3/src/store.rs
 --- a/crates/store-s3/src/store.rs
 +++ b/crates/store-s3/src/store.rs
-@@ -701,7 +701,7 @@
-         let Some(partial) = Self::range_head(key, offset, &response)? else {
-             return Ok(Vec::new());
-         };
--        let mut body = response.into_body();
-+        let mut body = response.body().to_vec();
-         if !partial {
-             // A server that ignored the Range header sent the whole object.
-             let from = usize::try_from(offset).unwrap_or(usize::MAX);
+@@ -826,7 +826,7 @@
+             let room = want.saturating_sub(body.len());
+             body.extend_from_slice(fresh.get(..room.min(fresh.len())).unwrap_or_default());
+         }
+-        Ok(body)
++        Ok(body.as_slice().to_vec())
+     }
+ 
+     /// Deletes in batches of `MAX_DELETE_KEYS`, in key order, naming each key once.
