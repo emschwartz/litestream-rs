@@ -17,7 +17,6 @@ use crate::mem::MemStore;
 use crate::plan::{KeyTarget, PlanOutcome, plan};
 use crate::store::WriteMode;
 use crate::store::{PageLimit, StoreOp, Upload};
-use crate::witness::{Sent, Witnessed};
 
 /// A day-aligned instant (2023-11-15), so every default window starts on it.
 pub(super) const T0: i64 = 1_700_006_400_000;
@@ -109,8 +108,7 @@ async fn run_compact_as<L: Role, R: Role>(
     replica: &R,
     guard: WriteMode,
 ) -> Outcome {
-    let sent = Sent::default();
-    run_compaction(job.inputs(), job.level(), local, replica, &sent, guard).await
+    run_compaction(job.inputs(), job.level(), local, replica, guard).await
 }
 
 /// `due` for a replica whose first snapshot is backing off, so the levels are planned as they
@@ -1484,11 +1482,16 @@ fn ltx(min: u64, max: u64, created: i64) -> Vec<u8> {
 }
 
 fn ltx_filled(min: u64, max: u64, created: i64, fill: u8) -> Vec<u8> {
+    ltx_pages(min, max, created, fill, 1)
+}
+
+/// A file of `pages` pages of `fill`: a longer one than [`ltx_filled`]'s, and as valid.
+fn ltx_pages(min: u64, max: u64, created: i64, fill: u8, pages: u32) -> Vec<u8> {
     let page_size = PageSize::new(PAGE).unwrap();
     let header = Header::new(HeaderFields {
         tracked: false,
         page_size,
-        commit: 1,
+        commit: pages,
         txids: range(min, max),
         timestamp: at(created),
         pre_apply: None,
@@ -1498,31 +1501,9 @@ fn ltx_filled(min: u64, max: u64, created: i64, fill: u8) -> Vec<u8> {
     .unwrap();
     let mut encoder = Encoder::new(Vec::new(), header).unwrap();
     let data = vec![fill; page_size.bytes()];
-    encoder
-        .write_page(PageNo::new(1, page_size).unwrap(), &data)
-        .unwrap();
-    encoder.finish(None).unwrap().0
-}
-
-/// Transaction `n` as a file of `pages` pages: a longer file than [`ltx`] makes.
-fn ltx_pages(n: u64, created: i64, pages: u32) -> Vec<u8> {
-    let page_size = PageSize::new(PAGE).unwrap();
-    let header = Header::new(HeaderFields {
-        tracked: false,
-        page_size,
-        commit: pages,
-        txids: range(n, n),
-        timestamp: at(created),
-        pre_apply: None,
-        wal: None,
-        node_id: 0,
-    })
-    .unwrap();
-    let mut encoder = Encoder::new(Vec::new(), header).unwrap();
-    for page in 1..=pages {
-        let data = vec![u8::try_from(page % 251).unwrap(); page_size.bytes()];
+    for pgno in 1..=pages {
         encoder
-            .write_page(PageNo::new(page, page_size).unwrap(), &data)
+            .write_page(PageNo::new(pgno, page_size).unwrap(), &data)
             .unwrap();
     }
     encoder.finish(None).unwrap().0
@@ -1634,16 +1615,16 @@ fn whole(store: &MemStore, k: &FileKey) -> Vec<u8> {
     .unwrap()
 }
 
-/// A staged level-0 file that verifies but is not the replica's object under
-/// the same key (a staging backup put back, say) is not compaction input:
-/// level 1 would hold one content for a transaction while level 0 holds
-/// another. Level 1 is built from the replica's copy.
+/// A staged level-0 file of another length than the replica's object under the same key (a
+/// staging backup put back, say) is not compaction input: level 1 would hold one content for a
+/// transaction while level 0 holds another. Level 1 is built from the replica's copy.
 #[test]
 fn level_one_is_built_from_the_replica_when_the_local_copy_differs() {
     let (local, replica) = (MemStore::new(), MemStore::new());
     three_l0(&local, &replica);
     let created = T0 - 100_000 + 3;
-    let stale = ltx_filled(3, 3, created, 0xee);
+    // A copy that decodes, so only its length tells it from the replica's.
+    let stale = ltx_pages(3, 3, created, 0xee, 2);
     block_on(async {
         let mut up = local
             .begin_upload(&key(0, 3, 3), at(created), WriteMode::Replace)
@@ -1652,11 +1633,7 @@ fn level_one_is_built_from_the_replica_when_the_local_copy_differs() {
         up.write(&stale).await.unwrap();
         up.commit().await.unwrap();
     });
-    assert_eq!(
-        stale.len(),
-        whole(&replica, &key(0, 3, 3)).len(),
-        "same size, other bytes"
-    );
+    assert_ne!(stale.len(), whole(&replica, &key(0, 3, 3)).len());
     let job = l1_job(&replica);
     let out = block_on(run_compact(&job, &Staging(&local), &Replica(&replica)));
     assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
@@ -1674,17 +1651,6 @@ fn level_one_is_built_from_the_replica_when_the_local_copy_differs() {
     );
 }
 
-/// Tokens for the level-0 files `store` holds under `ids`: what the uploader would hold
-/// after it put those very bytes on the replica.
-fn sent_of(store: &MemStore, ids: &[u64]) -> Sent {
-    let mut sent = Sent::default();
-    for n in ids {
-        let k = key(0, *n, *n);
-        sent.put(Witnessed::of_bytes(k, &whole(store, &k)).unwrap());
-    }
-    sent
-}
-
 /// What level 1 holds when it is built from the files [`three_l0`] makes.
 fn level_one_of_three() -> Vec<u8> {
     let want = MemStore::new();
@@ -1699,69 +1665,13 @@ fn level_one_of_three() -> Vec<u8> {
     whole(&want, &job.output_key())
 }
 
-/// A level-0 file this process put on the replica itself is compacted from staging with no
-/// read of the replica's copy: the token the put was checked against says what the replica
-/// holds. The replica's objects here are other files of the same size, which a read of
-/// their trailers would have told apart, and level 1 holds the staged content all the same.
+/// A staged file of the listed length with other content (a staging backup put back under a
+/// running engine) is compacted as found, as Go does: nothing remembers what was sent, and the
+/// replica is not asked (`docs/decisions/D602.md`).
 #[test]
-fn a_file_this_process_sent_is_compacted_from_staging_with_no_read_of_the_replica() {
-    let (local, replica) = (MemStore::new(), MemStore::new());
-    three_l0(&local, &MemStore::new());
-    for n in 1..=3 {
-        let created = T0 - 100_000 + i64::try_from(n).unwrap();
-        block_on(async {
-            let mut up = replica
-                .begin_upload(&key(0, n, n), at(created), WriteMode::Replace)
-                .await
-                .unwrap();
-            up.write(&ltx_filled(n, n, created, 0xee)).await.unwrap();
-            up.commit().await.unwrap();
-        });
-    }
-    let job = l1_job(&replica);
-    let sent = sent_of(&local, &[1, 2, 3]);
-    let out = block_on(run_compaction(
-        job.inputs(),
-        job.level(),
-        &Staging(&local),
-        &Replica(&replica),
-        &sent,
-        WriteMode::New,
-    ));
-    assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
-    assert_eq!(whole(&replica, &job.output_key()), level_one_of_three());
-    // One file with no token is enough for the replica to be asked: the trailers differ,
-    // and level 1 is built from what the replica holds.
-    let fresh = MemStore::new();
-    three_l0(&MemStore::new(), &fresh);
-    block_on(async {
-        let created = T0 - 100_000 + 3;
-        let mut up = fresh
-            .begin_upload(&key(0, 3, 3), at(created), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(&ltx_filled(3, 3, created, 0xee)).await.unwrap();
-        up.commit().await.unwrap();
-    });
-    let out = block_on(run_compaction(
-        job.inputs(),
-        job.level(),
-        &Staging(&local),
-        &Replica(&fresh),
-        &sent_of(&local, &[1, 2]),
-        WriteMode::New,
-    ));
-    assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
-    assert_ne!(whole(&fresh, &job.output_key()), level_one_of_three());
-}
-
-/// A staged file that changed after it was sent (a staging backup put back under a running
-/// engine) no longer ends as its token says: level 1 is built from the replica's copies.
-#[test]
-fn a_staged_copy_that_changed_since_it_was_sent_is_not_compacted_from() {
+fn a_staged_copy_of_the_listed_length_is_compacted_from_as_found() {
     let (local, replica) = (MemStore::new(), MemStore::new());
     three_l0(&local, &replica);
-    let sent = sent_of(&local, &[1, 2, 3]);
     let created = T0 - 100_000 + 3;
     block_on(async {
         let mut up = local
@@ -1777,60 +1687,10 @@ fn a_staged_copy_that_changed_since_it_was_sent_is_not_compacted_from() {
         job.level(),
         &Staging(&local),
         &Replica(&replica),
-        &sent,
         WriteMode::New,
     ));
     assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
-    assert_eq!(whole(&replica, &job.output_key()), level_one_of_three());
-}
-
-/// A replica object of another length than the file this process sent is not that file:
-/// another writer put over the key since (Go's uploads replace without a condition, issue
-/// #346). Neither copy goes into level 1, the replica's bytes being another history's: the
-/// compaction fails as another writer's, nothing is written, and the replaced key is named.
-/// Before, level 1 was built from the replica's object, and the other writer's file became
-/// part of this engine's history.
-#[test]
-fn a_replica_object_of_another_size_than_was_sent_is_another_writers() {
-    let (local, replica) = (MemStore::new(), MemStore::new());
-    three_l0(&local, &replica);
-    let sent = sent_of(&local, &[1, 2, 3]);
-    // Transaction 3 on the replica now spans two pages: a longer file than was sent.
-    let created = T0 - 100_000 + 3;
-    let longer = ltx_pages(3, created, 2);
-    assert_ne!(longer.len(), whole(&local, &key(0, 3, 3)).len());
-    block_on(async {
-        let mut up = replica
-            .begin_upload(&key(0, 3, 3), at(created), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(&longer).await.unwrap();
-        up.commit().await.unwrap();
-    });
-    let job = l1_job(&replica);
-    let out = block_on(run_compaction(
-        job.inputs(),
-        job.level(),
-        &Staging(&local),
-        &Replica(&replica),
-        &sent,
-        WriteMode::New,
-    ));
-    let replaced = |err: &MaintainError| {
-        matches!(
-            err,
-            MaintainError::Compact(CompactError::InputReplaced { key: k, put, listed })
-                if *k == key(0, 3, 3)
-                    && *put == u64::try_from(whole(&local, &key(0, 3, 3)).len()).unwrap()
-                    && *listed == u64::try_from(longer.len()).unwrap()
-        )
-    };
-    assert!(
-        matches!(&out, Outcome::Failed(err) if replaced(err)),
-        "{out:?}"
-    );
-    assert_eq!(failed_fault(&out), Fault::OwnFileReplaced);
-    assert!(listed(&replica, 1).is_empty(), "no output was written");
+    assert_ne!(whole(&replica, &job.output_key()), level_one_of_three());
 }
 
 #[test]
@@ -2016,8 +1876,7 @@ fn a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing() {
     three_l0(&local, &replica);
     let job = l1_job(&replica);
     let (from, to) = (Staging(&local), Replica(&replica));
-    let sent = Sent::default();
-    let begin = Merging::begin(job.inputs(), job.level(), (&from, &to), &sent);
+    let begin = Merging::begin(job.inputs(), job.level(), (&from, &to));
     let mut merging = block_on(begin).unwrap();
     while merging.job.begun_as().is_none() {
         merging = block_on(merging.slice((&from, &to), 1, true, WriteMode::New)).unwrap();
@@ -2382,7 +2241,6 @@ fn compact_level_one(
         to,
         &Staging(local),
         &Replica(replica),
-        &Sent::default(),
         WriteMode::New,
     ));
     assert!(matches!(ran, Outcome::Compacted { .. }), "{ran:?}");

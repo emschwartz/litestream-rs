@@ -76,7 +76,6 @@ use crate::source::{
 };
 use crate::store::ObjectStore;
 use crate::sync::{Step, StepEnd, SyncConfig, Synced, sync_step, wal_barrier};
-use crate::witness::Witnessed;
 
 /// When to checkpoint. `None` turns a trigger off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -535,7 +534,6 @@ impl Reached {
 pub struct Staged {
     reached: Reached,
     files: Vec<FileInfo>,
-    witnesses: Vec<Witnessed>,
 }
 
 impl Staged {
@@ -570,15 +568,8 @@ impl Staged {
 
     /// The files staged on the way: the seal and the new generation, or a busy TRUNCATE's catch-up.
     #[must_use]
-    #[cfg(any(test, feature = "testing"))]
     pub fn files(&self) -> &[FileInfo] {
         &self.files
-    }
-
-    /// The uploader's tokens for [`Self::files`]: this process wrote them.
-    #[must_use]
-    pub fn witnesses(&self) -> &[Witnessed] {
-        &self.witnesses
     }
 }
 
@@ -697,13 +688,11 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
             } => return Err(Fault::WalMoved),
             Synced::Wrote {
                 file,
-                witness,
                 end: StepEnd::Through(through),
                 txs,
                 ..
             } => {
                 self.staged.files.push(file);
-                self.staged.witnesses.push(witness);
                 (through, txs)
             }
             Synced::Wrote {
@@ -1000,7 +989,6 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
         staged: Staged {
             reached: Reached::Through(proof),
             files: Vec::new(),
-            witnesses: Vec::new(),
         },
         run: None,
         bumped,

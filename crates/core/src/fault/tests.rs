@@ -281,7 +281,6 @@ fn every_persistent_cause_is_listed() {
         // Not configurable: `every_retried_fault_stalls_and_no_stall_stops` covers it.
         DegradedCause::Stalled(_) => false,
         // Not configurable: a report that ends by itself, never a stop.
-        DegradedCause::PendingCapReached => false,
         // Not configurable: a report that ends with the next snapshot, never a stop.
         DegradedCause::ReplicaHole => false,
     };
@@ -307,7 +306,6 @@ fn only_another_writer_stops_and_each_cause_has_its_action() {
             | DegradedCause::WalSyncFailed
             | DegradedCause::PageSizeChanged { .. }
             | DegradedCause::ConditionalWritesUnsupported
-            | DegradedCause::PendingCapReached
             | DegradedCause::ReplicaHole
             | DegradedCause::Stalled(_) => Action::Retry,
         };

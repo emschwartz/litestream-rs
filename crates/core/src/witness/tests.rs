@@ -1,7 +1,5 @@
-//! Witness token tests: what the set keeps, and that a token matches only the
-//! bytes it was minted for; and what the boot's pass makes of the staged files it is
-//! handed. The pass inside a boot is driven through the actor (`crate::actor` tests,
-//! `witness`) and the simulator.
+//! What the boot's pass makes of the staged files it is handed. The pass inside a boot is
+//! driven through the actor (`crate::actor` tests, `witness`) and the simulator.
 
 use std::io::Cursor;
 
@@ -19,10 +17,6 @@ fn txid(n: u64) -> Txid {
 
 fn key(n: u64) -> FileKey {
     FileKey::new(Level::ZERO, TxidRange::single(txid(n)))
-}
-
-fn file(n: u64, fill: u8) -> Vec<u8> {
-    file_from(n, fill, None)
 }
 
 /// The WAL span of `frames` frames from frame `first` (counting from 0) of the generation
@@ -60,131 +54,6 @@ fn file_from(n: u64, fill: u8, wal: Option<WalOrigin>) -> Vec<u8> {
         )
         .unwrap();
     encoder.finish(None).unwrap().0
-}
-
-fn token(n: u64, fill: u8) -> Witnessed {
-    Witnessed::of_bytes(key(n), &file(n, fill)).unwrap()
-}
-
-#[test]
-fn a_token_matches_only_the_bytes_it_was_minted_for() {
-    let ours = token(1, 1);
-    let theirs = token(1, 2);
-    assert!(ours.matches_seen(ours.bytes, ours.checksum));
-    // Another file, or the same content in other bytes, is not the file.
-    assert!(!ours.matches_seen(theirs.bytes, theirs.checksum));
-    assert!(!ours.matches_seen(theirs.bytes, ours.checksum));
-    assert!(!ours.matches_seen(ours.bytes, theirs.checksum));
-}
-
-#[test]
-fn a_token_is_found_only_under_its_own_key() {
-    let mut all = Witnesses::new();
-    all.insert(token(3, 1));
-    assert!(all.get(&key(3)).is_some());
-    assert!(all.get(&key(4)).is_none());
-    let wider = FileKey::new(Level::ZERO, TxidRange::new(txid(2), txid(3)).unwrap());
-    assert!(all.get(&wider).is_none());
-    let higher = FileKey::new(Level::new(1).unwrap(), TxidRange::single(txid(3)));
-    assert!(all.get(&higher).is_none());
-}
-
-#[test]
-fn confirmation_and_drops_let_tokens_go() {
-    let mut all: Witnesses = (1..=5).map(|n| token(n, 1)).collect();
-    all.confirmed(Some(txid(2)));
-    assert_eq!(all.len(), 3);
-    all.drop_from(txid(5));
-    assert_eq!(all.len(), 2);
-    assert!(all.get(&key(3)).is_some() && all.get(&key(4)).is_some());
-    all.confirmed(None);
-    assert_eq!(all.len(), 2);
-    assert!(!all.is_empty());
-    all.drop_from(txid(1));
-    assert!(all.is_empty());
-    assert!(Witnesses::new().is_empty());
-    // A file staged again under a key replaces its token.
-    all.insert(token(4, 9));
-    assert_eq!(all.get(&key(4)), Some(&token(4, 9)));
-}
-
-#[test]
-fn room_runs_out_at_the_cap() {
-    let one = token(1, 1);
-    let mut all = Witnesses::new();
-    let cap = u64::try_from(MAX_WITNESSED).unwrap();
-    for n in 1..cap {
-        all.insert(Witnessed { key: key(n), ..one });
-    }
-    assert!(all.has_room(1));
-    assert!(!all.has_room(2));
-    all.insert(Witnessed {
-        key: key(cap),
-        ..one
-    });
-    assert_eq!(all.len(), MAX_WITNESSED);
-    assert!(!all.has_room(1));
-    assert!(all.has_room(0));
-    // Replacing a held token is not growth.
-    all.insert(token(1, 2));
-    assert_eq!(all.get(&key(1)), Some(&token(1, 2)));
-    assert_eq!(all.len(), MAX_WITNESSED);
-    all.confirmed(Some(txid(1)));
-    assert!(all.has_room(1));
-}
-
-/// A staged file longer than one read decodes whole: only a short read ends
-/// the file.
-/// What the set of sent tokens keeps: a token under its own key only, none of a pruned
-/// file, and no more than its cap, the newest staying.
-#[test]
-fn sent_tokens_go_with_their_staged_files_and_at_the_cap() {
-    let mut sent: Sent = Sent::default();
-    for n in 1..=5 {
-        sent.put(token(n, 1));
-    }
-    assert_eq!(sent.get(&key(3)), Some(&token(3, 1)));
-    // Another file that ends at the same transaction is another key.
-    let wider = FileKey::new(Level::ZERO, TxidRange::new(txid(2), txid(3)).unwrap());
-    assert_eq!(sent.get(&wider), None);
-    // A put for the same transaction replaces the token.
-    sent.put(token(3, 9));
-    assert_eq!(sent.get(&key(3)), Some(&token(3, 9)));
-    assert_eq!(sent.len(), 5);
-    sent.pruned_through(txid(2));
-    assert_eq!(sent.get(&key(2)), None);
-    assert!(sent.get(&key(3)).is_some());
-    assert_eq!(sent.len(), 3);
-    // At the cap the oldest goes for the newest.
-    let mut full = Sent::default();
-    for n in 1..=u64::try_from(MAX_SENT).unwrap() {
-        full.put(token(n, 1));
-    }
-    assert_eq!(full.len(), MAX_SENT);
-    assert!(full.get(&key(1)).is_some());
-    let one_more = u64::try_from(MAX_SENT).unwrap() + 1;
-    full.put(token(one_more, 1));
-    assert_eq!(full.len(), MAX_SENT);
-    assert_eq!(full.get(&key(1)), None);
-    assert!(full.get(&key(2)).is_some());
-    assert!(full.get(&key(one_more)).is_some());
-}
-
-/// A token tells a file's end from another's by its length and by the checksum its trailer
-/// ends in, and from nothing shorter than a checksum.
-#[test]
-fn a_token_knows_how_its_file_ends() {
-    let bytes = file(1, 1);
-    let ours = token(1, 1);
-    let size = u64::try_from(bytes.len()).unwrap();
-    let trailer = &bytes[bytes.len() - lsr_ltx::TRAILER_LEN..];
-    assert!(ours.ends_as(size, trailer));
-    assert!(!ours.ends_as(size + 1, trailer));
-    let other = file(1, 2);
-    assert_eq!(other.len(), bytes.len());
-    assert!(!ours.ends_as(size, &other[other.len() - lsr_ltx::TRAILER_LEN..]));
-    assert!(!ours.ends_as(size, &trailer[9..]));
-    assert!(!ours.ends_as(size, &[]));
 }
 
 #[test]
@@ -244,8 +113,7 @@ fn a_file_longer_than_one_read_is_decoded_whole() {
     ))
     .unwrap()
     .unwrap();
-    assert_eq!(decoded.header.fields().commit, 300);
-    assert_eq!(decoded.bytes.seen(), Seen::of(&bytes));
+    assert_eq!(decoded.fields().commit, 300);
 }
 
 fn put(store: &MemStore, key: FileKey, bytes: &[u8]) {
@@ -282,12 +150,9 @@ fn pass(staging: &MemStore, remote: &MemStore, confirmed: Option<u64>) -> Scan {
     .unwrap()
 }
 
-/// The transactions the pass minted tokens for, in order.
-fn witnessed(scan: &Scan) -> Vec<u64> {
-    scan.tokens
-        .iter()
-        .map(|token| token.key().range().max().get())
-        .collect()
+/// The newest pending transaction the pass found whole and chained.
+fn through(scan: &Scan) -> Option<u64> {
+    scan.through.map(Txid::get)
 }
 
 /// Files that each start where the one before ended get a token apiece, oldest first, and
@@ -297,9 +162,10 @@ fn pending_files_that_chain_are_all_witnessed() {
     let staging = holding(&[(1, span(0, 1, 5)), (2, span(1, 2, 5)), (3, span(3, 1, 5))]);
     let found = pass(&staging, &MemStore::new(), None);
     assert_eq!(found.bad, None);
-    assert_eq!(witnessed(&found), vec![1, 2, 3]);
-    let kept: Vec<u64> = found.scanned.keys().map(|txid| txid.get()).collect();
-    assert_eq!(kept, vec![1, 2, 3]);
+    assert_eq!(through(&found), Some(3));
+    // Only the newest file read is kept for recovery.
+    assert!(found.scanned.get(&txid(3)).is_some());
+    assert!(found.scanned.get(&txid(2)).is_none());
 }
 
 /// The key is part of what a read verifies: a whole, valid file for another transaction
@@ -310,8 +176,8 @@ fn a_file_under_another_transactions_key_does_not_read() {
     put(&staging, key(1), &file_from(2, 7, span(0, 1, 5)));
     let found = pass(&staging, &MemStore::new(), None);
     assert_eq!(found.bad, Some((key(1), Bad::Unreadable)));
-    assert!(found.tokens.is_empty());
-    assert!(found.scanned.is_empty());
+    assert_eq!(through(&found), None);
+    assert!(found.scanned.get(&txid(1)).is_none());
 }
 
 /// A pending file must say where in the WAL it came from.
@@ -320,7 +186,7 @@ fn a_pending_file_that_names_no_wal_range_does_not_chain() {
     let staging = holding(&[(1, None)]);
     let found = pass(&staging, &MemStore::new(), None);
     assert_eq!(found.bad, Some((key(1), Bad::Unchained)));
-    assert!(found.tokens.is_empty());
+    assert_eq!(through(&found), None);
 }
 
 /// A file that starts neither where the one before it ended nor at the first frame is
@@ -332,8 +198,7 @@ fn a_pending_file_from_elsewhere_in_the_wal_ends_the_run() {
         let staging = holding(&[(1, span(0, 1, 5)), (2, second), (3, span(5, 1, 5))]);
         let found = pass(&staging, &MemStore::new(), None);
         assert_eq!(found.bad, Some((key(2), Bad::Unchained)), "{second:?}");
-        assert_eq!(witnessed(&found), vec![1]);
-        assert_eq!(found.scanned.len(), 1);
+        assert_eq!(through(&found), Some(1));
     }
 }
 
@@ -343,7 +208,7 @@ fn a_pending_file_at_the_first_frame_starts_a_run() {
     let staging = holding(&[(1, span(0, 3, 5)), (2, span(0, 1, 6))]);
     let found = pass(&staging, &MemStore::new(), None);
     assert_eq!(found.bad, None);
-    assert_eq!(witnessed(&found), vec![1, 2]);
+    assert_eq!(through(&found), Some(2));
 }
 
 /// A transaction with no staged file leaves a gap no upload may cross.
@@ -352,7 +217,7 @@ fn a_gap_in_the_pending_transactions_ends_the_run() {
     let staging = holding(&[(1, span(0, 1, 5)), (3, span(1, 1, 5))]);
     let found = pass(&staging, &MemStore::new(), None);
     assert_eq!(found.bad, Some((key(3), Bad::Unchained)));
-    assert_eq!(witnessed(&found), vec![1]);
+    assert_eq!(through(&found), Some(1));
     let staging = holding(&[(2, span(0, 1, 5))]);
     let found = pass(&staging, &MemStore::new(), None);
     assert_eq!(found.bad, Some((key(2), Bad::Unchained)));
@@ -365,8 +230,7 @@ fn the_confirmed_files_staged_copy_links_the_first_pending_file() {
     let staging = holding(&[(1, span(0, 1, 5)), (2, span(1, 1, 5))]);
     let found = pass(&staging, &MemStore::new(), Some(1));
     assert_eq!(found.bad, None);
-    assert_eq!(witnessed(&found), vec![2]);
-    assert_eq!(found.scanned.len(), 2);
+    assert_eq!(through(&found), Some(2));
 }
 
 /// With the replica's newest file gone from staging, its link is read from the replica: a
@@ -375,7 +239,7 @@ fn the_confirmed_files_staged_copy_links_the_first_pending_file() {
 fn the_replicas_newest_file_links_the_first_pending_file_when_staging_lacks_it() {
     let remote = holding(&[(1, span(0, 1, 5))]);
     let found = pass(&holding(&[(2, span(1, 1, 5))]), &remote, Some(1));
-    assert_eq!((found.bad, witnessed(&found)), (None, vec![2]));
+    assert_eq!((found.bad, through(&found)), (None, Some(2)));
     let found = pass(&holding(&[(2, span(2, 1, 5))]), &remote, Some(1));
     assert_eq!(found.bad, Some((key(2), Bad::Unchained)));
 }
@@ -389,7 +253,7 @@ fn a_replica_tail_that_does_not_decode_links_only_a_first_frame_file() {
     let found = pass(&holding(&[(2, span(1, 1, 5))]), &remote, Some(1));
     assert_eq!(found.bad, Some((key(2), Bad::Unchained)));
     let found = pass(&holding(&[(2, span(0, 1, 5))]), &remote, Some(1));
-    assert_eq!((found.bad, witnessed(&found)), (None, vec![2]));
+    assert_eq!((found.bad, through(&found)), (None, Some(2)));
 }
 
 /// The pass with no replica to ask.
@@ -409,8 +273,7 @@ fn with_no_replica_the_oldest_staged_file_is_the_base() {
     let staging = holding(&[(3, span(4, 1, 5)), (4, span(5, 1, 5)), (5, span(6, 2, 5))]);
     let found = pass_from_oldest(&staging);
     assert_eq!(found.bad, None);
-    assert_eq!(witnessed(&found), vec![4, 5]);
-    assert_eq!(found.scanned.len(), 3);
+    assert_eq!(through(&found), Some(5));
 }
 
 /// The files after the base must chain from it, with no gap, and the base must read whole.
@@ -424,7 +287,7 @@ fn with_no_replica_the_files_after_the_oldest_must_follow_it() {
     put(&staging, key(3), b"not an ltx file");
     let found = pass_from_oldest(&staging);
     assert_eq!(found.bad, Some((key(3), Bad::Unreadable)));
-    assert!(pass_from_oldest(&MemStore::new()).scanned.is_empty());
+    assert_eq!(through(&pass_from_oldest(&MemStore::new())), None);
 }
 
 #[test]

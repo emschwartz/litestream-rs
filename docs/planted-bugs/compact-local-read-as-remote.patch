@@ -1,9 +1,9 @@
 diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
 --- a/crates/core/src/fault.rs
 +++ b/crates/core/src/fault.rs
-@@ -1095,7 +1095,7 @@
+@@ -964,7 +964,7 @@ impl Fault {
+         match err {
              CompactError::InputVanished { .. } => Self::RemoteObjectMissing,
-             CompactError::InputReplaced { .. } => Self::OwnFileReplaced,
              CompactError::Source(err) | CompactError::Dest(err) => Self::from_remote(err),
 -            CompactError::Local(err) => Self::from_staging(err),
 +            CompactError::Local(err) => Self::from_remote(err),

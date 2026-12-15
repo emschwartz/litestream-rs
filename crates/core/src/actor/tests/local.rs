@@ -805,17 +805,6 @@ fn a_deadline_in_a_local_course_counts_the_files_it_staged() {
     }
 }
 
-/// The staged files the course began over, and each it stages, count toward the cap on
-/// staged files, as a booted engine's pending files do.
-#[test]
-fn the_courses_files_count_toward_the_cap_on_staged_files() {
-    let (mut rig, mut actor, at) = restarted_down(cfg());
-    assert_eq!(actor.engine.witnesses.len(), 1, "file 3, after the oldest");
-    rig.commit(4);
-    rig.settle(&mut actor, at.saturating_add(1));
-    assert_eq!(actor.engine.witnesses.len(), 2);
-}
-
 /// A local course stages from what it knows of the WAL and never a bridge, which needs the
 /// replica's newest id: it owes no cap at any step.
 #[test]

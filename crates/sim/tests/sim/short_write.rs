@@ -29,7 +29,19 @@ fn an_upload_acknowledged_short_is_written_again() {
     ];
     ops.extend(std::iter::repeat_n(Op::Tick, 8));
     ops.push(Op::Restore);
-    if let Err(failure) = run_ops(Seed::new(1), &ops, &Opts::default()) {
-        panic!("{failure}");
+    let opts = Opts {
+        trace: true,
+        ..Opts::default()
+    };
+    match run_ops(Seed::new(1), &ops, &opts) {
+        Err(failure) => panic!("{failure}"),
+        // The engine does not take the acknowledgement as given: it calls the upload ambiguous.
+        Ok(report) => assert!(
+            report
+                .trace
+                .iter()
+                .any(|line| line.contains("UploadAmbiguous")),
+            "{report:#?}"
+        ),
     }
 }

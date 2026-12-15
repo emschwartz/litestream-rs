@@ -1,17 +1,16 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index fae1e56cb..e8b4eb3b0 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1179,7 +1179,12 @@ async fn put_step<L: Role, S: Role>(
+@@ -1206,7 +1206,12 @@ async fn put_step<L: Role, S: Role>(
              let stores = (staging, remote);
-             taken(reach, stores, (&token, newest_staged), in_flight).await
+             taken(reach, stores, (&file, newest_staged), in_flight).await
          }
--        outcome => settle_put(state, token.key(), outcome).map(Some),
+-        outcome => settle_put(state, file.key, outcome).map(Some),
 +        outcome => {
 +            if matches!(outcome, Err(PutError::Commit(Fault::UploadAmbiguous))) {
-+                drop(remote.delete(&[token.key()]).await);
++                drop(remote.delete(&[file.key]).await);
 +            }
-+            settle_put(state, token.key(), outcome).map(Some)
++            settle_put(state, file.key, outcome).map(Some)
 +        }
      }
  }

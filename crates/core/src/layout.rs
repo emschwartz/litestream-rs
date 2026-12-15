@@ -347,6 +347,16 @@ pub enum ListedTime {
     LastModified(Timestamp),
 }
 
+impl ListedTime {
+    /// The instant as a bare time, for a gauge that shows it and decides nothing by it.
+    pub(crate) const fn shown(self) -> Timestamp {
+        match self {
+            Self::Created(created) => created.at(),
+            Self::LastModified(at) => at,
+        }
+    }
+}
+
 /// The time a writer recorded as a file's creation, with where it came from. Only stores make
 /// one, so a reader cannot pass a `LastModified` off as exact.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -4146,8 +4146,6 @@ impl Runner {
     fn excused(&self, cause: DegradedCause) -> bool {
         match cause {
             DegradedCause::Stalled(stall) if self.settling => still_imposed(stall),
-            // Once every fault has healed the uploads drain the backlog, so the hold must end.
-            DegradedCause::PendingCapReached => !self.settling,
             // A hole stands until the next snapshot, which may be a day away.
             DegradedCause::ReplicaHole => true,
             DegradedCause::Stalled(_)
@@ -4775,7 +4773,6 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         | DegradedCause::PageSizeChanged { .. }
         | DegradedCause::ConditionalWritesUnsupported
         | DegradedCause::Bug
-        | DegradedCause::PendingCapReached
         | DegradedCause::Stalled(_) => false,
     }
 }
