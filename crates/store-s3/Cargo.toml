@@ -8,8 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# The in-memory S3 (FakeS3), the recorded-fault layer and test-only request edits.
-testing = ["dep:md-5"]
+# The in-memory S3 (FakeS3), the recorded-fault layer, the request builder and readers suites
+# drive a transport with (`probe.rs`), and test-only request edits.
+testing = ["dep:jiff"]
 # Classifies TLS failures from a native-tls reqwest client handed to `ReqwestTransport`.
 native-tls = ["dep:native-tls", "reqwest/native-tls"]
 
@@ -19,22 +20,22 @@ lsr-ltx.workspace = true
 aws-config.workspace = true
 aws-credential-types.workspace = true
 aws-runtime.workspace = true
+aws-sdk-s3.workspace = true
+aws-smithy-async.workspace = true
 aws-sdk-sso.workspace = true
 aws-sdk-sts.workspace = true
-aws-smithy-runtime-api.workspace = true
+aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
+aws-smithy-types = { workspace = true, features = ["http-body-1-x"] }
 aws-types.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 http-body.workspace = true
-hmac.workspace = true
-jiff.workspace = true
-md-5 = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+md-5.workspace = true
 percent-encoding.workspace = true
-rusty-s3.workspace = true
 rustls-pki-types.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true

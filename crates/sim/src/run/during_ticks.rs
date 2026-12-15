@@ -20,7 +20,13 @@
 //!   older of two contents with that content's newer bytes put back, as every history judgment
 //!   is (docs/decisions/D463.md, D585.md).
 //! - `Latest`: a state the history holds, reached no earlier than the replica's newest
-//!   transaction at the start and no later than at the end.
+//!   transaction at the start and no later than at the end. One history gives way: when a put
+//!   in doubt lands late during the restore's life over an id an outside deletion of staging let
+//!   be staged again (docs/decisions/D435.md), and the restore read that key, its pages may differ
+//!   from the start's and pass through the key to no committed state. They are excused only when
+//!   they equal a restore to the id reached made over the replica as it stands, and the same
+//!   restore with the key's newer content put back builds what the judge would hold it to
+//!   otherwise (docs/decisions/D463.md, D585.md; [`Runner::older_landing_explains`]).
 //!
 //! An error is allowed only as `Unstable`, or as a refusal of the plan (a gap, no snapshot, a
 //! target inside a compacted file) when the recorder shows a delete during the restore's life.
@@ -390,7 +396,22 @@ impl Runner {
                 reached,
             } => {
                 let got = restored.reached();
-                if got == *reached && digest != *began {
+                let differs = got == *reached && digest != *began;
+                let excused = (differs || self.w.history.log().find(&digest).is_empty())
+                    && self.older_landing_explains(
+                        active.began,
+                        got,
+                        differs.then_some(*began),
+                        digest,
+                    )?;
+                if excused {
+                    self.report.reach.bump(if differs {
+                        "restore.during.older_landed"
+                    } else {
+                        "restore.during.past_older"
+                    });
+                }
+                if differs && !excused {
                     return Err(fault(DuringFault::Differs));
                 }
                 if got < *reached {
@@ -408,7 +429,7 @@ impl Runner {
                         end: end.get(),
                     }));
                 }
-                if self.w.history.log().find(&digest).is_empty() {
+                if !excused && self.w.history.log().find(&digest).is_empty() {
                     return Err(fault(DuringFault::NotACommit));
                 }
                 Ok(())
@@ -418,6 +439,73 @@ impl Runner {
 }
 
 impl Runner {
+    /// Whether a `Latest` restore that reached `got` and built `digest` is explained by a put in
+    /// doubt that landed late over a key an outside deletion of staging let be sent with two
+    /// contents (docs/decisions/D435.md): the key holds the older content now
+    /// ([`crate::oracle::older_held`]) at or below `got`, with no snapshot between that the
+    /// restore would start from instead; `digest` is what a restore to `got` builds from the
+    /// replica as it stands; and that restore with the key's newer content put back builds
+    /// `differs` when it is given (the pages of the restore at the start, which reached the same
+    /// id and must be a committed state, and then the put of the older content must have landed
+    /// during this restore's life, from recorder event `began`), or else a state the application
+    /// committed (docs/decisions/D463.md).
+    /// Any other difference is not explained.
+    ///
+    /// # Errors
+    /// A bug fault when the replica cannot be read or the repair's restore cannot run.
+    pub(super) fn older_landing_explains(
+        &self,
+        began: usize,
+        got: Txid,
+        differs: Option<Digest>,
+        digest: Digest,
+    ) -> Result<bool, Violation> {
+        let files = crate::oracle::replica_files(&self.w.remote_raw);
+        let older =
+            crate::oracle::older_held(&self.w.remote_raw, &files, &self.w.sent_twice_outside())?;
+        let events = self.w.remote_recorder.events();
+        let landed = |one: &crate::oracle::OlderHeld| {
+            events.iter().skip(began).any(|event| {
+                matches!(event, RecorderEvent::Put { key, digest, .. }
+                    if *key == one.key && *digest == one.held)
+            })
+        };
+        let on_path = older.iter().filter(|o| {
+            o.key.range().max() <= got
+                && o.until.is_none_or(|until| got < until)
+                && (differs.is_none() || landed(o))
+        });
+        let target = RestoreTarget::Txid(got);
+        let mut checked = None;
+        for one in on_path {
+            let now = match checked {
+                Some(now) => now,
+                None => {
+                    let now = crate::history::restored_digest(&self.w.remote_raw, target)?
+                        .is_ok_and(|built| built == (digest, got));
+                    checked = Some(now);
+                    now
+                }
+            };
+            if !now {
+                return Ok(false);
+            }
+            let Some(built) = one.repaired(&self.w.remote_raw, &files, target)? else {
+                continue;
+            };
+            let held = match differs {
+                Some(began) => {
+                    built.digest == began && !self.w.history.log().find(&began).is_empty()
+                }
+                None => !self.w.history.log().find(&built.digest).is_empty(),
+            };
+            if built.reached == got && held {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether, since the recorder held `began` events, a level-0 or snapshot file was put whose
     /// created-at time is before `instant`, the only files `AsOf` admits
     /// (docs/decisions/D476.md). Such a file is an upload that waited in staging, or a snapshot

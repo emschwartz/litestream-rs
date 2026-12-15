@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/short.rs b/crates/core/src/actor/short.rs
-index 64b1cc5e0..82a4328ec 100644
+index 7655eac0b..45afde143 100644
 --- a/crates/core/src/actor/short.rs
 +++ b/crates/core/src/actor/short.rs
-@@ -168,11 +168,6 @@ impl Actor {
+@@ -169,11 +169,6 @@ impl Actor {
                  if matches!(job, Job::Snapshot(_)) {
                      self.engine.maintain.remembered.owe_full();
                  }
@@ -12,5 +12,5 @@ index 64b1cc5e0..82a4328ec 100644
 -                    return self.fault(Task::Maintenance, bug, now);
 -                }
                  let tick = self.run_job(env, &job, now).await;
-                 self.after_job(&job, &tick, after_delete, now);
+                 self.after_job(&job, &tick, after_delete);
                  tick

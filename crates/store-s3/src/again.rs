@@ -30,7 +30,7 @@ use lsr_core::{Again, BoxFuture, Seeing, Seen, StoreError, StoreOp};
 use sha2::{Digest as _, Sha256};
 
 use crate::classify::invalid_data;
-use crate::sigv4::PayloadHash;
+use crate::payload::PayloadHash;
 use crate::transport::{Chunks, TransportError};
 
 /// Bytes one [`Seen`] covers, and so one second read asks for, unless the configuration says

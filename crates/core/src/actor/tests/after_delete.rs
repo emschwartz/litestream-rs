@@ -18,7 +18,7 @@ fn after_delete(count: usize, wake: i64) -> (bool, Option<Timestamp>) {
         event: MaintainedEvent::Deleted(count),
     };
     let tick = actor.ran(event, ts(T0));
-    actor.after_job(&job, &tick, Some(Some(ts(wake))), ts(T0));
+    actor.after_job(&job, &tick, Some(Some(ts(wake))));
     (actor.engine.maintain.stale, actor.engine.maintain.until)
 }
 

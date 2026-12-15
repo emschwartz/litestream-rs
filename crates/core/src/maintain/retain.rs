@@ -573,11 +573,6 @@ pub(super) struct ShortZero {
     /// full listing judges. The short view's level-1 tail starts at the covers of the files
     /// from here on.
     pub(super) settled_min: Option<Txid>,
-    /// Nothing was chosen, and no level-0 file can become deletable by time alone: the file
-    /// that stopped the scan, if one did, ages out only after the newest created-at time,
-    /// which only a new write moves. Until a write, this engine's own job or the next whole
-    /// listing, another check would list and read the same answer.
-    pub(super) settled: bool,
 }
 
 /// The level-0 rule on the files a short listing returned, which are not a whole
@@ -625,7 +620,6 @@ pub(super) fn short_level_zero(
         keys: Vec::new(),
         wake: None,
         settled_min: None,
-        settled: false,
     };
     let files = listed.level(Level::ZERO);
     let (L0Retention::After(age), Some(last_zero)) = (config.l0_retention(), files.last()) else {
@@ -670,7 +664,6 @@ pub(super) fn short_level_zero(
     let mut keys: Vec<FileKey> = Vec::new();
     let mut wake = None;
     let mut settled_min = last_zero.key.range().min();
-    let mut ages = false;
     // Level 1 starts above whatever history the snapshot it started from holds, and a level
     // grows only upwards, so no level-1 file will ever cover a level-0 file that ends below the
     // first listed one. Such a file (the first files of a replica) is left to the whole
@@ -694,7 +687,6 @@ pub(super) fn short_level_zero(
         let by_keys = by_keys(&scan, &cover, info);
         if after(created, anchor, age) {
             let aged = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
-            ages = aged.is_some();
             if by_keys {
                 wake = aged;
             }
@@ -706,7 +698,6 @@ pub(super) fn short_level_zero(
         }
     }
     ShortZero {
-        settled: keys.is_empty() && !ages,
         keys,
         wake,
         settled_min: Some(settled_min),

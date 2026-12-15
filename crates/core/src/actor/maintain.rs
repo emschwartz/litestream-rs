@@ -447,7 +447,7 @@ impl Actor {
                 return tick;
             }
         };
-        let stamp = self.kept.clock.map_or(now, EngineClock::stamp_floor);
+        let stamp = self.stamp(env.clock.wall());
         match Snapshotting::begin(&proof, &mut *env.wal, env.remote, stamp).await {
             Ok(snapshot) => {
                 let sliced = Sliced::Snapshot(snapshot);
@@ -516,7 +516,7 @@ impl Actor {
                     Err(outcome) => {
                         notice_refused_input(&mut *env.notice, &outcome);
                         let tick = self.job_ended(&job, outcome, now);
-                        self.after_job(&job, &tick, None, now);
+                        self.after_job(&job, &tick, None);
                         return Some(tick);
                     }
                 }

@@ -486,14 +486,24 @@ fn throttle_waits(report: &RunReport) -> Result<(), String> {
     let mut began = None;
     let mut waiting: Option<lsr_ltx::Timestamp> = None;
     let mut early = 0_u32;
+    // How far the engine's time runs ahead of the tick times: the sum of the clock's steps back.
+    let mut lead = 0_i64;
     for seen in &report.seen {
         match seen {
+            Seen::Event(Event::Clamped(clamped)) => {
+                lead = lead.saturating_add(
+                    clamped
+                        .prev
+                        .unix_millis()
+                        .saturating_sub(clamped.now.unix_millis()),
+                );
+            }
             Seen::Tick {
                 at, remote_calls, ..
             } => {
                 began = Some(*at);
                 if let Some(until) = waiting {
-                    if *at < until {
+                    if at.unix_millis().saturating_add(lead) < until.unix_millis() {
                         early = early.saturating_add(1);
                         if *remote_calls != 0 {
                             return Err(format!(
@@ -514,6 +524,8 @@ fn throttle_waits(report: &RunReport) -> Result<(), String> {
                 ..
             }) => {
                 let at = began.ok_or("a retry with no tick before it")?;
+                let at =
+                    lsr_ltx::Timestamp::from_unix_millis(at.unix_millis().saturating_add(lead));
                 let wait = backoff_wait(
                     Backoff::After(*named),
                     std::num::NonZeroU32::MIN,

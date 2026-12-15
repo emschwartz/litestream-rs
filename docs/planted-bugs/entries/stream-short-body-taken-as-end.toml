@@ -1,9 +1,9 @@
-# A restore's GET whose connection ends before the length it declared is taken as the end of
-# the object, so the decoder sees a short file instead of a failure the retry goes on from.
+# A restore's GET whose connection ends short of the span it asked for, on an answer with no
+# Content-Length, is taken as the end of the object, so the decoder sees a short file instead of a
+# failure the retry goes on from.
 name = "stream-short-body-taken-as-end"
 fix = "claude/restore-requests"
 package = "lsr-store-s3"
 tests = [
-    "stream::cases::a_body_short_of_its_length_fails",
-    "store::cases::a_stream_cut_short_fails_where_the_body_ends",
+    "stream::cases::a_span_with_no_length_that_ends_short_fails",
 ]
