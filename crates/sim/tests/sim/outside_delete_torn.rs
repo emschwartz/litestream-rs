@@ -138,5 +138,7 @@ fn an_as_of_restore_across_the_accepted_overwrite_gives_no_later_commit() {
             report.reach.get("judge.torn_replace.outside_staged_delete"),
             1
         );
+        // The restore met the second content: nothing else here makes one plan again.
+        assert!(report.reach.get("restore.during.replanned") >= 1);
     }
 }
