@@ -1059,3 +1059,20 @@ fn no_course_begins_below_the_files_a_failed_boot_dropped() {
     );
     assert!(!course);
 }
+
+/// A takeover record holds a course back only past what staging holds: staging whole through it
+/// lost nothing, so an outage must not leave the WAL to grow.
+#[test]
+fn a_course_begins_when_staging_reaches_the_takeover_record() {
+    for (through, begins) in [(2, true), (3, true), (4, false)] {
+        let (mut rig, mut actor) = caught_up();
+        stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
+        assert_eq!(staged(&rig).last(), Some(&3));
+        down(&rig);
+        let mut actor = Actor::new(cfg());
+        actor.remember_takeover(TakeoverRecord::through(Txid::new(through).unwrap()));
+        let at = (T0 + 1_000).saturating_add(bound());
+        run(&mut rig, &mut actor, T0 + 1_000, at);
+        assert_eq!(is_local(&actor), begins, "a record through {through}");
+    }
+}
