@@ -11,7 +11,11 @@
 //! What is judged is fixed when the restore starts, by a restore of the same target that runs to
 //! its end then:
 //!
-//! - `Txid`: the pages must equal that restore's exactly, whatever compacted since.
+//! - `Txid`: the pages must equal that restore's exactly, whatever compacted since. One history
+//!   gives way, here and for `Latest`: the overwrite docs/decisions/D604.md accepts, when the
+//!   engine's replace landed during the restore's life (docs/decisions/D670.md;
+//!   [`Runner::newer_landing_explains`]). It never excuses an `AsOf` restore, which stays held to
+//!   the as-of bound below.
 //! - `AsOf`: the same, unless the restore reports it took an earlier state because the instant
 //!   fell inside a file compacted since ([`lsr_core::Restored::inside_file`]), or the run put a
 //!   file stamped before the instant during the restore's life, or the run's level-0
@@ -367,6 +371,16 @@ impl Runner {
                     return Ok(());
                 }
                 let RestoreTarget::AsOf(at) = target else {
+                    let start = (*want, *began);
+                    if self.newer_landing_explains(
+                        target,
+                        active.began,
+                        start,
+                        (digest, restored.reached()),
+                    )? {
+                        self.report.reach.bump("restore.during.newer_landed");
+                        return Ok(());
+                    }
                     return Err(fault(DuringFault::Differs));
                 };
                 if restored.inside_file().is_some() {
@@ -401,6 +415,17 @@ impl Runner {
             } => {
                 let got = restored.reached();
                 let differs = got == *reached && digest != *began;
+                if differs
+                    && self.newer_landing_explains(
+                        target,
+                        active.began,
+                        (*began, *reached),
+                        (digest, got),
+                    )?
+                {
+                    self.report.reach.bump("restore.during.newer_landed");
+                    return Ok(());
+                }
                 let excused = (differs || self.w.history.log().find(&digest).is_empty())
                     && self.older_landing_explains(
                         active.began,
@@ -532,6 +557,69 @@ impl Runner {
                 None => !self.w.history.log().find(&built.digest).is_empty(),
             };
             if built.reached == got && held {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the overwrite docs/decisions/D604.md accepts explains a restore that gave the
+    /// pages and transaction `got` where the restore at its start, at recorder length `began`,
+    /// gave `start`. A key the runner excused for that overwrite
+    /// ([`World::torn_replaced`](crate::world::World)) holds two contents, and the restore read it
+    /// after the second landed over the first. All of these must hold:
+    /// - the target is `Latest` or `Txid`. An `AsOf` restore that reads the second content can give
+    ///   a commit made after the instant, which is wrong whatever the store did
+    ///   (docs/decisions/D670.md);
+    /// - the replica was sent exactly two contents for the key, each naming a commit, the second
+    ///   the newer one, and the second first landed during this restore's life;
+    /// - the pages are a committed state, and what a restore to that transaction builds from the
+    ///   replica as it stands;
+    /// - the same restore with the key's first content put back gives exactly what the start's did,
+    ///   pages and transaction, a committed state too. So both restores reached the same
+    ///   transaction, and the key lies on the way to it.
+    ///
+    /// # Errors
+    /// A bug fault when the replica cannot be read or a restore cannot run.
+    pub(super) fn newer_landing_explains(
+        &self,
+        target: RestoreTarget,
+        began: usize,
+        start: (Digest, Txid),
+        got: (Digest, Txid),
+    ) -> Result<bool, Violation> {
+        let committed = |digest: &Digest| !self.w.history.log().find(digest).is_empty();
+        if matches!(target, RestoreTarget::AsOf(_)) || !committed(&start.0) || !committed(&got.0) {
+            return Ok(false);
+        }
+        let to = RestoreTarget::Txid(got.1);
+        let remote = &self.w.remote_raw;
+        let files = crate::oracle::replica_files(remote);
+        let events = self.w.remote_recorder.events();
+        for sent in self.w.sent_twice_outside() {
+            let key = sent.key;
+            // A course stages what came after the first content, so its commit is the newer.
+            let [(first, Some(older)), (second, Some(newer))] = sent.contents.as_slice() else {
+                continue;
+            };
+            let landed = events.iter().position(|event| {
+                matches!(event, RecorderEvent::Put { key: put, digest, .. }
+                    if *put == key && digest == second)
+            });
+            if !self.w.torn_replaced.contains(&key)
+                || newer <= older
+                || landed.is_none_or(|at| at < began)
+            {
+                continue;
+            }
+            let Some(body) = self.w.remote_recorder.body(&key, *first) else {
+                continue;
+            };
+            let now = crate::history::restored_digest(remote, to)?;
+            let before = crate::oracle::restored_with(remote, &files, (key, &body), to)?;
+            if now.is_ok_and(|built| built == got)
+                && before.is_some_and(|built| (built.digest, built.reached) == start)
+            {
                 return Ok(true);
             }
         }

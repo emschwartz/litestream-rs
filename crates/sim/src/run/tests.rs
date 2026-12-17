@@ -3,6 +3,7 @@ use super::*;
 mod held_back;
 mod late;
 mod late_landing;
+mod newer_landing;
 mod torn_replace;
 mod wal_backlog;
 

@@ -97,14 +97,28 @@ impl OlderHeld {
         files: &[FileInfo],
         target: RestoreTarget,
     ) -> Result<Option<crate::restores::Built>, Violation> {
-        if self.newer.is_none() {
+        let Some(newer) = self.newer.as_ref() else {
             return Ok(None);
-        }
-        let store = copy_of(remote, files, files.iter().map(|f| f.key), Some(self))?;
-        Ok(crate::restores::run(&store, target)?
-            .ok()
-            .map(|(built, _)| built))
+        };
+        restored_with(remote, files, (self.key, newer), target)
     }
+}
+
+/// The restore of `target` over a copy of `remote` (listed as `files`) whose key `put_back.0`
+/// holds the bytes `put_back.1`: `None` when that restore fails.
+///
+/// # Errors
+/// A bug fault when the copy cannot be made or the restore publishes nothing.
+pub(crate) fn restored_with(
+    remote: &crate::remote::Bucket,
+    files: &[FileInfo],
+    put_back: (FileKey, &[u8]),
+    target: RestoreTarget,
+) -> Result<Option<crate::restores::Built>, Violation> {
+    let store = copy_of(remote, files, files.iter().map(|f| f.key), Some(put_back))?;
+    Ok(crate::restores::run(&store, target)?
+        .ok()
+        .map(|(built, _)| built))
 }
 
 /// The keys of `sent_twice` whose copy in `remote` (listed as `files`) holds the older of
@@ -165,12 +179,12 @@ pub(crate) fn older_held(
 }
 
 /// A fresh store holding `keys` of `remote` (listed as `files`), each with the bytes and the
-/// created-at time the replica holds, except `older`'s key, which holds its newer content.
+/// created-at time the replica holds, except the key `put_back` names, which holds its bytes.
 fn copy_of(
     remote: &crate::remote::Bucket,
     files: &[FileInfo],
     keys: impl Iterator<Item = FileKey>,
-    older: Option<&OlderHeld>,
+    put_back: Option<(FileKey, &[u8])>,
 ) -> Result<MemStore, Violation> {
     let fail = |what: &dyn std::fmt::Display| bug_fault(format!("copying a chain: {what}"));
     let store = MemStore::new();
@@ -182,12 +196,9 @@ fn copy_of(
         let created = file
             .created_at()
             .map_or(Timestamp::from_unix_millis(0), |c| c.at());
-        let bytes = match older
-            .filter(|o| o.key == key)
-            .and_then(|o| o.newer.as_ref())
-        {
-            Some(newer) => newer.to_vec(),
-            None => {
+        let bytes = match put_back {
+            Some((put, bytes)) if put == key => bytes.to_vec(),
+            Some(_) | None => {
                 let len = u32::try_from(file.size)
                     .ok()
                     .and_then(ReadLen::new)
