@@ -821,9 +821,13 @@ const REPLICA_INPUT_PAGES: u32 = 100;
 /// What a merge holds for each replica input besides its window: a page waiting to be merged,
 /// the decoder's page and frame, and the held GET's connection with the client's read buffer,
 /// which hyper grows up to 408 KiB while a body arrives faster than it is taken (reqwest has no
-/// setting for it; `docs/decisions/D589.md`). Measured: 229 KiB an input at 64 inputs and
-/// 418 KiB at 128 (35.4 MiB and 73.3 MiB in all).
-const PER_REPLICA_INPUT: usize = 448 * KIB;
+/// setting for it; `docs/decisions/D589.md`). How much it grows depends on how the kernel
+/// hands the body over, so a run holds anywhere from 220 to 475 KiB an input. The ceiling is
+/// the sum: the read buffer's 408 KiB (an input's 400 KiB body fits in it whole), the SDK
+/// body's two 16 KiB pieces (`sdk::Reading`: its read buffer and the copy it hands on), the
+/// merge's page, the decoder's page and its frame (about 12 KiB), 452 KiB, and 60 KiB for the
+/// response head and allocator rounding: half a MiB (`docs/decisions/D634.md`).
+const PER_REPLICA_INPUT: usize = 512 * KIB;
 
 /// The peak live heap of a compaction above level 1 that reads `inputs` level-1 files through
 /// the real client, each over one GET held for the whole merge (Go's compactor holds one
