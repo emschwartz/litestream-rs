@@ -561,7 +561,10 @@ impl Runner {
             return frames;
         }
         let size = u64::try_from(self.w.sqlite.page_size().bytes()).unwrap_or(u64::MAX);
-        let held = end.saturating_sub(32) / size.saturating_add(24);
+        let held = end
+            .saturating_sub(32)
+            .checked_div(size.saturating_add(24))
+            .unwrap_or(0);
         frames.saturating_sub(u32::try_from(held).unwrap_or(u32::MAX))
     }
 
