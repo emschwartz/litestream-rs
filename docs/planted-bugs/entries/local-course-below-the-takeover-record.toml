@@ -1,0 +1,8 @@
+# The local course begins below the takeover record: a boot deleted staged files the replica holds
+# and then failed, and the course stages other changes under their ids. A boot that then reads the
+# replica's newest file torn uploads the course's file over it (docs/decisions/D643.md).
+name = "local-course-below-the-takeover-record"
+fix = "claude/cut-bridge"
+package = "lsr-core"
+tests = ["no_course_begins_below_the_files_a_failed_boot_dropped"]
+unaided_miss = "It needs a staged file below the newest one lost, a boot that cannot link the newest and then fails for 15 seconds, and a last boot that reads the replica's newest file torn; one fresh seed in thousands drew it."
