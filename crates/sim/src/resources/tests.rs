@@ -106,16 +106,16 @@ fn broken(window: &IdleWindow) -> Option<Bound> {
 #[test]
 fn an_engine_at_rest_stages_nothing_and_checkpoints_nothing() {
     let mut window = IdleWindow::after(Rest::Until);
-    window.add(&stats(Some(Event::Idle)), Rest::Until);
+    window.add(&stats(Some(Event::Idle)), Rest::Until, false);
     assert_eq!(broken(&window), None);
     let mut staged = stats(Some(Event::Idle));
     staged.staging.commits = 1;
-    window.add(&staged, Rest::Until);
+    window.add(&staged, Rest::Until, false);
     assert_eq!(broken(&window), Some(Bound::IdleFiles));
     let mut checkpointed = stats(Some(Event::Idle));
     checkpointed.checkpoints = 1;
     let mut window = IdleWindow::after(Rest::Until);
-    window.add(&checkpointed, Rest::Until);
+    window.add(&checkpointed, Rest::Until, false);
     assert_eq!(broken(&window), Some(Bound::IdleCheckpoints));
 }
 
@@ -123,17 +123,17 @@ fn an_engine_at_rest_stages_nothing_and_checkpoints_nothing() {
 #[test]
 fn a_listing_after_a_wait_for_a_wal_change_is_unasked() {
     let mut window = IdleWindow::after(Rest::WalChange);
-    window.add(&stats(Some(Event::Idle)), Rest::Until);
-    window.add(&pass(1), Rest::WalChange);
+    window.add(&stats(Some(Event::Idle)), Rest::Until, false);
+    window.add(&pass(1), Rest::WalChange, false);
     assert_eq!(broken(&window), None);
-    window.add(&pass(1), Rest::WalChange);
+    window.add(&pass(1), Rest::WalChange, false);
     assert_eq!(broken(&window), Some(Bound::IdleLists));
 }
 
 /// Five minutes hold 3 retention checks, and at most one opening of the snapshot's window and one
 /// whole listing: 5 waits that may list for nothing. One more is an engine that lists more often
-/// than its schedule says. A wait that put a file paid for itself; one that only deleted, or began
-/// an upload it never finished, did not.
+/// than its schedule says. A wait that put a file paid for itself, and so did one that removed a
+/// file; one that deleted what was not there, or began an upload it never finished, did not.
 #[test]
 fn announced_waits_that_list_are_held_to_the_timers() {
     let mut put = stats(None);
@@ -142,17 +142,18 @@ fn announced_waits_that_list_are_held_to_the_timers() {
     deleted.remote.deletes = 1;
     let mut abandoned = pass(2);
     abandoned.remote.written_bytes = 10;
-    for last in [pass(2), deleted, abandoned] {
+    for last in [pass(2), deleted.clone(), abandoned] {
         let mut window = IdleWindow::after(Rest::Until);
         for _ in 0..5 {
-            window.add(&last, Rest::Until);
+            window.add(&last, Rest::Until, false);
         }
         for _ in 0..3 {
-            window.add(&pass(2), Rest::Working);
-            window.add(&put, Rest::Until);
+            window.add(&pass(2), Rest::Working, false);
+            window.add(&put, Rest::Until, false);
+            window.add(&deleted, Rest::Until, true);
         }
         assert_eq!(broken(&window), None);
-        window.add(&last, Rest::Until);
+        window.add(&last, Rest::Until, false);
         assert_eq!(broken(&window), Some(Bound::IdleWakes));
     }
 }
@@ -163,10 +164,10 @@ fn announced_waits_that_list_are_held_to_the_timers() {
 fn waits_that_list_nothing_are_held_to_the_schedule() {
     let mut window = IdleWindow::after(Rest::Until);
     for _ in 0..26 {
-        window.add(&stats(Some(Event::Idle)), Rest::Until);
+        window.add(&stats(Some(Event::Idle)), Rest::Until, false);
     }
     assert_eq!(broken(&window), None);
-    window.add(&stats(Some(Event::Idle)), Rest::Until);
+    window.add(&stats(Some(Event::Idle)), Rest::Until, false);
     assert_eq!(broken(&window), Some(Bound::IdleWaits));
 }
 
@@ -178,10 +179,10 @@ fn files_put_at_rest_are_held_to_the_windows() {
     let mut put = pass(2);
     put.remote.commits = 1;
     for _ in 0..15 {
-        window.add(&put, Rest::Until);
+        window.add(&put, Rest::Until, false);
     }
     assert_eq!(broken(&window), None);
-    window.add(&put, Rest::Until);
+    window.add(&put, Rest::Until, false);
     assert_eq!(broken(&window), Some(Bound::IdlePuts));
 }
 
@@ -193,10 +194,10 @@ fn one_wait_buys_two_listing_passes() {
     let mut began = pass(2);
     began.remote.written_bytes = 10;
     for tick in [pass(2), began, pass(2), pass(10)] {
-        window.add(&tick, Rest::Working);
+        window.add(&tick, Rest::Working, false);
     }
     assert_eq!(broken(&window), None);
-    window.add(&pass(2), Rest::Until);
+    window.add(&pass(2), Rest::Until, false);
     assert_eq!(broken(&window), Some(Bound::IdlePasses));
 }
 

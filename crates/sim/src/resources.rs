@@ -299,7 +299,7 @@ const PASSES_A_WAKE: u64 = 2;
 /// The bounds on a stretch of ticks in which the app did nothing and the engine is at rest. A
 /// listing is billed, so each must answer to a wait the engine announced, and the waits to the
 /// engine's schedule: no listing after a wait for a WAL change, no more than [`PASSES_A_WAKE`]
-/// for one wait, and no more waits that listed and put no file than the timers came due, nor
+/// for one wait, and no more waits that listed and changed no file than the timers came due, nor
 /// waits of any kind than the timers and the windows did. Nor may jobs repeat: no more files go
 /// up than the windows came due.
 #[derive(Debug)]
@@ -311,7 +311,7 @@ pub struct IdleWindow {
     /// Files put on the replica.
     puts: u64,
     /// The announced waits that ended, and of them those that led to a job: some tick before the
-    /// next wait put a file. A delete is no such job: the retention check that found it is a timer.
+    /// next wait put a file, or removed one that was there (each can go only once).
     wakes: u64,
     jobs: u64,
     /// Those of the same two that listed first.
@@ -345,8 +345,8 @@ impl IdleWindow {
         }
     }
 
-    /// Adds one tick, which ended in `rest`.
-    pub fn add(&mut self, stats: &TickStats, rest: Rest) {
+    /// Adds one tick, which ended in `rest`; `removed` when the replica holds fewer files after it.
+    pub fn add(&mut self, stats: &TickStats, rest: Rest, removed: bool) {
         self.staged = self.staged.saturating_add(stats.staging.commits);
         self.checkpoints = self
             .checkpoints
@@ -372,7 +372,7 @@ impl IdleWindow {
         if moved(stats) {
             self.passes = 0;
         }
-        if stats.remote.commits > 0 && std::mem::take(&mut self.idle_wake) {
+        if (stats.remote.commits > 0 || removed) && std::mem::take(&mut self.idle_wake) {
             self.jobs = self.jobs.saturating_add(1);
             let listed = u64::from(self.wake_listed);
             self.listed_jobs = self.listed_jobs.saturating_add(listed);

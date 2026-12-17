@@ -115,6 +115,7 @@ impl Runner {
         let mut faulted = false;
         let mut to = from;
         for _ in 0..IDLE_TICKS {
+            let held = self.w.remote_raw.stored().len();
             let (step, stats) = self.step(None)?;
             if self.ends_idle(&step)? {
                 return Ok(true);
@@ -123,7 +124,8 @@ impl Runner {
             if faulted {
                 break;
             }
-            window.add(&stats, self.rest);
+            let removed = self.w.remote_raw.stored().len() < held;
+            window.add(&stats, self.rest, removed);
             to = self.now();
         }
         let every = actor_config().checkpoint.interval.unwrap_or(Duration::MAX);
