@@ -255,6 +255,17 @@ fn s3(
         let (at, text) = (at.key("url"), *text);
         found.notes.push(Note { at, text });
     }
+    // The file's top-level region beats the url's own, as in Go, whose doctor warns of it.
+    if s3.region_inherited()
+        && let Some(url_region) = url.as_ref().and_then(S3Url::region)
+        && s3.region() != Some(url_region)
+    {
+        let at = at.key("url");
+        found.notes.push(Note {
+            at,
+            text: "the top-level region overrides the region of this url; set region on the replica, or remove it from the top level",
+        });
+    }
     let over = S3Overrides {
         bucket: s3.bucket(),
         path: replica.path(),

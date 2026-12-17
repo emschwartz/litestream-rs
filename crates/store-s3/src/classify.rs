@@ -16,11 +16,12 @@
 //! | `AccessDenied`, `AllAccessDisabled`, a 403 with no code or another code; `KMS.DisabledException`, `KMS.InvalidKeyUsageException`, `KMS.KMSInvalidStateException`, `KMS.NotFoundException` (400) | `Denied` |
 //! | `RequestTimeTooSkewed`, `ExpiredRequest` | `Denied` |
 //! | `NoSuchBucket`, any status, keyed or not | `Denied` |
+//! | a 301, `PermanentRedirect`, `IncorrectEndpoint`, or `AuthorizationHeaderMalformed` naming a region: the signing region is not the bucket's | `Denied`, saying which region to set |
 //! | a TLS handshake or certificate failure | `Denied` |
 //! | `InvalidObjectState` (403, an archived object) | `Refused` |
 //! | 429 or `SlowDown` | `Throttled` |
 //! | 404 on a keyed request with `NoSuchKey` or no code | `NotFound` |
-//! | other 404, 501, 3xx, other 4xx, `InvalidDigest`, `InvalidRange`, `NoSuchUpload` | `Refused` |
+//! | other 404, 501, other 3xx, other 4xx, `InvalidDigest`, `InvalidRange`, `NoSuchUpload` | `Refused` |
 //! | 400 `BadDigest` or `XAmzContentSHA256Mismatch`; 400 `InvalidPart` (a part's ETag is not the one the store holds) | `Corrupt` |
 //! | 408, 5xx, a body cut short (any status), a timeout, reset, refused connection or other I/O | `Transient` |
 //!
@@ -94,6 +95,11 @@ pub enum S3Code {
     NotImplemented,
     /// `XMinioInvalidResourceName`: MinIO takes no name with a `.` or `..` segment.
     InvalidResourceName,
+    /// `IncorrectEndpoint` or `PermanentRedirect`: the bucket lives in another region.
+    WrongRegion,
+    /// `AuthorizationHeaderMalformed`: S3 sends it for a signing region that is not the bucket's, and
+    /// for other faults in the header.
+    AuthorizationMalformed,
     /// Any code not listed.
     Other,
 }
@@ -129,6 +135,8 @@ impl S3Code {
             "ConditionalRequestConflict" => Self::ConditionalRequestConflict,
             "NotImplemented" => Self::NotImplemented,
             "XMinioInvalidResourceName" => Self::InvalidResourceName,
+            "IncorrectEndpoint" | "PermanentRedirect" => Self::WrongRegion,
+            "AuthorizationHeaderMalformed" => Self::AuthorizationMalformed,
             _ => Self::Other,
         }
     }
@@ -169,6 +177,8 @@ impl S3Code {
             | Self::ConditionalRequestConflict
             | Self::NotImplemented
             | Self::InvalidResourceName
+            | Self::WrongRegion
+            | Self::AuthorizationMalformed
             | Self::Other => false,
         }
     }
@@ -191,6 +201,42 @@ fn denial_of(r: &HttpResponse) -> Denial {
         return Denial::said(&format!("HTTP status {}", r.status()));
     }
     Denial::new(code, message.unwrap_or(""))
+}
+
+/// The refusal for a request signed for a region the bucket is not in: a 301, `PermanentRedirect`
+/// or `IncorrectEndpoint`, or `AuthorizationHeaderMalformed` that names a region. It names the
+/// region S3 reported (`x-amz-bucket-region`, else the body's `<Region>`) and says to set `region`,
+/// since litestream-rs never asks the bucket where it is (`docs/decisions/D634.md`). A bucket
+/// region that is not a plain name is not repeated.
+fn wrong_region(r: &HttpResponse, code: Option<S3Code>) -> Option<Denial> {
+    let body = std::str::from_utf8(r.body()).unwrap_or("");
+    let reported = r
+        .header("x-amz-bucket-region")
+        .or_else(|| body_element(body, "Region"))
+        .map(str::trim)
+        .filter(|region| {
+            !region.is_empty()
+                && region.len() <= 32
+                && region
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+    let wrong = r.status() == 301
+        || code == Some(S3Code::WrongRegion)
+        || (code == Some(S3Code::AuthorizationMalformed) && reported.is_some());
+    if !wrong {
+        return None;
+    }
+    let message = match reported {
+        Some(region) => format!(
+            "the bucket is in region {region}; set region: {region} on the replica, or ?region={region} on its url"
+        ),
+        None => {
+            "the bucket is in another region; set region on the replica, or ?region= on its url"
+                .to_owned()
+        }
+    };
+    Some(Denial::new(body_element(body, "Code"), &message))
 }
 
 /// `Retry-After` as whole seconds. The HTTP-date form is ignored.
@@ -234,6 +280,9 @@ pub fn classify(
             op,
             retry_after: retry_after(r),
         });
+    }
+    if let Some(denial) = wrong_region(r, code) {
+        return Err(StoreError::Denied { op, denial });
     }
     if code.is_some_and(S3Code::is_denial) {
         return Err(StoreError::Denied {
@@ -353,6 +402,8 @@ pub fn error_in_ok_body(op: StoreOp, key: &FileKey, r: &HttpResponse) -> Option<
         | S3Code::ConditionalRequestConflict
         | S3Code::NotImplemented
         | S3Code::InvalidResourceName
+        | S3Code::WrongRegion
+        | S3Code::AuthorizationMalformed
         | S3Code::Other => invalid_data(op),
     };
     Some(err)
@@ -722,13 +773,117 @@ mod tests {
                 }),
             ),
             (
-                resp(301, None, None),
+                resp(307, None, None),
                 Err(StoreError::Refused {
                     op: OP,
-                    status: 301,
+                    status: 307,
                 }),
             ),
         ]);
+    }
+
+    fn region_answer(
+        status: u16,
+        code: Option<&str>,
+        header: Option<&str>,
+        body_region: Option<&str>,
+    ) -> HttpResponse {
+        let headers = header
+            .map(|region| ("X-Amz-Bucket-Region".to_owned(), region.to_owned()))
+            .into_iter()
+            .collect();
+        let body = match (code, body_region) {
+            (None, None) => String::new(),
+            (code, region) => format!(
+                "<Error>{}<Message>m</Message>{}</Error>",
+                code.map(|c| format!("<Code>{c}</Code>"))
+                    .unwrap_or_default(),
+                region
+                    .map(|r| format!("<Region>{r}</Region>"))
+                    .unwrap_or_default()
+            ),
+        };
+        HttpResponse::new(status, headers, body.into_bytes(), true)
+    }
+
+    fn said(response: &HttpResponse) -> (Option<String>, String) {
+        match classify(OP, None, None, response) {
+            Err(StoreError::Denied { denial, .. }) => (
+                denial.code().map(str::to_owned),
+                denial.message().to_owned(),
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A signing region that is not the bucket's is a refusal that names the region S3 reported
+    /// and says to set `region`, whichever way S3 answers: a 301, `IncorrectEndpoint`, or
+    /// `AuthorizationHeaderMalformed`.
+    #[test]
+    fn a_wrong_region_names_the_region_s3_reported() {
+        let named = "the bucket is in region eu-west-1; set region: eu-west-1 on the replica, or ?region=eu-west-1 on its url";
+        for response in [
+            region_answer(301, Some("PermanentRedirect"), Some("eu-west-1"), None),
+            region_answer(301, None, Some("eu-west-1"), None),
+            region_answer(400, Some("IncorrectEndpoint"), Some("eu-west-1"), None),
+            region_answer(
+                400,
+                Some("AuthorizationHeaderMalformed"),
+                Some("eu-west-1"),
+                None,
+            ),
+            region_answer(
+                400,
+                Some("AuthorizationHeaderMalformed"),
+                None,
+                Some("eu-west-1"),
+            ),
+        ] {
+            assert_eq!(said(&response).1, named, "{response:?}");
+        }
+        assert_eq!(
+            said(&region_answer(
+                400,
+                Some("AuthorizationHeaderMalformed"),
+                Some("eu-west-1"),
+                None
+            ))
+            .0,
+            Some("AuthorizationHeaderMalformed".to_owned())
+        );
+    }
+
+    /// With no region reported the refusal still says to set one; a reported name that is not a
+    /// plain region name is not repeated; an `AuthorizationHeaderMalformed` that names no region
+    /// is another fault and stays what it was.
+    #[test]
+    fn a_wrong_region_without_a_usable_region_still_says_to_set_one() {
+        let unnamed =
+            "the bucket is in another region; set region on the replica, or ?region= on its url";
+        assert_eq!(said(&region_answer(301, None, None, None)).1, unnamed);
+        assert_eq!(
+            said(&region_answer(301, None, Some("eu west/1\n"), None)).1,
+            unnamed
+        );
+        assert_eq!(
+            said(&region_answer(
+                400,
+                Some("IncorrectEndpoint"),
+                Some(&"x".repeat(33)),
+                None
+            ))
+            .1,
+            unnamed
+        );
+        assert_eq!(
+            classify(
+                OP,
+                None,
+                None,
+                &region_answer(400, Some("AuthorizationHeaderMalformed"), None, None)
+            ),
+            refused(400)
+        );
     }
 
     /// The answers a real provider gave to a read signed an hour in the past and an hour ahead

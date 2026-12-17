@@ -246,22 +246,31 @@ impl CredentialChain {
 }
 
 /// The shared files' text, by Go's paths and rules (the module doc).
-struct SharedFiles {
+pub(crate) struct SharedFiles {
     config: Option<(PathBuf, String)>,
     credentials: Option<(PathBuf, String)>,
 }
 
 impl SharedFiles {
     fn read() -> Result<Self, CredentialError> {
+        Self::read_with(&var, std::env::home_dir().as_deref())
+    }
+
+    /// The files by the paths `vars` (an unset or empty variable is unset) and `home` give, so
+    /// the region lookup reads the files of the environment it was handed.
+    pub(crate) fn read_with(
+        vars: &dyn Fn(&str) -> Option<String>,
+        home: Option<&Path>,
+    ) -> Result<Self, CredentialError> {
         Ok(Self {
-            config: read_shared("AWS_CONFIG_FILE", "config")?,
-            credentials: read_shared("AWS_SHARED_CREDENTIALS_FILE", "credentials")?,
+            config: read_shared(vars, home, "AWS_CONFIG_FILE", "config")?,
+            credentials: read_shared(vars, home, "AWS_SHARED_CREDENTIALS_FILE", "credentials")?,
         })
     }
 
     /// Both files, or `only` one, for aws-config. A missing file is an empty one, as
     /// aws-config refuses a set of no files.
-    fn files(&self, only: Option<Only>) -> EnvConfigFiles {
+    pub(crate) fn files(&self, only: Option<Only>) -> EnvConfigFiles {
         let mut files = EnvConfigFiles::builder()
             .include_default_config_file(false)
             .include_default_credentials_file(false);
@@ -334,10 +343,16 @@ impl SharedFiles {
 /// A shared file's path and text: `AWS_CONFIG_FILE` or `AWS_SHARED_CREDENTIALS_FILE` (an empty one
 /// counts as unset, as in Go), else the file under `~/.aws`. Go skips a file it cannot open,
 /// and fails its load on one it opens and cannot read (a directory).
-fn read_shared(name: &str, file: &str) -> Result<Option<(PathBuf, String)>, CredentialError> {
-    let path = var(name)
+fn read_shared(
+    vars: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+    name: &str,
+    file: &str,
+) -> Result<Option<(PathBuf, String)>, CredentialError> {
+    let path = vars(name)
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".aws").join(file)));
+        .or_else(|| home.map(|home| home.join(".aws").join(file)));
     let Some(path) = path else { return Ok(None) };
     Ok(read_path(&path)?.map(|text| (path, text)))
 }
@@ -361,7 +376,7 @@ fn read_path(path: &Path) -> Result<Option<String>, CredentialError> {
 
 /// One of the two shared files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Only {
+pub(crate) enum Only {
     Config,
     Credentials,
 }
@@ -370,7 +385,7 @@ enum Only {
 const KEY_ID: &str = "aws_access_key_id";
 const SECRET: &str = "aws_secret_access_key";
 /// The variable naming the profile; a profile it names must exist.
-const PROFILE_VAR: &str = "AWS_PROFILE";
+pub(crate) const PROFILE_VAR: &str = "AWS_PROFILE";
 /// The profile variable Go reads when [`PROFILE_VAR`] is unset, and aws-config does not.
 const DEFAULT_PROFILE_VAR: &str = "AWS_DEFAULT_PROFILE";
 /// The variable that turns the instance metadata service off.
@@ -409,7 +424,14 @@ fn garbled(value: &str) -> bool {
 /// The profile when `AWS_PROFILE` names none (unset or empty): `AWS_DEFAULT_PROFILE`, else
 /// `default`. aws-config reads neither the second variable nor an empty first one as Go does.
 fn unnamed_profile() -> String {
-    var(DEFAULT_PROFILE_VAR).unwrap_or_else(|| "default".to_owned())
+    unnamed_profile_in(&var)
+}
+
+/// [`unnamed_profile`] by the variables `vars` gives.
+pub(crate) fn unnamed_profile_in(vars: &dyn Fn(&str) -> Option<String>) -> String {
+    vars(DEFAULT_PROFILE_VAR)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "default".to_owned())
 }
 
 fn var(name: &str) -> Option<String> {

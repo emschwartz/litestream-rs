@@ -14,8 +14,11 @@ use thiserror::Error;
 use url::{Host, Url};
 
 use crate::CaFile;
+use crate::region::RegionSource;
 
-/// The region used when none is given (Go: `DefaultRegion`).
+/// The region used when the replica names none and the environment names none either (Go:
+/// `DefaultRegion`, which it uses for a custom endpoint as well). A caller that builds a
+/// configuration from user settings looks at the environment first ([`crate::ambient_region`]).
 pub const DEFAULT_REGION: &str = "us-east-1";
 
 /// Why a configuration was refused. No variant carries the URL, its userinfo
@@ -51,6 +54,10 @@ pub enum ConfigError {
     /// SigV4 credential scope cannot carry.
     #[error("bad region")]
     BadRegion,
+    /// The region the environment names (`AWS_REGION`, `AWS_DEFAULT_REGION` or the profile) is
+    /// not one a SigV4 credential scope can carry. Set `region` on the replica to override it.
+    #[error("the region from {0} is not usable: it holds whitespace, a `/` or a control character")]
+    BadAmbientRegion(RegionSource),
     /// No TLS crypto provider: the application installed none and its build enables ring besides
     /// the aws-lc-rs this crate enables, so rustls cannot pick one.
     #[error(

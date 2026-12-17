@@ -409,6 +409,9 @@ fn build_replica(fields: &Fields, top: &Fields, walk: &mut Walk) -> Option<Repli
         );
     }
     let kind = replica_kind(fields, walk)?;
+    let own_region = fields.string("region", walk);
+    let region_inherited = own_region.is_none();
+    let region = own_region.or_else(|| top.string("region", walk));
     Some(ReplicaConfig {
         kind,
         url: fields.string("url", walk),
@@ -422,7 +425,8 @@ fn build_replica(fields: &Fields, top: &Fields, walk: &mut Walk) -> Option<Repli
         s3: S3Settings {
             access_key_id: either(fields, top, "access-key-id", walk).map(Secret::new),
             secret_access_key: either(fields, top, "secret-access-key", walk).map(Secret::new),
-            region: either(fields, top, "region", walk),
+            region_inherited: region_inherited && region.is_some(),
+            region,
             bucket: either(fields, top, "bucket", walk),
             endpoint: either(fields, top, "endpoint", walk),
             force_path_style: fields
