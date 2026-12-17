@@ -198,6 +198,7 @@ fn named_file(error: &RestoreError, last: FileKey) -> Option<FileKey> {
     match error {
         RestoreError::File { key, .. } => Some(*key),
         RestoreError::Unstable { missing, .. } => Some(*missing),
+        RestoreError::StampedLater(file) => Some(file.key()),
         RestoreError::DatabaseChecksum { .. } => Some(last),
         RestoreError::CreatedAtRepeated { key } => Some(*key),
         RestoreError::Inventory(_)

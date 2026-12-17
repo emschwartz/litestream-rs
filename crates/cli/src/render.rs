@@ -234,6 +234,7 @@ pub fn replan_line(replan: &Replan) -> String {
             "restore: the files after transaction {kept} are gone too ({}); starting the restore over\n",
             plan_outcome(outcome)
         ),
+        Replan::StampedLater(file) => format!("restore: {file}; starting the restore over\n"),
     }
 }
 

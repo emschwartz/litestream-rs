@@ -173,6 +173,46 @@ fn every_file_decodes_verified_under_its_key() {
     }
 }
 
+/// No file Go wrote carries a time in its header later than the time its replica lists for it, at
+/// any level: a merged file's header has its newest input's time and a snapshot's the time it was
+/// made. So a restore to an instant, which holds each planned file to both times, refuses none of
+/// them (docs/decisions/D675.md).
+#[test]
+fn no_file_go_wrote_is_stamped_later_than_it_is_listed() {
+    let mut levels = std::collections::BTreeMap::<(String, u8), usize>::new();
+    for fixture in all_fixtures().expect("list") {
+        let manifest = Manifest::load(&fixture).expect("load");
+        for entry in &manifest.files {
+            let key = parse_rel(&entry.key).expect("key");
+            let path = Manifest::replica_dir(&fixture).join(&entry.key);
+            let mut decoder = ReadDecoder::new(fs::File::open(&path).expect("open"));
+            while decoder.next_event().expect("decode").is_some() {}
+            let verified = decoder.finish().expect("verified");
+            let stamped = verified.header().fields().timestamp;
+            assert!(
+                stamped <= Timestamp::from_unix_millis(entry.created_at_ms),
+                "{} {}: stamped {stamped}, listed {}",
+                fixture.display(),
+                entry.key,
+                entry.created_at_ms
+            );
+            let seen = levels
+                .entry((manifest.go_version.clone(), key.level().get()))
+                .or_default();
+            *seen = seen.saturating_add(1);
+        }
+    }
+    for version in ["v0.5.0", "v0.5.18"] {
+        for level in [0, 1, 9] {
+            let seen = levels.get(&(version.to_owned(), level));
+            assert!(
+                seen.is_some(),
+                "no {version} file at level {level}: {levels:?}"
+            );
+        }
+    }
+}
+
 /// Flipping one byte of any file in the chain makes the restore fail naming that file and
 /// leaves nothing behind. One small fixture per Go version.
 #[test]

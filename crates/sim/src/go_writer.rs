@@ -211,9 +211,9 @@ impl World {
         let Some(bytes) = encoded(fields, &pages, None) else {
             return Ok(false);
         };
-        let at = last
-            .created_at()
-            .map_or_else(|| lsr_core::Clock::now(self.clock.as_ref()), |c| c.at());
+        // Go stores a file with the time in its own header, here the last input's as this writer
+        // holds it, which is not the replica's when the engine put its own file over it.
+        let at = fields.timestamp;
         if inputs.iter().any(|(_, own)| !own) {
             self.go.compacted_mixed = self.go.compacted_mixed.saturating_add(1);
         }
@@ -255,10 +255,7 @@ impl World {
                 continue;
             };
             if bytes.len() == old.len() && bytes != old {
-                let when = info
-                    .created_at()
-                    .map_or_else(|| lsr_core::Clock::now(self.clock.as_ref()), |c| c.at());
-                self.go_commit(info.key, bytes, when)?;
+                self.go_commit(info.key, bytes, file.fields.timestamp)?;
                 self.go.same_size = self.go.same_size.saturating_add(1);
                 return Ok(true);
             }

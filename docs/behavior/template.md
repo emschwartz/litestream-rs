@@ -46,7 +46,7 @@ Each guarantee is stated as something an outside observer can check, the conditi
 | G0 a restore of the latest state succeeds and is not older than what health reported | Yes | UP-11 (unseen case), MAINT-11, D2 (accepted) |
 | G1 a successful restore is a committed state | Hazards, none with a test that fails on main in the gate | BOOT-19 (accepted, as Go does it, D173), BOOT-18 (a lagging listing, cut by D173) |
 | G2 latest does not go backwards unreported | None shown on main | The exceptions' signals can be missing after a bucket rollback (D17, CHK-4) |
-| G3 as-of returns nothing begun after the instant | None since #98 | Checked by the simulator's per-read clock since C7 was fixed (RUN-25, RUN-26) |
+| G3 as-of returns nothing begun after the instant | None since D675 (a file replaced during the restore); before that, #98 | Checked by the simulator's per-read clock since C7 was fixed (RUN-25, RUN-26) |
 | G4 lag | No tested bound | N1 |
 | G7 health is not clean while replication is halted | Yes | N1 |
 
@@ -121,9 +121,9 @@ After a rewind the replica still holds the lost branch. Its transactions stay re
 
 ### G3. A restore as of an instant contains no commit that began after the instant
 
-**Statement.** A successful `restore` as of instant `t` contains no commit that began after `t` by the host's clock. This is the form the history judge checks since commit 938dbe7. The mechanism: the planner applies only files recorded as created strictly before `t`; a level-0 file is stamped after the committed read that bounds it (#98), so its stamp is not earlier than any commit it carries; a merged file carries its newest input's time. **G3 is an upper bound only.** Any older state satisfies it. How old the answer may be is governed by lag (G4), by outages, and by retention.
+**Statement.** A successful `restore` as of instant `t` contains no commit that began after `t` by the host's clock. This is the form the history judge checks since commit 938dbe7. The mechanism: the planner applies only files recorded as created strictly before `t`; a level-0 file is stamped after the committed read that bounds it (#98), so its stamp is not earlier than any commit it carries; a merged file carries its newest input's time. Each file is held to `t` again by the time in its header when it is read, since another process may have replaced it after it was listed (REST-19). **G3 is an upper bound only.** Any older state satisfies it. How old the answer may be is governed by lag (G4), by outages, and by retention.
 
-**Counted against G3.** Nothing on main. Until #98 the file was stamped with a clock reading taken before the committed read, and the history rig once saw a state committed after the instant (issue #99). Guarded now by core `a_commit_after_the_tick_began_is_not_stamped_before_it_landed`, `a_commit_before_the_checkpoint_barrier_is_not_stamped_before_it_landed` and plants `stamp-before-committed-read`, `seal-stamped-at-checkpoint-start`.
+**Counted against G3.** Nothing on main. Until D675 a file replaced between the listing and the read was applied by its listed time alone, so a restore could return a commit stamped after the instant (found by the simulator). Until #98 the file was stamped with a clock reading taken before the committed read, and the history rig once saw a state committed after the instant (issue #99). Guarded now by core `a_commit_after_the_tick_began_is_not_stamped_before_it_landed`, `a_commit_before_the_checkpoint_barrier_is_not_stamped_before_it_landed` and plants `stamp-before-committed-read`, `seal-stamped-at-checkpoint-start`.
 
 **Not bounded.**
 - A commit is dated by when it was staged. Commits made while the engine was down or degraded are stamped at catch-up, so a restore as of an instant inside the outage leaves them out (D10). Bound: the outage. **untested**.

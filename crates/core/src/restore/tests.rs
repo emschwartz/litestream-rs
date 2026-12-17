@@ -21,6 +21,7 @@ use crate::store::{StoreOp, Upload};
 
 mod created_ahead;
 mod lookahead;
+mod replaced;
 mod tail;
 mod window;
 

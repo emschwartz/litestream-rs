@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lsr_ltx::{Timestamp, TxidRange};
+use lsr_ltx::{HEADER_LEN, Header, Timestamp, TxidRange};
 
 use super::MemStore;
 use crate::layout::{CreatedAt, FileInfo, FileKey, Level};
@@ -77,9 +77,14 @@ impl Wrapped {
         };
         if let Some(compaction) = due {
             for (put, bytes) in &compaction.put {
+                // Every writer records the file's own time, the one its header carries.
+                let stamp = bytes
+                    .get(..HEADER_LEN)
+                    .and_then(|bytes| Header::decode(bytes.try_into().ok()?).ok())
+                    .map_or(Timestamp::from_unix_millis(0), |h| h.fields().timestamp);
                 let mut upload = self
                     .inner
-                    .begin_upload(put, Timestamp::from_unix_millis(0), WriteMode::Replace)
+                    .begin_upload(put, stamp, WriteMode::Replace)
                     .await?;
                 upload.write(bytes).await?;
                 upload.commit().await?;
