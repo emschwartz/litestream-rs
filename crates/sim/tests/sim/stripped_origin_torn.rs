@@ -1,17 +1,16 @@
 //! An outside edit strips the WAL origin from the newest staged file after its put landed, and
 //! the next start meets the store while its reads come back faulted. The boot deletes the copy,
-//! which no longer chains, and that sets staging behind the replica as an outside deletion
-//! would. The boot fails on the lying reads, the local course stages new frames under the
-//! deleted id, the replica's copy reads torn, and the tail judge puts the course's file over
-//! it: the case docs/decisions/D604.md accepts, as docs/decisions/D631.md reads it.
+//! which no longer chains, keeps a takeover record through it, and fails on the lying reads. No
+//! local course begins below that record (docs/decisions/D643.md), so the deleted id is never
+//! staged again and the replica's copy, which reads torn, is never put over.
 
 use lsr_sim::generate::{Hold, MetaOp, Op};
 use lsr_sim::run::{RunReport, run_ops};
 use lsr_sim::{AfterRestart, ClockLaw, Opts, Seed};
 
-/// Shortened from simulator seed 0x449751cb5f07d224 ("0 24-24 was put again with other bytes").
-/// Id 8 lands, its staged copy loses its WAL origin, and the start under lying reads stages
-/// other pages at 8 and puts them over the replica's copy, which read torn.
+/// Id 8 lands, its staged copy loses its WAL origin, and a start meets lying reads. Shortened from
+/// simulator seed 0x449751cb5f07d224, which once staged other pages at 8 and put them over the
+/// replica's copy ("0 24-24 was put again with other bytes").
 fn ops(last: Op) -> [Op; 8] {
     [
         Op::Commit {
@@ -59,33 +58,17 @@ fn run(last: Op) -> RunReport {
         .unwrap_or_else(|failure| panic!("{failure}"))
 }
 
-/// The key put again under lying reads holds two contents, and the judge excuses exactly that
-/// key, as staging damage.
+/// The id the boot deleted from staging keeps its one content, under lying reads and honest ones,
+/// and no excuse is used.
 #[test]
-fn a_landed_file_whose_staged_origin_is_stripped_and_put_again_under_lying_reads_is_excused() {
-    let report = run(Op::Hold {
+fn a_landed_file_whose_staged_origin_is_stripped_is_never_put_again() {
+    let lying = Op::Hold {
         hold: Hold::LyingReads,
         ticks: 10,
-    });
-    assert_eq!(
-        report.reach.get("judge.torn_replace.outside_staged_damage"),
-        1
-    );
-    assert_eq!(
-        report.reach.get("judge.torn_replace.outside_staged_delete"),
-        0
-    );
-    assert!(report.reach.get("check.write_once.excused") >= 1);
-}
-
-/// The same damage with the replica's reads honest: the boot reads the replica's copy whole,
-/// never puts the id again, and nothing is excused.
-#[test]
-fn the_same_damage_with_honest_reads_uses_no_excuse() {
-    let report = run(Op::Tick);
-    assert_eq!(
-        report.reach.get("judge.torn_replace.outside_staged_damage"),
-        0
-    );
-    assert_eq!(report.reach.get("check.write_once.excused"), 0);
+    };
+    for last in [lying, Op::Tick] {
+        let report = run(last);
+        assert_eq!(report.reach.get("judge.torn_replace.judged"), 0);
+        assert_eq!(report.reach.get("check.write_once.excused"), 0);
+    }
 }

@@ -5,7 +5,6 @@
 use lsr_core::{FileKey, ObjectStore, ReadLen, StoreOp, Upload, WriteMode};
 
 use super::*;
-use crate::run::create_only::Taken;
 
 /// A runner whose replica holds one replicated commit, with the newest level-0 key.
 fn replicated() -> (Runner, FileKey) {
@@ -104,7 +103,7 @@ const COURSE: &[u8] = b"a course's file";
 /// replace with those bytes over the whole object.
 fn excused_history() -> (Runner, FileKey) {
     let (mut runner, key) = replicated();
-    runner.note_staged_gone(&[key], Taken::Deleted);
+    runner.note_staged_gone(&[key]);
     torn_twice(&runner, &key);
     stage(&runner, &key, COURSE);
     replace(&runner, &key, COURSE);
@@ -131,7 +130,7 @@ fn a_replace_with_staging_intact_is_not_excused() {
 #[test]
 fn a_replace_with_no_lying_read_is_not_excused() {
     let (mut runner, key) = replicated();
-    runner.note_staged_gone(&[key], Taken::Deleted);
+    runner.note_staged_gone(&[key]);
     read(&runner, &key, false);
     stage(&runner, &key, COURSE);
     replace(&runner, &key, COURSE);
@@ -151,7 +150,7 @@ fn a_replace_over_another_writers_object_is_not_excused() {
             lsr_ltx::Timestamp::from_unix_millis(1),
         )
         .unwrap();
-    runner.note_staged_gone(&[key], Taken::Deleted);
+    runner.note_staged_gone(&[key]);
     torn_twice(&runner, &key);
     stage(&runner, &key, COURSE);
     replace(&runner, &key, COURSE);
@@ -162,7 +161,7 @@ fn a_replace_over_another_writers_object_is_not_excused() {
 #[test]
 fn a_replace_of_bytes_no_course_staged_is_not_excused() {
     let (mut runner, key) = replicated();
-    runner.note_staged_gone(&[key], Taken::Deleted);
+    runner.note_staged_gone(&[key]);
     torn_twice(&runner, &key);
     stage(&runner, &key, COURSE);
     replace(&runner, &key, b"other bytes");
@@ -213,7 +212,7 @@ fn a_replace_at_a_damaged_key_is_not_excused() {
 #[test]
 fn a_replace_after_another_event_at_the_key_is_not_excused() {
     let (mut runner, key) = replicated();
-    runner.note_staged_gone(&[key], Taken::Deleted);
+    runner.note_staged_gone(&[key]);
     torn_twice(&runner, &key);
     stage(&runner, &key, COURSE);
     lsr_core::conformance::block_on(runner.w.remote.delete(&[key])).unwrap();
@@ -221,7 +220,7 @@ fn a_replace_after_another_event_at_the_key_is_not_excused() {
     assert_eq!(judged(&mut runner, &key), (1, 0, false));
 
     let (mut runner, key) = replicated();
-    runner.note_staged_gone(&[key], Taken::Deleted);
+    runner.note_staged_gone(&[key]);
     torn_twice(&runner, &key);
     stage(&runner, &key, COURSE);
     stage(&runner, &key, b"another course file");
@@ -253,7 +252,7 @@ fn a_third_content_at_an_excused_key_is_not_excused() {
 /// began. A history the deletion, the course file and a lying read already arm, with one read.
 fn gone_and_staged() -> (Runner, FileKey) {
     let (mut runner, key) = replicated();
-    runner.note_staged_gone(&[key], Taken::Deleted);
+    runner.note_staged_gone(&[key]);
     stage(&runner, &key, COURSE);
     (runner, key)
 }
@@ -371,7 +370,7 @@ fn a_replace_sent_before_a_restart_and_answered_after_it_is_not_excused() {
 fn lying_reads_before_the_deletion_excuse_nothing() {
     let (mut runner, key) = replicated();
     torn_twice(&runner, &key);
-    runner.note_staged_gone(&[key], Taken::Deleted);
+    runner.note_staged_gone(&[key]);
     stage(&runner, &key, COURSE);
     replace(&runner, &key, COURSE);
     assert_eq!(judged(&mut runner, &key), (1, 0, false));
@@ -396,98 +395,14 @@ fn a_replace_after_lying_reads_split_by_a_failed_read_is_not_excused() {
     assert_eq!(judged(&mut runner, &key), (1, 0, false));
 }
 
-/// The checks below are D631's: an outside edit damaged the staged file instead of deleting it,
-/// and the engine deleted the copy it could not use, which set staging behind the replica.
-fn damaged() -> (Runner, FileKey) {
+/// The engine deleted the staged file itself: no local course begins below what a boot deleted
+/// (docs/decisions/D643.md), so a replace with other bytes is the engine's, and the laws judge it.
+#[test]
+fn a_replace_after_the_engine_deleted_the_staged_file_is_not_excused() {
     let (mut runner, key) = replicated();
-    runner.note_staged_gone(&[key], Taken::Damaged);
-    (runner, key)
-}
-
-/// The engine deletes `key` from staging.
-fn drop_staged(runner: &Runner, key: &FileKey) {
-    lsr_core::conformance::block_on(runner.w.staging.delete(&[*key])).unwrap();
-}
-
-/// (excused as damage, whether the key joined the excused keys).
-fn judged_damage(runner: &mut Runner, key: &FileKey) -> (u64, bool) {
-    runner.judge_torn_replaced();
-    (
-        runner
-            .report
-            .reach
-            .get("judge.torn_replace.outside_staged_damage"),
-        runner.w.torn_replaced.contains(key),
-    )
-}
-
-/// The whole history with damage in place of the deletion: the engine deletes the damaged copy,
-/// two reads in a row lie, a course stages its file and the engine puts it over the object.
-#[test]
-fn a_replace_after_the_engine_dropped_a_damaged_copy_is_excused() {
-    let (mut runner, key) = damaged();
-    drop_staged(&runner, &key);
+    lsr_core::conformance::block_on(runner.w.staging.delete(&[key])).unwrap();
     torn_twice(&runner, &key);
     stage(&runner, &key, COURSE);
     replace(&runner, &key, COURSE);
-    assert_eq!(judged_damage(&mut runner, &key), (1, true));
-    assert_eq!(
-        runner
-            .report
-            .reach
-            .get("judge.torn_replace.outside_staged_delete"),
-        0
-    );
-}
-
-/// The engine never deleted the damaged copy: staging was never behind the replica, so a file
-/// staged over the copy is the engine's own choice, and the laws judge the replace.
-#[test]
-fn a_replace_over_a_damaged_copy_the_engine_kept_is_not_excused() {
-    let (mut runner, key) = damaged();
-    torn_twice(&runner, &key);
-    stage(&runner, &key, COURSE);
-    replace(&runner, &key, COURSE);
-    assert_eq!(judged_damage(&mut runner, &key), (0, false));
-}
-
-/// The engine staged the key again before it deleted it: the copy it deleted was not the
-/// damaged one.
-#[test]
-fn a_delete_after_the_engine_staged_the_key_again_excuses_nothing() {
-    let (mut runner, key) = damaged();
-    stage(&runner, &key, b"staged before the delete");
-    drop_staged(&runner, &key);
-    torn_twice(&runner, &key);
-    stage(&runner, &key, COURSE);
-    replace(&runner, &key, COURSE);
-    assert_eq!(judged_damage(&mut runner, &key), (0, false));
-}
-
-/// A drop that went on below the damaged key began below it, for another reason than the
-/// damage: the damage did not set staging behind.
-#[test]
-fn a_drop_that_began_below_the_damaged_key_excuses_nothing() {
-    let (mut runner, key) = damaged();
-    let below = FileKey::new(
-        lsr_core::Level::ZERO,
-        lsr_ltx::TxidRange::single(key.range().min().prev().expect("an id below the key")),
-    );
-    drop_staged(&runner, &key);
-    drop_staged(&runner, &below);
-    torn_twice(&runner, &key);
-    stage(&runner, &key, COURSE);
-    replace(&runner, &key, COURSE);
-    assert_eq!(judged_damage(&mut runner, &key), (0, false));
-}
-
-/// No file was staged under the key since the engine's delete: the bytes put over the object
-/// are no course's.
-#[test]
-fn a_replace_of_bytes_not_staged_since_the_drop_is_not_excused() {
-    let (mut runner, key) = damaged();
-    drop_staged(&runner, &key);
-    torn_twice(&runner, &key);
-    replace(&runner, &key, COURSE);
-    assert_eq!(judged_damage(&mut runner, &key), (0, false));
+    assert_eq!(judged(&mut runner, &key), (0, 0, false));
 }

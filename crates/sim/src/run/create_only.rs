@@ -152,24 +152,11 @@ fn inputs_replaced(again: &SentAgain, foreign: &[(usize, FileKey)]) -> bool {
         })
 }
 
-/// How an outside hand took a staged file from the engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Taken {
-    /// Deleted it ([`crate::generate::MetaOp::DeleteNewest`], [`crate::generate::MetaOp::DeleteAll`]).
-    Deleted,
-    /// Changed its bytes ([`crate::generate::MetaOp::FlipNewestByte`],
-    /// [`crate::generate::MetaOp::TruncateNewest`], [`crate::generate::MetaOp::StripNewestOrigin`]):
-    /// staging is behind the replica only once the engine deletes the copy it cannot use
-    /// (docs/decisions/D631.md).
-    Damaged,
-}
-
-/// A level-0 staged file an outside hand deleted or damaged ([`Taken`]) while the replica held
+/// A level-0 staged file an outside hand deleted while the replica held
 /// this engine's own put of its key, as the simulator saw it then, below the engine.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StagedGone {
     key: FileKey,
-    how: Taken,
     /// The digest of the replica's object under the key at the deletion: this engine's put.
     held: u64,
     /// The replica recorder's length at the deletion.
@@ -182,10 +169,10 @@ pub(super) struct StagedGone {
 }
 
 impl Runner {
-    /// Notes each of `keys`, staged files an outside hand just deleted or damaged (`how`), whose
+    /// Notes each of `keys`, staged files an outside hand just deleted, whose
     /// key the replica holds as this engine put it: the bytes of the engine's last put of the key
     /// (the replica recorder sees only the engine's puts), with no put of another writer's since.
-    pub(super) fn note_staged_gone(&mut self, keys: &[FileKey], how: Taken) {
+    pub(super) fn note_staged_gone(&mut self, keys: &[FileKey]) {
         let landed = self.w.remote_raw.landed();
         let events = self.w.remote_recorder.events();
         let staged = self.w.staging_recorder.events().len();
@@ -214,7 +201,6 @@ impl Runner {
             if own {
                 self.staged_gone.push(StagedGone {
                     key: *key,
-                    how,
                     held,
                     events: events.len(),
                     staged,
@@ -231,9 +217,9 @@ impl Runner {
     /// course's file over it, so the id holds two contents. A level-0 replace with other bytes
     /// is excused ([`World::torn_replaced`](crate::world::World)) only when, below the engine:
     /// - an outside deletion took the staged file under the key while the replica held this
-    ///   engine's own put of it ([`Runner::note_staged_gone`]), or an outside edit damaged that
-    ///   file and the engine then deleted it from staging itself, with no put of the key between
-    ///   ([`Taken::Damaged`], docs/decisions/D631.md);
+    ///   engine's own put of it ([`Runner::note_staged_gone`]); a file the engine deleted itself
+    ///   counts for nothing, since no local course begins below what it deleted
+    ///   (docs/decisions/D643.md);
     /// - the replace is the first event at the key since (no put, delete or other writer's put
     ///   between), so it went over those bytes, and the store dealt the key no damage;
     /// - the replace is this engine's (the replica recorder sees no other writer's puts) and its
@@ -288,31 +274,9 @@ impl Runner {
                     .iter()
                     .any(|(len, foreign)| foreign == key && *len >= gone.events);
             let since = staging.get(gone.staged..).unwrap_or_default();
-            // A damaged copy sets staging behind only once the engine deletes it, before it
-            // stages anything under the key, in a drop that began there: a drop deletes the newest
-            // file first, one call each, so one that goes on below the key began below it, for a
-            // reason other than the damage.
-            let behind = match gone.how {
-                Taken::Deleted => Some(0),
-                Taken::Damaged => since
-                    .iter()
-                    .position(|event| match event {
-                        RecorderEvent::Put { key: put, .. } => put == key,
-                        RecorderEvent::Delete { keys, .. } => keys.contains(key),
-                    })
-                    .filter(|at| matches!(since.get(*at), Some(RecorderEvent::Delete { .. })))
-                    .filter(|at| match since.get(at.saturating_add(1)) {
-                        Some(RecorderEvent::Delete { keys, .. }) => !keys
-                            .iter()
-                            .any(|below| below.range().max() < key.range().min()),
-                        Some(RecorderEvent::Put { .. }) | None => true,
-                    }),
-            };
-            let staged = behind.is_some_and(|behind| {
-                since.get(behind..).unwrap_or_default().iter().any(|event| {
-                    matches!(event, RecorderEvent::Put { key: put, digest: d, .. }
-                        if put == key && d == digest)
-                })
+            let staged = since.iter().any(|event| {
+                matches!(event, RecorderEvent::Put { key: put, digest: d, .. }
+                    if put == key && d == digest)
             });
             let lied = torn_twice_before(&seen, gone.seen, *key, at);
             let excused = first
@@ -323,10 +287,9 @@ impl Runner {
                 && !self.w.staged_deleted.contains(key);
             if excused {
                 self.w.torn_replaced.push(*key);
-                self.report.reach.bump(match gone.how {
-                    Taken::Deleted => "judge.torn_replace.outside_staged_delete",
-                    Taken::Damaged => "judge.torn_replace.outside_staged_damage",
-                });
+                self.report
+                    .reach
+                    .bump("judge.torn_replace.outside_staged_delete");
             }
         }
     }
