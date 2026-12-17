@@ -4,14 +4,14 @@
 //! Every tick ends in the engine's own word on when to call it again. After a boot with nothing
 //! more to come from the application:
 //!
-//! 1. It comes to rest. Every tick moves something a store's record shows (bytes written, a file
-//!    put, a file deleted) or brings the rest nearer: at most [`STILL_TICKS`] ticks in a row
+//! 1. It comes to rest. Every tick moves something a store's record shows (bytes read or written,
+//!    a file put, a file deleted) or brings the rest nearer: at most [`STILL_TICKS`] ticks in a row
 //!    move nothing. A backlog may take as many ticks as it has slices.
 //! 2. It is at rest when nothing staged waits for the replica and the tick waited for an instant
 //!    the engine named, with every timer of the commit path behind it (the checkpoint interval
 //!    since the boot, and each retry wait it announced), or for a WAL change alone.
-//! 3. From then on it stages nothing and checkpoints nothing, and each listing is one its
-//!    schedule owes ([`crate::resources::IdleWindow`]).
+//! 3. From then on it stages nothing and checkpoints nothing, and each wake, listing and file put
+//!    is one its schedule owes ([`crate::resources::IdleWindow`]).
 //!
 //! Compactions go on at rest: a replica with ranges lost below level 3 closes one run of files
 //! an hour, for hours, and that is the schedule and not a drain.
@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use lsr_core::{Event, MaintainedEvent, Task};
 
-use super::{DRAIN_TICKS, Runner, actor_config};
+use super::{DRAIN_TICKS, Runner, Step, actor_config};
 use crate::oracle::{Bound, Violation, within};
 use crate::resources::{IdleWindow, Rest, Schedule, moved};
 
@@ -78,7 +78,9 @@ impl Runner {
                 Rest::Until => began > timers,
                 Rest::WalChange => true,
             };
-            if waited && due && self.nothing_staged_waits() {
+            // A process that died in the tick waits for nothing.
+            let ran = matches!(step, Step::Ran);
+            if ran && waited && due && self.nothing_staged_waits() {
                 self.no_stall_left(&Task::ALL)?;
                 self.report.reach.bump("idle.came_to_rest");
                 return Ok(true);
@@ -103,28 +105,37 @@ impl Runner {
     }
 
     /// Ticks an engine at rest, judging what it spends against its schedule; false when a fault the
-    /// history queued fired in it, so the engine must come to rest again before it is judged.
+    /// history queued fired in it: the ticks before the fault are judged, and the engine must
+    /// come to rest again for the rest.
     /// True when a step ended the check ([`Runner::ends_idle`]).
     pub(super) fn rest_window(&mut self) -> Result<bool, Violation> {
         let from = self.now();
         let faults = self.faults_fired();
         let mut window = IdleWindow::after(self.rest);
+        let mut faulted = false;
+        let mut to = from;
         for _ in 0..IDLE_TICKS {
             let (step, stats) = self.step(None)?;
             if self.ends_idle(&step)? {
                 return Ok(true);
             }
-            if self.faults_fired() != faults {
-                self.report.reach.bump("idle.faulted");
-                return Ok(false);
+            faulted = self.faults_fired() != faults;
+            if faulted {
+                break;
             }
             window.add(&stats, self.rest);
+            to = self.now();
         }
-        let spent = self.now().saturating_duration_since(from);
+        let every = actor_config().checkpoint.interval.unwrap_or(Duration::MAX);
+        let spent = to.saturating_duration_since(from);
+        window.check(spent, &Schedule::of(&self.maintenance, every))?;
+        if faulted {
+            self.report.reach.bump("idle.faulted");
+            return Ok(false);
+        }
         self.report.reach.bump("idle.judged");
         self.report.reach.add("idle.wakes", window.wakes());
         self.report.reach.add("idle.jobs", window.jobs());
-        window.check(spent, &Schedule::of(&self.maintenance))?;
         Ok(true)
     }
 }

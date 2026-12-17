@@ -60,6 +60,10 @@ pub enum Bound {
     IdlePasses,
     /// Waits of an engine at rest that ended in a listing, against its schedule.
     IdleWakes,
+    /// Waits of an engine at rest, whether they listed or not, against its schedule.
+    IdleWaits,
+    /// Files put on the replica at rest, against the windows that came due.
+    IdlePuts,
     /// Ticks in a row that moved nothing while the engine came to rest.
     StillTicks,
     /// Passive checkpoints in one tick.
@@ -127,6 +131,8 @@ impl fmt::Display for Bound {
             Self::IdleLists => "idle listings",
             Self::IdlePasses => "idle listing passes for one wait",
             Self::IdleWakes => "idle waits that ended in a listing",
+            Self::IdleWaits => "idle waits",
+            Self::IdlePuts => "files put on the replica while idle",
             Self::StillTicks => "ticks in a row that moved nothing on the way to rest",
             Self::PassivePerTick => "passive checkpoints per tick",
             Self::StagedBytesPerTick => "staged bytes per tick",

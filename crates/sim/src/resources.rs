@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use lsr_core::{
-    Barrier, CheckpointMode, CheckpointRun, Checkpointer, Event, Maintenance, PageLimit,
+    Barrier, CheckpointMode, CheckpointRun, Checkpointer, Event, Level, Maintenance, PageLimit,
     ReadLockHold, SourceError,
 };
 use lsr_ltx::Timestamp;
@@ -248,32 +248,46 @@ pub const fn moved(stats: &TickStats) -> bool {
 /// (`docs/decisions/D193.md`).
 const WHOLE_LISTING_MILLIS: u64 = 15 * 60 * 1_000;
 
-/// The periods, in milliseconds, of the timers that make an idle engine list with nothing to do:
-/// the retention check, the snapshot's window and the whole listing. A compaction level's window
-/// wakes an engine only to run the compaction it owes. From the configuration the driver gave the
-/// engine, never from the engine.
+/// The periods, in milliseconds, of everything that may wake an idle engine. From the
+/// configuration the driver gave the engine, never from the engine.
 #[derive(Debug)]
-pub struct Schedule([u64; 3]);
+pub struct Schedule {
+    /// The timers that may find nothing to do: the retention check, the snapshot's window, the
+    /// whole listing and the checkpoint interval.
+    timers: [u64; 4],
+    /// The windows that let a file go up: each compaction level's and the snapshot's.
+    windows: Vec<u64>,
+}
 
 impl Schedule {
-    /// The timers of `maintenance`.
+    /// The schedule of `maintenance`, with a checkpoint due `checkpoint` after a sync.
     #[must_use]
-    pub fn of(maintenance: &Maintenance) -> Self {
-        Self([
-            maintenance.retention_check_every().millis().max(1),
-            maintenance.snapshot_interval().millis().max(1),
-            WHOLE_LISTING_MILLIS,
-        ])
+    pub fn of(maintenance: &Maintenance, checkpoint: Duration) -> Self {
+        let snapshot = maintenance.snapshot_interval().millis();
+        Self {
+            timers: [
+                maintenance.retention_check_every().millis(),
+                snapshot,
+                WHOLE_LISTING_MILLIS,
+                u64::try_from(checkpoint.as_millis()).unwrap_or(u64::MAX),
+            ],
+            windows: (1..=maintenance.top().get())
+                .filter_map(Level::new)
+                .filter_map(|level| maintenance.interval(level))
+                .map(|every| every.millis())
+                .chain([snapshot])
+                .collect(),
+        }
     }
+}
 
-    /// The most times these timers come due within `spent`.
-    fn due(&self, spent: Duration) -> u64 {
-        let spent = u64::try_from(spent.as_millis()).unwrap_or(u64::MAX);
-        self.0.iter().fold(0_u64, |sum, every| {
-            let times = spent.checked_div(*every).unwrap_or(0).saturating_add(1);
-            sum.saturating_add(times)
-        })
-    }
+/// The most times timers of these periods come due within `spent`.
+fn due(periods: &[u64], spent: Duration) -> u64 {
+    let spent = u64::try_from(spent.as_millis()).unwrap_or(u64::MAX);
+    periods.iter().fold(0_u64, |sum, every| {
+        let times = spent.checked_div((*every).max(1)).unwrap_or(0);
+        sum.saturating_add(times).saturating_add(1)
+    })
 }
 
 /// Ticks in a row that may list with neither a wait nor anything moved between them: a pass over
@@ -283,19 +297,27 @@ const PASSES_A_WAKE: u64 = 2;
 /// The bounds on a stretch of ticks in which the app did nothing and the engine is at rest. A
 /// listing is billed, so each must answer to a wait the engine announced, and the waits to the
 /// engine's schedule: no listing after a wait for a WAL change, no more than [`PASSES_A_WAKE`]
-/// for one wait, and no more waits that led to no job than the timers came due.
+/// for one wait, and no more waits that listed and led to no job than the timers came due, nor
+/// waits of any kind than the timers and the windows did.
+/// Nor may jobs repeat: no more files go up than the windows came due.
 #[derive(Debug)]
 pub struct IdleWindow {
     staged: u64,
     checkpoints: u64,
     before: Rest,
     unasked: u64,
-    /// The announced waits that ended in a listing, and of them those that led to a job: some
-    /// tick before the next wait moved something.
+    /// Files put on the replica.
+    puts: u64,
+    /// The announced waits that ended, and of them those that led to a job: some tick before the
+    /// next wait moved something.
     wakes: u64,
     jobs: u64,
-    /// The wait under way listed and moved nothing yet.
+    /// Those of the same two that listed first.
+    listed: u64,
+    listed_jobs: u64,
+    /// The wait that ended last led to nothing moved yet; and whether it listed.
     idle_wake: bool,
+    wake_listed: bool,
     passes: u64,
     most_passes: u64,
 }
@@ -309,9 +331,13 @@ impl IdleWindow {
             checkpoints: 0,
             before: rest,
             unasked: 0,
+            puts: 0,
             wakes: 0,
             jobs: 0,
+            listed: 0,
+            listed_jobs: 0,
             idle_wake: false,
+            wake_listed: false,
             passes: 0,
             most_passes: 0,
         }
@@ -323,20 +349,21 @@ impl IdleWindow {
         self.checkpoints = self
             .checkpoints
             .saturating_add(u64::from(stats.checkpoints));
+        self.puts = self.puts.saturating_add(stats.remote.commits);
         let lists = stats.remote.lists;
-        if self.before != Rest::Working {
-            self.passes = 0;
-            self.idle_wake = false;
+        match self.before {
+            Rest::Working => {}
+            Rest::Until => {
+                self.wakes = self.wakes.saturating_add(1);
+                self.listed = self.listed.saturating_add(u64::from(lists > 0));
+                (self.passes, self.idle_wake, self.wake_listed) = (0, true, lists > 0);
+            }
+            Rest::WalChange => {
+                self.unasked = self.unasked.saturating_add(lists);
+                (self.passes, self.idle_wake) = (0, false);
+            }
         }
         if lists > 0 {
-            match self.before {
-                Rest::Working => {}
-                Rest::Until => {
-                    self.wakes = self.wakes.saturating_add(1);
-                    self.idle_wake = true;
-                }
-                Rest::WalChange => self.unasked = self.unasked.saturating_add(lists),
-            }
             self.passes = self.passes.saturating_add(1);
             self.most_passes = self.most_passes.max(self.passes);
         }
@@ -344,12 +371,14 @@ impl IdleWindow {
             self.passes = 0;
             if std::mem::take(&mut self.idle_wake) {
                 self.jobs = self.jobs.saturating_add(1);
+                let listed = u64::from(self.wake_listed);
+                self.listed_jobs = self.listed_jobs.saturating_add(listed);
             }
         }
         self.before = rest;
     }
 
-    /// The announced waits that ended in a listing.
+    /// The announced waits that ended.
     #[must_use]
     pub const fn wakes(&self) -> u64 {
         self.wakes
@@ -370,8 +399,18 @@ impl IdleWindow {
         within(Bound::IdleCheckpoints, self.checkpoints, 0)?;
         within(Bound::IdleLists, self.unasked, 0)?;
         within(Bound::IdlePasses, self.most_passes, PASSES_A_WAKE)?;
-        let due = schedule.due(spent).saturating_add(self.jobs);
-        within(Bound::IdleWakes, self.wakes, due)
+        within(Bound::IdlePuts, self.puts, due(&schedule.windows, spent))?;
+        let timers = due(&schedule.timers, spent);
+        let allowed = timers.saturating_add(self.listed_jobs);
+        within(Bound::IdleWakes, self.listed, allowed)?;
+        // A window that comes due may find its level not ready, from what the engine knows and
+        // with no request, so it may wake the engine for nothing too.
+        let woken = timers.saturating_add(due(&schedule.windows, spent));
+        within(
+            Bound::IdleWaits,
+            self.wakes,
+            woken.saturating_add(self.jobs),
+        )
     }
 }
 

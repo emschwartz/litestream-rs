@@ -1,0 +1,8 @@
+# The engine asks to be called every second whatever it waits for. The calls list nothing, so no
+# request is wasted, only the host's time (docs/decisions/D665.md).
+name = "idle-polls-for-nothing"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["idle::a_compaction_that_comes_due_at_rest_may_list"]
+unaided = 100

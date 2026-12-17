@@ -3980,15 +3980,21 @@ impl Runner {
         self.reboot();
         // The engine asks again for the TRUNCATE the reader blocks, so it never comes to rest as
         // [`Self::come_to_rest`] means it: here it has when nothing staged waits after a tick
-        // that asked for no other at once, and the checkpoint timers have had their turns.
+        // that asked for no other at once, and the checkpoint interval since the boot is over.
+        let every = actor_config().checkpoint.interval;
+        let mut timer = self.now().saturating_add(every.unwrap_or(Duration::ZERO));
         let (cap, mut ticks) = (self.work_cap()?, 0_u64);
         while ticks < idle::STILL_TICKS
+            || self.now() <= timer
             || self.rest == Rest::Working
             || !self.nothing_staged_waits()
         {
-            let (step, _) = self.step(None)?;
+            let (step, stats) = self.step(None)?;
             if self.ends_idle(&step)? {
                 return Ok(());
+            }
+            if matches!(stats.event, Some(Event::Booted { .. })) {
+                timer = self.now().saturating_add(every.unwrap_or(Duration::ZERO));
             }
             ticks = ticks.saturating_add(1);
             within(Bound::DrainTicks, ticks, cap)?;
@@ -4041,7 +4047,7 @@ impl Runner {
         let limit = u64::from(TRUNCATE_PAGES)
             .saturating_add(self.max_tx_pages)
             .saturating_add(1);
-        // Each fault still queued fires once, so a run with more of them than this ends unjudged.
+        // Each fault still queued fires once, so few runs spend these.
         for _ in 0..DRAIN_RESTARTS {
             if !self.come_to_rest()? {
                 return Ok(());
@@ -4053,6 +4059,7 @@ impl Runner {
                 return Ok(());
             }
         }
+        self.report.reach.bump("idle.unjudged");
         Ok(())
     }
 
