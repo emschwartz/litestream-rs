@@ -536,3 +536,21 @@ fn a_backlog_waits_out_a_boot_doubt_of_a_staged_file_a_power_loss_cut() {
     assert!(report.reach.get("hold.overlap.power_loss") > 0);
     assert!(report.reach.get("drain.backlog.excused_by_cut_staged") > 0);
 }
+
+/// With nothing failing, no announced wait moves a commit's deadline: a tail in which the
+/// upload task waits 30 s before a file, and says so, is late (docs/decisions/D665.md).
+#[test]
+fn a_commit_waits_for_no_retry_that_no_failure_asked_for() {
+    let commit = Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let opts = Opts {
+        slice_bytes: NonZeroU64::new(1 << 10),
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(1), &[commit, Op::Settle], &opts)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(report.reach.get("liveness.judged") > 0);
+    assert_eq!(report.reach.get("liveness.excused_by_fault"), 0);
+}
