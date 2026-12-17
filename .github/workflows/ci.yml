@@ -13,7 +13,9 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A change to the engine or the simulator adds 1,000 fresh seeds here, and the runners differ in
+    # speed by a third: a slow one needs about 33 minutes.
+    timeout-minutes: 45
     steps:
       # Full history: `just planted-bugs-names` looks each commit a planted-bug entry names up on
       # origin/main (docs/decisions/D301.md).
