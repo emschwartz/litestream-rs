@@ -597,8 +597,7 @@ async fn put_bytes<S: ObjectStore>(
 
 /// The canary of `Violation::KeySentWithOtherPages`: a put whose answer failed after the store
 /// took it, then a put of the key with other pages, is noted; the same pages again is not, and
-/// neither is a put after one the store answered, nor a bridge (a level-0 key of two ids) sent
-/// again over the same tip (`docs/decisions/D431.md`).
+/// neither is a put after one the store answered.
 #[test]
 fn a_key_sent_again_with_other_pages_after_a_failed_answer_is_noted() {
     let failing = || {
@@ -624,16 +623,126 @@ fn a_key_sent_again_with_other_pages_after_a_failed_answer_is_noted() {
         log.sent_other_pages().is_empty(),
         "the first put was answered"
     );
-    let bridge = fkey(0, 1, 2);
-    let recorder = Recorder::new(failing());
-    let log = recorder.log();
-    assert!(block_on(put_bytes(&recorder, bridge, &ltx(1, 2, 1, 1, None))).is_err());
-    drop(block_on(put_bytes(
-        &recorder,
-        bridge,
-        &ltx(1, 2, 1, 2, None),
-    )));
-    assert!(log.sent_other_pages().is_empty(), "a bridge sent again");
+}
+
+/// A later process's resend of a doubted level-0 id with other pages is the accepted limit of
+/// docs/decisions/D600.md only when a boot between lost the staged copy; with staging intact
+/// it is not, and a process that itself sends the id with two contents never is.
+#[test]
+fn a_later_resend_is_excused_only_past_lost_staging_and_once_per_process() {
+    let key = fkey(0, 1, 1);
+    let run = |lost: bool, contents: &[u8]| {
+        let recorder = Recorder::new(Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        ));
+        let log = recorder.log();
+        assert!(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).is_err());
+        log.process_began();
+        if lost {
+            log.staging_lost();
+        }
+        for page in contents {
+            drop(block_on(put_bytes(
+                &recorder,
+                key,
+                &ltx(1, 1, 1, *page, None),
+            )));
+        }
+        log.resent_later()
+    };
+    assert_eq!(run(true, &[2]), vec![key]);
+    assert!(run(false, &[2]).is_empty(), "staging intact");
+    assert!(run(true, &[1, 2]).is_empty(), "one process, two contents");
+}
+
+/// The same process that sent a doubted level-0 id sends it again with other pages: its own change
+/// while staging held, and the accepted limit of docs/decisions/D600.md once staging lost files in
+/// between (a wipe under a running engine numbers from what is left).
+#[test]
+fn a_same_process_resend_is_excused_only_past_a_staging_loss_between_the_sends() {
+    let key = fkey(0, 1, 1);
+    let run = |lost: bool| {
+        let recorder = Recorder::new(Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        ));
+        let log = recorder.log();
+        assert!(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).is_err());
+        if lost {
+            log.staging_lost();
+        }
+        drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+        log.resent_later()
+    };
+    assert_eq!(run(true), vec![key]);
+    assert!(run(false).is_empty(), "staging held between the sends");
+}
+
+/// A send counts from when its upload began. Staging lost between that and the answer is lost
+/// between the two sends; staging lost before the first began, or after the second did, is not.
+#[test]
+fn a_staging_loss_is_placed_by_when_each_upload_began() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Lost {
+        BeforeTheFirst,
+        WhileTheFirstIsOpen,
+        WhileTheSecondIsOpen,
+    }
+    let key = fkey(0, 1, 1);
+    let run = |lost: Lost| {
+        let recorder = Recorder::new(Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        ));
+        let log = recorder.log();
+        let send = |page: u8, loses: bool| {
+            let at = Timestamp::from_unix_millis(5);
+            let mut up = block_on(recorder.begin_upload(&key, at, WriteMode::New)).unwrap();
+            block_on(up.write(&ltx(1, 1, 1, page, None))).unwrap();
+            if loses {
+                log.staging_lost();
+            }
+            block_on(up.commit()).map(drop)
+        };
+        if lost == Lost::BeforeTheFirst {
+            log.staging_lost();
+        }
+        assert!(send(1, lost == Lost::WhileTheFirstIsOpen).is_err());
+        drop(send(2, lost == Lost::WhileTheSecondIsOpen));
+        log.resent_later()
+    };
+    assert_eq!(run(Lost::WhileTheFirstIsOpen), vec![key]);
+    assert!(run(Lost::BeforeTheFirst).is_empty());
+    assert!(run(Lost::WhileTheSecondIsOpen).is_empty());
+}
+
+/// The same pages sent again after a staging loss show that the loss did not take them: other
+/// pages after that, with no further loss, are the engine's own change.
+#[test]
+fn a_loss_before_the_same_pages_went_again_excuses_no_other_pages() {
+    let key = fkey(0, 1, 1);
+    let run = |lost_again: bool| {
+        let recorder = Recorder::new(Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        ));
+        let log = recorder.log();
+        assert!(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).is_err());
+        log.staging_lost();
+        drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))));
+        if lost_again {
+            log.staging_lost();
+        }
+        drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+        log.resent_later()
+    };
+    assert!(run(false).is_empty());
+    assert_eq!(run(true), vec![key]);
 }
 
 /// A key above level 0 sent again with other pages after a failed answer is noted with the
@@ -742,36 +851,6 @@ fn a_send_in_doubt_is_noted_with_the_inputs_as_it_began() {
     assert_ne!(last.first.inputs, last.again.inputs);
     assert!(last.first.merges_to(last.first_pages));
     assert!(last.again.merges_to(last.pages));
-}
-
-/// The canary of `Violation::BridgeLandedAfterSweep`: a level-0 upload of two ids sent before
-/// a boot sweep that lands after it is noted; one that lands before the sweep, or a single-id
-/// file, is not.
-#[test]
-fn a_two_id_level_zero_file_landing_after_a_later_sweep_is_noted() {
-    let recorder = Recorder::new(Faults::new(
-        MemStore::new(),
-        vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
-        1,
-    ));
-    let log = recorder.log();
-    let land = |key: FileKey, bytes: &[u8]| {
-        log.landed_late(vec![(key, Some((bytes.to_vec(), None, WriteMode::New)))]);
-    };
-    let bridge = ltx(2, 3, 1, 1, None);
-    assert!(block_on(put_bytes(&recorder, fkey(0, 2, 3), &bridge)).is_err());
-    land(fkey(0, 2, 3), &bridge);
-    assert!(
-        log.landed_after_sweep().is_empty(),
-        "landed before any sweep"
-    );
-    let single = ltx(4, 4, 1, 1, None);
-    drop(block_on(put_bytes(&recorder, fkey(0, 4, 4), &single)));
-    block_on(recorder.remove_scratch()).unwrap();
-    land(fkey(0, 4, 4), &single);
-    assert!(log.landed_after_sweep().is_empty(), "one id");
-    land(fkey(0, 2, 3), &bridge);
-    assert_eq!(log.landed_after_sweep(), vec![fkey(0, 2, 3)]);
 }
 
 /// A put that cannot land is no content of its key (`may_land`): a refusal the store makes before

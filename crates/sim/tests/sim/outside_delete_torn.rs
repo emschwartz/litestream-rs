@@ -85,3 +85,44 @@ fn the_same_deletion_with_honest_reads_uses_no_excuse() {
     );
     assert_eq!(report.reach.get("check.write_once.excused"), 0);
 }
+
+/// Two commits land, an outside hand deletes the newest staged file, and restores are polled while
+/// the reads lie for a minute.
+fn polled(seed: u64) -> RunReport {
+    let commit = || Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let ops = [
+        commit(),
+        Op::Shutdown,
+        commit(),
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 60,
+        },
+    ];
+    let opts = Opts {
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    run_ops(Seed::new(seed), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"))
+}
+
+/// A restore of the latest state (seed 10) or of the key's own id (seed 4) lists the replica
+/// before the course's file lands over the key and reads the key after it. It returns the second
+/// content, a committed state and what the replica then holds, so it is excused with the
+/// overwrite (docs/decisions/D670.md).
+#[test]
+fn a_restore_across_the_accepted_overwrite_is_judged_with_the_first_content() {
+    for seed in [4, 10] {
+        let report = polled(seed);
+        assert_eq!(
+            report.reach.get("judge.torn_replace.outside_staged_delete"),
+            1
+        );
+        assert_eq!(report.reach.get("restore.during.newer_landed"), 1);
+    }
+}

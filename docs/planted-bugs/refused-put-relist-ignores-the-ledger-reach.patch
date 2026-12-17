@@ -1,14 +1,14 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index fae1e56cb..27fab5d50 100644
+index 661cfe5..4ebb66a 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1261,13 +1261,13 @@ async fn taken<L: Role, S: Role>(
+@@ -1167,13 +1167,13 @@ async fn taken<L: Role, S: Role>(
      // The relist judges the refused key from a fresh listing and a byte compare, against what
-     // the ledger takes as this engine's own, as the uploader's own listing is: an id in doubt
-     // a lost put of an earlier process landed at is not another writer's (docs/decisions/D495.md).
+     // the ledger takes as this engine's own, as the uploader's own listing is
+     // (docs/decisions/D495.md).
 -    let bound = reach.own_through(newest_staged);
 +    let bound = newest_staged;
-     let (listed, _, _) = list_step(
+     let (listed, _, inventory) = list_step(
          list_first(state),
          staging,
          remote,
@@ -17,4 +17,4 @@ index fae1e56cb..27fab5d50 100644
 +        (None, own_bound(reach)),
      )
      .await?;
-     // The bucket just refused the key as taken, yet the listing ends below it: a listing that
+     reach.listed(listed.state, inventory.newest());

@@ -95,11 +95,10 @@ fn the_wal_stays_near_the_passive_minimum_through_the_tail() {
 /// killed (`kill_after_fault`), so the first refused write of the new process is in the tail.
 #[test]
 fn the_tail_judges_commits_on_a_store_without_conditional_writes() {
-    // The third staged write: a first start stages its bridge and its cap first.
     let ops = [Op::StoreFault {
         target: Target::Staging,
         op: StoreOp::Upload,
-        ahead: 2,
+        ahead: 1,
         shape: FaultShape::ChecksumMismatch,
     }];
     let opts = Opts {
@@ -174,7 +173,7 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
         Op::StoreFault {
             target: Target::Staging,
             op: StoreOp::Read,
-            ahead: 3,
+            ahead: 2,
             shape: FaultShape::Error(lsr_core::StoreError::Transient {
                 op: StoreOp::Read,
                 kind: std::io::ErrorKind::QuotaExceeded,
@@ -189,7 +188,7 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
         Op::StoreFault {
             target: Target::Staging,
             op: StoreOp::Read,
-            ahead: 1,
+            ahead: 0,
             shape: FaultShape::Error(lsr_core::StoreError::Transient {
                 op: StoreOp::Read,
                 kind: std::io::ErrorKind::Other,
@@ -198,13 +197,13 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
         Op::StoreFault {
             target: Target::Staging,
             op: StoreOp::Upload,
-            ahead: 1,
+            ahead: 0,
             shape: FaultShape::SizeMismatch,
         },
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
-            ahead: 1,
+            ahead: 0,
             shape: FaultShape::Error(lsr_core::StoreError::Refused {
                 op: StoreOp::Upload,
                 status: 400,
@@ -227,7 +226,7 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
         Op::StoreFault {
             target: Target::Staging,
             op: StoreOp::Read,
-            ahead: 2,
+            ahead: 1,
             shape: FaultShape::Error(lsr_core::StoreError::Denied {
                 op: StoreOp::Read,
                 denial: lsr_core::Denial::said("denied"),
@@ -249,7 +248,7 @@ fn a_tail_commit_waits_out_a_retry_wait_announced_before_the_tail() {
         permanent: vec![lsr_sim::run::Condition::StoreDown],
         ..Opts::default()
     };
-    let report = run_ops(Seed::new(185), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(Seed::new(11), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(report.reach.get("tail.first_commit_waits_announced"), 1);
     assert!(report.reach.get("liveness.judged") > 0);
 }
@@ -411,6 +410,9 @@ fn a_tail_commit_waits_out_a_wait_announced_after_a_failed_read_back() {
             shape: FaultShape::ChecksumMismatch,
         },
         Op::EnvFault(EnvFault::WipeStaging),
+        // One more tick after the wipe, so the wait the failed read-back
+        // announces must reach the tail commit.
+        Op::Tick,
         Op::WalDamage {
             op: WalOp::RegrowSameSalts(0),
             ticks: 1,
@@ -530,8 +532,7 @@ fn a_backlog_waits_out_a_boot_doubt_of_a_staged_file_a_power_loss_cut() {
         restore_polls: 3,
         ..Opts::default()
     };
-    let report = run_ops(Seed::new(0x4ec1_00e2_8899_3233), &ops, &opts)
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run_ops(Seed::new(7), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     // The circumstance, so the test cannot pass on a history that drifted off it.
     assert!(report.reach.get("hold.overlap.power_loss") > 0);
     assert!(report.reach.get("drain.backlog.excused_by_cut_staged") > 0);

@@ -175,7 +175,6 @@ impl Actor {
                 .committed()
                 .is_ok_and(|committed| !self.wal_moved(committed)),
             snapshot_pending: self.pending().is_some(),
-            cap_due: self.cap_due(),
             more_wal: self.more_wal(),
             uploads_idle: self.uploads_idle(),
             stage: self.stage(),

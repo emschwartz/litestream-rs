@@ -10,6 +10,5 @@ package = "lsr-sim"
 test_bin = "sim"
 tests = [
     "remote_corrupt::a_merge_refusing_the_other_writers_level_one_compaction_is_excused",
-    "remote_corrupt::a_merge_refusing_the_other_writers_level_zero_file_under_a_takeover_record_is_excused",
 ]
 unaided_miss = "A refusal that names the other writer's level-1 compaction needs a store without conditional writes, the other writer compacting across a shrink and a regrow that skips a page, a history the swarm drew once in the nightly mix (fresh seed 0x4365b319afbbd330) and not in 300 seeds from the base; only the named scenario reaches it."

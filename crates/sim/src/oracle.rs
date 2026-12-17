@@ -547,17 +547,10 @@ pub enum Violation {
     },
     /// The engine sent a put of a key it had sent before with other pages: when the answer to
     /// the first was lost, either may be what the key holds, and a restore that reads one
-    /// builds another database than one that reads the other (`docs/decisions/D425.md`).
+    /// builds another database than one that reads the other. A level-0 key a later process
+    /// sends again is the accepted limit of `docs/decisions/D600.md`.
     #[error("{key} was sent again with other pages")]
     KeySentWithOtherPages {
-        /// The file.
-        key: String,
-    },
-    /// A level-0 file of more than one id landed after a later process swept the open
-    /// uploads at its boot: a bridge goes in parts so that the sweep aborts a stale one,
-    /// which then lands in no listing that process plans from (`docs/decisions/D425.md`).
-    #[error("{key} landed after a later process swept the open uploads")]
-    BridgeLandedAfterSweep {
         /// The file.
         key: String,
     },
@@ -734,8 +727,8 @@ pub struct Checked {
     pub stamps: u32,
     /// Deleted keys judged against what retention must keep.
     pub deletes: retention::DeletesJudged,
-    /// Keys put more than once whose bytes the write-once law compared, apart from the keys an
-    /// outside deletion of staging excused ([`Ground::sent_twice`]).
+    /// Keys put more than once whose bytes the write-once law compared, apart from the keys a
+    /// level-0 resend excused ([`Ground::sent_twice`]).
     pub write_once_judged: u32,
     /// Keys excused that way and put with other bytes.
     pub write_once_excused: u32,
@@ -745,8 +738,8 @@ pub struct Checked {
     pub damaged: u32,
     /// Chains restored alone to `Latest`'s transaction ([`crate::contract::chains`]).
     pub chains: u32,
-    /// Chains left unjudged because a file on them holds the older of two contents an outside
-    /// deletion of staging let be sent ([`Ground::sent_twice`]).
+    /// Chains left unjudged because a file on them holds the older of two contents a level-0
+    /// resend left ([`Ground::sent_twice`]).
     pub chains_excused: u32,
     /// Restores that reached past such a key holding its older content.
     pub restores_past_older: u32,
@@ -1124,9 +1117,9 @@ pub struct Ground<'a> {
     /// Objects the store damaged as it published them: a restore may stop on
     /// one with a typed error.
     pub damaged: &'a [FileKey],
-    /// The keys sent with two contents after an outside hand deleted the staged file whose put
-    /// was in doubt ([`crate::world::World::sent_twice_outside`], an accepted limit,
-    /// docs/decisions/D435.md). The laws that one id names one commit and that one key holds
+    /// The level-0 keys sent with two contents while a put of them was in doubt, by a later
+    /// process or after an outside deletion of staging ([`crate::world::World::sent_twice`], the
+    /// accepted limits of docs/decisions/D435.md and D600.md). The laws that one id names one commit and that one key holds
     /// one byte string excuse exactly these keys; a restore reaching one of their ids must
     /// build the database of a commit one of the two contents names.
     pub sent_twice: &'a [SentTwice],
@@ -1281,7 +1274,7 @@ mod levels;
 pub mod lost_restore_points;
 mod paths;
 pub use paths::OlderHeld;
-pub(crate) use paths::older_held;
+pub(crate) use paths::{older_held, restored_with};
 mod reread;
 mod retention;
 mod witness;

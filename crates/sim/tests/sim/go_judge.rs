@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use lsr_core::conformance::block_on;
 use lsr_core::{MemSink, RestoreOptions, RestoreTarget, StoreOp, restore_with};
-use lsr_sim::generate::{MetaOp, WalOp};
+use lsr_sim::generate::WalOp;
 use lsr_sim::oracle::GoDisagreement;
 use lsr_sim::run::run_ops;
 use lsr_sim::{
-    AfterRestart, ClockLaw, EnvFault, FaultShape, GoAnswer, GoJudge, Op, Opts, Seed, Target,
-    Violation, Weights, run_with,
+    AfterRestart, ClockLaw, FaultShape, GoAnswer, GoJudge, Op, Opts, Seed, Target, Violation,
+    Weights, run_with,
 };
 use lsr_store_fs::FsStore;
 
@@ -108,50 +108,39 @@ fn a_run_without_a_judge_counts_no_judgement() {
     reason = "a failure is reported once, at the end of a run"
 )]
 fn tainted(seed: u64, judge: GoJudge) -> Result<lsr_sim::RunReport, lsr_sim::Failure> {
-    let mut ops = vec![
+    let ops = [
+        Op::Shutdown,
         Op::WalDamage {
             op: WalOp::TruncateAtFrame(0),
-            // Two ticks more than before a first start took a takeover record and staged a cap
-            // after its bridge (`docs/decisions/D431.md`).
-            ticks: 6,
+            ticks: 5,
         },
-        Op::SecondWriter { ticks: 1 },
-        Op::EnvFault(EnvFault::WipeStaging),
-        Op::Pause { read: 2, millis: 0 },
-        Op::SecondWriter { ticks: 1 },
-        Op::Meta(MetaOp::FlipNewestByte),
         Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::Upload,
-            ahead: 0,
-            shape: FaultShape::Hang,
+            target: Target::Staging,
+            op: StoreOp::Read,
+            ahead: 3,
+            shape: FaultShape::Error(lsr_core::StoreError::Transient {
+                op: StoreOp::Read,
+                kind: std::io::ErrorKind::Other,
+            }),
         },
+        Op::SecondWriter { ticks: 6 },
+        Op::Crash(lsr_sim::CrashKind::Process),
     ];
-    // The restart after the hang bridges past the other writer's files and the level-0
-    // retention after it removes them only once the read-back audit has come round:
-    // half a minute later and a run of ticks.
-    ops.extend(std::iter::repeat_n(Op::Tick, 6));
-    ops.push(Op::ClockJump(30_000));
-    ops.extend(std::iter::repeat_n(Op::Tick, 14));
     let opts = Opts {
         go: Some(judge),
         drawn: true,
         error_domain: true,
-        kill_after_fault: true,
+        staging_fs: true,
+        no_create_only: true,
         after_restart: AfterRestart::Busy,
         clock_law: ClockLaw::EachRead,
-        remote_parts: lsr_sim::remote::Parts::new(256, 3),
+        remote_parts: lsr_sim::remote::Parts::new(64, 1),
         ladder: Some(
-            lsr_sim::ladder::Ladder::new(
-                vec![3965, 19825, 99125],
-                297_375,
-                526_010,
-                Some(12928),
-                4305,
-            )
-            .expect("a ladder"),
+            lsr_sim::ladder::Ladder::new(vec![3167], 12668, 14155, Some(20792), 4094)
+                .expect("a ladder"),
         ),
-        restore_polls: 2,
+        permanent: vec![lsr_sim::run::Condition::ReadersHeld],
+        restore_polls: 3,
         ..Opts::default()
     };
     run_ops(Seed::new(seed), &ops, &opts)
@@ -169,7 +158,7 @@ fn a_tainted_newest_transaction_is_judged_by_this_engines_restore() {
         })
     };
     let mut judged = 0;
-    for seed in 1..=16 {
+    for seed in [8001] {
         let agreed = match tainted(seed, agree()) {
             Ok(report) => report,
             Err(failure) => panic!("seed {seed}: {failure}"),

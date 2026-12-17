@@ -1,7 +1,8 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index 2202ab14f..94f12271f 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1206,7 +1206,12 @@ async fn put_step<L: Role, S: Role>(
+@@ -1126,7 +1126,12 @@ async fn put_step<L: Role, S: Role>(
              let stores = (staging, remote);
              taken(reach, stores, (&file, newest_staged), in_flight).await
          }

@@ -345,7 +345,6 @@ pub fn step_after_recovery(
             after,
             prev_timestamp: position.map(lsr_core::Position::timestamp),
             cause,
-            burn: false,
         }),
         lsr_core::Recovered::Stop(cause) => Err(cause),
     }

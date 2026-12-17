@@ -93,7 +93,7 @@ fn a_new_wal_header_over_an_empty_pinned_generation_is_followed() {
 /// dropped it (seed 0x7d, under crash points inside the SQLite seam that were later dropped:
 /// docs/decisions.md D120); here staging is wiped, which reaches it without depending on how
 /// many of the engine's reads the lying hold covers. A bucket then rolled back past its only
-/// commit leaves nothing on either side, and a first sync is the only way on.
+/// transaction leaves nothing on either side, and a first sync is the only way on.
 #[test]
 fn a_rollback_that_empties_the_replica_justifies_a_first_sync() {
     let ops = vec![
@@ -102,12 +102,9 @@ fn a_rollback_that_empties_the_replica_justifies_a_first_sync() {
         Op::Tick,
         Op::Tick,
         Op::Tick,
-        Op::Tick,
         Op::Restart,
         Op::EnvFault(lsr_sim::EnvFault::WipeStaging),
         Op::Restart,
-        // Twice: the replica's only commit is the bridge and its cap (`docs/decisions/D431.md`).
-        Op::Remote(lsr_sim::generate::RemoteOp::RollBack),
         Op::Remote(lsr_sim::generate::RemoteOp::RollBack),
         Op::Tick,
         Op::Tick,
@@ -391,49 +388,44 @@ fn a_wal_emptied_again_in_the_tick_that_staged_a_snapshot_justifies_the_next_one
 /// upload that took the replica past staging is no proof that the replica holds what staging
 /// does and nothing more, so it does not clear the edit from the forcing window (shrunk from a
 /// fresh nightly-mix seed, where the window forgot the edit and called the snapshot needless).
-/// The power loss and the faults around it are what the shrink kept: under the block crash law
-/// and a lying disk they leave a boot whose position is the older staged file while the newer
-/// one is still sent. The draw is the seed's; the assertion on the forced snapshot fails loudly
-/// if a change to the draws stops the run reaching the case. The forcing window's own unit test
+/// A shutdown, a WAL regrown without commit marks and the newest staged file deleted are what
+/// the search kept (seed 4033, found by a seed search after D600). The draw is the seed's;
+/// the assertion on the forced snapshot fails loudly if a change to the draws stops the run
+/// reaching the case. The forcing window's own unit test
 /// (`an_upload_past_the_newest_staged_file_keeps_the_staging_edit`) pins the rule without draws.
 #[test]
 fn a_late_put_of_a_file_gone_from_staging_forces_the_boot_snapshot() {
-    use lsr_core::{StoreError, StoreOp};
+    use lsr_sim::Hold;
+    use lsr_sim::generate::WalOp;
     use lsr_sim::generate::{HttpFault, HttpShape, MetaOp};
-    use lsr_sim::{FaultShape, OtherProcessMode, Target};
     let ops = [
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
-        Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::Read,
-            ahead: 2,
-            shape: FaultShape::Error(StoreError::Denied {
-                op: StoreOp::Read,
-                denial: lsr_core::Denial::said("denied"),
-            }),
-        },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Abort)),
         Op::Shutdown,
-        Op::AppInTick {
-            at: AppAt::Call(0),
-            op: AppOp::ReaderEnd,
-        },
-        Op::Crash(CrashKind::Power),
-        Op::AppInTick {
-            at: AppAt::Call(0),
-            op: AppOp::Checkpoint(OtherProcessMode::Passive),
+        Op::Hold {
+            hold: Hold::Wal(WalOp::RegrowWithoutCommitMarks(13_836_751_638_987_981_526)),
+            ticks: 3,
         },
         Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::SecondWriter { ticks: 3 },
         Op::LandLate(0),
     ];
     let opts = Opts {
         drawn: true,
         block_crash_law: true,
-        lying_wal_sync: true,
+        clock_law: lsr_sim::ClockLaw::EachRead,
+        overlap: true,
+        slice_bytes: std::num::NonZeroU64::new(1024),
+        kill_after_fault: true,
         remote_s3: true,
-        no_create_only: true,
+        remote_parts: lsr_sim::remote::Parts::new(256, 2),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![4084, 16336], 49008, 92_697, Some(20_630), 1071)
+                .expect("a ladder"),
+        ),
+        restore_polls: 0,
         ..Opts::default()
     };
-    let report = match run_ops(Seed::new(3), &ops, &opts) {
+    let report = match run_ops(Seed::new(4033), &ops, &opts) {
         Ok(report) => report,
         Err(failure) => panic!("step {}: {}", failure.step, failure.violation),
     };

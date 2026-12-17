@@ -1,7 +1,8 @@
 diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
+index 1b5c79d..975161a 100644
 --- a/crates/sim/src/run.rs
 +++ b/crates/sim/src/run.rs
-@@ -2287,10 +2287,7 @@
+@@ -2691,10 +2691,7 @@ impl Runner {
              return now == self.w.sqlite.page_size()
                  && (remembered || self.replica_page_size().ok().flatten() == Some(was));
          }
@@ -9,6 +10,6 @@ diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
 -        // is real damage in the replica, as a corrupted publish is.
          self.allow_stop
 -            || (cause == StopCause::RemoteCorrupt && self.remote_damage_stands())
+             || (cause == StopCause::OtherWriter && self.late_stop_excused)
              || self
                  .expected
-                 .iter()

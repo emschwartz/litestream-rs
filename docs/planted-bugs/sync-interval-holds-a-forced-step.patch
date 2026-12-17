@@ -1,16 +1,13 @@
 diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
-index e0078f0d7..53d087cb7 100644
 --- a/crates/core/src/actor/sync.rs
 +++ b/crates/core/src/actor/sync.rs
-@@ -30,12 +30,7 @@ impl Actor {
+@@ -30,10 +30,7 @@
          // compaction) would else stage the commits made since the last as a file of their own.
          // A drain steps again over a failed step: it does not finish while one stands
          // (`drain::finished`), and a step with nothing new is what clears it.
 -        let forced = wants_proof
 -            || self.pending().is_some()
 -            || self.more_wal()
--            || self.cap_due()
--            || self.bridge_due()
 -            || (!self.running() && self.stage() == drain::Stage::MayHaveLanded);
 +        let forced = wants_proof;
          if !forced {

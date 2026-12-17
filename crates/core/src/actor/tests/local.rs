@@ -80,7 +80,7 @@ fn just_begun(cfg: ActorConfig) -> (Rig, Actor, i64) {
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
     assert_eq!(
         (staged(&rig), ranges(&rig.remote)),
-        (vec![4, 5], vec![(1, 2), (3, 3)])
+        (vec![2, 3], vec![(1, 1)])
     );
     down(&rig);
     let mut actor = Actor::new(cfg);
@@ -115,7 +115,7 @@ fn a_restart_during_an_outage_stages_and_checkpoints_from_local_state() {
     assert!(!is_local(&actor), "{before:?}");
     assert_eq!(
         staged(&rig),
-        vec![4, 5],
+        vec![2, 3],
         "nothing is staged before the bound"
     );
     let calls = rig.remote.calls();
@@ -144,7 +144,7 @@ fn a_restart_during_an_outage_stages_and_checkpoints_from_local_state() {
         "the WAL grew: {frames:?}"
     );
     assert_eq!(rig.remote.calls(), calls, "the replica was asked");
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3)]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1)]);
     up(&rig);
     let after = run(&mut rig, &mut actor, start + 600_000, start + 600_000);
     no_stop(&after);
@@ -157,7 +157,7 @@ fn a_restart_during_an_outage_stages_and_checkpoints_from_local_state() {
     assert!(actor.booted() && actor.listed());
     assert_eq!(actor.kept.local, LocalTry::Spent);
     assert_eq!(commits_restorable(&rig), (1..25).collect::<Vec<u8>>());
-    assert_eq!(snapshots(&rig), vec![2], "{after:?}");
+    assert_eq!(snapshots(&rig), vec![1], "{after:?}");
 }
 
 /// A TRUNCATE checkpoint in a local course takes no snapshot, as one in a booted engine does
@@ -201,7 +201,7 @@ fn a_courses_truncate_takes_no_snapshot() {
         .count();
     assert!(truncates > 0, "{seen:?}");
     assert_eq!(actor.snapshots().total(), counted, "{seen:?}");
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3)]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1)]);
     up(&rig);
     let after = run(&mut rig, &mut actor, at + 600_000, at + 600_000);
     no_stop(&after);
@@ -225,7 +225,7 @@ fn the_course_begins_at_the_bound_and_not_before() {
     let tick = rig.tick(&mut actor, start + bound());
     assert!(is_local(&actor), "{tick:?}");
     assert_eq!(actor.kept.local, LocalTry::Spent);
-    assert_eq!(actor.staged(), Txid::new(5));
+    assert_eq!(actor.staged(), Txid::new(3));
     assert!(
         matches!(
             tick,
@@ -284,7 +284,7 @@ fn boot_attempts_wait_on_the_upload_task_while_the_course_runs() {
     rig.commit(4);
     let tick = rig.tick(&mut actor, at + 1);
     assert_eq!(event(&tick), Some(&Event::Synced { files: 1 }));
-    assert_eq!(staged(&rig), vec![4, 5, 6]);
+    assert_eq!(staged(&rig), vec![2, 3, 4]);
     // The next attempt runs when the upload task's wait ends, fails there and waits longer.
     let due = upload.until().unwrap().unix_millis();
     let scratch = rig.remote.scratch_calls.load(Ordering::SeqCst);
@@ -324,9 +324,9 @@ fn nothing_is_uploaded_before_a_boot_lists_the_replica() {
         ));
     }
     seen.extend(run(&mut rig, &mut actor, at + 100, at + 120_000));
-    assert_eq!(staged(&rig), vec![4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(staged(&rig), vec![2, 3, 4, 5, 6, 7, 8, 9]);
     assert_eq!(rig.remote.calls(), calls, "{seen:?}");
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3)]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1)]);
     assert!(
         !seen.iter().any(|tick| matches!(
             event(tick),
@@ -337,7 +337,7 @@ fn nothing_is_uploaded_before_a_boot_lists_the_replica() {
     assert!(!actor.booted() && !actor.listed());
 }
 
-/// Transactions 4 to 6 staged in one WAL generation and 7 in the next (the WAL restarted
+/// Transactions 2 to 4 staged in one WAL generation and 5 in the next (the WAL restarted
 /// while uploads failed), so the newest staged file starts at the new generation's first
 /// frame. The newest file's own check of the files below it walks back only through its
 /// generation and stops at that break, so a bad file under it is seen by the pass over
@@ -347,7 +347,7 @@ fn staged_across_a_wal_restart() -> (Rig, Actor) {
     stage_held(&mut rig, &mut actor, &[2, 3, 4], T0 + 1);
     rig.wal.force_restart();
     stage_held(&mut rig, &mut actor, &[5], T0 + 2);
-    assert_eq!(staged(&rig), vec![4, 5, 6, 7]);
+    assert_eq!(staged(&rig), vec![2, 3, 4, 5]);
     (rig, actor)
 }
 
@@ -357,7 +357,7 @@ fn staged_across_a_wal_restart() -> (Rig, Actor) {
 #[test]
 fn staging_that_does_not_read_whole_begins_no_course() {
     let (mut rig, _) = staged_across_a_wal_restart();
-    tear(&rig, 5, truncated);
+    tear(&rig, 3, truncated);
     down(&rig);
     let mut actor = Actor::new(cfg());
     let start = T0 + 1_000;
@@ -376,7 +376,7 @@ fn staging_that_does_not_read_whole_begins_no_course() {
     assert_eq!(rig.staging.calls(), reads);
     assert_eq!(
         staged(&rig),
-        vec![4, 5, 6, 7],
+        vec![2, 3, 4, 5],
         "nothing was staged or deleted"
     );
 }
@@ -387,21 +387,21 @@ fn staging_that_does_not_read_whole_begins_no_course() {
 fn staged_files_that_do_not_chain_begin_no_course() {
     let (mut rig, _) = staged_across_a_wal_restart();
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
-    let base = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(4).unwrap()));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
+    let base = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
     let base = block_on(rig.staging.inner.read(&base, 0, all)).unwrap();
     block_on(rig.staging.inner.delete(&[key])).unwrap();
     super::second_writer::put_whole(
         &rig.staging.inner,
         &key,
-        &super::witness::relabelled(&base, 5),
+        &super::witness::relabelled(&base, 3),
     );
     down(&rig);
     let mut actor = Actor::new(cfg());
     run(&mut rig, &mut actor, T0 + 1_000, T0 + 1_000 + bound());
     assert!(!is_local(&actor));
     assert_eq!(actor.kept.local, LocalTry::Spent);
-    assert_eq!(staged(&rig), vec![4, 5, 6, 7]);
+    assert_eq!(staged(&rig), vec![2, 3, 4, 5]);
 }
 
 /// A WAL that does not continue from the newest staged file (it was restarted while the
@@ -417,7 +417,7 @@ fn a_wal_that_does_not_continue_staging_begins_no_course() {
     run(&mut rig, &mut actor, T0 + 1_000, T0 + 1_000 + bound());
     assert!(!is_local(&actor));
     assert_eq!(actor.kept.local, LocalTry::Spent);
-    assert_eq!(staged(&rig), vec![4, 5]);
+    assert_eq!(staged(&rig), vec![2, 3]);
 }
 
 /// With nothing staged there is nothing to agree with: a first start during an outage waits
@@ -482,8 +482,8 @@ fn the_boot_after_the_course_stops_for_another_writer() {
         rig.commit(n);
         rig.settle(&mut actor, at + i64::from(n));
     }
-    assert_eq!(staged(&rig), vec![4, 5, 6, 7, 8]);
-    let foreign = put_foreign(&rig, 4);
+    assert_eq!(staged(&rig), vec![2, 3, 4, 5, 6]);
+    let foreign = put_foreign(&rig, 2);
     let theirs = super::second_writer::read_whole(&rig.remote.inner, &foreign);
     up(&rig);
     let seen = run(&mut rig, &mut actor, at + 600_000, at + 600_000);
@@ -492,14 +492,14 @@ fn the_boot_after_the_course_stops_for_another_writer() {
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4)]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2)]);
     assert_eq!(
         super::second_writer::read_whole(&rig.remote.inner, &foreign),
         theirs
     );
     assert_eq!(
         staged(&rig),
-        vec![4, 5, 6, 7, 8],
+        vec![2, 3, 4, 5, 6],
         "staging is left for the operator"
     );
 }
@@ -517,15 +517,15 @@ fn roll_back(rig: &Rig, from: u64) {
     block_on(rig.remote.inner.delete(&gone)).unwrap();
 }
 
-/// A process that stopped with the replica at 5 and transactions 6 and 7 staged, restarted
-/// with the store down and on the local course, with commits 8 to 10 staged there.
+/// A process that stopped with the replica at 3 and transactions 4 and 5 staged, restarted
+/// with the store down and on the local course, with commits 6 to 8 staged there.
 fn local_past_three() -> (Rig, Actor, i64) {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
     stage_held(&mut rig, &mut actor, &[4, 5], T0 + 2);
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4), (5, 5)]);
-    assert_eq!(staged(&rig), vec![4, 5, 6, 7]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3)]);
+    assert_eq!(staged(&rig), vec![2, 3, 4, 5]);
     down(&rig);
     let mut actor = Actor::new(cfg());
     let at = (T0 + 1_000).saturating_add(bound());
@@ -535,7 +535,7 @@ fn local_past_three() -> (Rig, Actor, i64) {
         rig.commit(n);
         rig.settle(&mut actor, at.saturating_add(i64::from(n)));
     }
-    assert_eq!(staged(&rig), vec![4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(staged(&rig), vec![2, 3, 4, 5, 6, 7, 8]);
     (rig, actor, at.saturating_add(10))
 }
 
@@ -546,7 +546,7 @@ fn local_past_three() -> (Rig, Actor, i64) {
 fn the_boot_after_the_course_refills_a_replica_rolled_back_within_staging() {
     let (mut rig, mut actor, at) = local_past_three();
     roll_back(&rig, 4);
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3)]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3)]);
     up(&rig);
     let seen = run(&mut rig, &mut actor, at + 600_000, at + 600_000);
     no_stop(&seen);
@@ -559,7 +559,7 @@ fn the_boot_after_the_course_refills_a_replica_rolled_back_within_staging() {
 }
 
 /// The store returns rolled back past what staging holds (it is empty, and staging begins
-/// at 4): the staged files follow nothing the replica has, so the boot drops them and
+/// at 2): the staged files follow nothing the replica has, so the boot drops them and
 /// snapshots, as a boot from nothing does. The snapshot holds every commit made during the
 /// outage; their restore points are gone with the files.
 #[test]
@@ -577,7 +577,7 @@ fn the_boot_after_the_course_snapshots_over_a_replica_rolled_back_past_staging()
     assert_eq!(
         booted,
         Some(Some(SnapshotCause::StagedUnverified {
-            from: Txid::new(4).unwrap()
+            from: Txid::new(2).unwrap()
         })),
         "{seen:?}"
     );
@@ -640,7 +640,7 @@ fn a_step_that_needs_a_snapshot_ends_the_course() {
     assert!(matches!(actor.engine.course, Course::Unbooted));
     assert_eq!(actor.kept.tasks.get(Task::Sync).failures(), failures);
     assert_eq!(actor.kept.tasks.get(Task::Upload).failures(), 0);
-    assert_eq!(staged(&rig), vec![4, 5], "no snapshot was staged");
+    assert_eq!(staged(&rig), vec![2, 3], "no snapshot was staged");
     run(&mut rig, &mut actor, at + 2, at + 10 * bound());
     assert!(matches!(actor.engine.course, Course::Unbooted));
     up(&rig);
@@ -665,7 +665,7 @@ fn a_failed_attempt_that_left_the_newest_staged_file_gone_ends_the_course() {
     let due = upload.until().unwrap().unix_millis();
     let tick = rig.tick(&mut actor, due);
     assert!(is_local(&actor), "{tick:?}");
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(5).unwrap()));
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
     block_on(rig.staging.inner.delete(&[key])).unwrap();
     let due = actor
         .kept
@@ -749,7 +749,7 @@ fn a_requested_snapshot_waits_for_the_boot() {
     up(&rig);
     let seen = run(&mut rig, &mut actor, at + 600_000, at + 600_000);
     no_stop(&seen);
-    assert!(snapshots(&rig).contains(&7), "{seen:?}");
+    assert!(snapshots(&rig).contains(&5), "{seen:?}");
 }
 
 /// A draining course syncs and does not checkpoint, and the drain's deadline ends it.
@@ -802,19 +802,6 @@ fn a_deadline_in_a_local_course_counts_the_files_it_staged() {
             ),
             "{staged} staged: {tick:?}"
         );
-    }
-}
-
-/// A local course stages from what it knows of the WAL and never a bridge, which needs the
-/// replica's newest id: it owes no cap at any step.
-#[test]
-fn a_local_course_owes_no_cap() {
-    let (mut rig, mut actor, at) = restarted_down(cfg());
-    assert!(is_local(&actor) && !cap_owed(&actor));
-    for n in 4..8 {
-        rig.commit(n);
-        rig.settle(&mut actor, at.saturating_add(i64::from(n)));
-        assert!(is_local(&actor) && !cap_owed(&actor), "after commit {n}");
     }
 }
 
@@ -936,25 +923,25 @@ fn l0(n: u64) -> FileKey {
     FileKey::new(Level::ZERO, TxidRange::single(Txid::new(n).unwrap()))
 }
 
-/// The replica holds transactions 1 to 5 and staging only 4: its newest file was deleted
+/// The replica holds transactions 1 to 3 and staging only 2: its newest file was deleted
 /// and an older one put back, as an operator restoring an old copy of the directory leaves
-/// it. The WAL still holds everything from the end of 4.
+/// it. The WAL still holds everything from the end of 2.
 fn staging_behind() -> Rig {
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
-    let two = block_on(rig.staging.inner.read(&l0(4), 0, all)).unwrap();
+    let two = block_on(rig.staging.inner.read(&l0(2), 0, all)).unwrap();
     commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
     let held: Vec<FileKey> = staged(&rig).into_iter().map(l0).collect();
     block_on(rig.staging.inner.delete(&held)).unwrap();
-    super::second_writer::put_whole(&rig.staging.inner, &l0(4), &two);
-    assert_eq!(staged(&rig), vec![4]);
-    assert_eq!(ranges(&rig.remote), vec![(1, 2), (3, 3), (4, 4), (5, 5)]);
+    super::second_writer::put_whole(&rig.staging.inner, &l0(2), &two);
+    assert_eq!(staged(&rig), vec![2]);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3)]);
     rig
 }
 
 /// [`staging_behind`], restarted with the store down and a commit made, on a local course
-/// that began at transaction 4 and staged its own transaction 5 and 6.
+/// that began at transaction 4 and staged its own transaction 4.
 fn course_begun_behind() -> (Rig, Actor, i64) {
     let mut rig = staging_behind();
     down(&rig);
@@ -965,7 +952,7 @@ fn course_begun_behind() -> (Rig, Actor, i64) {
     assert!(is_local(&actor));
     rig.commit(5);
     rig.settle(&mut actor, at.saturating_add(1));
-    assert_eq!(staged(&rig), vec![4, 5, 6]);
+    assert_eq!(staged(&rig), vec![2, 3, 4]);
     (rig, actor, at)
 }
 
@@ -985,4 +972,107 @@ fn a_course_begun_behind_the_replica_stops_for_another_writer() {
         "{seen:?}"
     );
     assert_eq!(ranges(&rig.remote), before);
+}
+
+/// Every page the replica restores to at `target`, by its fill byte.
+fn restored_pages(rig: &Rig, target: RestoreTarget) -> Vec<u8> {
+    let sink = MemSink::new();
+    block_on(restore(&rig.remote.inner, target, sink.clone())).unwrap();
+    let db = sink.published().unwrap();
+    (1..=3).map(|n| db.page(n).unwrap()[0]).collect()
+}
+
+/// An outside hand deleted the staged 3, and every replica file reads back torn. The boot cannot
+/// chain the staged 4 to anything, records a takeover through it, deletes it and then fails, so
+/// staging ends at 2. No course may begin there: its files would be a second 3 and 4, and a boot
+/// that read only the replica's 4 torn would put the second 4 over it, on top of the first 3.
+/// A restore to 4 would then exit 0 with a page 2 and a page 3 no commit left side by side. The
+/// boot that reads the replica snapshots above 4 instead (docs/decisions/D643.md).
+#[test]
+fn no_course_begins_below_the_files_a_failed_boot_dropped() {
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    let two = block_on(rig.staging.inner.read(&l0(2), 0, all)).unwrap();
+    let fill = |n: u8| vec![n; PS.bytes()];
+    for pages in [
+        vec![(pg(1), fill(30)), (pg(2), fill(30))],
+        vec![(pg(2), fill(40))],
+    ] {
+        rig.wal.append_tx(&pages, nz(3));
+        rig.settle(&mut actor, T0 + 1);
+    }
+    block_on(rig.staging.inner.delete(&[l0(3)])).unwrap();
+    super::second_writer::put_whole(&rig.staging.inner, &l0(2), &two);
+    assert_eq!(staged(&rig), vec![2, 4]);
+    let listed = block_on(Inventory::load(&rig.remote.inner)).unwrap();
+    let read = |rig: &Rig, key: FileKey| block_on(rig.remote.inner.read(&key, 0, all)).unwrap();
+    let files: Vec<(FileKey, Vec<u8>, Vec<u8>)> = (listed.files().iter())
+        .map(|info| {
+            let whole = read(&rig, info.key);
+            let mut torn = whole.clone();
+            torn[0] ^= 0xFF;
+            (info.key, whole, torn)
+        })
+        .collect();
+    for (key, _, torn) in &files {
+        super::second_writer::put_whole(&rig.remote.inner, key, torn);
+    }
+
+    let mut actor = Actor::new(cfg());
+    let at = (T0 + 1_000).saturating_add(bound());
+    run(&mut rig, &mut actor, T0 + 1_000, at);
+    assert_eq!(
+        rig.takeover.map(|record| record.txid()),
+        Some(Txid::new(4).unwrap())
+    );
+    let course = is_local(&actor);
+    rig.wal.append_tx(&[(pg(3), fill(50))], nz(3));
+    rig.settle(&mut actor, at);
+
+    // Every file but the newest reads back whole from here on, and that one a minute later, if
+    // it still holds what it held: only the reads were torn.
+    let heal = |rig: &Rig, newest: bool| {
+        for (key, whole, torn) in &files {
+            if (*key == l0(4)) == newest && read(rig, *key) == *torn {
+                super::second_writer::put_whole(&rig.remote.inner, key, whole);
+            }
+        }
+    };
+    heal(&rig, false);
+    let four = read(&rig, l0(4));
+    let mut now = at;
+    while now < at + 60_000 && read(&rig, l0(4)) == four {
+        now = match next_of(&rig.tick(&mut actor, now)) {
+            Some(Next::At(next)) => now.max(next.unix_millis()),
+            Some(Next::Now) => now,
+            Some(Next::OnWalChange) | None => at + 60_000,
+        };
+    }
+    heal(&rig, true);
+    let fourth = RestoreTarget::Txid(Txid::new(4).unwrap());
+    assert_eq!(restored_pages(&rig, fourth), vec![30, 40, 3]);
+    run(&mut rig, &mut actor, now, at + 600_000);
+    assert_eq!(
+        restored_pages(&rig, RestoreTarget::Latest),
+        vec![30, 40, 50]
+    );
+    assert!(!course);
+}
+
+/// A takeover record holds a course back only past what staging holds: staging whole through it
+/// lost nothing, so an outage must not leave the WAL to grow.
+#[test]
+fn a_course_begins_when_staging_reaches_the_takeover_record() {
+    for (through, begins) in [(2, true), (3, true), (4, false)] {
+        let (mut rig, mut actor) = caught_up();
+        stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
+        assert_eq!(staged(&rig).last(), Some(&3));
+        down(&rig);
+        let mut actor = Actor::new(cfg());
+        actor.remember_takeover(TakeoverRecord::through(Txid::new(through).unwrap()));
+        let at = (T0 + 1_000).saturating_add(bound());
+        run(&mut rig, &mut actor, T0 + 1_000, at);
+        assert_eq!(is_local(&actor), begins, "a record through {through}");
+    }
 }

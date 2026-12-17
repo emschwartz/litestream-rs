@@ -1,0 +1,11 @@
+--- a/crates/core/src/actor/local.rs
++++ b/crates/core/src/actor/local.rs
+@@ -234,7 +234,7 @@
+             (self.kept.takeovers.held())
+                 .is_some_and(|record| record.txid() > agreed.position.txid())
+         };
+-        let Some(agreed) = agreed.filter(|agreed| !lost(agreed)) else {
++        let Some(agreed) = agreed.filter(|agreed| !lost(agreed) || true) else {
+             return Tick::Ran { event, next };
+         };
+         self.engine = Engine {

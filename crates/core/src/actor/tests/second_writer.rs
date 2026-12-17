@@ -171,8 +171,11 @@ fn a_rollback_while_running_is_seen_by_the_next_maintenance_listing() {
         !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
         "{seen:?}"
     );
-    assert_eq!(lost, 4);
-    assert_eq!(newest_l0(&rig), Some(4), "{seen:?}");
+    assert_eq!(
+        newest_l0(&rig),
+        Some(lost),
+        "the lost id is sent again: {seen:?}"
+    );
     assert_eq!(restored(&rig), 2);
 }
 
@@ -298,7 +301,7 @@ fn a_divergence_from_a_replaced_staged_file_stops_as_another_writer() {
 }
 
 /// A running divergence at an id the held takeover record covers is the engine's own earlier
-/// upload (a bridge staged again after a drop meets its own bridge there), though no drop of
+/// upload (a snapshot staged again after a drop meets its own upload there), though no drop of
 /// this engine vouched for it: no stop for another writer (docs/decisions/D495.md).
 #[test]
 fn a_running_divergence_at_an_id_the_takeover_record_covers_is_not_another_writer() {
@@ -579,12 +582,14 @@ fn failover_with_the_old_host_alive_never_publishes_one_id_twice() {
     );
 }
 
-/// Two deployments started on one empty bucket, each with its own database and staging. Both
-/// boot over the empty replica and stage the bridge `1-2` and its cap `3-3`
-/// (`docs/decisions/D431.md`). The first bridge to land is taken as its own by the other, since
-/// the ids a bridge burns are the engine's own by decision (`docs/decisions/D425.md`), so the two
-/// meet at id 3 and one of them stops for another writer, under every interleaving tried. The one
-/// that keeps going is the one whose database the replica restores.
+/// Two deployments started on one empty bucket, each with its own database and staging, under
+/// several interleavings of their ticks. When both boot over the empty replica, both stage their
+/// first file at `1-1`, as Go numbers it, and the one that puts second finds the other's file
+/// there and stops for another writer. When one has put its first file before the other boots,
+/// the second takes the counter path over a replica it cannot account for and snapshots above
+/// it (`listed_foreign::a_boot_that_found_no_older_counter_may_build_above_a_foreign_file`);
+/// the first then stops at its next commit, whose id the second took. Either way one of them
+/// stops, and the replica restores the database of the one that keeps going.
 #[test]
 fn two_deployments_on_one_empty_bucket_still_stop() {
     for (each_a, each_b) in [(1, 1), (2, 1), (1, 2), (3, 1), (1, 3)] {
@@ -593,47 +598,47 @@ fn two_deployments_on_one_empty_bucket_still_stop() {
         b.remote = a.remote.clone();
         b.commit(9);
         let (mut actor_a, mut actor_b) = (Actor::new(cfg()), Actor::new(cfg()));
-        let (mut done_a, mut done_b) = (None, None);
+        let stop = Some(StopCause::OtherWriter);
+        let (mut stopped_a, mut stopped_b) = (None, None);
         let mut now = T0;
-        for _ in 0..200 {
-            for (rig, actor, done, each) in [
-                (&mut a, &mut actor_a, &mut done_a, each_a),
-                (&mut b, &mut actor_b, &mut done_b, each_b),
+        for round in 0..400 {
+            // Halfway, each database commits again, so one that went idle above the other's
+            // file meets it.
+            if round == 200 {
+                a.commit(2);
+                b.commit(10);
+            }
+            for (rig, actor, stopped, each) in [
+                (&mut a, &mut actor_a, &mut stopped_a, each_a),
+                (&mut b, &mut actor_b, &mut stopped_b, each_b),
             ] {
                 for _ in 0..each {
-                    if done.is_some() {
+                    if stopped.is_some() {
                         break;
                     }
-                    *done = match rig.tick(actor, now) {
-                        Tick::Stopped(cause) => Some(Some(cause)),
-                        Tick::Ran {
-                            next: Next::OnWalChange,
-                            ..
-                        } => Some(None),
-                        Tick::Ran { .. } | Tick::Drained { .. } | Tick::DeadlineReached(_) => None,
-                    };
+                    if let Tick::Stopped(cause) = rig.tick(actor, now) {
+                        *stopped = Some(cause);
+                    }
                 }
             }
             now += 100;
-            if done_a.is_some() && done_b.is_some() {
+            if stopped_a.is_some() || stopped_b.is_some() {
                 break;
             }
         }
         let schedule = (each_a, each_b);
-        let stop = Some(Some(StopCause::OtherWriter));
         assert!(
-            done_a == stop || done_b == stop,
-            "{schedule:?}: neither stopped: {done_a:?} {done_b:?}"
+            stopped_a == stop || stopped_b == stop,
+            "{schedule:?}: neither stopped: {stopped_a:?} {stopped_b:?}"
         );
-        // Page 1 as each database's newest commit wrote it.
-        let survivor = match (done_a == stop, done_b == stop) {
-            (true, false) => Some(9),
-            (false, true) => Some(1),
-            (true, true) | (false, false) => None,
+        // Page 1 as the surviving database's newest commit wrote it, settled.
+        let (survivor, rig, actor) = if stopped_a == stop {
+            ([9, 10], &mut b, &mut actor_b)
+        } else {
+            ([1, 2], &mut a, &mut actor_a)
         };
-        if let Some(page) = survivor {
-            assert_eq!(restored(&a), page, "{schedule:?}");
-        }
+        rig.settle(actor, now);
+        assert!(survivor.contains(&restored(rig)), "{schedule:?}");
     }
 }
 

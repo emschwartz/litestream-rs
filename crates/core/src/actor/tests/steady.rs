@@ -186,7 +186,7 @@ fn a_commit_inside_the_interval_waits_for_it_and_the_tick_names_the_wake() {
     let due = rig.settle(&mut actor, at + 1_000);
     assert_eq!(synced(&due), 1, "{due:?}");
     // The file is on the replica, and nothing is held any longer.
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 4);
+    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 3);
     assert_ne!(due.last().and_then(next_of), Some(Next::At(ts(at + 1_000))));
 }
 
@@ -244,7 +244,7 @@ fn a_due_checkpoint_syncs_inside_the_interval() {
         "{seen:?}"
     );
     // The third commit's file and the one the checkpoint staged after it.
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 5, "{seen:?}");
+    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 4, "{seen:?}");
 }
 
 /// A drain stages what is left at once: a stop does not wait out the interval.

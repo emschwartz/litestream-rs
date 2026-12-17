@@ -17,8 +17,8 @@ use lsr_sim::{AfterRestart, ClockLaw, Op, Opts, Seed};
 /// replica's reads lie, so the next process cannot list it and begins a local course: the
 /// application's next commit is staged again at the id the replica already holds, with other
 /// content. When a listing answers, the replica's object there reads torn on both reads the
-/// tail judge makes, and the boot replaces it with the course's file: transaction 4 holds
-/// commit 3 and then commit 14. The run passes only because the judge excuses that history,
+/// tail judge makes, and the boot replaces it with the course's file: transaction 3 holds
+/// commit 3 and then another commit. The run passes only because the judge excuses that history,
 /// once. Shrunk from simulator seed 0x4b54a91a6b0f7193.
 #[test]
 fn a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused() {
@@ -61,14 +61,14 @@ fn a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused() {
         report.reach.get("judge.torn_replace.outside_staged_delete"),
         1
     );
-    // Transaction 4 was put by the drain, then replaced with the course's file.
+    // Transaction 3 was put by the drain, then replaced with the course's file.
     let puts_at_4: Vec<WriteMode> = report
         .remote_events
         .iter()
         .filter_map(|event| match event {
             RecorderEvent::Put { key, mode, .. }
                 if key.level() == Level::ZERO
-                    && key.range().max() == Txid::new(4).expect("nonzero") =>
+                    && key.range().max() == Txid::new(3).expect("nonzero") =>
             {
                 Some(*mode)
             }
