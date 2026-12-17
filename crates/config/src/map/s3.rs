@@ -25,7 +25,7 @@
 //! **Region.** A replica entry's `region`, else the URL's `?region=` or AWS host. With neither, a
 //! custom endpoint (R2, MinIO, Tigris, any `endpoint`) signs for `us-east-1`, and AWS takes the
 //! environment's as Go's SDK does: `AWS_REGION`, `AWS_DEFAULT_REGION`, then the profile's
-//! `region`, else `us-east-1` (`docs/decisions/D634.md`). The default is applied here, last, so
+//! `region`, else `us-east-1` (`docs/decisions/D655.md`). The default is applied here, last, so
 //! nothing earlier can hide the environment.
 //!
 //! **CA file.** Go's `ca-file` (v0.5.19 and later): the key's value, else the query's (`caFile`
@@ -172,7 +172,7 @@ pub fn s3_config(
         (None, None) => (endpoint.is_some(), false),
     };
     // Go's order (v0.5.21): the replica's or URL's region; with a custom endpoint, us-east-1;
-    // else the SDK's: AWS_REGION, AWS_DEFAULT_REGION, the profile (docs/decisions/D634.md).
+    // else the SDK's: AWS_REGION, AWS_DEFAULT_REGION, the profile (docs/decisions/D655.md).
     let region = match (region, &endpoint) {
         (Some(region), _) => Region::new(&region),
         (None, Some(_)) => Region::new(lsr_store_s3::DEFAULT_REGION),

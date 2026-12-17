@@ -425,7 +425,7 @@ fn build_replica(fields: &Fields, top: &Fields, walk: &mut Walk) -> Option<Repli
         s3: S3Settings {
             access_key_id: either(fields, top, "access-key-id", walk).map(Secret::new),
             secret_access_key: either(fields, top, "secret-access-key", walk).map(Secret::new),
-            region_inherited: region_inherited && region.is_some(),
+            region_inherited: region_inherited && region.as_deref().is_some_and(|r| !r.is_empty()),
             region,
             bucket: either(fields, top, "bucket", walk),
             endpoint: either(fields, top, "endpoint", walk),

@@ -1,4 +1,4 @@
-//! The region Go's AWS SDK finds when a replica names none (`docs/decisions/D634.md`).
+//! The region Go's AWS SDK finds when a replica names none (`docs/decisions/D655.md`).
 //!
 //! In order: `AWS_REGION`, `AWS_DEFAULT_REGION`, then the `region` of the selected shared-file
 //! profile (`AWS_PROFILE`, else `AWS_DEFAULT_PROFILE`, else `default`, in `AWS_CONFIG_FILE` and

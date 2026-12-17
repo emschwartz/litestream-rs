@@ -647,6 +647,11 @@ fn a_global_region_that_overrides_the_url_is_noted() {
         Vec::<String>::new()
     );
     assert_eq!(notes(&file("", "")), ("eu-west-1".to_owned(), vec![]));
+    // An empty top-level region is unset, so it overrides nothing.
+    assert_eq!(
+        notes(&file("region: ''\n", "")),
+        ("eu-west-1".to_owned(), vec![])
+    );
 }
 
 /// With no region in the file the environment names one, as in Go (`AWS_REGION` first); a custom

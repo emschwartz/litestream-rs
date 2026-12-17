@@ -96,7 +96,10 @@ const SETS: &[(&str, &str)] = &[
         "settings.secret-access-key",
         "The store: see `access-key-id`.",
     ),
-    ("settings.region", "The store: the `S3Config` region."),
+    (
+        "settings.region",
+        "The store: the `S3Config` region. Unset, the environment's (`AWS_REGION`, `AWS_DEFAULT_REGION`, the AWS profile), else `us-east-1`; with an `endpoint`, `us-east-1` ([decisions/D655.md](decisions/D655.md)).",
+    ),
     ("settings.bucket", "The store: the `S3Config` bucket."),
     ("settings.endpoint", "The store: the `S3Config` endpoint."),
     (

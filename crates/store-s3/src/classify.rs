@@ -206,7 +206,7 @@ fn denial_of(r: &HttpResponse) -> Denial {
 /// The refusal for a request signed for a region the bucket is not in: a 301, `PermanentRedirect`
 /// or `IncorrectEndpoint`, or `AuthorizationHeaderMalformed` that names a region. It names the
 /// region S3 reported (`x-amz-bucket-region`, else the body's `<Region>`) and says to set `region`,
-/// since litestream-rs never asks the bucket where it is (`docs/decisions/D634.md`). A bucket
+/// since litestream-rs never asks the bucket where it is (`docs/decisions/D655.md`). A bucket
 /// region that is not a plain name is not repeated.
 fn wrong_region(r: &HttpResponse, code: Option<S3Code>) -> Option<Denial> {
     let body = std::str::from_utf8(r.body()).unwrap_or("");
