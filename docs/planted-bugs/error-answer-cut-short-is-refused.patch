@@ -4,7 +4,7 @@ index 7560169ee..8d2ae3b85 100644
 +++ b/crates/store-s3/src/classify.rs
 @@ -22,7 +22,7 @@
  //! | 404 on a keyed request with `NoSuchKey` or no code | `NotFound` |
- //! | other 404, 501, 3xx, other 4xx, `InvalidDigest`, `InvalidRange`, `NoSuchUpload` | `Refused` |
+ //! | other 404, 501, other 3xx, other 4xx, `InvalidDigest`, `InvalidRange`, `NoSuchUpload` | `Refused` |
  //! | 400 `BadDigest` or `XAmzContentSHA256Mismatch`; 400 `InvalidPart` (a part's ETag is not the one the store holds) | `Corrupt` |
 -//! | 408, 5xx, a body cut short (any status), a timeout, reset, refused connection or other I/O | `Transient` |
 +//! | 408, 5xx, a short 2xx body, a timeout, reset, refused connection or other I/O | `Transient` |

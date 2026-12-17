@@ -39,7 +39,7 @@ litestream-rs:
 ```
 
 - `url` is `s3://<bucket>/<path>` or `file:///<dir>`. For the top of a bucket write `s3://bucket/` with the slash; `s3://bucket` without it is refused.
-- `endpoint` names the service for anything but AWS S3. Without it the endpoint is AWS S3 in `region` (`us-east-1` unless set).
+- `endpoint` names the service for anything but AWS S3. Without it the endpoint is AWS S3 in `region`. With no `region` (replica, URL or top level), it is `AWS_REGION`, `AWS_DEFAULT_REGION`, then the AWS profile's `region`, as in Go, else `us-east-1`; a replica with an `endpoint` always signs for `us-east-1` ([decisions/D655.md](decisions/D655.md)). If S3 says the bucket is in another region, the error names it: set `region`.
 - The file is read strictly: an unknown key, a key set twice, or a feature that is not built is refused at load with the key and line. Run `lsr config check <file>` (or `lsr config check -config <file>`) before a deploy.
 - Settings Go does not have live under `litestream-rs`. Go v0.5.19 and later warns of that section once at each start ("configuration contains unrecognized or duplicate key") and ignores it, so one file starts either program.
 - `part-size` and `concurrency` on the replica set the multipart part size and how many parts are sent at once. They also bound memory ([below](#part-size-and-memory)).

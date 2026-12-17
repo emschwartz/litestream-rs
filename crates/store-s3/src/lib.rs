@@ -33,6 +33,7 @@ mod part_plan;
 mod payload;
 #[cfg(any(test, feature = "testing"))]
 mod probe;
+mod region;
 mod request;
 mod reqwest_transport;
 mod sdk;
@@ -72,6 +73,7 @@ pub use probe::{
     Head, RequestBuilder, RequestError, ResponseError, parse_complete, parse_create,
     parse_delete_failure_codes, parse_delete_failures, parse_head, parse_list,
 };
+pub use region::{RegionSource, ambient_region};
 pub use request::{HttpRequest, Method, Precondition, UploadId, level_prefix, object_key};
 #[cfg(feature = "testing")]
 pub use request::{OpenUpload, abandon_upload, abort_upload, open_uploads};

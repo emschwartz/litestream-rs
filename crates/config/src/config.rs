@@ -443,6 +443,8 @@ pub struct S3Settings {
     pub(crate) access_key_id: Option<Secret>,
     pub(crate) secret_access_key: Option<Secret>,
     pub(crate) region: Option<String>,
+    /// Whether `region` is the file's top-level one, which a replica without its own inherits.
+    pub(crate) region_inherited: bool,
     pub(crate) bucket: Option<String>,
     pub(crate) endpoint: Option<String>,
     pub(crate) force_path_style: Option<bool>,
@@ -466,6 +468,12 @@ impl S3Settings {
     #[must_use]
     pub fn region(&self) -> Option<&str> {
         self.region.as_deref()
+    }
+    /// Whether [`Self::region`] is the file's top-level region, inherited by a replica that sets
+    /// none, so that it wins over the replica url's own region.
+    #[must_use]
+    pub const fn region_inherited(&self) -> bool {
+        self.region_inherited
     }
     /// `bucket`.
     #[must_use]

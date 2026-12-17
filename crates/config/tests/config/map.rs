@@ -608,6 +608,77 @@ fn no_effect_query_keys_are_noted() {
     assert_eq!(plan.notes().len(), 1, "{:#?}", plan.notes());
 }
 
+/// Go's inherited global `region` beats a replica url's `?region=` (upstream#1708), and `config
+/// check` says so. A replica's own region, or the same one, says nothing.
+#[test]
+fn a_global_region_that_overrides_the_url_is_noted() {
+    let notes = |text: &str| {
+        let plan = planned(text);
+        let [db] = plan.dbs() else {
+            panic!("{plan:#?}")
+        };
+        (
+            s3_config(db).region().as_str().to_owned(),
+            plan.notes()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let file = |top: &str, replica: &str| {
+        format!(
+            "{top}dbs:\n  - path: /data/app.db\n    replica:\n      url: s3://b/p?region=eu-west-1\n{replica}"
+        )
+    };
+    let (region, notes_) = notes(&file("region: us-west-2\n", ""));
+    assert_eq!(region, "us-west-2");
+    assert_eq!(
+        notes_,
+        [
+            "dbs[0].replica.url: the top-level region overrides the region of this url; set region on the replica, or remove it from the top level"
+        ]
+    );
+    assert_eq!(
+        notes(&file("region: eu-west-1\n", "")).1,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        notes(&file("region: us-west-2\n", "      region: ap-south-1\n")).1,
+        Vec::<String>::new()
+    );
+    assert_eq!(notes(&file("", "")), ("eu-west-1".to_owned(), vec![]));
+    // An empty top-level region is unset, so it overrides nothing.
+    assert_eq!(
+        notes(&file("region: ''\n", "")),
+        ("eu-west-1".to_owned(), vec![])
+    );
+}
+
+/// With no region in the file the environment names one, as in Go (`AWS_REGION` first); a custom
+/// endpoint keeps us-east-1.
+#[test]
+fn a_replica_with_no_region_takes_the_environment_s() {
+    let env = TestEnv::with(&[
+        ("AWS_REGION", "eu-west-1"),
+        ("AWS_DEFAULT_REGION", "us-west-2"),
+    ]);
+    let region = |replica: &str| {
+        let text = format!("dbs:\n  - path: /data/app.db\n    replica:\n{replica}");
+        let plan = planned_with(&text, &env);
+        s3_config(&plan.dbs()[0]).region().as_str().to_owned()
+    };
+    assert_eq!(region("      url: s3://b/p\n"), "eu-west-1");
+    assert_eq!(region("      type: s3\n      bucket: b\n"), "eu-west-1");
+    assert_eq!(
+        region("      type: s3\n      bucket: b\n      region: ap-south-1\n"),
+        "ap-south-1"
+    );
+    assert_eq!(
+        region("      type: s3\n      bucket: b\n      endpoint: fly.storage.tigris.dev\n"),
+        "us-east-1"
+    );
+}
+
 /// The replica's `concurrency` wins over the URL's; zero leaves Go's default
 /// of 5 parts (R2 2, see `S3Config::concurrency`).
 #[test]

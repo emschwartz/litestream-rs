@@ -22,6 +22,12 @@
 //! flags) win over the URL's parts and query. Path style follows Go: on when an
 //! endpoint is given, unless set; otherwise as the provider needs.
 //!
+//! **Region.** A replica entry's `region`, else the URL's `?region=` or AWS host. With neither, a
+//! custom endpoint (R2, MinIO, Tigris, any `endpoint`) signs for `us-east-1`, and AWS takes the
+//! environment's as Go's SDK does: `AWS_REGION`, `AWS_DEFAULT_REGION`, then the profile's
+//! `region`, else `us-east-1` (`docs/decisions/D655.md`). The default is applied here, last, so
+//! nothing earlier can hide the environment.
+//!
 //! **CA file.** Go's `ca-file` (v0.5.19 and later): the key's value, else the query's (`caFile`
 //! over `ca-file`, as Go reads them), with `~` expanded as Go's `expand` does. The file is read
 //! here, so a missing or unusable one refuses the configuration at load; Go refuses it when the
@@ -96,6 +102,12 @@ impl S3Url {
         Ok(out)
     }
 
+    /// The region the URL names (its `?region=`, or the one in an AWS host), if any.
+    #[must_use]
+    pub fn region(&self) -> Option<&str> {
+        self.region.as_deref()
+    }
+
     /// The query keys accepted that change nothing in litestream-rs, one line each.
     #[must_use]
     pub fn notes(&self) -> &[&'static str] {
@@ -159,6 +171,18 @@ pub fn s3_config(
         (None, Some(from_url)) => (from_url || over.endpoint.is_some(), url.path_style_set),
         (None, None) => (endpoint.is_some(), false),
     };
+    // Go's order (v0.5.21): the replica's or URL's region; with a custom endpoint, us-east-1;
+    // else the SDK's: AWS_REGION, AWS_DEFAULT_REGION, the profile (docs/decisions/D655.md).
+    let region = match (region, &endpoint) {
+        (Some(region), _) => Region::new(&region),
+        (None, Some(_)) => Region::new(lsr_store_s3::DEFAULT_REGION),
+        (None, None) => {
+            lsr_store_s3::ambient_region(&|name| env.var(name), env.home_dir().as_deref()).and_then(
+                |found| found.map_or_else(|| Region::new(lsr_store_s3::DEFAULT_REGION), Ok),
+            )
+        }
+    }
+    .map_err(ReplicaProblem::S3)?;
     let config =
         build(&bucket, &path, region, endpoint, (style, style_set)).map_err(ReplicaProblem::S3)?;
     let config = match over.part_size.or(url.part_size) {
@@ -185,11 +209,10 @@ pub fn s3_config(
 fn build(
     bucket: &str,
     path: &str,
-    region: Option<String>,
+    region: Region,
     endpoint: Option<String>,
     (path_style, set): (bool, bool),
 ) -> Result<S3Config, lsr_store_s3::ConfigError> {
-    let region = Region::new(region.as_deref().unwrap_or(lsr_store_s3::DEFAULT_REGION))?;
     let endpoint = match endpoint {
         Some(text) => Endpoint::new(&text)?,
         None => Endpoint::new(&format!("https://s3.{}.amazonaws.com", region.as_str()))?,
@@ -310,7 +333,6 @@ fn parse_host(host: &str) -> Result<S3Url, ReplicaProblem> {
             Some((bucket, rest)) => {
                 out.bucket = Some(bucket.to_owned());
                 out.endpoint = Some(format!("http://{rest}"));
-                out.region = Some(lsr_store_s3::DEFAULT_REGION.to_owned());
             }
             None => out.endpoint = Some(format!("http://{host}")),
         }
