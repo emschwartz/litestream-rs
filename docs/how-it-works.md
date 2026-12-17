@@ -100,6 +100,8 @@ Beside each database is a folder named `.<name>-litestream`, as with Go, holding
 - `lsr-lock`: an exclusive lock held while a replicator runs, so two never stage into one folder. `lsr replicate` waits for it; the library refuses the second start. It excludes only on a local filesystem, and it does not exclude a Go process.
 - `lsr-takeover`: one line saying this database may replicate above the bucket's files, through one transaction. `lsr trust-local` writes it, and so does a restore of a database a config names (`lsr restore`, and `restore-if-db-not-exists` at start), so a container that restores at start does not then stop. A restore to a path no config names, a backup or a copy, leaves only the database, as Go's does ([decisions/D215.md](decisions/D215.md)).
 
+After each staged level-0 file, litestream-rs also rewrites `ltx/wal-checksum`, Go's record of the WAL position that file reaches and the WAL's checksum there. Go builds from upstream commit 8d4bccd on (after the pinned build, in no release yet) read it at start and take a snapshot when it is missing or names another position. litestream-rs writes it and does not read it ([decisions/D632.md](decisions/D632.md)).
+
 Keep the folder on the same durable disk as the database. On a fresh folder the replicator falls back to the page-by-page check above.
 
 ## Health and metrics

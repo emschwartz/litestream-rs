@@ -573,9 +573,29 @@ mod live {
             chain.finish().expect("finish")
         }
 
+        /// Go's `<meta>/ltx/wal-checksum` record (upstream 8d4bccd, `wal_continuity.go`) for
+        /// the newest level-0 file `newest`: version 1, its last transaction id, its WAL end,
+        /// its salts and the WAL's chain checksum there, all big-endian. Go from that commit
+        /// snapshots at boot when the record is missing or differs; the checksum is the one lsr
+        /// records in the node id (docs/decisions/D449.md), the first accumulator in the high half.
+        fn wal_checksum_record(newest: &Header) -> Vec<u8> {
+            let fields = newest.fields();
+            let origin = fields.wal.expect("origin");
+            let (salt1, salt2) = origin.salts();
+            let mut record = vec![1];
+            record.extend(fields.txids.max().get().to_be_bytes());
+            record.extend((origin.offset() + origin.size()).to_be_bytes());
+            record.extend(salt1.to_be_bytes());
+            record.extend(salt2.to_be_bytes());
+            record.extend(fields.node_id.to_be_bytes());
+            assert_eq!(record.len(), 33, "Go's record is 33 bytes");
+            record
+        }
+
         /// Go replicates over the Rust run's meta and replica; the app commits three more
         /// transactions; Go's first new file is the next transaction, read from the same WAL
-        /// generation past its first frame, and no snapshot is taken.
+        /// generation past its first frame, and no snapshot is taken. lsr's staging left Go's
+        /// WAL continuity record for its newest file, byte for byte as Go would have.
         fn resumes(build: &GoBuild, truncate: bool) {
             let version = build.name();
             let bin = build.binary().expect("the build under test is present");
@@ -585,6 +605,12 @@ mod live {
                 .expect("l0")
                 .expect("a staged file");
             let position_salts = position_head.fields().wal.expect("origin").salts();
+            assert_eq!(
+                fs::read(written.fixture.meta.join("ltx").join("wal-checksum"))
+                    .expect("lsr wrote Go's record"),
+                wal_checksum_record(&position_head),
+                "{version}: lsr's record for its newest file"
+            );
             let snapshots = l9(&written.fixture.replica);
             let config = written.fixture.dir().join("go.yml");
             write_config_no_scheduled_snapshot(
@@ -866,13 +892,15 @@ mod live {
         use std::path::Path;
         use std::time::Duration;
 
+        use super::super::fs;
+
         use lsr_compat::{
             AppFixture, GoBuild, Kind, PageEncoding, Replicator, Shape, Summary, Target,
-            builds_under_test, go_restore, lsr_binary, position, rust_restore, snapshots,
+            builds_under_test, go_restore, list, lsr_binary, position, rust_restore, snapshots,
             wait_boot_file, wait_staged_past, wait_until, wait_uploaded, write_config,
             write_config_no_scheduled_snapshot,
         };
-        use lsr_core::RestoreTarget;
+        use lsr_core::{Level, RestoreTarget};
         use lsr_ltx::Txid;
 
         const UP: Duration = Duration::from_secs(30);
@@ -1025,6 +1053,125 @@ mod live {
                 (rust_newest, &at_rust_stop),
                 &l9,
             );
+        }
+
+        /// Upstream 9f1c871 (not in the pin) stores a database's first snapshot at level 9 only,
+        /// so a replica stopped right after it holds no level-0 file. `lsr` takes such a replica
+        /// over, with Go's meta directory and with a fresh one: it replicates further, and every
+        /// restore returns the database's pages. `just compat-live 9f1c871` runs it against that
+        /// build; for the others the state is made by moving their first file to level 9.
+        #[test]
+        #[ignore = "runs the pinned Go binaries; just compat"]
+        fn lsr_takes_over_a_replica_holding_only_a_level_9_snapshot() {
+            let lsr = lsr_binary().expect("lsr builds");
+            for build in builds_under_test() {
+                for meta in [Meta::Gos, Meta::Fresh] {
+                    take_over_level_9_only(&build, &lsr, meta);
+                }
+            }
+        }
+
+        /// The meta directory `lsr` starts with.
+        #[derive(Debug, Clone, Copy)]
+        enum Meta {
+            Gos,
+            Fresh,
+        }
+
+        /// Go replicates a database nobody writes to and stops; the replica is left holding the
+        /// first transaction at level 9 and nothing else.
+        fn go_leaves_only_level_9(bin: &Path, fixture: &mut AppFixture) {
+            let config = fixture.dir().join("go-first.yml");
+            write_config(&config, &fixture.db, &fixture.replica).expect("config");
+            let mut go =
+                Replicator::start(bin, &config, &fixture.dir().join("go.log")).expect("start");
+            wait_uploaded(&mut go, fixture).expect("uploaded");
+            go.stop().expect("stop");
+            let files = list(&fixture.replica).expect("list").files;
+            assert!(
+                files
+                    .iter()
+                    .all(|f| f.key.range().min().get() == 1 && f.key.range().max().get() == 1),
+                "Go went past the first transaction"
+            );
+            // A build that stores the first snapshot at level 9 only leaves nothing to move.
+            if !files.iter().any(|f| f.key.level() == Level::SNAPSHOT) {
+                let first = files.first().expect("a file");
+                let l9 = fixture.replica.join("ltx/9");
+                fs::create_dir_all(&l9).expect("level 9");
+                let name = Path::new(&first.rel).file_name().expect("a file name");
+                fs::copy(fixture.replica.join(&first.rel), l9.join(name)).expect("copy to level 9");
+            }
+            for file in files.iter().filter(|f| f.key.level() != Level::SNAPSHOT) {
+                fs::remove_file(fixture.replica.join(&file.rel)).expect("remove");
+            }
+            let left = list(&fixture.replica).expect("list").files;
+            assert_eq!(left.len(), 1, "the replica holds one file");
+            assert!(left.iter().all(|f| f.key.level() == Level::SNAPSHOT));
+        }
+
+        fn take_over_level_9_only(build: &GoBuild, lsr: &Path, meta: Meta) {
+            let name = build.name();
+            println!("{name}, {meta:?}");
+            let bin = build.binary().expect("the build under test is present");
+            let mut fixture = AppFixture::create(4096, 57).expect("fixture");
+            fixture.prepare_for_processes(200).expect("prepare");
+            go_leaves_only_level_9(&bin, &mut fixture);
+            let first = Txid::new(1).expect("txid");
+            let at_first = fixture.hash_now().expect("hash");
+            match meta {
+                Meta::Gos => assert_eq!(position(&fixture).expect("position"), Some(first)),
+                Meta::Fresh => fs::remove_dir_all(&fixture.meta).expect("remove Go's meta"),
+            }
+
+            let log = fixture.dir().join("lsr.log");
+            let mut rs =
+                Replicator::start_lsr(lsr, &fixture.db, &fixture.replica, &log).expect("start lsr");
+            rs.wait_up(UP).expect("lsr comes up");
+            let mut at = first;
+            for i in 0..COMMITS {
+                fixture
+                    .commit(Shape::Insert { bytes: 300 })
+                    .expect("commit");
+                if let (0, Meta::Gos) = (i, meta) {
+                    let boot = wait_boot_file(&mut rs, &fixture, first).expect("the boot's file");
+                    assert_continued(name, Kind::Rust, Some(&boot), first);
+                }
+                at = wait_staged_past(&mut rs, &fixture, Some(at)).expect("staged");
+                wait_uploaded(&mut rs, &fixture).expect("uploaded");
+            }
+            rs.stop().expect("lsr stops cleanly");
+
+            let at_end = fixture.hash_now().expect("hash");
+            assert_ne!(
+                at_end, at_first,
+                "{name}, {meta:?}: the commits changed pages"
+            );
+            assert_eq!(
+                rust_restore(&fixture, RestoreTarget::Latest, "rs-end.db"),
+                at_end,
+                "{name}, {meta:?}"
+            );
+            assert_eq!(
+                rust_restore(&fixture, RestoreTarget::Txid(first), "rs-first.db"),
+                at_first,
+                "{name}, {meta:?}: the level-9 transaction"
+            );
+            // A frame-encoding Go cannot read the block-encoded files lsr wrote.
+            if build.page_encoding() == PageEncoding::Block {
+                let config = fixture.dir().join("go-first.yml");
+                assert_eq!(
+                    go_restore(&bin, &config, &fixture, Target::Latest, "go-end.db"),
+                    at_end,
+                    "{name}, {meta:?}: Go"
+                );
+                let target = Target::Txid { txid: first.get() };
+                assert_eq!(
+                    go_restore(&bin, &config, &fixture, target, "go-first.db"),
+                    at_first,
+                    "{name}, {meta:?}: Go at the level-9 transaction"
+                );
+            }
         }
 
         /// Go starts on what `lsr` left at `rust_newest`, whose pages were `at_rust_stop`.

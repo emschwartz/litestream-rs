@@ -619,3 +619,89 @@ fn a_write_behind_upload_commits_its_bytes_and_an_abort_leaves_nothing() {
     assert_eq!(names.len(), 1, "{names:?}");
     assert_eq!(fs::read(level.join(&names[0])).unwrap(), data);
 }
+
+/// An L0 file whose header carries `wal` and `node_id`, then a body.
+fn wal_file(min: u64, max: u64, wal: Option<lsr_ltx::WalOrigin>, node_id: u64) -> Vec<u8> {
+    let header = lsr_ltx::Header::new(lsr_ltx::HeaderFields {
+        tracked: false,
+        page_size: lsr_ltx::PageSize::new(4096).unwrap(),
+        commit: 2,
+        txids: TxidRange::new(Txid::new(min).unwrap(), Txid::new(max).unwrap()).unwrap(),
+        timestamp: Timestamp::from_unix_millis(1_700_000_000_000),
+        pre_apply: None,
+        wal,
+        node_id,
+    })
+    .unwrap();
+    let mut bytes = header.encode().to_vec();
+    bytes.extend_from_slice(b"pages and trailer");
+    bytes
+}
+
+fn put(store: &FsStore, key: &FileKey, bytes: &[u8]) {
+    let ts = Timestamp::from_unix_millis(1_700_000_000_000);
+    let mut upload = block_on(store.begin_upload(key, ts, WriteMode::Replace)).unwrap();
+    block_on(upload.write(bytes)).unwrap();
+    block_on(upload.commit()).unwrap();
+}
+
+#[test]
+fn a_staging_store_writes_go_s_wal_checksum_record_after_each_level_zero_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsStore::new(dir.path()).with_wal_checksum();
+    let origin = lsr_ltx::WalOrigin::new(8272, 4120, 0x0a0b_0c0d, 0x0102_0304);
+    put(
+        &store,
+        &key(0, 5, 7),
+        &wal_file(5, 7, origin, 0x1122_3344_5566_7788),
+    );
+    let record = dir.path().join("ltx").join("wal-checksum");
+    // Go's wal_continuity.go: version, txid, WAL offset past the file's frames, salts,
+    // checksum, all big-endian.
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        [
+            [1].as_slice(),
+            &[0, 0, 0, 0, 0, 0, 0, 7],
+            &[0, 0, 0, 0, 0, 0, 0x30, 0x68],
+            &[0x0a, 0x0b, 0x0c, 0x0d, 0x01, 0x02, 0x03, 0x04],
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        ]
+        .concat()
+    );
+
+    let origin = lsr_ltx::WalOrigin::new(12392, 4120, 0x0a0b_0c0d, 0x0102_0304);
+    put(&store, &key(0, 8, 8), &wal_file(8, 8, origin, 0x99));
+    let next = fs::read(&record).unwrap();
+    assert_eq!(next.get(1..9), Some([0, 0, 0, 0, 0, 0, 0, 8].as_slice()));
+    assert_eq!(next.get(25..), Some([0, 0, 0, 0, 0, 0, 0, 0x99].as_slice()));
+    let mut names: Vec<_> = fs::read_dir(dir.path().join("ltx"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["0", "wal-checksum"], "no temporary file is left");
+}
+
+#[test]
+fn only_a_staging_store_s_level_zero_files_from_the_wal_write_the_record() {
+    let origin = lsr_ltx::WalOrigin::new(32, 4120, 1, 2);
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("ltx").join("wal-checksum");
+
+    put(
+        &FsStore::new(dir.path()),
+        &key(0, 1, 1),
+        &wal_file(1, 1, origin, 3),
+    );
+    assert!(!record.exists(), "a replica store writes no record");
+
+    let staging = FsStore::new(dir.path()).with_wal_checksum();
+    put(&staging, &key(1, 1, 1), &wal_file(1, 1, origin, 3));
+    assert!(!record.exists(), "a compacted file is no position");
+    put(&staging, &key(0, 2, 2), &wal_file(2, 2, None, 3));
+    assert!(
+        !record.exists(),
+        "a file read from no WAL has no WAL position"
+    );
+}
