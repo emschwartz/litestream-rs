@@ -551,3 +551,56 @@ fn a_restore_after_a_late_delete_of_a_rewritten_key_is_judged_by_the_loss() {
         }
     }
 }
+
+/// The meta directory is deleted under a running engine whose put of 2 is still open; its answer
+/// is then lost and the request may land late. Nothing left on disk or on the replica says 2 was
+/// sent, so the next file is another 2, as it would be in Go: the limit docs/decisions/D600.md
+/// accepts. The staging was lost between the two sends, though the first was answered after it.
+#[test]
+fn a_wipe_under_an_open_put_excuses_the_id_it_sent() {
+    use crate::generate::{AppAt, AppOp, HttpFault, HttpShape};
+
+    let ops = [
+        Op::Tick,
+        Op::Tick,
+        Op::WalDamage {
+            op: WalOp::TruncateAtFrame(0),
+            ticks: 7,
+        },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Complete)),
+        Op::Tick,
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 1,
+        },
+        Op::Commit {
+            pages: 2,
+            grow: false,
+        },
+        Op::Tick,
+        Op::AppInTick {
+            at: AppAt::Call(0),
+            op: AppOp::DeleteWal,
+        },
+        Op::Tick,
+        Op::CommitInTick { pages: 0 },
+        Op::Meta(MetaOp::DeleteAll),
+        Op::Commit {
+            pages: 3,
+            grow: false,
+        },
+        Op::Tick,
+    ];
+    let opts = Opts {
+        drawn: true,
+        remote_s3: true,
+        remote_parts: crate::remote::Parts::new(64, 3),
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|f| panic!("{f}"));
+    assert!(
+        report.reach.get("judge.sent_again.level_zero_resent") > 0,
+        "{:?}",
+        report.reach
+    );
+}

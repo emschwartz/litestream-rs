@@ -1662,16 +1662,18 @@ impl TapState {
     /// the process that sent the first is the engine's own change, unless staging lost files
     /// between the two sends: the engine then numbers from what is left and cannot tell the id
     /// was sent (a wipe under a running engine, `docs/decisions/D600.md`).
-    fn note_level_zero_send(&mut self, key: FileKey, pages: u64) {
+    ///
+    /// Each send counts from when its upload began (`losses`: the staging losses noted by then):
+    /// its bytes were staged before that, and its answer may take until long after a loss.
+    fn note_level_zero_send(&mut self, key: FileKey, pages: u64, losses: u64) {
         match self.first_sent.get(&key) {
-            Some((by, first, losses)) if *by == self.process => {
-                if *first != pages && *losses == self.losses {
+            Some((by, first, before)) if *by == self.process => {
+                if *first != pages && *before == losses {
                     self.changed_within.insert(key);
                 }
             }
             Some(_) | None => {
-                self.first_sent
-                    .insert(key, (self.process, pages, self.losses));
+                self.first_sent.insert(key, (self.process, pages, losses));
             }
         }
     }
@@ -2228,6 +2230,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             .inner
             .begin_sized_upload(key, created_at, mode, len)
             .await?;
+        let begun_losses = lock(&self.log.state).losses;
         Ok(TapUpload {
             inner,
             key: *key,
@@ -2237,6 +2240,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             head: Vec::new(),
             body: Vec::new(),
             begun_seq: self.log.next_seq(),
+            begun_losses,
             begun_inputs,
             wrote: 0,
             digest: DIGEST_SEED,
@@ -2310,6 +2314,8 @@ pub struct TapUpload<S: ObjectStore> {
     body: Vec<u8>,
     /// Where the upload began among begun uploads and boot sweeps (`TapState::seq`).
     begun_seq: u64,
+    /// The staging losses noted when the upload began (`TapState::losses`).
+    begun_losses: u64,
     /// For a key above level 0, the recorder's length and the merge's inputs when it began.
     begun_inputs: Option<(usize, BTreeMap<FileKey, Vec<u8>>)>,
     wrote: u64,
@@ -2583,6 +2589,7 @@ impl<S: ObjectStore> TapUpload<S> {
             head,
             body,
             begun_seq,
+            begun_losses,
             begun_inputs,
             wrote,
             digest,
@@ -2625,7 +2632,7 @@ impl<S: ObjectStore> TapUpload<S> {
             };
             if let Some(pages) = pages {
                 if !merged {
-                    s.note_level_zero_send(key, pages);
+                    s.note_level_zero_send(key, pages, begun_losses);
                 }
                 if s.doubted_pages
                     .get(&key)

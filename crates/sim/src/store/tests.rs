@@ -681,6 +681,45 @@ fn a_same_process_resend_is_excused_only_past_a_staging_loss_between_the_sends()
     assert!(run(false).is_empty(), "staging held between the sends");
 }
 
+/// A send counts from when its upload began. Staging lost between that and the answer is lost
+/// between the two sends; staging lost before the first began, or after the second did, is not.
+#[test]
+fn a_staging_loss_is_placed_by_when_each_upload_began() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Lost {
+        BeforeTheFirst,
+        WhileTheFirstIsOpen,
+        WhileTheSecondIsOpen,
+    }
+    let key = fkey(0, 1, 1);
+    let run = |lost: Lost| {
+        let recorder = Recorder::new(Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        ));
+        let log = recorder.log();
+        let send = |page: u8, loses: bool| {
+            let at = Timestamp::from_unix_millis(5);
+            let mut up = block_on(recorder.begin_upload(&key, at, WriteMode::New)).unwrap();
+            block_on(up.write(&ltx(1, 1, 1, page, None))).unwrap();
+            if loses {
+                log.staging_lost();
+            }
+            block_on(up.commit()).map(drop)
+        };
+        if lost == Lost::BeforeTheFirst {
+            log.staging_lost();
+        }
+        assert!(send(1, lost == Lost::WhileTheFirstIsOpen).is_err());
+        drop(send(2, lost == Lost::WhileTheSecondIsOpen));
+        log.resent_later()
+    };
+    assert_eq!(run(Lost::WhileTheFirstIsOpen), vec![key]);
+    assert!(run(Lost::BeforeTheFirst).is_empty());
+    assert!(run(Lost::WhileTheSecondIsOpen).is_empty());
+}
+
 /// A key above level 0 sent again with other pages after a failed answer is noted with the
 /// inputs the bucket held at each send, so the judge can tell a merge of other inputs from the
 /// engine's own other pages; unchanged inputs are noted as unchanged, a send is noted with the
