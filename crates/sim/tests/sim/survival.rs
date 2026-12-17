@@ -405,7 +405,7 @@ fn a_hold_s_retries_on_two_tasks_do_not_add_up_to_a_stall() {
         ..Opts::default()
     };
 
-    let report = match run_ops(Seed::new(0x4003_9832_a695_d013), &ops, &opts) {
+    let report = match run_ops(Seed::new(432), &ops, &opts) {
         Ok(report) => report,
         Err(failure) => panic!("{failure}"),
     };

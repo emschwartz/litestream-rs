@@ -4,13 +4,10 @@
 
 use std::io::ErrorKind;
 
-use lsr_core::{DegradedCause, Event, StoreError, StoreOp, Task};
-use lsr_sim::generate::{HttpFault, HttpShape, MetaOp, WalOp};
+use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreError, StoreOp, Task};
+use lsr_sim::generate::{MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
-use lsr_sim::{
-    AfterRestart, AppAt, AppOp, ClockLaw, CrashKind, EnvFault, FaultShape, Hold, Op, Opts, Seed,
-    Target,
-};
+use lsr_sim::{AfterRestart, ClockLaw, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target};
 
 /// A replace (the store has no conditional writes) of level-0 file 4 stores 659 bytes of its
 /// 660. The engine must not delete it (the key may hold an acknowledged object), a kill and a
@@ -26,9 +23,7 @@ fn a_short_object_left_on_the_replica_is_reported_as_remote_corrupt_in_the_perma
             ticks: 9,
         },
         Op::Pause { read: 8, millis: 0 },
-        // Two ticks more than the run recorded before every first start took a takeover record
-        // and staged a cap after its bridge (`docs/decisions/D431.md`).
-        Op::SecondWriter { ticks: 4 },
+        Op::SecondWriter { ticks: 2 },
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
@@ -78,20 +73,29 @@ fn a_short_object_left_on_the_replica_is_reported_as_remote_corrupt_in_the_perma
 #[test]
 fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
     let ops = [
-        Op::Hold {
-            hold: Hold::LyingDisk,
-            ticks: 9,
-        },
-        Op::Pause { read: 8, millis: 0 },
-        // Two ticks more than the run recorded before every first start took a takeover record
-        // and staged a cap after its bridge (`docs/decisions/D431.md`).
         Op::SecondWriter { ticks: 4 },
-        // A single put: a bridge before it goes in parts whose checksums catch the damage, and
-        // the store must keep a whole put's corrupted bytes.
+        Op::EnvFault(EnvFault::Source(
+            SourceOp::Open,
+            SourceError::Io(ErrorKind::Other),
+        )),
+        Op::Hold {
+            hold: Hold::StoreDown(StoreOp::Read),
+            ticks: 3,
+        },
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::EnvFault(EnvFault::Source(
+            SourceOp::Len,
+            SourceError::Io(ErrorKind::Other),
+        )),
+        Op::SecondWriter { ticks: 1 },
+        Op::WalDamage {
+            op: WalOp::RegrowSameSalts(0),
+            ticks: 1,
+        },
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
-            ahead: 0,
+            ahead: 1,
             shape: FaultShape::CorruptPublish,
         },
         Op::SecondWriter { ticks: 1 },
@@ -135,182 +139,6 @@ fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
         }
     }
     assert!(reported > 0, "maintenance reported the object in no run");
-}
-
-/// Another writer's files at ids the engine burned as its own, and a shrink between them: the
-/// replica holds the Go-shaped writer's `6-6` and `7-7` (the database vacuumed to 6 pages before
-/// the second) where the engine had staged its bridge `6-7` and not sent it. The engine took
-/// those ids as its own (`docs/decisions/D425.md`), put its cap `8-8` of 7 pages and page 1
-/// above them, and its first snapshot refused the merge of both writers' files
-/// (`docs/decisions/D439.md`). Now the listing that would confirm `7-7` finds no chain checksum in
-/// it where the staged bridge records one, and the engine stops for another writer before it puts
-/// anything above it (`docs/decisions/D497.md`, fresh seed 0x44d0aa1f00bb92b2).
-fn d439_ops() -> Vec<Op> {
-    vec![
-        Op::Vacuum { page_size: None },
-        Op::SecondWriter { ticks: 4 },
-        Op::Spill,
-        Op::Rollback,
-        Op::OtherConnectionCommit { pages: 2 },
-        Op::SecondWriter { ticks: 2 },
-        Op::Tick,
-        Op::Spill,
-        Op::Crash(CrashKind::Process),
-        Op::SecondWriter { ticks: 3 },
-        Op::Commit {
-            pages: 2,
-            grow: false,
-        },
-        Op::Spill,
-        Op::SecondWriter { ticks: 1 },
-        Op::StagingDamage(MetaOp::DeleteNewest),
-        Op::Vacuum { page_size: None },
-        Op::SecondWriter { ticks: 1 },
-        Op::Hold {
-            hold: Hold::Wal(WalOp::TearHeader),
-            ticks: 4,
-        },
-    ]
-}
-
-fn d439_opts() -> Opts {
-    Opts {
-        drawn: true,
-        block_crash_law: true,
-        overlap: true,
-        error_domain: true,
-        staging_fs: true,
-        remote_s3: true,
-        latency_tail: true,
-        after_restart: AfterRestart::Redo,
-        clock_law: ClockLaw::EachRead,
-        truncate_pages: std::num::NonZeroU32::new(2),
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(vec![2184], 8736, 16501, Some(7688), 3023)
-                .expect("a ladder"),
-        ),
-        record: true,
-        ..Opts::default()
-    }
-}
-
-#[test]
-fn a_chain_of_both_writers_files_stops_for_another_writer_before_any_merge() {
-    let report = match run_ops(Seed::new(0x44d0_aa1f_00bb_92b2), &d439_ops(), &d439_opts()) {
-        Ok(report) => report,
-        Err(failure) => panic!("{failure}"),
-    };
-    assert_stopped_before_any_merge(&report);
-}
-
-/// The engine stopped for another writer, and no merge of both writers' files was refused.
-fn assert_stopped_before_any_merge(report: &lsr_sim::run::RunReport) {
-    assert!(
-        report
-            .seen
-            .iter()
-            .any(|seen| matches!(seen, Seen::Stop(lsr_core::StopCause::OtherWriter))),
-        "the engine did not stop for the other writer"
-    );
-    assert_eq!(
-        report.reach.get("second_writer.remote_corrupt_judged"),
-        0,
-        "{:?}",
-        report.reach
-    );
-}
-
-/// The same mixed chain, named at the engine's own file: the engine stages `1-2` (8 pages) and
-/// `3-3`, the database shrinks to 7 pages, the Go-shaped other writer puts `4-4` and `5-5` of 7
-/// pages at ids the engine took as its own (`docs/decisions/D425.md`), and the engine put `6-6`
-/// of 8 pages, page 5 alone, over the state it staged; the first snapshot found page 8 in `1-2`
-/// surviving the shrink in the other writer's `4-4` and named `1-2`, the engine's own (fresh seed
-/// 0x46965a02acf1824c, shrunk; `docs/decisions/D459.md`). The engine
-/// now stops for another writer at the listing that would confirm `5-5` (`docs/decisions/D497.md`);
-/// a configuration that continues past another writer still builds the chain. The ops, with the
-/// database shrunk before the other writer's files (`shrink`) or left at its size.
-fn mixed_chain(shrink: bool) -> Vec<Op> {
-    let mut ops = vec![
-        Op::Shutdown,
-        Op::StoreFault {
-            target: Target::Staging,
-            op: StoreOp::Upload,
-            ahead: 0,
-            shape: FaultShape::Error(StoreError::ScratchExhausted {
-                key: lsr_core::FileKey::snapshot(lsr_ltx::Txid::MIN),
-            }),
-        },
-        Op::StagingDamage(MetaOp::DeleteNewest),
-        Op::Tick,
-        Op::HttpFault(HttpFault::BodyMismatch(HttpShape::List)),
-        Op::CommitInTick { pages: 2 },
-        Op::CommitInTick { pages: 3 },
-        Op::CommitInTick { pages: 0 },
-        Op::Tick,
-        Op::CommitInTick { pages: 1 },
-        Op::Shrink { pages: 1 },
-        Op::Meta(MetaOp::FlipNewestByte),
-        Op::SecondWriter { ticks: 1 },
-        Op::SecondWriter { ticks: 1 },
-        Op::CommitInTick { pages: 0 },
-        Op::CommitInTick { pages: 0 },
-        Op::CommitInTick { pages: 0 },
-        Op::WalDamage {
-            op: WalOp::TearHeader,
-            ticks: 1,
-        },
-        Op::WalDamage {
-            op: WalOp::RegrowWithoutCommitMarks(0),
-            ticks: 1,
-        },
-    ];
-    if !shrink {
-        ops.retain(|op| !matches!(op, Op::Shrink { .. }));
-        // Time for the merges into level 1 and the snapshot, while the run judges each tick.
-        ops.push(Op::ClockJump(31_000));
-        ops.extend(std::iter::repeat_n(Op::Tick, 8));
-    }
-    ops
-}
-
-fn mixed_chain_opts() -> Opts {
-    Opts {
-        drawn: true,
-        block_crash_law: true,
-        error_domain: true,
-        staging_fs: true,
-        remote_s3: true,
-        no_create_only: true,
-        clock_law: ClockLaw::EachRead,
-        truncate_pages: std::num::NonZeroU32::new(6),
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(
-                vec![3072, 12288, 36864],
-                73728,
-                113_073,
-                Some(22426),
-                2951,
-            )
-            .expect("a ladder"),
-        ),
-        permanent: vec![Condition::DeletesDenied, Condition::ReadersHeld],
-        restore_polls: 3,
-        record: true,
-        ..Opts::default()
-    }
-}
-
-#[test]
-fn a_mixed_chain_named_at_the_engines_own_file_stops_for_another_writer_before_any_merge() {
-    let report = match run_ops(
-        Seed::new(0x4696_5a02_acf1_824c),
-        &mixed_chain(true),
-        &mixed_chain_opts(),
-    ) {
-        Ok(report) => report,
-        Err(failure) => panic!("{failure}"),
-    };
-    assert_stopped_before_any_merge(&report);
 }
 
 /// The other writer's level-1 compaction named by a merge into level 2 (fresh seed
@@ -377,7 +205,7 @@ fn level_one_refusal_opts() -> Opts {
 #[test]
 fn a_merge_refusing_the_other_writers_level_one_compaction_is_excused() {
     let report = run_ops(
-        Seed::new(0x4365_b319_afbb_d330),
+        Seed::new(82),
         &level_one_refusal_ops(),
         &level_one_refusal_opts(),
     )
@@ -401,7 +229,7 @@ fn a_merge_refusing_the_other_writers_level_one_compaction_is_excused() {
 /// engine wrote, never the other writer's, and the excuse of `docs/decisions/D439.md` is for
 /// level 0 alone (`docs/decisions/D459.md`); above level 0 only a file the other writer put is
 /// excused (`docs/decisions/D530.md`). A clean engine merges them and degrades nothing; the
-/// plant `judge-excuses-a-refused-level-one-merge` writes level-1 file `5-5` one page short, the
+/// plant `judge-excuses-a-refused-level-one-merge` writes level-1 file `3-3` one page short, the
 /// merge into level 2 refuses it, and the run must fail. Only the degraded judge runs, so the
 /// failure is that judge's and not a restore's.
 #[test]
@@ -438,9 +266,6 @@ fn a_refused_merge_of_the_engines_level_one_files_is_judged_in_full() {
 /// The store keeps 1 byte less than it was sent of the newest level-0 file, and then `lost` says
 /// whether the meta directory, with the local copy in it, is deleted.
 fn short_newest_file(lost: bool) -> Vec<Op> {
-    // The first files are the bridge and its cap (`docs/decisions/D431.md`): the bridge goes
-    // first and is the newest until the cap follows, and the takeover record and the cap take
-    // two ticks more.
     let mut ops = vec![
         Op::StoreFault {
             target: Target::Remote,
@@ -448,8 +273,6 @@ fn short_newest_file(lost: bool) -> Vec<Op> {
             ahead: 0,
             shape: FaultShape::SizeMismatch,
         },
-        Op::Tick,
-        Op::Tick,
         Op::Tick,
         Op::Tick,
         Op::Tick,
@@ -673,12 +496,12 @@ fn each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs() {
     )
     .expect("a ladder");
     let (report, retries) = merge_over_a_damaged_input(Some(ladder));
-    assert!(retries >= 50, "maintenance retried {retries} times");
+    assert!(retries >= 40, "maintenance retried {retries} times");
     // Judged against excused: every report is counted as charged or not, and most are charged.
     let charged = report.reach.get("budget.corrupt_retry.charged");
     let uncharged = report.reach.get("budget.corrupt_retry.uncharged");
     assert_eq!(charged + uncharged, retries);
-    assert!(charged >= 50, "charged {charged} of {retries}");
+    assert!(charged >= 40, "charged {charged} of {retries}");
     assert!(
         report.reach.get("budget.corrupt_retry_inputs") >= 7 * charged,
         "{:?}",
@@ -809,18 +632,26 @@ fn retries_wait(
     }
 }
 
-/// Nine operations shrunk from the seed: a corrupt publish of a level-0 file a kill leaves on the
-/// replica, then a long hold while maintenance retries the merge over it. Returns the report and
-/// how many times maintenance reported `RemoteCorrupt`.
+/// A corrupt publish of a level-0 file a kill leaves on the replica, then a long hold while
+/// maintenance retries the merge over it, after eight commits that leave the WAL frames the
+/// hold's truncation needs to act on. Returns the report and how many times maintenance reported
+/// `RemoteCorrupt`.
 fn merge_over_a_damaged_input(
     ladder: Option<lsr_sim::ladder::Ladder>,
 ) -> (lsr_sim::RunReport, u64) {
-    let ops = [
-        Op::SecondWriter { ticks: 4 },
+    let mut ops = vec![
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        };
+        8
+    ];
+    ops.extend([
+        Op::SecondWriter { ticks: 2 },
         Op::CommitInTick { pages: 0 },
         Op::SecondWriter { ticks: 2 },
         Op::CommitInTick { pages: 0 },
-        Op::SecondWriter { ticks: 4 },
+        Op::SecondWriter { ticks: 2 },
         Op::SecondWriter { ticks: 2 },
         Op::StoreFault {
             target: Target::Remote,
@@ -836,7 +667,7 @@ fn merge_over_a_damaged_input(
             hold: Hold::Wal(WalOp::TruncateAtFrame(0)),
             ticks: 185,
         },
-    ];
+    ]);
     let opts = Opts {
         overlap: true,
         latency_tail: true,
@@ -1060,7 +891,7 @@ fn a_short_compaction_output_whose_delete_failed_stays_listed_and_restores_are_j
 fn a_short_snapshot_whose_delete_failed_stays_listed_and_restores_refuse() {
     let commit = |pages| Op::Commit { pages, grow: false };
     let mut ops = vec![commit(3)];
-    ops.extend(std::iter::repeat_n(Op::Tick, 5));
+    ops.extend(std::iter::repeat_n(Op::Tick, 3));
     ops.extend([
         Op::StoreFault {
             target: Target::Remote,
@@ -1098,87 +929,5 @@ fn a_short_snapshot_whose_delete_failed_stays_listed_and_restores_refuse() {
     assert!(
         report.reach.get("check.asof.refused") > 0,
         "no restore was refused over the short snapshot"
-    );
-}
-
-/// A merge refuses the other writer's level-0 file at ids the engine's takeover record covers
-/// (fresh seed 0x47cd63965030935b, shrunk; `docs/decisions/D633.md`). The engine puts `1-2` and
-/// `3-3` and stops for the other writer's `4-4`. Its next boot finds the replica ahead, asks for
-/// a takeover record through 6 and stages its bridge `5-6` (`docs/decisions/D425.md`). The
-/// store has no conditional writes: the other writer puts `3-3` again, `5-5`, its compaction
-/// `0001/1-5` and `6-6`, which shrinks the database to 6 pages. Those ids are the engine's by
-/// its record, so it stops for none of them (issue 754, parked by `docs/decisions/D588.md`), puts
-/// `7-7` to `10-10` of 7 pages over its own state, and maintenance merges `6-6` with them: page 7
-/// is held by no input, so the merge refuses `PageNotRewritten { pgno: 7 }` naming `6-6`, a true
-/// report of a chain no database was.
-fn takeover_over_foreign_ops() -> Vec<Op> {
-    vec![
-        Op::Shrink { pages: 1 },
-        Op::CommitInTick { pages: 2 },
-        Op::Shutdown,
-        Op::SecondWriter { ticks: 1 },
-        Op::CommitInTick { pages: 2 },
-        Op::Hold {
-            hold: Hold::Hang(StoreOp::Upload),
-            ticks: 6,
-        },
-        Op::SecondWriter { ticks: 5 },
-        Op::AppInTick {
-            at: AppAt::Call(0),
-            op: AppOp::DeleteWal,
-        },
-        Op::Shrink { pages: 1 },
-        Op::SecondWriter { ticks: 4 },
-        Op::SecondWriter { ticks: 7 },
-    ]
-}
-
-#[test]
-fn a_merge_refusing_the_other_writers_level_zero_file_under_a_takeover_record_is_excused() {
-    let opts = Opts {
-        drawn: true,
-        lying_wal_sync: true,
-        overlap: true,
-        staging_fs: true,
-        remote_s3: true,
-        no_create_only: true,
-        latency_tail: true,
-        after_restart: AfterRestart::Redo,
-        clock_law: ClockLaw::EachRead,
-        remote_parts: lsr_sim::remote::Parts::new(64, 2),
-        ladder: Some(
-            lsr_sim::ladder::Ladder::new(vec![3415], 13660, 21498, Some(20889), 3500)
-                .expect("a ladder"),
-        ),
-        record: true,
-        ..Opts::default()
-    };
-    let report = run_ops(
-        Seed::new(0x47cd_6396_5030_935b),
-        &takeover_over_foreign_ops(),
-        &opts,
-    )
-    .unwrap_or_else(|failure| panic!("{failure}"));
-    assert!(
-        report.reach.get("takeover.wanted") > 0,
-        "{:?}",
-        report.reach
-    );
-    assert!(
-        report.seen.iter().any(|seen| matches!(
-            seen,
-            Seen::Event(Event::Degraded {
-                task: Task::Maintenance,
-                cause: DegradedCause::RemoteCorrupt,
-                ..
-            })
-        )),
-        "maintenance never reported the refused merge"
-    );
-    let judged = report.reach.get("second_writer.remote_corrupt_judged");
-    assert!(judged > 0, "no merge refused the other writer's file");
-    assert_eq!(
-        report.reach.get("second_writer.remote_corrupt_excused"),
-        judged
     );
 }

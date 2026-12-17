@@ -3,7 +3,9 @@ use super::*;
 mod held_back;
 mod late;
 mod late_landing;
+mod newer_landing;
 mod torn_replace;
+mod wal_backlog;
 
 fn ops(trace: &[String]) -> Vec<&str> {
     trace
@@ -259,29 +261,15 @@ fn an_ltx_file_of_incompressible_pages_fits_its_bound() {
     }
 }
 
-/// A first start over a one-page database drains its bridge and the one-page cap after it, in
-/// slices of 64 bytes. The drain is owed the cap's slices only once it has sent the bridge, and
-/// the cap is one page: the bridge and cap fit, the bridge alone is all a drain that sends no
-/// bridge may send, and a bridge sent twice before its cap overruns.
+/// A first start over a one-page database drains its snapshot in slices of 64 bytes: the
+/// snapshot fits the drain, and the same file sent twice overruns it.
 #[test]
-fn a_drain_is_owed_one_page_cap_after_a_bridge_and_no_second_bridge() {
+fn a_drain_fits_one_snapshot_and_not_two() {
     let (slice, page) = (64, 4096);
     let file = slices_of(incompressible_ltx_len(1, 4096), slice);
-    let unbridged = slices_to_drain(slice, page, 1, 0, &[]);
-    let bridged = unbridged + bridge_cap_slices(slice, page);
-    assert!(file <= unbridged, "a snapshot alone fits the drain");
-    assert!(
-        2 * file > unbridged,
-        "a bridge and its cap need the cap's allowance"
-    );
-    assert!(
-        2 * file <= bridged,
-        "a bridge and its cap fit once the bridge is sent"
-    );
-    assert!(
-        3 * file > bridged,
-        "a bridge sent twice before its cap overruns"
-    );
+    let owed = slices_to_drain(slice, page, 1, 0, &[]);
+    assert!(file <= owed, "a snapshot alone fits the drain");
+    assert!(2 * file > owed, "a snapshot sent twice overruns");
 }
 
 /// Maintenance degraded `RemoteCorrupt` may wait its failing level's interval and no longer, as
@@ -391,29 +379,22 @@ fn a_damaged_tip_is_the_tail_a_boot_reads_and_still_torn() {
     };
     let tip = lsr_ltx::Txid::new(3).unwrap();
     let single = FileKey::new(lsr_core::Level::ZERO, range(3, 3));
-    let bridge = FileKey::new(lsr_core::Level::ZERO, range(1, 3));
+    let wide = FileKey::new(lsr_core::Level::ZERO, range(1, 3));
     let snapshot = FileKey::new(lsr_core::Level::new(9).unwrap(), range(1, 3));
     let torn = |key: &FileKey| *key == single;
     let none_torn = |_: &FileKey| false;
     // Damaged, still torn, and the only level-0 file at the tip.
     assert_eq!(torn_tip(tip, &[single], &[single], torn), Some(single));
+    // A file of more than one id ending at the tip is not the one a boot reads.
     assert_eq!(
-        torn_tip(tip, &[bridge], &[bridge], |key: &FileKey| *key == bridge),
-        Some(bridge)
+        torn_tip(tip, &[wide], &[wide], |key: &FileKey| *key == wide),
+        None
     );
     // A whole write went over the damaged key since: the record still names it.
     assert_eq!(torn_tip(tip, &[single], &[single], none_torn), None);
     // The damaged key is gone, and a snapshot holds the tip: the record still names it.
     assert_eq!(torn_tip(tip, &[snapshot], &[single], torn), None);
-    // A sound bridge ends at the same id as the damaged single-id file, and a boot reads the
-    // bridge.
-    assert_eq!(torn_tip(tip, &[single, bridge], &[single], torn), None);
-    // A torn bridge over a whole single-id file is the tail a boot reads.
-    assert_eq!(
-        torn_tip(tip, &[single, bridge], &[bridge], |key: &FileKey| *key
-            == bridge),
-        Some(bridge)
-    );
+
     // Torn bytes the store did not make, and damage below the tip.
     assert_eq!(torn_tip(tip, &[single], &[], torn), None);
     let below = FileKey::new(lsr_core::Level::ZERO, range(2, 2));

@@ -193,10 +193,7 @@ impl NewestStagedFile {
         };
         let txid = newest.key.range().max();
         let unreadable = Self::Unreadable { txid };
-        // One id, or two for a bridge (`crate::sync::Step::Snapshot`, `crate::sync::Step::Bridge`).
-        let span =
-            newest.key.range().min() == txid || newest.key.range().min().next() == Some(txid);
-        if !span {
+        if newest.key.range().min() != txid {
             return Ok(Some(unreadable));
         }
         // The view comes from a read that verified the file whole: a header read on its own is

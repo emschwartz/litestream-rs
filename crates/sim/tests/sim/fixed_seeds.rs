@@ -108,18 +108,15 @@ mod fixed {
     /// staging directory is wiped), and the engine takes the same id again from a later commit
     /// against an empty WAL (after a VACUUM, or a rewind to the database file). The replica
     /// holds only the second snapshot, so the oracle must pair the id with the newest note,
-    /// not the first. Here the first boot stages its bridge as transaction 2, the database is
+    /// not the first. Here the first boot stages a snapshot as transaction 1, the database is
     /// vacuumed into another page size, staging is wiped, and the next boot (into a still
-    /// empty replica) stages the vacuumed database as transaction 2 again. The oracle pairs a
-    /// put with the note made for its own bytes first, so this run no longer depends on which
-    /// note for the id comes first; the oracle's unit test does.
+    /// empty replica) snapshots the vacuumed database as transaction 1 again.
     #[test]
     fn a_snapshot_id_taken_again_after_a_lost_staged_snapshot() {
         use lsr_ltx::PageSize;
         use lsr_sim::{CrashKind, EnvFault};
         let ops = [
             Op::Crash(CrashKind::Power),
-            Op::Tick,
             Op::Tick,
             Op::Tick,
             Op::Vacuum {
@@ -194,8 +191,6 @@ mod page_size {
     fn an_unusable_staged_file_still_names_its_page_size() {
         let ops = [
             Op::CommitInTick { pages: 4 },
-            Op::Tick,
-            // The takeover record the bridge asks for, then the bridge (`docs/decisions/D431.md`).
             Op::Tick,
             Op::Vacuum {
                 page_size: PageSize::new(2048),

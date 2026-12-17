@@ -124,7 +124,6 @@ impl Rig {
                 after: None,
                 prev_timestamp: None,
                 cause: SnapshotCause::FirstSync,
-                burn: false,
             },
             Step::Incremental,
         );

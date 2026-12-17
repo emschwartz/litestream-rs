@@ -125,7 +125,7 @@ impl Runner {
         let newest = self.w.model.newest_commit();
         let origin = self.w.newest_commit_held();
         let unstaged = newest.is_some() && origin.is_none_or(|(commit, _)| Some(commit) != newest);
-        // A file whose header names no WAL range (a snapshot, or the one-page cap after a bridge)
+        // A file whose header names no WAL range (a snapshot)
         // holds the commit the model noted it was cut from: what follows that commit's end is
         // what it lacks.
         let held_end = origin.and_then(|(commit, end)| {

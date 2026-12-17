@@ -8,7 +8,7 @@
 use lsr_core::{CheckpointMode, IfReplicationStops, StopCause};
 
 use super::{
-    EventMatch, Expect, FIRST, SETTLE, Scenario, build, commit, foreign_file_while_down_stops,
+    EventMatch, Expect, SETTLE, Scenario, build, commit, foreign_file_while_down_stops,
     second_writer_mid_run, ticks,
 };
 use crate::generate::{Op, RemoteOp};
@@ -45,7 +45,7 @@ pub fn writes_held_while_the_boot_is_pending() -> Scenario {
             "writes_held_while_the_boot_is_pending",
             vec![
                 vec![commit(3, false)],
-                ticks(FIRST),
+                ticks(4),
                 vec![commit(2, false)],
                 ticks(SETTLE),
                 vec![Op::Restore],

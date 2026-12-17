@@ -49,11 +49,6 @@ pub(super) struct BootGate {
 }
 
 impl BootGate {
-    /// The newest id staging or the takeover record held when the boot began: this engine's own.
-    pub(super) fn held(self) -> Option<Txid> {
-        self.local.max(self.takeover.map(TakeoverRecord::txid))
-    }
-
     /// Whether the replica's newest transaction `tip` is above the local
     /// position.
     fn above(self, tip: Txid) -> bool {
@@ -66,16 +61,10 @@ impl BootGate {
     /// confirmed `tip`, or a newer level-0 key judged torn (it may be this
     /// engine's own upload, read wrong), as listed. Pending files above every replica key vouch for
     /// nothing there, so one put back from a backup never raises it.
-    ///
-    /// A drop that takes the staged file at the replica's next id may leave a put of it in
-    /// flight: the record then reaches the id after it too, the two ids the bridge takes
-    /// (`docs/decisions/D425.md`), so the next boot remembers the doubt and takes a stale bridge
-    /// that lands first as its own.
     pub(super) async fn vouch<R: Role>(
         self,
         remote: &R,
         tip: Option<Txid>,
-        from: Txid,
     ) -> Result<(), BootStep> {
         let record = self.takeover;
         let covers = |txid: Txid| record.is_some_and(|record| record.covers(txid));
@@ -97,22 +86,11 @@ impl BootGate {
         let Some(replica) = tip.max(listed) else {
             return Ok(());
         };
-        let through = boot_drop_through(tip, replica, local, from);
+        let through = replica.min(local);
         if covers(through) {
             return Ok(());
         }
         Err(BootStep::Vouch(TakeoverRecord::through(through)))
-    }
-
-    /// The newest id a put of a process before this one may still be in flight for, past the
-    /// confirmed `tip` or past the newest key the listing showed (read torn, so not confirmed):
-    /// staging did not end there when the boot began (it held a file past it, which may have
-    /// been sent, is behind it, or is new), or the takeover record reaches past it (a drop's
-    /// memory, `Self::vouch`). Staging that ends exactly there shows nothing was sent past it: a
-    /// file is staged and synced before its put. Over an empty replica it is id 1
-    /// ([`crate::reach::boot_doubt`]).
-    pub(super) fn doubt(self, tip: Option<Txid>) -> Option<Txid> {
-        boot_doubt(tip, self.listed, self.local, self.takeover)
     }
 
     /// Whether the meta directory is brand new: nothing staged when the boot began and no
@@ -187,7 +165,6 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
     // position replica files must be vouched for above.
     let newest = newest_level_zero(staging).await?;
     let local = newest.map(|info| info.key.range().max());
-    let bridge = newest.is_some_and(|info| info.key.range().min() != info.key.range().max());
     // At boot a replica ahead of the local newest staged file is `recover`'s to judge (a
     // snapshot after it), not the uploader's (a stop), so the listing names no newest staged file.
     let start = UploadState::ListFirst { confirmed: None };
@@ -230,7 +207,6 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
                 .map(|info| info.key.range().max())
                 .max(),
         },
-        bridge,
         empty,
         inventory,
     })
@@ -243,9 +219,6 @@ pub(super) struct Listed {
     diverged: Option<Txid>,
     /// What replica files above the local position need.
     pub(super) gate: BootGate,
-    /// The newest staged file when the boot began is a bridge (`crate::sync::Step::Snapshot`,
-    /// `crate::sync::Step::Bridge`).
-    pub(super) bridge: bool,
     /// The levels 1 to 8 the listing found empty, which maintenance need not list again.
     pub(super) empty: EmptyLevels,
     /// The whole listing, which the counter check plans its walk on.
@@ -297,7 +270,6 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         mut upload,
         diverged,
         gate,
-        bridge: _,
         empty: _,
         inventory: _,
     } = listed;
@@ -309,7 +281,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         if let Some(tip) = tip.filter(|tip| gate.refuses(*tip)) {
             return Err(BootStep::Refused(tip));
         }
-        gate.vouch(remote, tip, from).await?;
+        gate.vouch(remote, tip).await?;
         drop_staged_from(staging, from, unsent, Remember::Record).await?;
     }
     let Scan {
@@ -330,7 +302,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         }
         Some((key, Bad::Unreadable)) => {
             let from = key.range().min();
-            gate.vouch(remote, tip, from).await?;
+            gate.vouch(remote, tip).await?;
             drop_staged_from(staging, from, unsent, Remember::Record).await?;
             (Some(from), None)
         }
@@ -339,7 +311,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
                 return Err(Fault::LocalIo.into());
             }
             let from = key.range().min();
-            gate.vouch(remote, tip, from).await?;
+            gate.vouch(remote, tip).await?;
             drop_staged_from(staging, from, unsent, Remember::Record).await?;
             // A read, not a listing: a listing may lag the replica's writes, and one that
             // leaves the key out would let new content take a transaction the replica holds.
@@ -452,33 +424,21 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
         None => None,
     };
     let view = wal_view(len, reader.as_deref(), committed);
-    let verdict = tip_file
-        .as_ref()
-        .map(|file| recover_traced(Some(PositionSource::Boot(file)), &view, confirmed).recovered);
-    let vouched = matches!(
-        verdict,
-        Some(Recovered::Continue(_) | Recovered::WalRestarted(_))
-    );
+    let vouched = tip_file.as_ref().is_some_and(|file| {
+        let verdict = recover_traced(Some(PositionSource::Boot(file)), &view, confirmed);
+        matches!(
+            verdict.recovered,
+            Recovered::Continue(_) | Recovered::WalRestarted(_)
+        )
+    });
     let unvouched = confirmed.filter(|tip| !vouched && gate.above(*tip));
-    // A WAL that vouches for the replica's newest file makes it this engine's to build on, but
-    // staging behind it cannot show that nothing was sent past it. In the file's own WAL
-    // generation the engine continues from it, and its next file is a bridge of the changes
-    // since (`Step::Bridge`, `docs/decisions/D426.md`); over a WAL restarted since, it is a
-    // whole copy over the id in doubt (`docs/decisions/D425.md`), not an incremental under
-    // its name.
-    // The page size comes from the file a boot without the doubt would build on, already read.
-    let sized = if vouched {
-        tip_file.as_ref()
+    // A WAL that vouches for the replica's newest file makes it this engine's to build on.
+    let newest_staged = if vouched {
+        tip_file
     } else {
-        staged.as_ref().or(tip_file.as_ref())
+        staged.or(tip_file)
     };
-    let page_size = prefix_page_size(sized, confirmed, remote).await?;
-    let newest_staged = match (vouched, gate.doubt(confirmed)) {
-        (true, None) => tip_file,
-        (true, Some(_)) if matches!(verdict, Some(Recovered::Continue(_))) => tip_file,
-        (true, Some(_)) => staged,
-        (false, _) => staged.or(tip_file),
-    };
+    let page_size = prefix_page_size(newest_staged.as_ref(), confirmed, remote).await?;
     let now = view.header.map(|header| header.page_size());
     let judged = view.header.map(|header| header.salts());
     let refused = unvouched.filter(|tip| gate.refuses(*tip));
@@ -602,7 +562,6 @@ pub(super) fn boot_course(
     cause: Option<SnapshotCause>,
     asked: Option<SnapshotCause>,
     staged: Option<Txid>,
-    cap: Cap,
 ) -> Course {
     let pending = cause.or(asked);
     match (from, pending) {
@@ -610,12 +569,6 @@ pub(super) fn boot_course(
             position,
             tail: Tail::Synced,
             snapshot,
-            // A snapshot stages its own file, and the debt with it.
-            cap: if snapshot.is_some() {
-                Cap::Settled
-            } else {
-                cap
-            },
         },
         (Err(found), pending) => Course::Snapshot {
             staged,
@@ -775,7 +728,7 @@ impl Actor {
         // A local course's attempts wait on the upload task, not the sync task.
         let task = self.boot_task();
         let empty = std::mem::take(&mut listed.empty);
-        let (gate, bridge) = (listed.gate, listed.bridge);
+        let gate = listed.gate;
         let suspect = &mut self.kept.suspect_staged;
         let Judged {
             staged:
@@ -817,17 +770,10 @@ impl Actor {
         };
         let cause = boot_cause(dropped, refused, from.err());
         let staged = newest_staged.map(|newest_staged| newest_staged.txid());
-        // A bridge the boot continues from is owed its cap.
-        let cap = if bridge && refused.is_none() && matches!(dropped, Dropped::Nothing) {
-            Cap::Owed
-        } else {
-            Cap::Settled
-        };
-        let course = boot_course(from, cause, self.kept.asked(), staged, cap);
-        let doubt = gate.doubt(upload.confirmed());
+        let course = boot_course(from, cause, self.kept.asked(), staged);
         // Every step succeeded: the engine is assigned whole.
         self.engine = Engine {
-            reach: ReplicaReach::booted(upload, doubt, gate.held()),
+            reach: ReplicaReach::booted(upload, gate.listed),
             course,
             page_size,
             checkpoint: CheckpointState::boot(now),

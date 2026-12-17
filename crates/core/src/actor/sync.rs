@@ -33,8 +33,6 @@ impl Actor {
         let forced = wants_proof
             || self.pending().is_some()
             || self.more_wal()
-            || self.cap_due()
-            || self.bridge_due()
             || (!self.running() && self.stage() == drain::Stage::MayHaveLanded);
         if !forced {
             if !self.wal_moved(committed) {
@@ -44,9 +42,6 @@ impl Actor {
                 self.engine.sync_due = Some(due);
                 return None;
             }
-        }
-        if let Some(tick) = self.vouch_bridge(now) {
-            return Some(tick);
         }
         self.engine.synced_at = Some(now);
         let began = self.step_began(env.clock);
@@ -238,9 +233,7 @@ impl Actor {
             (Some(cause), position) => Ok(Ok(
                 self.snapshot_step(position.map(|position| position.timestamp()), cause)
             )),
-            (None, Some(position)) => Ok(self
-                .recovered(len, reader, committed, &position)?
-                .and_then(|step| self.fenced(step))),
+            (None, Some(position)) => self.recovered(len, reader, committed, &position),
             // Unreachable by construction: no position means a `Course`
             // that names a snapshot's cause. Retried as the WAL having moved.
             (None, None) => Err(Fault::WalMoved),
@@ -342,8 +335,8 @@ impl Actor {
         committed: CommittedEnd,
         wal: &W,
     ) -> Stepped {
-        let (files, txs, end, cap) = match synced {
-            Synced::Idle(through) => (0, 0, StepEnd::Through(through), None),
+        let (files, txs, end) = match synced {
+            Synced::Idle(through) => (0, 0, StepEnd::Through(through)),
             Synced::IndexReset => {
                 self.engine.course.set_tail(Tail::Reset(committed));
                 return Stepped::Synced {
@@ -351,8 +344,7 @@ impl Actor {
                     proof: None,
                 };
             }
-            Synced::Wrote { file, end, txs } => {
-                let cap = Cap::after(&file.key);
+            Synced::Wrote { end, txs, .. } => {
                 // With a cause pending, the step that wrote was the snapshot.
                 if let Some(cause) = self.pending() {
                     self.kept.snapshot_asked = false;
@@ -361,7 +353,7 @@ impl Actor {
                 if self.engine.gate == Next::OnWalChange {
                     self.engine.gate = Next::Now;
                 }
-                (1, txs, end, Some(cap))
+                (1, txs, end)
             }
         };
         let (position, proof, tail) = match end {
@@ -373,7 +365,7 @@ impl Actor {
             StepEnd::Limited(position) => (position, None, Tail::More),
             StepEnd::Unproven(position) => (position, None, Tail::Reset(committed)),
         };
-        self.engine.course.moved(position, tail, files == 1, cap);
+        self.engine.course.moved(position, tail, files == 1);
         self.engine.checkpoint = after_sync(
             self.engine.checkpoint,
             txs,
@@ -389,10 +381,7 @@ impl Actor {
     pub(super) fn took(&mut self, staged: Staged) -> Position {
         let position = staged.position();
         let tail = self.engine.course.tail();
-        // A checkpoint's steps stage only what the WAL holds, never a bridge: a file of theirs
-        // after one ends at an id of its own, as the cap would.
-        let cap = (!staged.files().is_empty()).then_some(Cap::Settled);
-        self.engine.course.moved(position, tail, false, cap);
+        self.engine.course.moved(position, tail, false);
         position
     }
 }

@@ -1,8 +1,7 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 24895b015..b48b964bb 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1404,6 +1404,9 @@ impl Actor {
+@@ -1384,6 +1384,9 @@
          cap: Option<Txid>,
          now: Timestamp,
      ) -> Option<Tick> {
@@ -13,11 +12,10 @@ index 24895b015..b48b964bb 100644
              .engine
              .reach
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 27f9d2f9e..67818972f 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -81,6 +81,9 @@ impl BootGate {
-         from: Txid,
+@@ -70,6 +70,9 @@
+         tip: Option<Txid>,
      ) -> Result<(), BootStep> {
          let record = self.takeover;
 +        if record.is_none() || record.is_some() {

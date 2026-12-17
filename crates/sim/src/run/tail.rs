@@ -33,6 +33,9 @@
 //! checkpoint while a snapshot is part-way (Go's `chkMu`, `db.go:2629-2638`): each commit made then
 //! may add its own frames, and the first one after it may still find them. An engine that stops
 //! checkpointing after a sync lets the WAL grow until the interval or the truncate threshold.
+//! A backlog the WAL held when the tail began is staged a file at a time, with the checkpoint
+//! after the last, so the WAL is not judged while that backlog shrinks with each commit, until a
+//! sync reaches the WAL's end (docs/decisions/D644.md).
 //!
 //! [`Opts::cost`]: crate::Opts::cost
 
@@ -108,6 +111,36 @@ pub fn wal_bound() -> u32 {
     super::PASSIVE_PAGES
         .saturating_add(u32::from(TAIL_COMMIT_PAGES))
         .saturating_add(1)
+}
+
+/// The frames no staged or sent file held when the tail began, while a sync has yet to reach the
+/// WAL's end and checkpoint (docs/decisions/D644.md). Each commit must leave fewer than the one
+/// before, or the WAL is judged as it stands; once none are left the backlog is over for good.
+#[derive(Debug)]
+pub(super) struct WalBacklog(Option<u32>);
+
+impl WalBacklog {
+    pub(super) fn new(unstaged: u32) -> Self {
+        Self((unstaged > 0).then_some(unstaged))
+    }
+
+    /// Whether a commit that reached the replica with `unstaged` frames left is not judged. The
+    /// one that finds none left is not: its sync checkpointed, and the next commit restarts the
+    /// WAL. Under a snapshot neither engine checkpoints, so the backlog outlasts it.
+    pub(super) fn excuses(&mut self, unstaged: u32, snapshot: bool) -> bool {
+        let Some(before) = self.0 else { return false };
+        if unstaged == 0 {
+            if !snapshot {
+                self.0 = None;
+            }
+            return true;
+        }
+        let shrinks = unstaged < before;
+        if shrinks {
+            self.0 = Some(unstaged);
+        }
+        shrinks
+    }
 }
 
 /// The frames past [`wal_bound`] the WAL may hold because commits were made while a snapshot was
@@ -517,6 +550,24 @@ impl Runner {
             .max()
     }
 
+    /// The frames in the WAL past the newest commit that staging or the replica holds: all of
+    /// them when that commit is unknown or of another WAL generation.
+    fn unstaged_frames(&self) -> u32 {
+        let frames = self.w.sqlite.mx_frame();
+        let Some((_, Some((salts, end)))) = self.w.newest_commit_held() else {
+            return frames;
+        };
+        if self.w.sqlite.wal_header_salts() != Some((salts.salt1, salts.salt2)) {
+            return frames;
+        }
+        let size = u64::try_from(self.w.sqlite.page_size().bytes()).unwrap_or(u64::MAX);
+        let held = end
+            .saturating_sub(32)
+            .checked_div(size.saturating_add(24))
+            .unwrap_or(0);
+        frames.saturating_sub(u32::try_from(held).unwrap_or(u32::MAX))
+    }
+
     fn staged_digests(&self) -> Vec<(FileKey, u64)> {
         self.w
             .staged_files()
@@ -645,6 +696,7 @@ impl Runner {
             self.report.reach.bump("tail.first_commit_waits_announced");
         }
         let mut under_snapshot = UnderSnapshot::default();
+        let mut wal_backlog = WalBacklog::new(self.unstaged_frames());
         for _ in 0..count {
             let frontier = self.replica_frontier();
             let mut before = Before::new(frontier, self.staged_digests());
@@ -748,7 +800,18 @@ impl Runner {
                     let readers_held =
                         matches!(rule, Rule::Permanent(imposed) if imposed.readers_held);
                     under_snapshot.commit(snapshot);
-                    if excused || backlog || !self.readers.is_empty() || readers_held || recovering
+                    // So does a backlog in the WAL: a sync stages it a file at a time and
+                    // checkpoints after the last.
+                    let behind = wal_backlog.excuses(self.unstaged_frames(), snapshot);
+                    if behind {
+                        self.report.reach.bump("wal_bound.behind_backlog");
+                    }
+                    if excused
+                        || backlog
+                        || behind
+                        || !self.readers.is_empty()
+                        || readers_held
+                        || recovering
                     {
                         self.report.reach.bump("wal_bound.excused");
                     } else {

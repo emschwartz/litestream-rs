@@ -1,15 +1,16 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index 2202ab14f..c49a3ae9e 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -325,6 +325,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
+@@ -324,6 +324,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
              did: Did::Nothing,
          })),
          (UploadPlan::List, _) => {
 +            in_flight.listed = matches!(state, UploadState::ListFirst { .. });
              let ids = (reach.vouched(), own_bound(reach));
-             let (listed, _, _) = list_step(state, staging, remote, newest_staged, ids).await?;
-             Ok(Some(listed))
-@@ -1057,6 +1058,7 @@ pub(crate) struct Sending {
+             let (listed, _, inventory) =
+                 list_step(state, staging, remote, newest_staged, ids).await?;
+@@ -977,6 +978,7 @@ pub(crate) struct Sending {
  #[derive(Debug, Default)]
  pub(crate) struct InFlight {
      sending: Option<Box<Sending>>,
@@ -17,7 +18,7 @@ diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
      oldest: Option<Timestamp>,
  }
  
-@@ -1189,6 +1191,10 @@ async fn put_step<L: Role, S: Role>(
+@@ -1109,6 +1111,10 @@ async fn put_step<L: Role, S: Role>(
      guard: WriteMode,
  ) -> Result<Option<Uploaded>, UploadFailed> {
      let state = reach.state();

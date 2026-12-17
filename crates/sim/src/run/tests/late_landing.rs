@@ -2,8 +2,6 @@
 //! deletion of staging let be staged again (docs/decisions/D630.md): each guard of
 //! [`Runner::older_landing_explains`], removed, fails one of these.
 
-use std::num::{NonZeroU32, NonZeroU64};
-
 use lsr_core::RestoreTarget;
 use lsr_history::Digest;
 
@@ -11,55 +9,40 @@ use super::*;
 use crate::generate::{HttpFault, HttpShape};
 use crate::store::RecorderEvent;
 
-/// The history shrunk from nightly seed 0x0000126d6e6ef261, run to after the last landing, with
-/// the key holding its older content, the recorder index of the put that landed it, the key's
-/// id, what a restore to it builds now (the older content's commit), and what it builds with the
-/// newer content put back.
+/// A put in doubt of id 2 (held on its way), the process killed, the staged 2 deleted by an outside
+/// hand, a restart that stages and puts 2 again with other pages, and the held put landing late
+/// over it (the history docs/decisions/D435.md accepts, numbered as Go numbers, D600). Returns
+/// the run with the key holding its older content, the recorder index of the put that landed it,
+/// the key's id, what a restore to it builds now (the older content's commit), and what it builds
+/// with the newer content put back.
 fn landed() -> (Runner, FileKey, usize, Txid, Digest, Digest) {
+    let commit = |pages, grow: bool| Op::Commit { pages, grow };
+    let ticks = |n: usize| vec![Op::Tick; n];
     let ops = [
-        Op::Vacuum { page_size: None },
-        Op::Shutdown,
-        Op::Spill,
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
-        Op::WalDamage {
-            op: WalOp::RegrowWithoutCommitMarks(0),
-            ticks: 3,
-        },
-        Op::Meta(MetaOp::DeleteAll),
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
-        Op::Shutdown,
-        Op::LandLate(0),
-        Op::Commit {
-            pages: 10,
-            grow: true,
-        },
-        Op::StagingDamage(MetaOp::DeleteNewest),
-        Op::WalDamage {
-            op: WalOp::TruncateAtFrame(0),
-            ticks: 4,
-        },
-        Op::WalDamage {
-            op: WalOp::RegrowWithoutCommitMarks(0),
-            ticks: 4,
-        },
-        Op::LandLate(0),
-    ];
+        vec![commit(1, false)],
+        ticks(4),
+        vec![
+            Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+            commit(1, false),
+        ],
+        ticks(2),
+        vec![
+            Op::StagingDamage(MetaOp::DeleteNewest),
+            Op::Restart,
+            commit(10, true),
+        ],
+        ticks(6),
+        vec![Op::LandLate(0)],
+    ]
+    .concat();
     let opts = Opts {
-        drawn: true,
-        block_crash_law: true,
-        overlap: true,
-        kill_after_fault: true,
         remote_s3: true,
         no_create_only: true,
-        after_restart: crate::AfterRestart::Busy,
-        truncate_pages: NonZeroU32::new(7),
-        slice_bytes: NonZeroU64::new(256),
-        ladder: crate::ladder::Ladder::new(vec![4364, 17456], 52368, 90226, Some(6603), 3754),
-        permanent: vec![Condition::UploadsHang],
+        kill_after_fault: true,
         restore_polls: 2,
         ..Opts::default()
     };
-    let mut runner = Runner::configured(Seed::new(0x0000_126d_6e6e_f261), &opts);
+    let mut runner = Runner::configured(Seed::new(1), &opts);
     for op in &ops {
         runner
             .apply_judged(op)

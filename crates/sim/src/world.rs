@@ -338,15 +338,14 @@ pub struct World {
     /// (`MetaOp::DeleteNewest`) whose put had been sent before, and answered with a failure that
     /// may still land. Deleting the engine's staged files is an accepted limit
     /// (`docs/decisions/D435.md`): the next start numbers from what is left and can take an id
-    /// such a put may yet land at. These keys, and no other, are excused from the laws on one
-    /// id and one key ([`World::sent_twice_outside`]).
+    /// such a put may yet land at ([`World::resent_keys`]).
     pub staged_deleted: Vec<FileKey>,
     /// Level-0 keys the engine put with other bytes over a whole replica object that a read had
     /// shown it torn, after an outside hand deleted the staged file under the key (or wiped
     /// staging) while the replica held it. A local course then stages the id again from other
     /// commits, and the boot takes the object for its own torn upload: the accepted limit of
     /// docs/decisions/D604.md. These keys join [`World::staged_deleted`] in the excuse from the
-    /// laws on one id and one key ([`World::sent_twice_outside`]).
+    /// laws on one id and one key ([`World::sent_twice`]).
     pub torn_replaced: Vec<FileKey>,
     /// The keys another hand changed at the store, each with the replica recorder's length then:
     /// every put of the other writer's, and every late put that landed over a file of the other
@@ -1600,32 +1599,6 @@ impl World {
         })
     }
 
-    /// Flips one byte of the oldest level-0 file as [`Self::flip_newest_staged`] does the newest;
-    /// false when there is none.
-    ///
-    /// # Errors
-    /// As [`Self::edit_newest_staged`].
-    pub fn flip_oldest_staged(&self) -> Result<bool, StagedEditError> {
-        let Some(info) = self.oldest_staged()? else {
-            return Ok(false);
-        };
-        let mut bytes = self.read_staged(&info.key)?;
-        let middle = bytes.len() / 2;
-        flip_byte_from(&mut bytes, middle);
-        self.write_staged(&info, &bytes)?;
-        Ok(true)
-    }
-
-    /// The oldest staged level-0 file.
-    ///
-    /// # Errors
-    /// The store's error when it cannot list.
-    pub fn oldest_staged(&self) -> Result<Option<FileInfo>, StoreError> {
-        use lsr_core::Level;
-        let listing = block_on(crate::store::list_whole(&self.staging_raw, Level::ZERO))?;
-        Ok(listing.files.first().copied())
-    }
-
     /// Whether the staged file `key` holds every page of its database, which
     /// is what a snapshot looks like: the engine writes one as a level-0 file
     /// whose header still names the WAL range it was cut from. False when the
@@ -1854,7 +1827,7 @@ impl World {
     pub fn image_of(&self, txid: Txid) -> Result<std::rc::Rc<PageImage>, Violation> {
         let mut exempt = self.remote_faults.rejected();
         exempt.extend(self.remote_recorder.rejected());
-        let sent_twice = self.sent_twice_outside();
+        let sent_twice = self.sent_twice();
         let damaged = self.remote_faults.damaged();
         let ground = Ground {
             staging: Some(&self.staging_recorder),
@@ -1881,7 +1854,7 @@ impl World {
     /// The first [`Violation`].
     pub fn check(&self, retention: Option<Windows>) -> Result<Checked, Violation> {
         let exempt = self.deletable();
-        let sent_twice = self.sent_twice_outside();
+        let sent_twice = self.sent_twice();
         let damaged = self.remote_faults.damaged();
         let ground = Ground {
             staging: Some(&self.staging_recorder),
@@ -1914,9 +1887,17 @@ impl World {
         deletes(self.remote_recorder.events(), retention, &self.deletable())
     }
 
+    /// The level-0 keys excused for two contents ([`Self::resent_keys`]), each with the
+    /// contents the replica was sent: nothing says which one the key holds.
+    #[must_use]
+    pub fn sent_twice(&self) -> Vec<crate::oracle::SentTwice> {
+        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.resent_keys())
+    }
+
     /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`] that the replica was
-    /// sent with two contents, each with the contents: after the deletion nothing says which one
-    /// the key holds.
+    /// sent with two contents, each with the contents: after the outside deletion nothing says
+    /// which one the key holds. A subset of [`Self::sent_twice`], without the keys a later
+    /// process sent again (docs/decisions/D600.md).
     #[must_use]
     pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
         let keys: Vec<FileKey> = self
@@ -1926,6 +1907,22 @@ impl World {
             .copied()
             .collect();
         crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &keys)
+    }
+
+    /// The level-0 keys that may hold either of two contents, as an accepted limit: the keys of
+    /// [`World::staged_deleted`] and [`World::torn_replaced`] (docs/decisions/D604.md), and those a later process sent again with other pages while
+    /// an earlier process's put of them may still land. A process that lost what staging held
+    /// numbers from what is left, as Go does, and nothing tells it an id was sent before
+    /// (`docs/decisions/D600.md`). A process that sends a key twice with other pages itself is
+    /// never excused.
+    #[must_use]
+    pub fn resent_keys(&self) -> Vec<FileKey> {
+        let mut keys = self.staged_deleted.clone();
+        keys.extend(&self.torn_replaced);
+        keys.extend(self.remote_recorder.resent_later());
+        keys.sort_unstable();
+        keys.dedup();
+        keys
     }
 
     /// The keys the engine may delete whatever retention keeps: those whose commit the store

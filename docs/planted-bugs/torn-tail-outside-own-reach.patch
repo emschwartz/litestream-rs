@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
+index dfd1b9f..a03a064 100644
 --- a/crates/core/src/reach.rs
 +++ b/crates/core/src/reach.rs
-@@ -405,7 +405,8 @@ pub(crate) fn boot_doubt(
-         Some(tip) => past(tip),
-         None => Some(Txid::MIN),
-     };
--    confirmed.max(past(listed))
-+    let _ = (confirmed, past(listed));
-+    tip.map_or(Some(Txid::MIN), |_| None)
- }
- 
- /// What a boot's drop of staged files from `from` vouches for: the newest staged transaction
+@@ -74,7 +74,7 @@ impl ReplicaReach {
+     pub(crate) fn booted(upload: UploadState, listed: Option<Txid>) -> Self {
+         Self {
+             upload,
+-            sent: Self::torn_tail(upload, listed),
++            sent: Self::torn_tail(upload, listed).filter(|_| false),
+             vouched: None,
+         }
+     }

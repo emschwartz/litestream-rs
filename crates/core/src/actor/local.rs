@@ -32,7 +32,9 @@
 //! holds, with other content. That case is out of scope (`docs/decisions/D435.md`): the boot
 //! that lists the replica judges the files as it judges any staged files, finds replica files
 //! above its own staging that nothing vouches for, and stops for another writer, loudly
-//! (`docs/decisions/D604.md`).
+//! (`docs/decisions/D604.md`). When the engine itself set staging behind, by a boot that deleted
+//! staged files the replica holds and then failed, the takeover record it kept first says so, and
+//! no course begins (`docs/decisions/D643.md`).
 
 use lsr_ltx::Timestamp;
 
@@ -223,7 +225,16 @@ impl Actor {
             return Tick::Ran { event, next };
         };
         self.kept.local = LocalTry::Spent;
-        let Some(agreed) = agreed else {
+        // A takeover record above the newest staged file names transactions the replica holds and
+        // staging lost: a boot deleted the staged files and failed before it booted. The course
+        // would give their ids other content, and a boot that then read the replica's copy torn
+        // would upload it over them. Only the boot that lists the replica numbers above them
+        // (docs/decisions/D643.md).
+        let lost = |agreed: &Agreed| {
+            (self.kept.takeovers.held())
+                .is_some_and(|record| record.txid() > agreed.position.txid())
+        };
+        let Some(agreed) = agreed.filter(|agreed| !lost(agreed)) else {
             return Tick::Ran { event, next };
         };
         self.engine = Engine {

@@ -398,31 +398,7 @@ pub(super) enum Course {
         tail: Tail,
         /// Set when the next sync is a snapshot all the same.
         snapshot: Option<SnapshotCause>,
-        /// The cap the newest staged file owes.
-        cap: Cap,
     },
-}
-
-/// The cap a bridge owes (`crate::sync::Step::Cap`). Only a course that follows a position can
-/// owe one: a snapshot to come stages its own file, and a course not yet booted has none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Cap {
-    /// The newest staged file names one id: nothing is owed.
-    Settled,
-    /// The newest staged file is a bridge: the next sync step stages a file even when the WAL
-    /// holds nothing new.
-    Owed,
-}
-
-impl Cap {
-    /// What a staged file owes: the cap, when it takes more than one id.
-    pub(super) fn after(file: &FileKey) -> Self {
-        if file.range().min() == file.range().max() {
-            Self::Settled
-        } else {
-            Self::Owed
-        }
-    }
 }
 
 impl Course {
@@ -468,15 +444,6 @@ impl Course {
         }
     }
 
-    /// The cap owed. A local course stages from what it knows of the WAL and never a bridge,
-    /// which needs the replica's newest id.
-    pub(super) const fn cap(&self) -> Cap {
-        match self {
-            Self::At { cap, .. } => *cap,
-            Self::Unbooted | Self::Local(_) | Self::Snapshot { .. } => Cap::Settled,
-        }
-    }
-
     /// Makes the next sync a snapshot for `cause`; with `keep`, a cause
     /// already pending stays. An unbooted engine has no next sync yet, and a
     /// local course leaves its snapshots to the boot.
@@ -495,24 +462,15 @@ impl Course {
     }
 
     /// The position moved, by a sync step or a checkpoint's; a pending
-    /// snapshot goes when `wrote_pending` says the step staged it. The cap stands as it was
-    /// unless the move staged a file, and `staged` says what that file owes.
-    pub(super) fn moved(
-        &mut self,
-        position: Position,
-        tail: Tail,
-        wrote_pending: bool,
-        staged: Option<Cap>,
-    ) {
+    /// snapshot goes when `wrote_pending` says the step staged it.
+    pub(super) fn moved(&mut self, position: Position, tail: Tail, wrote_pending: bool) {
         let snapshot = self.pending().filter(|_| !wrote_pending);
-        let cap = staged.unwrap_or_else(|| self.cap());
         *self = match self {
             Self::Local(at) => Self::Local(at.moved(position, tail)),
             Self::Unbooted | Self::Snapshot { .. } | Self::At { .. } => Self::At {
                 position,
                 tail,
                 snapshot,
-                cap,
             },
         };
     }

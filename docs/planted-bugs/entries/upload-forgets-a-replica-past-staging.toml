@@ -4,8 +4,9 @@
 name = "upload-forgets-a-replica-past-staging"
 fix = "plant"
 package = "lsr-sim"
-tests = [
-    "an_upload_past_the_newest_staged_file_keeps_the_staging_edit",
-    "a_late_put_of_a_file_gone_from_staging_forces_the_boot_snapshot",
-]
+# The window's unit test pins the rule with the upload and the replica's tip handed to it. The
+# simulator scenario beside it (`a_late_put_of_a_file_gone_from_staging_forces_the_boot_snapshot`)
+# reaches a boot snapshot above the replica but passes planted: the histories tried reach
+# `BehindRemote` through a boot refusal, whose own forcings still cover the snapshot.
+tests = ["an_upload_past_the_newest_staged_file_keeps_the_staging_edit"]
 unaided_miss = "The plant sits in the simulator's own forcing window and needs a put held on its way while its file is deleted from staging, then landed before the next boot; a fresh nightly-mix campaign drew it once, too rarely for a seed budget."

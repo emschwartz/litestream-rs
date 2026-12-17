@@ -66,7 +66,7 @@ fn stops(rig: &mut Rig) {
         Some(&Tick::Stopped(StopCause::OtherWriter)),
         "{seen:?}"
     );
-    assert_eq!(actor.refused_through(), Some(tx(6)));
+    assert_eq!(actor.refused_through(), Some(tx(4)));
     assert_eq!(actor.snapshots().get(SnapshotCauseKind::AheadOfReplica), 0);
 }
 
@@ -160,7 +160,7 @@ fn a_database_whose_schema_cannot_be_read_gives_no_evidence() {
     rig.db.write_page(pg(1), &vec![1; PS.bytes()]);
     rig.db.write_page(pg(3), &vec![3; PS.bytes()]);
     carries_on(&mut rig);
-    assert_eq!(rig.uncompared, [tx(6)]);
+    assert_eq!(rig.uncompared, [tx(4)]);
 }
 
 /// The counter's page is not a counter in the replica (its root moved): no evidence either.
@@ -177,7 +177,7 @@ fn a_replica_whose_page_is_not_the_counter_gives_no_evidence() {
 fn a_takeover_record_short_of_the_replica_still_stops() {
     let mut rig = redeployed();
     let mut actor = Actor::new(cfg());
-    actor.remember_takeover(TakeoverRecord::through(tx(4)));
+    actor.remember_takeover(TakeoverRecord::through(tx(2)));
     let seen = rig.follow(&mut actor, T0 + 2, 20);
     assert_eq!(
         seen.last(),
