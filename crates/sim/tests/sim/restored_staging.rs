@@ -20,12 +20,11 @@ fn run(seed: u64, block_crash_law: bool, ops: &[Op]) -> lsr_sim::RunReport {
     }
 }
 
-/// The engine replicates its first files (the bridge 1-2 and the cap 3) and two commits after them
-/// while a copy of staging is taken after the cap. The bucket rolls back and loses the newest,
-/// and the copy is put back, so staging holds only the first files. The engine notices
+/// The engine replicates transactions 1 to 3 while a copy of staging is taken after 1. The bucket
+/// rolls back and loses 3, and the copy is put back, so staging holds only 1. The engine notices
 /// the rollback and lists the replica again, confirming nothing until that listing answers. A
 /// commit by another connection, a torn WAL header (so the WAL can no longer vouch for the
-/// replica's files) and a process crash follow. The boot finds the replica's 4 above what staging
+/// replica's files) and a process crash follow. The boot finds the replica's 2 above what staging
 /// holds and refuses it: staging was put back, so the refusal is by design and the operator runs
 /// `lsr trust-local`.
 #[test]
@@ -35,9 +34,7 @@ fn a_boot_refusal_after_staging_was_put_back_is_answered_by_trust_local_while_a_
     let ticks = |n| vec![Op::Tick; n];
     let ops: Vec<Op> = [
         vec![commit(3)],
-        // The boot, the takeover record, the bridge and its cap, and their upload
-        // (`docs/decisions/D431.md`).
-        ticks(6),
+        ticks(4),
         vec![Op::Meta(MetaOp::Save), commit(2)],
         ticks(4),
         vec![commit(2)],

@@ -105,8 +105,6 @@ pub(super) struct Progress {
     pub wal_synced: bool,
     /// A snapshot is owed.
     pub snapshot_pending: bool,
-    /// A bridge's cap is owed and can be staged now.
-    pub cap_due: bool,
     /// The last step stopped at the cap with more committed.
     pub more_wal: bool,
     /// Nothing staged waits to be sent.
@@ -116,15 +114,12 @@ pub(super) struct Progress {
 }
 
 /// Whether a drain has finished: everything committed is staged and everything staged is on
-/// the replica. A bridge's cap is owed before the end: a reader that checks the replica's newest
-/// position by a one-id file finds one (`Step::Cap`). A failed staging write that may have left
-/// a file is unfinished work too: the report counts it (`report`), and a bridge that holds nothing
-/// new leaves the WAL where it was, so only the stage says it is owed.
+/// the replica. A failed staging write that may have left a file is unfinished work too: the
+/// report counts it (`report`).
 pub(super) const fn finished(progress: Progress) -> bool {
     let Progress {
         wal_synced,
         snapshot_pending,
-        cap_due,
         more_wal,
         uploads_idle,
         stage,
@@ -133,7 +128,7 @@ pub(super) const fn finished(progress: Progress) -> bool {
         Stage::Settled => true,
         Stage::MayHaveLanded => false,
     };
-    wal_synced && !snapshot_pending && !cap_due && !more_wal && uploads_idle && staged
+    wal_synced && !snapshot_pending && !more_wal && uploads_idle && staged
 }
 
 /// What is not on the replica.
@@ -354,12 +349,11 @@ mod tests {
         #[test]
         fn a_finished_drain_leaves_no_staged_file(
             world in worlds(),
-            (wal_synced, snapshot_pending, cap_due, more_wal) in any::<(bool, bool, bool, bool)>(),
+            (wal_synced, snapshot_pending, more_wal) in any::<(bool, bool, bool)>(),
         ) {
             let done = finished(Progress {
                 wal_synced,
                 snapshot_pending,
-                cap_due,
                 more_wal,
                 uploads_idle: world.on_disk.is_empty(),
                 stage: if world.stage { Stage::MayHaveLanded } else { Stage::Settled },

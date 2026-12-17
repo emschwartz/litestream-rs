@@ -1,15 +1,14 @@
 diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
-index a6cafb4e3..cc8aae999 100644
+index dfd1b9f..f4c1c7d 100644
 --- a/crates/core/src/reach.rs
 +++ b/crates/core/src/reach.rs
-@@ -187,9 +187,7 @@ impl ReplicaReach {
-     /// that reaches nothing on the replica needs no record.
-     fn drop_through(&self, staged: Option<Txid>, from: Txid, cap: Option<Txid>) -> Option<Txid> {
+@@ -146,8 +146,7 @@ impl ReplicaReach {
+     /// on the replica needs no record.
+     fn drop_through(&self, staged: Option<Txid>, cap: Option<Txid>) -> Option<Txid> {
          let staged = staged?;
--        let held = self
--            .own_reach()
--            .map(|reach| cap.map_or(staged, |cap| staged.min(cap)).min(reach));
-+        let held = Some(cap.map_or(staged, |cap| staged.min(cap)));
-         let burned = self
-             .doubt
-             .filter(|doubt| self.doubt_open() && from <= *doubt && staged >= *doubt)
+-        self.own_reach()
+-            .map(|reach| cap.map_or(staged, |cap| staged.min(cap)).min(reach))
++        Some(cap.map_or(staged, |cap| staged.min(cap)))
+     }
+ 
+     /// An upload step ended at `state`: a put answered, a listing taken, or a failure that

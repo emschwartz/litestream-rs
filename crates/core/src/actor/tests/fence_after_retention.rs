@@ -19,6 +19,8 @@ use super::*;
 const A_BACKLOG: std::ops::Range<u8> = 50..58;
 /// Page 1 of the new host's first commit, made before it starts, then of each one after.
 const B_COMMITS: [u8; 4] = [100, 101, 102, 103];
+/// Page 1 of each past state of the replica that plans: A's first file, then B's four commits.
+const B_STATES: [u8; 5] = [1, 100, 101, 102, 103];
 /// The ten minutes past the new host's last commit in which it sits quiet: twice the level-0
 /// retention of [`go_like`], and past the level-1 and level-2 compaction windows.
 const QUIET: i64 = 600_000;
@@ -63,17 +65,17 @@ fn page_one_at(store: &Counting, n: u64) -> u8 {
     first.unwrap()
 }
 
-/// Host A replicates through transaction 4, loses the store as `cut` says, and stages eight
-/// commits while cut off. Host B restores the replica (its database is A's at 4, with the
+/// Host A replicates through transaction 2, loses the store as `cut` says, and stages eight
+/// commits while cut off. Host B restores the replica (its database is A's at 2, with the
 /// takeover record `lsr restore` writes), starts with a WAL of its own, writes four commits
-/// (ids 5 to 10 with its snapshot and cap), and goes quiet past level-0 retention.
+/// (ids 3 to 6, the first a snapshot), and goes quiet past level-0 retention.
 fn cut_off_past_retention(cut: Cut) -> Failover {
     let mut a = Rig::new();
     let mut host_a = Actor::new(cfg());
     a.settle(&mut host_a, T0);
     a.commit(2);
     a.settle(&mut host_a, T0 + 10);
-    assert_eq!(host_a.engine.reach.confirmed().map(Txid::get), Some(4));
+    assert_eq!(host_a.engine.reach.confirmed().map(Txid::get), Some(2));
     match cut {
         Cut::BeforePut => a.remote.cut_off.store(true, Ordering::SeqCst),
         Cut::AtCommit => a.remote.cuts_at_commit.store(true, Ordering::SeqCst),
@@ -96,10 +98,10 @@ fn cut_off_past_retention(cut: Cut) -> Failover {
     assert!(a.remote.cut_off.load(Ordering::SeqCst), "{cut:?}");
     assert_eq!(
         staged(&a).last(),
-        Some(&12),
-        "A staged a backlog through 12"
+        Some(&10),
+        "A staged a backlog through 10"
     );
-    assert_eq!(host_a.engine.reach.confirmed().map(Txid::get), Some(4));
+    assert_eq!(host_a.engine.reach.confirmed().map(Txid::get), Some(2));
 
     let mut b = Rig::new();
     // B's own wrapper over the same bucket: A's cut does not reach it.
@@ -117,15 +119,17 @@ fn cut_off_past_retention(cut: Cut) -> Failover {
     b.db.link(&b.wal);
     b.ck = FakeCheckpointer::new(b.wal.clone());
     b.db.write_page(pg(1), &vec![2; PS.bytes()]);
-    let restored_through = crate::TakeoverRecord::through(Txid::new(4).unwrap());
+    let restored_through = crate::TakeoverRecord::through(Txid::new(2).unwrap());
     b.takeover = Some(restored_through);
     let mut host_b = Actor::new(cfg());
     host_b.remember_takeover(restored_through);
     let mut seen_b = Vec::new();
+    // Each commit settles at its own time, more than level-0 retention after the one before, so
+    // every file but the newest is old enough for retention to delete.
     for n in B_COMMITS {
         b.commit(n);
-        seen_b.extend(b.follow(&mut host_b, now, 50));
-        now = now.max(b.reached).saturating_add(1_000);
+        seen_b.extend(b.settle(&mut host_b, now));
+        now = now.saturating_add(600_000);
     }
     let quiet_until = now.saturating_add(QUIET);
     while now < quiet_until {
@@ -133,16 +137,16 @@ fn cut_off_past_retention(cut: Cut) -> Failover {
         seen_b.extend(b.follow(&mut host_b, now, 50));
     }
     no_stop(&seen_b);
-    assert_eq!(host_b.engine.reach.confirmed().map(Txid::get), Some(10));
-    // Retention ran: B's level-0 files 5 to 9 are gone, covered by level 1. What stays is B's
-    // newest file, 10, the fence. A's cap at 3, below the floor once the clock has run past
-    // retention, goes with the rest.
-    assert_eq!(ranges_at(&b.remote, 0), vec![(10, 10)]);
+    assert_eq!(host_b.engine.reach.confirmed().map(Txid::get), Some(6));
+    // Retention ran: B's level-0 files 3 to 5 are gone, covered by level 1. What stays is B's
+    // newest file, 6, the fence, and A's first file at 1, which no level-1 file will cover.
+    //X
+    assert_eq!(ranges_at(&b.remote, 0), vec![(1, 1), (6, 6)]);
     assert_eq!(
         ranges_at(&b.remote, 1),
-        vec![(4, 7), (8, 8), (9, 9), (10, 10)]
+        vec![(2, 3), (4, 4), (5, 5), (6, 6)]
     );
-    assert_eq!(page_one_at(&b.remote, 10), 103, "the fence is B's own file");
+    assert_eq!(page_one_at(&b.remote, 6), 103, "the fence is B's own file");
     Failover {
         a,
         host_a,
@@ -150,15 +154,6 @@ fn cut_off_past_retention(cut: Cut) -> Failover {
         host_b,
         now,
     }
-}
-
-/// What the replica restores is B's history, newest state included: the states retention has
-/// aged out are gone from the front, and none is A's.
-fn assert_only_bs_history_is_left(states: &[u8]) {
-    assert!(
-        B_COMMITS.ends_with(states) && states.last() == Some(&103),
-        "{states:?}"
-    );
 }
 
 /// A reaches the store again: it stops for another writer in the ticks it takes.
@@ -237,58 +232,58 @@ fn b_goes_on(fo: &mut Failover) {
     assert!(
         seen.iter().any(|tick| matches!(
             event(tick),
-            Some(Event::Uploaded(Did::Put(info))) if info.key == l0(11)
+            Some(Event::Uploaded(Did::Put(info))) if info.key == l0(7)
         )),
         "{seen:?}"
     );
-    assert_eq!(fo.host_b.engine.reach.confirmed().map(Txid::get), Some(11));
+    assert_eq!(fo.host_b.engine.reach.confirmed().map(Txid::get), Some(7));
     assert_eq!(the_replica_is_bs(&fo.b, 120).last(), Some(&120));
 }
 
-/// Path (a): A's put of 5 failed unpublished at its commit, so A lists before it puts again.
-/// Its relist finds B's level-0 file at 10, which retention kept, reads it back against its
-/// own staged 10, finds them different, and stops: it puts nothing and confirms nothing past 4.
+/// Path (a): A's put of 3 failed unpublished at its commit, so A lists before it puts again.
+/// Its relist finds B's level-0 file at 6, which retention kept, reads it back against its
+/// own staged 6, finds them different, and stops: it puts nothing and confirms nothing past 2.
 #[test]
 fn a_writer_cut_off_past_retention_that_lists_first_stops() {
     let mut fo = cut_off_past_retention(Cut::AtCommit);
     let from = a_returns(&mut fo);
     assert_eq!(puts_from(&fo.a.remote, from), 0, "A listed before any put");
-    assert_eq!(fo.host_a.engine.reach.confirmed().map(Txid::get), Some(4));
-    assert_eq!(ranges_at(&fo.b.remote, 0), vec![(10, 10)]);
-    assert_only_bs_history_is_left(&the_replica_is_bs(&fo.b, 103));
+    assert_eq!(fo.host_a.engine.reach.confirmed().map(Txid::get), Some(2));
+    assert_eq!(ranges_at(&fo.b.remote, 0), vec![(1, 1), (6, 6)]);
+    assert_eq!(the_replica_is_bs(&fo.b, 103), B_STATES);
     b_goes_on(&mut fo);
 }
 
-/// Path (b): A's next step is a put. Its puts of 5 to 9 land in the keys retention emptied,
-/// since B's keys there are gone (and B's snapshot was the bridge 5-6, another key). Its put of
-/// 10 is refused by B's file, which retention kept, and A stops. What A left at level 0 holds
-/// its own backlog under ids B's level 1 holds; no restore takes it, and B's next pass removes it.
+/// Path (b): A's next step is a put. Its puts of 3 to 5 land in the keys retention emptied,
+/// since B's keys there are gone. Its put of 6 is refused by B's file, which retention kept, and
+/// A stops. What A left at level 0 holds its own backlog under ids B's level 1 holds; no restore
+/// takes it, and B's next pass removes it.
 #[test]
 fn a_writer_cut_off_past_retention_that_puts_first_stops() {
     let mut fo = cut_off_past_retention(Cut::BeforePut);
     let from = a_returns(&mut fo);
     assert_eq!(
         puts_from(&fo.a.remote, from),
-        6,
-        "5 to 9 accepted, 10 refused"
+        4,
+        "3 to 5 accepted, 6 refused"
     );
     assert_eq!(
         fo.host_a.engine.reach.confirmed().map(Txid::get),
-        Some(9),
-        "A confirmed its own puts and not B's 10"
+        Some(5),
+        "A confirmed its own puts and not B's 6"
     );
     assert_eq!(
         ranges_at(&fo.b.remote, 0),
-        vec![(5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10)]
+        vec![(1, 1), (3, 3), (4, 4), (5, 5), (6, 6)]
     );
-    let left: Vec<u8> = (5..=9).map(|n| page_one_at(&fo.b.remote, n)).collect();
-    assert_eq!(left, vec![50, 51, 52, 53, 54], "A's backlog under B's ids");
-    assert_eq!(page_one_at(&fo.b.remote, 10), 103, "B's fence stands");
-    assert_only_bs_history_is_left(&the_replica_is_bs(&fo.b, 103));
+    let left: Vec<u8> = (3..=5).map(|n| page_one_at(&fo.b.remote, n)).collect();
+    assert_eq!(left, vec![50, 51, 52], "A's backlog under B's ids");
+    assert_eq!(page_one_at(&fo.b.remote, 6), 103, "B's fence stands");
+    assert_eq!(the_replica_is_bs(&fo.b, 103), B_STATES);
     b_goes_on(&mut fo);
-    let left = ranges_at(&fo.b.remote, 0);
-    assert!(
-        left.contains(&(11, 11)) && !left.iter().any(|(min, _)| (5..=9).contains(min)),
-        "B's retention removed what A left: {left:?}"
+    assert_eq!(
+        ranges_at(&fo.b.remote, 0),
+        vec![(1, 1), (7, 7)],
+        "B's retention removed what A left, and 6 once 7 stood after it"
     );
 }

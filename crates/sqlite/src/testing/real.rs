@@ -201,6 +201,7 @@ impl Real {
         }
         self.vfs.cut_power();
         self.readers.clear();
+        self.skip_sleeps_while_readers();
         self.other_writer = None;
         self.app = None;
         self.app_tx = false;

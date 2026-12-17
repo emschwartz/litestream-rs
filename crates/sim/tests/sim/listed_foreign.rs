@@ -33,14 +33,10 @@ fn a_boot_that_found_no_older_counter_may_build_above_a_foreign_file() {
         Op::Tick,
         Op::CommitInTick { pages: 0 },
         Op::Tick,
-        // Without these two ticks the restart's boot never checks the database against the
-        // replica, and the run proves nothing about the identity path.
-        Op::Tick,
-        Op::Tick,
         Op::EnvFault(EnvFault::WipeStaging),
         Op::WalDamage {
             op: WalOp::RegrowSameSalts(0),
-            ticks: 1,
+            ticks: 0,
         },
         Op::StoreFault {
             target: Target::Remote,
@@ -59,9 +55,7 @@ fn a_boot_that_found_no_older_counter_may_build_above_a_foreign_file() {
         .filter_map(|n| match run_ops(Seed::new(n), &ops, &opts) {
             Err(failure) => Some(format!("seed {n}: {}", failure.violation)),
             // The engine took the counter path: each of the two writer starts stops it once, and
-            // the boot that found no older counter adds no stop of its own before it snapshots. The second writer's files land on
-            // the two ids the snapshot above the first took, which the engine holds as its own:
-            // a put of them may have been its own still in flight (`docs/decisions/D425.md`).
+            // the boot that found no older counter adds no stop of its own before it snapshots.
             Ok(report) => {
                 let stops = report
                     .seen
@@ -181,11 +175,10 @@ fn another_writers_file_shown_by_any_listing_stops_the_engine() {
         });
         ops.extend(std::iter::repeat_n(Op::Tick, 4));
     }
-    // A first start takes its bridge and cap first: four more ticks send the last commit, so
-    // the engine is idle with nothing staged past the replica when the other writer puts, and
-    // only maintenance's listing can see that file.
-    ops.extend(std::iter::repeat_n(Op::Tick, 4));
     ops.push(Op::ClockJump(60_000));
+    // Two ticks past the jump put the next one on the maintenance listing: the other writer's
+    // file first shows up in a listing that reads only the levels maintenance needs.
+    ops.extend([Op::Tick, Op::Tick]);
     ops.push(Op::SecondWriter { ticks: 8 });
     let mut stops = 0;
     for n in 1..=16 {
@@ -248,9 +241,8 @@ fn a_file_at_an_id_the_engine_sent_before_a_drop_is_owed_no_stop() {
 }
 /// The replica refuses every upload, so the engine stages four commits past what it sent. Then
 /// staging is deleted under the running engine, and it drops what it staged. Another writer then
-/// puts files past the engine's sent ids. The drop may vouch only for ids the engine sent, plus the
-/// two a bridge takes, so the engine stops by the time a listing shows the writer's file past
-/// those. A drop that vouched for every staged id would take the writer's files there as its own,
+/// puts files past the engine's sent ids. The drop may vouch only for ids the engine sent, so the
+/// engine stops by the time a listing shows the writer's file past those. A drop that vouched for every staged id would take the writer's files there as its own,
 /// and the run's judge must not excuse them by the drop's own record (docs/decisions/D550.md).
 #[test]
 fn a_running_drop_vouches_for_no_staged_id_the_engine_never_sent() {

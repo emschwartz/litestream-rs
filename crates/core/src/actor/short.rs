@@ -16,9 +16,7 @@ impl Actor {
     /// (a pinned restore point).
     pub(super) fn short_pass_ok(&self, now: Timestamp) -> bool {
         let maintain = &self.engine.maintain;
-        maintain.remembered.short_ok(now)
-            && self.kept.kept_restore_point().is_none()
-            && !self.doubt_open()
+        maintain.remembered.short_ok(now) && self.kept.kept_restore_point().is_none()
     }
 
     /// One maintenance pass's decision over a short listing, or the tick of the fault it found.

@@ -206,7 +206,7 @@ fn an_idle_database_under_a_reset_index_is_snapshotted_at_most_once() {
     });
     assert!(waited, "the daily snapshot never came due");
     assert_eq!(resnapshots(&seen), 0, "snapshots after the boot's own");
-    assert_eq!(ranges(&rig.remote).last(), Some(&(4, 4)));
+    assert_eq!(ranges(&rig.remote).last(), Some(&(2, 2)));
     assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), snapshots);
     assert_eq!(actor.degraded(Task::Maintenance), None);
 }

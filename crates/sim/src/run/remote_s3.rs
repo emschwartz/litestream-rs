@@ -834,7 +834,6 @@ impl OtherFailures {
                 | EngineFault::RemoteCorrupt
                 | EngineFault::RootRefused(_)
                 | EngineFault::RemoteAheadOfLocal
-                | EngineFault::BridgeIdTaken
                 | EngineFault::OwnFileReplaced
                 | EngineFault::RemoteRegressed
                 | EngineFault::WalSyncFailed

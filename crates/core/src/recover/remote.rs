@@ -50,7 +50,7 @@ impl NewestStagedFile {
     }
 
     /// [`Self::load_remote`] with each store as its role, for the replica's level-0 file
-    /// `key` (one id, or a bridge's two).
+    /// `key`.
     pub(crate) async fn load_remote_in<S: Role, R: Read + Seek>(
         remote: &S,
         wal: Option<BootWal<'_, R>>,

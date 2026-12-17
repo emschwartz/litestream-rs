@@ -170,7 +170,6 @@ impl Rig {
             after: None,
             prev_timestamp: None,
             cause: SnapshotCause::FirstSync,
-            burn: false,
         };
         self.step(step, &SyncConfig::default(), now).unwrap()
     }
@@ -312,7 +311,6 @@ fn an_empty_wal_and_an_empty_database_have_nothing_to_snapshot() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let failed = rig.step(step, &SyncConfig::default(), 1).unwrap_err();
     assert!(matches!(failed.fault, Fault::NothingToSnapshot));
@@ -632,7 +630,6 @@ fn a_cap_never_cuts_a_snapshot_short() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let synced = rig.step(step, &capped(1), 1).unwrap();
     assert!(
@@ -645,57 +642,6 @@ fn a_cap_never_cuts_a_snapshot_short() {
         ),
         "{synced:?}"
     );
-}
-
-/// A bridge over an id in doubt takes every commit past its position, whatever the cap, under
-/// the next two ids: an older put of the first id holds a prefix of those frames, and the bridge
-/// must hold every page it does (`docs/decisions/D426.md`).
-#[test]
-fn a_cap_never_cuts_a_bridge_short() {
-    let mut rig = Rig::new();
-    commit(&rig.wal, &[1], 1);
-    let position = position_of(rig.snapshot(1000));
-    commit(&rig.wal, &[2], 2);
-    commit(&rig.wal, &[3, 4, 5], 5);
-    let synced = rig.step(Step::Bridge(position), &capped(1), 2000).unwrap();
-    let Synced::Wrote {
-        end: StepEnd::Through(through),
-        ..
-    } = synced
-    else {
-        panic!("{synced:?}");
-    };
-    assert_eq!(pinned(through).txid().get(), 3);
-    let files = rig.files();
-    let (_, header, pages) = &files[1];
-    assert_eq!(
-        header.txids(),
-        TxidRange::new(Txid::new(2).unwrap(), Txid::new(3).unwrap()).unwrap()
-    );
-    assert!(!header.is_snapshot());
-    assert_eq!(header.fields().wal.unwrap().size(), 4 * FRAME);
-    let listed: Vec<u32> = fills(pages).iter().map(|(page, _)| *page).collect();
-    assert_eq!(listed, [2, 3, 4, 5]);
-}
-
-/// A bridge over a WAL with nothing past its position still takes its two ids: one page, as
-/// the database holds it, and no WAL bytes, as the cap does.
-#[test]
-fn a_bridge_with_nothing_new_is_one_page_under_two_ids() {
-    let mut rig = Rig::new();
-    commit(&rig.wal, &[1, 2], 2);
-    let position = position_of(rig.snapshot(1000));
-    let synced = rig.step(Step::Bridge(position), &capped(1), 2000).unwrap();
-    assert!(matches!(synced, Synced::Wrote { txs: 0, .. }), "{synced:?}");
-    let files = rig.files();
-    let (_, header, pages) = &files[1];
-    assert_eq!(
-        header.txids(),
-        TxidRange::new(Txid::new(2).unwrap(), Txid::new(3).unwrap()).unwrap()
-    );
-    assert_eq!(header.commit(), 2);
-    assert_eq!(header.fields().wal.unwrap().size(), 0);
-    assert_eq!(fills(pages).len(), 1);
 }
 
 #[test]
@@ -773,7 +719,6 @@ fn a_page_that_changes_between_scan_and_read_is_a_retry_and_stages_nothing() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let committed = CommittedRead::new(rig.wal.committed_end(), 0, rig.wal.epoch()).unwrap();
     let failed = block_on(sync_step(
@@ -799,7 +744,6 @@ fn a_staging_commit_error_returns_the_same_step_and_the_retry_overwrites_the_fil
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     rig.store
         .inject_failure_after_publish(StoreError::Transient {
@@ -834,7 +778,6 @@ fn a_corrupt_committed_frame_stops() {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     };
     let failed = rig.step(step, &SyncConfig::default(), 1).unwrap_err();
     assert!(matches!(failed.fault, Fault::WalCorruptBelowCommitted));
@@ -1200,7 +1143,6 @@ fn sync_copy(chain: &mut Chain, copy: &Copy, ps: PageSize, cap: Option<NonZeroU6
                 after: None,
                 prev_timestamp: None,
                 cause: SnapshotCause::FirstSync,
-                burn: false,
             },
             Step::Incremental,
         );
@@ -1484,7 +1426,6 @@ fn snapshot_step() -> Step {
         after: None,
         prev_timestamp: None,
         cause: SnapshotCause::FirstSync,
-        burn: false,
     }
 }
 

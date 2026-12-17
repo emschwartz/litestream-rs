@@ -82,16 +82,15 @@ fn a_page_size_change_stops_and_the_old_states_restore() {
 }
 
 /// With the staging directory wiped and the replica kept, boot continues from the replica's
-/// newest file, the next file takes two ids with no copy of the whole database, and the oracle
-/// holds.
+/// newest file with no copy of the whole database, and the oracle holds.
 #[test]
-fn a_wiped_meta_builds_on_the_replicas_newest_file_with_a_bridge() {
+fn a_wiped_meta_continues_from_the_replicas_newest_file() {
     run(meta_wiped_remote_kept);
 }
 
-/// The same with commits the replica lacks waiting in the WAL: the bridge carries them.
+/// The same with commits the replica lacks waiting in the WAL: the next file carries them.
 #[test]
-fn a_wiped_meta_with_commits_waiting_bridges_them_without_a_whole_copy() {
+fn a_wiped_meta_with_commits_waiting_stages_them_without_a_whole_copy() {
     run(meta_wiped_remote_kept_with_commits);
 }
 

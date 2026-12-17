@@ -99,21 +99,6 @@ fn encode_pages(n: u64, seed: u8) -> Vec<u8> {
 /// A level-0 file for transaction `n` of `page_size` pages filled with
 /// `seed`, read from `wal` when it names a WAL range.
 fn encode_file(n: u64, seed: u8, page_size: PageSize, wal: Option<WalOrigin>) -> Vec<u8> {
-    encode_with(n, seed, page_size, wal, 0)
-}
-
-/// A level-0 file for transaction `n` whose node id is `node_id`.
-fn encode_file_claiming(n: u64, seed: u8, node_id: u64) -> Vec<u8> {
-    encode_with(n, seed, ps(), None, node_id)
-}
-
-fn encode_with(
-    n: u64,
-    seed: u8,
-    page_size: PageSize,
-    wal: Option<WalOrigin>,
-    node_id: u64,
-) -> Vec<u8> {
     let header = Header::new(HeaderFields {
         tracked: false,
         page_size,
@@ -122,7 +107,7 @@ fn encode_with(
         timestamp: created_at(n),
         pre_apply: None,
         wal,
-        node_id,
+        node_id: 0,
     })
     .unwrap();
     let mut encoder = Encoder::new(Vec::new(), header).unwrap();
@@ -1824,87 +1809,8 @@ fn a_tail_that_fails_two_reads_beside_a_vouched_id_is_not_written_over() {
     assert_eq!(listed.state, UploadState::At(Some(txid(2))));
 }
 
-/// A bridge over transactions `n` and `n + 1`: a whole-database file of two ids.
-fn encode_bridge(n: u64) -> Vec<u8> {
-    encode_bridge_as(n, 0, 9)
-}
-
-/// [`encode_bridge`] whose node id is `node_id`: the WAL chain checksum at its end, as lsr
-/// records it (`crate::chain_tip`).
-fn encode_bridge_claiming(n: u64, node_id: u64) -> Vec<u8> {
-    encode_bridge_as(n, node_id, 9)
-}
-
-/// [`encode_bridge`] with every page byte `fill`: another bridge under the same key.
-fn encode_bridge_filled(n: u64, fill: u8) -> Vec<u8> {
-    encode_bridge_as(n, 0, fill)
-}
-
-/// [`encode_bridge`] with node id `node_id` and every page byte `fill`.
-fn encode_bridge_as(n: u64, node_id: u64, fill: u8) -> Vec<u8> {
-    let page_size = ps();
-    let header = Header::new(HeaderFields {
-        tracked: false,
-        page_size,
-        commit: 2,
-        txids: TxidRange::new(txid(n), txid(n.saturating_add(1))).unwrap(),
-        timestamp: created_at(n.saturating_add(1)),
-        pre_apply: None,
-        wal: None,
-        node_id,
-    })
-    .unwrap();
-    let mut encoder = Encoder::new(Vec::new(), header).unwrap();
-    for pgno in 1..=2_u32 {
-        encoder
-            .write_page(
-                PageNo::new(pgno, page_size).unwrap(),
-                &vec![fill; page_size.bytes()],
-            )
-            .unwrap();
-    }
-    encoder.finish(None).unwrap().0
-}
-
-fn bridge_key(n: u64) -> FileKey {
-    FileKey::new(
-        Level::ZERO,
-        TxidRange::new(txid(n), txid(n.saturating_add(1))).unwrap(),
-    )
-}
-
-/// A bridge `1-2` staged again after a drop meets another `1-2` under its key (this engine's
-/// own earlier bridge), and its create-only put is refused. A lost put of `3` from before a
-/// restart landed past it, at the id in doubt that staging held when the boot began. The relist
-/// after the refusal judges the replica against the ledger's own reach, as the uploader's
-/// listing does: `3` is this engine's own file, not another writer's (docs/decisions/D495.md).
-#[test]
-fn a_relist_after_a_refusal_takes_an_id_in_doubt_staging_held_as_its_own() {
-    let (staging, remote) = (MemStore::new(), MemStore::new());
-    put_bytes(&staging, bridge_key(1), &encode_bridge(1));
-    let earlier = encode_bridge_filled(1, 7);
-    put_bytes(&remote, bridge_key(1), &earlier);
-    put_bytes(&remote, key(3), &encode(3));
-    let doubt = Some(txid(3));
-    let mut reach = ReplicaReach::booted(UploadState::At(None), doubt, Some(txid(4)));
-    assert_eq!(reach.own_through(Some(txid(2))), doubt);
-    let mut budget = SLICE.get();
-    let step = block_on(upload_step(
-        &mut reach,
-        (&Staging(&staging), &Replica(&remote)),
-        Some(txid(2)),
-        WriteMode::New,
-        (&mut InFlight::default(), &mut budget),
-    ));
-    let uploaded = step
-        .expect("the engine's own landed put read as another writer's")
-        .expect("the step ended");
-    assert_eq!(uploaded.state, UploadState::At(doubt));
-    assert_eq!(read_all(&remote, &bridge_key(1)), earlier);
-}
-
 /// A put refused as taken whose read-back verifies, and the relist after it reads the replica's
-/// newest file torn on two reads, at an id one of this engine's own bridges vouched for. The relist
+/// newest file torn on two reads, at an id one of this engine's own drops vouched for. The relist
 /// judges it as the uploader's listing does: the object stands and the listing reports a
 /// divergence. Judged with no vouched ids, it would confirm the replica's other file at 1 as this
 /// engine's and write the staged copy over the torn tail (docs/decisions/D495.md).
@@ -1915,8 +1821,7 @@ fn a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id() {
     stage(&staging, 2);
     put_bytes(&remote, key(1), &encode_pages(1, 200));
     put_bytes(&remote, key(2), b"short");
-    let mut reach = ReplicaReach::at(UploadState::At(None));
-    reach.burn(txid(2));
+    let mut reach = ReplicaReach::at(UploadState::At(None)).vouching(txid(2));
     let mut budget = SLICE.get();
     let step = block_on(upload_step(
         &mut reach,
@@ -1928,115 +1833,6 @@ fn a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id() {
     let uploaded = step.expect("the relist ended").expect("the step ended");
     assert_eq!(uploaded.did, Did::Diverged { confirmed: txid(2) });
     assert_eq!(read_all(&remote, &key(2)), b"short");
-}
-
-/// The replica's newest file is the staged bridge's key, torn. The staged copy replaces it, and
-/// the replica stands confirmed below the bridge's first id: that id was the put in doubt the
-/// bridge was made for, and confirming it would skip the bridge and take the next file for one
-/// that follows it.
-#[test]
-fn a_torn_bridge_at_the_tail_is_confirmed_below_its_first_id() {
-    let (staging, remote) = (MemStore::new(), Probe::default());
-    stage(&staging, 1);
-    let bridge = encode_bridge(2);
-    put_bytes(&staging, bridge_key(2), &bridge);
-    put_bytes(&remote.inner, key(1), &encode(1));
-    put_bytes(&remote.inner, bridge_key(2), b"torn");
-    let listed = next(UploadState::Unknown, &staging, &remote, 3).unwrap();
-    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
-    let step = next(listed.state, &staging, &remote, 3).unwrap();
-    assert!(matches!(step.did, Did::Put(_)), "{:?}", step.did);
-    assert_eq!(read_all(&remote.inner, &bridge_key(2)), bridge);
-}
-
-/// A Go-shaped writer put single-id files at both ids of a bridge this engine staged and never
-/// sent, then stopped. The file at the bridge's second id is another writer's unless it
-/// claims the chain checksum the staged bridge records at the same end: an earlier put of this
-/// engine's there would have been built from the same frames. Confirmed, it would let the
-/// engine's next file go up over another writer's database (`docs/decisions/D439.md`).
-#[test]
-fn a_foreign_file_at_a_staged_bridge_second_id_is_another_writer() {
-    const CHAIN: u64 = 0x0102_0304_0506_0708;
-    let list = |theirs_at_3: Vec<u8>| {
-        let (staging, remote) = (MemStore::new(), MemStore::new());
-        stage(&staging, 1);
-        put_bytes(&staging, bridge_key(2), &encode_bridge_claiming(2, CHAIN));
-        put_bytes(&remote, key(1), &encode(1));
-        put_bytes(&remote, key(2), &encode_pages(2, 200));
-        put_bytes(&remote, key(3), &theirs_at_3);
-        block_on(list_step(
-            UploadState::ListFirst { confirmed: None },
-            &Staging(&staging),
-            &Replica(&remote),
-            Some(txid(3)),
-            (Some(txid(3)), Some(Txid::MAX)),
-        ))
-        .map(|(listed, _, _)| listed.state)
-        .map_err(|failed| failed.fault)
-    };
-    // Go writes no node id.
-    assert_eq!(list(encode_pages(3, 201)), Err(Fault::BridgeIdTaken));
-    // Another chain at the same end.
-    assert_eq!(
-        list(encode_file_claiming(3, 201, CHAIN ^ 1)),
-        Err(Fault::BridgeIdTaken)
-    );
-    // The chain the bridge records: the same frames, this engine's own.
-    assert_eq!(
-        list(encode_file_claiming(3, 201, CHAIN)),
-        Ok(UploadState::At(Some(txid(3))))
-    );
-}
-
-/// The staged bridge's header does not read (truncated by a crash or damage) while another
-/// writer's file stands at its second id. There is no checksum to compare, as when the staging
-/// directory is gone, so the file is judged as before the comparison existed and the boot's own
-/// read of the damaged newest staged file decides (`docs/decisions/D497.md`). Failing the listing
-/// instead would fail every boot before it reached that read, and the engine would retry forever.
-#[test]
-fn a_staged_bridge_whose_header_does_not_read_is_not_compared() {
-    let (staging, remote) = (MemStore::new(), MemStore::new());
-    stage(&staging, 1);
-    let bridge = encode_bridge_claiming(2, 0x0102_0304_0506_0708);
-    put_bytes(
-        &staging,
-        bridge_key(2),
-        bridge.get(..10).unwrap_or_default(),
-    );
-    put_bytes(&remote, key(1), &encode(1));
-    put_bytes(&remote, key(2), &encode_pages(2, 200));
-    put_bytes(&remote, key(3), &encode_pages(3, 201));
-    let listed = block_on(list_step(
-        UploadState::ListFirst { confirmed: None },
-        &Staging(&staging),
-        &Replica(&remote),
-        Some(txid(3)),
-        (Some(txid(3)), Some(Txid::MAX)),
-    ))
-    .map(|(listed, _, _)| listed.state)
-    .map_err(|failed| failed.fault);
-    assert_eq!(listed, Ok(UploadState::At(Some(txid(3)))));
-}
-
-/// The replica's newest file is a single-id file at the id the staged bridge starts at: the put
-/// that was in doubt when the bridge was made, landed late with its own pages. It is neither
-/// confirmed nor judged another writer's: the replica stands confirmed below it, and the bridge
-/// goes up beside it and reaches past it.
-#[test]
-fn a_late_single_id_file_under_a_staged_bridge_is_gone_over() {
-    let (staging, remote) = (MemStore::new(), Probe::default());
-    stage(&staging, 1);
-    let bridge = encode_bridge(2);
-    put_bytes(&staging, bridge_key(2), &bridge);
-    put_bytes(&remote.inner, key(1), &encode(1));
-    put_bytes(&remote.inner, key(2), &encode_pages(2, 200));
-    let listed = next(UploadState::Unknown, &staging, &remote, 3).unwrap();
-    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
-    let step = next(listed.state, &staging, &remote, 3).unwrap();
-    assert!(matches!(step.did, Did::Put(_)), "{:?}", step.did);
-    assert_eq!(step.state, UploadState::At(Some(txid(3))));
-    assert_eq!(read_all(&remote.inner, &bridge_key(2)), bridge);
-    assert_eq!(read_all(&remote.inner, &key(2)), encode_pages(2, 200));
 }
 
 /// The engine confirmed 2 and sent nothing past it; it staged 3, whose copy now reads torn, or

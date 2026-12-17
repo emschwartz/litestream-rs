@@ -227,11 +227,6 @@ pub fn scenario_of(cause: SnapshotCause) -> &'static [fn() -> Scenario] {
 const SEED: u64 = 6;
 const SETTLE: usize = 8;
 
-/// Ticks that take a first commit over an empty replica onto it, with one to spare: the boot,
-/// the takeover record its bridge asks for, the bridge and its cap (`docs/decisions/D431.md`),
-/// and the tick that uploads both.
-const FIRST: usize = 6;
-
 fn ticks(n: usize) -> Vec<Op> {
     vec![Op::Tick; n]
 }
@@ -309,8 +304,7 @@ pub fn empty_meta_boot() -> Scenario {
 
 /// The staging directory is wiped while the replica keeps its files: boot reads the replica's
 /// newest level-0 file, the WAL still matches it, and the engine continues from it with no
-/// snapshot. The lost staging may have held a put of the next id still in flight, so the first
-/// file takes two ids and holds the changes since (the bridge, `docs/decisions/D426.md`).
+/// snapshot.
 #[must_use]
 pub fn meta_wiped_remote_kept() -> Scenario {
     let mut s = build(
@@ -327,12 +321,12 @@ pub fn meta_wiped_remote_kept() -> Scenario {
         ],
         vec![Expect::Event(EventMatch::Booted(None)), Expect::Oracle],
     );
-    s.check = Some(last_boot_bridges);
+    s.check = Some(last_boot_continues);
     s
 }
 
 /// As [`meta_wiped_remote_kept`], with commits the replica lacks in the WAL before the boot:
-/// the bridge holds those changes, not a copy of the whole database, and every state restores.
+/// the next file holds those changes, not a copy of the whole database, and every state restores.
 #[must_use]
 pub fn meta_wiped_remote_kept_with_commits() -> Scenario {
     let mut s = build(
@@ -350,7 +344,7 @@ pub fn meta_wiped_remote_kept_with_commits() -> Scenario {
         ],
         vec![Expect::Event(EventMatch::Booted(None)), Expect::Oracle],
     );
-    s.check = Some(last_boot_bridges);
+    s.check = Some(last_boot_continues);
     s
 }
 
@@ -358,7 +352,7 @@ pub fn meta_wiped_remote_kept_with_commits() -> Scenario {
 /// whole database before the oracle, and asked the replica for one
 /// listing per level (the upload task's), the upload task's read-back of the newest file, and
 /// one read of that file for the WAL's word.
-fn last_boot_bridges(report: &RunReport) -> Result<(), String> {
+fn last_boot_continues(report: &RunReport) -> Result<(), String> {
     let judged = report
         .seen
         .iter()
@@ -793,9 +787,9 @@ fn refused_until_removed(report: &RunReport) -> Result<(), String> {
     }
 }
 
-/// A staging backup holding the first files (the bridge over 1 and 2 and its cap at 3) is put
-/// back after the bucket rolled back to empty and the engine took those ids again, from a later
-/// commit, so the replica holds other bytes under those keys. The boot reads the replica's file against the
+/// A staging backup holding the first transaction 1 is put back after the bucket
+/// rolled back and the engine took transaction 1 again, from a later commit, so the
+/// replica holds other bytes under that key. The boot reads the replica's file against the
 /// staged one, finds them different, deletes the staged copy and snapshots above the
 /// replica's newest file: the replica's object is never written over.
 #[must_use]
@@ -804,16 +798,13 @@ pub fn staging_put_back_with_other_bytes_is_not_written_over_the_replica() -> Sc
         "staging_put_back_with_other_bytes_is_not_written_over_the_replica",
         vec![
             vec![Op::Shutdown, commit(3, false), Op::Meta(MetaOp::Save)],
-            // Twice: the first files are the bridge and its cap (`docs/decisions/D431.md`).
             vec![
-                Op::Remote(RemoteOp::RollBack),
                 Op::Remote(RemoteOp::RollBack),
                 Op::EnvFault(EnvFault::WipeStaging),
             ],
-            // Boot, the takeover record, the bridge and its cap (`docs/decisions/D431.md`), their
-            // upload, the snapshot and one maintenance listing: the engine stops short of the 60 s
-            // checkpoint that would stage another file.
-            ticks(7),
+            // Boot, sync, upload, snapshot and one maintenance listing: the engine stops short
+            // of the 60 s checkpoint that would stage a second file.
+            ticks(5),
             vec![
                 Op::Shutdown,
                 Op::Meta(MetaOp::Restore),
@@ -941,9 +932,8 @@ pub fn newest_staged_file_truncated() -> Scenario {
 }
 
 /// The newest staged file of [`synced`] is damaged while the engine is down. [`synced`]
-/// stages and uploads its two commits, the first as the bridge over 1 and 2 and its cap at 3
-/// (`docs/decisions/D431.md`), so the torn newest staged file is 4, which the replica holds:
-/// the snapshot must take 5.
+/// stages and uploads transactions 1 and 2, so the torn newest staged file is 2, which the
+/// replica holds: the snapshot must take 3.
 fn torn_newest_staged_file(name: &'static str, damage: Vec<Op>) -> Scenario {
     build(
         name,
@@ -952,7 +942,7 @@ fn torn_newest_staged_file(name: &'static str, damage: Vec<Op>) -> Scenario {
             Expect::Event(EventMatch::Booted(Some(
                 CauseKind::NewestStagedFileUnreadable,
             ))),
-            Expect::Event(EventMatch::SnapshotAt(5)),
+            Expect::Event(EventMatch::SnapshotAt(3)),
             Expect::Oracle,
         ],
     )
@@ -1188,7 +1178,7 @@ pub fn pinned_on_zero_single_restart() -> Scenario {
         "pinned_on_zero_single_restart",
         vec![
             vec![commit(3, false)],
-            ticks(FIRST),
+            ticks(4),
             vec![
                 Op::OurReader { begin: false },
                 Op::OtherProcessCheckpoint(OtherProcessMode::Truncate),
@@ -1217,7 +1207,7 @@ pub fn truncate_failed_after_the_index_reset() -> Scenario {
         "truncate_failed_after_the_index_reset",
         vec![
             vec![commit(3, false)],
-            ticks(FIRST),
+            ticks(4),
             vec![
                 Op::OurReader { begin: false },
                 Op::EnvFault(EnvFault::TruncateFails),
@@ -1293,7 +1283,7 @@ pub fn truncate_threshold_crossed() -> Scenario {
         "truncate_threshold_crossed",
         vec![
             vec![commit(3, false)],
-            ticks(FIRST),
+            ticks(4),
             vec![Op::OtherProcessReader { begin: true }],
             (0..12).map(|_| commit(30, true)).collect(),
             ticks(SETTLE),

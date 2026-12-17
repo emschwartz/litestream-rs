@@ -406,7 +406,6 @@ const fn meta(meta: MetaOp) -> &'static str {
         MetaOp::Restore => "MetaOp::Restore",
         MetaOp::DeleteNewest => "MetaOp::DeleteNewest",
         MetaOp::FlipNewestByte => "MetaOp::FlipNewestByte",
-        MetaOp::FlipOldestByte => "MetaOp::FlipOldestByte",
         MetaOp::TruncateNewest => "MetaOp::TruncateNewest",
         MetaOp::StripNewestOrigin => "MetaOp::StripNewestOrigin",
         MetaOp::DeleteAll => "MetaOp::DeleteAll",

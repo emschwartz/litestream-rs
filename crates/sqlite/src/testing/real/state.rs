@@ -262,11 +262,22 @@ impl Real {
         {
             self.readers.insert(id, conn);
         }
+        self.skip_sleeps_while_readers();
         id
     }
 
     pub(super) fn reader_end(&mut self, id: ReaderId) -> bool {
-        self.readers.remove(&id).is_some()
+        let ended = self.readers.remove(&id).is_some();
+        self.skip_sleeps_while_readers();
+        ended
+    }
+
+    /// While another process's reader is open, a wait inside the engine's call can only be for
+    /// it, and it ends only between ticks (the world runs on one thread): the wait is skipped,
+    /// not slept out, as the checkpoint harness does. A passive checkpoint waits up to a second
+    /// a call, and a long hold would otherwise spend minutes of wall time on sleeps nothing ends.
+    pub(super) fn skip_sleeps_while_readers(&self) {
+        self.vfs.skip_sleeps(!self.readers.is_empty());
     }
 
     pub(super) fn checkpoint_on(

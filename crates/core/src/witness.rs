@@ -20,12 +20,12 @@
 
 use std::io::{Read, Seek};
 
-use lsr_ltx::{Decoder, Event, Header, Txid, TxidRange};
+use lsr_ltx::{Decoder, Event, Header, Txid};
 use lsr_wal::{Salts, WalOffset};
 
 use crate::fault::role::Role;
 use crate::fault::{BugSite, Fault};
-use crate::layout::{FileKey, Level};
+use crate::layout::FileKey;
 use crate::recover::{BootWal, Compare, NewestStagedFile, Origin, Scanned};
 use crate::store::{ObjectStore, ReadLen, StoreError};
 use crate::upload::StagedPages;
@@ -111,21 +111,15 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
                 expect = info.key.range().max().next();
             }
             let pending = confirmed.is_none_or(|tip| info.key.range().max() > tip);
-            // Past the cap a file could get no token: it goes as a file that leaves a gap
-            // does, unread, and the WAL stages it again once uploads make room. A file follows
-            // when it starts at the id expected: one id, or two for a bridge.
-            let follows = expect.is_some_and(|expect| {
-                info.key.range().min() == expect
-                    && expect
-                        .next()
-                        .is_some_and(|next| info.key.range().max() <= next)
-            });
-            if pending && !follows {
+            // A pending file follows only as the single-id file at the id expected; any other
+            // leaves a gap, and goes unread.
+            let wanted = expect.map(FileKey::staged);
+            if pending && Some(info.key) != wanted {
                 scan.bad = Some((info.key, Bad::Unchained));
                 return Ok(scan);
             }
             if let (true, false, Some(tip), Some(remote)) = (pending, linked, confirmed, remote) {
-                prev = replica_tip(remote, tip)
+                prev = walk(remote, FileKey::staged(tip), S::fault, |_| Ok(()))
                     .await?
                     .and_then(|header| link_of(&header));
                 linked = true;
@@ -160,22 +154,6 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
         }
     }
     Ok(scan)
-}
-
-/// The replica's file at its newest transaction `tip`, read whole: the single-id key, or a
-/// bridge's (`crate::sync::Step::Snapshot`, `crate::sync::Step::Bridge`) when the replica holds
-/// no single-id file there.
-async fn replica_tip<S: Role>(remote: &S, tip: Txid) -> Result<Option<Header>, Fault> {
-    if let Some(file) = walk(remote, FileKey::staged(tip), S::fault, |_| Ok(())).await? {
-        return Ok(Some(file));
-    }
-    let Some(bridge) = tip.prev().and_then(|min| TxidRange::new(min, tip)) else {
-        return Ok(None);
-    };
-    walk(remote, FileKey::new(Level::ZERO, bridge), S::fault, |_| {
-        Ok(())
-    })
-    .await
 }
 
 /// Reads the staged file `key` whole, once: verified, with what it is as a
