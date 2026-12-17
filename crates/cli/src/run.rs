@@ -20,7 +20,8 @@
 //! the restore's own checks of the output read-only (`preflight`), lists and plans
 //! exactly as the restore does, and stops before the first write; as in Go
 //! (`cmd/litestream/restore.go:119-122`) it ignores `--if-replica-exists`, so an
-//! empty replica is refused there. Every way a restore ends
+//! empty replica is refused there. With a replica URL and `--timestamp`, an empty replica is
+//! a skip too, as in Go v0.5.21 ([`CliError::NoBackupsFound`] before). Every way a restore ends
 //! is one [`Finished`] value, so the text and the JSON describe the same thing.
 
 use std::io;
@@ -415,7 +416,8 @@ pub enum CliError {
         path: PathBuf,
     },
     /// A replica URL with a timestamp and a replica that holds nothing (Go's
-    /// `CalcRestoreTarget`, which `-if-replica-exists` does not excuse).
+    /// `CalcRestoreTarget`), without `-if-replica-exists` or with `--dry-run`; Go before v0.5.21
+    /// refuses it with the flag as well.
     #[error("no backups found")]
     NoBackupsFound,
     /// A restore's listing of the replica stopped retrying because its time budget ran out:
@@ -1038,8 +1040,9 @@ struct How {
     if_replica_exists: bool,
     existing: Existing,
     txid_and_timestamp: bool,
-    /// A `-timestamp` with a replica URL: Go's `loadFromURL` then refuses an empty replica
-    /// first (`CalcRestoreTarget`, "no backups found"), whatever `-if-replica-exists` says.
+    /// A `-timestamp` with a replica URL: Go's `loadFromURL` then fails on an empty replica
+    /// first (`CalcRestoreTarget`, "no backups found"). From v0.5.21 (upstream #1700)
+    /// `-if-replica-exists` turns that failure into a skip; a dry run still fails.
     url_timestamp: bool,
 }
 
@@ -1067,7 +1070,16 @@ async fn restore_on<S: ObjectStore>(
         txid_and_timestamp,
         url_timestamp,
     } = how;
-    refuse_empty_for_timestamp(store, url_timestamp).await?;
+    if empty_for_timestamp(store, url_timestamp).await? {
+        return if if_replica_exists {
+            Ok(Finished::Skipped {
+                skip: Skip::EmptyReplica,
+                cleared: Vec::new(),
+            })
+        } else {
+            Err(CliError::NoBackupsFound)
+        };
+    }
     let start = started();
     let cleared = if clear_journal_files_first {
         clear_journal_files(output)?
@@ -1134,15 +1146,10 @@ fn note_replan(replan: &Replan) {
     }
 }
 
-/// Go's refusal of an empty replica when a URL restore names a timestamp.
-async fn refuse_empty_for_timestamp<S: ObjectStore>(
-    store: &S,
-    asked: bool,
-) -> Result<(), CliError> {
-    if asked && Inventory::load(store).await?.newest().is_none() {
-        return Err(CliError::NoBackupsFound);
-    }
-    Ok(())
+/// Whether a URL restore that names a timestamp meets a replica with no file, which Go fails
+/// before anything else (`CalcRestoreTarget`); `-if-replica-exists` excuses it from v0.5.21.
+async fn empty_for_timestamp<S: ObjectStore>(store: &S, asked: bool) -> Result<bool, CliError> {
+    Ok(asked && Inventory::load(store).await?.newest().is_none())
 }
 
 /// Creates the output's missing parent directories, as Go's restore does (mode 0700,
@@ -1188,7 +1195,9 @@ async fn plan_on<S: ObjectStore>(store: &S, output: &Path, how: How) -> Result<F
     // Go's dry run plans and prints without looking at the output (`restore.go:119-136`):
     // an output a restore would refuse is not a reason to refuse the plan. The journal files
     // are listed for --clear-journal-files, when they can be.
-    refuse_empty_for_timestamp(store, how.url_timestamp).await?;
+    if empty_for_timestamp(store, how.url_timestamp).await? {
+        return Err(CliError::NoBackupsFound);
+    }
     if how.txid_and_timestamp {
         return Err(UsageError::GoTxidAndTimestamp.into());
     }

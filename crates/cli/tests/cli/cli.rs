@@ -1336,30 +1336,64 @@ fn missing_parent_directories_are_created_and_removed_after_a_failure() {
     assert_pages_equal(&nested, latest_pages(&manifest), "nested");
 }
 
-/// Go's URL restore with a timestamp refuses a replica that holds nothing before anything
-/// else (`CalcRestoreTarget`), and -if-replica-exists does not excuse it; without a
-/// timestamp, -if-replica-exists skips it.
+/// Go before v0.5.21 refuses a URL restore with a timestamp over a replica that holds nothing
+/// whatever `-if-replica-exists` says (`CalcRestoreTarget`); v0.5.21 (upstream #1700) skips it
+/// with exit 0 and writes nothing, as the flag's help says. Without the flag, under `--dry-run`,
+/// and for a timestamp outside a replica that holds files, the restore still refuses.
 #[test]
-fn a_url_restore_with_a_timestamp_refuses_an_empty_replica() {
+fn a_url_restore_with_a_timestamp_skips_an_empty_replica_only_with_if_replica_exists() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let empty = dir.path().join("replica");
-    fs::create_dir(&empty).expect("mkdir");
+    let empty = empty_replica(dir.path());
     let url = format!("file://{}", empty.display());
     let output = dir.path().join("out.db");
     let out = path_str(&output);
+    let stamp = ["-timestamp", "2026-01-01T00:00:00Z"];
+    let run = lsr(&[
+        &["restore", "-if-replica-exists"][..],
+        &stamp,
+        &["-o", out, &url],
+    ]
+    .concat());
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{}", run.stdout);
+    assert!(run.stdout.contains("no backup"), "{}", run.stdout);
+    assert!(!output.exists());
+    let run = lsr(&[
+        &["restore", "-if-replica-exists", "-json"][..],
+        &stamp,
+        &["-o", out, &url],
+    ]
+    .concat());
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(json_of(&run)["skipped"], json!("empty_replica"));
+    assert!(!output.exists());
+    for extra in [&["-dry-run", "-if-replica-exists"][..], &[]] {
+        let run = lsr(&[&["restore"][..], extra, &stamp, &["-o", out, &url]].concat());
+        assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{extra:?}");
+        assert!(run.stderr.contains("no backups found"), "{}", run.stderr);
+    }
+    let run = lsr(&["restore", "-if-replica-exists", "-o", out, &url]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(!output.exists());
+}
+
+/// A timestamp before everything a non-empty replica holds is refused with
+/// `-if-replica-exists` too: the flag covers an empty replica only.
+#[test]
+fn a_url_restore_with_a_timestamp_outside_a_non_empty_replica_is_refused() {
+    let (staged, _) = small_fixture();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("file://{}", staged.replica().display());
+    let output = dir.path().join("out.db");
     let run = lsr(&[
         "restore",
         "-if-replica-exists",
         "-timestamp",
-        "2026-01-01T00:00:00Z",
+        "2000-01-01T00:00:00Z",
         "-o",
-        out,
+        path_str(&output),
         &url,
     ]);
     assert_eq!((run.code, run.stdout.as_str()), (1, ""), "{}", run.stderr);
-    assert!(run.stderr.contains("no backups found"), "{}", run.stderr);
-    let run = lsr(&["restore", "-if-replica-exists", "-o", out, &url]);
-    assert_eq!(run.code, 0, "{}", run.stderr);
     assert!(!output.exists());
 }
 

@@ -1,0 +1,7 @@
+# A URL restore with a timestamp over an empty replica fails even with -if-replica-exists, as Go
+# before v0.5.21 does; Go v0.5.21 (upstream #1700) and lsr skip it with exit 0.
+name = "url-timestamp-empty-replica-refused"
+fix = "claude/go-0-5-21-shapes"
+package = "lsr-cli"
+test_bin = "cli"
+tests = ["a_url_restore_with_a_timestamp_skips_an_empty_replica_only_with_if_replica_exists"]

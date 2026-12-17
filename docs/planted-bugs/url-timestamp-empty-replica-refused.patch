@@ -1,0 +1,13 @@
+diff --git a/crates/cli/src/run.rs b/crates/cli/src/run.rs
+index e3cedce98..ffff98750 100644
+--- a/crates/cli/src/run.rs
++++ b/crates/cli/src/run.rs
+@@ -1071,7 +1071,7 @@ async fn restore_on<S: ObjectStore>(
+         url_timestamp,
+     } = how;
+     if empty_for_timestamp(store, url_timestamp).await? {
+-        return if if_replica_exists {
++        return if if_replica_exists && false {
+             Ok(Finished::Skipped {
+                 skip: Skip::EmptyReplica,
+                 cleared: Vec::new(),
