@@ -151,7 +151,7 @@ pub(super) const HELP: &[FlagRow] = &[
     FlagRow {
         name: "--region",
         value: Some("<name>"),
-        help: "s3 only: the signing region (default us-east-1)",
+        help: "s3 only: the signing region (default: AWS_REGION, AWS_DEFAULT_REGION, the AWS profile, else us-east-1)",
     },
     FlagRow {
         name: "--force-path-style",

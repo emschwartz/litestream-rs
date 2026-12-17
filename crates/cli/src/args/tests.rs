@@ -465,7 +465,9 @@ fn s3(line: &str) -> S3Config {
 /// read through `--replica`.
 #[test]
 fn parse_s3_forms() {
-    let config = s3("files --replica s3://bucket/path");
+    // The region is named, so the process's own environment cannot change the row; what a URL
+    // with none gets is tested in `lsr-config` against an environment of the test's own.
+    let config = s3("files --replica s3://bucket/path?region=us-east-1");
     assert_eq!(config.bucket().as_str(), "bucket");
     assert_eq!(config.prefix().as_str(), "path");
     assert_eq!(config.region().as_str(), "us-east-1");

@@ -41,7 +41,7 @@ Generated from `crates/config/src/keys.rs` by `crates/config/src/keys/table.rs`;
 | `auto-recover` | Not supported: auto-recover. Accepted only when `false` or empty. |
 | `access-key-id` | The store: `Credentials::FromConfig`, with `secret-access-key`. Without both, the AWS environment variables and shared files. |
 | `secret-access-key` | The store: see `access-key-id`. |
-| `region` | The store: the `S3Config` region. |
+| `region` | The store: the `S3Config` region. Unset, the environment's (`AWS_REGION`, `AWS_DEFAULT_REGION`, the AWS profile), else `us-east-1`; with an `endpoint`, `us-east-1` ([decisions/D655.md](decisions/D655.md)). |
 | `bucket` | The store: the `S3Config` bucket. |
 | `endpoint` | The store: the `S3Config` endpoint. |
 | `force-path-style` | The store: path-style or virtual-host-style addressing. |
