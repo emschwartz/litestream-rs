@@ -110,12 +110,14 @@ impl Runner {
     /// True when a step ended the check ([`Runner::ends_idle`]).
     pub(super) fn rest_window(&mut self) -> Result<bool, Violation> {
         let from = self.now();
+        let every = actor_config().checkpoint.interval.unwrap_or(Duration::MAX);
+        let schedule = Schedule::of(&self.maintenance, every);
         let faults = self.faults_fired();
         let mut window = IdleWindow::after(self.rest);
         let mut faulted = false;
         let mut to = from;
         for _ in 0..IDLE_TICKS {
-            let held = self.w.remote_raw.stored().len();
+            let (began, held) = (self.now(), self.w.remote_raw.stored().len());
             let (step, stats) = self.step(None)?;
             if self.ends_idle(&step)? {
                 return Ok(true);
@@ -125,12 +127,11 @@ impl Runner {
                 break;
             }
             let removed = self.w.remote_raw.stored().len() < held;
-            window.add(&stats, self.rest, removed);
             to = self.now();
+            window.add(&stats, self.rest, removed, schedule.opened(began, to));
         }
-        let every = actor_config().checkpoint.interval.unwrap_or(Duration::MAX);
         let spent = to.saturating_duration_since(from);
-        window.check(spent, &Schedule::of(&self.maintenance, every))?;
+        window.check(spent, &schedule)?;
         if faulted {
             self.report.reach.bump("idle.faulted");
             return Ok(false);
