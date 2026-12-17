@@ -33,6 +33,9 @@
 //! checkpoint while a snapshot is part-way (Go's `chkMu`, `db.go:2629-2638`): each commit made then
 //! may add its own frames, and the first one after it may still find them. An engine that stops
 //! checkpointing after a sync lets the WAL grow until the interval or the truncate threshold.
+//! A backlog the WAL held when the tail began is staged a file at a time, with the checkpoint
+//! after the last, so the WAL is not judged while the newest commit staged or sent is older than
+//! the tail (docs/decisions/D644.md).
 //!
 //! [`Opts::cost`]: crate::Opts::cost
 
@@ -44,6 +47,7 @@ use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
 use crate::cost::{Allowance, Link, Profile, Spare};
+use crate::model::CommitId;
 use crate::oracle::{Bound, Violation, within};
 use crate::resources::{SLICES_AHEAD, TickStats};
 use crate::store::{RecorderCounts, RecorderEvent};
@@ -108,6 +112,15 @@ pub fn wal_bound() -> u32 {
     super::PASSIVE_PAGES
         .saturating_add(u32::from(TAIL_COMMIT_PAGES))
         .saturating_add(1)
+}
+
+/// Whether the newest commit staging or the replica holds was made before the tail began, whose
+/// last commit was `before_tail`: the engine is still staging a backlog the WAL held then, so no
+/// sync has reached the WAL's end and checkpointed. A commit of the tail's own excuses nothing,
+/// nor does a file whose commit is unknown (docs/decisions/D644.md).
+pub(super) fn made_before(held: Option<CommitId>, before_tail: Option<CommitId>) -> bool {
+    held.zip(before_tail)
+        .is_some_and(|(held, last)| held <= last)
 }
 
 /// The frames past [`wal_bound`] the WAL may hold because commits were made while a snapshot was
@@ -645,6 +658,7 @@ impl Runner {
             self.report.reach.bump("tail.first_commit_waits_announced");
         }
         let mut under_snapshot = UnderSnapshot::default();
+        let before_tail = self.w.model.newest_commit();
         for _ in 0..count {
             let frontier = self.replica_frontier();
             let mut before = Before::new(frontier, self.staged_digests());
@@ -748,7 +762,16 @@ impl Runner {
                     let readers_held =
                         matches!(rule, Rule::Permanent(imposed) if imposed.readers_held);
                     under_snapshot.commit(snapshot);
-                    if excused || backlog || !self.readers.is_empty() || readers_held || recovering
+                    // So does a backlog in the WAL: a sync stages it a file at a time and
+                    // checkpoints after the last.
+                    let held = self.w.newest_commit_held().map(|(commit, _)| commit);
+                    let behind = made_before(held, before_tail);
+                    if excused
+                        || backlog
+                        || behind
+                        || !self.readers.is_empty()
+                        || readers_held
+                        || recovering
                     {
                         self.report.reach.bump("wal_bound.excused");
                     } else {

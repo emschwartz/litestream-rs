@@ -4,6 +4,7 @@ mod held_back;
 mod late;
 mod late_landing;
 mod torn_replace;
+mod wal_backlog;
 
 fn ops(trace: &[String]) -> Vec<&str> {
     trace
