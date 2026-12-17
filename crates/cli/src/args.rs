@@ -504,7 +504,7 @@ fn replica_flags(command: clap::Command) -> clap::Command {
         .arg(value_flag(
             "region",
             "<name>",
-            "s3 only: the signing region (default us-east-1)",
+            "s3 only: the signing region (default: AWS_REGION, AWS_DEFAULT_REGION, the AWS profile, else us-east-1)",
         ))
         .arg(switch(
             "force-path-style",
