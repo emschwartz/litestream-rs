@@ -72,3 +72,40 @@ fn a_landed_file_whose_staged_origin_is_stripped_is_never_put_again() {
         assert_eq!(report.reach.get("check.write_once.excused"), 0);
     }
 }
+
+/// The same damage with no second writer, and restores polled between ticks while the reads lie
+/// for a minute. An engine that stages the deleted id again puts it over the replica's copy while
+/// a restore is in flight, and that restore then returns other pages for the id than it began
+/// with ("restoring Latest between ticks: the pages differ from the same restore made when it
+/// began"). Each seed draws other lies and other restores, so a few run. None may fail, no course
+/// may begin, and every level-0 id keeps its one content.
+#[test]
+fn a_restore_in_flight_never_meets_a_stripped_file_put_again() {
+    let commit = || Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let ops = [
+        commit(),
+        Op::Shutdown,
+        commit(),
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::StripNewestOrigin),
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 60,
+        },
+    ];
+    let opts = Opts {
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    for seed in 1..=12 {
+        let report = run_ops(Seed::new(seed), &ops, &opts)
+            .unwrap_or_else(|failure| panic!("seed {seed}: {failure}"));
+        assert!(report.reach.get("restore.during.completed") > 0);
+        assert_eq!(report.reach.get("boot.local_course"), 0);
+        assert_eq!(report.reach.get("judge.torn_replace.judged"), 0);
+        assert_eq!(report.reach.get("check.write_once.excused"), 0);
+    }
+}
