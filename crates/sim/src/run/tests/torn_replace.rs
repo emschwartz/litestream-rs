@@ -395,11 +395,15 @@ fn a_replace_after_lying_reads_split_by_a_failed_read_is_not_excused() {
     assert_eq!(judged(&mut runner, &key), (1, 0, false));
 }
 
-/// The engine deleted the staged file itself: no local course begins below what a boot deleted
-/// (docs/decisions/D643.md), so a replace with other bytes is the engine's, and the laws judge it.
+/// An outside edit damaged the staged file and the engine deleted it itself: no local course
+/// begins below what a boot deleted (docs/decisions/D643.md), so a replace with other bytes is the
+/// engine's, and the laws judge it.
 #[test]
-fn a_replace_after_the_engine_deleted_the_staged_file_is_not_excused() {
+fn a_replace_after_the_engine_deleted_a_damaged_staged_file_is_not_excused() {
     let (mut runner, key) = replicated();
+    runner
+        .apply(&Op::StagingDamage(MetaOp::FlipNewestByte))
+        .unwrap_or_else(|v| panic!("{v}"));
     lsr_core::conformance::block_on(runner.w.staging.delete(&[key])).unwrap();
     torn_twice(&runner, &key);
     stage(&runner, &key, COURSE);
