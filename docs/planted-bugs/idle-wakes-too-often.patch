@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/maintain/short.rs b/crates/core/src/maintain/short.rs
+index 4333ae39c..6a0fb89f7 100644
+--- a/crates/core/src/maintain/short.rs
++++ b/crates/core/src/maintain/short.rs
+@@ -472,6 +472,8 @@ impl Remembered {
+         i64::try_from(config.retention_check_every().millis())
+             .unwrap_or(i64::MAX)
+             .saturating_mul(times)
++            .checked_div(4)
++            .unwrap_or(0)
+     }
+ 
+     /// The earliest time a quiet pass has something to look at: a window opening, the next

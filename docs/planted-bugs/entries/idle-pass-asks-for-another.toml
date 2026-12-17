@@ -1,0 +1,7 @@
+# A pass that found nothing to do asks for another at once, so an idle engine lists on every tick (docs/decisions/D665.md).
+name = "idle-pass-asks-for-another"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["idle::a_compaction_that_comes_due_at_rest_may_list"]
+unaided = 100

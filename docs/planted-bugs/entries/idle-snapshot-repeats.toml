@@ -1,0 +1,8 @@
+# The engine writes the snapshot it already has again, pass after pass. Every tick moves bytes, so
+# no tick looks still: the cap on the work a boot can owe ends it (docs/decisions/D665.md).
+name = "idle-snapshot-repeats"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["idle::a_backlog_of_many_files_after_the_last_boot_is_work_and_not_a_stuck_drain"]
+unaided = 100

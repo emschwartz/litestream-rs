@@ -1,0 +1,11 @@
+# The upload task announces a retry wait of 30 s before each file, though no request failed: a
+# commit reaches the replica that much later with nothing wrong. A latency judge that restarted its
+# window at every wait the engine announces passes it, which is why the tail keeps a wait only past
+# a failure the world dealt (docs/decisions/D461.md, docs/decisions/D665.md). The turn is a static
+# because a wait before every attempt would never end, and the tick cap would catch that instead.
+name = "upload-waits-for-no-failure"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["liveness::a_commit_waits_for_no_retry_that_no_failure_asked_for"]
+unaided = 100

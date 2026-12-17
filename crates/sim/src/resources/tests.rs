@@ -83,30 +83,122 @@ fn an_idle_tick_may_touch_no_remote_store() {
     assert!(per_tick(&s, LIMITS).is_err());
 }
 
+/// A tick that listed `lists` times and did nothing else.
+fn pass(lists: u64) -> TickStats {
+    let mut s = stats(None);
+    s.remote.lists = lists;
+    s
+}
+
+/// The bound a window breaks over five minutes of Go's schedule, if any.
+fn broken(window: &IdleWindow) -> Option<Bound> {
+    let schedule = Schedule::of(
+        &lsr_core::Maintenance::go_default(),
+        Duration::from_secs(60),
+    );
+    match window.check(Duration::from_secs(300), &schedule) {
+        Ok(()) => None,
+        Err(Violation::ResourceBound { what, .. }) => Some(what),
+        Err(other) => panic!("{other}"),
+    }
+}
+
 #[test]
-fn an_idle_window_wants_no_staged_file_no_checkpoint_and_no_unexplained_listing() {
-    let mut window = IdleWindow::default();
-    window.add(&stats(Some(Event::Idle)));
-    window.check().unwrap();
-    let mut listing = stats(Some(Event::Booted { cause: None }));
-    listing.remote.lists = 3;
-    window.add(&listing);
-    assert!(window.check().is_ok(), "a boot lists");
+fn an_engine_at_rest_stages_nothing_and_checkpoints_nothing() {
+    let mut window = IdleWindow::after(Rest::Until);
+    window.add(&stats(Some(Event::Idle)), Rest::Until, false);
+    assert_eq!(broken(&window), None);
     let mut staged = stats(Some(Event::Idle));
     staged.staging.commits = 1;
-    let mut w2 = IdleWindow::default();
-    w2.add(&staged);
-    assert!(w2.check().is_err());
-    let mut ckd = stats(Some(Event::Idle));
-    ckd.checkpoints = 1;
-    let mut w3 = IdleWindow::default();
-    w3.add(&ckd);
-    assert!(w3.check().is_err());
-    let mut listed = stats(Some(Event::Synced { files: 0 }));
-    listed.remote.lists = 1;
-    let mut w4 = IdleWindow::default();
-    w4.add(&listed);
-    assert!(w4.check().is_err());
+    window.add(&staged, Rest::Until, false);
+    assert_eq!(broken(&window), Some(Bound::IdleFiles));
+    let mut checkpointed = stats(Some(Event::Idle));
+    checkpointed.checkpoints = 1;
+    let mut window = IdleWindow::after(Rest::Until);
+    window.add(&checkpointed, Rest::Until, false);
+    assert_eq!(broken(&window), Some(Bound::IdleCheckpoints));
+}
+
+/// A wait for a WAL change says no timer is pending, so a listing after it answers to nothing.
+#[test]
+fn a_listing_after_a_wait_for_a_wal_change_is_unasked() {
+    let mut window = IdleWindow::after(Rest::WalChange);
+    window.add(&stats(Some(Event::Idle)), Rest::Until, false);
+    window.add(&pass(1), Rest::WalChange, false);
+    assert_eq!(broken(&window), None);
+    window.add(&pass(1), Rest::WalChange, false);
+    assert_eq!(broken(&window), Some(Bound::IdleLists));
+}
+
+/// Five minutes hold 3 retention checks, and at most one opening of the snapshot's window and one
+/// whole listing: 5 waits that may list for nothing. One more is an engine that lists more often
+/// than its schedule says. A wait that put a file paid for itself, and so did one that removed a
+/// file; one that deleted what was not there, or began an upload it never finished, did not.
+#[test]
+fn announced_waits_that_list_are_held_to_the_timers() {
+    let mut put = stats(None);
+    put.remote.commits = 1;
+    let mut deleted = pass(2);
+    deleted.remote.deletes = 1;
+    let mut abandoned = pass(2);
+    abandoned.remote.written_bytes = 10;
+    for last in [pass(2), deleted.clone(), abandoned] {
+        let mut window = IdleWindow::after(Rest::Until);
+        for _ in 0..5 {
+            window.add(&last, Rest::Until, false);
+        }
+        for _ in 0..3 {
+            window.add(&pass(2), Rest::Working, false);
+            window.add(&put, Rest::Until, false);
+            window.add(&deleted, Rest::Until, true);
+        }
+        assert_eq!(broken(&window), None);
+        window.add(&last, Rest::Until, false);
+        assert_eq!(broken(&window), Some(Bound::IdleWakes));
+    }
+}
+
+/// A wait that asks the replica nothing still spins the host: with the 15 times a window comes due
+/// in the same five minutes, 26 may find nothing to do.
+#[test]
+fn waits_that_list_nothing_are_held_to_the_schedule() {
+    let mut window = IdleWindow::after(Rest::Until);
+    for _ in 0..26 {
+        window.add(&stats(Some(Event::Idle)), Rest::Until, false);
+    }
+    assert_eq!(broken(&window), None);
+    window.add(&stats(Some(Event::Idle)), Rest::Until, false);
+    assert_eq!(broken(&window), Some(Bound::IdleWaits));
+}
+
+/// Go's windows let a level-1 file go up 11 times in five minutes, a level-2 file twice, a level-3
+/// file and a snapshot once each. One file more is a job that repeats, whatever it paid for.
+#[test]
+fn files_put_at_rest_are_held_to_the_windows() {
+    let mut window = IdleWindow::after(Rest::Until);
+    let mut put = pass(2);
+    put.remote.commits = 1;
+    for _ in 0..15 {
+        window.add(&put, Rest::Until, false);
+    }
+    assert_eq!(broken(&window), None);
+    window.add(&put, Rest::Until, false);
+    assert_eq!(broken(&window), Some(Bound::IdlePuts));
+}
+
+/// A pass over the tails may ask for a whole listing at once. A third listing in a row, with
+/// nothing moved and no wait between, is a loop. A job's slices start the count again.
+#[test]
+fn one_wait_buys_two_listing_passes() {
+    let mut window = IdleWindow::after(Rest::Until);
+    let mut began = pass(2);
+    began.remote.written_bytes = 10;
+    for tick in [pass(2), began, pass(2), pass(10)] {
+        window.add(&tick, Rest::Working, false);
+    }
+    assert_eq!(broken(&window), None);
+    window.add(&pass(2), Rest::Until, false);
+    assert_eq!(broken(&window), Some(Bound::IdlePasses));
 }
 
 #[test]

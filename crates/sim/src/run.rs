@@ -33,7 +33,7 @@ use crate::oracle::{
 };
 use crate::reach::{Reach, variant};
 use crate::resources::{
-    CheckpointTally, CountingCheckpointer, IdleWindow, Limits, SendTurns, TickStats, delta, memory,
+    CheckpointTally, CountingCheckpointer, Limits, Rest, SendTurns, TickStats, delta, memory,
     per_tick,
 };
 use crate::scenario::{CauseKind, FaultKind};
@@ -112,14 +112,6 @@ fn is_bridge(key: &FileKey) -> bool {
 /// Times one drain may be asked again. Each restart boots and settles, so a drain that never
 /// ends would take the tick limit far too long to reach.
 const DRAIN_RESTARTS: u64 = 100;
-/// Ticks after a boot that may pass before the engine is idle, once its own wake-ups are
-/// counted ([`Runner::settle_ticks`]).
-const SETTLE_TICKS: u32 = 200;
-/// The longest a covered level-0 file can wait, once old enough, for the whole listing that
-/// deletes it: the engine lists the whole replica at least this often
-/// (`docs/decisions/D193.md`), and until then it checks retention every check interval
-/// without finding it deletable.
-const WHOLE_LISTING_MILLIS: u64 = 15 * 60 * 1_000;
 /// What a tick that reports Idle but asks for another at once costs in virtual
 /// time: the driver's loop is not free, and the retry waits it spins through
 /// last seconds (a retry wait answers `Idle` with `Next::Now`).
@@ -127,12 +119,6 @@ const SPIN_STEP: Duration = Duration::from_millis(50);
 /// What a tick that found its upload waiting for a part costs in virtual time: about what a
 /// part's request takes, and far below every wait the engine keeps.
 const PART_STEP: Duration = Duration::from_millis(1);
-/// Idle ticks the idle property watches.
-const IDLE_TICKS: u32 = 100;
-
-/// Retention checks in a row, with nothing else between them, that end a drain whose budget is
-/// spent: the engine has only its periodic check left.
-const PERIODIC_CHECKS: u32 = 5;
 /// The WAL bytes a sync step stops at: small, so a step often splits a backlog.
 const SYNC_CAP: u64 = 1 << 14;
 /// Frames at which the engine truncates.
@@ -531,8 +517,8 @@ struct Runner {
     max_tx_pages: u64,
     report: RunReport,
     trace: bool,
-    /// The last tick waits on a WAL change alone: no timer is pending.
-    quiet: bool,
+    /// When the last tick asked to be called again.
+    rest: Rest,
     record: bool,
     allow_stop: bool,
     /// The replica recorder's length at the last unguarded-replace judgment (`run::create_only`).
@@ -830,7 +816,7 @@ impl Runner {
             max_tx_pages: 1,
             report: RunReport::default(),
             trace: false,
-            quiet: false,
+            rest: Rest::Working,
             record: false,
             allow_stop: false,
             unguarded_seen: 0,
@@ -1748,7 +1734,13 @@ impl Runner {
         // next question (`crate::remote`), so the next tick comes a part's time later, not
         // at the wake.
         let awaits_parts = self.actor.awaits_parts();
-        self.quiet = matches!(next, Next::OnWalChange) && !awaits_parts;
+        self.rest = match next {
+            // Nor has a driver that has not seen the WAL yet waited for anything.
+            _ if awaits_parts || self.unwatched => Rest::Working,
+            Next::Now => Rest::Working,
+            Next::At(_) => Rest::Until,
+            Next::OnWalChange => Rest::WalChange,
+        };
         if awaits_parts && !matches!(next, Next::Now) {
             self.report.reach.bump("parts.tick_waited");
             self.w.clock.advance(PART_STEP);
@@ -1980,20 +1972,14 @@ impl Runner {
     /// furthest byte of the file in flight moves the backlog on and does not count against the
     /// tick cap (docs/decisions/D284.md): a backlog that a long outage left (tens of megabytes
     /// of WAL, a thousand files) takes more slices than the tick cap and is no stuck engine.
-    /// Such slices have a cap of their own: the tick cap, which bounded them before, plus the
-    /// slices of what is staged once for level 0, once for each compaction level and once
-    /// for the level-9 snapshot, since maintenance sends every byte up again at each.
+    /// Such slices have a cap of their own ([`Self::work_cap`]).
     fn settle(
         &mut self,
         until: fn(&Self, &Event) -> bool,
         mut pace: Option<tail::Pace>,
     ) -> Result<(), Violation> {
         let (mut ticks, mut slices, mut reached) = (0_u32, 0_u64, 0_u64);
-        let copies = u64::from(self.maintenance.top().get()).saturating_add(2);
-        let slice_cap = self
-            .drain_slices()?
-            .saturating_mul(copies)
-            .saturating_add(u64::from(DRAIN_TICKS));
+        let slice_cap = self.work_cap()?;
         while ticks < DRAIN_TICKS {
             let spins = self.report.spins;
             let faults0 = self.faults_fired();
@@ -2340,7 +2326,7 @@ impl Runner {
         let (mut degraded, mut restarts) = (false, 0_u64);
         let mut owed: Vec<FileKey> = Vec::new();
         // A tick that sends a slice past the furthest byte of the file in flight moves the
-        // backlog on, so it does not count against the tick cap, as in `Self::idle`
+        // backlog on, so it does not count against the tick cap, as in `Self::settle`
         // (docs/decisions/D284.md). Such slices have their own cap, set by what is staged. A
         // slice that sends bytes again (a retry from the start, or a tick that sent nothing)
         // counts as a tick, so an upload that never finishes still fails the run.
@@ -3992,15 +3978,30 @@ impl Runner {
             return Ok(());
         }
         self.reboot();
-        for _ in 0..self.settle_ticks() {
-            let (step, _) = self.step(None)?;
+        // The engine asks again for the TRUNCATE the reader blocks, so it never comes to rest as
+        // [`Self::come_to_rest`] means it: here it has when nothing staged waits after a tick
+        // that asked for no other at once, and the checkpoint interval since the boot is over.
+        let every = actor_config().checkpoint.interval;
+        let mut timer = self.now().saturating_add(every.unwrap_or(Duration::ZERO));
+        let (cap, mut ticks) = (self.work_cap()?, 0_u64);
+        while ticks < idle::STILL_TICKS
+            || self.now() <= timer
+            || self.rest == Rest::Working
+            || !self.nothing_staged_waits()
+        {
+            let (step, stats) = self.step(None)?;
             if self.ends_idle(&step)? {
                 return Ok(());
             }
+            if matches!(stats.event, Some(Event::Booted { .. })) {
+                timer = self.now().saturating_add(every.unwrap_or(Duration::ZERO));
+            }
+            ticks = ticks.saturating_add(1);
+            within(Bound::DrainTicks, ticks, cap)?;
         }
         let (from, staged0) = (self.now(), self.actor.staged());
         let (mut staged, mut truncates) = (0_u64, 0_u64);
-        for _ in 0..IDLE_TICKS {
+        for _ in 0..idle::IDLE_TICKS {
             let (step, stats) = self.step(None)?;
             if self.ends_idle(&step)? {
                 return Ok(());
@@ -4034,9 +4035,8 @@ impl Runner {
         within(Bound::IdleCheckpoints, truncates, asks.saturating_add(1))
     }
 
-    /// The bounds that hold once the engine has drained and booted again: it
-    /// settles, the WAL is short, and then it spends nothing while the app does
-    /// nothing.
+    /// The bounds that hold once the engine has drained and booted again: it comes to rest
+    /// ([`idle`]), the WAL is short, and then it spends only what its schedule owes.
     fn idle(&mut self) -> Result<(), Violation> {
         // A spill or reader the app held pinned the WAL; the engine can only
         // truncate it after the app lets go, so the length bound is waived.
@@ -4044,82 +4044,23 @@ impl Runner {
         self.held_idle()?;
         self.app_lets_go();
         self.reboot();
-        let mut settled = false;
-        // A tick that sent a slice made progress a file's size bounds: a level-9 snapshot
-        // written after the boot goes a slice a tick, so its slices do not count against the
-        // settle budget; the drain's tick cap bounds them. A tick that found its upload waiting
-        // for a part is part of the same sending (the store wakes a real driver when the part
-        // lands), so it counts as a slice too (docs/decisions/D284.md).
-        let (mut ticks, mut slices) = (0_u32, 0_u32);
-        // The ticks at the end that only waited: an engine that holds a level-0 file checks
-        // retention at every interval for good (`docs/decisions/D614.md`), so it never ends a
-        // tick idle. It has drained when the budget ends on such checks and nothing else.
-        let mut checks = 0_u32;
-        let settle_ticks = self.settle_ticks();
-        while ticks < settle_ticks && slices < DRAIN_TICKS {
-            let spins = self.report.spins;
-            let (step, stats) = self.step(None)?;
-            if self.ends_idle(&step)? {
-                return Ok(());
-            }
-            let part_wait = matches!(stats.event, Some(Event::Idle)) && self.actor.awaits_parts();
-            if part_wait || matches!(stats.event, Some(Event::Sending { .. })) {
-                slices = slices.saturating_add(1);
-            } else {
-                ticks = ticks.saturating_add(1);
-            }
-            let waited = matches!(
-                stats.event,
-                Some(Event::Maintained {
-                    event: lsr_core::MaintainedEvent::Waiting { .. }
-                })
-            );
-            checks = if waited && self.report.spins == spins {
-                checks.saturating_add(1)
-            } else {
-                0
-            };
-            if matches!(stats.event, Some(Event::Idle)) && self.report.spins == spins && self.quiet
-            {
-                settled = true;
-                break;
-            }
-        }
-        settled |= checks >= PERIODIC_CHECKS;
-        self.no_stall_left(&Task::ALL)?;
-        within(Bound::DrainTicks, u64::from(!settled), 0)?;
         let limit = u64::from(TRUNCATE_PAGES)
             .saturating_add(self.max_tx_pages)
             .saturating_add(1);
-        if !held {
-            within(Bound::WalLength, u64::from(self.w.sqlite.mx_frame()), limit)?;
-        }
-        let mut window = IdleWindow::default();
-        for _ in 0..IDLE_TICKS {
-            let (step, stats) = self.step(None)?;
-            if self.ends_idle(&step)? {
+        // Each fault still queued fires once, so few runs spend these.
+        for _ in 0..DRAIN_RESTARTS {
+            if !self.come_to_rest()? {
                 return Ok(());
             }
-            window.add(&stats);
-        }
-        window.check()
-    }
-
-    /// The ticks an idle engine may take to go quiet: [`SETTLE_TICKS`] and, while the schedule
-    /// has it check retention often, the checks it makes while level 0 ages and before the
-    /// whole listing that settles what the short ones could not
-    /// ([`WHOLE_LISTING_MILLIS`]). Go's defaults add 10.
-    fn settle_ticks(&self) -> u32 {
-        let every = self.maintenance.retention_check_every().millis().max(1);
-        let aging = match self.maintenance.l0_retention() {
-            lsr_core::L0Retention::After(window) => {
-                u64::try_from(window.as_millis()).unwrap_or(u64::MAX)
+            if !held {
+                within(Bound::WalLength, u64::from(self.w.sqlite.mx_frame()), limit)?;
             }
-            lsr_core::L0Retention::Keep => 0,
-        };
-        let wait = WHOLE_LISTING_MILLIS.saturating_add(aging);
-        let checks = u32::try_from(wait.div_ceil(every)).unwrap_or(u32::MAX);
-        SETTLE_TICKS.saturating_add(checks)
+            if self.rest_window()? {
+                return Ok(());
+            }
+        }
+        self.report.reach.bump("idle.unjudged");
+        Ok(())
     }
 
     /// Whether a step ends the idle check: an expected stop, or a task the
@@ -4708,6 +4649,7 @@ mod create_only;
 mod during_ticks;
 mod fail_stop;
 mod hold;
+mod idle;
 mod in_tick;
 mod marks;
 mod permanent;
