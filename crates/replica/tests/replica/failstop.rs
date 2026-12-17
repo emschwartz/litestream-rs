@@ -349,8 +349,14 @@ fn report_never_blocks_a_write() {
 /// sighting of the commit's WAL frames is earlier still and is this process's alone
 /// (`docs/decisions.md` D80, D85). Comparing with either failed under load, so the bound is
 /// the clock itself: the file was staged before the first replicator went away.
-#[test]
-fn a_restart_keeps_the_age_of_a_commit_off_the_replica() {
+///
+/// The restarted process does not know the file's age at its first reading: until its upload
+/// task has looked at the file, health shows the restart's own time when WAL frames are
+/// unsynced, or none at all. Each of those readings is replaced within a tick or two, so the
+/// test waits for the reading that dates the file (`docs/decisions/D635.md`). `wal_left` is a
+/// commit the first process never synced, which makes the first reading the restart's time
+/// every time; without it, how the first process's drain races the clock decides.
+fn a_restart_keeps_the_age_of_staged_commits(wal_left: bool) {
     let site = Site::new();
     let faulty = site.faulty();
     faulty.fail_uploads.store(true, Ordering::SeqCst);
@@ -375,6 +381,9 @@ fn a_restart_keeps_the_age_of_a_commit_off_the_replica() {
     drop(replicator);
     let stopped_at = clock.now();
     clock.advance(Duration::from_secs(120));
+    if wal_left {
+        site.commit(1);
+    }
     let again = Replicator::start(
         &site.db,
         store,
@@ -386,13 +395,21 @@ fn a_restart_keeps_the_age_of_a_commit_off_the_replica() {
     )
     .unwrap();
     let after = wait(&again, |h| {
-        h.phase == Phase::Running && h.unreplicated_since.is_some()
+        h.phase == Phase::Running
+            && h.unreplicated_since
+                .is_some_and(|since| since <= stopped_at)
     });
-    assert!(
-        after.unreplicated_since.unwrap() <= stopped_at,
-        "stopped at {stopped_at:?}, dated {:?} after the restart",
-        after.unreplicated_since
-    );
+    assert!(after.unreplicated_since.unwrap() <= stopped_at);
+}
+
+#[test]
+fn a_restart_keeps_the_age_of_a_commit_off_the_replica() {
+    a_restart_keeps_the_age_of_staged_commits(false);
+}
+
+#[test]
+fn a_restart_over_unsynced_wal_still_dates_the_staged_commits_from_their_files() {
+    a_restart_keeps_the_age_of_staged_commits(true);
 }
 
 /// Every directory under `dir`, `dir` included, set to `mode`.
