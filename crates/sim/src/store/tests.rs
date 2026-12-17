@@ -720,6 +720,31 @@ fn a_staging_loss_is_placed_by_when_each_upload_began() {
     assert!(run(Lost::WhileTheSecondIsOpen).is_empty());
 }
 
+/// The same pages sent again after a staging loss show that the loss did not take them: other
+/// pages after that, with no further loss, are the engine's own change.
+#[test]
+fn a_loss_before_the_same_pages_went_again_excuses_no_other_pages() {
+    let key = fkey(0, 1, 1);
+    let run = |lost_again: bool| {
+        let recorder = Recorder::new(Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        ));
+        let log = recorder.log();
+        assert!(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).is_err());
+        log.staging_lost();
+        drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))));
+        if lost_again {
+            log.staging_lost();
+        }
+        drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+        log.resent_later()
+    };
+    assert!(run(false).is_empty());
+    assert_eq!(run(true), vec![key]);
+}
+
 /// A key above level 0 sent again with other pages after a failed answer is noted with the
 /// inputs the bucket held at each send, so the judge can tell a merge of other inputs from the
 /// engine's own other pages; unchanged inputs are noted as unchanged, a send is noted with the

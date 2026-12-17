@@ -1665,10 +1665,14 @@ impl TapState {
     ///
     /// Each send counts from when its upload began (`losses`: the staging losses noted by then):
     /// its bytes were staged before that, and its answer may take until long after a loss.
+    /// The same pages sent again show that staging still held them, so the count moves on to that
+    /// send.
     fn note_level_zero_send(&mut self, key: FileKey, pages: u64, losses: u64) {
-        match self.first_sent.get(&key) {
+        match self.first_sent.get_mut(&key) {
             Some((by, first, before)) if *by == self.process => {
-                if *first != pages && *before == losses {
+                if *first == pages {
+                    *before = losses;
+                } else if *before == losses {
                     self.changed_within.insert(key);
                 }
             }
