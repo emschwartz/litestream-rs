@@ -126,8 +126,8 @@ pub use recover::{
 };
 pub use restore::{
     AsOfInside, DatabaseSink, FileFault, MAX_ATTEMPTS, MAX_TAIL_PLANS, NoPlan, PublishFailure,
-    PublishLeft, Replan, RestoreError, RestoreOptions, Restored, SinkOp, restore, restore_noting,
-    restore_with,
+    PublishLeft, Replan, RestoreError, RestoreOptions, Restored, SinkOp, StampedLater, restore,
+    restore_noting, restore_with,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use restore::{Database, MemPublishError, MemSink};

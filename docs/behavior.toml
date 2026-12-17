@@ -1542,6 +1542,16 @@ detected_by = "core::`a_spent_listing_budget_stops_the_retries_and_says_what_was
 notes = "The daemon's restore-if-missing at start keeps the retry policy alone (it is not a person waiting, and its failure is a reported start state)."
 
 [[row]]
+table = "Restore"
+id = "REST-19"
+circumstance = "A restore to an instant reads a file that the replica lists as older than the instant and whose header is stamped at or after it, or plans one again after a file vanished: another process put other content under the name after the listing, or the listed time is wrong"
+response = "Nothing of the file is kept: the output is emptied and the replica listed and planned again. The same file met twice, or the third start over, fails with `RestoreError::StampedLater`. A file listed with no time is taken whatever its header says (D396). Go compares only the listed time and returns the later commit (docs/decisions/D675.md)"
+signal = "exit 1, as Go; a `restore: ...` line on stderr for each re-plan; the error names the file, both times and what to do"
+at_risk = "None. Where the listed times are wrong for good, an instant between the listed time and the header's has no answer"
+recovery = "Run again if another process writes to the replica; else restore by transaction, or to a time after the header's"
+detected_by = "core::`an_as_of_restore_never_takes_a_planned_file_put_again_after_the_instant`, core::`a_planned_file_put_again_is_taken_only_when_stamped_before_the_instant`, core::`a_base_put_again_after_the_instant_is_not_the_start`, core::`a_whole_copy_put_again_after_the_instant_is_not_the_start`, core::`the_rest_after_a_kept_part_never_takes_a_file_stamped_after_the_instant`, core::`a_file_listed_earlier_than_its_header_fails_only_between_the_two_times`, core::`files_put_again_under_every_plan_end_at_the_bound`, compat::`no_file_go_wrote_is_stamped_later_than_it_is_listed`; plant::`as-of-takes-a-later-header`"
+
+[[row]]
 table = "Verify"
 id = "VERIFY-1"
 circumstance = "`lsr verify`: every file is decoded, its checksums and name checked, every hole reported, then a real restore of the latest state runs into a sink that writes nothing (`verify.rs`)"
@@ -2321,7 +2331,7 @@ notes = "The scenario saves the meta directory, commits on, puts the meta direct
 table = "Circumstances the code does not distinguish"
 id = "WORLD-4"
 circumstance = "A restore lists the replica while files change under it"
-response = "`restore` lists and plans from that one listing. A file that vanishes is replanned (REST-4). A level-0 key overwritten mid-read (BOOT-16) is read as whatever bytes arrive; a mixed read fails decode. A listing that lags the bucket is not handled: such a store is unsupported (D173)"
+response = "`restore` lists and plans from that one listing. A file that vanishes is replanned (REST-4). A level-0 key overwritten mid-read (BOOT-16) is read as whatever bytes arrive; a mixed read fails decode, and a restore to an instant takes no content stamped at or after it (REST-19). A listing that lags the bucket is not handled: such a store is unsupported (D173)"
 signal = "none"
 at_risk = "On a store that lags, a restore can return an older state as `Latest` with success. A store that passes the consistency probe does not"
 recovery = "Run again"

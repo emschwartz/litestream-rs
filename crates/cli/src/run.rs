@@ -461,6 +461,7 @@ impl From<RestoreError> for CliError {
             | RestoreError::Store(_)
             | RestoreError::File { .. }
             | RestoreError::Unstable { .. }
+            | RestoreError::StampedLater(_)
             | RestoreError::DatabaseChecksum { .. }
             | RestoreError::CreatedAtRepeated { .. }
             | RestoreError::Sink { .. }) => Self::Restore(other),
@@ -561,6 +562,7 @@ pub fn exit_for_error(error: &CliError) -> Exit {
         | CliError::NoBackupsFound => Exit::Refused,
         CliError::Restore(err) => match err {
             RestoreError::NoPlan(_)
+            | RestoreError::StampedLater(_)
             | RestoreError::File { .. }
             | RestoreError::DatabaseChecksum { .. } => Exit::Refused,
             RestoreError::Inventory(_)
