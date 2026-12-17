@@ -130,24 +130,31 @@ fn a_listing_after_a_wait_for_a_wal_change_is_unasked() {
     assert_eq!(broken(&window), Some(Bound::IdleLists));
 }
 
-/// Five minutes hold 3 retention checks, 6 checkpoint intervals, and at most one opening of the
-/// snapshot's window and one whole listing: 11 waits that may list for nothing. One more is an
-/// engine that lists more often than its schedule says. A wait that led to a job paid for itself.
+/// Five minutes hold 3 retention checks, and at most one opening of the snapshot's window and one
+/// whole listing: 5 waits that may list for nothing. One more is an engine that lists more often
+/// than its schedule says. A wait that put a file paid for itself; one that only deleted, or began
+/// an upload it never finished, did not.
 #[test]
 fn announced_waits_that_list_are_held_to_the_timers() {
-    let mut window = IdleWindow::after(Rest::Until);
-    for _ in 0..11 {
-        window.add(&pass(2), Rest::Until);
+    let mut put = stats(None);
+    put.remote.commits = 1;
+    let mut deleted = pass(2);
+    deleted.remote.deletes = 1;
+    let mut abandoned = pass(2);
+    abandoned.remote.written_bytes = 10;
+    for last in [pass(2), deleted, abandoned] {
+        let mut window = IdleWindow::after(Rest::Until);
+        for _ in 0..5 {
+            window.add(&last, Rest::Until);
+        }
+        for _ in 0..3 {
+            window.add(&pass(2), Rest::Working);
+            window.add(&put, Rest::Until);
+        }
+        assert_eq!(broken(&window), None);
+        window.add(&last, Rest::Until);
+        assert_eq!(broken(&window), Some(Bound::IdleWakes));
     }
-    let mut job = stats(None);
-    job.remote.written_bytes = 10;
-    for _ in 0..3 {
-        window.add(&pass(2), Rest::Working);
-        window.add(&job, Rest::Until);
-    }
-    assert_eq!(broken(&window), None);
-    window.add(&pass(2), Rest::Until);
-    assert_eq!(broken(&window), Some(Bound::IdleWakes));
 }
 
 /// A wait that asks the replica nothing still spins the host: with the 15 times a window comes due

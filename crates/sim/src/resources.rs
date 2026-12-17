@@ -252,9 +252,11 @@ const WHOLE_LISTING_MILLIS: u64 = 15 * 60 * 1_000;
 /// configuration the driver gave the engine, never from the engine.
 #[derive(Debug)]
 pub struct Schedule {
-    /// The timers that may find nothing to do: the retention check, the snapshot's window, the
-    /// whole listing and the checkpoint interval.
-    timers: [u64; 4],
+    /// The timers that may make a pass list and find nothing to do: the retention check, the
+    /// snapshot's window and the whole listing.
+    timers: [u64; 3],
+    /// The checkpoint interval, which asks the replica nothing.
+    checkpoint: u64,
     /// The windows that let a file go up: each compaction level's and the snapshot's.
     windows: Vec<u64>,
 }
@@ -269,8 +271,8 @@ impl Schedule {
                 maintenance.retention_check_every().millis(),
                 snapshot,
                 WHOLE_LISTING_MILLIS,
-                u64::try_from(checkpoint.as_millis()).unwrap_or(u64::MAX),
             ],
+            checkpoint: u64::try_from(checkpoint.as_millis()).unwrap_or(u64::MAX),
             windows: (1..=maintenance.top().get())
                 .filter_map(Level::new)
                 .filter_map(|level| maintenance.interval(level))
@@ -297,9 +299,9 @@ const PASSES_A_WAKE: u64 = 2;
 /// The bounds on a stretch of ticks in which the app did nothing and the engine is at rest. A
 /// listing is billed, so each must answer to a wait the engine announced, and the waits to the
 /// engine's schedule: no listing after a wait for a WAL change, no more than [`PASSES_A_WAKE`]
-/// for one wait, and no more waits that listed and led to no job than the timers came due, nor
-/// waits of any kind than the timers and the windows did.
-/// Nor may jobs repeat: no more files go up than the windows came due.
+/// for one wait, and no more waits that listed and put no file than the timers came due, nor
+/// waits of any kind than the timers and the windows did. Nor may jobs repeat: no more files go
+/// up than the windows came due.
 #[derive(Debug)]
 pub struct IdleWindow {
     staged: u64,
@@ -309,13 +311,13 @@ pub struct IdleWindow {
     /// Files put on the replica.
     puts: u64,
     /// The announced waits that ended, and of them those that led to a job: some tick before the
-    /// next wait moved something.
+    /// next wait put a file. A delete is no such job: the retention check that found it is a timer.
     wakes: u64,
     jobs: u64,
     /// Those of the same two that listed first.
     listed: u64,
     listed_jobs: u64,
-    /// The wait that ended last led to nothing moved yet; and whether it listed.
+    /// The wait that ended last put no file yet; and whether it listed.
     idle_wake: bool,
     wake_listed: bool,
     passes: u64,
@@ -369,11 +371,11 @@ impl IdleWindow {
         }
         if moved(stats) {
             self.passes = 0;
-            if std::mem::take(&mut self.idle_wake) {
-                self.jobs = self.jobs.saturating_add(1);
-                let listed = u64::from(self.wake_listed);
-                self.listed_jobs = self.listed_jobs.saturating_add(listed);
-            }
+        }
+        if stats.remote.commits > 0 && std::mem::take(&mut self.idle_wake) {
+            self.jobs = self.jobs.saturating_add(1);
+            let listed = u64::from(self.wake_listed);
+            self.listed_jobs = self.listed_jobs.saturating_add(listed);
         }
         self.before = rest;
     }
@@ -405,7 +407,9 @@ impl IdleWindow {
         within(Bound::IdleWakes, self.listed, allowed)?;
         // A window that comes due may find its level not ready, from what the engine knows and
         // with no request, so it may wake the engine for nothing too.
-        let woken = timers.saturating_add(due(&schedule.windows, spent));
+        let woken = timers
+            .saturating_add(due(&[schedule.checkpoint], spent))
+            .saturating_add(due(&schedule.windows, spent));
         within(
             Bound::IdleWaits,
             self.wakes,
