@@ -293,10 +293,15 @@ pub const QUIRKS: &[QuirkEntry] = &[];
 /// four by the same reading (`go.mod` still names ltx v0.5.3), and it is the first release that
 /// goes past a hole above level 0 (27b5e33da by ancestry). No quirk: the default toolchain
 /// builds it.
-pub const KNOWN_RELEASES: [&str; 21] = [
+///
+/// v0.5.21 was read at its tag, commit e641bf3: block pages (`go.mod` still names ltx v0.5.3),
+/// and every fact above by ancestry, as v0.5.20 has them. It writes a local wal-checksum file
+/// after restarts (8d4bccd) and uploads snapshots straight to level 9 (9f1c871). No quirk:
+/// the default toolchain builds it.
+pub const KNOWN_RELEASES: [&str; 22] = [
     "v0.5.0", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4", "v0.5.5", "v0.5.6", "v0.5.7", "v0.5.8",
     "v0.5.9", "v0.5.10", "v0.5.11", "v0.5.12", "v0.5.13", "v0.5.14", "v0.5.15", "v0.5.16",
-    "v0.5.17", "v0.5.18", "v0.5.19", "v0.5.20",
+    "v0.5.17", "v0.5.18", "v0.5.19", "v0.5.20", "v0.5.21",
 ];
 
 /// The environment variable naming the builds to test, space separated.
@@ -473,6 +478,7 @@ mod tests {
             ("v0.5.16", PageEncoding::Block),
             ("v0.5.19", PageEncoding::Block),
             ("v0.5.20", PageEncoding::Block),
+            ("v0.5.21", PageEncoding::Block),
             ("v0.5.100", PageEncoding::Block),
             ("f0d0c5d", PageEncoding::Block),
             ("main", PageEncoding::Block),
@@ -491,6 +497,7 @@ mod tests {
             ("v0.5.18", true),
             ("v0.5.19", true),
             ("v0.5.20", true),
+            ("v0.5.21", true),
             ("f0d0c5d", true),
             ("main", true),
         ] {
@@ -512,6 +519,7 @@ mod tests {
             ("v0.5.18", true),
             ("v0.5.19", true),
             ("v0.5.20", true),
+            ("v0.5.21", true),
             ("f0d0c5d", true),
             ("main", true),
         ] {
@@ -527,6 +535,7 @@ mod tests {
             ("v0.5.18", false),
             ("v0.5.19", true),
             ("v0.5.20", true),
+            ("v0.5.21", true),
             ("f0d0c5d", true),
             ("main", true),
         ] {
@@ -542,6 +551,7 @@ mod tests {
             ("v0.5.18", false),
             ("v0.5.19", false),
             ("v0.5.20", true),
+            ("v0.5.21", true),
             ("f0d0c5d", true),
             ("main", true),
         ] {
@@ -556,6 +566,7 @@ mod tests {
             ("v0.5.18", false),
             ("v0.5.19", false),
             ("v0.5.20", true),
+            ("v0.5.21", true),
             ("f0d0c5d", true),
             ("main", true),
         ] {
