@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 106406e70..4ae6949dd 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1598,7 +1598,7 @@ impl Actor {
+         let only_running = [
+             task(Task::Prune),
+             task(Task::Maintenance),
+-            self.engine.maintain.until,
++            None,
+         ];
+         let held = self.engine.sync_due;
+         [task(Task::Sync), task(Task::Upload), deadline, held]

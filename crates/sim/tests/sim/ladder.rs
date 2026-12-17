@@ -85,8 +85,8 @@ fn the_swarm_draws_ladders_in_most_seeds_and_defaults_in_some() {
 
 /// An idle engine on a ladder that checks level-0 retention every few seconds keeps waking
 /// while an aged, covered level-0 file waits for the whole listing that deletes it (up to 15
-/// minutes after the last, `docs/decisions/D193.md`), so settling takes ticks in proportion to
-/// that backstop over the check interval, not a fixed 200. The history is a shrunk swarm seed:
+/// minutes after the last, `docs/decisions/D193.md`). Each wake is one its schedule owes, so the
+/// engine is at rest meanwhile (`docs/decisions/D665.md`). The history is a shrunk swarm seed:
 /// a torn WAL header and a stripped origin leave the engine with that wait to sit out.
 #[test]
 fn an_idle_engine_checking_retention_often_settles_by_the_whole_listing() {

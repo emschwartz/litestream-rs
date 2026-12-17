@@ -44,6 +44,8 @@ mod gray;
 #[cfg(test)]
 mod held_reader;
 #[cfg(test)]
+mod idle;
+#[cfg(test)]
 mod kill_after_fault;
 #[cfg(test)]
 mod ladder;

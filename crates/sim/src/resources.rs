@@ -7,10 +7,11 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use lsr_core::{
-    Barrier, CheckpointMode, CheckpointRun, Checkpointer, Event, PageLimit, ReadLockHold,
-    SourceError,
+    Barrier, CheckpointMode, CheckpointRun, Checkpointer, Event, Maintenance, PageLimit,
+    ReadLockHold, SourceError,
 };
 use lsr_ltx::Timestamp;
 
@@ -188,28 +189,6 @@ pub fn delta(before: RecorderCounts, after: RecorderCounts) -> RecorderCounts {
     }
 }
 
-const fn lists_allowed(event: &Event) -> bool {
-    match event {
-        Event::Booted { .. }
-        | Event::Retrying { .. }
-        | Event::Degraded { .. }
-        | Event::WritesHeld { .. } => true,
-        Event::Maintained { .. } | Event::Uploaded(_) => true,
-        Event::Synced { .. }
-        | Event::Sending { .. }
-        | Event::Checkpointed { .. }
-        | Event::CheckpointHeldBack { .. }
-        | Event::CheckpointDeferred { .. }
-        | Event::Idle
-        | Event::Resnapshot(_)
-        | Event::Clamped(_)
-        | Event::TakeoverWanted(_)
-        | Event::CounterUncompared { .. }
-        | Event::Replaced { .. }
-        | Event::CorruptInput { .. } => false,
-    }
-}
-
 fn calls(counts: &RecorderCounts) -> u64 {
     [
         counts.lists,
@@ -245,35 +224,154 @@ pub fn per_tick(stats: &TickStats, limits: Limits) -> Result<(), Violation> {
     Ok(())
 }
 
-/// The bounds on a stretch of ticks in which the app did nothing.
-#[derive(Debug, Default)]
+/// When a tick asked for the next one, in the engine's own word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Rest {
+    /// At once, or when a part on its way lands.
+    Working,
+    /// At an instant the engine named.
+    Until,
+    /// When the WAL changes: no timer is pending.
+    WalChange,
+}
+
+/// Whether a tick moved something a store's record shows: bytes written, a file put or deleted.
+#[must_use]
+pub const fn moved(stats: &TickStats) -> bool {
+    const fn wrote(counts: &RecorderCounts) -> bool {
+        counts.written_bytes > 0 || counts.commits > 0 || counts.deletes > 0
+    }
+    wrote(&stats.remote) || wrote(&stats.staging)
+}
+
+/// The longest an engine goes without listing the whole replica while it has passes to make
+/// (`docs/decisions/D193.md`).
+const WHOLE_LISTING_MILLIS: u64 = 15 * 60 * 1_000;
+
+/// The periods, in milliseconds, of the timers that make an idle engine list with nothing to do:
+/// the retention check, the snapshot's window and the whole listing. A compaction level's window
+/// wakes an engine only to run the compaction it owes. From the configuration the driver gave the
+/// engine, never from the engine.
+#[derive(Debug)]
+pub struct Schedule([u64; 3]);
+
+impl Schedule {
+    /// The timers of `maintenance`.
+    #[must_use]
+    pub fn of(maintenance: &Maintenance) -> Self {
+        Self([
+            maintenance.retention_check_every().millis().max(1),
+            maintenance.snapshot_interval().millis().max(1),
+            WHOLE_LISTING_MILLIS,
+        ])
+    }
+
+    /// The most times these timers come due within `spent`.
+    fn due(&self, spent: Duration) -> u64 {
+        let spent = u64::try_from(spent.as_millis()).unwrap_or(u64::MAX);
+        self.0.iter().fold(0_u64, |sum, every| {
+            let times = spent.checked_div(*every).unwrap_or(0).saturating_add(1);
+            sum.saturating_add(times)
+        })
+    }
+}
+
+/// Ticks in a row that may list with neither a wait nor anything moved between them: a pass over
+/// the tails, and the whole listing it may ask for.
+const PASSES_A_WAKE: u64 = 2;
+
+/// The bounds on a stretch of ticks in which the app did nothing and the engine is at rest. A
+/// listing is billed, so each must answer to a wait the engine announced, and the waits to the
+/// engine's schedule: no listing after a wait for a WAL change, no more than [`PASSES_A_WAKE`]
+/// for one wait, and no more waits that led to no job than the timers came due.
+#[derive(Debug)]
 pub struct IdleWindow {
     staged: u64,
     checkpoints: u64,
-    lists: u64,
+    before: Rest,
+    unasked: u64,
+    /// The announced waits that ended in a listing, and of them those that led to a job: some
+    /// tick before the next wait moved something.
+    wakes: u64,
+    jobs: u64,
+    /// The wait under way listed and moved nothing yet.
+    idle_wake: bool,
+    passes: u64,
+    most_passes: u64,
 }
 
 impl IdleWindow {
-    /// Adds one idle tick.
-    pub fn add(&mut self, stats: &TickStats) {
+    /// A window that opens after a tick that ended in `rest`.
+    #[must_use]
+    pub const fn after(rest: Rest) -> Self {
+        Self {
+            staged: 0,
+            checkpoints: 0,
+            before: rest,
+            unasked: 0,
+            wakes: 0,
+            jobs: 0,
+            idle_wake: false,
+            passes: 0,
+            most_passes: 0,
+        }
+    }
+
+    /// Adds one tick, which ended in `rest`.
+    pub fn add(&mut self, stats: &TickStats, rest: Rest) {
         self.staged = self.staged.saturating_add(stats.staging.commits);
         self.checkpoints = self
             .checkpoints
             .saturating_add(u64::from(stats.checkpoints));
-        let listing_is_due = stats.event.as_ref().is_some_and(lists_allowed);
-        if !listing_is_due {
-            self.lists = self.lists.saturating_add(stats.remote.lists);
+        let lists = stats.remote.lists;
+        if self.before != Rest::Working {
+            self.passes = 0;
+            self.idle_wake = false;
         }
+        if lists > 0 {
+            match self.before {
+                Rest::Working => {}
+                Rest::Until => {
+                    self.wakes = self.wakes.saturating_add(1);
+                    self.idle_wake = true;
+                }
+                Rest::WalChange => self.unasked = self.unasked.saturating_add(lists),
+            }
+            self.passes = self.passes.saturating_add(1);
+            self.most_passes = self.most_passes.max(self.passes);
+        }
+        if moved(stats) {
+            self.passes = 0;
+            if std::mem::take(&mut self.idle_wake) {
+                self.jobs = self.jobs.saturating_add(1);
+            }
+        }
+        self.before = rest;
     }
 
-    /// Judges the window.
+    /// The announced waits that ended in a listing.
+    #[must_use]
+    pub const fn wakes(&self) -> u64 {
+        self.wakes
+    }
+
+    /// Those of them that led to a job.
+    #[must_use]
+    pub const fn jobs(&self) -> u64 {
+        self.jobs
+    }
+
+    /// Judges the window, `spent` long under `schedule`.
     ///
     /// # Errors
     /// The first [`Violation::ResourceBound`].
-    pub fn check(&self) -> Result<(), Violation> {
+    pub fn check(&self, spent: Duration, schedule: &Schedule) -> Result<(), Violation> {
         within(Bound::IdleFiles, self.staged, 0)?;
         within(Bound::IdleCheckpoints, self.checkpoints, 0)?;
-        within(Bound::IdleLists, self.lists, 0)
+        within(Bound::IdleLists, self.unasked, 0)?;
+        within(Bound::IdlePasses, self.most_passes, PASSES_A_WAKE)?;
+        let due = schedule.due(spent).saturating_add(self.jobs);
+        within(Bound::IdleWakes, self.wakes, due)
     }
 }
 

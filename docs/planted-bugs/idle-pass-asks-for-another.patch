@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor/short.rs b/crates/core/src/actor/short.rs
+index 7655eac0b..1957e64d3 100644
+--- a/crates/core/src/actor/short.rs
++++ b/crates/core/src/actor/short.rs
+@@ -154,6 +154,7 @@ impl Actor {
+                 self.note_hole(held.as_ref(), after_delete.is_none(), now);
+                 let wake = self.engine.maintain.remembered.retention_wake();
+                 self.engine.maintain.until = [until, wake].into_iter().flatten().min();
++                self.engine.maintain.stale = true;
+                 self.ran_maintained(MaintainedEvent::Waiting { held }, now)
+             }
+             // A snapshot's last transaction must be at most what was published: with

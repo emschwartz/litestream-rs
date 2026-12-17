@@ -83,30 +83,84 @@ fn an_idle_tick_may_touch_no_remote_store() {
     assert!(per_tick(&s, LIMITS).is_err());
 }
 
+/// A tick that listed `lists` times and did nothing else.
+fn pass(lists: u64) -> TickStats {
+    let mut s = stats(None);
+    s.remote.lists = lists;
+    s
+}
+
+/// The bound a window breaks over five minutes of Go's schedule, if any.
+fn broken(window: &IdleWindow) -> Option<Bound> {
+    let schedule = Schedule::of(&lsr_core::Maintenance::go_default());
+    match window.check(Duration::from_secs(300), &schedule) {
+        Ok(()) => None,
+        Err(Violation::ResourceBound { what, .. }) => Some(what),
+        Err(other) => panic!("{other}"),
+    }
+}
+
 #[test]
-fn an_idle_window_wants_no_staged_file_no_checkpoint_and_no_unexplained_listing() {
-    let mut window = IdleWindow::default();
-    window.add(&stats(Some(Event::Idle)));
-    window.check().unwrap();
-    let mut listing = stats(Some(Event::Booted { cause: None }));
-    listing.remote.lists = 3;
-    window.add(&listing);
-    assert!(window.check().is_ok(), "a boot lists");
+fn an_engine_at_rest_stages_nothing_and_checkpoints_nothing() {
+    let mut window = IdleWindow::after(Rest::Until);
+    window.add(&stats(Some(Event::Idle)), Rest::Until);
+    assert_eq!(broken(&window), None);
     let mut staged = stats(Some(Event::Idle));
     staged.staging.commits = 1;
-    let mut w2 = IdleWindow::default();
-    w2.add(&staged);
-    assert!(w2.check().is_err());
-    let mut ckd = stats(Some(Event::Idle));
-    ckd.checkpoints = 1;
-    let mut w3 = IdleWindow::default();
-    w3.add(&ckd);
-    assert!(w3.check().is_err());
-    let mut listed = stats(Some(Event::Synced { files: 0 }));
-    listed.remote.lists = 1;
-    let mut w4 = IdleWindow::default();
-    w4.add(&listed);
-    assert!(w4.check().is_err());
+    window.add(&staged, Rest::Until);
+    assert_eq!(broken(&window), Some(Bound::IdleFiles));
+    let mut checkpointed = stats(Some(Event::Idle));
+    checkpointed.checkpoints = 1;
+    let mut window = IdleWindow::after(Rest::Until);
+    window.add(&checkpointed, Rest::Until);
+    assert_eq!(broken(&window), Some(Bound::IdleCheckpoints));
+}
+
+/// A wait for a WAL change says no timer is pending, so a listing after it answers to nothing.
+#[test]
+fn a_listing_after_a_wait_for_a_wal_change_is_unasked() {
+    let mut window = IdleWindow::after(Rest::WalChange);
+    window.add(&stats(Some(Event::Idle)), Rest::Until);
+    window.add(&pass(1), Rest::WalChange);
+    assert_eq!(broken(&window), None);
+    window.add(&pass(1), Rest::WalChange);
+    assert_eq!(broken(&window), Some(Bound::IdleLists));
+}
+
+/// Five minutes hold 3 retention checks, and at most one opening of the snapshot's window and one
+/// whole listing: 5 waits that may list for nothing. One more is an engine that wakes itself more
+/// often than its schedule says. A wait that led to a job paid for itself.
+#[test]
+fn announced_waits_that_list_are_held_to_the_schedule() {
+    let mut window = IdleWindow::after(Rest::Until);
+    for _ in 0..5 {
+        window.add(&pass(2), Rest::Until);
+        window.add(&stats(Some(Event::Idle)), Rest::Until);
+    }
+    let mut job = stats(None);
+    job.remote.written_bytes = 10;
+    for _ in 0..3 {
+        window.add(&pass(2), Rest::Working);
+        window.add(&job, Rest::Until);
+    }
+    assert_eq!(broken(&window), None);
+    window.add(&pass(2), Rest::Until);
+    assert_eq!(broken(&window), Some(Bound::IdleWakes));
+}
+
+/// A pass over the tails may ask for a whole listing at once. A third listing in a row, with
+/// nothing moved and no wait between, is a loop. A job's slices start the count again.
+#[test]
+fn one_wait_buys_two_listing_passes() {
+    let mut window = IdleWindow::after(Rest::Until);
+    let mut began = pass(2);
+    began.remote.written_bytes = 10;
+    for tick in [pass(2), began, pass(2), pass(10)] {
+        window.add(&tick, Rest::Working);
+    }
+    assert_eq!(broken(&window), None);
+    window.add(&pass(2), Rest::Until);
+    assert_eq!(broken(&window), Some(Bound::IdlePasses));
 }
 
 #[test]

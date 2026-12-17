@@ -441,8 +441,8 @@ mod scenarios {
     /// The run ends with many staged files the replica never took, sent in small parts: the
     /// replica refused every request while they were staged, so the drain stops for its deadline
     /// with the backlog still owed, and the engine started again sends it a slice a tick. Ticks
-    /// that wait for a part to land are slices of the same sending, bounded as slices are, not
-    /// ticks spent unsettled after the boot (a 5,000-step large-profile seed, shrunk).
+    /// that wait for a part to land are part of the same sending, not a stuck engine
+    /// (a 5,000-step large-profile seed, shrunk).
     #[test]
     fn ticks_waiting_for_parts_after_the_last_boot_count_as_slices() {
         use lsr_sim::generate::Hold;

@@ -56,6 +56,12 @@ pub enum Bound {
     IdleCheckpoints,
     /// Listings made while nothing happens.
     IdleLists,
+    /// Listing passes in a row of an engine at rest, for one wait it announced.
+    IdlePasses,
+    /// Waits of an engine at rest that ended in a listing, against its schedule.
+    IdleWakes,
+    /// Ticks in a row that moved nothing while the engine came to rest.
+    StillTicks,
     /// Passive checkpoints in one tick.
     PassivePerTick,
     /// Bytes staged in one tick.
@@ -119,6 +125,9 @@ impl fmt::Display for Bound {
             Self::IdleFiles => "idle files",
             Self::IdleCheckpoints => "idle checkpoints",
             Self::IdleLists => "idle listings",
+            Self::IdlePasses => "idle listing passes for one wait",
+            Self::IdleWakes => "idle waits that ended in a listing",
+            Self::StillTicks => "ticks in a row that moved nothing on the way to rest",
             Self::PassivePerTick => "passive checkpoints per tick",
             Self::StagedBytesPerTick => "staged bytes per tick",
             Self::WalLength => "WAL length",
