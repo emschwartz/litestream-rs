@@ -34,8 +34,8 @@
 //! may add its own frames, and the first one after it may still find them. An engine that stops
 //! checkpointing after a sync lets the WAL grow until the interval or the truncate threshold.
 //! A backlog the WAL held when the tail began is staged a file at a time, with the checkpoint
-//! after the last, so the WAL is not judged while the newest commit staged or sent is older than
-//! the tail (docs/decisions/D644.md).
+//! after the last, so the WAL is not judged while that backlog shrinks with each commit, until a
+//! sync reaches the WAL's end (docs/decisions/D644.md).
 //!
 //! [`Opts::cost`]: crate::Opts::cost
 
@@ -47,7 +47,6 @@ use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
 use crate::cost::{Allowance, Link, Profile, Spare};
-use crate::model::CommitId;
 use crate::oracle::{Bound, Violation, within};
 use crate::resources::{SLICES_AHEAD, TickStats};
 use crate::store::{RecorderCounts, RecorderEvent};
@@ -114,13 +113,34 @@ pub fn wal_bound() -> u32 {
         .saturating_add(1)
 }
 
-/// Whether the newest commit staging or the replica holds was made before the tail began, whose
-/// last commit was `before_tail`: the engine is still staging a backlog the WAL held then, so no
-/// sync has reached the WAL's end and checkpointed. A commit of the tail's own excuses nothing,
-/// nor does a file whose commit is unknown (docs/decisions/D644.md).
-pub(super) fn made_before(held: Option<CommitId>, before_tail: Option<CommitId>) -> bool {
-    held.zip(before_tail)
-        .is_some_and(|(held, last)| held <= last)
+/// The frames no staged or sent file held when the tail began, while a sync has yet to reach the
+/// WAL's end and checkpoint (docs/decisions/D644.md). Each commit must leave fewer than the one
+/// before, or the WAL is judged as it stands; once none are left the backlog is over for good.
+#[derive(Debug)]
+pub(super) struct WalBacklog(Option<u32>);
+
+impl WalBacklog {
+    pub(super) fn new(unstaged: u32) -> Self {
+        Self((unstaged > 0).then_some(unstaged))
+    }
+
+    /// Whether a commit that reached the replica with `unstaged` frames left is not judged. The
+    /// one that finds none left is not: its sync checkpointed, and the next commit restarts the
+    /// WAL. Under a snapshot neither engine checkpoints, so the backlog outlasts it.
+    pub(super) fn excuses(&mut self, unstaged: u32, snapshot: bool) -> bool {
+        let Some(before) = self.0 else { return false };
+        if unstaged == 0 {
+            if !snapshot {
+                self.0 = None;
+            }
+            return true;
+        }
+        let shrinks = unstaged < before;
+        if shrinks {
+            self.0 = Some(unstaged);
+        }
+        shrinks
+    }
 }
 
 /// The frames past [`wal_bound`] the WAL may hold because commits were made while a snapshot was
@@ -530,6 +550,21 @@ impl Runner {
             .max()
     }
 
+    /// The frames in the WAL past the newest commit that staging or the replica holds: all of
+    /// them when that commit is unknown or of another WAL generation.
+    fn unstaged_frames(&self) -> u32 {
+        let frames = self.w.sqlite.mx_frame();
+        let Some((_, Some((salts, end)))) = self.w.newest_commit_held() else {
+            return frames;
+        };
+        if self.w.sqlite.wal_header_salts() != Some((salts.salt1, salts.salt2)) {
+            return frames;
+        }
+        let size = u64::try_from(self.w.sqlite.page_size().bytes()).unwrap_or(u64::MAX);
+        let held = end.saturating_sub(32) / size.saturating_add(24);
+        frames.saturating_sub(u32::try_from(held).unwrap_or(u32::MAX))
+    }
+
     fn staged_digests(&self) -> Vec<(FileKey, u64)> {
         self.w
             .staged_files()
@@ -658,7 +693,7 @@ impl Runner {
             self.report.reach.bump("tail.first_commit_waits_announced");
         }
         let mut under_snapshot = UnderSnapshot::default();
-        let before_tail = self.w.model.newest_commit();
+        let mut wal_backlog = WalBacklog::new(self.unstaged_frames());
         for _ in 0..count {
             let frontier = self.replica_frontier();
             let mut before = Before::new(frontier, self.staged_digests());
@@ -764,8 +799,10 @@ impl Runner {
                     under_snapshot.commit(snapshot);
                     // So does a backlog in the WAL: a sync stages it a file at a time and
                     // checkpoints after the last.
-                    let held = self.w.newest_commit_held().map(|(commit, _)| commit);
-                    let behind = made_before(held, before_tail);
+                    let behind = wal_backlog.excuses(self.unstaged_frames(), snapshot);
+                    if behind {
+                        self.report.reach.bump("wal_bound.behind_backlog");
+                    }
                     if excused
                         || backlog
                         || behind
