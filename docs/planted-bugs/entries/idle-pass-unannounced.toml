@@ -1,0 +1,7 @@
+# The engine waits for a WAL change and says nothing of the maintenance pass it has booked: a driver that believes it sleeps past the check (docs/decisions/D665.md).
+name = "idle-pass-unannounced"
+fix = "plant"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["idle::a_compaction_that_comes_due_at_rest_may_list"]
+unaided = 100

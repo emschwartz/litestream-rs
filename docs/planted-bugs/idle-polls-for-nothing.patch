@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 106406e70..0c7758b21 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1619,7 +1619,7 @@ impl Actor {
+             .filter(|at| self.checkpoints() && *at > now);
+         match self.deadlines().chain(schedule).min() {
+             Some(at) if at <= now => Next::Now,
+-            Some(at) => Next::At(at),
++            Some(at) => Next::At(at.min(now.saturating_add(Duration::from_secs(1)))),
+             None => Next::OnWalChange,
+         }
+     }

@@ -1,0 +1,17 @@
+diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
+index 725c230ca..d44eb851c 100644
+--- a/crates/core/src/actor/upload.rs
++++ b/crates/core/src/actor/upload.rs
+@@ -34,6 +34,12 @@ impl Actor {
+         if !self.upload_ready(now) {
+             return None;
+         }
++        static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++        if TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 0 {
++            let until = now.saturating_add(std::time::Duration::from_secs(30));
++            self.kept.tasks.get_mut(Task::Upload).hold(until);
++            return Some(self.ran(Event::Retrying { waits: crate::Waits::Task(Task::Upload), fault: crate::Fault::StoreTransient, until }, now));
++        }
+         let turns = (
+             self.engine.syncs_ahead,
+             self.engine.maintain.passed_over,
