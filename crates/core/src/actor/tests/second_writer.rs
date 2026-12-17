@@ -636,3 +636,88 @@ fn two_deployments_on_one_empty_bucket_still_stop() {
         }
     }
 }
+
+/// A valid level-9 snapshot file of transactions 1 to `end` that this engine never wrote, put
+/// on the replica with nothing at level 0 for its last transaction (upstream Go #1567: Go
+/// numbered the next publisher's files from level 0 alone, below such a snapshot).
+fn put_foreign_snapshot(rig: &Rig, end: u64) -> FileKey {
+    let key = FileKey::new(
+        Level::SNAPSHOT,
+        TxidRange::new(Txid::new(1).unwrap(), Txid::new(end).unwrap()).unwrap(),
+    );
+    let header = Header::new(HeaderFields {
+        tracked: false,
+        page_size: PS,
+        commit: 3,
+        txids: key.range(),
+        timestamp: ts(T0),
+        pre_apply: None,
+        wal: None,
+        node_id: 0,
+    })
+    .unwrap();
+    let mut encoder = Encoder::new(Vec::new(), header).unwrap();
+    for n in 1..=3 {
+        encoder.write_page(pg(n), &vec![0xee; PS.bytes()]).unwrap();
+    }
+    put_whole(&rig.remote.inner, &key, &encoder.finish(None).unwrap().0);
+    key
+}
+
+/// A replica whose newest file is a level-9 snapshot two transactions above level 0 and the
+/// staged files: the boot stops for another writer rather than number files below the
+/// snapshot, uploads nothing, and goes on once the operator takes over (`lsr trust-local`).
+#[test]
+fn a_snapshot_above_level_zero_and_staging_is_another_writer() {
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    rig.commit(2);
+    rig.settle(&mut actor, T0 + 10);
+    let staged = actor.staged().unwrap();
+    let end = staged.get() + 2;
+    let snapshot = put_foreign_snapshot(&rig, end);
+    let before = Rig::files(&rig.remote, Level::ZERO);
+    let mut restarted = go_like_actor();
+    let seen = rig.follow(&mut restarted, T0 + 20, 20);
+    assert_eq!(
+        seen.last(),
+        Some(&Tick::Stopped(StopCause::OtherWriter)),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|t| matches!(event(t), Some(Event::Booted { .. }))),
+        "{seen:?}"
+    );
+    assert_eq!(
+        Rig::files(&rig.remote, Level::ZERO),
+        before,
+        "nothing uploaded"
+    );
+    assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 2);
+    assert_eq!(restarted.refused_through().map(Txid::get), Some(end));
+
+    let tip = Txid::new(end).unwrap();
+    rig.takeover = Some(crate::TakeoverRecord::through(tip));
+    let mut trusted = go_like_actor();
+    trusted.remember_takeover(crate::TakeoverRecord::through(tip));
+    let seen = rig.follow(&mut trusted, T0 + 30, 50);
+    assert!(
+        seen.iter()
+            .any(|t| matches!(event(t), Some(Event::Booted { .. }))),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|t| matches!(t, Tick::Stopped(_))),
+        "{seen:?}"
+    );
+    // Every file the engine puts from here on is numbered above the snapshot.
+    let newest: Vec<u64> = puts(&seen)
+        .iter()
+        .map(|key| key.range().max().get())
+        .collect();
+    assert!(!newest.is_empty(), "{seen:?}");
+    assert!(newest.iter().all(|n| *n > end), "{newest:?} {snapshot:?}");
+}
