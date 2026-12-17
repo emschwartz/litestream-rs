@@ -517,9 +517,12 @@ struct Runner {
     late_landed: Vec<(std::ops::Range<usize>, create_only::LateSent)>,
     /// How many processes the run has started; names the process that sent a late request.
     processes: u32,
-    /// Each level-0 key a request an earlier process sent put when it landed late, with the
-    /// digest it put there ([`Self::own_late_stop`]).
-    own_late: Vec<(FileKey, u64)>,
+    /// Each level-0 key a request an earlier process sent put when it landed late
+    /// ([`Self::own_late_stop`]).
+    own_late: Vec<create_only::OwnLate>,
+    /// Each level-0 key an outside hand took from staging, in order: a deletion or a wipe, never
+    /// the engine's own delete or a file that stopped reading (docs/decisions/D685.md).
+    hand_removed: Vec<FileKey>,
     /// The newest process that booted without staged copies of what earlier processes put: its
     /// boot cause says staging was empty, damaged, or held files the WAL could not vouch for.
     /// Kept across restarts: a later process that boots from the staging that process left holds
@@ -823,6 +826,7 @@ impl Runner {
             late_landed: Vec::new(),
             processes: 0,
             own_late: Vec::new(),
+            hand_removed: Vec::new(),
             staging_lost_at: None,
             late_from_earlier: Vec::new(),
             late_stop_excused: false,
@@ -3321,7 +3325,9 @@ impl Runner {
             EnvFault::WipeStaging => {
                 self.staging_disturbed = true;
                 self.w.remote_recorder.staging_lost();
+                let gone = self.w.staged_level_zero();
                 if self.w.wipe_staging().is_ok() {
+                    self.hand_removed.extend(gone);
                     self.w.crash(CrashKind::Process);
                     self.crashed(CrashKind::Process);
                 }
@@ -3662,6 +3668,13 @@ impl Runner {
         };
         // A file the edit took (or put back at another size) may be the one a send holds open.
         let after = listed(&self.w)?;
+        // A key the edit took (a deletion, a wipe, a backup put back without it).
+        self.hand_removed.extend(
+            (before.iter())
+                .filter(|file| file.key.level() == lsr_core::Level::ZERO)
+                .filter(|file| !after.iter().any(|kept| kept.key == file.key))
+                .map(|file| file.key),
+        );
         let removed = (before.iter())
             .filter(|file| {
                 !after
