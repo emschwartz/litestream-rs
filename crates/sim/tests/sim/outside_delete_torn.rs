@@ -126,3 +126,17 @@ fn a_restore_across_the_accepted_overwrite_is_judged_with_the_first_content() {
         assert_eq!(report.reach.get("restore.during.newer_landed"), 1);
     }
 }
+
+/// The same race with a restore to an instant before the overwrite. The plan takes the key by the
+/// time it listed, and the content read is stamped 25 seconds after the instant. The restore must
+/// not answer with it: no excuse covers a commit made after the instant (docs/decisions/D675.md).
+#[test]
+fn an_as_of_restore_across_the_accepted_overwrite_gives_no_later_commit() {
+    for seed in [5, 224] {
+        let report = polled(seed);
+        assert_eq!(
+            report.reach.get("judge.torn_replace.outside_staged_delete"),
+            1
+        );
+    }
+}
