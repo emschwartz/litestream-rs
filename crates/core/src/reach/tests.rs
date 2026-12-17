@@ -1087,3 +1087,18 @@ fn a_drop_that_vouched_for_nothing_past_the_confirmed_id_owes_no_listing() {
     });
     assert_eq!(reach.state(), UploadState::ListFirst { confirmed: txid(2) });
 }
+
+/// The driver keeps one durable record. While the delete of a spent record keeps failing, the
+/// engine asks for a new one and the driver writes it over the old: nothing is left to delete, or
+/// the next try would delete the new record and a restart would not know the ids it covers.
+#[test]
+fn a_record_written_over_a_spent_one_leaves_nothing_to_delete() {
+    let mut takeovers = Takeovers::default();
+    takeovers.remember(record(3));
+    takeovers.spend(txid(4).unwrap());
+    assert_eq!(takeovers.spent(), Some(record(3)));
+    assert!(!takeovers.want(record(6)));
+    takeovers.remember(record(6));
+    assert_eq!(takeovers.spent(), None);
+    assert_eq!(takeovers.held(), Some(record(6)));
+}
