@@ -421,3 +421,177 @@ fn a_short_pass_compaction_that_follows_its_level_runs() {
     let tick = act_on_short(&mut rig, &mut actor, Due::Run(Job::Compact(job)), T0 + 2000);
     assert_eq!(outputs_at(&[tick], 1), vec![key]);
 }
+
+// Go v0.5.21 uploads a boundary snapshot to level 9 only: the replica holds L9 [1,k] and no
+// level-0 file for k (the local copy stays in the staging directory).
+
+/// Writes second by second like [write_through_compactions], and removes from the replica the
+/// level-0 file of each snapshot's last transaction as soon as the snapshot is published, which
+/// leaves the shape Go v0.5.21 writes. Returns every tick and the snapshots' last transactions.
+fn write_as_go_does(
+    rig: &mut Rig,
+    actor: &mut Actor,
+    from: i64,
+    until: i64,
+) -> (Vec<Tick>, Vec<u64>) {
+    let (mut seen, mut ends) = (Vec::new(), Vec::new());
+    for s in from..until {
+        let ticks = write_through_compactions(rig, actor, s, s + 1);
+        for tick in &ticks {
+            let Some(Event::Maintained {
+                event: MaintainedEvent::Snapshot(info),
+                ..
+            }) = event(tick)
+            else {
+                continue;
+            };
+            let end = info.key.range().max();
+            ends.push(end.get());
+            let l0: Vec<FileKey> = Rig::files(&rig.remote, Level::ZERO)
+                .iter()
+                .map(|f| f.key)
+                .filter(|key| key.range().max() == end)
+                .collect();
+            assert_eq!(l0, [FileKey::new(Level::ZERO, TxidRange::single(end))]);
+            block_on(rig.remote.inner.delete(&l0)).unwrap();
+        }
+        seen.extend(ticks);
+    }
+    (seen, ends)
+}
+
+fn held_hole(tick: &Tick) -> bool {
+    matches!(
+        event(tick),
+        Some(Event::Maintained {
+            event: MaintainedEvent::Waiting {
+                held: Some(crate::maintain::RetentionHold::Hole { .. })
+            },
+            ..
+        })
+    )
+}
+
+#[test]
+fn maintenance_over_a_level_nine_only_boundary_snapshot_holds_on_no_hole() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(quick_snapshots());
+    rig.settle(&mut actor, T0);
+    let (seen, ends) = write_as_go_does(&mut rig, &mut actor, 0, 330);
+    no_stop(&seen);
+    assert!(ends.len() >= 3, "{ends:?}");
+    let l0 = ranges_at(&rig, 0);
+    assert!(!l0.iter().any(|r| r.1 == ends[0]), "{l0:?}");
+    assert!(ends.iter().all(|end| *end > 1), "{ends:?}");
+    assert!(
+        !seen.iter().any(held_hole),
+        "{:?}",
+        seen.iter().filter(|t| held_hole(t)).count()
+    );
+    assert_eq!(actor.degraded(Task::Maintenance), None);
+    let latest = block_on(restore(
+        &rig.remote.inner,
+        RestoreTarget::Latest,
+        MemSink::new(),
+    ));
+    assert!(latest.is_ok(), "{:?}", latest.map(|_| ()));
+    let at_end = block_on(restore(
+        &rig.remote.inner,
+        RestoreTarget::Txid(Txid::new(ends[1]).unwrap()),
+        MemSink::new(),
+    ));
+    assert!(at_end.is_ok(), "{:?}", at_end.map(|_| ()));
+    let report = block_on(crate::verify(&rig.remote.inner, crate::Depth::Contents)).unwrap();
+    assert!(report.findings().is_empty(), "{:?}", report.findings());
+}
+
+/// The covered hole at a snapshot's end is no excuse for a real one after it.
+#[test]
+fn a_real_hole_after_a_level_nine_only_boundary_snapshot_still_holds() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(quick_snapshots());
+    rig.settle(&mut actor, T0);
+    let (seen, _) = write_as_go_does(&mut rig, &mut actor, 0, 35);
+    no_stop(&seen);
+    assert_eq!(actor.degraded(Task::Maintenance), None);
+    let one_max = ranges_at(&rig, 1).last().unwrap().1;
+    let above: Vec<FileInfo> = Rig::files(&rig.remote, Level::ZERO)
+        .into_iter()
+        .filter(|f| f.key.range().min().get() > one_max)
+        .collect();
+    assert!(above.len() >= 3, "{above:?}");
+    block_on(rig.remote.inner.delete(&[above[1].key])).unwrap();
+    let (seen, _) = write_as_go_does(&mut rig, &mut actor, 35, 95);
+    no_stop(&seen);
+    assert_eq!(
+        actor.degraded(Task::Maintenance).map(|d| d.cause),
+        Some(DegradedCause::ReplicaHole)
+    );
+    let latest = block_on(restore(
+        &rig.remote.inner,
+        RestoreTarget::Latest,
+        MemSink::new(),
+    ));
+    assert!(is_gap(&latest), "{:?}", latest.map(|_| ()));
+}
+
+/// A rig stopped right after its first boundary snapshot, with the replica in Go v0.5.21's
+/// shape.
+fn just_after_a_go_boundary() -> (Rig, u64) {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(quick_snapshots());
+    rig.settle(&mut actor, T0);
+    let (seen, ends) = write_as_go_does(&mut rig, &mut actor, 0, 16);
+    no_stop(&seen);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert!(ends[0] > 1);
+    (rig, ends[0])
+}
+
+fn snapshot_ends(rig: &Rig) -> Vec<u64> {
+    Rig::files(&rig.remote, Level::SNAPSHOT)
+        .iter()
+        .map(|f| f.key.range().max().get())
+        .collect()
+}
+
+/// A takeover keeps replicating from the staged copy of the boundary file (as with Go's meta
+/// directory) or from a fresh meta directory: no stop, no snapshot beyond the replica's.
+#[test]
+fn a_takeover_of_a_level_nine_only_boundary_snapshot_keeps_replicating() {
+    for fresh in [false, true] {
+        let (mut rig, k) = just_after_a_go_boundary();
+        let snapshots = snapshot_ends(&rig);
+        if fresh {
+            rig.staging = Counting::default();
+        }
+        let mut actor = Actor::new(quick_snapshots());
+        let mut seen = rig.settle(&mut actor, T0 + 17_000);
+        assert!(
+            seen.iter()
+                .any(|t| matches!(event(t), Some(Event::Booted { cause: None }))),
+            "fresh {fresh}: {seen:?}"
+        );
+        rig.commit(7);
+        seen.extend(rig.settle(&mut actor, T0 + 17_500));
+        assert_eq!(restored(&rig), 7, "fresh {fresh}");
+        seen.extend(write_as_go_does(&mut rig, &mut actor, 17, 40).0);
+        assert!(
+            seen.iter().all(|t| !matches!(t, Tick::Stopped(_))),
+            "fresh {fresh}: {seen:?}"
+        );
+        assert_eq!(snapshot_ends(&rig), snapshots, "fresh {fresh}, k {k}");
+        let latest = block_on(restore(
+            &rig.remote.inner,
+            RestoreTarget::Latest,
+            MemSink::new(),
+        ));
+        assert!(latest.is_ok(), "fresh {fresh}: {:?}", latest.map(|_| ()));
+        let report = block_on(crate::verify(&rig.remote.inner, crate::Depth::Contents)).unwrap();
+        assert!(
+            report.findings().is_empty(),
+            "fresh {fresh}: {:?}",
+            report.findings()
+        );
+    }
+}

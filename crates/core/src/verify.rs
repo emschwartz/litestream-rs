@@ -604,7 +604,8 @@ fn name_findings(inventory: &Inventory, findings: &mut Findings) -> PlanOutcome 
 }
 
 /// The history from [base] up to where [next] takes over, planned with every
-/// other snapshot hidden so [base] is what the chain starts from.
+/// other snapshot hidden so [base] is what the chain starts from. A chain that
+/// stops one short of [next]'s last transaction is whole: [next] holds that one.
 fn older_history(inventory: &Inventory, base: &FileInfo, next: &FileInfo, findings: &mut Findings) {
     let only_base = inventory
         .files()
@@ -621,6 +622,11 @@ fn older_history(inventory: &Inventory, base: &FileInfo, next: &FileInfo, findin
         next_starts,
     } = plan(&hidden, target)
     {
+        // Go v0.5.21 uploads a boundary snapshot to level 9 only, so no level-0
+        // file ends at its last transaction: the snapshot itself covers that one.
+        if have_through.next() == Some(next.key.range().max()) {
+            return;
+        }
         findings.push(Finding::Gap {
             snapshot: base.key,
             have_through,
