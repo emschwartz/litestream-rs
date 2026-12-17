@@ -106,16 +106,16 @@ fn broken(window: &IdleWindow) -> Option<Bound> {
 #[test]
 fn an_engine_at_rest_stages_nothing_and_checkpoints_nothing() {
     let mut window = IdleWindow::after(Rest::Until);
-    window.add(&stats(Some(Event::Idle)), Rest::Until, false);
+    window.add(&stats(Some(Event::Idle)), Rest::Until, false, false);
     assert_eq!(broken(&window), None);
     let mut staged = stats(Some(Event::Idle));
     staged.staging.commits = 1;
-    window.add(&staged, Rest::Until, false);
+    window.add(&staged, Rest::Until, false, false);
     assert_eq!(broken(&window), Some(Bound::IdleFiles));
     let mut checkpointed = stats(Some(Event::Idle));
     checkpointed.checkpoints = 1;
     let mut window = IdleWindow::after(Rest::Until);
-    window.add(&checkpointed, Rest::Until, false);
+    window.add(&checkpointed, Rest::Until, false, false);
     assert_eq!(broken(&window), Some(Bound::IdleCheckpoints));
 }
 
@@ -123,10 +123,10 @@ fn an_engine_at_rest_stages_nothing_and_checkpoints_nothing() {
 #[test]
 fn a_listing_after_a_wait_for_a_wal_change_is_unasked() {
     let mut window = IdleWindow::after(Rest::WalChange);
-    window.add(&stats(Some(Event::Idle)), Rest::Until, false);
-    window.add(&pass(1), Rest::WalChange, false);
+    window.add(&stats(Some(Event::Idle)), Rest::Until, false, false);
+    window.add(&pass(1), Rest::WalChange, false, false);
     assert_eq!(broken(&window), None);
-    window.add(&pass(1), Rest::WalChange, false);
+    window.add(&pass(1), Rest::WalChange, false, false);
     assert_eq!(broken(&window), Some(Bound::IdleLists));
 }
 
@@ -145,15 +145,15 @@ fn announced_waits_that_list_are_held_to_the_timers() {
     for last in [pass(2), deleted.clone(), abandoned] {
         let mut window = IdleWindow::after(Rest::Until);
         for _ in 0..5 {
-            window.add(&last, Rest::Until, false);
+            window.add(&last, Rest::Until, false, false);
         }
         for _ in 0..3 {
-            window.add(&pass(2), Rest::Working, false);
-            window.add(&put, Rest::Until, false);
-            window.add(&deleted, Rest::Until, true);
+            window.add(&pass(2), Rest::Working, false, false);
+            window.add(&put, Rest::Until, false, false);
+            window.add(&deleted, Rest::Until, true, false);
         }
         assert_eq!(broken(&window), None);
-        window.add(&last, Rest::Until, false);
+        window.add(&last, Rest::Until, false, false);
         assert_eq!(broken(&window), Some(Bound::IdleWakes));
     }
 }
@@ -164,10 +164,10 @@ fn announced_waits_that_list_are_held_to_the_timers() {
 fn waits_that_list_nothing_are_held_to_the_schedule() {
     let mut window = IdleWindow::after(Rest::Until);
     for _ in 0..26 {
-        window.add(&stats(Some(Event::Idle)), Rest::Until, false);
+        window.add(&stats(Some(Event::Idle)), Rest::Until, false, false);
     }
     assert_eq!(broken(&window), None);
-    window.add(&stats(Some(Event::Idle)), Rest::Until, false);
+    window.add(&stats(Some(Event::Idle)), Rest::Until, false, false);
     assert_eq!(broken(&window), Some(Bound::IdleWaits));
 }
 
@@ -179,10 +179,10 @@ fn files_put_at_rest_are_held_to_the_windows() {
     let mut put = pass(2);
     put.remote.commits = 1;
     for _ in 0..15 {
-        window.add(&put, Rest::Until, false);
+        window.add(&put, Rest::Until, false, false);
     }
     assert_eq!(broken(&window), None);
-    window.add(&put, Rest::Until, false);
+    window.add(&put, Rest::Until, false, false);
     assert_eq!(broken(&window), Some(Bound::IdlePuts));
 }
 
@@ -194,11 +194,51 @@ fn one_wait_buys_two_listing_passes() {
     let mut began = pass(2);
     began.remote.written_bytes = 10;
     for tick in [pass(2), began, pass(2), pass(10)] {
-        window.add(&tick, Rest::Working, false);
+        window.add(&tick, Rest::Working, false, false);
     }
     assert_eq!(broken(&window), None);
-    window.add(&pass(2), Rest::Until, false);
+    window.add(&pass(2), Rest::Until, false, false);
     assert_eq!(broken(&window), Some(Bound::IdlePasses));
+}
+
+/// A window that opens while a retention check is listing ends the wait for it before the engine can
+/// announce it, so the engine goes straight on: the check, a pass over the tails of the level that
+/// came due, and the whole listing that pass asks for (nightly seed 0x0000126d6ea45df4). Two
+/// passes after the window opened are still the most.
+#[test]
+fn a_window_that_opens_during_a_pass_buys_its_own_two() {
+    let mut window = IdleWindow::after(Rest::Until);
+    window.add(&pass(2), Rest::Working, false, true);
+    window.add(&pass(3), Rest::Working, false, false);
+    window.add(&pass(5), Rest::Working, false, false);
+    assert_eq!(broken(&window), None);
+    window.add(&pass(5), Rest::Working, false, false);
+    assert_eq!(broken(&window), Some(Bound::IdlePasses));
+}
+
+/// That seed's schedule and its three passes: every window but the snapshot's opened at the
+/// instant the first pass ended, and none during the other two.
+#[test]
+fn a_window_opens_where_go_truncates_to_it() {
+    let maintenance = lsr_core::Maintenance::new(
+        [3_964, 15_856, 79_280].map(Duration::from_millis).to_vec(),
+        Duration::from_millis(158_560),
+        Duration::from_millis(209_287),
+        lsr_core::L0Retention::After(Duration::from_millis(14_582)),
+    )
+    .unwrap();
+    let schedule = Schedule::of(&maintenance, Duration::from_secs(60));
+    let [check, tails, whole, done] = [
+        1_700_193_747_096,
+        1_700_193_747_120,
+        1_700_193_747_143,
+        1_700_193_747_164,
+    ]
+    .map(at);
+    assert!(schedule.opened(check, tails));
+    assert!(!schedule.opened(tails, whole));
+    assert!(!schedule.opened(whole, done));
+    assert!(!schedule.opened(tails, check));
 }
 
 #[test]

@@ -281,7 +281,25 @@ impl Schedule {
                 .collect(),
         }
     }
+
+    /// Whether a window opened after `began` and by `ended`: a pass that read its clock near
+    /// `began` may have taken it for closed.
+    #[must_use]
+    pub fn opened(&self, began: Timestamp, ended: Timestamp) -> bool {
+        self.windows.iter().any(|every| {
+            let every = i64::try_from(*every).unwrap_or(i64::MAX).max(1);
+            let window = |at: Timestamp| {
+                let since = at.unix_millis().saturating_add(WINDOWS_FROM_MILLIS);
+                since.div_euclid(every)
+            };
+            window(began) < window(ended)
+        })
+    }
 }
+
+/// The instant windows are counted from, in milliseconds before 1970: the start of year 1, as Go's
+/// `time.Truncate` counts them.
+const WINDOWS_FROM_MILLIS: i64 = 62_135_596_800_000;
 
 /// The most times timers of these periods come due within `spent`.
 fn due(periods: &[u64], spent: Duration) -> u64 {
@@ -292,16 +310,17 @@ fn due(periods: &[u64], spent: Duration) -> u64 {
     })
 }
 
-/// Ticks in a row that may list with neither a wait nor anything moved between them: a pass over
-/// the tails, and the whole listing it may ask for.
+/// Ticks in a row that may list with nothing moved, no wait and no window opening between them: a
+/// pass over the tails, and the whole listing it may ask for.
 const PASSES_A_WAKE: u64 = 2;
 
 /// The bounds on a stretch of ticks in which the app did nothing and the engine is at rest. A
 /// listing is billed, so each must answer to a wait the engine announced, and the waits to the
 /// engine's schedule: no listing after a wait for a WAL change, no more than [`PASSES_A_WAKE`]
-/// for one wait, and no more waits that listed and changed no file than the timers came due, nor
-/// waits of any kind than the timers and the windows did. Nor may jobs repeat: no more files go
-/// up than the windows came due.
+/// for one wait or one window that opened while the engine was busy with it (the wait for that
+/// window is over before it can be announced), and no more waits that listed and changed no file
+/// than the timers came due, nor waits of any kind than the timers and the windows did. Nor may
+/// jobs repeat: no more files go up than the windows came due.
 #[derive(Debug)]
 pub struct IdleWindow {
     staged: u64,
@@ -345,8 +364,9 @@ impl IdleWindow {
         }
     }
 
-    /// Adds one tick, which ended in `rest`; `removed` when the replica holds fewer files after it.
-    pub fn add(&mut self, stats: &TickStats, rest: Rest, removed: bool) {
+    /// Adds one tick, which ended in `rest`; `removed` when the replica holds fewer files after it,
+    /// `opened` when a window opened during it ([`Schedule::opened`]).
+    pub fn add(&mut self, stats: &TickStats, rest: Rest, removed: bool, opened: bool) {
         self.staged = self.staged.saturating_add(stats.staging.commits);
         self.checkpoints = self
             .checkpoints
@@ -369,7 +389,7 @@ impl IdleWindow {
             self.passes = self.passes.saturating_add(1);
             self.most_passes = self.most_passes.max(self.passes);
         }
-        if moved(stats) {
+        if moved(stats) || opened {
             self.passes = 0;
         }
         if (stats.remote.commits > 0 || removed) && std::mem::take(&mut self.idle_wake) {
