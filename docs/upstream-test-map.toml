@@ -655,7 +655,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestDB_DiskFullGaugeResetsOnOtherSyncErrors" = { reason = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and litestream_disk_full is not emitted: a full disk is not a cause the replicator distinguishes (the lsr-sidecar metrics module doc lists every Go series and why)." }
 "TestDB_ExceedsTruncateThreshold" = { counterpart = "lsr-core::checkpoint::tests::decide_follows_the_ladder" }
 "TestDB_IdleCheckpointSnapshotLoop" = { counterpart = ["lsr-core::checkpoint::tests::our_own_bump_frame_does_not_arm_the_time_trigger", "lsr-core::checkpoint::tests::an_idle_database_never_checkpoints_again"] }
-"TestDB_Issue994_RunawayDiskUsage" = { counterpart = ["lsr-core::actor::tests::prune_keeps_exactly_the_uncompacted_and_the_newest_staged_file", "lsr-sim::resources::tests::an_idle_window_wants_no_staged_file_no_checkpoint_and_no_unexplained_listing"] }
+"TestDB_Issue994_RunawayDiskUsage" = { counterpart = ["lsr-core::actor::tests::prune_keeps_exactly_the_uncompacted_and_the_newest_staged_file", "lsr-sim::resources::tests::an_engine_at_rest_stages_nothing_and_checkpoints_nothing"] }
 "TestDB_L0RetentionMetrics" = { reason = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and litestream_l0_retention_files_total is not emitted: retention keeps no per-pass counts (the lsr-sidecar metrics module doc lists every Go series and why)." }
 "TestDB_LastPageMatch_RejectsChangedWAL" = { counterpart = "lsr-core::recover::tests::rule_9_a_last_page_that_differs_snapshots" }
 "TestDB_LastPageMatch_ReusesVerifiedPage" = { reason = "@go-cache" }
@@ -754,7 +754,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestDB_MetaPath/Absolute" = { counterpart = ["lsr-compat::compat::handover::live::go::go_resumes_from_rust_meta", "lsr-compat::compat::handover::live::process::rust_resumes_from_go_meta_as_a_process"] }
 "TestDB_MetaPath/Relative" = { reason = "Go-only: the meta path of a relative database path is relative. Rust is given its staging directory by the caller; the Go layout inside it is covered by lsr-compat::handover go_resumes_from_rust_meta." }
 "TestDB_Monitor_LogsContextErrorFromReplicaClient" = { reason = "@go-context" }
-"TestDB_NoLTXFilesOnIdleSync" = { counterpart = ["lsr-core::actor::tests::idle_tick_does_no_io", "lsr-sim::resources::tests::an_idle_window_wants_no_staged_file_no_checkpoint_and_no_unexplained_listing"] }
+"TestDB_NoLTXFilesOnIdleSync" = { counterpart = ["lsr-core::actor::tests::idle_tick_does_no_io", "lsr-sim::resources::tests::an_engine_at_rest_stages_nothing_and_checkpoints_nothing"] }
 "TestDB_Path" = { reason = "Go-only: a path accessor on the Go DB type. Rust takes paths from the caller and names no database path of its own." }
 "TestDB_ResetLocalState" = { reason = "Go-only: DB.ResetLocalState clears the meta directory for `litestream reset`, a daemon command (phase 4, docs/PLAN.md section 1). Rust's engine recovers from a missing staging directory by itself (lsr-sim::faults meta_dir_deleted_mid_run)." }
 "TestDB_Snapshot" = { counterpart = "lsr-core::snapshot::tests::snapshot_equals_model" }
