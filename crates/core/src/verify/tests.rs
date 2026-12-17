@@ -719,6 +719,82 @@ fn a_dropped_finding_still_counts_towards_worst() {
     assert_eq!(worst, Some(Severity::Unrestorable));
 }
 
+// Go v0.5.21 uploads a boundary snapshot to level 9 only: no level-0 file
+// exists at the snapshot's last transaction. The snapshot covers that hole.
+fn go_boundary_replica() -> MemStore {
+    let store = MemStore::new();
+    snapshot(&store, 1);
+    for n in [2, 3, 4, 6, 7, 8] {
+        l0(&store, n);
+    }
+    snapshot(&store, 5);
+    store
+}
+
+#[test]
+fn a_level_nine_only_boundary_snapshot_is_no_hole() {
+    let store = go_boundary_replica();
+    for depth in [Depth::Names, Depth::Contents] {
+        let report = block_on(verify(&store, depth)).unwrap();
+        assert!(
+            report.findings().is_empty(),
+            "{depth:?}: {:?}",
+            report.findings()
+        );
+        assert!(matches!(report.latest(), PlanOutcome::Plan(chain) if chain.reaches() == txid(8)));
+    }
+    let at_five = block_on(crate::restore::restore(
+        &store,
+        crate::plan::RestoreTarget::Txid(txid(5)),
+        crate::restore::MemSink::new(),
+    ));
+    assert!(at_five.is_ok(), "{at_five:?}");
+    restore_outcome(&store).unwrap();
+}
+
+#[test]
+fn a_hole_before_a_level_nine_boundary_snapshot_is_still_older_history() {
+    // The snapshot [1,6] covers transaction 6 only: the missing 4 and 5 are
+    // real, and so is a missing 3 under a snapshot [1,5].
+    for (have, snap) in [(&[2, 3][..], 6), (&[2, 4][..], 5), (&[][..], 5)] {
+        let store = MemStore::new();
+        snapshot(&store, 1);
+        for n in have {
+            l0(&store, *n);
+        }
+        snapshot(&store, snap);
+        l0(&store, snap + 1);
+        let report = names(&store);
+        assert!(
+            report
+                .findings()
+                .iter()
+                .any(|f| matches!(f, Finding::Gap { snapshot, at_newest: false, .. } if *snapshot == key(9, 1, 1))),
+            "{have:?} {snap}: {:?}",
+            report.findings()
+        );
+    }
+}
+
+#[test]
+fn a_hole_after_a_level_nine_boundary_snapshot_is_still_a_gap_at_the_newest() {
+    let store = go_boundary_replica();
+    block_on(store.delete(&[key(0, 7, 7)])).unwrap();
+    let report = names(&store);
+    assert!(
+        report.findings().iter().any(|f| matches!(
+            f,
+            Finding::Gap {
+                at_newest: true,
+                ..
+            }
+        )),
+        "{:?}",
+        report.findings()
+    );
+    assert_eq!(report.worst(), Some(Severity::Unrestorable));
+}
+
 // Failing tests that demonstrate defects. Each pins
 // "worst is Unrestorable" to "restore(Latest) fails".
 
