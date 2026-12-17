@@ -46,7 +46,7 @@
 //!
 //! An `AsOf` plan takes a file by the time listed for it and reads it later by name, so each
 //! file read is held to the instant by its header too ([`StampedLater`]): other content may have gone
-//! under the name in between. A merged file's header carries its newest input's time and a
+//! under the name in between. A merged file's header carries its last input's time and a
 //! snapshot's the time it was made, as their listed times do, so neither is refused for its level.
 //!
 //! An `AsOf` instant inside a compacted file is refused unless
