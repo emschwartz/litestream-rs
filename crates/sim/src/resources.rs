@@ -282,8 +282,8 @@ impl Schedule {
         }
     }
 
-    /// Whether a window opened after `began` and by `ended`: what a pass that read its clock at
-    /// `began` took for closed.
+    /// Whether a window opened after `began` and by `ended`: a pass that read its clock near
+    /// `began` may have taken it for closed.
     #[must_use]
     pub fn opened(&self, began: Timestamp, ended: Timestamp) -> bool {
         self.windows.iter().any(|every| {
