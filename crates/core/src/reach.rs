@@ -265,8 +265,10 @@ impl Takeovers {
     }
 
     /// The driver handed in `record`: the newer of it and the one held stands, and an ask it
-    /// covers is answered.
+    /// covers is answered. It is the driver's one durable record, written over any spent one, so
+    /// no delete is owed: one would take this record.
     pub(crate) fn remember(&mut self, record: TakeoverRecord) {
+        self.spent = None;
         let held = self.held.filter(|held| held.txid() > record.txid());
         self.held = Some(held.unwrap_or(record));
         if self
