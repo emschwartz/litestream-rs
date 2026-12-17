@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/restore.rs b/crates/core/src/restore.rs
+--- a/crates/core/src/restore.rs
++++ b/crates/core/src/restore.rs
+@@ -850,7 +850,7 @@
+     let (rest, before) = match target {
+         RestoreTarget::Latest => (KeyTarget::Latest, None),
+         RestoreTarget::Txid(txid) => (KeyTarget::Txid(txid), None),
+-        RestoreTarget::AsOf(instant) => (KeyTarget::Txid(chain.reaches()), Some(instant)),
++        RestoreTarget::AsOf(_) => (KeyTarget::Txid(chain.reaches()), None),
+     };
+     let goal = Goal {
+         target: rest,

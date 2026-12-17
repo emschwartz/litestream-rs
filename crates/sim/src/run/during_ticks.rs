@@ -347,6 +347,7 @@ impl Runner {
                     | RestoreError::Store(_)
                     | RestoreError::File { .. }
                     | RestoreError::DatabaseChecksum { .. }
+                    | RestoreError::StampedLater(_)
                     | RestoreError::CreatedAtRepeated { .. }
                     | RestoreError::Sink { .. }
                     | RestoreError::Publish { .. } => {

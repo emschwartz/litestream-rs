@@ -50,7 +50,9 @@ fn staged_fixtures() -> Vec<Staged> {
         .collect()
 }
 
-/// The fixture's files in a bucket, each with its stored created-at time unless `with_created_at` is false.
+/// The fixture's files in a bucket, each with its stored created-at time unless `with_created_at`
+/// is false. The bucket dates each object at the time its file was written, as a store whose
+/// clock agrees with the writer's does.
 fn bucket_of(staged: &Staged, with_created_at: bool) -> (FakeS3, Vec<FileInfo>) {
     let dir = FsStore::new(staged.replica());
     let infos = block_on(Inventory::load(&dir)).unwrap().files().to_vec();
@@ -62,17 +64,16 @@ fn bucket_of(staged: &Staged, with_created_at: bool) -> (FakeS3, Vec<FileInfo>) 
             .join("ltx")
             .join(info.key.level().to_string())
             .join(info.key.file_name());
-        let created_at = info.created_at().unwrap().at().to_string();
+        let written = info.created_at().unwrap().at();
+        let created_at = written.to_string();
         let meta: &[(&str, &str)] = if with_created_at {
             &[("x-amz-meta-litestream-timestamp", created_at.as_str())]
         } else {
             &[]
         };
-        fake.put_raw(
-            &object_key(config.prefix(), &info.key),
-            fs::read(path).unwrap(),
-            meta,
-        );
+        let name = object_key(config.prefix(), &info.key);
+        fake.put_raw(&name, fs::read(path).unwrap(), meta);
+        fake.set_last_modified(&name, written);
     }
     (fake, infos)
 }
@@ -419,20 +420,21 @@ fn a_throttled_listing_is_retried() {
     assert_eq!(by_time(inventory.files()), by_time(&infos));
 }
 
-/// A dry run over a bucket without stored created-at times reads the exact created-at times an
-/// as-of plan needs, as the restore does, and names the chain the restore
-/// applies; it writes nothing.
+/// A dry run reads the exact created-at times an as-of plan needs, as the restore does, and names
+/// the chain the restore applies, or refuses as it does, over a bucket with stored created-at
+/// times and over one without; it writes nothing.
 #[test]
 fn dry_run_over_s3_plans_what_the_restore_applies() {
     let mut read_total = 0_u64;
     for fixture in all_fixtures().unwrap() {
         let manifest = Manifest::load(&fixture).unwrap();
         let staged = stage(&fixture, &manifest).unwrap();
-        for entry in &manifest.targets {
-            let Some(target) = entry.target.restore_target() else {
-                continue;
-            };
-            let (fake, _) = bucket_of(&staged, false);
+        let targets = manifest
+            .targets
+            .iter()
+            .filter_map(|entry| entry.target.restore_target());
+        for (target, stored) in targets.flat_map(|target| [(target, true), (target, false)]) {
+            let (fake, _) = bucket_of(&staged, stored);
             let store = s3_store(fake);
             let output = staged.output("out.db");
             let planned = block_on(plan_on(&store, &output, how(target)));

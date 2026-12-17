@@ -44,6 +44,11 @@
 //! counts as a vanished file. [Restored::created_at_read] reports how many were
 //! read, over every attempt. `Latest` and `Txid` read no created-at time.
 //!
+//! An `AsOf` plan takes a file by the time listed for it and reads it later by name, so each
+//! file read is held to the instant by its header too ([`StampedLater`]): other content may have gone
+//! under the name in between. A merged file's header carries its last input's time and a
+//! snapshot's the time it was made, as their listed times do, so neither is refused for its level.
+//!
 //! An `AsOf` instant inside a compacted file is refused unless
 //! [RestoreOptions::as_of_inside] is [AsOfInside::TakeEarlier]; then the plan's
 //! chain is applied and [Restored::inside_file] names the file that straddled.
@@ -303,6 +308,14 @@ pub enum RestoreError {
         /// The file missing on the last attempt.
         missing: FileKey,
     },
+    /// A planned file was written at or after the instant, by its header: the same file in two
+    /// plans, or the last of [MAX_ATTEMPTS] starts over.
+    #[error(
+        "{0}; if another process is writing to the replica, run the restore again; if that does \
+         not help, the replica's file times are wrong: restore by transaction, or to a time after \
+         the one in the file"
+    )]
+    StampedLater(StampedLater),
     /// Every file verified, but the database they built is not the one the
     /// last file's trailer says it is: the chain does not add up (overlapping
     /// files from diverged writers, or a compactor bug).
@@ -340,7 +353,45 @@ pub enum RestoreError {
     },
 }
 
-/// What a restore did when a file it planned was gone, reported as it happens
+/// A file an `AsOf` restore planned whose header says it was written at or after the instant: the
+/// file, or one it was merged from, was put again with other content after the plan, or the time
+/// listed for it is wrong (docs/decisions/D675.md).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Error)]
+#[error(
+    "{key} was planned for a restore to {instant}, but its header says it was written at {stamped}"
+)]
+pub struct StampedLater {
+    key: FileKey,
+    stamped: Timestamp,
+    instant: Timestamp,
+}
+
+impl StampedLater {
+    /// `info`'s file against the instant its plan was held to, if any: the same strict comparison the
+    /// planner makes of the listed time. A file that records no time is taken whatever its header
+    /// says (docs/decisions/D396.md).
+    fn check(info: &FileInfo, header: &Header, before: Option<Timestamp>) -> Result<(), Self> {
+        let stamped = header.fields().timestamp;
+        match before {
+            Some(instant) if stamped >= instant && info.listed_at().non_zero().is_some() => {
+                Err(Self {
+                    key: info.key,
+                    stamped,
+                    instant,
+                })
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// The file.
+    #[must_use]
+    pub const fn key(&self) -> FileKey {
+        self.key
+    }
+}
+
+/// What a restore did when a file it planned was gone, or no longer the one planned, reported as it happens
 /// ([restore_noting]) so a long restore says why it is reading again.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Replan {
@@ -370,6 +421,9 @@ pub enum Replan {
         /// Why the files after it are no plan.
         outcome: PlanOutcome,
     },
+    /// The file was written at or after the instant: the database is emptied and the restore
+    /// starts over on a fresh listing.
+    StampedLater(StampedLater),
 }
 
 /// A [PlanOutcome] that is not a plan: why the replica has no exact answer.
@@ -483,7 +537,15 @@ enum Abort {
     /// read that races a writer's rename may miss a file and see a later one. Plan again
     /// on a fresh listing; a gap every attempt shows is the replica's.
     Gap(PlanOutcome),
+    /// A planned file was written at or after the instant: plan again on a fresh listing.
+    StampedLater(StampedLater),
     Fatal(RestoreError),
+}
+
+impl From<StampedLater> for Abort {
+    fn from(file: StampedLater) -> Self {
+        Self::StampedLater(file)
+    }
 }
 
 impl From<RestoreError> for Abort {
@@ -495,6 +557,18 @@ impl From<RestoreError> for Abort {
 /// The file applied last, which fixes the page size and checksum for the next.
 type Previous<'a> = Option<&'a Verified>;
 
+/// What an attempt's files are for, kept when the rest of them is planned again.
+#[derive(Clone, Copy)]
+struct Goal {
+    /// What the rest is planned toward: the first plan's target, an instant fixed to the
+    /// transaction its plan reached, so the answer stays the state the instant was given.
+    target: KeyTarget,
+    /// The instant of an `AsOf` target, which every file read is held to ([StampedLater]).
+    before: Option<Timestamp>,
+    /// The first plan's straddling file, when it was accepted.
+    inside_file: Option<FileKey>,
+}
+
 /// A restore cut short after its first files, with what it needs to plan the rest.
 struct Resume {
     /// The files applied: the sink holds the database they built and nothing else.
@@ -505,11 +579,7 @@ struct Resume {
     skipped: usize,
     /// The file that was gone.
     missing: FileKey,
-    /// What the rest is planned toward: the first plan's target, an instant fixed to the
-    /// transaction its plan reached, so the answer stays the state the instant was given.
-    target: KeyTarget,
-    /// The first plan's straddling file, when it was accepted.
-    inside_file: Option<FileKey>,
+    goal: Goal,
 }
 
 /// Why the files after a kept part are no plan, and the listing that showed it.
@@ -669,6 +739,11 @@ pub(crate) async fn restore_within<S: ObjectStore, K: DatabaseSink>(
                 note(&Replan::Restart { missing });
                 sink.reset().map_err(sink_fault(SinkOp::Reset))?;
             }
+            Err(Abort::StampedLater(file)) => {
+                retries.stamped_later(file)?;
+                note(&Replan::StampedLater(file));
+                sink.reset().map_err(sink_fault(SinkOp::Reset))?;
+            }
             // A gap stops the plan before the first file: nothing to reset.
             Err(Abort::Gap(outcome)) => retries.gap(outcome)?,
         }
@@ -683,6 +758,7 @@ struct Retries {
     vanished: u8,
     gaps: u8,
     tails: u8,
+    stamped_later: Option<StampedLater>,
 }
 
 impl Retries {
@@ -692,6 +768,7 @@ impl Retries {
             vanished: 0,
             gaps: 0,
             tails: 0,
+            stamped_later: None,
         }
     }
 
@@ -705,6 +782,19 @@ impl Retries {
     fn tail(&mut self, missing: FileKey, attempt: u8) -> Result<(), RestoreError> {
         self.tails = self.tails.saturating_add(1);
         exhausted(self.tails, MAX_TAIL_PLANS, missing, attempt)
+    }
+
+    /// Counts one start over as [Self::vanished] does. The same file met twice ends the restore at
+    /// once: the second plan was made after that content was written and still led to it, so the
+    /// replica's times are most likely wrong for good, and another attempt would only download the
+    /// files before it again.
+    fn stamped_later(&mut self, file: StampedLater) -> Result<(), RestoreError> {
+        let again = self.stamped_later.replace(file) == Some(file);
+        self.vanished = self.vanished.saturating_add(1);
+        if again || self.vanished >= self.limit {
+            return Err(RestoreError::StampedLater(file));
+        }
+        Ok(())
     }
 
     fn gap(&mut self, outcome: PlanOutcome) -> Result<(), RestoreError> {
@@ -758,12 +848,17 @@ async fn attempt_once<S: ObjectStore, K: DatabaseSink>(
         Err(gap @ PlanOutcome::Gap { .. }) => return Err(Abort::Gap(gap)),
         Err(other) => return Err(RestoreError::NoPlan(NoPlan(other)).into()),
     };
-    let rest = match target {
-        RestoreTarget::Latest => KeyTarget::Latest,
-        RestoreTarget::Txid(txid) => KeyTarget::Txid(txid),
-        RestoreTarget::AsOf(_) => KeyTarget::Txid(chain.reaches()),
+    let (rest, before) = match target {
+        RestoreTarget::Latest => (KeyTarget::Latest, None),
+        RestoreTarget::Txid(txid) => (KeyTarget::Txid(txid), None),
+        RestoreTarget::AsOf(instant) => (KeyTarget::Txid(chain.reaches()), Some(instant)),
     };
-    apply_chain(store, chain, None, rest, inside_file, sink, bytes_read).await
+    let goal = Goal {
+        target: rest,
+        before,
+        inside_file,
+    };
+    apply_chain(store, chain, None, goal, sink, bytes_read).await
 }
 
 /// The rest of a restore cut short after a kept part: a fresh listing, a plan of the files after
@@ -782,12 +877,11 @@ async fn attempt_tail<S: ObjectStore, K: DatabaseSink>(
         last,
         skipped,
         missing,
-        target,
-        inside_file,
+        goal,
     } = resume;
     let kept = applied.reaches();
     let done = applied.files().len();
-    let chain = match plan_after(&listing, applied, target).into_chain() {
+    let chain = match plan_after(&listing, applied, goal.target).into_chain() {
         Ok(chain) => chain,
         Err(outcome) => {
             return Err(Abort::NoTail(Box::new(TailGone {
@@ -802,8 +896,7 @@ async fn attempt_tail<S: ObjectStore, K: DatabaseSink>(
         store,
         chain,
         Some((done, skipped, last)),
-        target,
-        inside_file,
+        goal,
         sink,
         bytes_read,
     )
@@ -891,25 +984,25 @@ fn verify_end_state<K: DatabaseSink>(sink: &mut K, last: &Verified) -> Result<()
 /// Applies `chain` into `sink`, from its start ([`start`]), or after the `kept` files already
 /// settled (how many, how many of those were skipped, and the last applied). A file gone before
 /// any of it was read, after the first, ends the attempt with the files before it kept
-/// ([Abort::Kept]), planned on toward `rest`.
+/// ([Abort::Kept]), planned on toward `goal`.
 async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
     store: &S,
     chain: ContiguousChain,
     kept: Option<(usize, usize, Verified)>,
-    rest: KeyTarget,
-    inside_file: Option<FileKey>,
+    goal: Goal,
     sink: &mut K,
     bytes_read: &mut u64,
 ) -> Result<Applied, Abort> {
     let (done, skipped, mut last) = match kept {
         Some(kept) => kept,
-        None => start(store, &chain, sink, bytes_read).await?,
+        None => start(store, &chain, goal.before, sink, bytes_read).await?,
     };
     {
         let mut files = window::Lookahead::new(store, chain.files(), done);
         while let Some((index, info, mut stream)) = files.next_file() {
             let before = *bytes_read;
-            match apply_file(info.key, &mut *stream, Some(&last), sink, bytes_read).await {
+            let held = (Some(&last), goal.before);
+            match apply_file(info, &mut *stream, held, sink, bytes_read).await {
                 Ok(verified) => last = verified,
                 // Nothing of the missing file reached the sink, which holds exactly the files
                 // before it; a file gone part-way leaves pages no file vouches for.
@@ -922,8 +1015,7 @@ async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
                         last,
                         skipped,
                         missing,
-                        target: rest,
-                        inside_file,
+                        goal,
                     })));
                 }
                 Err(abort) => return Err(abort),
@@ -935,7 +1027,7 @@ async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
     Ok(Applied {
         chain,
         last,
-        inside_file,
+        inside_file: goal.inside_file,
         skipped,
     })
 }
@@ -950,6 +1042,7 @@ async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
 async fn start<S: ObjectStore, K: DatabaseSink>(
     store: &S,
     chain: &ContiguousChain,
+    before: Option<Timestamp>,
     sink: &mut K,
     bytes_read: &mut u64,
 ) -> Result<(usize, usize, Verified), Abort> {
@@ -957,14 +1050,14 @@ async fn start<S: ObjectStore, K: DatabaseSink>(
         .whole_candidate()
         .and_then(|index| Some((index, chain.files().get(index)?)));
     if let Some((index, info)) = candidate {
-        if let Some(verified) = apply_whole(store, info, sink, bytes_read).await? {
+        if let Some(verified) = apply_whole(store, info, before, sink, bytes_read).await? {
             return Ok((index.saturating_add(1), index, verified));
         }
         sink.reset().map_err(sink_fault(SinkOp::Reset))?;
     }
     let snapshot = chain.snapshot();
     let mut stream = window::stream(store, snapshot);
-    let base = apply_file(snapshot.key, &mut *stream, None, sink, bytes_read).await?;
+    let base = apply_file(snapshot, &mut *stream, (None, before), sink, bytes_read).await?;
     Ok((1, 0, base))
 }
 
@@ -975,6 +1068,7 @@ async fn start<S: ObjectStore, K: DatabaseSink>(
 async fn apply_whole<S: ObjectStore, K: DatabaseSink>(
     store: &S,
     info: &FileInfo,
+    before: Option<Timestamp>,
     sink: &mut K,
     bytes_read: &mut u64,
 ) -> Result<Option<Verified>, Abort> {
@@ -984,17 +1078,19 @@ async fn apply_whole<S: ObjectStore, K: DatabaseSink>(
     let applied = read
         .read_verified_from(&mut *window::stream(store, info), |event| match event {
             Event::Header(header) if header.txids() != key.range() => {
-                Err(Some(RestoreError::File {
+                Err(Some(Abort::Fatal(RestoreError::File {
                     key,
                     fault: FileFault::RangeMismatch {
                         header: header.txids(),
                     },
-                }))
+                })))
             }
-            Event::Header(_) => Ok(()),
+            Event::Header(header) => {
+                StampedLater::check(info, &header, before).map_err(|file| Some(file.into()))
+            }
             Event::Page(page) if pages.take(page.pgno(), page.size()) => sink
                 .write_page(page)
-                .map_err(|err| Some(sink_fault(SinkOp::WritePage)(err))),
+                .map_err(|err| Some(sink_fault(SinkOp::WritePage)(err).into())),
             Event::Page(_) => Err(None),
         })
         .await;
@@ -1002,7 +1098,7 @@ async fn apply_whole<S: ObjectStore, K: DatabaseSink>(
     let verified = match applied {
         Ok(verified) => verified,
         Err(ReadFault::Rejected(None)) => return Ok(None),
-        Err(ReadFault::Rejected(Some(err))) => return Err(Abort::Fatal(err)),
+        Err(ReadFault::Rejected(Some(abort))) => return Err(abort),
         Err(ReadFault::Store(err)) => return Err(read_abort(key, ReadFault::Store(err))),
         Err(ReadFault::Decode(err)) => return Err(read_abort(key, ReadFault::Decode(err))),
     };
@@ -1050,7 +1146,7 @@ fn not_empty(key: FileKey, last: &Verified) -> Result<(), RestoreError> {
     Ok(())
 }
 
-fn read_abort(key: FileKey, fault: ReadFault<RestoreError>) -> Abort {
+fn read_abort(key: FileKey, fault: ReadFault<Abort>) -> Abort {
     match fault {
         ReadFault::Store(StoreError::NotFound { .. }) => Abort::Vanished(key),
         ReadFault::Store(err) => Abort::Fatal(RestoreError::Store(err)),
@@ -1058,20 +1154,22 @@ fn read_abort(key: FileKey, fault: ReadFault<RestoreError>) -> Abort {
             key,
             fault: FileFault::Decode(err),
         }),
-        ReadFault::Rejected(err) => Abort::Fatal(err),
+        ReadFault::Rejected(abort) => abort,
     }
 }
 
+/// Applies one file, held to the file before it and to the instant of an `AsOf` target.
 async fn apply_file<K: DatabaseSink>(
-    key: FileKey,
+    info: &FileInfo,
     stream: &mut (dyn ReadStream + '_),
-    previous: Previous<'_>,
+    held: (Previous<'_>, Option<Timestamp>),
     sink: &mut K,
     bytes_read: &mut u64,
 ) -> Result<Verified, Abort> {
+    let key = info.key;
     let mut read = LtxRead::new(key, chunk_len());
     let applied = read
-        .read_verified_from(stream, |event| on_event(key, previous, sink, event))
+        .read_verified_from(stream, |event| on_event(info, held, sink, event))
         .await;
     *bytes_read = bytes_read.saturating_add(read.bytes_read());
     let verified = applied.map_err(|fault| read_abort(key, fault))?;
@@ -1079,19 +1177,25 @@ async fn apply_file<K: DatabaseSink>(
     Ok(verified)
 }
 
-/// One decoder event of file `key` into `sink`: the header checked against the file before
-/// it, a page written.
+/// One decoder event of a file into `sink`: the header checked against what the file is held
+/// to, a page written.
 fn on_event<K: DatabaseSink>(
-    key: FileKey,
-    previous: Previous<'_>,
+    info: &FileInfo,
+    (previous, before): (Previous<'_>, Option<Timestamp>),
     sink: &mut K,
     event: Event<'_>,
-) -> Result<(), RestoreError> {
+) -> Result<(), Abort> {
     match event {
         Event::Header(header) => {
-            check_header(key, &header, previous).map_err(|fault| RestoreError::File { key, fault })
+            let key = info.key;
+            check_header(key, &header, previous)
+                .map_err(|fault| RestoreError::File { key, fault })?;
+            Ok(StampedLater::check(info, &header, before)?)
         }
-        Event::Page(page) => sink.write_page(page).map_err(sink_fault(SinkOp::WritePage)),
+        Event::Page(page) => {
+            let written = sink.write_page(page);
+            Ok(written.map_err(sink_fault(SinkOp::WritePage))?)
+        }
     }
 }
 
