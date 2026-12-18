@@ -11,6 +11,11 @@ pub enum Scenario {
     VacuumShrink,
     /// The small history with every file covering one mid-chain TXID deleted.
     MidChainGap,
+    /// The small history, then a restart: Go stops, the application commits and truncates the
+    /// WAL, and Go starts again. It cannot follow the reset, so it takes a snapshot at boot;
+    /// from v0.5.21 (upstream #1514) that snapshot is on level 9 only, so the replica holds
+    /// L9 [1, k] with no level-0 file at k, in the middle of its history.
+    BoundarySnapshot,
 }
 
 /// One workload step; every step ends committed.
@@ -34,11 +39,12 @@ pub enum Step {
 
 impl Scenario {
     /// Every scenario.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Small4096,
         Self::Page16384,
         Self::VacuumShrink,
         Self::MidChainGap,
+        Self::BoundarySnapshot,
     ];
 
     /// The directory name of the scenario.
@@ -48,6 +54,7 @@ impl Scenario {
             Self::Page16384 => "page-16384",
             Self::VacuumShrink => "vacuum-shrink",
             Self::MidChainGap => "mid-chain-gap",
+            Self::BoundarySnapshot => "boundary-snapshot",
         }
     }
 
@@ -60,7 +67,9 @@ impl Scenario {
     pub const fn page_size(self) -> u32 {
         match self {
             Self::Page16384 => 16384,
-            Self::Small4096 | Self::VacuumShrink | Self::MidChainGap => 4096,
+            Self::Small4096 | Self::VacuumShrink | Self::MidChainGap | Self::BoundarySnapshot => {
+                4096
+            }
         }
     }
 
@@ -71,7 +80,13 @@ impl Scenario {
             Self::Page16384 => 0x16,
             Self::VacuumShrink => 0xAC,
             Self::MidChainGap => 0x6A9,
+            Self::BoundarySnapshot => 0xB5,
         }
+    }
+
+    /// Whether the run stops Go after the steps and starts it again on a truncated WAL.
+    pub const fn restarts_go(self) -> bool {
+        matches!(self, Self::BoundarySnapshot)
     }
 
     /// Whether the scenario deletes a mid-chain file after the run.
@@ -84,7 +99,7 @@ impl Scenario {
     pub fn steps(self) -> Vec<Step> {
         let scratch = match self {
             Self::VacuumShrink => 300,
-            Self::Small4096 | Self::Page16384 | Self::MidChainGap => 24,
+            Self::Small4096 | Self::Page16384 | Self::MidChainGap | Self::BoundarySnapshot => 24,
         };
         vec![
             Step::Insert(40),

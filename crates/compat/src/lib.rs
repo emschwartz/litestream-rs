@@ -96,8 +96,8 @@ pub use manifest::{
 pub use pages::{PageDigest, hash_pages, integrity_check};
 pub use remote::Remote;
 pub use replica::{
-    Listing, ReplicaFile, Summary, l0_starting_at, list, newest_l0, newest_txid, parse_rel, rel_of,
-    summarize, summarize_bytes,
+    Listing, ReplicaFile, Summary, boundary_snapshot_ends, l0_starting_at, list, newest_l0,
+    newest_txid, parse_rel, rel_of, summarize, summarize_bytes,
 };
 pub use replicator::{Kind, Replicator, UP_LINE, lsr_binary, wait_until};
 pub use rsrestore::{Staged, chain_files, copy_tree, restore_replica, restore_replica_with, stage};

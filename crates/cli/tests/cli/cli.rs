@@ -1397,6 +1397,36 @@ fn a_url_restore_with_a_timestamp_outside_a_non_empty_replica_is_refused() {
     assert!(!output.exists());
 }
 
+/// Go v0.5.21 (upstream #1700) refuses `-txid` together with `-timestamp` right after it reads
+/// the flags, before it looks at the replica or the output, so an output that already exists does
+/// not change the answer.
+#[test]
+fn a_restore_with_a_txid_and_a_timestamp_is_refused_before_the_output_is_looked_at() {
+    let (staged, _) = small_fixture();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("file://{}", staged.replica().display());
+    let output = dir.path().join("out.db");
+    fs::write(&output, b"not a database").expect("an existing output");
+    let run = lsr(&[
+        "restore",
+        "-txid",
+        "0000000000000001",
+        "-timestamp",
+        "2026-01-01T00:00:00Z",
+        "-o",
+        path_str(&output),
+        &url,
+    ]);
+    assert_ne!(run.code, 0, "{}", run.stdout);
+    assert!(
+        run.stderr
+            .contains("cannot specify index & timestamp to restore"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(fs::read(&output).expect("read"), b"not a database");
+}
+
 /// `lsr trust-local <db>` records a takeover through the replica's newest transaction in the
 /// database's meta directory.
 #[test]

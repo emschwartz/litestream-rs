@@ -65,9 +65,6 @@ pub struct RestoreArgs {
     pub force: bool,
     /// `-parallelism` was given; Go warns that it has no effect.
     pub parallelism: bool,
-    /// A non-zero `-txid` and a `-timestamp` both: Go refuses them only when it plans or
-    /// restores, after the config, the skip and the output checks, so the run does too.
-    pub txid_and_timestamp: bool,
     /// `-timestamp` was given, with or without a `-txid`.
     pub timestamp_given: bool,
 }
@@ -268,8 +265,13 @@ pub fn parse(args: &[String]) -> Result<Inspect<Box<RestoreArgs>>, UsageError> {
         }
     };
     let target = target(&set)?;
-    let txid_and_timestamp = matches!(target, RestoreTarget::Txid(_))
-        && set.value("timestamp").is_some_and(|t| !t.is_empty());
+    // Go v0.5.21 (upstream #1700) refuses the two together as soon as it has read the flags,
+    // before it looks at the replica or the output. Earlier releases did so at the plan.
+    if matches!(target, RestoreTarget::Txid(_))
+        && set.value("timestamp").is_some_and(|t| !t.is_empty())
+    {
+        return Err(UsageError::GoTxidAndTimestamp);
+    }
     let as_of_inside = match (set.boolean("allow-earlier")?, target) {
         (false, _) => AsOfInside::Refuse,
         (true, RestoreTarget::AsOf(_)) => AsOfInside::TakeEarlier,
@@ -299,7 +301,6 @@ pub fn parse(args: &[String]) -> Result<Inspect<Box<RestoreArgs>>, UsageError> {
         json: set.boolean("json")?,
         force: set.boolean("force")?,
         parallelism: set.visited("parallelism"),
-        txid_and_timestamp,
         timestamp_given: set.value("timestamp").is_some_and(|t| !t.is_empty()),
     })))
 }
@@ -362,7 +363,7 @@ pub(super) fn s3_flag_given(set: &Set) -> Result<Option<&'static str>, UsageErro
 }
 
 /// `-txid` and `-timestamp`. Go's zero txid means the latest; with both, the txid is kept
-/// and [`RestoreArgs::txid_and_timestamp`] says the run must refuse.
+/// and [`parse`] refuses the pair.
 fn target(set: &Set) -> Result<RestoreTarget, UsageError> {
     let timestamp = match set.value("timestamp").filter(|t| !t.is_empty()) {
         Some(text) => {

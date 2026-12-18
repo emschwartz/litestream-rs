@@ -29,6 +29,11 @@ const NOT_BUILT: &[&str] = &[
     "litestream_validation_checks_total",
     "litestream_last_validation_success",
     "litestream_last_validation_success_timestamp_seconds",
+    // Go v0.5.21 (upstream #1011) counts the files and bytes of its local meta directory. lsr's
+    // staging holds unconfirmed files only, so the same gauges would read near zero
+    // (docs/differences-from-go.md).
+    "litestream_ltx_files",
+    "litestream_ltx_bytes",
 ];
 
 /// `lsr`'s families Go serves only for what the healthy run does not produce: Go's file replica

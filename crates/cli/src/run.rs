@@ -644,7 +644,6 @@ async fn restore_command(args: Box<RestoreArgs>) -> Result<Done, CliError> {
         json,
         force,
         parallelism,
-        txid_and_timestamp,
         timestamp_given,
     } = *args;
     let url_timestamp = timestamp_given && matches!(from, RestoreFrom::Url(_));
@@ -660,7 +659,6 @@ async fn restore_command(args: Box<RestoreArgs>) -> Result<Done, CliError> {
         } else {
             Existing::Empty
         },
-        txid_and_timestamp,
         url_timestamp,
     };
     let (opening, output) = match resolve_from(from, output, if_db_not_exists)? {
@@ -1041,7 +1039,6 @@ struct How {
     integrity_check: IntegrityCheck,
     if_replica_exists: bool,
     existing: Existing,
-    txid_and_timestamp: bool,
     /// A `-timestamp` with a replica URL: Go's `loadFromURL` then fails on an empty replica
     /// first (`CalcRestoreTarget`, "no backups found"). From v0.5.21 (upstream #1700)
     /// `-if-replica-exists` turns that failure into a skip; a dry run still fails.
@@ -1069,7 +1066,6 @@ async fn restore_on<S: ObjectStore>(
         integrity_check,
         if_replica_exists,
         existing,
-        txid_and_timestamp,
         url_timestamp,
     } = how;
     if empty_for_timestamp(store, url_timestamp).await? {
@@ -1094,9 +1090,6 @@ async fn restore_on<S: ObjectStore>(
         // A replicator started on the restored database builds on the replica it came from,
         // through the takeover record, which the database's config says where to put.
         let sink = FileSink::create_over(output, existing)?.with_integrity_check(integrity_check);
-        if txid_and_timestamp {
-            return Err(UsageError::GoTxidAndTimestamp.into());
-        }
         let options = RestoreOptions { as_of_inside };
         let restored = restore_noting(store, target, options, sink, note_replan).await?;
         if let Some(meta) = meta {
@@ -1199,9 +1192,6 @@ async fn plan_on<S: ObjectStore>(store: &S, output: &Path, how: How) -> Result<F
     // are listed for --clear-journal-files, when they can be.
     if empty_for_timestamp(store, how.url_timestamp).await? {
         return Err(CliError::NoBackupsFound);
-    }
-    if how.txid_and_timestamp {
-        return Err(UsageError::GoTxidAndTimestamp.into());
     }
     let journal_files_to_remove = preflight(output).unwrap_or_default();
     // As the restore does: a listing that shows a gap may have raced a writer's rename (a

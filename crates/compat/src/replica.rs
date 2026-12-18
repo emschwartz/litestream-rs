@@ -118,14 +118,46 @@ pub fn list(replica: &Path) -> Result<Listing, CompatError> {
     Ok(out)
 }
 
+/// The transactions after the first where a level-0 file holds every page: the full image Go
+/// writes at a boot it cannot follow a WAL reset at (a boundary snapshot). Go v0.5.21 (upstream
+/// #1514) uploads only the first snapshot, [1, 1], to level 9; every later one stays a level-0
+/// file named [k, k].
+///
+/// # Errors
+/// [`CompatError`] when a listing or a read fails.
+pub fn boundary_snapshot_ends(replica: &Path) -> Result<Vec<u64>, CompatError> {
+    let mut ends = Vec::new();
+    for file in list(replica)?.files {
+        let end = file.key.range().max().get();
+        if file.key.level() != Level::ZERO || end <= 1 {
+            continue;
+        }
+        if summarize(&replica.join(&file.rel))?.is_some_and(|s| s.holds_every_page()) {
+            ends.push(end);
+        }
+    }
+    Ok(ends)
+}
+
 /// The newest level-0 file and its header; `None` when there is none yet or it vanished
 /// between listing and reading (compaction deletes level-0 files).
 pub fn newest_l0(replica: &Path) -> Result<Option<Header>, CompatError> {
+    newest_header(replica, |level| level == Level::ZERO)
+}
+
+/// The header of the file that ends the furthest, on level 0 or the snapshot level: Go
+/// v0.5.21 (upstream #1514) uploads a boundary snapshot to level 9 only, so the newest
+/// transaction of a replica can have no level-0 file. `None` as for [`newest_l0`].
+pub fn newest_l0_or_snapshot(replica: &Path) -> Result<Option<Header>, CompatError> {
+    newest_header(replica, |level| level == Level::ZERO || level.is_snapshot())
+}
+
+fn newest_header(replica: &Path, wanted: fn(Level) -> bool) -> Result<Option<Header>, CompatError> {
     let listing = list(replica)?;
     let Some(file) = listing
         .files
         .iter()
-        .filter(|f| f.key.level() == Level::ZERO)
+        .filter(|f| wanted(f.key.level()))
         .max_by_key(|f| f.key.range().max())
     else {
         return Ok(None);
