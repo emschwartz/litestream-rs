@@ -16,16 +16,16 @@
 //! `docs/decisions/D321.md` ruling b). The judges hold that range, and only it, to less:
 //!
 //! - **The range.** From the lowest level-0 transaction the other writer ever put, up to the
-//!   newest transaction of the first snapshot the engine reads from its database after the other
-//!   writer's last put and at or past the newest transaction of its files, that transaction
-//!   included: a file the other writer put at the same transaction still stands beside the
-//!   snapshot, and a restore may take either. A restore past the snapshot starts from it and reads
-//!   only the engine's own later files, unless a merged file reaches from at or below the
+//!   newest transaction of the lowest standing snapshot the engine read from its database after
+//!   the other writer's last put and at or past the newest transaction of its files, that
+//!   transaction included: a file the other writer put at the same transaction still stands beside
+//!   the snapshot, and a restore may take either. A restore past the snapshot starts from it and
+//!   reads only the engine's own later files, unless a merged file reaches from at or below the
 //!   snapshot's end to past it: that one may hold the other writer's pages, and a restore lays them
-//!   over the snapshot. A snapshot ends nothing while such a file stands. It takes no operator: an engine that went on without
-//!   seeing the writer, or a fresh one, ends the range the same way
-//!   (`docs/decisions/D717.md`). Targets outside it are judged at full strictness and counted as
-//!   clean.
+//!   over the snapshot. A snapshot ends nothing while such a file stands, nor once it is deleted.
+//!   It takes no operator: an engine that went on without seeing the writer, or a fresh one, ends
+//!   the range the same way (`docs/decisions/D717.md`). Targets outside it are judged at full
+//!   strictness and counted as clean.
 //! - **Inside it** a restore is sound (a state the application committed), refused (a typed
 //!   refusal), or wrong. The excuse for wrong is the engine's own signal by its deadline: a
 //!   running engine whose whole listing shows a file of the other writer's it can tell from its
@@ -40,7 +40,7 @@
 //! run.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lsr_core::{FileKey, Level, RestoreTarget};
 use lsr_ltx::{Txid, TxidRange};
@@ -107,38 +107,36 @@ impl Taint {
     #[must_use]
     pub fn span(&self, recorder: &RecorderLog) -> Option<Span> {
         let (from, top, last) = self.put?;
-        // The snapshots the engine has put and not deleted: with none, the next one may be merged
-        // from level 0 (docs/decisions/D205.md), the other writer's files among its inputs.
-        let mut held = BTreeSet::new();
         // A snapshot that landed late may have been sent before the other writer's last put, and the
         // engine deletes one the store reported wrong: neither counts.
         let doubted = recorder.doubted_puts();
         let merged = standing_merged(recorder);
-        let until =
-            recorder
-                .events()
-                .iter()
-                .enumerate()
-                .find_map(|(position, event)| match event {
-                    RecorderEvent::Put { key, .. }
-                        if key.level() == Level::SNAPSHOT && !doubted.contains(&position) =>
-                    {
-                        let through = key.range().max();
-                        let ends = position >= last
-                            && through >= top
-                            && !held.is_empty()
-                            && !merged
-                                .iter()
-                                .any(|file| file.min() <= through && through < file.max());
-                        held.insert(*key);
-                        ends.then_some(through)
+        // The snapshots the engine has put and not deleted, and whether each was read from the
+        // database past the other writer's files. With none held, the next one may be merged from
+        // level 0 (docs/decisions/D205.md), the other writer's files among its inputs. One deleted
+        // since ends nothing: a restore past it starts below it again.
+        let mut held: BTreeMap<FileKey, bool> = BTreeMap::new();
+        for (position, event) in recorder.events().iter().enumerate() {
+            match event {
+                RecorderEvent::Put { key, .. } => {
+                    if key.level() == Level::SNAPSHOT && !doubted.contains(&position) {
+                        let past = position >= last && key.range().max() >= top;
+                        held.insert(*key, past && !held.is_empty());
                     }
-                    RecorderEvent::Put { .. } => None,
-                    RecorderEvent::Delete { keys, .. } => {
-                        held.retain(|key| !keys.contains(key));
-                        None
-                    }
-                });
+                }
+                RecorderEvent::Delete { keys, .. } => held.retain(|key, _| !keys.contains(key)),
+            }
+        }
+        let until = held
+            .iter()
+            .filter(|(_, past)| **past)
+            .map(|(key, _)| key.range().max())
+            .filter(|through| {
+                !merged
+                    .iter()
+                    .any(|file| file.min() <= *through && *through < file.max())
+            })
+            .min();
         Some(Span {
             from,
             until,
@@ -334,6 +332,20 @@ mod tests {
         log.answered(vec![(merged(5, 8), None)]);
         let span = taint.span(&log).unwrap();
         assert!(span.holds(Txid::new(6).unwrap()) && !span.holds(Txid::new(7).unwrap()));
+    }
+
+    /// Once retention deletes the snapshot that ended the range, a restore just past it starts from
+    /// the files below, the other writer's among them: the next snapshot that stands ends it.
+    #[test]
+    fn a_deleted_snapshot_no_longer_ends_the_range() {
+        let (log, taint) = tainted();
+        log.answered(vec![snapshot(6), snapshot(8)]);
+        assert!(!taint.span(&log).unwrap().holds(Txid::new(7).unwrap()));
+        log.answered(vec![(snapshot(6).0, None)]);
+        let span = taint.span(&log).unwrap();
+        assert!(span.holds(Txid::new(7).unwrap()) && !span.holds(Txid::new(9).unwrap()));
+        log.answered(vec![(snapshot(8).0, None)]);
+        assert!(taint.span(&log).is_some_and(Span::open));
     }
 
     /// With no snapshot on the replica the engine may merge its next one from level 0
