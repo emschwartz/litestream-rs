@@ -166,6 +166,16 @@ fn a_replace_the_runner_did_not_excuse_explains_nothing() {
     assert!(!h.explained());
 }
 
+/// A later process that had lost its staging sent the key again over an earlier process's late
+/// put: the limit docs/decisions/D600.md accepts, held to the same proof.
+#[test]
+fn a_key_a_later_process_sent_again_is_explained() {
+    let mut h = history();
+    h.runner.w.torn_replaced.clear();
+    h.runner.w.remote_recorder.note_resent_later(h.key);
+    assert!(h.explained());
+}
+
 /// One file put by hand: every page of the run's commit `of` (1 is its first), named by its WAL
 /// range, with page 1 filled with `fill` when given, or with the pages of the commit `pages`.
 #[derive(Clone, Copy)]

@@ -2,6 +2,7 @@ use super::*;
 
 mod corrupt_report;
 mod held_back;
+mod in_flight;
 mod late;
 mod late_landing;
 mod newer_landing;

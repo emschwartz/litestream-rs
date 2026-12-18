@@ -1852,6 +1852,13 @@ impl RecorderLog {
         s.seq
     }
 
+    /// Notes `key` as one a later process sent again ([`Self::resent_later`]), as a test's stand-in
+    /// for it.
+    #[cfg(test)]
+    pub(crate) fn note_resent_later(&self, key: FileKey) {
+        lock(&self.state).resent_later.push(key);
+    }
+
     /// Notes `key` as one whose commit the store reported failed, as a test's stand-in for it.
     #[cfg(test)]
     pub(crate) fn note_rejected(&self, key: FileKey) {

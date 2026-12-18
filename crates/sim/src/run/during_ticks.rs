@@ -98,6 +98,15 @@ enum Expect {
     Latest { digest: Digest, reached: Txid },
 }
 
+impl Expect {
+    /// The transaction the restore at the start reached.
+    const fn reached(&self) -> Txid {
+        match self {
+            Self::Fixed(_, reached) | Self::Latest { reached, .. } => *reached,
+        }
+    }
+}
+
 type Done = Result<Restored, RestoreError>;
 
 struct Active {
@@ -308,9 +317,7 @@ impl Runner {
             self.report.reach.bump("restore.during.unjudged");
             return Ok(());
         }
-        let began = match &active.expect {
-            Expect::Fixed(_, reached) | Expect::Latest { reached, .. } => *reached,
-        };
+        let began = active.expect.reached();
         let ended = done.as_ref().ok().map(Restored::reached);
         // Where the restore ended, not where it began: one that ended past the range gives a state
         // the engine answers for.
@@ -354,6 +361,12 @@ impl Runner {
                         self.report.reach.bump("restore.during.explained");
                         Ok(())
                     }
+                    RestoreError::NoPlan(no)
+                        if self.restamped_past(active.began, active.target, no.outcome()) =>
+                    {
+                        self.report.reach.bump("restore.during.restamped");
+                        Ok(())
+                    }
                     RestoreError::NoPlan(no) if self.gap_over_lost(active.target, no.outcome()) => {
                         self.report.reach.bump("restore.during.over_lost");
                         Ok(())
@@ -381,6 +394,53 @@ impl Runner {
         }
     }
 
+    /// Whether a restore fixed inside another writer's range, at `began`, ended below the range
+    /// and gave what the same restore gives now. That writer's file may be gone since, so what was
+    /// fixed at the start holds nobody to anything; a restore to now, judged by the history, does.
+    ///
+    /// # Errors
+    /// A bug fault when the replica cannot be read.
+    pub(super) fn left_taint(
+        &self,
+        target: RestoreTarget,
+        began: Txid,
+        (digest, ended): (Digest, Txid),
+    ) -> Result<bool, Violation> {
+        let below = (self.w.taint.span(&self.w.remote_recorder))
+            .is_some_and(|span| span.holds(began) && ended < span.first());
+        Ok(below
+            && crate::history::restored_digest(&self.w.remote_raw, target)?
+                .is_ok_and(|now| now == (digest, ended)))
+    }
+
+    /// Holds a restore to the history alone, with nothing fixed at its start to compare: a
+    /// committed state, and for `AsOf` one made before the instant.
+    pub(super) fn judge_by_history(
+        &mut self,
+        target: RestoreTarget,
+        digest: Digest,
+        reached: Txid,
+    ) -> Result<(), Violation> {
+        let RestoreTarget::AsOf(at) = target else {
+            return if self.w.history.log().find(&digest).is_empty() {
+                Err(Violation::RestoredDuringTicks {
+                    target,
+                    what: DuringFault::NotACommit,
+                })
+            } else {
+                Ok(())
+            };
+        };
+        let older = crate::oracle::older_held(
+            &self.w.remote_raw,
+            &crate::oracle::replica_files(&self.w.remote_raw),
+            &self.w.sent_twice(),
+        )?;
+        self.w
+            .history
+            .judge_as_of(&self.w.remote_raw, older, at.unix_millis(), digest, reached)
+    }
+
     fn judge_content(
         &mut self,
         active: &Active,
@@ -389,6 +449,14 @@ impl Runner {
     ) -> Result<(), Violation> {
         let target = active.target;
         let fault = |what| Violation::RestoredDuringTicks { target, what };
+        if self.left_taint(
+            target,
+            active.expect.reached(),
+            (digest, restored.reached()),
+        )? {
+            self.report.reach.bump("restore.during.left_taint");
+            return self.judge_by_history(target, digest, restored.reached());
+        }
         match &active.expect {
             Expect::Fixed(want, began) => {
                 if digest == *want {
@@ -420,18 +488,7 @@ impl Runner {
                 } else {
                     return Err(fault(DuringFault::Differs));
                 }
-                let older = crate::oracle::older_held(
-                    &self.w.remote_raw,
-                    &crate::oracle::replica_files(&self.w.remote_raw),
-                    &self.w.sent_twice(),
-                )?;
-                self.w.history.judge_as_of(
-                    &self.w.remote_raw,
-                    older,
-                    at.unix_millis(),
-                    digest,
-                    restored.reached(),
-                )
+                self.judge_by_history(target, digest, restored.reached())
             }
             Expect::Latest {
                 digest: began,
@@ -587,11 +644,12 @@ impl Runner {
         Ok(false)
     }
 
-    /// Whether the overwrite docs/decisions/D604.md accepts explains a restore that gave the
-    /// pages and transaction `got` where the restore at its start, at recorder length `began`,
-    /// gave `start`. A key the runner excused for that overwrite
-    /// ([`World::torn_replaced`](crate::world::World)) holds two contents, and the restore read it
-    /// after the second landed over the first. All of these must hold:
+    /// Whether an accepted overwrite explains a restore that gave the pages and transaction `got`
+    /// where the restore at its start, at recorder length `began`, gave `start`. The key is one the
+    /// runner excused for the overwrite of docs/decisions/D604.md
+    /// ([`World::torn_replaced`](crate::world::World)), or one a later process that had lost its
+    /// staging sent again over an earlier process's late put (docs/decisions/D600.md). It holds two
+    /// contents, and the restore read it after the second landed over the first. All of these must hold:
     /// - the target is `Latest` or `Txid`. An `AsOf` restore that reads the second content can give
     ///   a commit made after the instant, which is wrong whatever the store did
     ///   (docs/decisions/D670.md);
@@ -624,7 +682,9 @@ impl Runner {
         let remote = &self.w.remote_raw;
         let files = crate::oracle::replica_files(remote);
         let events = self.w.remote_recorder.events();
-        for sent in self.w.sent_twice_outside() {
+        let mut accepted = self.w.remote_recorder.resent_later();
+        accepted.extend(&self.w.torn_replaced);
+        for sent in self.w.sent_twice() {
             let key = sent.key;
             // A course stages what came after the first content, so its commit is the newer.
             let [(first, Some(older)), (second, Some(newer))] = sent.contents.as_slice() else {
@@ -634,10 +694,7 @@ impl Runner {
                 matches!(event, RecorderEvent::Put { key: put, digest, .. }
                     if *put == key && digest == second)
             });
-            if !self.w.torn_replaced.contains(&key)
-                || newer <= older
-                || landed.is_none_or(|at| at < began)
-            {
+            if !accepted.contains(&key) || newer <= older || landed.is_none_or(|at| at < began) {
                 continue;
             }
             let Some(body) = self.w.remote_recorder.body(&key, *first) else {
@@ -697,6 +754,54 @@ impl Runner {
         !matches!(target, RestoreTarget::Txid(_))
             && missing.peek().is_some()
             && missing.all(|id| Txid::new(id).is_some_and(|id| self.w.lost.contains(&id)))
+    }
+
+    /// Whether `target` is an instant and `outcome` misses a transaction whose level-0 file was put
+    /// before the instant and, since the recorder held `began` events, put again stamped at or
+    /// after it: the second put of a file whose first was in doubt. The instant no longer admits
+    /// the file, and the refusal says so.
+    pub(super) fn restamped_past(
+        &self,
+        began: usize,
+        target: RestoreTarget,
+        outcome: &PlanOutcome,
+    ) -> bool {
+        let RestoreTarget::AsOf(instant) = target else {
+            return false;
+        };
+        let missed = |key: &FileKey| {
+            key.level() == Level::ZERO
+                && match outcome {
+                    PlanOutcome::Gap {
+                        have_through,
+                        next_starts,
+                    } => key.range().max() > *have_through && key.range().min() < *next_starts,
+                    // Nothing from transaction 1 to start from.
+                    PlanOutcome::NoSnapshot { .. } => key.range().min() == Txid::MIN,
+                    PlanOutcome::Plan(_)
+                    | PlanOutcome::EmptyReplica
+                    | PlanOutcome::InsideFile { .. }
+                    | PlanOutcome::BeyondNewest { .. }
+                    | PlanOutcome::AsOfInsideFile { .. }
+                    | PlanOutcome::MalformedSnapshot { .. } => false,
+                }
+        };
+        let events = self.w.remote_recorder.events();
+        let (before, since) = events.split_at(began.min(events.len()));
+        since.iter().any(|event| {
+            let RecorderEvent::Put {
+                key, created_at, ..
+            } = event
+            else {
+                return false;
+            };
+            *created_at >= instant
+                && missed(key)
+                && before.iter().any(|first| {
+                    matches!(first, RecorderEvent::Put { key: put, created_at, .. }
+                        if put == key && *created_at < instant)
+                })
+        })
     }
 
     /// Whether the level-0 files put in this run carry created-at times that run backwards
