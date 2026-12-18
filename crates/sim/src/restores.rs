@@ -47,6 +47,8 @@ pub struct Built {
     pub reached: Txid,
     /// The file an instant fell inside, when it took the state before it.
     pub inside: Option<FileKey>,
+    /// The files it applied.
+    pub files: usize,
 }
 
 /// Why a restore gave no database.
@@ -111,6 +113,8 @@ struct State {
     /// Restores run, and answers reused.
     ran: u64,
     reused: u64,
+    /// Files those restores applied, and the oracle's chains restored alone ([`Restores::applied`]).
+    files: u64,
 }
 
 impl std::fmt::Debug for Restores {
@@ -191,6 +195,9 @@ impl Restores {
             Some(levels) => run(&Frozen::new(remote, levels), target)?,
             None => run(remote, target)?,
         };
+        if let Ok((built, _)) = &done {
+            self.applied(built.files);
+        }
         let mut state = self.state.borrow_mut();
         state.ran = state.ran.saturating_add(1);
         let answer = match done {
@@ -211,6 +218,20 @@ impl Restores {
         })
     }
 
+    /// Counts `files` applied by a restore run outside [`Self::restore`].
+    pub fn applied(&self, files: usize) {
+        let mut state = self.state.borrow_mut();
+        let files = u64::try_from(files).unwrap_or(u64::MAX);
+        state.files = state.files.saturating_add(files);
+    }
+
+    /// The files applied so far by every restore run: what the judges' work grows with, and the
+    /// same in every run of a seed.
+    #[must_use]
+    pub fn files(&self) -> u64 {
+        self.state.borrow().files
+    }
+
     /// The digest of `commit`'s image.
     pub fn image(&self, commit: &CommitRec) -> Digest {
         *self
@@ -226,6 +247,7 @@ impl Restores {
         let (ran, reused) = self.counts();
         reach.add("restores.ran", ran);
         reach.add("restores.reused", reused);
+        reach.add("restores.files", self.files());
     }
 
     /// Restores run, and answers reused.
@@ -283,6 +305,7 @@ pub fn run<S: ObjectStore>(
         digest: crate::history::database_digest(&db),
         reached: done.reached(),
         inside: done.inside_file(),
+        files: done.files(),
     };
     Ok(Ok((built, db)))
 }
