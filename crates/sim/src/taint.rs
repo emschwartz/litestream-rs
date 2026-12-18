@@ -43,7 +43,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lsr_core::{FileKey, Level, RestoreTarget};
-use lsr_ltx::{Txid, TxidRange};
+use lsr_ltx::{Timestamp, Txid, TxidRange};
 
 use crate::reach::Reach;
 use crate::store::{RecorderEvent, RecorderLog};
@@ -69,6 +69,8 @@ pub struct Taint {
 pub struct Span {
     from: Txid,
     until: Option<Txid>,
+    // When the snapshot that ends the range was made.
+    ended: Option<Timestamp>,
     signalled: bool,
 }
 
@@ -111,27 +113,28 @@ impl Taint {
         // engine deletes one the store reported wrong: neither counts.
         let doubted = recorder.doubted_puts();
         let merged = standing_merged(recorder);
-        // The snapshots the engine has put and not deleted, and whether each was read from the
-        // database past the other writer's files. With none held, the next one may be merged from
+        // The snapshots the engine has put and not deleted, and when it made each one that it read
+        // from the database past the other writer's files. With none held, the next one may be merged from
         // level 0 (docs/decisions/D205.md), the other writer's files among its inputs. One deleted
         // since ends nothing: a restore past it starts below it again.
-        let mut held: BTreeMap<FileKey, bool> = BTreeMap::new();
+        let mut held: BTreeMap<FileKey, Option<Timestamp>> = BTreeMap::new();
         for (position, event) in recorder.events().iter().enumerate() {
             match event {
-                RecorderEvent::Put { key, .. } => {
+                RecorderEvent::Put {
+                    key, created_at, ..
+                } => {
                     if key.level() == Level::SNAPSHOT && !doubted.contains(&position) {
-                        let past = position >= last && key.range().max() >= top;
-                        held.insert(*key, past && !held.is_empty());
+                        let past = position >= last && key.range().max() >= top && !held.is_empty();
+                        held.insert(*key, past.then_some(*created_at));
                     }
                 }
                 RecorderEvent::Delete { keys, .. } => held.retain(|key, _| !keys.contains(key)),
             }
         }
-        let until = held
+        let end = held
             .iter()
-            .filter(|(_, past)| **past)
-            .map(|(key, _)| key.range().max())
-            .filter(|through| {
+            .filter_map(|(key, made)| made.map(|made| (key.range().max(), made)))
+            .filter(|(through, _)| {
                 !merged
                     .iter()
                     .any(|file| file.min() <= *through && *through < file.max())
@@ -139,7 +142,8 @@ impl Taint {
             .min();
         Some(Span {
             from,
-            until,
+            until: end.map(|(through, _)| through),
+            ended: end.map(|(_, made)| made),
             signalled: self.signalled,
         })
     }
@@ -211,11 +215,16 @@ impl Span {
     }
 
     /// Whether a restore of `target` that reached `reached` lies inside the range: by the
-    /// transaction it reached, or by the one it asked for.
+    /// transaction it reached, or by the one it asked for. A restore as of an instant no later than
+    /// the snapshot that ends the range cannot start from it, however far it reaches: after the
+    /// clock went back, the files past the snapshot may be stamped before it.
     #[must_use]
     pub fn holds_target(self, target: RestoreTarget, reached: Option<Txid>) -> bool {
         let asked = match target {
             RestoreTarget::Txid(txid) => Some(txid),
+            RestoreTarget::AsOf(instant) if self.ended.is_some_and(|made| instant <= made) => {
+                return reached.is_some_and(|reached| reached >= self.from);
+            }
             RestoreTarget::Latest | RestoreTarget::AsOf(_) => None,
         };
         asked
@@ -250,8 +259,8 @@ mod tests {
     use super::{Span, Taint};
     use crate::remote::LateChange;
     use crate::store::RecorderLog;
-    use lsr_core::{FileKey, Level, WriteMode};
-    use lsr_ltx::{Txid, TxidRange};
+    use lsr_core::{FileKey, Level, RestoreTarget, WriteMode};
+    use lsr_ltx::{Timestamp, Txid, TxidRange};
 
     fn snapshot(through: u64) -> LateChange {
         let txid = |n| Txid::new(n).unwrap();
@@ -346,6 +355,22 @@ mod tests {
         assert!(span.holds(Txid::new(7).unwrap()) && !span.holds(Txid::new(9).unwrap()));
         log.answered(vec![(snapshot(8).0, None)]);
         assert!(taint.span(&log).is_some_and(Span::open));
+    }
+
+    /// After the clock went back a file past the snapshot is stamped before it, and a restore as of
+    /// an instant between the two cannot start from the snapshot.
+    #[test]
+    fn a_restore_as_of_an_instant_before_the_snapshot_stays_inside() {
+        let (log, taint) = tainted();
+        let at = Timestamp::from_unix_millis;
+        let made = Some((Vec::new(), Some(at(1000)), WriteMode::New));
+        log.answered(vec![(snapshot(6).0, made)]);
+        let span = taint.span(&log).unwrap();
+        let reached = |n| Some(Txid::new(n).unwrap());
+        assert!(span.holds_target(RestoreTarget::AsOf(at(950)), reached(7)));
+        assert!(!span.holds_target(RestoreTarget::AsOf(at(950)), reached(2)));
+        assert!(!span.holds_target(RestoreTarget::AsOf(at(1001)), reached(7)));
+        assert!(!span.holds_target(RestoreTarget::Latest, reached(7)));
     }
 
     /// With no snapshot on the replica the engine may merge its next one from level 0
