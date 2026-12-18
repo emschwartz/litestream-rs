@@ -2964,6 +2964,7 @@ impl Runner {
     /// compaction, and rarely a put over an engine file at its length. Returns whether the next
     /// turn owes a put.
     fn go_turn(&mut self, owe_put: bool) -> Result<bool, Violation> {
+        self.replica_edited();
         let failed =
             |err: lsr_core::StoreError| bug_fault(format!("the second writer's put failed: {err}"));
         if !owe_put && self.go_rng.below(2) == 0 {

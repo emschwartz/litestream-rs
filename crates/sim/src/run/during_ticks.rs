@@ -34,8 +34,10 @@
 //!
 //! An error is allowed only as `Unstable`, or as a refusal of the plan (a gap, no snapshot, a
 //! target inside a compacted file) when the recorder shows a delete during the restore's life.
-//! A restore that meets a replica the harness itself edited or damaged is dropped and counted:
-//! those runs judge their own damage elsewhere. Not a fault law: an existing operation on a new
+//! A restore in flight when the harness edits the replica is dropped and counted; the next begins
+//! on the edited replica and is judged like any other, except that one inside another writer's
+//! range ([`crate::taint`]) may fail, and is counted. One that meets new damage of the store's is
+//! counted and left to the other judges. Not a fault law: an existing operation on a new
 //! schedule.
 
 use std::future::Future;
@@ -135,9 +137,6 @@ pub(super) struct Restoring {
     /// A restore the test placed, whether it has started, and the ticks it has waited.
     script: Option<(ScriptedRestore, bool, u32)>,
     active: Option<Active>,
-    /// The harness edited the replica (an operator's delete, a rollback, a second writer): no
-    /// restore after it is judged here.
-    edited: bool,
 }
 
 impl Restoring {
@@ -151,17 +150,18 @@ impl Restoring {
             max_polls: u64::from(max_polls),
             script: script.map(|script| (script, false, 0)),
             active: None,
-            edited: false,
         })
     }
 }
 
 impl Runner {
-    /// The harness edits the replica itself from here on.
+    /// The harness edits the replica itself now: a restore in flight may have read either side
+    /// of the edit, so it is dropped. The next one begins on the edited replica and is judged.
     pub(super) fn replica_edited(&mut self) {
-        if let Some(restoring) = self.restoring.as_mut() {
-            restoring.edited = true;
-            restoring.active = None;
+        if let Some(restoring) = self.restoring.as_mut()
+            && restoring.active.take().is_some()
+        {
+            self.report.reach.bump("restore.during.dropped");
         }
     }
 
@@ -177,9 +177,6 @@ impl Runner {
     }
 
     fn poll_restore(&mut self, state: &mut Restoring) -> Result<(), Violation> {
-        if state.edited {
-            return Ok(());
-        }
         let polls = match &mut state.script {
             Some((script, started, waited)) => {
                 if !*started
@@ -304,7 +301,6 @@ impl Runner {
 
     fn judge_restore(&mut self, active: Active, done: Done) -> Result<(), Violation> {
         let target = active.target;
-        let fault = |what| Violation::RestoredDuringTicks { target, what };
         if active.replans.load(Ordering::Relaxed) > 0 {
             self.report.reach.bump("restore.during.replanned");
         }
@@ -312,6 +308,28 @@ impl Runner {
             self.report.reach.bump("restore.during.unjudged");
             return Ok(());
         }
+        let began = match &active.expect {
+            Expect::Fixed(_, reached) | Expect::Latest { reached, .. } => *reached,
+        };
+        let ended = done.as_ref().ok().map(Restored::reached);
+        let tainted = (self.w.taint.span(&self.w.remote_recorder)).is_some_and(|span| {
+            span.holds_target(target, Some(began)) || span.holds_target(target, ended)
+        });
+        match self.judge_ended(&active, done) {
+            Err(_) if tainted => {
+                self.report.reach.bump("restore.during.tainted_wrong");
+                Ok(())
+            }
+            judged => judged,
+        }
+    }
+
+    /// Holds a restore that ended to what was fixed when it began.
+    fn judge_ended(&mut self, active: &Active, done: Done) -> Result<(), Violation> {
+        let fault = |what| Violation::RestoredDuringTicks {
+            target: active.target,
+            what,
+        };
         match done {
             Ok(restored) => {
                 self.report.reach.bump("restore.during.completed");
@@ -320,7 +338,7 @@ impl Runner {
                     .published()
                     .ok_or_else(|| bug_fault("restore returned without publishing"))?;
                 let digest = crate::history::database_digest(&db);
-                self.judge_content(&active, &restored, digest)
+                self.judge_content(active, &restored, digest)
             }
             Err(err) => {
                 let deleted = self.w.remote_recorder.events().iter().skip(active.began).any(
@@ -333,6 +351,10 @@ impl Runner {
                     }
                     RestoreError::NoPlan(no) if deleted && refused_by_deletes(no.outcome()) => {
                         self.report.reach.bump("restore.during.explained");
+                        Ok(())
+                    }
+                    RestoreError::NoPlan(no) if self.gap_over_lost(no.outcome()) => {
+                        self.report.reach.bump("restore.during.over_lost");
                         Ok(())
                     }
                     RestoreError::File { key, .. }
@@ -647,6 +669,14 @@ impl Runner {
 }
 
 impl Runner {
+    /// Whether `outcome` is a gap over a transaction a bucket rollback took for good: the engine
+    /// goes on above the hole, so a `Latest` begun below it may list both sides. The oracle
+    /// excuses the same gap.
+    pub(super) fn gap_over_lost(&self, outcome: &PlanOutcome) -> bool {
+        matches!(outcome, PlanOutcome::Gap { have_through, next_starts }
+            if self.w.lost.range(..*next_starts).next_back().is_some_and(|lost| lost > have_through))
+    }
+
     /// Whether the level-0 files put in this run carry created-at times that run backwards
     /// across `instant`: a transaction `a` stamped at or after it and a later transaction `b`
     /// stamped before it, the boundary where `AsOf` stops admitting a file

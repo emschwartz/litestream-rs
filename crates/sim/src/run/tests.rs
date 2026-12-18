@@ -439,3 +439,19 @@ fn the_counter_excuse_rests_on_the_counters_alone() {
     assert!(excuses(&database(3, 9), None, true));
     assert!(!excuses(&database(3, 9), None, false));
 }
+
+/// A gap a restore in flight reports is excused only when a transaction a rollback took for good
+/// lies inside it.
+#[test]
+fn a_gap_is_explained_only_by_a_lost_transaction_inside_it() {
+    let txid = |n| lsr_ltx::Txid::new(n).unwrap();
+    let mut runner = Runner::configured(Seed::new(1), &Opts::default());
+    runner.w.lost.insert(txid(5));
+    for (have, next, explained) in [(4, 6, true), (3, 7, true), (5, 7, false), (3, 5, false)] {
+        let gap = lsr_core::PlanOutcome::Gap {
+            have_through: txid(have),
+            next_starts: txid(next),
+        };
+        assert_eq!(runner.gap_over_lost(&gap), explained, "{have} to {next}");
+    }
+}
