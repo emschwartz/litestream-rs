@@ -557,6 +557,41 @@ fn the_newest_known_files_are_the_listed_and_the_remembered_ones_in_level_order(
     assert_eq!(keys, vec![key(1, 1, 1), key(5, 1, 1)]);
 }
 
+/// Files are aged by the time a listing gives them. An output this engine just put is known by
+/// its own stamp, and with the host's clock an hour ahead of the bucket's that stamp would put
+/// level-0 files listed seconds ago past their five minutes. The same file, once listed at that
+/// time, is the replica's own newest time and does age them.
+#[test]
+fn an_unlisted_outputs_own_stamp_ages_no_level_zero_file() {
+    let cfg = defaults();
+    let ahead = T0 + 3_600_000;
+    let store = store_of(&[
+        file(0, 1, 1, T0),
+        file(0, 2, 2, T0 + 1_000),
+        file(0, 3, 3, T0 + 2_000),
+        file(1, 1, 2, T0 + 3_000),
+    ]);
+    let decide = |known: &Remembered| {
+        let plan = Plan {
+            snapshot: false,
+            active: Vec::new(),
+            retention: true,
+        };
+        let tail = block_on(Tail::load(&store, known, &cfg, plan)).unwrap();
+        due_short(&tail, at(ahead), &cfg, None, &MaintainState::default()).due
+    };
+    let output = file(2, 1, 2, ahead);
+    let mut put = Remembered::default();
+    put.note_output(output);
+    assert!(matches!(decide(&put), Due::Wait { .. }));
+    let mut listed = Remembered::default();
+    listed.note(output);
+    let Due::Run(Job::Delete(job)) = decide(&listed) else {
+        panic!("the replica's newest time is an hour past the files");
+    };
+    assert_eq!(job.keys(), [key(0, 1, 1), key(0, 2, 2)]);
+}
+
 /// A remembered file the listing did not return again stays in what planning reads, beside the
 /// newer files it did return; one it did return is not counted twice.
 #[test]

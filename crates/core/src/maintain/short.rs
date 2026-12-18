@@ -30,7 +30,7 @@
 //! |---|---|---|
 //! | Compaction into level `d` | level `d` after what is known, level `d-1` after the level's last transaction | The planner reads the destination's last file and the sources above its last transaction, nothing older. Level 0 and level 9 are listed whole. A remembered newest file can only be a file that was there: retention never deletes a level's last file, and a file another process removed is caught at the next whole listing. A tail whose first source does not start right after the destination's newest file is not planned from: the next pass is whole. |
 //! | Snapshot | level 9 whole, the newest position over what was listed or known | The planner reads the newest snapshot start and the newest transaction. |
-//! | Level-0 retention | level 0 whole, level 1 to 8 files after the cursor | [`super::retain::short_level_zero`]: Go's check (levels 1 and 0, no snapshot read) plus a cover: a level-0 file goes only when level 1 to 8 files listed in this pass cover it whole, and ages against an anchor that reads the newest known file of every level 1 to 8 (a remembered one for its age only, never as a cover). The whole listing keeps the floor and the snapshots (`docs/decisions/D254.md`). |
+//! | Level-0 retention | level 0 whole, level 1 to 8 files after the cursor | [`super::retain::short_level_zero`]: Go's check (levels 1 and 0, no snapshot read) plus a cover: a level-0 file goes only when level 1 to 8 files listed in this pass cover it whole, and ages against an anchor that reads the newest file a listing showed at every level 1 to 8 (a remembered one for its age only, never as a cover; never this engine's own stamp, `docs/decisions/D605.md`). The whole listing keeps the floor and the snapshots (`docs/decisions/D254.md`). |
 //! | Snapshot retention (rule 1) | whole listing only | It deletes by age against every snapshot and the floor moves by it. |
 //! | Level 1 to 8 prefix deletes (rule 2) | whole listing only | They are decided against the floor and the whole level. |
 //!
@@ -610,6 +610,9 @@ pub(crate) struct Tail {
     /// The listed files and the remembered newest file of each level when the listing did not
     /// return it again: what compaction and snapshot planning read. Never used as a cover.
     planning: Inventory,
+    /// [`Remembered::own`]: the levels whose newest file carries this engine's stamp, not a time
+    /// a listing gave it.
+    own: BTreeSet<Level>,
     /// What the pass decides.
     pub(crate) plan: Plan,
 }
@@ -646,16 +649,27 @@ impl Tail {
         Ok(Self {
             listed,
             planning,
+            own: remembered.own.clone(),
             plan,
         })
     }
 
-    /// The newest file at each level 1 to 8 this engine knows, listed or remembered: what the
-    /// retention anchor reads (as ages only, never as covers).
+    /// The newest file at each level 1 to 8 this engine knows, listed now or by an earlier pass:
+    /// what the retention anchor reads (as ages only, never as covers).
+    ///
+    /// An output of this engine's that no listing has shown is left out. It carries the engine's
+    /// own stamp, and the files it would age carry the bucket's: a host clock ahead of the
+    /// bucket's would delete them early by its lead. While the clocks agree it is never the
+    /// newest, since its stamp is its newest input's, no later than the last level-0 file's.
     pub(crate) fn newest_known(&self) -> Vec<FileInfo> {
+        let listed = |info: &FileInfo| {
+            let level = self.listed.level(info.key.level());
+            level.last().is_some_and(|last| last.key == info.key)
+        };
         Level::COMPACTION
             .into_iter()
             .filter_map(|level| self.planning.level(level).last().copied())
+            .filter(|info| listed(info) || !self.own.contains(&info.key.level()))
             .collect()
     }
 

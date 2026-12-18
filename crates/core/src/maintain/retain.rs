@@ -585,8 +585,8 @@ pub(super) struct ShortZero {
 /// without it.
 ///
 /// - The anchor is the newest created-at time among the last level-0 file and `known`, the
-///   newest file this engine knows at each level 1 to 8 (a listed one or a remembered one). A
-///   remembered file is read for its age only, never as a cover. The whole rule's anchor also
+///   newest file a listing showed this engine at each level 1 to 8 (this pass's or an earlier
+///   one). A remembered file is read for its age only, never as a cover. The whole rule's anchor also
 ///   reads the snapshot starts, so this one is never above it and a lower anchor only keeps
 ///   more: with no floor here, age is the only thing the anchor decides.
 /// - A level-0 file counts as covered only by *listed* level 1 to 8 files. A remembered
