@@ -4,7 +4,7 @@
 //! engine's clock, and the engine's clock is never later than the latest time
 //! it was told, which the recorder notes with every delete. It ages a file by the time the
 //! listing gives it (`docs/decisions/D605.md`): the created-at time, or the bucket's
-//! last-modified time cut to the second. That is never earlier than the second of the earliest
+//! last-modified time cut to the second. That is taken to be no earlier than the second of the earliest
 //! of the file's created-at time, the moment its upload began and the moment it landed: S3 dates
 //! a multipart object from the request that began it, which can come just before the snapshot is
 //! stamped, and any other object when it lands, which is the earliest of the three when the clock
