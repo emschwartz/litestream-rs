@@ -268,6 +268,8 @@ pub const fn noted_by_opts(opts: &crate::run::Opts) -> &'static [Forcing] {
         // A restore that only reads the replica between ticks.
         restore_polls: _,
         restore_script: _,
+        // Which of the judges' checks run in full: they read the replica and write nothing.
+        restore_budget: _,
         // Go's restore at the end of a run reads the replica and writes nothing to it.
         go: _,
         lying_wal_sync,

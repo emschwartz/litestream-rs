@@ -246,7 +246,7 @@ impl Runner {
     /// A key whose deletion already left a put of it in doubt ([`World::staged_deleted`],
     /// docs/decisions/D435.md) is judged the same way: when that put had landed before the
     /// deletion, the replace is this history too, and a restore across it needs the record
-    /// (docs/decisions/D692.md).
+    /// (docs/decisions/D698.md).
     ///
     /// Every other replace stays for the laws on one id and one key to fail, and a key is
     /// excused for one replace only, so a third content fails too.

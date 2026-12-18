@@ -7,4 +7,4 @@ tests = [
     "maintain::tests::a_tail_whose_sources_do_not_follow_the_destination_asks_for_a_whole_listing",
     "maintain::short::tests::a_short_pass_that_meets_a_hole_decides_nothing_and_asks_for_a_whole_listing",
 ]
-unaided = 300
+unaided_miss = "Found at seed 7 until ceb70c1d7, which removed the burned ids of the first start's bridge and cap (docs/decisions/D600.md): they left gaps in a level that no file filled (levels.NothingSkipped, 29 over 300 seeds, none since), and a short pass planned across one. A gap now arises only from a file lost outside; its named core tests kill it."
