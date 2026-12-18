@@ -1,8 +1,8 @@
 --- a/crates/replica/src/restore.rs
 +++ b/crates/replica/src/restore.rs
-@@ -71,12 +71,7 @@
-         sink,
-     ))
+@@ -68,12 +68,7 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
+         lsr_core::restore_with(&Erased(store), how.target, how.options, sink).await
+     })
      .map_err(|err| lsr_core::RestoreError::Store(unstarted(&err)))??;
 -    write_takeover(&meta, TakeoverRecord::through(restored.reached())).map_err(|err| {
 -        RestoreError::TrustRecord {
