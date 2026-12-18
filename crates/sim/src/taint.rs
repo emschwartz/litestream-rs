@@ -41,7 +41,6 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::ops::Range;
 
 use lsr_core::{FileKey, Level, RestoreTarget};
 use lsr_ltx::{Txid, TxidRange};
@@ -55,7 +54,6 @@ pub struct Taint {
     // The other writer's files so far: the lowest and the newest transaction among them, and the
     // recorder's length at the last put.
     put: Option<(Txid, Txid, usize)>,
-    late: BTreeSet<usize>,
     signalled: bool,
     sound: Cell<u64>,
     refused: Cell<u64>,
@@ -104,12 +102,6 @@ impl Taint {
         }
     }
 
-    /// The replica's recorder holds requests that landed late at `at`. They may have been sent before
-    /// the other writer's last put, so a snapshot among them does not end the range.
-    pub fn landed_late(&mut self, at: Range<usize>) {
-        self.late.extend(at);
-    }
-
     /// The range at this moment, by what the replica's recorder holds; `None` while no other
     /// writer has put anything.
     #[must_use]
@@ -118,6 +110,9 @@ impl Taint {
         // The snapshots the engine has put and not deleted: with none, the next one may be merged
         // from level 0 (docs/decisions/D205.md), the other writer's files among its inputs.
         let mut held = BTreeSet::new();
+        // A snapshot that landed late may have been sent before the other writer's last put, and the
+        // engine deletes one the store reported wrong: neither counts.
+        let doubted = recorder.doubted_puts();
         let merged = standing_merged(recorder);
         let until =
             recorder
@@ -125,15 +120,16 @@ impl Taint {
                 .iter()
                 .enumerate()
                 .find_map(|(position, event)| match event {
-                    RecorderEvent::Put { key, .. } if key.level() == Level::SNAPSHOT => {
+                    RecorderEvent::Put { key, .. }
+                        if key.level() == Level::SNAPSHOT && !doubted.contains(&position) =>
+                    {
                         let through = key.range().max();
                         let ends = position >= last
                             && through >= top
                             && !held.is_empty()
                             && !merged
                                 .iter()
-                                .any(|file| file.min() <= through && through < file.max())
-                            && !self.late.contains(&position);
+                                .any(|file| file.min() <= through && through < file.max());
                         held.insert(*key);
                         ends.then_some(through)
                     }
@@ -273,7 +269,7 @@ mod tests {
     /// A log that holds a first snapshot, and another writer's files 3 to 5 put after it.
     fn tainted() -> (RecorderLog, Taint) {
         let log = RecorderLog::default();
-        log.landed_late(vec![snapshot(1)]);
+        log.answered(vec![snapshot(1)]);
         let mut taint = Taint::default();
         for id in 3..=5 {
             taint.put(range(id, id), log.len());
@@ -286,14 +282,25 @@ mod tests {
     /// range stays open until one that did not land late.
     #[test]
     fn a_snapshot_that_lands_late_does_not_end_the_range() {
-        let (log, mut taint) = tainted();
+        let (log, taint) = tainted();
         log.landed_late(vec![snapshot(5)]);
-        taint.landed_late(1..2);
         assert!(taint.span(&log).is_some_and(Span::open));
-        log.landed_late(vec![snapshot(6)]);
+        log.answered(vec![snapshot(6)]);
         let span = taint.span(&log).unwrap();
         assert!(!span.open() && span.holds(Txid::new(6).unwrap()));
         assert!(!span.holds(Txid::new(7).unwrap()));
+    }
+
+    /// The engine deletes a snapshot the store reported wrong, and restores start below it again.
+    #[test]
+    fn a_snapshot_the_store_reported_wrong_does_not_end_the_range() {
+        let (log, taint) = tainted();
+        log.answered(vec![snapshot(6)]);
+        log.doubt_newest_put(&snapshot(6).0);
+        assert!(taint.span(&log).is_some_and(Span::open));
+        log.answered(vec![(snapshot(6).0, None), snapshot(8)]);
+        let span = taint.span(&log).unwrap();
+        assert!(span.holds(Txid::new(8).unwrap()) && !span.holds(Txid::new(9).unwrap()));
     }
 
     /// The range ends with no operator, at the first snapshot that reaches the other writer's
@@ -301,9 +308,9 @@ mod tests {
     #[test]
     fn a_snapshot_past_the_other_writers_files_ends_the_range() {
         let (log, mut taint) = tainted();
-        log.landed_late(vec![snapshot(4)]);
+        log.answered(vec![snapshot(4)]);
         assert!(taint.span(&log).is_some_and(Span::open), "short of file 5");
-        log.landed_late(vec![snapshot(5)]);
+        log.answered(vec![snapshot(5)]);
         let span = taint.span(&log).unwrap();
         assert!(span.holds(Txid::new(5).unwrap()) && !span.holds(Txid::new(6).unwrap()));
         taint.put(range(7, 7), log.len());
@@ -317,14 +324,14 @@ mod tests {
         let merged = |min, max| FileKey::new(Level::new(1).unwrap(), range(min, max));
         let put = |key| (key, Some((Vec::new(), None, WriteMode::New)));
         let (log, taint) = tainted();
-        log.landed_late(vec![snapshot(6), put(merged(1, 6)), put(merged(7, 9))]);
+        log.answered(vec![snapshot(6), put(merged(1, 6)), put(merged(7, 9))]);
         assert!(!taint.span(&log).is_some_and(Span::open), "none across it");
-        log.landed_late(vec![put(merged(5, 8))]);
+        log.answered(vec![put(merged(5, 8))]);
         assert!(taint.span(&log).is_some_and(Span::open));
-        log.landed_late(vec![snapshot(9)]);
+        log.answered(vec![snapshot(9)]);
         let span = taint.span(&log).unwrap();
         assert!(span.holds(Txid::new(9).unwrap()) && !span.holds(Txid::new(10).unwrap()));
-        log.landed_late(vec![(merged(5, 8), None)]);
+        log.answered(vec![(merged(5, 8), None)]);
         let span = taint.span(&log).unwrap();
         assert!(span.holds(Txid::new(6).unwrap()) && !span.holds(Txid::new(7).unwrap()));
     }
@@ -336,14 +343,14 @@ mod tests {
         let log = RecorderLog::default();
         let mut taint = Taint::default();
         taint.put(range(2, 2), 0);
-        log.landed_late(vec![snapshot(3)]);
+        log.answered(vec![snapshot(3)]);
         assert!(taint.span(&log).is_some_and(Span::open));
-        log.landed_late(vec![(snapshot(3).0, None), snapshot(4)]);
+        log.answered(vec![(snapshot(3).0, None), snapshot(4)]);
         assert!(
             taint.span(&log).is_some_and(Span::open),
             "the first was deleted"
         );
-        log.landed_late(vec![snapshot(5)]);
+        log.answered(vec![snapshot(5)]);
         assert!(!taint.span(&log).is_some_and(Span::open));
     }
 }
