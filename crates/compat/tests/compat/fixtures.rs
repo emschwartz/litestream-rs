@@ -133,10 +133,17 @@ fn the_boundary_snapshot_fixture_holds_a_full_image_mid_stream() {
             continue;
         }
         let ends = lsr_compat::boundary_snapshot_ends(&Manifest::replica_dir(&dir)).expect("ends");
-        assert!(!ends.is_empty(), "{}: no full image past the first transaction", dir.display());
+        assert!(
+            !ends.is_empty(),
+            "{}: no full image past the first transaction",
+            dir.display()
+        );
         checked += 1;
     }
-    assert!(checked > 0, "no fixture of a build that snapshots at the restart");
+    assert!(
+        checked > 0,
+        "no fixture of a build that snapshots at the restart"
+    );
 }
 
 #[test]

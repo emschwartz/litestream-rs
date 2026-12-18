@@ -356,12 +356,7 @@ fn attempt(
 
 /// Stops Go, commits and truncates the WAL behind its back, and starts it again: a boot that
 /// cannot follow the reset snapshots, and the run goes on once the replica holds the next commit.
-fn restart_go(
-    run: Run,
-    binary: &Path,
-    config: &Path,
-    work: &Path,
-) -> Result<Run, CompatError> {
+fn restart_go(run: Run, binary: &Path, config: &Path, work: &Path) -> Result<Run, CompatError> {
     let Run {
         mut wl,
         rep,

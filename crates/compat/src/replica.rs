@@ -152,10 +152,7 @@ pub fn newest_l0_or_snapshot(replica: &Path) -> Result<Option<Header>, CompatErr
     newest_header(replica, |level| level == Level::ZERO || level.is_snapshot())
 }
 
-fn newest_header(
-    replica: &Path,
-    wanted: fn(Level) -> bool,
-) -> Result<Option<Header>, CompatError> {
+fn newest_header(replica: &Path, wanted: fn(Level) -> bool) -> Result<Option<Header>, CompatError> {
     let listing = list(replica)?;
     let Some(file) = listing
         .files

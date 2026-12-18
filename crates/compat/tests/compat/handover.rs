@@ -896,9 +896,9 @@ mod live {
 
         use lsr_compat::{
             AppFixture, GoBuild, Kind, Outside, PageEncoding, Replicator, Shape, Summary, Target,
-            boundary_snapshot_ends, builds_under_test, go_restore, list, lsr_binary, position, rust_restore, snapshots,
-            wait_boot_file, wait_staged_past, wait_until, wait_uploaded, write_config,
-            write_config_no_scheduled_snapshot,
+            boundary_snapshot_ends, builds_under_test, go_restore, list, lsr_binary, position,
+            rust_restore, snapshots, wait_boot_file, wait_staged_past, wait_until, wait_uploaded,
+            write_config, write_config_no_scheduled_snapshot,
         };
         use lsr_core::conformance::block_on;
         use lsr_core::{Depth, Level, RestoreTarget, verify};
@@ -1188,7 +1188,10 @@ mod live {
             let lsr = lsr_binary().expect("lsr builds");
             for build in builds_under_test() {
                 if !build.requires_reset_proof() {
-                    println!("{}: may go on past a WAL reset without a snapshot", build.name());
+                    println!(
+                        "{}: may go on past a WAL reset without a snapshot",
+                        build.name()
+                    );
                     continue;
                 }
                 for meta in [Meta::Gos, Meta::Fresh] {
@@ -1204,8 +1207,8 @@ mod live {
             let config = fixture.dir().join("go.yml");
             write_config_no_scheduled_snapshot(&config, &fixture.db, &fixture.replica)
                 .expect("config");
-            let mut go = Replicator::start(bin, &config, &fixture.dir().join("go-1.log"))
-                .expect("start Go");
+            let mut go =
+                Replicator::start(bin, &config, &fixture.dir().join("go-1.log")).expect("start Go");
             go.wait_up(UP).expect("Go comes up");
             let mut at = Some(wait_staged_past(&mut go, fixture, None).expect("the first file"));
             for _ in 0..4 {
@@ -1307,7 +1310,10 @@ mod live {
             );
 
             let at_end = fixture.hash_now().expect("hash");
-            assert_ne!(at_end, at_snapshot, "{name}, {meta:?}: the commits changed pages");
+            assert_ne!(
+                at_end, at_snapshot,
+                "{name}, {meta:?}: the commits changed pages"
+            );
             assert_eq!(
                 rust_restore(&fixture, RestoreTarget::Latest, "rs-end.db"),
                 at_end,
@@ -1343,7 +1349,9 @@ mod live {
                 );
                 // The history below the snapshot is still there for both.
                 let below = rust_restore(&fixture, RestoreTarget::Txid(before_k), "rs-below.db");
-                let target = Target::Txid { txid: before_k.get() };
+                let target = Target::Txid {
+                    txid: before_k.get(),
+                };
                 assert_eq!(
                     go_restore(&bin, &config, &fixture, target, "go-below.db"),
                     below,

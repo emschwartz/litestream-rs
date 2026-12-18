@@ -1419,7 +1419,8 @@ fn a_restore_with_a_txid_and_a_timestamp_is_refused_before_the_output_is_looked_
     ]);
     assert_ne!(run.code, 0, "{}", run.stdout);
     assert!(
-        run.stderr.contains("cannot specify index & timestamp to restore"),
+        run.stderr
+            .contains("cannot specify index & timestamp to restore"),
         "{}",
         run.stderr
     );

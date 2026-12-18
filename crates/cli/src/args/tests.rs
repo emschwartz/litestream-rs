@@ -308,10 +308,10 @@ fn two_targets_at_once() {
         ),
         UsageError::GoTxidAndTimestamp
     );
-    assert!(parsed(
-        "restore --replica r --output o --txid 0000000000000000 --timestamp 2026-01-01T00:00:00Z"
+    parsed(
+        "restore --replica r --output o --txid 0000000000000000 --timestamp 2026-01-01T00:00:00Z",
     )
-    .is_ok());
+    .expect("a zero txid is no txid");
 }
 
 #[test]
