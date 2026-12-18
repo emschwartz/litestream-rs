@@ -6,6 +6,7 @@ mod late_landing;
 mod newer_landing;
 mod torn_replace;
 mod wal_backlog;
+mod wal_seam;
 
 fn ops(trace: &[String]) -> Vec<&str> {
     trace
