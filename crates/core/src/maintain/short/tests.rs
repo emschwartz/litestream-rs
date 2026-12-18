@@ -592,6 +592,35 @@ fn an_unlisted_outputs_own_stamp_ages_no_level_zero_file() {
     assert_eq!(job.keys(), [key(0, 1, 1), key(0, 2, 2)]);
 }
 
+/// Once a pass lists an output this engine put, the bucket's date on it counts, though the
+/// engine still remembers it by its own stamp. On a database gone idle the merge is the
+/// newest file the replica holds, so its date is what ages the level-0 files under it. Left
+/// out, they would stay until the next whole listing, up to 15 minutes past their window.
+#[test]
+fn a_listed_outputs_date_ages_level_zero_files() {
+    let cfg = defaults();
+    let merged = T0 + 400_000;
+    let store = store_of(&[
+        file(0, 1, 1, T0),
+        file(0, 2, 2, T0 + 1_000),
+        file(0, 3, 3, T0 + 2_000),
+        file(1, 1, 2, merged),
+    ]);
+    let mut known = Remembered::default();
+    known.note_output(file(1, 1, 2, T0 + 1_000));
+    let plan = Plan {
+        snapshot: false,
+        active: Vec::new(),
+        retention: true,
+    };
+    let tail = block_on(Tail::load(&store, &known, &cfg, plan)).unwrap();
+    let decided = due_short(&tail, at(merged), &cfg, None, &MaintainState::default());
+    let Due::Run(Job::Delete(job)) = decided.due else {
+        panic!("the merge's listed date is past the files' window");
+    };
+    assert_eq!(job.keys(), [key(0, 1, 1), key(0, 2, 2)]);
+}
+
 /// A remembered file the listing did not return again stays in what planning reads, beside the
 /// newer files it did return; one it did return is not counted twice.
 #[test]
