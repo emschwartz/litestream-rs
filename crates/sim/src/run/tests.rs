@@ -4,6 +4,7 @@ mod held_back;
 mod late;
 mod late_landing;
 mod late_put;
+mod lost_again;
 mod newer_landing;
 mod torn_replace;
 mod wal_backlog;

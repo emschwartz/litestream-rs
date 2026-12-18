@@ -1213,8 +1213,10 @@ pub struct Ground<'a> {
     /// reported failed or wrong.
     pub exempt: &'a [FileKey],
     /// Transactions taken from the replica for good from outside (a bucket
-    /// rollback): a gap over one of them is the loss, not a bug.
+    /// rollback): an id the engine may give new content.
     pub lost: &'a BTreeSet<Txid>,
+    /// Those of them the engine has not put again since: a gap over one is the loss, not a bug.
+    pub still_lost: &'a BTreeSet<Txid>,
     /// The transactions another writer's files taint ([`crate::taint`]).
     pub taint: Option<&'a crate::taint::Taint>,
     /// Objects the store damaged as it published them: a restore may stop on
@@ -1252,6 +1254,7 @@ impl Default for Ground<'_> {
             retention: None,
             exempt: &[],
             lost: &NONE_LOST,
+            still_lost: &NONE_LOST,
             taint: None,
             damaged: &[],
             sent_twice: &[],
@@ -1304,7 +1307,7 @@ pub fn check_with(
         cover: &cover,
         stale: &stale,
         staging: ground.staging,
-        lost: ground.lost,
+        still_lost: ground.still_lost,
         damaged: ground.damaged,
         sent_twice: ground.sent_twice,
         taint: ground

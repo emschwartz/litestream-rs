@@ -114,8 +114,8 @@ pub struct Judge<'a> {
     pub stale: &'a BTreeSet<FileKey>,
     /// The staging recorder, when the run kept one with a clock.
     pub staging: Option<&'a RecorderLog>,
-    /// Transactions a bucket rollback took for good.
-    pub lost: &'a BTreeSet<Txid>,
+    /// Transactions a bucket rollback took that the engine has not put again since.
+    pub still_lost: &'a BTreeSet<Txid>,
     /// Objects the store damaged as it published them.
     pub damaged: &'a [FileKey],
     /// The keys sent with two contents after an outside deletion of staging ([`Ground::sent_twice`]).
@@ -346,18 +346,18 @@ impl Judge<'_> {
     }
 
     /// Whether `outcome` is explained by what a bucket rollback took: a gap
-    /// over a lost transaction, or no snapshot once transaction 1 was lost.
+    /// over a transaction lost and not put again, or no snapshot once transaction 1 was.
     pub fn over_lost(&self, outcome: &PlanOutcome) -> bool {
         match outcome {
             PlanOutcome::Gap {
                 have_through,
                 next_starts,
             } => self
-                .lost
+                .still_lost
                 .range(..*next_starts)
                 .next_back()
                 .is_some_and(|lost| lost > have_through),
-            PlanOutcome::NoSnapshot { .. } => self.lost.contains(&Txid::MIN),
+            PlanOutcome::NoSnapshot { .. } => self.still_lost.contains(&Txid::MIN),
             PlanOutcome::Plan(_)
             | PlanOutcome::EmptyReplica
             | PlanOutcome::BeyondNewest { .. }

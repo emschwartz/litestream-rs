@@ -11,7 +11,7 @@
 //! `Faults<YieldEachCall<Recorder<MemStore>>>`. Both keep a raw `MemStore` handle for the
 //! oracle and for power loss, so neither a fault nor a yield touches a check.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lsr_core::conformance::block_on;
@@ -334,6 +334,8 @@ pub struct World {
     pub restores: crate::restores::Restores,
     /// Transactions a bucket rollback took from the replica for good.
     pub lost: BTreeSet<Txid>,
+    /// For each of them, how many events the replica's recorder held when it was last taken.
+    lost_at: BTreeMap<Txid, usize>,
     /// The newest staged files an outside hand deleted while the engine ran
     /// (`MetaOp::DeleteNewest`) whose put had been sent before, and answered with a failure that
     /// may still land. Deleting the engine's staged files is an accepted limit
@@ -540,6 +542,7 @@ impl World {
             history,
             restores: crate::restores::Restores::default(),
             lost: BTreeSet::new(),
+            lost_at: BTreeMap::new(),
             staged_deleted: Vec::new(),
             torn_replaced: Vec::new(),
             foreign: Vec::new(),
@@ -1280,11 +1283,39 @@ impl World {
                 });
                 if let (false, Some(txid)) = (covered, Txid::new(raw)) {
                     self.lost.insert(txid);
+                    self.lost_at.insert(txid, self.remote_recorder.len());
                     lowest = Some(lowest.map_or(txid, |lowest| lowest.min(txid)));
                 }
             }
         }
         lowest
+    }
+
+    /// The lost transactions the engine has not put again since: a restore may refuse over these
+    /// alone (`docs/decisions/D717.md`). A put the store reported failed or wrong does not count,
+    /// since the engine deletes what it left.
+    #[must_use]
+    pub fn still_lost(&self) -> BTreeSet<Txid> {
+        if self.lost_at.is_empty() {
+            return BTreeSet::new();
+        }
+        let events = self.remote_recorder.events();
+        let distrusted = self.distrusted();
+        let put_since = |txid: Txid, at: usize| {
+            events.iter().skip(at).any(|event| match event {
+                crate::RecorderEvent::Put { key, .. } => {
+                    key.range().min() <= txid
+                        && txid <= key.range().max()
+                        && !distrusted.contains(key)
+                }
+                crate::RecorderEvent::Delete { .. } => false,
+            })
+        };
+        self.lost_at
+            .iter()
+            .filter(|(txid, at)| !put_since(**txid, **at))
+            .map(|(txid, _)| *txid)
+            .collect()
     }
 
     /// The replica keys the engine may distrust so far: a commit the store reported failed or
@@ -1854,6 +1885,7 @@ impl World {
     /// The first [`Violation`].
     pub fn check(&self, retention: Option<Windows>) -> Result<Checked, Violation> {
         let exempt = self.deletable();
+        let still_lost = self.still_lost();
         let sent_twice = self.sent_twice();
         let damaged = self.remote_faults.damaged();
         let ground = Ground {
@@ -1861,6 +1893,7 @@ impl World {
             retention,
             exempt: &exempt,
             lost: &self.lost,
+            still_lost: &still_lost,
             taint: Some(&self.taint),
             damaged: &damaged,
             sent_twice: &sent_twice,
