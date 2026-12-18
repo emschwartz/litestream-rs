@@ -814,20 +814,30 @@ fn staged_compaction_peak(
     (done, peak.extra)
 }
 
-/// Pages each replica input of [`compaction_from_s3_peak`] holds: about 400 KiB, more than
-/// the window a merge of 32 inputs or more reads it in.
-const REPLICA_INPUT_PAGES: u32 = 100;
+/// Pages each replica input of [`compaction_from_s3_peak`] holds: 1 MiB of pages that do not
+/// compress, above hyper's read buffer (`HYPER_BUFFER`), so the buffer fills and a second one
+/// queues behind it, and above the window a merge of 32 inputs or more reads it in.
+const REPLICA_INPUT_PAGES: u32 = 256;
 
-/// What a merge holds for each replica input besides its window: a page waiting to be merged,
-/// the decoder's page and frame, and the held GET's connection with the client's read buffer,
-/// which hyper grows up to 408 KiB while a body arrives faster than it is taken (reqwest has no
-/// setting for it; `docs/decisions/D589.md`). How much it grows depends on how the kernel
-/// hands the body over, so a run holds anywhere from 220 to 475 KiB an input. The ceiling is
-/// the sum: the read buffer's 408 KiB (an input's 400 KiB body fits in it whole), the SDK
-/// body's two 16 KiB pieces (`sdk::Reading`: its read buffer and the copy it hands on), the
-/// merge's page, the decoder's page and its frame (about 12 KiB), 452 KiB, and 60 KiB for the
-/// response head and allocator rounding: half a MiB (`docs/decisions/D634.md`).
-const PER_REPLICA_INPUT: usize = 512 * KIB;
+/// hyper's cap on one connection's read buffer (`DEFAULT_MAX_BUFFER_SIZE`, 8192 + 4096 x 100),
+/// which reqwest has no setting for (`docs/decisions/D589.md`). The buffer grows to it only
+/// when the kernel hands over a full buffer, as it does on a loopback socket, so this is the
+/// ceiling of a plain-HTTP endpoint.
+const HYPER_BUFFER: usize = 8192 + 4096 * 100;
+
+/// Read buffers one held GET keeps alive at once: the one the merge is draining (a piece of a
+/// chunk keeps the whole buffer it was split from alive) and the one hyper has queued behind it
+/// (its body channel takes one chunk, and its connection task reads the next only when the
+/// merge takes that one). Measured 1.7 to 1.9 of them an input at 32 and 64 inputs, 0.6 at 128
+/// (`docs/decisions/D705.md`).
+const HYPER_BUFFERS: usize = 2;
+
+/// What a merge holds for each replica input besides its window: the read buffers above, the
+/// SDK body's two 16 KiB pieces (`sdk::Reading`: its read buffer and the copy it hands on), a
+/// page waiting to be merged, the decoder's page and its frame (about 12 KiB), and 60 KiB for
+/// the response head and allocator rounding: 920 KiB in all (`docs/decisions/D705.md`). A merge
+/// of fewer inputs than 128 may hold nearly all of it for each; 128 inputs hold about 60%.
+const PER_REPLICA_INPUT: usize = HYPER_BUFFERS * HYPER_BUFFER + 32 * KIB + 12 * KIB + 60 * KIB;
 
 /// The peak live heap of a compaction above level 1 that reads `inputs` level-1 files through
 /// the real client, each over one GET held for the whole merge (Go's compactor holds one
@@ -840,8 +850,8 @@ fn compaction_from_s3_peak(inputs: u64) -> usize {
         let first = REPLICA_INPUT_PAGES * u32::try_from(n - 2).unwrap() + 1;
         let bytes = ltx_bytes(n, commit, first..=first + REPLICA_INPUT_PAGES - 1);
         assert!(
-            bytes.len() > 256 * KIB,
-            "an input holds more than its window"
+            bytes.len() > HYPER_BUFFER,
+            "an input is larger than hyper's read buffer, or the gate cannot see a second one"
         );
         let key = FileKey::new(
             Level::new(1).unwrap(),
@@ -870,12 +880,14 @@ fn compaction_from_s3_peak(inputs: u64) -> usize {
     peak.extra
 }
 
-/// A compaction above level 1 of as many replica inputs as one may take holds the replica's
-/// 16 MiB budget of windows and, per input, a page or two and the held GET's connection: the
-/// memory a whole 128-input merge costs, where Go holds one reader per input with no cap.
+/// A compaction above level 1 of 32, 64 and as many replica inputs as one may take holds the
+/// replica's 16 MiB budget of windows and, per input, a page or two and the held GET's read
+/// buffers ([`PER_REPLICA_INPUT`]): the memory a whole 128-input merge costs, where Go holds one
+/// reader per input with no cap. The inputs are larger than hyper's read buffer, so the gate
+/// sees the two buffers a held GET keeps alive.
 #[test]
 fn a_compaction_from_s3_holds_its_budget_and_a_connection_per_input() {
-    for inputs in [64, MAX_INPUTS] {
+    for inputs in [32, 64, MAX_INPUTS] {
         let peak = compaction_from_s3_peak(u64::try_from(inputs).unwrap());
         let window = (16 * MIB / inputs).min(MIB);
         let bound = inputs * (window + PER_REPLICA_INPUT) + FLUSH + MARGIN;
@@ -888,9 +900,12 @@ fn a_compaction_from_s3_holds_its_budget_and_a_connection_per_input() {
             peak <= bound,
             "{inputs} inputs held {peak} bytes, over {bound} ({inputs} x ({window} + {PER_REPLICA_INPUT}) + {FLUSH} + {MARGIN})"
         );
+        // A buffer a connection filled and another queued behind it: well under the two the
+        // bound allows, and half a buffer each is under every run measured (D705).
+        let seen = inputs * (window + HYPER_BUFFER / 2);
         assert!(
-            peak >= inputs * window / 2,
-            "the gate saw {peak} bytes: it cannot see the windows"
+            peak >= seen,
+            "the gate saw {peak} bytes, under {seen}: it cannot see the windows and read buffers"
         );
     }
 }
