@@ -1900,12 +1900,14 @@ impl World {
     /// process sent again (docs/decisions/D600.md).
     #[must_use]
     pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
-        let keys: Vec<FileKey> = self
+        let mut keys: Vec<FileKey> = self
             .staged_deleted
             .iter()
             .chain(&self.torn_replaced)
             .copied()
             .collect();
+        keys.sort_unstable();
+        keys.dedup();
         crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &keys)
     }
 

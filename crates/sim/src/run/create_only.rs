@@ -243,8 +243,15 @@ impl Runner {
     ///   key before that upload began are reads that returned flipped bytes, made by the process
     ///   that began it ([`torn_twice_before`], docs/decisions/D623.md).
     ///
+    /// A key whose deletion already left a put of it in doubt ([`World::staged_deleted`],
+    /// docs/decisions/D435.md) is judged the same way: when that put had landed before the
+    /// deletion, the replace is this history too, and a restore across it needs the record
+    /// (docs/decisions/D698.md).
+    ///
     /// Every other replace stays for the laws on one id and one key to fail, and a key is
     /// excused for one replace only, so a third content fails too.
+    ///
+    /// [`World::staged_deleted`]: crate::world::World
     pub(super) fn judge_torn_replaced(&mut self) {
         let events = self.w.remote_recorder.events();
         let from = self.torn_replaced_seen.min(events.len());
@@ -298,8 +305,7 @@ impl Runner {
                 && staged
                 && lied
                 && !damaged.contains(key)
-                && !self.w.torn_replaced.contains(key)
-                && !self.w.staged_deleted.contains(key);
+                && !self.w.torn_replaced.contains(key);
             if excused {
                 self.w.torn_replaced.push(*key);
                 self.report
