@@ -227,3 +227,54 @@ fn a_stop_after_the_reads_stop_lying_before_the_replace_is_excused() {
         0
     );
 }
+
+/// Two files deleted from staging, not one, and the limit docs/decisions/D643.md documents. Every
+/// file here holds one page of a two-page database, so the course's second file 4 is as long as
+/// the replica's and nothing notices it is never uploaded; its file 5 goes over the replica's 5,
+/// which reads torn, and on the replica it follows the first file 4. A restore to 5 then exits 0
+/// with the pages of 4, and one to 6 with a database no commit left. Each judge must go on failing
+/// this by itself: no excuse covers it.
+#[test]
+fn two_files_deleted_from_staging_give_a_database_no_commit_left_and_the_judges_say_so() {
+    let mut ops = vec![Op::Shrink { pages: 6 }, Op::UntilPublished];
+    for _ in 0..4 {
+        ops.push(Op::Commit {
+            pages: 1,
+            grow: false,
+        });
+        ops.push(Op::UntilPublished);
+    }
+    ops.extend([
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 12,
+        },
+        Op::Restore,
+    ]);
+    for judges in [
+        lsr_sim::Judges {
+            oracle: true,
+            history: false,
+        },
+        lsr_sim::Judges {
+            oracle: false,
+            history: true,
+        },
+    ] {
+        let opts = Opts {
+            judges,
+            ..Opts::default()
+        };
+        let failure = run_ops(Seed::new(1830), &ops, &opts).expect_err("the documented limit");
+        assert!(
+            matches!(
+                failure.violation,
+                lsr_sim::Violation::History(_) | lsr_sim::Violation::RestoreMismatch { .. }
+            ),
+            "{failure}"
+        );
+    }
+}
