@@ -11,8 +11,8 @@
 //! What is judged is fixed when the restore starts, by a restore of the same target that runs to
 //! its end then:
 //!
-//! - `Txid`: the pages must equal that restore's exactly, whatever compacted since. One history
-//!   gives way, here and for `Latest`: the overwrite docs/decisions/D604.md accepts, when the
+//! - `Txid`: the pages must equal that restore's exactly, whatever compacted since. Two histories
+//!   give way, here and for `Latest`: the late landing described there, and the overwrite docs/decisions/D604.md accepts, when the
 //!   engine's replace landed during the restore's life (docs/decisions/D670.md;
 //!   [`Runner::newer_landing_explains`]). It never excuses an `AsOf` restore, which stays held to
 //!   the as-of bound below.
@@ -24,9 +24,11 @@
 //!   older of two contents with that content's newer bytes put back, as every history judgment
 //!   is (docs/decisions/D463.md, D585.md).
 //! - `Latest`: a state the history holds, reached no earlier than the replica's newest
-//!   transaction at the start and no later than at the end. One history gives way: when a put
-//!   in doubt lands late during the restore's life over an id an outside deletion of staging let
-//!   be staged again (docs/decisions/D435.md), and the restore read that key, its pages may differ
+//!   transaction at the start and no later than at the end. One history gives way, here and for
+//!   `Txid`: when a put in doubt lands late during the restore's life over an id that was staged
+//!   again, where an accepted limit covers the target (an outside deletion of staging,
+//!   docs/decisions/D435.md; an earlier process's put, docs/decisions/D716.md), and the restore read
+//!   that key, its pages may differ
 //!   from the start's and pass through the key to no committed state. They are excused only when
 //!   they equal a restore to the id reached made over the replica as it stands, and the same
 //!   restore with the key's newer content put back builds what the judge would hold it to
@@ -382,6 +384,18 @@ impl Runner {
                         self.report.reach.bump("restore.during.newer_landed");
                         return Ok(());
                     }
+                    if restored.reached() == *began
+                        && self.older_landing_explains(
+                            target,
+                            active.began,
+                            *began,
+                            Some(*want),
+                            digest,
+                        )?
+                    {
+                        self.report.reach.bump("restore.during.older_landed");
+                        return Ok(());
+                    }
                     return Err(fault(DuringFault::Differs));
                 };
                 if restored.inside_file().is_some() {
@@ -429,6 +443,7 @@ impl Runner {
                 }
                 let excused = (differs || self.w.history.log().find(&digest).is_empty())
                     && self.older_landing_explains(
+                        target,
                         active.began,
                         got,
                         differs.then_some(*began),
@@ -497,9 +512,11 @@ impl Runner {
             })
     }
 
-    /// Whether a `Latest` restore that reached `got` and built `digest` is explained by a put in
-    /// doubt that landed late over a key an outside deletion of staging let be sent with two
-    /// contents (docs/decisions/D435.md): the key holds the older content now
+    /// Whether a restore of `target` (`Latest` or a transaction) that reached `got` and built
+    /// `digest` is explained by a put in doubt that landed late over a key sent with two contents,
+    /// where a limit allows `target` to read it ([`crate::oracle::OlderHeld::allows`]: an outside
+    /// deletion of staging, docs/decisions/D435.md, or an earlier process's put,
+    /// docs/decisions/D716.md): the key holds the older content now
     /// ([`crate::oracle::older_held`]) at or below `got`, with no snapshot between that the
     /// restore would start from instead; `digest` is what a restore to `got` builds from the
     /// replica as it stands; and that restore with the key's newer content put back builds
@@ -513,14 +530,14 @@ impl Runner {
     /// A bug fault when the replica cannot be read or the repair's restore cannot run.
     pub(super) fn older_landing_explains(
         &self,
+        target: RestoreTarget,
         began: usize,
         got: Txid,
         differs: Option<Digest>,
         digest: Digest,
     ) -> Result<bool, Violation> {
         let files = crate::oracle::replica_files(&self.w.remote_raw);
-        let older =
-            crate::oracle::older_held(&self.w.remote_raw, &files, &self.w.sent_twice_outside())?;
+        let older = crate::oracle::older_held(&self.w.remote_raw, &files, &self.w.sent_twice())?;
         let events = self.w.remote_recorder.events();
         let landed = |one: &crate::oracle::OlderHeld| {
             events.iter().skip(began).any(|event| {
@@ -529,7 +546,8 @@ impl Runner {
             })
         };
         let on_path = older.iter().filter(|o| {
-            o.key.range().max() <= got
+            o.allows(target).is_some()
+                && o.key.range().max() <= got
                 && o.until.is_none_or(|until| got < until)
                 && (differs.is_none() || landed(o))
         });

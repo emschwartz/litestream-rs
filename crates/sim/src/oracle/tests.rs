@@ -946,20 +946,30 @@ fn only_a_name_retention_freed_below_a_standing_merged_file_counts() {
     assert!(!is_freed(&freed(true, |f| {
         block_on(f.raw.delete(&[fkey(1, 1, 3)])).unwrap();
     })));
-    // The merged file is gone and another was made after the landing; a snapshot is read from the
-    // database, so one made then covers the key as well as an earlier one.
-    for (level, counts) in [(2, false), (9, true)] {
-        let f = freed(true, |f| {
-            block_on(f.store.delete(&[fkey(1, 1, 3)])).unwrap();
-            put(
-                &f.store,
-                level,
-                1,
-                3,
-                &ltx_pages(1, 3, &[(1, 12), (2, 21)], None),
-            );
+    // Another file made after the landing takes the merged file's place, which a delete then takes.
+    // A snapshot is read from the database and covers the key; a merge may have read the key. Made
+    // after the key stood uncovered, or with the merged file gone by an outside hand, neither does.
+    for level in [2, 9] {
+        let cover = |f: &Fixture| {
+            let bytes = ltx_pages(1, 3, &[(1, 12), (2, 21)], None);
+            put(&f.store, level, 1, 3, &bytes);
+        };
+        let gone = |f: &Fixture| block_on(f.store.delete(&[fkey(1, 1, 3)])).unwrap();
+        let before = freed(true, |f| {
+            cover(f);
+            gone(f);
         });
-        assert_eq!(is_freed(&f), counts, "level {level}");
+        assert_eq!(is_freed(&before), level == 9, "level {level}");
+        let after = freed(true, |f| {
+            gone(f);
+            cover(f);
+        });
+        assert!(!is_freed(&after), "level {level}");
+        let outside = freed(true, |f| {
+            block_on(f.raw.delete(&[fkey(1, 1, 3)])).unwrap();
+            cover(f);
+        });
+        assert!(!is_freed(&outside), "level {level}");
     }
     // The key was never deleted: its name was not free.
     let f = two_page_fixture();

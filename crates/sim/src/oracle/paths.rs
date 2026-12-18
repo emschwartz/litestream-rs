@@ -88,12 +88,15 @@ impl OlderHeld {
     pub fn passes(&self, target: RestoreTarget, reached: Txid) -> Option<PastKey> {
         let through =
             self.key.range().max() < reached && self.until.is_none_or(|until| reached < until);
-        self.past.filter(|past| {
-            through
-                && match past {
-                    PastKey::OutsideHand | PastKey::NoCreateOnly => true,
-                    PastKey::FreedByRetention => target != RestoreTarget::Latest,
-                }
+        self.allows(target).filter(|_| through)
+    }
+
+    /// The limit that allows a restore of `target` to read the key's older content at all.
+    #[must_use]
+    pub fn allows(&self, target: RestoreTarget) -> Option<PastKey> {
+        self.past.filter(|past| match past {
+            PastKey::OutsideHand | PastKey::NoCreateOnly => true,
+            PastKey::FreedByRetention => target != RestoreTarget::Latest,
         })
     }
 

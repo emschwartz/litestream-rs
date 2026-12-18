@@ -12,14 +12,13 @@ fn commit() -> Op {
     }
 }
 
-/// The restore refuses over the gap, and the judge's answer to that.
-fn judged(r: &mut Runner) -> Result<(), Violation> {
+/// A restore of the newest state refuses: the replica has a gap.
+fn assert_refused(r: &Runner) {
     let refused = crate::history::restored_digest(&r.w.remote_raw, RestoreTarget::Latest);
     assert!(
         matches!(&refused, Ok(Err(lsr_core::RestoreError::NoPlan(_)))),
         "{refused:?}"
     );
-    r.apply(&Op::Restore)
 }
 
 fn holds(r: &Runner, id: Txid) -> Vec<FileKey> {
@@ -52,7 +51,8 @@ fn a_gap_over_a_lost_id_put_again_is_no_longer_excused() {
     assert_eq!(holds(&r, id), []);
     apply(&mut r, &[commit(), Op::UntilPublished]);
     assert!(r.w.still_lost().contains(&id));
-    judged(&mut r).unwrap();
+    assert_refused(&r);
+    apply(&mut r, &[Op::Restore]);
 
     apply(&mut r, &[Op::Settle, Op::ClockJump(60_000), Op::Settle]);
     assert_eq!(r.w.still_lost(), std::collections::BTreeSet::new());
@@ -60,7 +60,8 @@ fn a_gap_over_a_lost_id_put_again_is_no_longer_excused() {
     assert!(!again.is_empty());
     apply(&mut r, &[Op::Restore]);
     lsr_core::conformance::block_on(r.w.remote_raw.delete(&again)).unwrap();
-    let found = judged(&mut r).unwrap_err();
+    assert_refused(&r);
+    let found = r.apply(&Op::Restore).unwrap_err();
     assert!(
         matches!(found, Violation::RestoreRefused { .. }),
         "{found:?}"

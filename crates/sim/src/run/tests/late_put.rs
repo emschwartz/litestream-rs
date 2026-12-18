@@ -73,9 +73,10 @@ fn reused() -> [Op; 6] {
     ]
 }
 
-fn runner(seed: u64, ladder: Option<crate::ladder::Ladder>) -> Runner {
+fn runner(seed: u64, no_create_only: bool, ladder: Option<crate::ladder::Ladder>) -> Runner {
     let opts = Opts {
         remote_s3: true,
+        no_create_only,
         allow_stop: true,
         ladder,
         ..Opts::default()
@@ -104,7 +105,16 @@ fn fails_on_latest(r: &mut Runner, id: u64) {
         ),
         "{found:?}"
     );
-    r.apply(&Op::Restore).unwrap_err();
+    // No limit covers the ids after it either, with the merged file gone.
+    let next = Txid::new(id.saturating_add(1)).unwrap();
+    let found = r.apply(&Op::Restore).unwrap_err();
+    assert!(
+        matches!(
+            found,
+            Violation::RestoreMismatch { target: RestoreTarget::Txid(at), .. } if at == next
+        ),
+        "{found:?}"
+    );
 }
 
 /// The store takes the merged file over the reused id 5 at a wrong size, and the engine's delete of
@@ -120,7 +130,7 @@ fn a_wrong_latest_after_the_engines_own_late_delete_fails_the_run() {
         Some(90_000),
         1000,
     );
-    let mut r = runner(7, ladder);
+    let mut r = runner(7, false, ladder);
     let mut ops = vec![commit(), Op::UntilPublished, Op::Tick];
     for _ in 0..3 {
         ops.extend([commit(), Op::UntilPublished, Op::ClockJump(15_000)]);
@@ -167,9 +177,19 @@ fn a_wrong_latest_after_the_engines_own_late_delete_fails_the_run() {
 /// merged file over both. `Latest` was right until then.
 #[test]
 fn a_wrong_latest_after_an_outside_delete_of_the_merged_file_fails_the_run() {
+    let mut r = between_two_deletes(false);
+    apply(&mut r, &[Op::LandLate(0)]);
+    assert_eq!(latest(&r), Latest::Right);
+    let merged = covers(&r, 2);
+    r.w.remote_delete(&merged).unwrap();
+    fails_on_latest(&mut r, 2);
+}
+
+/// The put of 2 is on its way, and retention has deleted the new 2 and left 3.
+fn between_two_deletes(no_create_only: bool) -> Runner {
     let ladder =
         crate::ladder::Ladder::new(vec![2525, 26_090], 277_039, 400_000, Some(16_256), 1000);
-    let mut r = runner(11778, ladder);
+    let mut r = runner(11778, no_create_only, ladder);
     let mut ops = vec![Op::UntilPublished, Op::Tick];
     ops.extend(reused());
     ops.extend([
@@ -194,9 +214,47 @@ fn a_wrong_latest_after_an_outside_delete_of_the_merged_file_fails_the_run() {
         !held(&r, 2) && held(&r, 3),
         "retention stopped between them"
     );
+    r
+}
+
+/// A restore polled across the landing that read the old file, where its start read the new one, is
+/// explained for the targets the limit covers, and for them alone.
+#[test]
+fn a_restore_across_the_landing_is_explained_where_the_limit_allows_it() {
+    let three = Txid::new(3).unwrap();
+    let target = RestoreTarget::Txid(three);
+    for no_create_only in [true, false] {
+        let mut r = between_two_deletes(no_create_only);
+        let began = r.w.remote_recorder.len();
+        apply(&mut r, &[Op::LandLate(0)]);
+        let raw = &r.w.remote_raw;
+        let (now, _) = crate::history::restored_digest(raw, target)
+            .unwrap()
+            .unwrap();
+        let files = crate::oracle::replica_files(raw);
+        let older = crate::oracle::older_held(raw, &files, &r.w.sent_twice()).unwrap();
+        let [one] = older.as_slice() else {
+            panic!("{older:?}");
+        };
+        let start = one.repaired(raw, &files, target).unwrap().unwrap().digest;
+        assert_ne!(now, start);
+        let explains = |target| {
+            r.older_landing_explains(target, began, three, Some(start), now)
+                .unwrap()
+        };
+        assert!(explains(target));
+        assert_eq!(explains(RestoreTarget::Latest), no_create_only);
+    }
+}
+
+/// A store that stops taking create-only writes after the old put landed does not turn the case no
+/// limit covers into the one for such stores.
+#[test]
+fn a_store_that_refuses_create_only_writes_later_excuses_nothing_before() {
+    let mut r = between_two_deletes(false);
     apply(&mut r, &[Op::LandLate(0)]);
-    assert_eq!(latest(&r), Latest::Right);
     let merged = covers(&r, 2);
     r.w.remote_delete(&merged).unwrap();
+    r.refuse_create_only();
     fails_on_latest(&mut r, 2);
 }

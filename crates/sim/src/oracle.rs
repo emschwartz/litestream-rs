@@ -1082,12 +1082,13 @@ impl Through {
     }
 }
 
-/// Whether retention freed `key` before the put that landed last under it, and the replica
-/// (listed as `files`) still holds a file above level 0 that covers it and does not come from
-/// that put. The recorder must show, with no other event of the key between them: a put of the
-/// key, the engine's own delete of it while a file above level 0 covered it (what level-0
-/// retention asks for), then the last put. A hand outside the engine deletes past the recorder,
-/// so it frees nothing here.
+/// Whether retention freed `key` before the put that landed last under it, and a file above level
+/// 0 that does not come from that put has covered it ever since, up to the replica as it stands
+/// (listed as `files`). The recorder must show, with no other event of the key between them: a put
+/// of the key, the engine's own delete of it while a file above level 0 covered it (what level-0
+/// retention asks for), then the last put, with such a file there. A hand outside the engine
+/// deletes past the recorder, so it frees nothing here, and a covering file it took is one the
+/// recorder holds and the replica does not.
 pub(crate) fn freed_by_retention(
     recorder: &RecorderLog,
     files: &[FileInfo],
@@ -1099,36 +1100,37 @@ pub(crate) fn freed_by_retention(
             && outer.min() <= inner.min()
             && inner.max() <= outer.max()
     };
-    let mut covering: BTreeMap<FileKey, usize> = BTreeMap::new();
-    let (mut held, mut freed, mut landed) = (false, false, None);
-    for (at, event) in recorder.events().iter().enumerate() {
+    let mut covering: BTreeSet<FileKey> = BTreeSet::new();
+    // The key was last put; or last deleted, by retention; or last put under the name that freed,
+    // and covered since.
+    let (mut held, mut freed, mut landed) = (false, false, false);
+    for event in &recorder.events() {
         match event {
             RecorderEvent::Put { key: put, .. } if put == key => {
-                landed = freed.then_some(at);
+                landed = freed && !covering.is_empty();
                 (held, freed) = (true, false);
             }
-            RecorderEvent::Put { key: put, .. } if covers(put) => {
-                covering.insert(*put, at);
+            // A snapshot is read from the database, a merge from the files below it: one written
+            // after the landing may hold the old content.
+            RecorderEvent::Put { key: put, .. }
+                if covers(put) && (!landed || put.level().is_snapshot()) =>
+            {
+                covering.insert(*put);
             }
             RecorderEvent::Put { .. } => {}
             RecorderEvent::Delete { keys, .. } => {
                 if keys.contains(key) {
                     (held, freed) = (false, held && !covering.is_empty());
-                    landed = None;
                 }
-                covering.retain(|cover, _| !keys.contains(cover));
+                covering.retain(|cover| !keys.contains(cover));
+                landed = landed && !keys.contains(key) && !covering.is_empty();
             }
         }
     }
-    // A snapshot is read from the database, a merge from the files below it: one written after
-    // the landing may hold the old content.
-    landed.is_some_and(|landed| {
-        files.iter().any(|file| {
-            covering
-                .get(&file.key)
-                .is_some_and(|put| *put < landed || file.key.level().is_snapshot())
-        })
-    })
+    landed
+        && covering
+            .iter()
+            .all(|cover| files.iter().any(|file| file.key == *cover))
 }
 
 /// A level-0 key the replica was sent with two contents: an outside hand deleted the staged file it

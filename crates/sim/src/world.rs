@@ -366,6 +366,8 @@ pub struct World {
     /// The replica's store has no conditional writes: every create-only commit is refused
     /// ([`lsr_core::MemStore::refuse_create_only`], D79).
     pub no_create_only: bool,
+    /// How many events the replica's recorder held when that began.
+    no_create_only_from: usize,
     crash_entropy: SeededEntropy,
     in_tick: Option<CommittedInTick>,
     // When the app's armed in-tick commit landed, by the app's own clock read.
@@ -551,6 +553,7 @@ impl World {
             taint: crate::taint::Taint::default(),
             put_over: Vec::new(),
             no_create_only: false,
+            no_create_only_from: 0,
             crash_entropy: SeededEntropy::new(seed.stream(5)),
             in_tick: None,
             in_tick_time: Arc::default(),
@@ -1933,8 +1936,14 @@ impl World {
             crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &late, None);
         if !sent.is_empty() {
             let files = self.remote_raw.stored();
+            let events = self.remote_recorder.events();
             for one in &mut sent {
-                one.past = if self.no_create_only {
+                let landed = events.iter().rposition(
+                    |event| matches!(event, crate::RecorderEvent::Put { key, .. } if *key == one.key),
+                );
+                let replaced = self.no_create_only
+                    && landed.is_some_and(|landed| landed >= self.no_create_only_from);
+                one.past = if replaced {
                     Some(PastKey::NoCreateOnly)
                 } else {
                     crate::oracle::freed_by_retention(&self.remote_recorder, &files, &one.key)
@@ -1944,6 +1953,16 @@ impl World {
         }
         sent.extend(self.sent_twice_outside());
         sent
+    }
+
+    /// The replica's store refuses every create-only commit from now on. What landed before was
+    /// refused or not by the condition, so it is not excused by its absence.
+    pub fn refuse_create_only(&mut self) {
+        self.remote_raw.refuse_create_only();
+        if !self.no_create_only {
+            self.no_create_only = true;
+            self.no_create_only_from = self.remote_recorder.len();
+        }
     }
 
     /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`].
