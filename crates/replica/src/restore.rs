@@ -23,7 +23,7 @@ use lsr_ltx::Txid;
 
 use crate::config::Config;
 use crate::error::{RestoreError, TrustLocalError};
-use crate::exec::block_on;
+use crate::exec::block_on_with;
 use crate::meta::write_takeover;
 use crate::store::{DynStore, Erased};
 
@@ -64,12 +64,9 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
             path: to.to_owned(),
         })?;
     let sink = FileSink::create(to)?.with_integrity_check(how.integrity);
-    let restored = block_on(lsr_core::restore_with(
-        &Erased(store),
-        how.target,
-        how.options,
-        sink,
-    ))
+    let restored = block_on_with(|| async {
+        lsr_core::restore_with(&Erased(store), how.target, how.options, sink).await
+    })
     .map_err(|err| lsr_core::RestoreError::Store(unstarted(&err)))??;
     write_takeover(&meta, TakeoverRecord::through(restored.reached())).map_err(|err| {
         RestoreError::TrustRecord {
@@ -102,7 +99,7 @@ pub fn record_trust(meta: &Path, through: Txid) -> io::Result<()> {
 /// # Errors
 /// [`TrustLocalError`]: the replica cannot be listed, or the record cannot be written.
 pub fn trust_local(store: &dyn DynStore, meta: &Path) -> Result<Option<Txid>, TrustLocalError> {
-    let inventory = block_on(lsr_core::Inventory::load(&Erased(store)))
+    let inventory = block_on_with(|| async { lsr_core::Inventory::load(&Erased(store)).await })
         .map_err(|err| lsr_core::InventoryError::Store(unstarted(&err)))??;
     let Some(through) = inventory.newest() else {
         return Ok(None);
@@ -117,7 +114,7 @@ pub fn trust_local(store: &dyn DynStore, meta: &Path) -> Result<Option<Txid>, Tr
 /// # Errors
 /// [`VerifyError`] when the walk itself stops (the listing fails); damage is in the report.
 pub fn verify(store: &dyn DynStore, depth: Depth) -> Result<Report, VerifyError> {
-    block_on(lsr_core::verify(&Erased(store), depth))
+    block_on_with(|| async { lsr_core::verify(&Erased(store), depth).await })
         .map_err(|err| VerifyError::Store(unstarted(&err)))?
 }
 
