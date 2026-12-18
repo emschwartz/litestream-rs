@@ -520,9 +520,10 @@ struct Runner {
     /// Each level-0 key a request an earlier process sent put when it landed late
     /// ([`Self::own_late_stop`]).
     own_late: Vec<create_only::OwnLate>,
-    /// Each level-0 key an outside hand took from staging, in order: a deletion or a wipe, never
-    /// the engine's own delete or a file that stopped reading (docs/decisions/D685.md).
-    hand_removed: Vec<FileKey>,
+    /// Each level-0 key whose staged copy an outside hand took (a deletion, a wipe, a backup put
+    /// back) or the disk damaged, in order; never the engine's own delete
+    /// (docs/decisions/D685.md, D690.md).
+    copies_lost: Vec<FileKey>,
     /// The newest process that booted without staged copies of what earlier processes put: its
     /// boot cause says staging was empty, damaged, or held files the WAL could not vouch for.
     /// Kept across restarts: a later process that boots from the staging that process left holds
@@ -826,7 +827,7 @@ impl Runner {
             late_landed: Vec::new(),
             processes: 0,
             own_late: Vec::new(),
-            hand_removed: Vec::new(),
+            copies_lost: Vec::new(),
             staging_lost_at: None,
             late_from_earlier: Vec::new(),
             late_stop_excused: false,
@@ -3327,7 +3328,7 @@ impl Runner {
                 self.w.remote_recorder.staging_lost();
                 let gone = self.w.staged_level_zero();
                 if self.w.wipe_staging().is_ok() {
-                    self.hand_removed.extend(gone);
+                    self.copies_lost.extend(gone);
                     self.w.crash(CrashKind::Process);
                     self.crashed(CrashKind::Process);
                 }
@@ -3669,7 +3670,7 @@ impl Runner {
         // A file the edit took (or put back at another size) may be the one a send holds open.
         let after = listed(&self.w)?;
         // A key the edit took (a deletion, a wipe, a backup put back without it).
-        self.hand_removed.extend(
+        self.copies_lost.extend(
             (before.iter())
                 .filter(|file| file.key.level() == lsr_core::Level::ZERO)
                 .filter(|file| !after.iter().any(|kept| kept.key == file.key))
@@ -3940,7 +3941,16 @@ impl Runner {
             Op::StagingDamage(op) => {
                 self.w.crash(CrashKind::Process);
                 self.crashed(CrashKind::Process);
+                let newest = self.w.staged_level_zero().last().copied();
                 self.meta(*op)?;
+                // A staged copy damaged on disk after its process ended is lost to the next boot
+                // as a deleted one is: the boot that reads it deletes it (docs/decisions/D690.md).
+                // Damage under a running engine is not counted: that engine drops the copy itself.
+                if matches!(op, MetaOp::FlipNewestByte | MetaOp::TruncateNewest)
+                    && let Some(key) = newest
+                {
+                    self.copies_lost.push(key);
+                }
             }
             Op::WalDamage { op, ticks } => self.wal_damage_healed(*op, *ticks)?,
             Op::Hold { hold, ticks } => self.hold_marked(*hold, *ticks)?,
