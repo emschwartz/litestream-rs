@@ -3,6 +3,8 @@
 //! deleted id, the replica's copy reads torn, and the tail judge puts the course's file over it:
 //! the case `docs/decisions/D604.md` accepts.
 
+use lsr_core::RestoreTarget;
+use lsr_ltx::Txid;
 use lsr_sim::generate::{Hold, HttpFault, HttpShape, MetaOp, Op};
 use lsr_sim::run::{RunReport, run_ops};
 use lsr_sim::{AfterRestart, Opts, Seed};
@@ -269,11 +271,18 @@ fn two_files_deleted_from_staging_give_a_database_no_commit_left_and_the_judges_
             ..Opts::default()
         };
         let failure = run_ops(Seed::new(1830), &ops, &opts).expect_err("the documented limit");
-        assert!(
-            matches!(
-                failure.violation,
-                lsr_sim::Violation::History(_) | lsr_sim::Violation::RestoreMismatch { .. }
-            ),
+        let at_the_key = matches!(
+            failure.violation,
+            lsr_sim::Violation::RestoreMismatch { target, .. }
+                if target == RestoreTarget::Txid(Txid::new(5).unwrap())
+        );
+        let no_commit = matches!(
+            failure.violation,
+            lsr_sim::Violation::History(lsr_history::Anomaly::NotInHistory { .. })
+        );
+        assert_eq!(
+            (at_the_key, no_commit),
+            (judges.oracle, judges.history),
             "{failure}"
         );
     }

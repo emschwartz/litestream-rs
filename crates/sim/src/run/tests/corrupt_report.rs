@@ -54,6 +54,8 @@ fn one_damaged_below_the_tip() -> (Runner, FileKey, FileKey) {
 fn a_refused_merge_input_must_be_the_damaged_object() {
     let (mut runner, damaged, sound) = one_damaged_below_the_tip();
     assert!(runner.stop_expected(StopCause::RemoteCorrupt));
+    runner.job_reads.insert(damaged);
+    runner.note_job_damage();
     runner.corrupt_input = Some(damaged);
     runner.judge_corrupt_report(Task::Maintenance).unwrap();
     runner.corrupt_input = Some(sound);
@@ -90,12 +92,16 @@ fn a_corrupt_tip_is_explained_by_a_read_of_it_that_lied() {
             Op::Tick,
         ],
     );
+    runner.tick_flips = 0;
     assert!(runner.w.remote_faults.dealt().is_empty());
     assert!(
         !runner.w.remote_faults.flipped().is_empty(),
         "the read lied"
     );
     runner.judge_corrupt_report(Task::Sync).unwrap();
+    // A lie told before this tick explains nothing in it.
+    runner.tick_flips = runner.w.remote_faults.flipped().len();
+    runner.judge_corrupt_report(Task::Sync).unwrap_err();
 }
 
 /// The tasks that read nothing from the replica have nothing to call corrupt.
@@ -105,4 +111,46 @@ fn a_task_that_reads_no_replica_file_is_never_excused() {
     for task in [Task::Checkpoint, Task::Prune] {
         runner.judge_corrupt_report(task).unwrap_err();
     }
+}
+
+/// The runner asks this of every report the engine makes, not only of those that stop it.
+#[test]
+fn a_report_the_engine_makes_is_held_to_its_object() {
+    let report = Event::Degraded {
+        task: Task::Upload,
+        cause: DegradedCause::RemoteCorrupt,
+        since: Timestamp::from_unix_millis(0),
+        until: Timestamp::from_unix_millis(1),
+    };
+    let (mut runner, _, _) = one_damaged_below_the_tip();
+    let now = runner.now();
+    let judged = runner.ran(&report, Next::Now, now);
+    assert!(
+        matches!(judged, Err(Violation::UnexpectedDegraded { .. })),
+        "{:?}",
+        judged.err()
+    );
+    assert_eq!(runner.report.reach.get("corrupt_report.Upload.judged"), 1);
+}
+
+/// A sliced merge names an input corrupt some ticks after the read that lied: the lie is kept for
+/// the job, and forgotten when the job ends.
+#[test]
+fn a_lie_told_to_a_job_explains_its_report_until_the_job_ends() {
+    let mut runner = Runner::configured(Seed::new(1), &Opts::default());
+    apply_all(&mut runner, &[commit_op(), Op::UntilPublished]);
+    let tip = runner.w.remote_level_zero().unwrap().last().unwrap().key;
+    runner.job_damage.insert(tip);
+    runner.note_job_damage();
+    runner.corrupt_input = Some(tip);
+    let report = Event::Degraded {
+        task: Task::Maintenance,
+        cause: DegradedCause::RemoteCorrupt,
+        since: Timestamp::from_unix_millis(0),
+        until: Timestamp::from_unix_millis(1),
+    };
+    let now = runner.now();
+    runner.judge_corrupt_report(Task::Maintenance).unwrap();
+    drop(runner.ran(&report, Next::Now, now));
+    runner.judge_corrupt_report(Task::Maintenance).unwrap_err();
 }

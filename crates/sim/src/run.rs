@@ -454,6 +454,10 @@ struct Runner {
     /// The replica keys the engine read since its last maintenance event or boot: the inputs of
     /// a merge still under way among them.
     job_reads: std::collections::BTreeSet<FileKey>,
+    /// The replica keys found damaged at the end of a tick, or whose reads lied in one, since the
+    /// maintenance job under way began. A sliced merge reads an input some ticks before it
+    /// decodes it and names it corrupt.
+    job_damage: std::collections::BTreeSet<FileKey>,
     /// [`Self::job_reads`] as the tick that named [`Self::corrupt_input`] left them: the refused
     /// merge's inputs.
     corrupt_reads: std::collections::BTreeSet<FileKey>,
@@ -664,6 +668,8 @@ struct Runner {
     /// The replica keys read since maintenance's last job ended, as the store saw them
     /// (`RecorderLog::take_whole_reads`): one attempt's, over every tick it was sliced across.
     attempt_reads: crate::store::Reads,
+    // How many replica reads had lied ([`crate::store::Faults::flipped`]) when the tick began.
+    tick_flips: usize,
     /// The levels whose merge, as the store's record of the reads showed, failed over a damaged
     /// input in this process ([`Runner::judge_recovery_over_damage`]).
     damage_found: std::collections::BTreeMap<lsr_core::Level, FoundDamage>,
@@ -794,6 +800,7 @@ impl Runner {
             level_zero_begun_at_boot: 0,
             corrupt_input: None,
             job_reads: std::collections::BTreeSet::new(),
+            job_damage: std::collections::BTreeSet::new(),
             corrupt_reads: std::collections::BTreeSet::new(),
             excused_to_from: None,
             create_only_refused_at_boot: 0,
@@ -893,6 +900,7 @@ impl Runner {
             boot_inputs: 0,
             corrupt: crate::budget::CorruptRetries::default(),
             attempt_reads: crate::store::Reads::default(),
+            tick_flips: 0,
             damage_found: std::collections::BTreeMap::new(),
             corrupt_wait: None,
             regressions: 0,
@@ -945,6 +953,7 @@ impl Runner {
         // Go compacts at once when it starts, so a new process's first merge is Go's too.
         self.corrupt.process_started();
         self.attempt_reads = crate::store::Reads::default();
+        self.job_damage.clear();
         self.damage_found.clear();
         self.booted = false;
         self.refusal_judged = None;
@@ -1034,6 +1043,7 @@ impl Runner {
         let staging = self.w.staging.clone();
         let remote = self.w.remote.clone();
         let clock = std::sync::Arc::clone(&self.w.sim_clock);
+        self.tick_flips = self.w.remote_faults.flipped().len();
         // The tick's own reading is the first of its clock reads.
         let now = clock.now();
         self.w.high.note(now);
@@ -1060,6 +1070,7 @@ impl Runner {
         self.corrupt_input = corrupt.get();
         self.job_reads
             .extend(self.w.remote_recorder.take_read_keys());
+        self.note_job_damage();
         self.corrupt_reads = if self.corrupt_input.is_some() {
             std::mem::take(&mut self.job_reads)
         } else {
@@ -1728,6 +1739,7 @@ impl Runner {
         }
         if ends_attempt(event) {
             self.attempt_reads = crate::store::Reads::default();
+            self.job_damage.clear();
         }
         self.note_wait(event);
         // A boot makes the replica the engine's doing again: an excuse for a late put's older
@@ -2727,28 +2739,37 @@ impl Runner {
                 .any(|want| std::mem::discriminant(want) == std::mem::discriminant(&cause))
     }
 
+    /// Notes what a maintenance job that has read from the replica may have met by the end of a
+    /// tick ([`Self::job_damage`]).
+    fn note_job_damage(&mut self) {
+        if !self.job_reads.is_empty() {
+            let faults = &self.w.remote_faults;
+            self.job_damage.extend(faults.damaged());
+            (self.job_damage).extend(faults.flipped().split_off(self.tick_flips));
+        }
+    }
+
     /// Holds a `RemoteCorrupt` report to the object it is about. Maintenance's is about the input
-    /// it named (`Event::CorruptInput`; a report that names none is not judged here): the store
-    /// damaged it, a read of it returned other bytes, or the other writer's chain explains it
-    /// ([`Self::foreign_compaction_refused`]). The sync and upload tasks' is about the replica's
-    /// newest transaction: the store damaged that file, or a read of one ending there lied.
+    /// it named (`Event::CorruptInput`; a report that names none is not judged here): the replica
+    /// held it damaged or a read of it lied while the job ran ([`Self::job_damage`]), or the other
+    /// writer's chain explains it ([`Self::foreign_compaction_refused`]). The sync and upload tasks' is about the replica's
+    /// newest transaction: that file is damaged, or a read of one ending there lied in this tick.
     /// Damage elsewhere on the replica, or a fault the run only expected, explains no refusal of
     /// a sound file.
     fn judge_corrupt_report(&mut self, task: Task) -> Result<(), Violation> {
         let faults = &self.w.remote_faults;
+        let lied = faults.flipped().split_off(self.tick_flips);
         let explained = match task {
             Task::Maintenance => {
                 let Some(key) = self.corrupt_input else {
                     return Ok(());
                 };
-                faults.dealt().contains(&key)
-                    || faults.flipped().contains(&key)
-                    || self.foreign_compaction_refused(key)
+                self.job_damage.contains(&key) || self.foreign_compaction_refused(key)
             }
             Task::Sync | Task::Upload => {
                 let tip = self.w.remote_newest();
                 self.damaged_tip_key().is_some()
-                    || (faults.flipped().iter()).any(|key| Some(key.range().max().get()) == tip)
+                    || (lied.iter()).any(|key| Some(key.range().max().get()) == tip)
             }
             // Neither reads the replica.
             Task::Checkpoint | Task::Prune => false,
@@ -3010,13 +3031,13 @@ impl Runner {
     /// compaction, and rarely a put over an engine file at its length. Returns whether the next
     /// turn owes a put.
     fn go_turn(&mut self, owe_put: bool) -> Result<bool, Violation> {
-        self.replica_edited();
         let failed =
             |err: lsr_core::StoreError| bug_fault(format!("the second writer's put failed: {err}"));
         if !owe_put && self.go_rng.below(2) == 0 {
             self.report.reach.bump("second_writer.quiet");
             return Ok(false);
         }
+        self.replica_edited();
         let draw = if owe_put { 2 } else { self.go_rng.below(8) };
         if draw == 0 && self.w.go_same_size().map_err(failed)? {
             self.report.reach.bump("second_writer.same_size_unseen");
@@ -3352,7 +3373,13 @@ impl Runner {
                 rolled_from = from;
                 from.is_some()
             }),
-            RemoteOp::DropCreatedAt => self.w.remote_drop_created_at(),
+            RemoteOp::DropCreatedAt => {
+                // A file's listed time is now later than its header's, and a compaction of it is
+                // stamped from the header: an `AsOf` fixed before the compaction legitimately
+                // reaches further after it, so restores between ticks end here.
+                self.restoring = None;
+                self.w.remote_drop_created_at()
+            }
             RemoteOp::RefuseCreateOnly => {
                 self.refuse_create_only();
                 Ok(true)

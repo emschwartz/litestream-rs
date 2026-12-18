@@ -35,7 +35,7 @@
 //! An error is allowed only as `Unstable`, or as a refusal of the plan (a gap, no snapshot, a
 //! target inside a compacted file) when the recorder shows a delete during the restore's life.
 //! A restore in flight when the harness edits the replica is dropped and counted; the next begins
-//! on the edited replica and is judged like any other, except that one inside another writer's
+//! on the edited replica and is judged like any other, except that one that ends in another writer's
 //! range ([`crate::taint`]) may fail, and is counted. One that meets new damage of the store's is
 //! counted and left to the other judges. Not a fault law: an existing operation on a new
 //! schedule.
@@ -312,9 +312,10 @@ impl Runner {
             Expect::Fixed(_, reached) | Expect::Latest { reached, .. } => *reached,
         };
         let ended = done.as_ref().ok().map(Restored::reached);
-        let tainted = (self.w.taint.span(&self.w.remote_recorder)).is_some_and(|span| {
-            span.holds_target(target, Some(began)) || span.holds_target(target, ended)
-        });
+        // Where the restore ended, not where it began: one that ended past the range gives a state
+        // the engine answers for.
+        let tainted = (self.w.taint.span(&self.w.remote_recorder))
+            .is_some_and(|span| span.holds_target(target, ended.or(Some(began))));
         match self.judge_ended(&active, done) {
             Err(_) if tainted => {
                 self.report.reach.bump("restore.during.tainted_wrong");
@@ -353,7 +354,7 @@ impl Runner {
                         self.report.reach.bump("restore.during.explained");
                         Ok(())
                     }
-                    RestoreError::NoPlan(no) if self.gap_over_lost(no.outcome()) => {
+                    RestoreError::NoPlan(no) if self.gap_over_lost(active.target, no.outcome()) => {
                         self.report.reach.bump("restore.during.over_lost");
                         Ok(())
                     }
@@ -681,12 +682,21 @@ impl Runner {
 }
 
 impl Runner {
-    /// Whether `outcome` is a gap over a transaction a bucket rollback took for good: the engine
-    /// goes on above the hole, so a `Latest` begun below it may list both sides. The oracle
-    /// excuses the same gap.
-    pub(super) fn gap_over_lost(&self, outcome: &PlanOutcome) -> bool {
-        matches!(outcome, PlanOutcome::Gap { have_through, next_starts }
-            if self.w.lost.range(..*next_starts).next_back().is_some_and(|lost| lost > have_through))
+    /// Whether `outcome` is a gap made only of transactions a bucket rollback took for good: the
+    /// engine goes on above the hole, so a `Latest` or `AsOf` begun below it may list both
+    /// sides. A `Txid` the restore could plan when it began never needs what lies above it.
+    pub(super) fn gap_over_lost(&self, target: RestoreTarget, outcome: &PlanOutcome) -> bool {
+        let PlanOutcome::Gap {
+            have_through,
+            next_starts,
+        } = outcome
+        else {
+            return false;
+        };
+        let mut missing = (have_through.get().saturating_add(1)..next_starts.get()).peekable();
+        !matches!(target, RestoreTarget::Txid(_))
+            && missing.peek().is_some()
+            && missing.all(|id| Txid::new(id).is_some_and(|id| self.w.lost.contains(&id)))
     }
 
     /// Whether the level-0 files put in this run carry created-at times that run backwards
