@@ -1718,6 +1718,14 @@ impl Runner {
         {
             self.charge_corrupt_retry(began);
         }
+        if let Event::Degraded {
+            task,
+            cause: DegradedCause::RemoteCorrupt,
+            ..
+        } = event
+        {
+            self.judge_corrupt_report(*task)?;
+        }
         if ends_attempt(event) {
             self.attempt_reads = crate::store::Reads::default();
         }
@@ -2717,6 +2725,44 @@ impl Runner {
                 .expected
                 .iter()
                 .any(|want| std::mem::discriminant(want) == std::mem::discriminant(&cause))
+    }
+
+    /// Holds a `RemoteCorrupt` report to the object it is about. Maintenance's is about the input
+    /// it named (`Event::CorruptInput`; a report that names none is not judged here): the store
+    /// damaged it, a read of it returned other bytes, or the other writer's chain explains it
+    /// ([`Self::foreign_compaction_refused`]). The sync and upload tasks' is about the replica's
+    /// newest transaction: the store damaged that file, or a read of one ending there lied.
+    /// Damage elsewhere on the replica, or a fault the run only expected, explains no refusal of
+    /// a sound file.
+    fn judge_corrupt_report(&mut self, task: Task) -> Result<(), Violation> {
+        let faults = &self.w.remote_faults;
+        let explained = match task {
+            Task::Maintenance => {
+                let Some(key) = self.corrupt_input else {
+                    return Ok(());
+                };
+                faults.dealt().contains(&key)
+                    || faults.flipped().contains(&key)
+                    || self.foreign_compaction_refused(key)
+            }
+            Task::Sync | Task::Upload => {
+                let tip = self.w.remote_newest();
+                self.damaged_tip_key().is_some()
+                    || (faults.flipped().iter()).any(|key| Some(key.range().max().get()) == tip)
+            }
+            // Neither reads the replica.
+            Task::Checkpoint | Task::Prune => false,
+        };
+        self.report
+            .reach
+            .bump(format!("corrupt_report.{task:?}.judged"));
+        if explained {
+            Ok(())
+        } else {
+            Err(Violation::UnexpectedDegraded {
+                cause: DegradedCause::RemoteCorrupt,
+            })
+        }
     }
 
     /// Whether an object the store left short or changed (a size mismatch on a replace, a
