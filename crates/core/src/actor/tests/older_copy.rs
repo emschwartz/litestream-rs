@@ -163,6 +163,20 @@ fn a_database_whose_schema_cannot_be_read_gives_no_evidence() {
     assert_eq!(rig.uncompared, [tx(4)]);
 }
 
+/// A local read that fails while the boot reads the database's counter is a fault the boot
+/// retries, not a counter that says nothing: carrying on would snapshot an older copy above the
+/// replica (here, after an I/O error on a page read, the restart stops as it would without one).
+#[test]
+fn a_failed_read_of_the_local_counter_is_retried_never_taken_as_no_evidence() {
+    let mut rig = redeployed();
+    rig.db.write_page(pg(2), &counter_page(PS, TIP_SEQ - 1));
+    rig.db.write_page(pg(3), &vec![3; PS.bytes()]);
+    rig.db
+        .inject(SourceOp::ReadPage, SourceError::Io(ErrorKind::Other));
+    stops(&mut rig);
+    assert!(rig.uncompared.is_empty());
+}
+
 /// The counter's page is not a counter in the replica (its root moved): no evidence either.
 #[test]
 fn a_replica_whose_page_is_not_the_counter_gives_no_evidence() {

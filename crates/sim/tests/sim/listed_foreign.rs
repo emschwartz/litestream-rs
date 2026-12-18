@@ -4,13 +4,15 @@
 
 use std::io::ErrorKind;
 
-use lsr_core::{Event, SnapshotCause, StopCause, StoreError, StoreOp};
+use lsr_core::{
+    Event, Fault, SnapshotCause, SourceError, SourceOp, StopCause, StoreError, StoreOp,
+};
 use lsr_ltx::PageSize;
 use lsr_sim::generate::{MetaOp, RemoteOp, Target, WalOp};
 use lsr_sim::ladder::Ladder;
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::store::FaultShape;
-use lsr_sim::{AfterRestart, EnvFault, Hold, Op, Opts, Seed};
+use lsr_sim::{AfterRestart, CrashKind, EnvFault, Hold, Op, Opts, Seed};
 
 /// Another writer's file stands past nothing the engine staged because its staging was wiped
 /// and WAL damage stopped it once, so the supervisor's restart boots with no staged file and no
@@ -305,4 +307,63 @@ fn a_running_drop_vouches_for_no_staged_id_the_engine_never_sent() {
         }
     }
     assert!(stopped > 0, "no run stopped for the other writer");
+}
+
+/// A page read that fails while a restart reads the database's counter is a fault the boot runs
+/// again for, never a counter that says nothing. The working folder is wiped while another
+/// writer's file stands past it, the engine stops for that writer, and the supervisor's restart
+/// meets an I/O error reading the local database. The old boot took the failed read as no
+/// evidence and built above the other writer's file with no comparison made; the run failed
+/// with "another writer's file past its position, and kept going". Now the boot retries and
+/// carries on only on the counter's word (`docs/decisions/D609.md`).
+#[test]
+fn a_failed_local_read_during_the_counter_check_is_retried() {
+    let ops = [
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::CorruptPublish,
+        },
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 0,
+        },
+        Op::EnvFault(EnvFault::DeleteWal),
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 3,
+        },
+        Op::Crash(CrashKind::Power),
+        Op::SecondWriter { ticks: 3 },
+        Op::EnvFault(EnvFault::Source(
+            SourceOp::ReadPage,
+            SourceError::Io(ErrorKind::Other),
+        )),
+        Op::Meta(MetaOp::DeleteAll),
+        Op::SecondWriter { ticks: 1 },
+    ];
+    let opts = Opts {
+        drawn: true,
+        kill_after_fault: true,
+        record: true,
+        ..Opts::default()
+    };
+    for seed in 1..=16 {
+        let report = match run_ops(Seed::new(seed), &ops, &opts) {
+            Ok(report) => report,
+            Err(failure) => panic!("seed {seed}: {}", failure.violation),
+        };
+        // The failed read reached the boot and was retried, so the test exercises the fault.
+        assert!(
+            report.seen.iter().any(|seen| matches!(
+                seen,
+                Seen::Event(Event::Retrying {
+                    fault: Fault::LocalIo,
+                    ..
+                })
+            )),
+            "seed {seed}: no boot retried a failed local read"
+        );
+    }
 }
