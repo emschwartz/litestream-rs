@@ -26,7 +26,7 @@ use crate::exec::{Polls, RunEnd, run_until};
 use crate::history::History;
 use crate::model::{CommitId, Model, PageImage, Recovery};
 use crate::oracle::{
-    Acked, Checked, DeletesJudged, Ground, Violation, Windows, check_with, deletes,
+    Acked, Checked, DeletesJudged, Ground, PastKey, Violation, Windows, check_with, deletes,
 };
 use crate::remote::{Bucket, Parts, RemoteBackend, S3Remote};
 use crate::seed::Seed;
@@ -1891,7 +1891,35 @@ impl World {
     /// contents the replica was sent: nothing says which one the key holds.
     #[must_use]
     pub fn sent_twice(&self) -> Vec<crate::oracle::SentTwice> {
-        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.resent_keys())
+        let outside = self.outside_keys();
+        let mut late = self.remote_recorder.resent_later();
+        late.sort_unstable();
+        late.dedup();
+        late.retain(|key| !outside.contains(key));
+        let mut sent =
+            crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &late, None);
+        if !sent.is_empty() {
+            let files = self.remote_raw.stored();
+            for one in &mut sent {
+                one.past = if self.no_create_only {
+                    Some(PastKey::NoCreateOnly)
+                } else {
+                    crate::oracle::freed_by_retention(&self.remote_recorder, &files, &one.key)
+                        .then_some(PastKey::FreedByRetention)
+                };
+            }
+        }
+        sent.extend(self.sent_twice_outside());
+        sent
+    }
+
+    /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`].
+    fn outside_keys(&self) -> Vec<FileKey> {
+        let mut keys = self.staged_deleted.clone();
+        keys.extend(&self.torn_replaced);
+        keys.sort_unstable();
+        keys.dedup();
+        keys
     }
 
     /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`] that the replica was
@@ -1900,15 +1928,12 @@ impl World {
     /// process sent again (docs/decisions/D600.md).
     #[must_use]
     pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
-        let mut keys: Vec<FileKey> = self
-            .staged_deleted
-            .iter()
-            .chain(&self.torn_replaced)
-            .copied()
-            .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &keys)
+        crate::oracle::sent_twice_of(
+            &self.model,
+            &self.remote_recorder,
+            &self.outside_keys(),
+            Some(PastKey::OutsideHand),
+        )
     }
 
     /// The level-0 keys that may hold either of two contents, as an accepted limit: the keys of
@@ -1919,8 +1944,7 @@ impl World {
     /// never excused.
     #[must_use]
     pub fn resent_keys(&self) -> Vec<FileKey> {
-        let mut keys = self.staged_deleted.clone();
-        keys.extend(&self.torn_replaced);
+        let mut keys = self.outside_keys();
         keys.extend(self.remote_recorder.resent_later());
         keys.sort_unstable();
         keys.dedup();

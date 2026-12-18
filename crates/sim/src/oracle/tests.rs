@@ -10,6 +10,9 @@ use crate::sqlite::AppCommit;
 use crate::store::Recorder;
 use crate::testkit::{PAGE, SALTS, fkey, ltx, ltx_pages, origin, pgno, ps, put, txid, wal_end};
 
+/// What allows a restore past the keys of these tests, where no other limit is named.
+const HAND: Option<PastKey> = Some(PastKey::OutsideHand);
+
 /// Three one-frame commits of page 1 filled 10, 11, 12, and a replica that
 /// holds them faithfully as three level-0 files.
 struct Fixture {
@@ -192,7 +195,7 @@ fn an_id_whose_commit_a_power_loss_cut_may_cover_its_replacement() {
 }
 
 fn run_with_deleted(f: &Fixture, deleted: &[FileKey]) -> Result<Checked, Violation> {
-    let sent_twice = sent_twice_of(&f.model, &f.recorder, deleted);
+    let sent_twice = sent_twice_of(&f.model, &f.recorder, deleted, HAND);
     check_with(
         &f.model,
         &f.recorder,
@@ -257,7 +260,7 @@ fn a_frameless_put_that_lands_late_names_the_commit_its_bytes_were_staged_from()
     );
     put(&f.store, 0, 4, 4, &ltx(4, 4, 1, 13, Some(origin(4, 4))));
     put(&f.store, 0, 4, 4, &cap);
-    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 4, 4)]);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 4, 4)], HAND);
     let commits: Vec<Option<CommitId>> = sent
         .iter()
         .flat_map(|s| s.contents.iter().map(|(_, commit)| *commit))
@@ -589,6 +592,7 @@ fn chains_with_contents(
         contents: contents(&f, crate::store::content_digest(bytes)),
         newer: None,
         snapshot: None,
+        past: HAND,
     }];
     let judge = as_of::Judge {
         remote: &remote,
@@ -603,7 +607,7 @@ fn chains_with_contents(
         taint: None,
         nodes: std::cell::OnceCell::new(),
         past_older: std::cell::Cell::new(0),
-        through_older: std::cell::Cell::new(0),
+        through_older: std::cell::Cell::default(),
         restores: &restores,
     };
     let mut out = Checked::default();
@@ -711,7 +715,7 @@ fn a_restore_below_a_later_snapshot_still_has_the_newer_bytes() {
         4,
         &ltx_pages(1, 4, &[(1, 13), (2, 21)], None),
     );
-    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)], HAND);
     assert!(
         sent.len() == 1 && sent.iter().all(|s| s.newer.is_some()),
         "{sent:?}"
@@ -722,7 +726,7 @@ fn a_restore_below_a_later_snapshot_still_has_the_newer_bytes() {
     };
     let remote = crate::remote::Bucket::Mem(f.raw.clone());
     let done = check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground).unwrap();
-    assert!(done.restores_through_older > 0, "{done:?}");
+    assert!(done.restores_through_older.outside_hand > 0, "{done:?}");
 }
 
 /// A restore past a key that holds its older content is judged with the newer bytes put back, so
@@ -752,6 +756,7 @@ fn a_wrong_file_past_a_key_holding_its_older_content_still_fails() {
         ],
         newer: Some(std::sync::Arc::new(newer)),
         snapshot: None,
+        past: HAND,
     }];
     let ground = Ground {
         sent_twice: &sent_twice,
@@ -779,7 +784,7 @@ fn a_deleted_snapshot_keeps_the_older_content_window_shut() {
     put(&f.store, 9, 1, 2, &ltx(1, 2, 1, 11, None));
     block_on(f.store.delete(&[fkey(9, 1, 2)])).unwrap();
     put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 10, Some(origin(1, 1))));
-    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)], HAND);
     let [one] = sent.as_slice() else {
         panic!("{sent:?}");
     };
@@ -792,7 +797,7 @@ fn a_deleted_snapshot_keeps_the_older_content_window_shut() {
         panic!("{older:?}");
     };
     assert_eq!(held.until, Some(txid(2)));
-    assert!(!held.passes(txid(3)));
+    assert_eq!(held.passes(RestoreTarget::Latest, txid(3)), None);
 }
 
 /// The recorder keeps a level-0 object's bytes, under each content the key took, until a delete
@@ -877,7 +882,7 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
             taint: None,
             nodes: std::cell::OnceCell::new(),
             past_older: std::cell::Cell::new(0),
-            through_older: std::cell::Cell::new(0),
+            through_older: std::cell::Cell::default(),
             restores: &restores,
         };
         let mut out = Checked::default();
@@ -889,4 +894,107 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
     );
     let out = judge(&BTreeSet::from([fkey(0, 3, 3)])).unwrap();
     assert_eq!(out.chains, 1, "the level-1 file's chain alone is left");
+}
+
+/// The replica after the engine's own delete of key 2 (`covered` by a level-1 file or not) and the
+/// landing of its older content, with `then` applied last.
+fn freed(covered: bool, then: impl FnOnce(&Fixture)) -> Fixture {
+    let f = two_page_fixture();
+    if covered {
+        put(
+            &f.store,
+            1,
+            1,
+            3,
+            &ltx_pages(1, 3, &[(1, 12), (2, 21)], None),
+        );
+    }
+    block_on(f.store.delete(&[fkey(0, 2, 2)])).unwrap();
+    put(&f.store, 0, 2, 2, &older_two());
+    then(&f);
+    f
+}
+
+fn is_freed(f: &Fixture) -> bool {
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    freed_by_retention(&f.recorder, &replica_files(&remote), &fkey(0, 2, 2))
+}
+
+/// The conditions of docs/decisions/D716.md for a store with create-only writes: the engine's own
+/// delete of a covered key freed the name, and a file that covers it and was there before the
+/// landing, or a snapshot, still stands.
+#[test]
+fn only_a_name_retention_freed_below_a_standing_merged_file_counts() {
+    assert!(is_freed(&freed(true, |_| ())));
+    // Nothing covered the key when it was deleted: not retention's delete.
+    assert!(!is_freed(&freed(false, |_| ())));
+    // Nor did a merged file written after the landing, which may have read the older content.
+    let late_cover = |f: &Fixture| {
+        put(
+            &f.store,
+            1,
+            1,
+            3,
+            &ltx_pages(1, 3, &[(1, 12), (2, 21)], None),
+        );
+    };
+    assert!(!is_freed(&freed(false, late_cover)));
+    // The merged file is gone, by the engine's delete or by an outside hand.
+    assert!(!is_freed(&freed(true, |f| {
+        block_on(f.store.delete(&[fkey(1, 1, 3)])).unwrap();
+    })));
+    assert!(!is_freed(&freed(true, |f| {
+        block_on(f.raw.delete(&[fkey(1, 1, 3)])).unwrap();
+    })));
+    // The merged file is gone and another was made after the landing; a snapshot is read from the
+    // database, so one made then covers the key as well as an earlier one.
+    for (level, counts) in [(2, false), (9, true)] {
+        let f = freed(true, |f| {
+            block_on(f.store.delete(&[fkey(1, 1, 3)])).unwrap();
+            put(
+                &f.store,
+                level,
+                1,
+                3,
+                &ltx_pages(1, 3, &[(1, 12), (2, 21)], None),
+            );
+        });
+        assert_eq!(is_freed(&f), counts, "level {level}");
+    }
+    // The key was never deleted: its name was not free.
+    let f = two_page_fixture();
+    put(
+        &f.store,
+        1,
+        1,
+        3,
+        &ltx_pages(1, 3, &[(1, 12), (2, 21)], None),
+    );
+    put(&f.store, 0, 2, 2, &older_two());
+    assert!(!is_freed(&f));
+}
+
+/// Each limit allows the restores it was accepted for (docs/decisions/D716.md): with create-only
+/// writes a wrong `Latest` is none of them, and a key no limit covers allows nothing.
+#[test]
+fn a_limit_allows_only_the_targets_it_was_accepted_for() {
+    let held = |past| OlderHeld {
+        key: fkey(0, 2, 2),
+        held: 0,
+        newer: None,
+        until: Some(txid(5)),
+        past,
+    };
+    let id = RestoreTarget::Txid(txid(3));
+    let at = RestoreTarget::AsOf(lsr_ltx::Timestamp::from_unix_millis(1));
+    let of = |past: Option<PastKey>| {
+        [RestoreTarget::Latest, id, at].map(|target| held(past).passes(target, txid(3)).is_some())
+    };
+    assert_eq!(of(Some(PastKey::OutsideHand)), [true, true, true]);
+    assert_eq!(of(Some(PastKey::NoCreateOnly)), [true, true, true]);
+    assert_eq!(of(Some(PastKey::FreedByRetention)), [false, true, true]);
+    assert_eq!(of(None), [false, false, false]);
+    let one = held(Some(PastKey::NoCreateOnly));
+    assert_eq!(one.passes(id, txid(2)), None, "at the key itself");
+    assert_eq!(one.passes(id, txid(5)), None, "at the next snapshot");
 }

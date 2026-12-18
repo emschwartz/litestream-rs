@@ -138,7 +138,7 @@ pub struct History {
     // Restores that reached past one of them, and those judged as the same restore with the
     // newer content put back.
     past_older: u32,
-    through_older: u32,
+    through_older: crate::oracle::Through,
 }
 
 impl History {
@@ -159,7 +159,7 @@ impl History {
             corrupt: std::collections::BTreeSet::new(),
             older: Vec::new(),
             past_older: 0,
-            through_older: 0,
+            through_older: crate::oracle::Through::default(),
         }
     }
 
@@ -341,7 +341,8 @@ impl History {
         let Restored::Content(digest, reached) = restored else {
             return Ok(restored);
         };
-        if !self.older.iter().any(|o| o.passes(reached)) {
+        let through = |o: &crate::oracle::OlderHeld| o.passes(target, reached);
+        if !self.older.iter().any(|o| through(o).is_some()) {
             return Ok(restored);
         }
         self.past_older = self.past_older.saturating_add(1);
@@ -349,11 +350,11 @@ impl History {
             return Ok(restored);
         }
         let files = crate::oracle::replica_files(remote);
-        for one in self.older.iter().filter(|o| o.passes(reached)) {
+        for (one, past) in self.older.iter().filter_map(|o| Some((o, through(o)?))) {
             if let Some(built) = one.repaired(remote, &files, target)?
                 && built.reached == reached
             {
-                self.through_older = self.through_older.saturating_add(1);
+                self.through_older = self.through_older.and(past);
                 return Ok(Restored::Content(built.digest, reached));
             }
         }
@@ -489,7 +490,18 @@ impl History {
         );
         reach.add("history.unjudged", u64::from(self.unjudged));
         reach.add("history.past_older", u64::from(self.past_older));
-        reach.add("history.through_older", u64::from(self.through_older));
+        reach.add(
+            "history.through_older",
+            u64::from(self.through_older.outside_hand),
+        );
+        reach.add(
+            "history.late_put.no_create_only",
+            u64::from(self.through_older.no_create_only),
+        );
+        reach.add(
+            "history.late_put.freed_by_retention",
+            u64::from(self.through_older.freed_by_retention),
+        );
         reach.add(
             "history.rewinds",
             u64::try_from(self.log.rewinds().len()).unwrap_or(u64::MAX),
