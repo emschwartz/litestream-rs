@@ -186,3 +186,44 @@ fn a_restore_across_the_overwrite_of_a_key_deleted_in_doubt_is_judged_with_the_f
         assert_eq!(report.reach.get("restore.during.newer_landed"), 1);
     }
 }
+
+/// The same deletion of the first file's put in doubt, with the reads lying only until the boot
+/// has confirmed below the key and before the course's file goes over it. The next read comes
+/// back honest and shows a whole file other than the staged one, so the engine stops for another
+/// writer: D604's answer when the reads do not lie (BEHAVIOR's BOOT-28). The operator starts it
+/// again, its boot refuses the object, and `lsr trust-local` lets it go on (found with the
+/// `overlap` option, where 16 of 149 runs of this history failed with "the engine stopped in a drain:
+/// OtherWriter";
+/// docs/decisions/D702.md).
+#[test]
+fn a_stop_after_the_reads_stop_lying_before_the_replace_is_excused() {
+    let ops = [
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Shutdown,
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 8,
+        },
+        Op::Settle,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        remote_parts: lsr_sim::remote::Parts::new(256, 1),
+        after_restart: AfterRestart::Busy,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(0), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
+    assert_eq!(
+        report.reach.get("stop.other_writer.outside_staged_delete"),
+        1
+    );
+    assert_eq!(report.reach.get("refusal.trust_local"), 1);
+    // The replace never landed: the key holds one content.
+    assert_eq!(
+        report.reach.get("judge.torn_replace.outside_staged_delete"),
+        0
+    );
+}

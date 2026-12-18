@@ -181,6 +181,8 @@ pub(super) struct StagedGone {
     /// How many replica calls the fault layer had kept at the deletion
     /// ([`crate::store::FaultHandle::seen`]).
     seen: usize,
+    /// Whether a running engine's stop over the key was excused ([`Runner::course_stop`]).
+    pub(super) stop_excused: bool,
 }
 
 impl Runner {
@@ -220,6 +222,7 @@ impl Runner {
                     events: events.len(),
                     staged,
                     seen,
+                    stop_excused: false,
                 });
             }
         }
@@ -486,6 +489,89 @@ impl Runner {
         Ok(Step::Crashed)
     }
 
+    /// D604's other outcome, met by a running engine: an outside hand deleted the staged file
+    /// under a key while the replica held this engine's put of it, a local course staged other
+    /// pages under the key, and the boot, whose reads of the replica's object came back torn,
+    /// took the object for its own torn upload and confirmed below it. Before the course's file
+    /// went over it, a read came back honest and showed a whole file other than the staged one,
+    /// so the engine stopped for another writer, the answer D604 and BEHAVIOR's BOOT-28 give
+    /// when the reads do not lie. The stop is excused once per key, only while every one of these
+    /// holds, below the engine:
+    /// - the stop is a running engine's, not a boot refusal ([`Runner::after_refusal`] judges
+    ///   those), and no file of the other writer's stands;
+    /// - the key is the one the engine uploads next, its confirmed position plus one;
+    /// - an outside deletion took the staged file under it ([`Runner::note_staged_gone`]) and the
+    ///   replica still holds the bytes it held then, with no put of the key since;
+    /// - this process began an upload of the key since the deletion, and the last two calls on
+    ///   the key before its first such upload are reads of this process's that came back torn, as the boot's tail
+    ///   judge needs before it confirms below the key ([`torn_just_before`]);
+    /// - staging holds a file staged under the key since the deletion, with other bytes, and the
+    ///   store dealt the key no damage.
+    ///
+    /// The operator then starts the engine again, and its boot refuses the object as BOOT-28 says
+    /// ([`Runner::after_refusal`]: `lsr trust-local`, a snapshot). See
+    /// docs/decisions/D702.md.
+    pub(super) fn course_stop(&mut self, step: Step) -> Result<Step, Violation> {
+        if step != Step::Stopped(StopCause::OtherWriter)
+            || self.actor.refused_through().is_some()
+            || self.foreign_stands()?
+        {
+            return Ok(step);
+        }
+        let Some(next) = self.actor.replicated().and_then(lsr_ltx::Txid::next) else {
+            return Ok(step);
+        };
+        let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(next));
+        let Some(at) = self.staged_gone.iter().rposition(|gone| gone.key == key) else {
+            return Ok(step);
+        };
+        let Some(gone) = self.staged_gone.get(at).copied() else {
+            return Ok(step);
+        };
+        let events = self.w.remote_recorder.events();
+        let untouched =
+            self.w.remote_raw.landed()(&key) == Some(gone.held)
+                && !events.get(gone.events..).unwrap_or_default().iter().any(
+                    |event| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key),
+                );
+        // The first upload of the course's file this process began over the key: the boot
+        // confirmed below the key on the reads just before it, which must have lied. A retry of
+        // that upload is judged by the same reads.
+        let seen = self.w.remote_faults.seen();
+        let life = self.w.remote_faults.life();
+        let begun = (gone.seen..seen.len()).find(|at| {
+            seen.get(*at)
+                .is_some_and(|call| call.key == key && call.what == Saw::Begin && call.life == life)
+        });
+        let lied = begun.is_some_and(|begun| torn_just_before(&seen, gone.seen, key, begun));
+        let staged = (self.w.staging_recorder.events().get(gone.staged..))
+            .unwrap_or_default()
+            .iter()
+            .any(|event| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key))
+            && self.w.staged_level_zero().contains(&key);
+        let departs = self
+            .w
+            .staging_departs_from_remote(key)
+            .map_err(|err| bug_fault(format!("reading the stores failed: {err}")))?;
+        if gone.stop_excused
+            || !untouched
+            || !lied
+            || !staged
+            || !departs
+            || self.w.remote_faults.dealt().contains(&key)
+        {
+            return Ok(step);
+        }
+        if let Some(gone) = self.staged_gone.get_mut(at) {
+            gone.stop_excused = true;
+        }
+        self.report
+            .reach
+            .bump("stop.other_writer.outside_staged_delete");
+        self.restart(CrashKind::Process);
+        Ok(Step::Crashed)
+    }
+
     /// Delivers the late request at `at` and judges what it replaced by what the process that
     /// sent it had reported; whether there was one.
     pub(super) fn land_late(&mut self, at: usize) -> Result<bool, Violation> {
@@ -677,6 +763,12 @@ fn torn_twice_before(seen: &[KeyCall], from: usize, key: FileKey, put: usize) ->
     }) else {
         return false;
     };
+    torn_just_before(seen, from, key, begun)
+}
+
+/// Whether the last `TORN_READS` calls on `key` in `seen` after `from` and before the upload
+/// begun at `begun` are reads that returned flipped bytes, made by the process that began it.
+fn torn_just_before(seen: &[KeyCall], from: usize, key: FileKey, begun: usize) -> bool {
     let Some(begin) = seen.get(begun) else {
         return false;
     };

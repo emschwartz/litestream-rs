@@ -434,3 +434,102 @@ fn a_replace_after_the_engine_deleted_a_damaged_staged_file_is_not_excused() {
     replace(&runner, &key, COURSE);
     assert_eq!(judged(&mut runner, &key), (0, 0, false));
 }
+
+/// The history of `outside_delete_torn::a_stop_after_the_reads_stop_lying_before_the_replace_is_excused`
+/// up to the outside deletion, then `judge` on the runner, then the reads that lie until the boot
+/// confirmed below the key, and the honest read that stops the engine.
+fn course_stop_with(judge: impl FnOnce(&mut Runner)) -> Result<Runner, Violation> {
+    course_stop_judged(judge, |_| {})
+}
+
+/// As [`course_stop_with`], with `settle` on the runner after the lying reads and before the
+/// settle that stops the engine.
+fn course_stop_judged(
+    judge: impl FnOnce(&mut Runner),
+    settle: impl FnOnce(&mut Runner),
+) -> Result<Runner, Violation> {
+    use crate::generate::{Hold, HttpFault, HttpShape};
+    let mut runner = Runner::configured(
+        Seed::new(0),
+        &Opts {
+            remote_s3: true,
+            remote_parts: crate::remote::Parts::new(256, 1),
+            after_restart: crate::AfterRestart::Busy,
+            ..Opts::default()
+        },
+    );
+    let before = [
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Shutdown,
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::DeleteNewest),
+    ];
+    before.iter().try_for_each(|op| runner.apply_judged(op))?;
+    judge(&mut runner);
+    runner.apply_judged(&Op::Hold {
+        hold: Hold::LyingReads,
+        ticks: 8,
+    })?;
+    settle(&mut runner);
+    runner.apply_judged(&Op::Settle)?;
+    Ok(runner)
+}
+
+/// The excuse rests on the runner's record of the outside deletion: the same stop with the
+/// record gone is the engine's.
+#[test]
+fn a_course_stop_without_the_record_of_the_deletion_is_not_excused() {
+    let runner = course_stop_with(|_| {}).unwrap_or_else(|v| panic!("{v}"));
+    assert_eq!(
+        runner
+            .report
+            .reach
+            .get("stop.other_writer.outside_staged_delete"),
+        1
+    );
+    let violation = course_stop_with(|runner| runner.staged_gone.clear())
+        .err()
+        .expect("the stop was excused")
+        .to_string();
+    assert!(
+        violation.contains("the engine stopped: OtherWriter"),
+        "{violation}"
+    );
+}
+
+/// One excuse per key: a key whose stop was excused once excuses no second stop.
+#[test]
+fn a_second_course_stop_over_the_same_key_is_not_excused() {
+    let violation = course_stop_with(|runner| {
+        for gone in &mut runner.staged_gone {
+            gone.stop_excused = true;
+        }
+    })
+    .err()
+    .expect("the stop was excused")
+    .to_string();
+    assert!(
+        violation.contains("the engine stopped: OtherWriter"),
+        "{violation}"
+    );
+}
+
+/// The excuse needs the reads the boot judged on to have lied: with an honest read of the key
+/// between them and the upload over it, the boot confirmed below the key on one torn read, and
+/// the stop is the engine's.
+#[test]
+fn a_course_stop_after_one_torn_read_is_not_excused() {
+    let violation = course_stop_judged(
+        |_| {},
+        |runner| {
+            read(runner, &crate::testkit::fkey(0, 2, 2), false);
+        },
+    )
+    .err()
+    .expect("the stop was excused")
+    .to_string();
+    assert!(
+        violation.contains("the engine stopped: OtherWriter"),
+        "{violation}"
+    );
+}
