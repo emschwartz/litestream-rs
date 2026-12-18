@@ -495,6 +495,15 @@ pub enum Violation {
         /// A file of the level below inside the hole.
         skipped: String,
     },
+    /// A level kept a file it could compact as a source after the clock passed every window of
+    /// the schedule: the engine stopped compacting that level (`crate::run` `later_windows`).
+    #[error("level {level} still waits to compact {file} after every window has closed")]
+    LevelNotCompacted {
+        /// The level that should have compacted it.
+        level: u8,
+        /// The source file that waited.
+        file: String,
+    },
     /// A restore made while a lasting fault held, through the fault as a restore
     /// would meet it, published another database than the replica holds for that
     /// target, or failed in a way the fault does not explain. The contract under a

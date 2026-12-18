@@ -1,0 +1,10 @@
+# The same plant as compaction-closes-every-later-window, against the simulator: at the end of a
+# run the clock moves past every window and a level that still holds a source it could compact
+# fails the run (crates/sim/src/run/later_windows.rs, docs/decisions/D705.md).
+name = "compaction-closes-every-later-window-sim"
+patch = "compaction-closes-every-later-window"
+fix = "claude/swarm-reach-775"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["later_windows::sources_waiting_at_the_end_are_compacted_once_every_window_has_closed"]
+unaided_miss = "Not yet measured."

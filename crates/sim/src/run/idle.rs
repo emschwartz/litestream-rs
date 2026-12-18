@@ -35,6 +35,12 @@ impl Runner {
     /// Runs the engine until it is at rest (module doc); false when a step ended the check first
     /// ([`Runner::ends_idle`]).
     pub(super) fn come_to_rest(&mut self) -> Result<bool, Violation> {
+        self.rest_counted(true)
+    }
+
+    /// [`Runner::come_to_rest`], counted in the reach as a rest (`idle.came_to_rest`) only when
+    /// `counted`: a second rest at the end of a run (`later_windows`) is no idle check's.
+    pub(super) fn rest_counted(&mut self, counted: bool) -> Result<bool, Violation> {
         let every = actor_config().checkpoint.interval.unwrap_or(Duration::ZERO);
         let cap = self.work_cap()?;
         let mut timers = self.now().saturating_add(every);
@@ -82,7 +88,9 @@ impl Runner {
             let ran = matches!(step, Step::Ran);
             if ran && waited && due && self.nothing_staged_waits() {
                 self.no_stall_left(&Task::ALL)?;
-                self.report.reach.bump("idle.came_to_rest");
+                if counted {
+                    self.report.reach.bump("idle.came_to_rest");
+                }
                 return Ok(true);
             }
             if still > STILL_TICKS || ticks > cap {
