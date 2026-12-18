@@ -136,11 +136,13 @@ fn a_file_created_in_the_second_the_window_ends_may_go() {
         if let RecorderEvent::Put {
             created_at: time,
             begun,
+            at,
             ..
         } = &mut event
         {
             *time = Timestamp::from_unix_millis(created_at);
             *begun = *time;
+            *at = *time;
         }
         event
     };
@@ -170,6 +172,12 @@ fn a_file_created_in_the_second_the_window_ends_may_go() {
 
 /// A file at `level` stamped at `created` ms whose upload began, and landed, at `begun` ms.
 fn stamped(level: u8, created: i64, begun: i64) -> RecorderEvent {
+    landed(level, created, begun, begun)
+}
+
+/// A file at `level` stamped at `created` ms whose upload began at `begun` ms and landed at
+/// `landed` ms.
+fn landed(level: u8, created: i64, begun: i64, landed: i64) -> RecorderEvent {
     let millis = Timestamp::from_unix_millis;
     RecorderEvent::Put {
         key: fkey(level, 1, 5),
@@ -180,7 +188,7 @@ fn stamped(level: u8, created: i64, begun: i64) -> RecorderEvent {
         size: 0,
         digest: 0,
         begun: millis(begun),
-        at: millis(begun),
+        at: millis(landed),
         high: millis(created),
     }
 }
@@ -216,6 +224,30 @@ fn a_file_stamped_ahead_of_a_stepped_back_clock_is_aged_by_its_upload() {
     ));
 }
 
+/// S3 dates an object sent in one request when it lands, and a clock set back during the upload
+/// puts that before both the stamp and the start. A level-0 file stamped at 88.652 s, begun at
+/// 88.702 s and landed at 38.261 s is 22.9 s old when the clock is at 61.218 s and goes under a
+/// 21.003 s window, though the engine was once told 88.727 s. One that landed at 68.000 s, inside
+/// the window of that latest time, may not go, and neither may one that only landed late on a
+/// clock that never went back: its upload's start still dates it.
+#[test]
+fn a_file_that_lands_on_a_clock_set_back_is_aged_by_its_landing() {
+    let windows = Windows {
+        snapshots: Duration::from_secs(3_600),
+        level_zero: Some(Duration::from_millis(21_003)),
+    };
+    let told = 88_727;
+    judged_at(landed(0, 88_652, 88_702, 38_261), told, windows).unwrap();
+    assert!(matches!(
+        judged_at(landed(0, 88_652, 88_702, 68_000), told, windows),
+        Err(Violation::RetentionTooEager { .. })
+    ));
+    assert!(matches!(
+        judged_at(landed(0, 68_000, 68_000, 88_000), told, windows),
+        Err(Violation::RetentionTooEager { .. })
+    ));
+}
+
 /// S3 dates a multipart object from the request that began it, which can come just before the
 /// snapshot is stamped. A snapshot stamped at 476.020 s whose upload began at 475.992 s lists
 /// at 475 s, so at 486.753 s a 10.8 s window no longer keeps it (a fresh simulator seed failed
@@ -244,11 +276,15 @@ fn a_snapshot_deleted_in_the_second_the_window_ends_frees_the_files_below_it() {
     let put_at = |level: u8, min: u64, max: u64, millis: i64| {
         let mut event = put(level, min, max, 0);
         if let RecorderEvent::Put {
-            created_at, begun, ..
+            created_at,
+            begun,
+            at,
+            ..
         } = &mut event
         {
             *created_at = Timestamp::from_unix_millis(millis);
             *begun = *created_at;
+            *at = *created_at;
         }
         event
     };

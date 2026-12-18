@@ -10,13 +10,15 @@
 //! the fixed tree. The run below is the shortest of them, seed 0x681, recorded as its operations
 //! so a later generator cannot lose it.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use lsr_core::{StoreError, StoreOp};
+use lsr_core::{Level, StoreError, StoreOp};
 use lsr_sim::generate::Hold;
+use lsr_sim::ladder::Ladder;
 use lsr_sim::remote::Parts;
 use lsr_sim::run::run_ops;
-use lsr_sim::{ClockLaw, FaultShape, Op, Opts, Seed, Target};
+use lsr_sim::{ClockLaw, FaultShape, Op, Opts, RecorderEvent, RunReport, Seed, Target};
 
 fn each_read(seed: u64, ops: &[Op]) {
     let opts = Opts {
@@ -182,4 +184,103 @@ fn clock_set_backs_during_a_capped_retry_wait_add_up() {
     ]);
     ops.extend((0..12).map(|_| Op::Tick));
     run_ops(Seed::new(1), &ops, &Opts::default()).expect("the run passes");
+}
+
+/// A run of the S3 store that sends `slice` bytes a tick, whose schedule merges every few seconds
+/// and keeps a level-0 file for [`WINDOW`].
+fn aged_by_the_bucket(ops: &[Op], slice: u64) -> RunReport {
+    let window = u64::try_from(WINDOW).ok();
+    let ladder = Ladder::new(vec![4_000, 20_000], 300_000, 600_000, window, 3_000);
+    let opts = Opts {
+        record: true,
+        remote_s3: true,
+        slice_bytes: NonZeroU64::new(slice),
+        ladder: Some(ladder.expect("a valid schedule")),
+        ..Opts::default()
+    };
+    run_ops(Seed::new(1), ops, &opts).unwrap_or_else(|failure| panic!("{}", failure.violation))
+}
+
+/// How long a level-0 file is kept in [`aged_by_the_bucket`], in milliseconds.
+const WINDOW: i64 = 20_000;
+
+const FOUR_PAGES: Op = Op::Commit {
+    pages: 4,
+    grow: false,
+};
+
+fn ticks(n: usize) -> impl Iterator<Item = Op> {
+    std::iter::repeat_n(Op::Tick, n)
+}
+
+/// When a level-0 file's upload began, when it landed and when it was deleted, for each deleted
+/// one, on the clock the bucket dates it by.
+fn level_zero_lives(report: &RunReport) -> Vec<[i64; 3]> {
+    let mut landed = BTreeMap::new();
+    let mut lives = Vec::new();
+    for event in &report.remote_events {
+        match event {
+            RecorderEvent::Put { key, begun, at, .. } => {
+                landed.insert(*key, [begun.unix_millis(), at.unix_millis()]);
+            }
+            RecorderEvent::Delete { keys, at, .. } => {
+                for key in keys.iter().filter(|key| key.level() == Level::ZERO) {
+                    let [begun, put] = landed[key];
+                    lives.push([begun, put, at.unix_millis()]);
+                }
+            }
+        }
+    }
+    lives
+}
+
+/// The clock is set back 50 s while the first file is sent. Everything the engine puts after is
+/// stamped 50 s ahead of the bucket's dates, and its merges are known by those stamps until a
+/// listing shows them. Level-0 retention ages files by the bucket's dates alone, so no file goes
+/// before its window has passed there. The engine once read its own merge's stamp as the
+/// replica's newest time and deleted a level-0 file in the second it landed.
+#[test]
+fn a_clock_set_back_deletes_no_level_zero_file_before_its_window() {
+    let mut ops = vec![FOUR_PAGES];
+    ops.extend(ticks(5));
+    ops.push(Op::ClockJump(-50_000));
+    ops.extend(ticks(10));
+    ops.push(FOUR_PAGES);
+    ops.extend(ticks(30));
+    ops.push(Op::Restore);
+    let lives = level_zero_lives(&aged_by_the_bucket(&ops, 256));
+    assert!(!lives.is_empty(), "no level-0 file was deleted");
+    for [_, landed, deleted] in lives {
+        assert!(
+            deleted - landed >= WINDOW,
+            "landed {landed}, went {deleted}"
+        );
+    }
+}
+
+/// The clock is set back 50 s while the second file is being sent. S3 dates an object sent in one
+/// request when it lands, here 50 s before both its stamp and the start of its upload. A
+/// level-0 window after it landed the file goes, merged by then, while the clock is still short
+/// of where the upload began. The engine is right to delete it and the retention judge must
+/// say so (docs/decisions/D704.md).
+#[test]
+fn a_file_that_lands_after_the_clock_was_set_back_is_aged_from_its_landing() {
+    let mut ops = vec![FOUR_PAGES];
+    ops.extend(ticks(30));
+    ops.push(FOUR_PAGES);
+    ops.extend(ticks(3));
+    ops.push(Op::ClockJump(-50_000));
+    ops.extend(ticks(12));
+    for _ in 0..2 {
+        ops.extend([Op::ClockJump(12_000), FOUR_PAGES]);
+        ops.extend(ticks(14));
+    }
+    ops.push(Op::Restore);
+    let lives = level_zero_lives(&aged_by_the_bucket(&ops, 128));
+    assert!(
+        lives.iter().any(|[begun, landed, deleted]| {
+            landed < begun && deleted < begun && deleted - landed >= WINDOW
+        }),
+        "no file landed on the clock set back and aged out before it caught up: {lives:?}"
+    );
 }

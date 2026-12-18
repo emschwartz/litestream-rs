@@ -1,0 +1,9 @@
+# The short level-0 pass reads the stamp of a merge this engine just put as the replica's newest
+# time, so a host clock ahead of the bucket's deletes level-0 files before their window.
+name = "own-stamp-ages-level-zero"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "maintain::short::tests::an_unlisted_outputs_own_stamp_ages_no_level_zero_file",
+]
+unaided_miss = "The files deleted early are covered by merged files, so every restore of the replica still passes, and the retention judge measures from the latest time the engine was told, which the same clock lead moves; the core test sets the two clocks directly."

@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/maintain/short.rs b/crates/core/src/maintain/short.rs
+--- a/crates/core/src/maintain/short.rs
++++ b/crates/core/src/maintain/short.rs
+@@ -669,7 +669,7 @@ impl Tail {
+         Level::COMPACTION
+             .into_iter()
+             .filter_map(|level| self.planning.level(level).last().copied())
+-            .filter(|info| listed(info) || !self.own.contains(&info.key.level()))
++            .filter(|info| listed(info) || !self.own.contains(&info.key.level()) || true)
+             .collect()
+     }
+ 

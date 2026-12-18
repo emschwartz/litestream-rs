@@ -4,11 +4,13 @@
 //! engine's clock, and the engine's clock is never later than the latest time
 //! it was told, which the recorder notes with every delete. It ages a file by the time the
 //! listing gives it (`docs/decisions/D605.md`): the created-at time, or the bucket's
-//! last-modified time cut to the second. That is never earlier than the second of the earlier
-//! of the file's created-at time and the moment its upload began: S3 dates a multipart object
-//! from the request that began it, which can come just before the snapshot is stamped, and an
-//! engine whose clock stepped back stamps its files with the newest time it read, ahead of the
-//! bucket's clock (`docs/decisions/D624.md`). So a file whose earliest listed time is within a
+//! last-modified time cut to the second. That is taken to be no earlier than the second of the earliest
+//! of the file's created-at time, the moment its upload began and the moment it landed: S3 dates
+//! a multipart object from the request that began it, which can come just before the snapshot is
+//! stamped, and any other object when it lands, which is the earliest of the three when the clock
+//! stepped back during the upload (`docs/decisions/D704.md`). An engine whose clock stepped back
+//! stamps its files with the newest time it read, ahead of the bucket's clock
+//! (`docs/decisions/D624.md`). So a file whose earliest listed time is within a
 //! window of that latest time is within the window of the anchor too, and retention keeps it: a snapshot created less
 //! than the snapshot retention before it (every snapshot from the first one
 //! not created before `anchor - retention` is kept), and a level-0 file
@@ -54,9 +56,10 @@ pub struct Windows {
 }
 
 /// The earliest time a listing can give a file created at `created_at` whose upload began at
-/// `begun`: the second the earlier of the two falls in (see the module doc).
-fn listed_floor(created_at: Timestamp, begun: Timestamp) -> Timestamp {
-    let earliest = created_at.unix_millis().min(begun.unix_millis());
+/// `begun` and landed at `landed`: the second the earliest of the three falls in (see the
+/// module doc).
+fn listed_floor(created_at: Timestamp, begun: Timestamp, landed: Timestamp) -> Timestamp {
+    let earliest = created_at.min(begun).min(landed).unix_millis();
     Timestamp::from_unix_millis(earliest.div_euclid(1000).saturating_mul(1000))
 }
 
@@ -117,9 +120,10 @@ pub fn deletes(
                 key,
                 created_at,
                 begun,
+                at,
                 ..
             } => {
-                let listed = listed_floor(created_at, begun);
+                let listed = listed_floor(created_at, begun, at);
                 created.insert(key, (created_at, listed));
                 if key.level().is_snapshot() {
                     snapshots.ends.insert(key.range().max());
