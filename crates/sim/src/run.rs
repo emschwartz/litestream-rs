@@ -3313,8 +3313,9 @@ impl Runner {
             }
         };
         if matches!(op, RemoteOp::RollBack | RemoteOp::RemoveUnrecognized) {
-            self.w.history.excuse_regression();
+            // An operation that found nothing to take excuses nothing.
             if matches!(done, Ok(true)) {
+                self.w.history.excuse_regression();
                 self.regressions = self.regressions.saturating_add(1);
             }
         }

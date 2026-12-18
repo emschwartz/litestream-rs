@@ -440,6 +440,52 @@ fn the_counter_excuse_rests_on_the_counters_alone() {
     assert!(!excuses(&database(3, 9), None, false));
 }
 
+/// A step that takes files from the replica and finds none to take excuses nothing: the replica
+/// going back by another hand afterwards still fails.
+#[test]
+fn a_removal_that_took_nothing_excuses_no_regression() {
+    let commit = Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let mut runner = Runner::configured(
+        Seed::new(1),
+        &Opts {
+            drawn: true,
+            ..Opts::default()
+        },
+    );
+    for op in [
+        commit.clone(),
+        Op::Settle,
+        Op::ShutdownWithSnapshot,
+        commit,
+        Op::UntilPublished,
+    ] {
+        runner.apply(&op).unwrap();
+    }
+    runner
+        .judge_history(crate::history::Ask::default())
+        .unwrap();
+    let level_zero: Vec<_> = (runner.w.remote_level_zero().unwrap().iter())
+        .map(|info| info.key)
+        .collect();
+    runner.w.remote_delete(&level_zero).unwrap();
+    runner
+        .apply(&Op::Remote(crate::generate::RemoteOp::RemoveUnrecognized))
+        .unwrap();
+    let judged = runner.judge_history(crate::history::Ask::default());
+    assert!(
+        matches!(
+            judged,
+            Err(Violation::History(
+                lsr_history::Anomaly::WentBackwards { .. }
+            ))
+        ),
+        "{judged:?}"
+    );
+}
+
 /// A gap a restore in flight reports is excused only when a transaction a rollback took for good
 /// lies inside it.
 #[test]
