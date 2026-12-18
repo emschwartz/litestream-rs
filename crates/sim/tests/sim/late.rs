@@ -4,7 +4,7 @@
 use std::io::ErrorKind;
 
 use lsr_core::{StoreError, StoreOp};
-use lsr_sim::generate::{AppAt, AppOp, Hold, HttpFault, HttpShape, MetaOp, Op, WalOp};
+use lsr_sim::generate::{AppAt, AppOp, EnvFault, Hold, HttpFault, HttpShape, MetaOp, Op, WalOp};
 use lsr_sim::run::run_ops;
 use lsr_sim::{FaultShape, Opts, Seed, Target};
 
@@ -650,4 +650,84 @@ fn a_wipe_under_a_running_engine_excuses_its_resend_of_a_held_id() {
         ..Opts::default()
     };
     run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+/// The first file's put timed out and stays on its way; the process ends and the staged copy is
+/// lost as `lost` says, whose last tick is the next process's boot over an empty replica. The put
+/// lands before that process stages anything (its WAL does not read yet): a listing shows a file
+/// at the first id that nothing local accounts for, and the engine stops for another writer.
+fn first_put_lands_before_anything_is_staged(lost: &[Op]) -> Vec<Op> {
+    let mut ops = vec![
+        commit(),
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+    ];
+    ops.extend_from_slice(lost);
+    ops.extend([
+        Op::LandLate(0),
+        Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 2,
+        },
+        Op::Settle,
+        commit(),
+        Op::Settle,
+        Op::Restore,
+    ]);
+    ops
+}
+
+/// A wipe, or a staging backup put back, takes the sent copy, so the stop is the accepted one. Starting the engine again is
+/// enough: with nothing staged, the boot judges the file by the database's own counter, and no
+/// `lsr trust-local` is needed.
+#[test]
+fn a_first_put_landing_after_a_wipe_is_a_stop_that_a_restart_clears() {
+    let wipe =
+        first_put_lands_before_anything_is_staged(&[Op::EnvFault(EnvFault::WipeStaging), Op::Tick]);
+    // A staging backup from before the first file, put back, takes the copy as a wipe does.
+    let mut put_back = vec![Op::Meta(MetaOp::Save)];
+    put_back.extend(first_put_lands_before_anything_is_staged(&[
+        Op::Meta(MetaOp::Restore),
+        Op::Restart,
+        Op::Tick,
+    ]));
+    for ops in [wipe, put_back] {
+        let report =
+            run_ops(Seed::new(1), &ops, &s3()).unwrap_or_else(|failure| panic!("{failure}"));
+        assert_eq!(report.reach.get("stop.other_writer.own_late"), 1);
+        assert_eq!(report.reach.get("refusal.trust_local"), 0);
+    }
+}
+
+/// The same stop where no hand took the sent copy is not excused: the staged file stopped reading
+/// and the boot deleted it. Nor does a wipe before the send excuse it, since the copy that was
+/// sent was staged after that wipe (docs/decisions/D685.md).
+#[test]
+fn a_first_put_landing_after_its_staged_copy_rotted_is_not_excused() {
+    let rot = [
+        Op::Restart,
+        Op::StagingDamage(MetaOp::FlipNewestByte),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+    ];
+    let after_rot = first_put_lands_before_anything_is_staged(&rot);
+    let mut wiped_before_the_send = vec![
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::EnvFault(EnvFault::WipeStaging),
+    ];
+    wiped_before_the_send.extend_from_slice(&after_rot);
+    for ops in [after_rot, wiped_before_the_send] {
+        let failure = run_ops(Seed::new(1), &ops, &s3()).expect_err("the stop was excused");
+        assert!(
+            failure
+                .to_string()
+                .contains("the engine stopped: OtherWriter"),
+            "{failure}"
+        );
+    }
 }
