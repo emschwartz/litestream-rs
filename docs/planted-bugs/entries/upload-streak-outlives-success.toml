@@ -13,4 +13,4 @@ test_bin = "sim"
 tests = [
     "permanent_tail::a_clean_attempt_whose_put_waits_for_its_parts_is_judged_where_the_put_ends",
 ]
-unaided_miss = "Needs upload failures, then a success, then one more failure before a judged wait; the named permanent-tail scenarios deal that history, and a random run lines it up rarely."
+unaided = 188

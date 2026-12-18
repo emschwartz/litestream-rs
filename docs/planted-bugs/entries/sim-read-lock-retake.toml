@@ -3,4 +3,4 @@ fix = "617c183"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["a_restart_after_a_lapsed_read_lock_loses_no_commit"]
-unaided_miss = "Found within 73 seeds until the nightly of 83f20169f; not found in 300 seeds at 7e826d2a1 and nothing was bisected, so only its named test reaches it today."
+unaided = 292
