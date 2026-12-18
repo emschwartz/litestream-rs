@@ -10,8 +10,9 @@
 //! counter at or above the replica's is this database or one derived from it, and the boot
 //! snapshots above the replica's newest transaction with a warning; below it, or no counter
 //! at all, is an older copy or another database, and the boot stops (`docs/decisions/D214.md`).
-//! A counter the replica's files do not show, or one that cannot be read, is no evidence and
-//! the boot carries on as Go does.
+//! A counter the replica's files do not show, or one that cannot be understood, is no evidence
+//! and the boot carries on as Go does. A local read that fails is a fault the boot runs again
+//! for, never no evidence (`docs/decisions/D686.md`).
 //!
 //! The replica's counter is the first copy of the counter page found walking back from the
 //! replica's newest transaction ([`older_by_counter`]), through the staged files first (local
@@ -34,7 +35,7 @@ mod walk;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek};
 
 use lsr_ltx::{Event, PageNo, PageSize, Txid};
 use lsr_wal::WalReader;
@@ -45,7 +46,7 @@ use crate::inventory::Inventory;
 use crate::layout::{FileKey, Level};
 use crate::ltx_read::{LtxRead, ReadFault};
 use crate::plan::{KeyTarget, plan};
-use crate::source::{CommittedRead, PageSource, WalSource};
+use crate::source::{CommittedRead, PageSource, SourceError, WalSource};
 use crate::store::{ObjectStore, PageLimit, ReadLen};
 use crate::sync::scan_whole;
 
@@ -89,14 +90,18 @@ pub(crate) async fn older_by_counter<W: WalSource, P: PageSource, L: Role, R: Ro
     (staging, remote, inventory): (&L, &R, &Inventory),
     tip: Txid,
 ) -> Result<ByCounter, Fault> {
-    // A local read that fails is no evidence, as an unreadable counter is: with no WAL, nothing
-    // names the database's page size before page 1 is read, and a file at another size than
-    // the replica's refuses a read at that size (the snapshot then stops for the new size).
+    // With no WAL, nothing names the database's page size before page 1 is read, and a file at
+    // another size than the replica's refuses a read at that size: no evidence, as an unreadable
+    // counter is (the snapshot then stops for the new size). Any other failed read is a fault
+    // the boot runs again for: taken as no evidence, it would carry an older copy, or another
+    // database, on above the replica.
     let mine = match reader {
         Some(reader) if reader.header().page_size() != page_size => Mine::Unread,
-        reader => Local::open(reader, committed, db)
-            .and_then(|mut local| local.counter(page_size))
-            .unwrap_or(Mine::Unread),
+        reader => match Local::open(reader, committed, db)?.counter(page_size) {
+            Ok(mine) => mine,
+            Err(Unreadable::OtherSize) => Mine::Unread,
+            Err(Unreadable::Fault(fault)) => return Err(fault),
+        },
     };
     // The replica's counter is read only when the local one was; either way the wal-index is read
     // again after every read, so a WAL that moved under them is `WalMoved` and the boot runs again.
@@ -125,6 +130,15 @@ enum Mine {
     NoTable,
     /// A page was not understood, or is another size's: no evidence.
     Unread,
+}
+
+/// Why a local page read gave no page.
+enum Unreadable {
+    /// The file is not at the page size asked: the source refused a buffer of that size
+    /// (lsr-sqlite's `InvalidInput`), or the file ends inside the page.
+    OtherSize,
+    /// The read failed.
+    Fault(Fault),
 }
 
 /// What one whole read of a file found of one page.
@@ -285,7 +299,7 @@ impl<'a, F: Read + Seek, P: PageSource> Local<'a, F, P> {
 
     /// The replicator's counter table in the local database: its root page and the value
     /// there, as [`Mine`] says.
-    fn counter(&mut self, page_size: PageSize) -> Result<Mine, Fault> {
+    fn counter(&mut self, page_size: PageSize) -> Result<Mine, Unreadable> {
         let pages = self.size;
         if pages == 0 {
             return Ok(Mine::NoTable);
@@ -310,12 +324,26 @@ impl<'a, F: Read + Seek, P: PageSource> Local<'a, F, P> {
         Ok(counter::value(&buf).map_or(Mine::Unread, |value| Mine::Found(root, value)))
     }
 
-    fn read(&mut self, pgno: PageNo, buf: &mut [u8]) -> Result<(), Fault> {
+    fn read(&mut self, pgno: PageNo, buf: &mut [u8]) -> Result<(), Unreadable> {
         if let Some((reader, covered)) = self.reader.as_mut()
             && let Some(frame) = covered.get(pgno)
         {
-            return reader.read_page(frame, buf).map_err(|_err| Fault::WalMoved);
+            return reader
+                .read_page(frame, buf)
+                .map_err(|_err| Unreadable::Fault(Fault::WalMoved));
         }
-        self.db.read_page(pgno, buf).map_err(Fault::from_source)
+        self.db.read_page(pgno, buf).map_err(|err| match err {
+            SourceError::Short { .. } | SourceError::Io(io::ErrorKind::InvalidInput) => {
+                Unreadable::OtherSize
+            }
+            err @ (SourceError::Io(_)
+            | SourceError::DiskFull
+            | SourceError::FsyncFailed
+            | SourceError::Busy
+            | SourceError::ReadersHeld
+            | SourceError::WritesHeld
+            | SourceError::Unlinked
+            | SourceError::ReadTxLost) => Unreadable::Fault(Fault::from_source(err)),
+        })
     }
 }
