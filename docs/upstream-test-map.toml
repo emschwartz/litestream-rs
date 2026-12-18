@@ -1,5 +1,5 @@
 # The upstream test map: every Go test at the pinned upstream commits (litestream
-# f0d0c5d, ltx v0.5.3), as listed in docs/upstream-test-map/upstream-tests.txt by
+# e641bf3, ltx v0.5.3), as listed in docs/upstream-test-map/upstream-tests.txt by
 # scripts/upstream-tests.sh, mapped to exactly one of:
 #   counterpart = "<nextest binary id>::<test path>" (or a list): Rust tests that check
 #                 the same behaviour, each one `cargo nextest list` prints;
@@ -45,7 +45,7 @@ go-replica-helper = "Go-only helper: Replica.TimeBounds computes a replica's old
 go-file-resolver = "Go-only: resolving a file:// replica path written with the pre-0.5 percent-escaping. The Rust CLI takes a directory path as given."
 backend-azure = "Azure Blob Storage backend: backends other than S3 and a local directory are not in v1 (docs/PLAN.md section 1)."
 go-reset = "`litestream reset` is one of Go's subcommands v1 does not have. The replicator recovers from a missing staging directory by itself (lsr-sim::faults meta_dir_deleted_mid_run)."
-go-library-api = "Go library API (DB.EnsureExists) with no caller in cmd/ at f0d0c5d. A Rust replicator never restores implicitly: restore is the caller's explicit call (lsr-core restore), and starting on a missing database is the caller's choice."
+go-library-api = "Go library API (DB.EnsureExists) with no caller in cmd/ at e641bf3. A Rust replicator never restores implicitly: restore is the caller's explicit call (lsr-core restore), and starting on a missing database is the caller's choice."
 go-ltx-encode = "Go-only: the `ltx encode-db` debugging command (a database file to a snapshot LTX file, written over a chosen output). Rust snapshots only from a live WAL source (lsr-core snapshot::tests::snapshot_equals_model) and has no such command."
 go-encoder = "Go-only: the encoder's runtime state machine. Rust's Encoder takes the header in Encoder::new and finish(self) consumes it (crates/ltx/src/encoder.rs), so a page before the header or a call after close does not compile."
 event-sink = "The library reports through EventSink events and the health() handle; the sidecar's /metrics renders that handle on each scrape, so there is no collector to keep, reset or delete, and a database's series exist exactly while it is in the daemon (the lsr-sidecar metrics module doc lists every Go series and why)."
@@ -55,6 +55,12 @@ go-cache = "Go-only: an in-memory cache of a file or page Go read before. Rust c
 go-warn-once = "Go-only: a log warning Go repeats at most once per process when compaction or position calculation passes a gap that a snapshot covers. The Rust library has no logger; it reports through EventSink events (docs/PLAN.md section 3), and verify reports a hole behind the newest snapshot as older history, not a finding (lsr-core::verify::tests::a_hole_behind_the_newest_snapshot_is_older_history_and_the_newest_staged_file_is_fine)."
 go-failed-open = "Go-only: a failed DB.Open must drop the half-built local state it kept (file handle, read transaction, page size). A Rust replicator builds nothing until its meta directory and database open, a database path that is a directory is refused at load (lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused), and a meta directory that cannot be used fails the start (lsr-replica::meta::tests::a_meta_directory_that_cannot_hold_the_lock_file_fails)."
 go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fetches again at the exact offset when the guess fell short. Rust reads the index by the size field in exact ranged reads (lsr-ltx::index::tests::region_len_reads_the_size_field; lsr-core::maintain::ends::tests::the_reads_are_a_header_and_the_tail_past_the_index), and a size field that lies is refused (lsr-ltx::ltx::errors::index_size_field)."
+go-doctor = "Go's `litestream doctor` (a diagnosis of the config file and, with its live checks, of the S3 bucket and credentials, and a -fix that rewrites the file) is not a command in v1. `lsr config check` loads the config and refuses what it cannot run, unknown and duplicate keys included (docs/differences-from-go.md); our first listing at boot reports a provider's refusal in the provider's words (D611)."
+go-goroutine = "Go-only: a producer goroutine that an encoder or compaction must join when its consumer fails. The Rust core is sans-IO and reads and writes in one task, so there is no producer to leak."
+go-l9-ladder = "Go's replica and compaction ladder around a level-9 snapshot (upstream #1514, v0.5.21): files below a snapshot are skipped, a file that straddles it is carried up, and a boundary snapshot's staging copy is kept until the next file is uploaded. lsr compacts each level from its own newest file, past a range no lower level holds (lsr-core maintain.rs), and restores by its own planner, so it has no such rules to test; the replica shapes a real v0.5.21 leaves are covered by lsr-compat handover::live::process::lsr_takes_over_a_replica_holding_only_a_level_9_snapshot and ::lsr_takes_over_and_maintains_a_replica_after_a_boundary_snapshot, and by the verify tests over the Go fixtures."
+go-wal-checksum = "Go v0.5.21 checks a restart against a wal-checksum file kept beside each staged file (upstream #1550). lsr writes that record for Go (store-fs, ef7e3f682) and decides a restart from its own recovery rules over the WAL and the staged tail (lsr-core recover.rs; recover::tests go_parity_a_salt_reset_at_boot_snapshots and the cases around it)."
+s3-region-lookup = "Go finds a bucket's region by GetBucketLocation, with a HEAD fallback, and from AWS_REGION, AWS_DEFAULT_REGION and the profile (upstream #1708, #1712). lsr never sends GetBucketLocation: the region comes from the config, the URL or the environment (docs/s3-permissions.md, #799), and a wrong region is a refusal that carries the provider's status."
+ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstream #1011) count the local meta directory's files. lsr's staging holds unconfirmed files only, so the same gauges would read near zero; lsr does not serve them (lsr-compat dropin_metrics NOT_BUILT, docs/differences-from-go.md)."
 
 ["litestream/_examples/library/library_example_test.go"]
 "TestLibraryExampleFileBackend" = { counterpart = "lsr-compat::compat::live_source::live_sync_chain_restores" }
@@ -403,6 +409,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestX509FallbackRoots" = { counterpart = "lsr-store-s3::trust::tests::variables_naming_nothing_fall_back_to_mozilla_roots_and_refuse_the_private_ca" }
 "TestConfig_SnapshotRetentionCompactionWarnings" = { missing = "a snapshot retention shorter than a compaction level's interval is warned about or refused at load, as Go now warns (upstream #1664)" }
 "TestNewS3ReplicaFromConfig_CAFile" = { counterpart = "lsr-config::config::map::a_ca_file_comes_from_the_replica_the_top_level_or_the_url" }
+"TestNewWebDAVReplicaFromConfig_Timeout" = { reason = "@backend-webdav" }
 
 ["litestream/cmd/litestream/register_test.go"]
 "TestRegisterCommand_Run" = { reason = "@control-socket-cli" }
@@ -478,6 +485,30 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestRestoreCommand_RunRequiresForceForExistingOutput" = { counterpart = "lsr-cli::cli::cli::an_existing_output_exits_1_and_stays_byte_identical" }
 "TestRestoreCommand_RunSuggestedOutputArgs" = { counterpart = "lsr-cli::cli::cli::usage_errors_exit_64_with_one_stderr_line_and_no_stdout" }
 "TestRestoreCommand_RunUnavailableTarget" = { counterpart = ["lsr-cli::cli::cli::every_target_matches_the_manifest", "lsr-cli::cli::cli::dry_run_json_lists_the_chain_the_restore_applies", "lsr-core::plan::tests::a_transaction_beyond_the_newest_is_its_own_outcome"] }
+"TestRestoreCommand_ExecImpliesFollow" = { reason = "@restore-follow" }
+"TestRestoreCommand_ExecImpliesFollow/ExecEmptyCommand" = { reason = "@restore-follow" }
+"TestRestoreCommand_ExecImpliesFollow/ExecParseFailure" = { reason = "@restore-follow" }
+"TestRestoreCommand_ExecImpliesFollow/ExecWithTXID" = { reason = "@restore-follow" }
+"TestRestoreCommand_ExecImpliesFollow/ExecWithTimestamp" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_CanceledRestoreAfterCleanExit" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_CleanExit" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_FirstSignalBeforeStart" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_FirstSignalDuringRestoreReturnsNil" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_InterruptDuringURLDiscovery" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_JSONOutputValid" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_MixedCancelAndRestoreErrors" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_NonZeroExit" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_NotStartedOnResumeNonEmptyWAL" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_NotStartedOnSkip" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_NotStartedOnSkip/IfDBNotExistsSkip" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_NotStartedOnSkip/IfReplicaExistsSkip" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_RestoreErrorAfterStart" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_RunsOnResumePath" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_SecondSignalForcesShutdown" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_SignalExitWithoutInterrupt" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_SignalForwarding" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_StartFailure" = { reason = "@restore-follow" }
+"TestRestoreCommand_Exec_UnrelatedSignalAfterInterrupt" = { reason = "@restore-follow" }
 
 ["litestream/cmd/litestream/start_stop_test.go"]
 "TestStartCommand_RunAlreadyRunning" = { reason = "@control-socket-cli" }
@@ -540,20 +571,22 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestMain_Run_RenewErrorOnExit" = { reason = "@leaser" }
 "TestMain_Run_SimulatedS3_CommittedPutLostResponse" = { reason = "@leaser" }
 "TestMain_Run_SimulatedS3_ContentionAndMutualExclusion" = { reason = "@leaser" }
-"TestMain_Run_SimulatedS3_LateRenewalDeletesLatestETag" = { reason = "@leaser" }
 "TestProcessHarness" = { reason = "@leaser" }
 "TestRenewLease_Expiry" = { reason = "@leaser" }
 "TestRenewLease_Shutdown" = { reason = "@leaser" }
 "TestRunConfig_Validate" = { reason = "@leaser" }
 "TestWaitForProcess_SignalAfterExitPreservesWaitResult" = { reason = "@leaser" }
+"TestMain_Run_SimulatedS3_GracefulShutdownRace_IgnoreDeleteIfMatch" = { reason = "@leaser" }
+"TestMain_Run_SimulatedS3_LateRenewalSkipsRelease" = { reason = "@leaser" }
+"TestMain_Run_SimulatedS3_MinIOReproduction_ExpiredHolderDoesNotClobberNewOwner" = { reason = "@leaser" }
+"TestMain_Run_SkipsReleaseWhenLeaseExpiredOnCommandExit" = { reason = "@leaser" }
+"TestReleaseLease_SkipsExpiredLease" = { reason = "@leaser" }
 
 ["litestream/compactor_test.go"]
 "TestCompactor_Compact/L0GapAtSeek" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestCompactor_Compact/L0GapAtStart" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestCompactor_Compact/L0GapStopsAtGap" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
 "TestCompactor_Compact/L0OverlapReturnsError" = { counterpart = "lsr-core::compact::tests::inputs_must_start_right_after_the_previous_one_ends" }
-"TestCompactor_Compact/L1Gap" = { counterpart = "lsr-core::maintain::tests::a_hole_is_closed_before_a_lower_level_compacts" }
-"TestCompactor_Compact/L1Overlap" = { counterpart = "lsr-core::compact::tests::inputs_must_start_right_after_the_previous_one_ends" }
 "TestCompactor_Compact/L1SeekGapStillCompacts" = { counterpart = "lsr-core::maintain::tests::a_hole_is_closed_before_a_lower_level_compacts" }
 "TestCompactor_Compact" = { counterpart = "lsr-core::maintain::tests::level_one_compacts_the_whole_source_when_the_destination_is_empty" }
 "TestCompactor_Compact/L0ToL1" = { counterpart = "lsr-core::maintain::tests::level_one_compacts_the_whole_source_when_the_destination_is_empty" }
@@ -593,6 +626,21 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestCompactor_CompactChecksumModes" = { counterpart = ["lsr-core::compact::tests::a_tracked_chain_carries_its_checksums_and_restores_through_its_chain_check", "lsr-core::compact::tests::a_mixed_tracked_and_untracked_set_yields_an_untracked_output_with_no_checksums"] }
 "TestCompactor_CompactCorruptMixedInput" = { counterpart = "lsr-core::compact::tests::a_flipped_byte_in_any_input_names_that_input_and_publishes_nothing" }
 "TestCompactor_VerifyLevelConsistency_MultipleGapsCachesSnapshot" = { counterpart = "lsr-core::verify::tests::a_hole_behind_the_newest_snapshot_is_older_history_and_the_newest_staged_file_is_fine" }
+"TestCompactor_CompactJoinsProducerOnWriteError" = { reason = "@go-goroutine" }
+"TestCompactor_Compact_MaxSourceFiles" = { counterpart = "lsr-core::compact::tests::inputs_are_capped_at_the_fan_in" }
+"TestCompactor_Compact_MaxSourceFiles_PartialFailure" = { missing = "a level with more than 128 files compacts into several files, and a failure in a later one leaves the earlier ones in place (upstream #1699)" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory" = { reason = "@go-l9-ladder" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/DefersThenProceedsOnceSnapshotLands" = { reason = "@go-l9-ladder" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/EmptyDestinationCarriesStraddler" = { reason = "@go-l9-ladder" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/EmptyDestinationPreservesSnapshottedRange" = { reason = "@go-l9-ladder" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/L1Gap" = { counterpart = "lsr-core::maintain::tests::a_hole_is_closed_before_a_lower_level_compacts" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/L1Overlap" = { counterpart = "lsr-core::compact::tests::inputs_must_start_right_after_the_previous_one_ends" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/LaggingDestinationDoesNotStraddleSnapshotHole" = { reason = "@go-l9-ladder" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/NoSnapshotCompactsLegacyBase" = { reason = "@go-l9-ladder" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/NonEmptyDestinationCarriesStraddler" = { reason = "@go-l9-ladder" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/NonEmptyDestinationPreservesLeapfroggedRange" = { reason = "@go-l9-ladder" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/PreservesWhollyCoveredSourceFiles" = { reason = "@go-l9-ladder" }
+"TestCompactor_VerifyLevelConsistency_SnapshotEndpoints" = { reason = "@go-l9-ladder" }
 
 ["litestream/db_internal_test.go"]
 "TestDB_CloseKeepsWALAfterMonitorCheckpoint" = { counterpart = "lsr-sqlite::sqlite::faults::the_wal_survives_the_replicator_closing_last" }
@@ -709,6 +757,17 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestWALReaderPageMapEndOffsetStopsBeforeStraddlingTransaction/MidTransaction" = { counterpart = "lsr-wal::wal::synthetic::committed_limit_stops_at_the_end_and_never_reads_past_it" }
 "TestDB_execCheckpoint_CanceledContextRestoresGuard" = { counterpart = "lsr-sqlite::conn::tests::a_read_transaction_sqlite_ended_is_taken_again" }
 "TestDB_execCheckpoint_ReacquireError" = { counterpart = "lsr-sqlite::sqlite::errors::a_read_transaction_that_cannot_be_retaken_is_lost_until_it_can" }
+"TestDB_CloseSkipsCheckpoint" = { reason = "Go-only shutdown plumbing. A draining Rust course syncs without checkpointing and steps over a failed sync (lsr-core actor tests a_draining_course_syncs_without_checkpointing and a_drain_steps_over_a_failed_sync_though_no_commit_is_new); there is no retry timeout to cancel, and a drain ends at its deadline (final_sync)." }
+"TestDB_CloseUnderConcurrentWrites" = { reason = "Go-only: closing a database handle while the application writes. The Rust actor owns the database and stops by its own final sync (docs/PLAN.md section 2)." }
+"TestDB_NewEncoderSpills" = { reason = "@go-ltx-spill" }
+"TestDB_SnapshotReaderSpillCleanupError" = { reason = "@go-ltx-spill" }
+"TestDB_SyncDBForShutdownWithRetry" = { reason = "Go-only shutdown plumbing. A draining Rust course syncs without checkpointing and steps over a failed sync (lsr-core actor tests a_draining_course_syncs_without_checkpointing and a_drain_steps_over_a_failed_sync_though_no_commit_is_new); there is no retry timeout to cancel, and a drain ends at its deadline (final_sync)." }
+"TestDB_SyncDBForShutdownWithRetry/CallerCancelDuringBackoffPreservesCause" = { reason = "Go-only shutdown plumbing. A draining Rust course syncs without checkpointing and steps over a failed sync (lsr-core actor tests a_draining_course_syncs_without_checkpointing and a_drain_steps_over_a_failed_sync_though_no_commit_is_new); there is no retry timeout to cancel, and a drain ends at its deadline (final_sync)." }
+"TestDB_SyncDBForShutdownWithRetry/InterruptedByDoneAndReuseNoRace" = { reason = "Go-only shutdown plumbing. A draining Rust course syncs without checkpointing and steps over a failed sync (lsr-core actor tests a_draining_course_syncs_without_checkpointing and a_drain_steps_over_a_failed_sync_though_no_commit_is_new); there is no retry timeout to cancel, and a drain ends at its deadline (final_sync)." }
+"TestDB_SyncDBForShutdownWithRetry/NonTransientAndMixedErrorsFailFast" = { reason = "Go-only shutdown plumbing. A draining Rust course syncs without checkpointing and steps over a failed sync (lsr-core actor tests a_draining_course_syncs_without_checkpointing and a_drain_steps_over_a_failed_sync_though_no_commit_is_new); there is no retry timeout to cancel, and a drain ends at its deadline (final_sync)." }
+"TestDB_SyncDBForShutdownWithRetry/SlowFirstAttemptNotShortenedByRetryTimeout" = { reason = "Go-only shutdown plumbing. A draining Rust course syncs without checkpointing and steps over a failed sync (lsr-core actor tests a_draining_course_syncs_without_checkpointing and a_drain_steps_over_a_failed_sync_though_no_commit_is_new); there is no retry timeout to cancel, and a drain ends at its deadline (final_sync)." }
+"TestDB_SyncDBForShutdownWithRetry/Timeout" = { reason = "Go-only shutdown plumbing. A draining Rust course syncs without checkpointing and steps over a failed sync (lsr-core actor tests a_draining_course_syncs_without_checkpointing and a_drain_steps_over_a_failed_sync_though_no_commit_is_new); there is no retry timeout to cancel, and a drain ends at its deadline (final_sync)." }
+"TestDB_SyncDBForShutdownWithRetry/ZeroTimeoutNoRetry" = { reason = "Go-only shutdown plumbing. A draining Rust course syncs without checkpointing and steps over a failed sync (lsr-core actor tests a_draining_course_syncs_without_checkpointing and a_drain_steps_over_a_failed_sync_though_no_commit_is_new); there is no retry timeout to cancel, and a drain ends at its deadline (final_sync)." }
 
 ["litestream/db_killed_writer_test.go"]
 "TestDB_ClosePreservesWALLocks" = { counterpart = ["lsr-sqlite::sqlite::descriptors::a_sync_and_checkpoint_cycle_opens_and_closes_no_descriptor_on_the_database_or_shm", "lsr-sqlite::sqlite::descriptors::closing_a_descriptor_on_shm_drops_the_locks_sqlite_holds"] }
@@ -782,6 +841,13 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestDB_SyncStatus/NoReplica" = { reason = "Go-only: a DB with no replica attached. A Rust replicator cannot be built without its store, so the state does not exist." }
 "TestDB_WALPath" = { reason = "Go-only: a path accessor on the Go DB type. Rust takes paths from the caller and names no database path of its own." }
 "TestStore_EnforceSnapshotRetention_RetainsInFlightRestorePlanFiles" = { reason = "Covered by lsr-core restore::tests::a_file_deleted_between_plan_and_read_is_replanned_once differently: Go's store pins the files of a restore in flight in the same process; a Rust restore re-plans, bounded, when a planned file vanishes (docs/PLAN.md phase 1, restore planner), and level 0 is kept longer than a restore takes." }
+"TestDB_CompactInputCloseError" = { reason = "@go-goroutine" }
+"TestDB_Compact_LaterBatchFailureRunsL0Retention" = { missing = "a level with more than 128 files compacts into several files, and a failure in a later one leaves the earlier ones in place (upstream #1699)" }
+"TestDB_LocalLTXStats" = { reason = "@ltx-gauges" }
+"TestDB_ResumeFromSnapshotHeadAfterRestore" = { reason = "A restore records a takeover so a replicator started on the restored database continues the replica's history (lsr-cli restore, record_trust); Go's local snapshot-head file has no counterpart." }
+"TestDB_SnapshotBoundaryPreservesIncrementalCoverage" = { reason = "@go-l9-ladder" }
+"TestDB_SyncStatus/InteriorL0GapReportsNotInSync" = { counterpart = "lsr-replica::replica::replicator::health_compares_the_local_and_replica_positions" }
+"TestDB_SyncStatus/L1AheadWithExpiredL0ReportsInSync" = { counterpart = "lsr-replica::replica::replicator::health_compares_the_local_and_replica_positions" }
 
 ["litestream/db_wal_rewind_test.go"]
 "TestDB_SnapshotAfterWALRewind" = { counterpart = ["lsr-core::recover::tests::a_committed_end_before_the_newest_staged_file_is_a_rewind", "lsr-core::sync::tests::a_snapshot_takes_the_wal_pages_and_fills_the_rest_from_the_database"] }
@@ -1037,6 +1103,12 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestReplica_UploadLTXFile_OpenErrorReturnsLTXError" = { counterpart = "lsr-core::upload::tests::a_missing_staged_file_is_lost_not_skipped" }
 "TestReplica_UploadLTXFile_OpenErrorReturnsLTXError/MissingFile" = { counterpart = "lsr-core::upload::tests::a_missing_staged_file_is_lost_not_skipped" }
 "TestReplica_UploadLTXFile_OpenErrorReturnsLTXError/PermissionDenied" = { counterpart = "lsr-core::fault::tests::from_staging_refused_is_local_io_and_checksum_is_fsync" }
+"TestReplica_ApplyNewLTXFiles_BridgesSnapshotHole" = { reason = "@go-l9-ladder" }
+"TestReplica_ApplyNewLTXFiles_CaughtUpDoesNotWarn" = { reason = "@go-l9-ladder" }
+"TestReplica_ApplyNewLTXFiles_StallWarnsWhenUnbridgeable" = { reason = "@go-l9-ladder" }
+"TestReplica_CalcPosPeriodicSnapshotDoesNotSkipIncrements" = { reason = "@go-l9-ladder" }
+"TestReplica_CalcPosPeriodicSnapshotDoesNotSkipIncrements/EmptyL0ReturnsBaseTXID1" = { reason = "@go-l9-ladder" }
+"TestReplica_CalcPosPeriodicSnapshotDoesNotSkipIncrements/LocalTX2StillHealedDespitePeriodicL9Snapshot" = { reason = "@go-l9-ladder" }
 
 ["litestream/replica_test.go"]
 "TestDB_Close_MissingLocalL0SnapshotFallbackDoesNotDeadlock" = { reason = "Go-only: a lock-ordering deadlock between Close and the snapshot fallback after a missing staged level-0 file. The Rust engine is one actor driven tick by tick with no shared locks (docs/PLAN.md section 3)." }
@@ -1137,6 +1209,18 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestWriteTXIDFile" = { reason = "@restore-follow" }
 "TestWriteTXIDFile/AtomicOverwrite" = { reason = "@restore-follow" }
 "TestWriteTXIDFile/WritesCorrectFormat" = { reason = "@restore-follow" }
+"TestReplica_CalcRestoreTarget/EmptyReplicaWithTimestamp" = { counterpart = "lsr-cli::cli::cli::a_url_restore_with_a_timestamp_skips_an_empty_replica_only_with_if_replica_exists" }
+"TestReplica_Restore_SnapshotCompactionRetention" = { reason = "@go-l9-ladder" }
+"TestReplica_Restore_SnapshotCompactionRetention/LatestAfter" = { reason = "@go-l9-ladder" }
+"TestReplica_Restore_SnapshotCompactionRetention/PinnedAfter" = { reason = "@go-l9-ladder" }
+"TestReplica_Restore_SnapshotCompactionRetention/PinnedBefore" = { reason = "@go-l9-ladder" }
+"TestReplica_Restore_SnapshotCompactionRetention/TimestampAfter" = { reason = "@go-l9-ladder" }
+"TestReplica_Restore_SnapshotCompactionRetention/TimestampBefore" = { reason = "@go-l9-ladder" }
+"TestReplica_Sync_DetachedReplicaPreservesStagingSnapshot" = { reason = "@go-l9-ladder" }
+"TestReplica_Sync_HealsMissingFirstIncrementAfterL9Base" = { reason = "@go-l9-ladder" }
+"TestReplica_Sync_NoDuplicateBaseUploadOnRestartOrRetry" = { counterpart = "lsr-compat::compat::handover::live::process::lsr_takes_over_a_replica_holding_only_a_level_9_snapshot" }
+"TestReplica_Sync_SnapshotBeforeBasePreservesPinnedRestore" = { reason = "@go-l9-ladder" }
+"TestReplica_Sync_SnapshotCleanupAfterLostAck" = { reason = "@go-l9-ladder" }
 
 ["litestream/replica_url_test.go"]
 "TestParseReplicaURL_WindowsDrivePath" = { reason = "Windows is not supported (docs/PLAN.md section 1): drive-letter file URLs and Windows file locks have no counterpart." }
@@ -1241,6 +1325,12 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestLeaser_RenewLease_NilLease" = { reason = "@leaser" }
 "TestLeaser_Type" = { reason = "@leaser" }
 "TestReplicaClient_NewLeaser" = { reason = "@leaser" }
+"TestLeaser_AcquireLease_Conflict409" = { reason = "@leaser" }
+"TestLeaser_Conflict409_NonConditionErrorPreserved" = { reason = "@leaser" }
+"TestLeaser_ReleaseLease_Conflict409" = { reason = "@leaser" }
+"TestLeaser_ReleaseLease_GracefulShutdownRace_IgnoreDeleteIfMatch" = { reason = "@leaser" }
+"TestLeaser_ReleaseThenReacquire" = { reason = "@leaser" }
+"TestLeaser_RenewLease_Conflict409" = { reason = "@leaser" }
 
 ["litestream/s3/write_timeout_test.go"]
 "TestS3TransportResponseHeaderTimeout" = { missing = "a response that never starts ends the request after a bound on the wait for headers (#398)" }
@@ -1364,6 +1454,9 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestReplicaClient_TLSConfigAndCAFile/RejectedWithoutCAOrTLSConfig" = { counterpart = "lsr-store-s3::trust::tests::the_clients_built_for_a_configuration_trust_its_ca_file" }
 "TestReplicaClient_TLSConfigAndCAFile/SkipVerifyOverlaysClonedTLSConfigWithoutMutation" = { reason = "A skip-TLS-verify option is a Go store option v1 does not offer: lsr-store-s3 always verifies TLS through rustls (crates/store-s3/src/transport.rs)." }
 "TestReplicaClient_TLSConfigDoesNotLeakToSTS" = { counterpart = "lsr-store-s3::trust::tests::the_clients_built_for_a_configuration_trust_its_ca_file" }
+"TestReplicaClient_Close" = { reason = "Go-only: closing the Go S3 client's idle connections; the Rust store is dropped with its client." }
+"TestReplicaClient_Init_RegionMismatch" = { reason = "@s3-region-lookup" }
+"TestReplicaClient_Init_RegionPrecedence" = { reason = "@s3-region-lookup" }
 
 ["litestream/server_internal_test.go"]
 "TestServer_HandleSync_QueuedCancellation" = { reason = "@control-socket-server" }
@@ -1400,6 +1493,17 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestServer_HandleUnregister/MissingPath" = { reason = "@control-socket-server" }
 "TestServer_HandleUnregister/NotFoundIsIdempotent" = { reason = "@control-socket-server" }
 "TestServer_HandleUnregister/Success" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor/ClientDisconnect" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor/DynamicallyRegisteredDBEmitsSync" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor/OverflowEmitsTerminalEvent" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor/ServerShutdownExitsPromptly" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor/SnapshotPreservesReplacementRegistrationSync" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor/SnapshotPreservesUploadAfterPartialFailure" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor/SnapshotSuppressesCoveredUpdatesWithoutMaskingReset" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor/StreamsInitialFullStatus" = { reason = "@control-socket-server" }
+"TestServer_HandleMonitor/StreamsSyncEvents" = { reason = "@control-socket-server" }
+"TestServer_SocketPermissions" = { reason = "@control-socket-server" }
 
 ["litestream/sftp/replica_client_test.go"]
 "TestFillReader" = { reason = "@backend-sftp" }
@@ -1451,6 +1555,9 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestStore_EnforceSnapshotRetention_ConsumedBoundary" = { missing = "retention at a level keeps every file the next configured level's compaction has not consumed (#593, upstream #1627)" }
 "TestStore_EnforceSnapshotRetention_PreservesCompactionInputs" = { missing = "retention keeps the inputs of a compaction the level above has still to run (#593, upstream #1627)" }
 "TestStore_EnforceSnapshotRetention_ProgressError" = { missing = "a failure to read the next level's progress deletes nothing (#593, upstream #1627)" }
+"TestStore_CompactDB/EmptySnapshotLevelDoesNotStarveCompaction" = { reason = "@go-l9-ladder" }
+"TestStore_CompactDB_CheckpointBoundary" = { reason = "@go-l9-ladder" }
+"TestStore_CompactDB_SerializesPerDBMaintenance" = { reason = "Go-only: serializing the store's maintenance of one database across monitors. The Rust actor runs one maintenance step at a time for a database." }
 
 ["litestream/tests/integration/boundary_test.go"]
 "Test1GBBoundary" = { counterpart = "lsr-sqlite::sqlite::big::a_16k_page_database_past_1_gib_crosses_the_lock_page" }
@@ -1492,6 +1599,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestTestDB_GenerateLoadCompletesAtDeadline" = { reason = "@go-test-helper" }
 "TestTestDB_GenerateLoadStopsAtEarlierDeadline" = { reason = "@go-test-helper" }
 "TestTestDB_GenerateLoadStopsOnCancel" = { reason = "@go-test-helper" }
+"TestTestDB_PreserveLitestreamLogAndTail" = { reason = "@go-test-helper" }
 
 ["litestream/tests/integration/ltx_assertions_test.go"]
 "TestAssertNoSnapshotOnCheckpointAllowsStartupAndTruncateSnapshots" = { reason = "@go-test-helper" }
@@ -1506,6 +1614,8 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestParseCompactionCompleteAndUploadLTXLevel/ltx file uploaded json with ltx_level 1" = { reason = "@go-test-helper" }
 "TestParseCompactionCompleteAndUploadLTXLevel/ltx file uploaded text with ltx_level" = { reason = "@go-test-helper" }
 "TestParseCompactionCompleteAndUploadLTXLevel/soak parseLog counts compactions for json text and legacy logs" = { reason = "@go-test-helper" }
+"TestAssertCompactionTimingAllowsStartupInterval" = { reason = "@go-test-helper" }
+"TestAssertSnapshotCadenceAllowsScheduledCatchUp" = { reason = "@go-test-helper" }
 
 ["litestream/tests/integration/ltx_behavior_test.go"]
 "TestLTXBehavior" = { reason = "@go-soak" }
@@ -1582,6 +1692,7 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestVFS_CompactionConfig" = { reason = "@go-vfs" }
 "TestVFS_CompactionConfig/DefaultConfig" = { reason = "@go-vfs" }
 "TestVFS_CompactionConfig/WithCompactionConfig" = { reason = "@go-vfs" }
+"TestVFSFile_SnapshotCompactionHistoricalRestore" = { reason = "@go-vfs" }
 
 ["litestream/vfs_config_test.go"]
 "TestVFSConfig_ConcurrentAccess" = { reason = "@go-vfs" }
@@ -1673,6 +1784,37 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 "TestVFS_TempFileLifecycleStress" = { reason = "@go-vfs" }
 "TestVFS_TempFileNameCollision" = { reason = "@go-vfs" }
 "TestVFS_TempFileSameBasenameDifferentDirs" = { reason = "@go-vfs" }
+"TestHydrator_ApplyUpdates_PersistentFailureInvalidatesMetaAndTaints" = { reason = "@go-vfs" }
+"TestHydrator_ApplyUpdates_ReadDuringFetch" = { reason = "@go-vfs" }
+"TestHydrator_ApplyUpdates_SparseFile" = { reason = "@go-vfs" }
+"TestHydrator_ApplyUpdates_WholeFile" = { reason = "@go-vfs" }
+"TestHydrator_ApplyUpdates_WholeFileBeyondLockPage" = { reason = "@go-vfs" }
+"TestHydrator_ApplyUpdates_WholeFileBoundedTailRead" = { reason = "@go-vfs" }
+"TestHydrator_ApplyUpdates_WholeFileTXIDMismatch" = { reason = "@go-vfs" }
+"TestHydrator_ApplyUpdates_WholeFileTruncatedTail" = { reason = "@go-vfs" }
+"TestHydrator_Restore_CancelsSourceOnWriteError/CloseUnblocksRead" = { reason = "@go-vfs" }
+"TestHydrator_Restore_CancelsSourceOnWriteError/ContextUnblocksRead" = { reason = "@go-vfs" }
+"TestHydrator_Restore_WriteFailure" = { reason = "@go-vfs" }
+"TestVFSFile_Hydration_ApplyFailureFallsBackToRemote" = { reason = "@go-vfs" }
+"TestVFSFile_Hydration_FailedApplyDoesNotReenableOnUnlock" = { reason = "@go-vfs" }
+"TestVFSFile_Hydration_PendingIndexIsolation" = { reason = "@go-vfs" }
+"TestVFSFile_Hydration_ReadDuringIncrementalFetch" = { reason = "@go-vfs" }
+"TestVFSFile_Hydration_ShrinkMidFetchPreservesUnchangedPages" = { reason = "@go-vfs" }
+"TestVFSFile_HydratorApplyLTXTruncatesOnShrink" = { reason = "@go-vfs" }
+"TestVFSFile_MixedLevelShrinkExcludesStaleL1TailPages" = { reason = "@go-vfs" }
+"TestVFSFile_OlderL1AfterShrinkDoesNotResurrectTailPages" = { reason = "@go-vfs" }
+"TestVFSFile_OpenAfterShrinkPrunesTailPages" = { reason = "@go-vfs" }
+"TestVFSFile_OpenAfterShrinkPrunesTailPages/PartialAutoVacuumShrink" = { reason = "@go-vfs" }
+"TestVFSFile_OpenAfterShrinkPrunesTailPages/ShrinkThenRegrow" = { reason = "@go-vfs" }
+"TestVFSFile_OpenAfterShrinkPrunesTailPages/VacuumShrink" = { reason = "@go-vfs" }
+"TestVFSFile_PartialShrinkPollPrunesTailPagesAndPreservesUnmodified" = { reason = "@go-vfs" }
+"TestVFSFile_ReadAtStaleFetchDoesNotRepopulateCacheAfterShrink" = { reason = "@go-vfs" }
+"TestVFSFile_SQLiteVacuumShrinkAndRegrow" = { reason = "@go-vfs" }
+"TestVFSFile_SnapshotCompactionCatchUp" = { reason = "@go-vfs" }
+"TestVFSFile_WritableQueuedL1RepointBeforeTruncate" = { reason = "@go-vfs" }
+"TestVFSFile_WritableTruncatePreservedAgainstOlderL1Poll" = { reason = "@go-vfs" }
+"TestVFSFile_WritableTruncatePrunesIndexAndCache" = { reason = "@go-vfs" }
+"TestVFSFile_WriteAtBufferFailureDoesNotAdvanceFileSize" = { reason = "@go-vfs" }
 
 ["litestream/vfs_write_test.go"]
 "TestLock_BlocksDuringDisable" = { reason = "@go-vfs" }
@@ -1954,3 +2096,181 @@ go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fe
 
 ["litestream/replica_url_windows_test.go"]
 "TestCleanFileURLPath" = { reason = "Windows is not supported (docs/PLAN.md section 1): drive-letter file URLs and Windows file locks have no counterpart." }
+
+
+["litestream/cmd/litestream/doctor_env_test.go"]
+"TestDoctorCommand_ApplyLitestreamEnvDistinguishesCopiedAWSVars" = { reason = "@go-doctor" }
+"TestDoctorCommand_ApplyLitestreamEnvDistinguishesCopiedAWSVars/CopiedByMainIsNotTreatedAsUserSetAWSVar" = { reason = "@go-doctor" }
+"TestDoctorCommand_ApplyLitestreamEnvDistinguishesCopiedAWSVars/UserSetAWSVarIsReportedAsTakingPrecedence" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialConfigReferences" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialConfigReferences/BothEnvAndConfigReferenceEmitBothWarningsWithoutLeakingSecrets" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialConfigReferences/BothPairsSetWithExplicitConfigReferencesDoesNotClaimAWSPrecedence" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialConfigReferences/DetectsDefaultSyntaxReference" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialConfigReferences/DetectsDollarAndBracedReferencesWithoutEnvSet" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialConfigReferences/IgnoresCommentsNonMatchingNamesAndNoExpandEnv" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialConfigReferences/IgnoresLegacyReferencesInSecondYAMLDocument" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialConfigReferences/LeadingDocumentMarkerWithInlineRawFallbackConfig" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialEnvVars" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialEnvVars/EmptyLegacyEnvVarsProduceNoWarning" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyCredentialEnvVars/StandardAWSEnvVarsProduceNoWarning" = { reason = "@go-doctor" }
+
+["litestream/cmd/litestream/doctor_ownership_unix_test.go"]
+"TestDoctorCommand_ConcurrentOwnershipChangeAbortsFix" = { reason = "@go-doctor" }
+"TestDoctorCommand_FixPreservesGroupOwnership" = { reason = "@go-doctor" }
+"TestPreserveFileOwnership_RefusesWhenUnretainable" = { reason = "@go-doctor" }
+
+["litestream/cmd/litestream/doctor_test.go"]
+"TestDoctorCommand_ARNsDirectoryBucketsAndMRAPs" = { reason = "@go-doctor" }
+"TestDoctorCommand_ARNsDirectoryBucketsAndMRAPs/RegionalARNAloneSkipsLiveLookup" = { reason = "@go-doctor" }
+"TestDoctorCommand_ARNsDirectoryBucketsAndMRAPs/RegionalARNAlongsideFixableBucketAndSpecialBuckets" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3AndFix" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3ListAccess" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3ListAccess/ActualFailuresReportErrorAndListAccessError" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3ListAccess/BucketDiscoveryFailureNotMaskedByFallbackList" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3ListAccess/BucketDiscoveryFailureNotMaskedByFallbackList/HeadFallbackSuppliesRegionStillErrorsUntilPinned" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3ListAccess/BucketDiscoveryFailureNotMaskedByFallbackList/NoHeaderFallbackListSucceedsStillErrors" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3ListAccess/CrossRegionMismatchWithListRedirectStillAllowsFix" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3ListAccess/FixAbortsWhenTargetRegionListReturns403" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3ListAccess/SCPDeniedGetBucketLocationListSucceedsPinned" = { reason = "@go-doctor" }
+"TestDoctorCommand_CheckS3ListAccess/SCPDeniedGetBucketLocationListSucceedsUnpinnedStaysWarn" = { reason = "@go-doctor" }
+"TestDoctorCommand_FixPreservesEscapedDollarPaths" = { reason = "@go-doctor" }
+"TestDoctorCommand_FixRejectsStdin" = { reason = "@go-doctor" }
+"TestDoctorCommand_FixSafetyGuards" = { reason = "@go-doctor" }
+"TestDoctorCommand_FixSafetyGuards/ConcurrentChmodAbortsFix" = { reason = "@go-doctor" }
+"TestDoctorCommand_FixSafetyGuards/ConcurrentEditAbortsFix" = { reason = "@go-doctor" }
+"TestDoctorCommand_FixSafetyGuards/ConcurrentSymlinkSwapAbortsFix" = { reason = "@go-doctor" }
+"TestDoctorCommand_FixSafetyGuards/SymlinkConfigRejected" = { reason = "@go-doctor" }
+"TestDoctorCommand_FixYAMLTrickySyntaxEdgeCases" = { reason = "@go-doctor" }
+"TestDoctorCommand_GlobalRegionOverridesURLRegionWarning" = { reason = "@go-doctor" }
+"TestDoctorCommand_InvalidShapesAndEmptyConfig" = { reason = "@go-doctor" }
+"TestDoctorCommand_InvalidShapesAndEmptyConfig/EmptyConfigReturnsEmptyArray" = { reason = "@go-doctor" }
+"TestDoctorCommand_InvalidShapesAndEmptyConfig/InvalidReplicaURLReportsError" = { reason = "@go-doctor" }
+"TestDoctorCommand_InvalidShapesAndEmptyConfig/MultipleReplicasAndMissingReplicaReportErrors" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyReplicasPartialFailureAndCustomEndpoints" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyReplicasPartialFailureAndCustomEndpoints/CustomEndpointsSkipLookupAndNeonOverrideNoFalseWarning" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyReplicasPartialFailureAndCustomEndpoints/DuplicateRegionKeyRejectedWithJSONOutput" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyReplicasPartialFailureAndCustomEndpoints/LegacyPluralReplicasBlockAndFlowWithCommentsAndDoubleFix" = { reason = "@go-doctor" }
+"TestDoctorCommand_LegacyReplicasPartialFailureAndCustomEndpoints/MixedPartialFailure403SCPAbortsFixAtomically" = { reason = "@go-doctor" }
+"TestDoctorCommand_StaticCredsBypassWebIdentityInMixedConfig" = { reason = "@go-doctor" }
+"TestDoctorCommand_StaticDiagnosis" = { reason = "@go-doctor" }
+"TestDoctorCommand_StdinMatchesFile" = { reason = "@go-doctor" }
+
+["litestream/cmd/litestream/doctor_yaml_keys_test.go"]
+"TestDoctorCommand_YAMLConfigKeys" = { reason = "@go-doctor" }
+"TestDoctorCommand_YAMLConfigKeys/ConfigOnlyFindingsOmitEmptyReplicaTable" = { reason = "@go-doctor" }
+"TestDoctorCommand_YAMLConfigKeys/DuplicateKeys" = { reason = "@go-doctor" }
+"TestDoctorCommand_YAMLConfigKeys/FixWithUnrecognizedKeyPreservesWarningAndFixesReplica" = { reason = "@go-doctor" }
+"TestDoctorCommand_YAMLConfigKeys/NestedUnrecognizedKeys" = { reason = "@go-doctor" }
+"TestDoctorCommand_YAMLConfigKeys/NoExpandEnvRespected" = { reason = "@go-doctor" }
+"TestDoctorCommand_YAMLConfigKeys/StdinMatchesFileParity" = { reason = "@go-doctor" }
+"TestDoctorCommand_YAMLConfigKeys/UnrecognizedKeys" = { reason = "@go-doctor" }
+"TestDoctorCommand_YAMLConfigKeys/ValidConfigProducesNoYAMLKeyWarnings" = { reason = "@go-doctor" }
+
+["litestream/cmd/litestream/mcp_cmd_test.go"]
+"TestMCPCommandStdioSubprocess" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPCommandValidation" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPCommandValidation/HTTP bind error propagates" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPCommandValidation/HTTP cancels cleanly on context done" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPCommandValidation/explicit false flag overrides config allow-unauthenticated-remote" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPCommandValidation/rejects auth-token in stdio mode" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPCommandValidation/rejects empty auth-token flag" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPCommandValidation/rejects non-loopback HTTP without auth" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPCommandValidation/rejects stdin config" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPCommandValidation/standalone disables offline reset by default and honors no-expand-env" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPStdioSubprocessHelper" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+
+["litestream/cmd/litestream/mcp_daemon_test.go"]
+"TestMCPCommandDaemonFlagPrecedence" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPDaemonToolsMutationsAndErrors" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPDaemonToolsReadOnlyByDefault" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestNormalizeDaemonTimeout" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+
+["litestream/cmd/litestream/mcp_test.go"]
+"TestMCPGuardsAgainstManagedDBMutations" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/databases" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/info" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/ltx configured path and replica URL" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/redactSourceURL strips credentials" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/reset clears local metadata" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/restore and verify SQLite contents" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/restore integrity_check modes" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/restore protects existing SQLite sidecars" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/restore skips when no backups and if_replica_exists" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/restore_plan previews without touching existing output and enforces legacy v0.3 guard" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPInProcessToolsWithoutPATH/status" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPPathAdmissionCancelableAndReclaims" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPRecoveryMiddleware" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPRemotePolicyEnforcement" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPRemotePolicyInProcess" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPServerAbandonedSession" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPServerBearerAuth" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPServerCrossOriginProtection" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPServerLifecycle" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPServerNonLoopbackPolicy" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPServerRequestCancellation" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPServerTools" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestMCPToolsRequirePath" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestParseConfigMCPAuthTokenValidation" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestReadConfigNoLogSideEffects" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+"TestRestoreToolRejectsInvalidAlias" = { reason = "Go's MCP server is not in v1 (docs/PLAN.md section 1)." }
+
+["litestream/cmd/litestream/monitor_test.go"]
+"TestMonitorCommand_Run" = { reason = "@control-socket-cli" }
+"TestMonitorCommand_Run/ConnectionError" = { reason = "@control-socket-cli" }
+"TestMonitorCommand_Run/DecodesErrorResponse" = { reason = "@control-socket-cli" }
+"TestMonitorCommand_Run/FlagParsing" = { reason = "@control-socket-cli" }
+"TestMonitorCommand_Run/HumanModeEmptyStoreAndFormatting" = { reason = "@control-socket-cli" }
+"TestMonitorCommand_Run/JSONModeFiltersByDB" = { reason = "@control-socket-cli" }
+"TestMonitorCommand_Run/OverflowReturnsError" = { reason = "@control-socket-cli" }
+"TestMonitorCommand_Run/RejectsPositionalArgs" = { reason = "@control-socket-cli" }
+"TestMonitorCommand_Run/UnexpectedEOFReturnsError" = { reason = "@control-socket-cli" }
+"TestMonitorCommand_Usage" = { reason = "@control-socket-cli" }
+
+["litestream/db_wal_continuity_test.go"]
+"TestDB_WALContinuityAfterPowerLoss" = { reason = "@go-wal-checksum" }
+"TestDB_WALContinuityAfterPowerLoss/CleanRestart" = { reason = "@go-wal-checksum" }
+"TestDB_WALContinuityAfterPowerLoss/ContextCanceled" = { reason = "@go-wal-checksum" }
+"TestDB_WALContinuityAfterPowerLoss/IdenticalLastPage" = { reason = "@go-wal-checksum" }
+"TestDB_WALContinuityAfterPowerLoss/InvalidOrMismatchedChecksumResnapshots" = { reason = "@go-wal-checksum" }
+"TestDB_WALContinuityAfterPowerLoss/MissingChecksumResnapshots" = { reason = "@go-wal-checksum" }
+"TestDB_WALContinuityAfterPowerLoss/OutOfOrderFlush" = { reason = "@go-wal-checksum" }
+"TestDB_WALContinuityAfterPowerLoss/PassiveCheckpointRestart" = { reason = "@go-wal-checksum" }
+"TestDB_WALContinuityAfterPowerLoss/SingleFrameWALCorruption" = { reason = "@go-wal-checksum" }
+"TestDB_WALContinuityAfterPowerLoss/TrailingUncommittedFrames" = { reason = "@go-wal-checksum" }
+
+["litestream/s3/access_inspect_test.go"]
+"TestIsAccessDeniedError" = { reason = "@go-doctor" }
+"TestReplicaClient_AssumeRoleUsesSelectedRegionForSTSAndS3" = { reason = "@go-aws-sdk" }
+"TestReplicaClient_CheckBucketListAccess" = { reason = "@go-doctor" }
+"TestReplicaClient_CheckBucketListAccess/EmptyPathOmitsPrefix" = { reason = "@go-doctor" }
+"TestReplicaClient_CheckBucketListAccess/ErrorClassification" = { reason = "@go-doctor" }
+"TestReplicaClient_CheckBucketListAccess/RequiresBucketName" = { reason = "@go-doctor" }
+"TestReplicaClient_CheckBucketListAccess/SucceedsWithMaxKeysOnePrefixAndRegion" = { reason = "@go-doctor" }
+
+["litestream/s3/region_inspect_test.go"]
+"TestReplicaClient_LookupBucketRegion" = { reason = "@s3-region-lookup" }
+"TestReplicaClient_LookupBucketRegion/HeadBucketFallbackOnGetBucketLocationDenied" = { reason = "@s3-region-lookup" }
+"TestReplicaClient_LookupBucketRegion/HeadBucketFallbackRejectsInvalidRegion" = { reason = "@s3-region-lookup" }
+"TestReplicaClient_LookupBucketRegion/HonorsForcePathStyleWithHostnameEndpoint" = { reason = "@s3-region-lookup" }
+"TestReplicaClient_LookupBucketRegion/UsesConfiguredOrSDKRegionInsteadOfForcingUSEast1" = { reason = "@s3-region-lookup" }
+"TestReplicaClient_ResolveSDKRegion_StaticCredsBypassWebIdentity" = { reason = "@s3-region-lookup" }
+"TestResolveSDKRegion" = { reason = "@s3-region-lookup" }
+
+["litestream/status_test.go"]
+"TestStatusMonitor_ConcurrentAccess" = { reason = "@control-socket-server" }
+"TestStatusMonitor_GetFullStatus" = { reason = "@control-socket-server" }
+"TestStatusMonitor_GetFullStatus/EmptyStore" = { reason = "@control-socket-server" }
+"TestStatusMonitor_GetFullStatus/WithDatabases" = { reason = "@control-socket-server" }
+"TestStatusMonitor_GetFullStatus/WithSyncedDatabase" = { reason = "@control-socket-server" }
+"TestStatusMonitor_NotifySync" = { reason = "@control-socket-server" }
+"TestStatusMonitor_NotifySync/BroadcastsToSubscribers" = { reason = "@control-socket-server" }
+"TestStatusMonitor_NotifySync/ClosesSlowSubscribers" = { reason = "@control-socket-server" }
+"TestStatusMonitor_Subscribe" = { reason = "@control-socket-server" }
+"TestStatusMonitor_Subscribe/MultipleSubscribers" = { reason = "@control-socket-server" }
+"TestStatusMonitor_Subscribe/SubscribeAndUnsubscribe" = { reason = "@control-socket-server" }
+
+["litestream/store_internal_test.go"]
+"TestSnapshotReadCloser_CloseJoinsProducer" = { reason = "@go-goroutine" }
+"TestStore_MonitorCompactionLevelBusyRetries" = { reason = "Go-only: the store monitor's retry of a database that was busy. Rust reports a failing job as a degraded state with a capped wait (D7)." }
+"TestStore_MonitorCompactionRetriesBusyDB" = { reason = "Go-only: the store monitor's retry of a database that was busy. Rust reports a failing job as a degraded state with a capped wait (D7)." }

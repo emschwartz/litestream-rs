@@ -385,23 +385,6 @@ fn compare(rig: &Rig, case: &Case) -> Result<String, TestCaseError> {
         );
         return Ok(ended);
     }
-    // Go before v0.5.21 fails a URL restore with a timestamp over an empty replica whatever
-    // -if-replica-exists says; v0.5.21 (upstream #1700) skips it, and so does litestream-rs
-    // (docs/differences-from-go.md). A dry run and every other failure still compare.
-    let has = |flag: &str| args.iter().any(|arg| arg == flag);
-    if *go_code == Some(1)
-        && failure(go_err, go_out) == Failure::NoBackups
-        && *lsr_code == Some(0)
-        && has("-if-replica-exists")
-        && !has("-dry-run")
-        && args.iter().any(|arg| arg.starts_with("-timestamp"))
-    {
-        prop_assert!(
-            lsr_out.contains("no backup") && lsr.after == starting(rig, case),
-            "-if-replica-exists with a timestamp over an empty replica\n{report}"
-        );
-        return Ok(ended);
-    }
     prop_assert_eq!(go_code, lsr_code, "exit codes\n{}", report);
     if *go_code != Some(0) {
         let classes = (failure(go_err, go_out), failure(lsr_err, lsr_out));
@@ -480,8 +463,8 @@ fn rig() -> Rig {
     let fixture = all_fixtures()
         .unwrap()
         .into_iter()
-        .find(|f| f.ends_with("small-4096") && f.to_string_lossy().contains("f0d0c5d"))
-        .expect("the f0d0c5d small-4096 fixture");
+        .find(|f| f.ends_with("small-4096") && f.to_string_lossy().contains("e641bf3"))
+        .expect("the e641bf3 small-4096 fixture");
     let manifest = Manifest::load(&fixture).unwrap();
     let txid = manifest
         .targets
