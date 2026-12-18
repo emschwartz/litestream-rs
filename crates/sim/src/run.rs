@@ -3100,11 +3100,9 @@ impl Runner {
     }
 
     /// The operator resolves a stop for another writer: with that writer stopped, it runs
-    /// `lsr trust-local` and starts the engine again, whose first snapshot ends the range the
-    /// writer's files taint.
+    /// `lsr trust-local` and starts the engine again.
     fn resolve_other_writer(&mut self) -> Result<(), Violation> {
         self.trust_local()?;
-        self.w.taint.resolve(self.w.remote_recorder.len());
         self.report.reach.bump("second_writer.resolved");
         self.restart(CrashKind::Process);
         Ok(())

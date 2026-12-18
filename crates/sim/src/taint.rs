@@ -16,11 +16,14 @@
 //! `docs/decisions/D321.md` ruling b). The judges hold that range, and only it, to less:
 //!
 //! - **The range.** From the lowest level-0 transaction the other writer ever put, up to the
-//!   newest transaction of the first snapshot the engine writes after the operator resolved the
-//!   stop (`lsr trust-local` and a restart), that transaction included: a file the other writer
-//!   put at the same transaction still stands beside the snapshot, and a restore may take
-//!   either. With no resolution it never ends. Targets outside
-//!   it are judged at full strictness and counted as clean.
+//!   newest transaction of the first snapshot the engine reads from its database after the other
+//!   writer's last put and at or past the newest transaction of its files, that transaction
+//!   included: a file the other writer put at the same transaction still stands beside the
+//!   snapshot, and a restore may take either. A restore past the snapshot starts from it and reads
+//!   only the engine's own later files. It takes no operator: an engine that went on without
+//!   seeing the writer, or a fresh one, ends the range the same way
+//!   (`docs/decisions/D717.md`). Targets outside it are judged at full strictness and counted as
+//!   clean.
 //! - **Inside it** a restore is sound (a state the application committed), refused (a typed
 //!   refusal), or wrong. The excuse for wrong is the engine's own signal by its deadline: a
 //!   running engine whose whole listing shows a file of the other writer's it can tell from its
@@ -39,7 +42,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use lsr_core::{Level, RestoreTarget};
-use lsr_ltx::Txid;
+use lsr_ltx::{Txid, TxidRange};
 
 use crate::reach::Reach;
 use crate::store::{RecorderEvent, RecorderLog};
@@ -47,8 +50,9 @@ use crate::store::{RecorderEvent, RecorderLog};
 /// What another writer's files have tainted so far.
 #[derive(Debug, Default)]
 pub struct Taint {
-    from: Option<Txid>,
-    resolved_at: Option<usize>,
+    // The other writer's files so far: the lowest and the newest transaction among them, and the
+    // recorder's length at the last put.
+    put: Option<(Txid, Txid, usize)>,
     late: BTreeSet<usize>,
     signalled: bool,
     sound: Cell<u64>,
@@ -80,30 +84,26 @@ pub enum Verdict {
 }
 
 impl Taint {
-    /// Another writer put a file whose transactions start at `txid`: the range reaches it,
-    /// and a resolution before it no longer ends the range.
-    pub fn put(&mut self, txid: Txid) {
-        self.from = Some(self.from.map_or(txid, |from| from.min(txid)));
-        self.resolved_at = None;
+    /// Another writer put a file of `range` when the replica's recorder held `at` events: the
+    /// tainted range reaches it, and a snapshot put before it no longer ends the range.
+    pub fn put(&mut self, range: TxidRange, at: usize) {
+        let (from, top) = self
+            .put
+            .map_or((range.min(), range.max()), |(from, top, _)| {
+                (from.min(range.min()), top.max(range.max()))
+            });
+        self.put = Some((from, top, at));
     }
 
     /// The engine stopped for another writer.
     pub fn signal(&mut self) {
-        if self.from.is_some() {
+        if self.put.is_some() {
             self.signalled = true;
         }
     }
 
-    /// The operator resolved the stop when the replica's recorder held `at` events: the first
-    /// snapshot the engine puts from then on ends the range.
-    pub fn resolve(&mut self, at: usize) {
-        if self.from.is_some() && self.resolved_at.is_none() {
-            self.resolved_at = Some(at);
-        }
-    }
-
     /// The replica's recorder holds requests that landed late at `at`. They may have been sent before
-    /// the stop was resolved, so a snapshot among them does not end the range.
+    /// the other writer's last put, so a snapshot among them does not end the range.
     pub fn landed_late(&mut self, at: Range<usize>) {
         self.late.extend(at);
     }
@@ -112,21 +112,31 @@ impl Taint {
     /// writer has put anything.
     #[must_use]
     pub fn span(&self, recorder: &RecorderLog) -> Option<Span> {
-        let from = self.from?;
-        let until = self.resolved_at.and_then(|at| {
+        let (from, top, last) = self.put?;
+        // The snapshots the engine has put and not deleted: with none, the next one may be merged
+        // from level 0 (docs/decisions/D205.md), the other writer's files among its inputs.
+        let mut held = BTreeSet::new();
+        let until =
             recorder
                 .events()
                 .iter()
                 .enumerate()
-                .skip(at)
-                .filter(|(position, _)| !self.late.contains(position))
-                .find_map(|(_, event)| match event {
+                .find_map(|(position, event)| match event {
                     RecorderEvent::Put { key, .. } if key.level() == Level::SNAPSHOT => {
-                        Some(key.range().max())
+                        let through = key.range().max();
+                        let ends = position >= last
+                            && through >= top
+                            && !held.is_empty()
+                            && !self.late.contains(&position);
+                        held.insert(*key);
+                        ends.then_some(through)
                     }
-                    RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
-                })
-        });
+                    RecorderEvent::Put { .. } => None,
+                    RecorderEvent::Delete { keys, .. } => {
+                        held.retain(|key| !keys.contains(key));
+                        None
+                    }
+                });
         Some(Span {
             from,
             until,
@@ -180,8 +190,8 @@ impl Taint {
 }
 
 impl Span {
-    /// Whether the range has no end yet: the operator never resolved the stop, so another
-    /// writer's files may still stand at the replica's tip.
+    /// Whether the range has no end yet: another writer's files may still stand at the replica's
+    /// tip.
     #[must_use]
     pub const fn open(self) -> bool {
         self.until.is_none()
@@ -196,7 +206,7 @@ impl Span {
     /// Whether any transaction of `range` lies inside the range: a file another writer may
     /// have put, or that the engine built from one.
     #[must_use]
-    pub fn touches(self, range: lsr_ltx::TxidRange) -> bool {
+    pub fn touches(self, range: TxidRange) -> bool {
         range.max() >= self.from && self.until.is_none_or(|until| range.min() <= until)
     }
 
@@ -234,20 +244,65 @@ mod tests {
         (key, Some((Vec::new(), None, WriteMode::New)))
     }
 
-    /// A snapshot sent before the stop was resolved says nothing about what followed, so the
+    fn range(min: u64, max: u64) -> TxidRange {
+        TxidRange::new(Txid::new(min).unwrap(), Txid::new(max).unwrap()).unwrap()
+    }
+
+    /// A log that holds a first snapshot, and another writer's files 3 to 5 put after it.
+    fn tainted() -> (RecorderLog, Taint) {
+        let log = RecorderLog::default();
+        log.landed_late(vec![snapshot(1)]);
+        let mut taint = Taint::default();
+        for id in 3..=5 {
+            taint.put(range(id, id), log.len());
+        }
+        assert!(taint.span(&log).is_some_and(Span::open));
+        (log, taint)
+    }
+
+    /// A snapshot sent before the other writer's last put says nothing about what followed, so the
     /// range stays open until one that did not land late.
     #[test]
     fn a_snapshot_that_lands_late_does_not_end_the_range() {
-        let log = RecorderLog::default();
-        let mut taint = Taint::default();
-        taint.put(Txid::new(3).unwrap());
-        taint.resolve(0);
-        log.landed_late(vec![snapshot(2)]);
-        taint.landed_late(0..1);
+        let (log, mut taint) = tainted();
+        log.landed_late(vec![snapshot(5)]);
+        taint.landed_late(1..2);
         assert!(taint.span(&log).is_some_and(Span::open));
+        log.landed_late(vec![snapshot(6)]);
+        let span = taint.span(&log).unwrap();
+        assert!(!span.open() && span.holds(Txid::new(6).unwrap()));
+        assert!(!span.holds(Txid::new(7).unwrap()));
+    }
+
+    /// The range ends with no operator, at the first snapshot that reaches the other writer's
+    /// newest file; a later put of the writer's opens it again.
+    #[test]
+    fn a_snapshot_past_the_other_writers_files_ends_the_range() {
+        let (log, mut taint) = tainted();
+        log.landed_late(vec![snapshot(4)]);
+        assert!(taint.span(&log).is_some_and(Span::open), "short of file 5");
         log.landed_late(vec![snapshot(5)]);
         let span = taint.span(&log).unwrap();
-        assert!(!span.open() && span.holds(Txid::new(5).unwrap()));
-        assert!(!span.holds(Txid::new(6).unwrap()));
+        assert!(span.holds(Txid::new(5).unwrap()) && !span.holds(Txid::new(6).unwrap()));
+        taint.put(range(7, 7), log.len());
+        assert!(taint.span(&log).is_some_and(Span::open));
+    }
+
+    /// With no snapshot on the replica the engine may merge its next one from level 0
+    /// (docs/decisions/D205.md), the other writer's files among them: that one ends nothing.
+    #[test]
+    fn a_snapshot_that_may_be_merged_from_level_0_does_not_end_the_range() {
+        let log = RecorderLog::default();
+        let mut taint = Taint::default();
+        taint.put(range(2, 2), 0);
+        log.landed_late(vec![snapshot(3)]);
+        assert!(taint.span(&log).is_some_and(Span::open));
+        log.landed_late(vec![(snapshot(3).0, None), snapshot(4)]);
+        assert!(
+            taint.span(&log).is_some_and(Span::open),
+            "the first was deleted"
+        );
+        log.landed_late(vec![snapshot(5)]);
+        assert!(!taint.span(&log).is_some_and(Span::open));
     }
 }

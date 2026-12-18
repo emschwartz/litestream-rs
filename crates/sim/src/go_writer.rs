@@ -289,7 +289,7 @@ impl World {
         {
             self.go.overwrote_own_id = self.go.overwrote_own_id.saturating_add(1);
         }
-        self.taint.put(key.range().min());
+        self.taint.put(key.range(), self.remote_recorder.len());
         self.foreign.push((self.remote_recorder.len(), key));
         self.go.own.insert(key, bytes);
         Ok(())
