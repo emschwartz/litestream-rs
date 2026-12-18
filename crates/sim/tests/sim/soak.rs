@@ -24,7 +24,9 @@
 //! histories, larger transactions, the nightly's laws, seeds from the upper half of the night's
 //! range, and `LSR_SIM_SHARD=i/n` so n jobs run disjoint seeds. It is not gated: a shard runs
 //! tens of seeds, too few to reach every row, and the rotating set already gates the rows. Its
-//! reach is written beside the others' so the shards can be summed by hand.
+//! reach is written beside the others' so the shards can be summed by hand. Its restore checks
+//! are thinned once a seed's restores have applied the profile's budget of files
+//! (`docs/decisions/D697.md`); each seed's line and the last line say how many were.
 
 use std::time::{Duration, Instant};
 
@@ -271,6 +273,19 @@ fn long_start() -> u64 {
     }
 }
 
+/// How many checks the restore budget thinned, of how many, when it thinned any
+/// (docs/decisions/D697.md): coverage a long run gave up, so its line says so.
+fn thinned(reach: &Reach) -> String {
+    let (thinned, full) = (reach.get("check.thinned"), reach.get("check.runs"));
+    if thinned == 0 {
+        return String::new();
+    }
+    format!(
+        ", {thinned} of {} restore checks thinned",
+        thinned.saturating_add(full)
+    )
+}
+
 #[test]
 #[ignore = "runs for LSR_SIM_SECONDS; use `just sim-long`"]
 #[expect(
@@ -311,21 +326,26 @@ fn long_seeds() {
             overran = Some(seed);
             break;
         };
+        let mut checks = String::new();
         match outcome {
-            Ok(report) => reach.merge(&report.reach),
+            Ok(report) => {
+                checks = thinned(&report.reach);
+                reach.merge(&report.reach);
+            }
             Err(failure) => {
                 println!("{}", failure.told(&replay_long(failure.seed)));
                 failed.push(failure);
             }
         }
-        println!("took {:.1} s", started.elapsed().as_secs_f64());
+        println!("took {:.1} s{checks}", started.elapsed().as_secs_f64());
         span.last = Some(seed);
         span.ran += 1;
     }
     println!(
-        "ran {} seeds of {shard:?} from {base}, {} failed",
+        "ran {} seeds of {shard:?} from {base}, {} failed{}",
         span.ran,
-        failed.len()
+        failed.len(),
+        thinned(&reach)
     );
     for failure in &failed {
         let told = failure.told(&replay_long(failure.seed));

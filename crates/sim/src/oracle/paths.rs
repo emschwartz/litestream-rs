@@ -276,6 +276,7 @@ impl Judge<'_> {
                     detail: e.to_string(),
                 })
             })?;
+            self.restores.applied(done.files());
             if done.reached() != latest {
                 return Err(differs(PathAnswer::Reached {
                     reached: done.reached().get(),

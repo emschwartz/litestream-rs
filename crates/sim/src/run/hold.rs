@@ -525,7 +525,7 @@ impl Runner {
     /// The judgments made while `hold` holds: both judges over the raw replica, and restores
     /// through `view` when the fault reaches restores.
     pub(super) fn judge_held(&mut self, hold: Hold, view: Option<&View>) -> Result<(), Violation> {
-        self.restore_all()?;
+        self.check_restores()?;
         self.report
             .reach
             .bump(format!("hold.{}.judged", name(hold)));
