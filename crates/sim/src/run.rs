@@ -1049,7 +1049,7 @@ impl Runner {
                 remote: &remote,
                 clock: clock.as_ref(),
                 notice: &mut |event| {
-                    if let Event::CorruptInput { key } = event {
+                    if let Event::CorruptInput { key, .. } = event {
                         corrupt.set(Some(*key));
                     }
                 },

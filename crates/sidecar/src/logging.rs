@@ -659,7 +659,18 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
                 ("listed_bytes", (*listed).into()),
             ],
         ),
-        EngineEvent::CorruptInput { key } => (
+        EngineEvent::CorruptInput {
+            key,
+            seam: Some(seam),
+        } => (
+            LogLevel::Warn,
+            "maintenance could not merge a replica file; it does not follow the file before it",
+            vec![
+                ("key", key.to_string().into()),
+                ("why", seam.to_string().into()),
+            ],
+        ),
+        EngineEvent::CorruptInput { key, seam: None } => (
             LogLevel::Warn,
             "maintenance could not merge a replica file; it is damaged or holds history no database wrote",
             vec![("key", key.to_string().into())],

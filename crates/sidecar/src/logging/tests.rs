@@ -175,7 +175,10 @@ fn an_input_maintenance_could_not_merge_is_a_warning_naming_the_file() {
     ));
     let mut events = DbEvents::new(Arc::clone(&log), Path::new("/data/app.db"));
     let key = lsr_core::FileKey::staged(lsr_ltx::Txid::new(6).unwrap());
-    events.event(&Event::Engine(EngineEvent::CorruptInput { key }));
+    events.event(&Event::Engine(EngineEvent::CorruptInput {
+        key,
+        seam: None,
+    }));
     let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     assert_eq!(
         text,
@@ -183,6 +186,37 @@ fn an_input_maintenance_could_not_merge_is_a_warning_naming_the_file() {
             "time=1970-01-01T00:00:00.000Z level=WARN msg=\"maintenance could not merge a replica file; it is damaged or holds history no database wrote\" db=app.db key={key}\n"
         )
     );
+}
+
+/// A file that does not follow the one before it is named with that one and what clears it.
+#[test]
+fn an_input_that_does_not_follow_the_one_before_it_names_both_files() {
+    let out = Captured::default();
+    let log = Arc::new(Logger::to(
+        LogLevel::Info,
+        LogFormat::Text,
+        Arc::new(At),
+        Box::new(out.clone()),
+    ));
+    let mut events = DbEvents::new(Arc::clone(&log), Path::new("/data/app.db"));
+    let staged = |n| lsr_core::FileKey::staged(lsr_ltx::Txid::new(n).unwrap());
+    let at = |offset| lsr_ltx::WalOrigin::new(offset, 536, 7, 9).unwrap();
+    let seam = lsr_core::WalSeam {
+        previous: staged(5),
+        ended: at(1104),
+        starts: at(2176),
+    };
+    events.event(&Event::Engine(EngineEvent::CorruptInput {
+        key: staged(6),
+        seam: Some(seam),
+    }));
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    let line = format!(
+        "level=WARN msg=\"maintenance could not merge a replica file; it does not follow the file before it\" db=app.db key={} why=\"{seam}\"",
+        staged(6)
+    );
+    assert!(text.contains(&line), "{text}");
+    assert!(text.contains(&staged(5).to_string()));
 }
 
 /// The line for the application's checkpoints says a checkpoint ran only when one did: a WAL
