@@ -48,12 +48,29 @@ where
     F: Future + Send,
     F::Output: Send,
 {
+    block_on_with(move || future)
+}
+
+/// [`block_on`] for a future built on the thread that runs it, so the future itself never crosses
+/// threads and need not be `Send`; only the closure that builds it is. The restore, verify and
+/// trust-local calls use it with a store borrowed for the call: proving the engine's generic
+/// futures `Send` over a borrowed store trips a higher-ranked lifetime error in the nightly
+/// compiler of 2026-12-17 (`just miri`, `just asan`, `just tsan`).
+///
+/// # Errors
+/// As [`block_on`].
+pub fn block_on_with<F, M>(make: M) -> io::Result<F::Output>
+where
+    M: FnOnce() -> F + Send,
+    F: Future,
+    F::Output: Send,
+{
     if tokio::runtime::Handle::try_current().is_err() {
-        return runtime().map(|runtime| runtime.block_on(future));
+        return runtime().map(|runtime| runtime.block_on(make()));
     }
     std::thread::scope(|scope| {
         scope
-            .spawn(|| runtime().map(|runtime| runtime.block_on(future)))
+            .spawn(|| runtime().map(|runtime| runtime.block_on(make())))
             .join()
             .unwrap_or_else(|_panicked| Err(io::ErrorKind::Other.into()))
     })

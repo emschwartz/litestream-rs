@@ -138,6 +138,12 @@ sim-long $LSR_SIM_SECONDS="900" $LSR_SIM_DAY=`date -u +%Y%m%d` $LSR_SIM_SHARD="0
 # The nightly toolchain for the sanitizer, Miri and fuzz recipes; override with LSR_NIGHTLY=nightly-YYYY-MM-DD.
 nightly := env("LSR_NIGHTLY", "nightly")
 
+# The crates the sanitizer and Miri recipes build, type-checked with the nightly compiler: a nightly
+# regression in what they compile (a lifetime or Send proof stable accepts) fails a pull request,
+# not the scheduled run a day later. Seconds, no sanitizer runtime; CI runs it as its own job.
+nightly-check:
+    cargo +{{nightly}} check -p lsr-sqlite -p lsr-replica --lib --tests --locked
+
 # AddressSanitizer over the crate with `unsafe` FFI (sqlite) and the replica thread tests.
 # Nightly only (-Zsanitizer, -Zbuild-std so the standard library is instrumented too); its own
 # target dir, since the flags rebuild everything. Bundled SQLite's C code is not instrumented,
