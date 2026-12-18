@@ -696,6 +696,25 @@ pub struct Weights {
     /// (`run/during_ticks.rs`). Not an operation: it reads the replica and writes nothing. Drawn
     /// last in the swarm mix, in three seeds of four.
     pub restore_polls: u8,
+    /// The chance in a thousand that a commit is a bulk load, a transaction of 24 to 96 pages that
+    /// grows the database (an import, a migration, a batch job), instead of the few pages an
+    /// ordinary commit writes. From a stream of its own ([`history`]), so a mix that draws none
+    /// leaves every other step as it was. A bulk transaction fills the sync step's byte cap, so
+    /// the commits after it wait for a second step, and its file is sent in slices.
+    pub bulk: u32,
+    /// The chance in a thousand that a restart follows an outage and that a process comes back to
+    /// an empty volume. After a hold in which the replica is down, hangs or refuses the engine,
+    /// the next step stops the engine (a drain), kills it, or wipes staging and the process with
+    /// it, by 2, 1 and 2 in 5 (an operator who restarts the service once the outage is over; a
+    /// pod rescheduled without its disk). After a crash or a shutdown the next step wipes
+    /// staging. Whatever was staged and unsent is gone, and the next start rebuilds it from
+    /// the WAL or snapshots over it. From a stream of its own, as [`Weights::bulk`].
+    pub volume_loss: u32,
+    /// Uploads fail more often by losing their answer or by landing corrupt (a third of the
+    /// faults drawn for an upload each, instead of an eighth each): the two failures a store
+    /// that answers late or stores wrong bytes shows, which leave the engine not knowing what
+    /// the replica holds. Not an operation, for the same reason as `block_crash_law`.
+    pub upload_doubt: bool,
     /// The files a run's restores may apply before its checks are thinned
     /// ([`crate::run::Opts::restore_budget`]). Not an operation: it reads the replica and writes
     /// nothing. `None` in every mix; [`Weights::with_large_sizes`] sets the large profile's.
@@ -897,6 +916,9 @@ impl Default for Weights {
             permanent: Vec::new(),
             restore_polls: 0,
             restore_budget: None,
+            bulk: 0,
+            volume_loss: 0,
+            upload_doubt: false,
         }
     }
 }
@@ -1048,6 +1070,9 @@ impl Weights {
             permanent: Vec::new(),
             restore_polls: 0,
             restore_budget: None,
+            bulk: 0,
+            volume_loss: 0,
+            upload_doubt: false,
         };
         // Each draw comes after the last, so every earlier one keeps its value.
         mix.second_writer = weight(false);
@@ -1135,6 +1160,19 @@ impl Weights {
         } else {
             u8::try_from(below(&entropy, 3).saturating_add(1)).unwrap_or(1)
         };
+        // Bulk loads in half the swarm, at 50 to 400 commits in a thousand.
+        mix.bulk = if below(&entropy, 2) == 0 {
+            0
+        } else {
+            u32::try_from(below(&entropy, 351).saturating_add(50)).unwrap_or(50)
+        };
+        // The volume lost with an outage in half the swarm, in 10 to 90 outages in a hundred.
+        mix.volume_loss = if below(&entropy, 2) == 0 {
+            0
+        } else {
+            u32::try_from(below(&entropy, 81).saturating_add(10).saturating_mul(10)).unwrap_or(100)
+        };
+        mix.upload_doubt = below(&entropy, 2) == 0;
         mix
     }
 
@@ -1325,19 +1363,29 @@ fn store_fault(entropy: &SeededEntropy, weights: &Weights) -> Op {
         target,
         op,
         ahead: u16::from(small(entropy, 4)),
-        shape: shape(entropy, op, error),
+        shape: shape(entropy, op, error, weights.upload_doubt),
     }
 }
 
 /// A fault shape that means something for `op`: the commit shapes for an
 /// upload, a flipped byte for a read, and a rate (between 1% and 10%, until
 /// an [`Op::Heal`]) or a plain error for any.
-fn shape(entropy: &SeededEntropy, op: StoreOp, error: StoreError) -> FaultShape {
+pub(crate) fn shape(
+    entropy: &SeededEntropy,
+    op: StoreOp,
+    error: StoreError,
+    doubt: bool,
+) -> FaultShape {
     let rate = |entropy: &SeededEntropy, err| FaultShape::Rate {
         per_mille: u16::try_from(below(entropy, 91).saturating_add(10)).unwrap_or(10),
         err,
     };
-    match (op, below(entropy, 8)) {
+    let mut which = below(entropy, 8);
+    // The draw is made either way, so a history keeps its shape across the flag.
+    if doubt && op == StoreOp::Upload && matches!(which, 4..=6) {
+        which = if which == 4 { 0 } else { 3 };
+    }
+    match (op, which) {
         (StoreOp::Upload, 0) if !crate::domain::refused_before_acting(&error) => {
             FaultShape::ErrorAfterPublish(error)
         }
@@ -1376,12 +1424,14 @@ fn wal_damage(entropy: &SeededEntropy) -> Op {
 /// Damage to staged files. A copy saved and put back later is an operator's act
 /// (`docs/decisions/D173.md`) and is drawn by no generator; the scenarios have it.
 fn staging_damage(entropy: &SeededEntropy) -> Op {
-    match below(entropy, 6) {
+    match below(entropy, 7) {
         0 => Op::Meta(MetaOp::DeleteAll),
         1 => Op::StagingDamage(MetaOp::DeleteNewest),
         2 => Op::StagingDamage(MetaOp::FlipNewestByte),
         3 => Op::StagingDamage(MetaOp::TruncateNewest),
         4 => Op::StagingDamage(MetaOp::StripNewestOrigin),
+        // A copy cut short under a running engine: a filesystem that kept half a write.
+        5 => Op::Meta(MetaOp::TruncateNewest),
         _ => Op::Meta(MetaOp::FlipNewestByte),
     }
 }
@@ -1613,9 +1663,19 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
     let holds = SeededEntropy::new(seed.stream(41));
     let weather = SeededEntropy::new(seed.stream(42));
     let lateness = SeededEntropy::new(seed.stream(50));
+    let bulks = SeededEntropy::new(seed.stream(51));
+    let losses = SeededEntropy::new(seed.stream(52));
+    let mut previous = Previous::Other;
     (0..steps)
         .map(|_| {
-            let drawn = draw(weights, &entropy);
+            let mut drawn = draw(weights, &entropy);
+            // Drawn at every step, as the others are.
+            let bulk = bulk_pages(&bulks, weights.bulk);
+            if let (Op::Commit { pages, grow }, Some(bulk)) = (&mut drawn, bulk) {
+                (*pages, *grow) = (bulk, true);
+            }
+            let lost =
+                weights.volume_loss > 0 && below(&losses, 1000) < u64::from(weights.volume_loss);
             let held = (weights.hold > 0 && below(&holds, 1000) < u64::from(weights.hold))
                 .then(|| hold(&holds, weights.overlap));
             // Drawn at every step, whatever the hold did, so neither moves the other.
@@ -1623,9 +1683,59 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
                 .then(|| gray(&weather, weights.remote_s3));
             let late = (weights.late > 0 && below(&lateness, 1000) < u64::from(weights.late))
                 .then(|| late(&lateness, weights.remote_parts.is_some()));
-            held.or(gray).or(late).unwrap_or(drawn)
+            let step = held.or(gray).or(late).unwrap_or(drawn);
+            let how = below(&losses, 5);
+            let previous = std::mem::replace(&mut previous, Previous::of(&step));
+            match previous {
+                // The operator restarts the service once the outage is over, or the pod comes
+                // back on a fresh disk.
+                Previous::Outage if lost => match how {
+                    0 | 1 => Op::Shutdown,
+                    2 => Op::Crash(CrashKind::Process),
+                    _ => Op::EnvFault(EnvFault::WipeStaging),
+                },
+                Previous::Restart if lost => Op::EnvFault(EnvFault::WipeStaging),
+                Previous::Outage | Previous::Restart | Previous::Other => step,
+            }
         })
         .collect()
+}
+
+/// What the step before was, for what follows it ([`Weights::volume_loss`]).
+#[derive(Clone, Copy)]
+enum Previous {
+    /// A hold in which the replica is down, hangs or refuses the engine.
+    Outage,
+    /// A crash or a shutdown.
+    Restart,
+    Other,
+}
+
+impl Previous {
+    const fn of(op: &Op) -> Self {
+        if matches!(
+            op,
+            Op::Hold {
+                hold: Hold::StoreDown(_)
+                    | Hold::CredentialsRevoked
+                    | Hold::StoreDownAll
+                    | Hold::Hang(_),
+                ..
+            }
+        ) {
+            Self::Outage
+        } else if matches!(op, Op::Crash(_) | Op::Shutdown) {
+            Self::Restart
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The pages of a bulk load, when this step's commit is one (`rate` in a thousand).
+fn bulk_pages(entropy: &SeededEntropy, rate: u32) -> Option<u8> {
+    let pages = small(entropy, 73).saturating_add(24);
+    (rate > 0 && below(entropy, 1000) < u64::from(rate)).then_some(pages)
 }
 
 /// A request the client gives up on that is still on its way, or one of those arriving, with even

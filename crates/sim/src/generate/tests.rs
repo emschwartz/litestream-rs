@@ -146,6 +146,8 @@ fn holds_replace_drawn_steps_and_leave_every_other_step_as_it_was() {
     let mut replaced = 0;
     for n in 0..50 {
         let mut weights = Weights::mixed(seed(n));
+        // What follows a hold is the lost volume's to change (a separate test holds that).
+        weights.volume_loss = 0;
         weights.hold = 50;
         let with = history(seed(n), 300, &weights);
         weights.hold = 0;
@@ -167,6 +169,7 @@ fn holds_replace_drawn_steps_and_leave_every_other_step_as_it_was() {
 fn gray_weather_moves_no_step_it_does_not_replace() {
     for n in 0..32 {
         let mut weights = Weights::swarm(seed(n));
+        weights.volume_loss = 0;
         weights.gray = 30;
         let calm = Weights {
             gray: 0,
@@ -233,6 +236,7 @@ fn late_requests_move_no_step_they_do_not_replace() {
     let (mut sent, mut landed) = (0, 0);
     for n in 0..32 {
         let mut weights = Weights::swarm(seed(n));
+        weights.volume_loss = 0;
         weights.late = 30;
         let none = Weights {
             late: 0,
@@ -282,4 +286,135 @@ fn the_large_sizes_scale_commits_and_leave_every_draw_in_place() {
         }
     }
     assert!(commits > 0);
+}
+
+/// A bulk load is a commit that writes many pages and grows the database, from a stream of its
+/// own: every step it does not make one is the step the same mix draws without bulk loads.
+#[test]
+fn bulk_loads_replace_commits_and_move_no_other_step() {
+    let mut bulks = 0;
+    for n in 0..32 {
+        let mut weights = Weights::swarm(seed(n));
+        weights.bulk = 200;
+        let calm = Weights {
+            bulk: 0,
+            ..weights.clone()
+        };
+        let with = history(seed(n), 400, &weights);
+        let without = history(seed(n), 400, &calm);
+        for (a, b) in with.iter().zip(&without) {
+            if a != b {
+                let (Op::Commit { pages, grow }, Op::Commit { .. }) = (a, b) else {
+                    panic!("{a:?} replaced {b:?}");
+                };
+                assert!(*grow && (24..=96).contains(pages), "{a:?}");
+                bulks += 1;
+            }
+        }
+    }
+    assert!(bulks > 100, "{bulks}");
+}
+
+/// After an outage of the replica the next step is a stop, a kill or a wiped volume, and after a
+/// crash or a shutdown a wiped volume; every step the rule does not replace is the step the same
+/// mix draws without it.
+#[test]
+fn an_outage_is_followed_by_a_restart_or_a_lost_volume() {
+    let (mut after_outage, mut after_restart) = (0, 0);
+    for n in 0..64 {
+        let mut weights = Weights::swarm(seed(n));
+        weights.hold = 60;
+        weights.volume_loss = 1000;
+        let calm = Weights {
+            volume_loss: 0,
+            ..weights.clone()
+        };
+        let with = history(seed(n), 400, &weights);
+        let without = history(seed(n), 400, &calm);
+        for at in 1..with.len() {
+            let (a, b) = (&with[at], &without[at]);
+            if a == b {
+                continue;
+            }
+            let before = &without[at - 1];
+            let outage = matches!(
+                before,
+                Op::Hold {
+                    hold: Hold::StoreDown(_)
+                        | Hold::CredentialsRevoked
+                        | Hold::StoreDownAll
+                        | Hold::Hang(_),
+                    ..
+                }
+            );
+            let restart = matches!(before, Op::Crash(_) | Op::Shutdown);
+            assert!(outage || restart, "{a:?} replaced {b:?} after {before:?}");
+            if outage {
+                assert!(
+                    matches!(
+                        a,
+                        Op::Shutdown
+                            | Op::Crash(CrashKind::Process)
+                            | Op::EnvFault(EnvFault::WipeStaging)
+                    ),
+                    "{a:?}"
+                );
+                after_outage += 1;
+            } else {
+                assert_eq!(a, &Op::EnvFault(EnvFault::WipeStaging));
+                after_restart += 1;
+            }
+        }
+    }
+    assert!(
+        after_outage > 0 && after_restart > 0,
+        "{after_outage} {after_restart}"
+    );
+}
+
+/// A mix that draws no bulk loads and no lost volumes draws neither, whatever the seed.
+#[test]
+fn the_default_mix_draws_no_bulk_load_and_no_lost_volume_after_an_outage() {
+    let weights = Weights::default();
+    assert_eq!(
+        (weights.bulk, weights.volume_loss, weights.upload_doubt),
+        (0, 0, false)
+    );
+    for op in history(seed(5), 5_000, &weights) {
+        if let Op::Commit { pages, .. } = op {
+            assert!(pages <= 4, "{pages}");
+        }
+    }
+}
+
+/// Doubting uploads draw a lost answer or a corrupt publish three times in eight each.
+#[test]
+fn doubting_uploads_draw_more_lost_answers_and_corrupt_publishes() {
+    let count = |doubt: bool| {
+        let entropy = SeededEntropy::new(11);
+        let error = StoreError::Transient {
+            op: StoreOp::Upload,
+            kind: std::io::ErrorKind::ConnectionReset,
+        };
+        let mut lost_or_corrupt = 0;
+        for _ in 0..4_000 {
+            match shape(&entropy, StoreOp::Upload, error.clone(), doubt) {
+                FaultShape::ErrorAfterPublish(_) | FaultShape::CorruptPublish => {
+                    lost_or_corrupt += 1;
+                }
+                FaultShape::Error(_)
+                | FaultShape::Rate { .. }
+                | FaultShape::SizeMismatch
+                | FaultShape::ChecksumMismatch
+                | FaultShape::FlipByteOnRead { .. }
+                | FaultShape::Hang
+                | FaultShape::HangAfterPublish
+                | FaultShape::HangEvery
+                | FaultShape::Scratch(_) => {}
+            }
+        }
+        lost_or_corrupt
+    };
+    let (plain, doubting) = (count(false), count(true));
+    assert!(doubting > plain * 2, "{plain} {doubting}");
 }
