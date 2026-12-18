@@ -10,4 +10,4 @@ test_bin = "sim"
 tests = [
     "torn_staged::a_torn_staged_copy_below_the_tip_is_no_cause_for_a_refusal",
 ]
-unaided_miss = "Found at seed 13 until ceb70c1d7, which removed the first start's bridge and cap (docs/decisions/D600.md): the run that found it tore a staged copy after a takeover record's bridge and cap, and takeover records fell from 14 to 7 on that seed. Its named scenario kills it."
+unaided_miss = "Found at seed 13 until ceb70c1d7, which removed the first start's bridge and cap (docs/decisions/D600.md): the run that found it tore a staged copy after a takeover record's bridge and cap, and takeover records fell from 14 to 7 on that seed. Its named core test and sim scenario kill it."
