@@ -598,6 +598,10 @@ impl Runner {
     ///   the newer one, and the second first landed during this restore's life;
     /// - the pages are a committed state, and what a restore to that transaction builds from the
     ///   replica as it stands;
+    /// - a restore to the key itself, while the replica can still plan one, gives the commit the
+    ///   second content names. When staging lost more than its newest file, the second content
+    ///   continues a file the replica never got (docs/decisions/D643.md), and the pages are
+    ///   another commit's or no commit's: wrong, and not the overwrite D604 accepts;
     /// - the same restore with the key's first content put back gives exactly what the start's did,
     ///   pages and transaction, a committed state too. So both restores reached the same
     ///   transaction, and the key lies on the way to it.
@@ -638,6 +642,14 @@ impl Runner {
             let Some(body) = self.w.remote_recorder.body(&key, *first) else {
                 continue;
             };
+            let named = (self.w.model.commits().iter())
+                .find(|rec| rec.id == *newer)
+                .map(|rec| crate::history::image_digest(&rec.image));
+            let at_key =
+                crate::history::restored_digest(remote, RestoreTarget::Txid(key.range().max()))?;
+            if at_key.is_ok_and(|(digest, _)| Some(digest) != named) {
+                continue;
+            }
             let now = crate::history::restored_digest(remote, to)?;
             let before = crate::oracle::restored_with(remote, &files, (key, &body), to)?;
             if now.is_ok_and(|built| built == got)
