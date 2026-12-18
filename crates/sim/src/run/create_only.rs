@@ -43,6 +43,20 @@ pub(super) struct LateSent {
     distrusted: Vec<FileKey>,
     /// The process that sent it ([`Runner::processes`]).
     process: u32,
+    /// How many keys an outside hand had taken from staging then ([`Runner::hand_removed`]).
+    hand_removed: usize,
+}
+
+/// A level-0 object a request of an earlier process put when it landed late
+/// ([`Runner::own_late_stop`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OwnLate {
+    key: FileKey,
+    /// The bytes it put there.
+    digest: u64,
+    /// Whether an outside hand took a staged copy under the key between the send and the landing
+    /// (`docs/decisions/D685.md`).
+    hand_removed: bool,
 }
 
 impl LateSent {
@@ -383,6 +397,7 @@ impl Runner {
             files: self.w.remote_raw.stored(),
             distrusted: self.w.distrusted(),
             process: self.processes,
+            hand_removed: self.hand_removed.len(),
         };
         self.late_sent.resize(late, sent);
     }
@@ -411,7 +426,11 @@ impl Runner {
     /// engine again, and its boot judges the object as recovery does (docs/decisions/D491.md).
     /// The stop is excused once per such object, only while it stands at the bytes the late
     /// request put, at the id the engine uploads next, with staging not holding those bytes, and
-    /// no file of the other writer's stands.
+    /// no file of the other writer's stands. With nothing confirmed on the replica yet, the id is
+    /// the first one, and the stop is excused only where the replica holds that object alone,
+    /// staging holds nothing under it, and an outside hand took a staged copy under the key since
+    /// the send (docs/decisions/D685.md): a copy lost any other way (a file that stopped reading)
+    /// excuses nothing there.
     pub(super) fn own_late_stop(&mut self, step: Step) -> Result<Step, Violation> {
         if step != Step::Stopped(StopCause::OtherWriter)
             || self.actor.refused_through().is_some()
@@ -422,11 +441,25 @@ impl Runner {
         }
         let landed = self.w.remote_raw.landed();
         // The id the engine uploads next, which its listing judged the object at.
-        let next = self.actor.replicated().and_then(lsr_ltx::Txid::next);
+        let confirmed = self.actor.replicated();
+        let staged = self.w.staged_level_zero();
+        // Nothing confirmed also follows a relist after a rollback, over a replica that holds
+        // files: only a replica that holds the late object alone is the case excused here.
+        let held = self.w.remote_raw.stored();
         let mut stands = None;
-        for (at, (key, digest)) in self.own_late.iter().enumerate() {
-            if landed(key) == Some(*digest)
-                && Some(key.range().min()) == next
+        for (at, late) in self.own_late.iter().enumerate() {
+            let key = &late.key;
+            let uploads_next = match confirmed {
+                Some(confirmed) => Some(key.range().min()) == confirmed.next(),
+                None => {
+                    key.range().min() == lsr_ltx::Txid::MIN
+                        && late.hand_removed
+                        && !staged.contains(key)
+                        && held.iter().all(|info| info.key == *key)
+                }
+            };
+            if landed(key) == Some(late.digest)
+                && uploads_next
                 && self
                     .w
                     .staging_departs_from_remote(*key)
@@ -515,15 +548,20 @@ impl Runner {
             self.report.reach.bump("history.excused.level_zero_resent");
         }
         self.w.taint.landed_late(from..events.len());
-        if sent
-            .as_ref()
-            .is_some_and(|sent| sent.process < self.processes)
-        {
+        if let Some(sent) = sent.as_ref().filter(|sent| sent.process < self.processes) {
+            let taken = self
+                .hand_removed
+                .get(sent.hand_removed..)
+                .unwrap_or_default();
             self.own_late
                 .extend(events.get(from..).unwrap_or_default().iter().filter_map(
                     |event| match event {
                         RecorderEvent::Put { key, digest, .. } if key.level() == Level::ZERO => {
-                            Some((*key, *digest))
+                            Some(OwnLate {
+                                key: *key,
+                                digest: *digest,
+                                hand_removed: taken.contains(key),
+                            })
                         }
                         RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
                     },

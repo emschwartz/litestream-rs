@@ -28,19 +28,6 @@ jobs:
           tool: cargo-nextest,just
       - run: just check
 
-  # The sanitizer and Miri crates against the latest nightly compiler (`just nightly-check`), so a
-  # nightly-only compile error shows on the pull request that causes it, not in the next night's run.
-  nightly-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install nightly --profile minimal
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just nightly-check
-
   # Schedule exploration (`just shuttle`) needs its own build (RUSTFLAGS --cfg shuttle), so it is
   # not in `just check`. It runs here only when what it explores changed: the replica thread's
   # command handshake. Nightly runs 500000 schedules.
