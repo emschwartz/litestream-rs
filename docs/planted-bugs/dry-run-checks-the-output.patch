@@ -1,10 +1,10 @@
 diff --git a/crates/cli/src/run.rs b/crates/cli/src/run.rs
-index f5ef1d58..e847c62f 100644
+index ae8cde278..e53d73fae 100644
 --- a/crates/cli/src/run.rs
 +++ b/crates/cli/src/run.rs
-@@ -925,7 +925,7 @@ async fn plan_on<S: ObjectStore>(store: &S, output: &Path, how: How) -> Result<F
-     if how.txid_and_timestamp {
-         return Err(UsageError::GoTxidAndTimestamp.into());
+@@ -1193,7 +1193,7 @@ async fn plan_on<S: ObjectStore>(store: &S, output: &Path, how: How) -> Result<F
+     if empty_for_timestamp(store, how.url_timestamp).await? {
+         return Err(CliError::NoBackupsFound);
      }
 -    let journal_files_to_remove = preflight(output).unwrap_or_default();
 +    let journal_files_to_remove = preflight(output)?;

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use lsr_core::{FileKey, Inventory, Level, PlanOutcome, RestoreTarget, plan_reference};
 
-use crate::binaries::{GoVersion, go_binary};
+use crate::binaries::{GoBuild, GoVersion, go_binary};
 use crate::error::CompatError;
 use crate::golive::{GoRestore, restore_with_go, write_config};
 use crate::manifest::{FIXTURE_FORMAT, FileEntry, Manifest, Outcome, Target, TargetEntry};
@@ -36,10 +36,10 @@ fn wal_salts(wal: &Path) -> Option<(u32, u32)> {
     Some((s1, s2))
 }
 
-/// Whether the replica's newest level-0 file ends exactly where the live WAL's committed
+/// Whether the replica's newest level-0 or snapshot file ends exactly where the live WAL's committed
 /// frames end, in the same WAL generation.
 fn caught_up(wl: &Workload, db: &Path, replica: &Path) -> Result<bool, CompatError> {
-    let Some(header) = replica::newest_l0(replica)? else {
+    let Some(header) = replica::newest_l0_or_snapshot(replica)? else {
         return Ok(false);
     };
     let Some(salts) = wal_salts(&db.with_extension("db-wal")) else {
@@ -264,7 +264,7 @@ pub fn generate(
         }
     }
     Err(CompatError::Fixture(format!(
-        "{} {}: no mid-chain hole in {ATTEMPTS} runs",
+        "{} {}: no run left the shape wanted (a mid-chain hole, or a boundary snapshot) in {ATTEMPTS} runs",
         version.name(),
         scenario.name()
     )))
@@ -299,6 +299,9 @@ fn attempt(
         peak = peak.max(run.wl.page_count()?);
         run.settle_replica()?;
     }
+    if scenario.restarts_go() {
+        run = restart_go(run, binary, &config, work.path())?;
+    }
     run.tail(!scenario.has_gap())?;
     if scenario.has_gap() {
         wait_for_new_snapshot(&mut run)?;
@@ -315,6 +318,14 @@ fn attempt(
     let Some(files) = publish_replica(&replica, dir, scenario)? else {
         return Ok(None);
     };
+    // A build that must snapshot at the restart's boot (it cannot follow the reset) leaves the
+    // full image in the replica; an older one may go on past the reset without it.
+    if scenario.restarts_go()
+        && GoBuild::from(version).requires_reset_proof()
+        && replica::boundary_snapshot_ends(&Manifest::replica_dir(dir))?.is_empty()
+    {
+        return Ok(None);
+    }
     let targets = record_targets(version, scenario, binary, dir, &files, work.path())?;
     let manifest = Manifest {
         format: FIXTURE_FORMAT,
@@ -341,6 +352,34 @@ fn attempt(
     }
     manifest.save(dir)?;
     Ok(Some(manifest))
+}
+
+/// Stops Go, commits and truncates the WAL behind its back, and starts it again: a boot that
+/// cannot follow the reset snapshots, and the run goes on once the replica holds the next commit.
+fn restart_go(run: Run, binary: &Path, config: &Path, work: &Path) -> Result<Run, CompatError> {
+    let Run {
+        mut wl,
+        rep,
+        db,
+        replica,
+    } = run;
+    rep.stop()?;
+    wl.touch()?;
+    wl.truncate_wal()?;
+    // The next write starts a WAL with new salts, which Go finds at its boot.
+    wl.touch()?;
+    let rep = Replicator::start(binary, config, &work.join("go-restart.log"))?;
+    let mut run = Run {
+        wl,
+        rep,
+        db,
+        replica,
+    };
+    // Whether the boot snapshots depends on the build: a release that can follow the reset by
+    // its last-page heuristic goes on without one.
+    run.wl.touch()?;
+    run.settle_replica()?;
+    Ok(run)
 }
 
 fn wait_for_new_snapshot(run: &mut Run) -> Result<(), CompatError> {

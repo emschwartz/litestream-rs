@@ -22,8 +22,8 @@ pub enum GoVersion {
     V0_5_16,
     /// A later release on the block encoding.
     V0_5_18,
-    /// The pinned upstream commit f0d0c5d, which is the tag v0.5.20 (`git rev-parse
-    /// v0.5.20^{commit}`), so the newest release has no fixtures of its own.
+    /// The pinned upstream commit e641bf3, which is the tag v0.5.21 (`git rev-parse
+    /// v0.5.21^{commit}`), so the newest release has no fixtures of its own.
     Head,
 }
 
@@ -44,7 +44,7 @@ impl GoVersion {
             Self::V0_5_15 => "v0.5.15",
             Self::V0_5_16 => "v0.5.16",
             Self::V0_5_18 => "v0.5.18",
-            Self::Head => "f0d0c5d",
+            Self::Head => "e641bf3",
         }
     }
 
@@ -187,7 +187,7 @@ impl GoBuild {
     /// `mxFrame` first (`walIndexMaxFrame`, `db.go`), from v0.5.19
     /// ([`FIRST_WAL_INDEX_END_PATCH`]).
     ///
-    /// A commit or `main` counts as containing it: the pinned f0d0c5d and upstream's newest commit both
+    /// A commit or `main` counts as containing it: the pinned e641bf3 and upstream's newest commit both
     /// do. A commit older than the fix is then held to the strict expectation, so it can fail
     /// loudly on the bug but never pass by an exception it should not get.
     pub fn reads_wal_index_end(&self) -> bool {
@@ -289,12 +289,12 @@ pub const QUIRKS: &[QuirkEntry] = &[];
 /// and the snapshot retry and the wal-index end by ancestry (`git merge-base --is-ancestor`
 /// feb65fb and bcd69ae). No quirk: the default toolchain builds it.
 ///
-/// v0.5.20 was read at its tag, commit f0d0c5d, the pinned commit: the same
+/// v0.5.20 was read at its tag, commit f0d0c5d: the same
 /// four by the same reading (`go.mod` still names ltx v0.5.3), and it is the first release that
 /// goes past a hole above level 0 (27b5e33da by ancestry). No quirk: the default toolchain
 /// builds it.
 ///
-/// v0.5.21 was read at its tag, commit e641bf3: block pages (`go.mod` still names ltx v0.5.3),
+/// v0.5.21 was read at its tag, commit e641bf3, the pinned commit: block pages (`go.mod` still names ltx v0.5.3),
 /// and every fact above by ancestry, as v0.5.20 has them. It writes a local wal-checksum file
 /// after restarts (8d4bccd) and uploads snapshots straight to level 9 (9f1c871). No quirk:
 /// the default toolchain builds it.
@@ -480,7 +480,7 @@ mod tests {
             ("v0.5.20", PageEncoding::Block),
             ("v0.5.21", PageEncoding::Block),
             ("v0.5.100", PageEncoding::Block),
-            ("f0d0c5d", PageEncoding::Block),
+            ("e641bf3", PageEncoding::Block),
             ("main", PageEncoding::Block),
             ("v0.5.3-beta3", PageEncoding::Block),
         ] {
@@ -498,7 +498,7 @@ mod tests {
             ("v0.5.19", true),
             ("v0.5.20", true),
             ("v0.5.21", true),
-            ("f0d0c5d", true),
+            ("e641bf3", true),
             ("main", true),
         ] {
             assert_eq!(
@@ -520,7 +520,7 @@ mod tests {
             ("v0.5.19", true),
             ("v0.5.20", true),
             ("v0.5.21", true),
-            ("f0d0c5d", true),
+            ("e641bf3", true),
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).vfs_reads_files(), files, "{name}");
@@ -536,7 +536,7 @@ mod tests {
             ("v0.5.19", true),
             ("v0.5.20", true),
             ("v0.5.21", true),
-            ("f0d0c5d", true),
+            ("e641bf3", true),
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).reads_wal_index_end(), fixed, "{name}");
@@ -552,7 +552,7 @@ mod tests {
             ("v0.5.19", false),
             ("v0.5.20", true),
             ("v0.5.21", true),
-            ("f0d0c5d", true),
+            ("e641bf3", true),
             ("main", true),
         ] {
             assert_eq!(GoBuild::new(name).compacts_past_a_hole(), passes, "{name}");
@@ -567,7 +567,7 @@ mod tests {
             ("v0.5.19", false),
             ("v0.5.20", true),
             ("v0.5.21", true),
-            ("f0d0c5d", true),
+            ("e641bf3", true),
             ("main", true),
         ] {
             assert_eq!(

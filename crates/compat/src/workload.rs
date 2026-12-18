@@ -112,6 +112,11 @@ impl Workload {
         Ok(())
     }
 
+    /// `PRAGMA wal_checkpoint(TRUNCATE)`: the next writer starts a new WAL with new salts.
+    pub fn truncate_wal(&self) -> Result<(), CompatError> {
+        Ok(self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)
+    }
+
     /// The database size in pages.
     pub fn page_count(&self) -> Result<u32, CompatError> {
         Ok(self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?)
