@@ -455,11 +455,7 @@ fn course_stop_with(judge: impl FnOnce(&mut Runner)) -> Result<Runner, Violation
         Op::Shutdown,
         Op::StagingDamage(MetaOp::DeleteNewest),
     ];
-    for op in &before {
-        runner
-            .apply_judged(op)
-            .unwrap_or_else(|v| panic!("{op:?}: {v}"));
-    }
+    before.iter().try_for_each(|op| runner.apply_judged(op))?;
     judge(&mut runner);
     let after = [
         Op::Hold {
