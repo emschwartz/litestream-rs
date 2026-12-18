@@ -116,6 +116,30 @@ fn a_replace_over_a_lying_read_after_an_outside_staged_delete_is_excused() {
     assert_eq!(judged(&mut runner, &key), (1, 1, true));
 }
 
+/// The same history when the deleted file's put was in doubt (docs/decisions/D435.md) and had
+/// landed before the deletion: the key already holds the in-doubt excuse, and the replace is
+/// recorded as D604's too, so a restore across it is judged by D670's rule. The key is listed
+/// once among the keys that may hold two contents.
+#[test]
+fn a_replace_over_a_key_deleted_while_its_put_was_in_doubt_is_excused() {
+    let (mut runner, key) = excused_history();
+    runner.w.staged_deleted.push(key);
+    assert_eq!(judged(&mut runner, &key), (1, 1, true));
+    let listed = runner.w.sent_twice_outside();
+    assert_eq!(listed.iter().filter(|sent| sent.key == key).count(), 1);
+}
+
+/// The in-doubt deletion is no excuse for a replace on its own: with one lying read the replace
+/// stays unexcused.
+#[test]
+fn a_key_deleted_in_doubt_and_replaced_after_one_lying_read_is_not_excused() {
+    let (mut runner, key) = gone_and_staged();
+    runner.w.staged_deleted.push(key);
+    read(&runner, &key, true);
+    replace(&runner, &key, COURSE);
+    assert_eq!(judged(&mut runner, &key), (1, 0, false));
+}
+
 /// No outside deletion of staging: the replace is the engine's, and the laws judge it.
 #[test]
 fn a_replace_with_staging_intact_is_not_excused() {

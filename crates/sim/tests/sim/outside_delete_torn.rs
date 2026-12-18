@@ -3,7 +3,7 @@
 //! deleted id, the replica's copy reads torn, and the tail judge puts the course's file over it:
 //! the case `docs/decisions/D604.md` accepts.
 
-use lsr_sim::generate::{Hold, MetaOp, Op};
+use lsr_sim::generate::{Hold, HttpFault, HttpShape, MetaOp, Op};
 use lsr_sim::run::{RunReport, run_ops};
 use lsr_sim::{AfterRestart, Opts, Seed};
 
@@ -140,5 +140,49 @@ fn an_as_of_restore_across_the_accepted_overwrite_gives_no_later_commit() {
         );
         // The restore met the second content: nothing else here makes one plan again.
         assert!(report.reach.get("restore.during.replanned") >= 1);
+    }
+}
+
+/// The first file's put is held on its way and lands, but its answer is lost, so the deletion
+/// from staging that follows leaves it in doubt (docs/decisions/D435.md). The next start meets
+/// lying reads, takes the replica's copy for its own torn upload and puts the course's file over
+/// it (docs/decisions/D604.md). A restore polled across that replace lists the replica before it
+/// and reads the key after.
+fn in_doubt(seed: u64) -> RunReport {
+    let ops = [
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Shutdown,
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 15,
+        },
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        // The held put goes out in parts, so its answer is still owed when the hand deletes.
+        remote_parts: lsr_sim::remote::Parts::new(256, 1),
+        after_restart: AfterRestart::Busy,
+        restore_polls: 2,
+        ..Opts::default()
+    };
+    run_ops(Seed::new(seed), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"))
+}
+
+/// A restore to the key's own id (seed 5) or of the latest state (seed 13) across the replace
+/// returns the second content, a committed state. Both failed with "the pages differ from the same
+/// restore made when it began" while the runner left a key deleted in doubt out of D604's record,
+/// so D670's excuse never applied (found as a fresh simulator seed, 0x48b6d49f4274908b).
+#[test]
+fn a_restore_across_the_overwrite_of_a_key_deleted_in_doubt_is_judged_with_the_first_content() {
+    for seed in [5, 13] {
+        let report = in_doubt(seed);
+        assert_eq!(report.reach.get("outside_delete.in_doubt"), 1);
+        assert_eq!(
+            report.reach.get("judge.torn_replace.outside_staged_delete"),
+            1
+        );
+        assert_eq!(report.reach.get("restore.during.newer_landed"), 1);
     }
 }
