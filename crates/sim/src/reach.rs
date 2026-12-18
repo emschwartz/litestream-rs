@@ -179,6 +179,14 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the read budget's charge for retries of a compaction over a file the store damaged behind a sound header and tail (docs/decisions/D458.md): needs a corrupt publish at level 0 or above that no boot's read-back finds; the scenario `remote_corrupt::each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs` holds it",
     ),
     (
+        "check.thinned",
+        "checks that judged only the latest state and a few instants, once the run's restores had applied its budget of files (docs/decisions/D697.md): only the nightly's large profile has a budget, and few of its seeds spend it",
+    ),
+    (
+        "check.past_budget",
+        "checks that judged every restore point after that budget was spent, one in sixty-four (docs/decisions/D697.md)",
+    ),
+    (
         "check.txid.past_older",
         "restores past a key an outside deletion of staging let hold its older content: only histories with that deletion and a late put reach it (docs/decisions/D463.md)",
     ),

@@ -696,6 +696,10 @@ pub struct Weights {
     /// (`run/during_ticks.rs`). Not an operation: it reads the replica and writes nothing. Drawn
     /// last in the swarm mix, in three seeds of four.
     pub restore_polls: u8,
+    /// The files a run's restores may apply before its checks are thinned
+    /// ([`crate::run::Opts::restore_budget`]). Not an operation: it reads the replica and writes
+    /// nothing. `None` in every mix; [`Weights::with_large_sizes`] sets the large profile's.
+    pub restore_budget: Option<std::num::NonZeroU64>,
     /// The conditions the permanent-fault tail holds (`run/permanent.rs`), none in the default
     /// mix; drawn in the swarm from a stream of their own.
     pub permanent: Vec<crate::run::Condition>,
@@ -820,6 +824,9 @@ impl Origin {
 /// The large profile's [`Weights::size_scale`] (`docs/decisions/D277.md`).
 pub const LARGE_SIZE_SCALE: u8 = 8;
 
+/// The large profile's [`Weights::restore_budget`] (`docs/decisions/D697.md`).
+pub const LARGE_RESTORE_BUDGET: Option<std::num::NonZeroU64> = std::num::NonZeroU64::new(5_000_000);
+
 /// The most commits a [`AfterRestart::Redo`] replays, and the length of the
 /// app's own log of commits.
 pub const REDO_MAX: u64 = 16;
@@ -889,6 +896,7 @@ impl Default for Weights {
             ladder: None,
             permanent: Vec::new(),
             restore_polls: 0,
+            restore_budget: None,
         }
     }
 }
@@ -1039,6 +1047,7 @@ impl Weights {
             ladder: None,
             permanent: Vec::new(),
             restore_polls: 0,
+            restore_budget: None,
         };
         // Each draw comes after the last, so every earlier one keeps its value.
         mix.second_writer = weight(false);
@@ -1157,6 +1166,7 @@ impl Weights {
     pub fn with_large_sizes(mut self) -> Self {
         self.size_scale = LARGE_SIZE_SCALE;
         self.vacuum_resizes = false;
+        self.restore_budget = LARGE_RESTORE_BUDGET;
         self.origin.large = true;
         self
     }
