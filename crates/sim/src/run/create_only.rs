@@ -181,6 +181,8 @@ pub(super) struct StagedGone {
     /// How many replica calls the fault layer had kept at the deletion
     /// ([`crate::store::FaultHandle::seen`]).
     seen: usize,
+    /// Whether a running engine's stop over the key was excused ([`Runner::course_stop`]).
+    pub(super) stop_excused: bool,
 }
 
 impl Runner {
@@ -220,6 +222,7 @@ impl Runner {
                     events: events.len(),
                     staged,
                     seen,
+                    stop_excused: false,
                 });
             }
         }
@@ -482,6 +485,75 @@ impl Runner {
         // One excuse per object: a stop over it again, after the restart's boot, is the engine's.
         self.own_late.remove(at);
         self.report.reach.bump("stop.other_writer.own_late");
+        self.restart(CrashKind::Process);
+        Ok(Step::Crashed)
+    }
+
+    /// D604's other outcome, met by a running engine: an outside hand deleted the staged file
+    /// under a key while the replica held this engine's put of it, a local course staged other
+    /// pages under the key, and the boot, whose reads of the replica's object came back torn,
+    /// took the object for its own torn upload and confirmed below it. Before the course's file
+    /// went over it, a read came back honest and showed a whole file other than the staged one,
+    /// so the engine stopped for another writer, the answer D604 and BEHAVIOR's BOOT-28 give
+    /// when the reads do not lie. The stop is excused once per key, only while every one of these
+    /// holds, below the engine:
+    /// - the stop is a running engine's, not a boot refusal ([`Runner::after_refusal`] judges
+    ///   those), and no file of the other writer's stands;
+    /// - the key is the one the engine uploads next, its confirmed position plus one;
+    /// - an outside deletion took the staged file under it ([`Runner::note_staged_gone`]) and the
+    ///   replica still holds the bytes it held then, with no put of the key since;
+    /// - reads of the key came back torn at least twice since the deletion, as the boot's tail
+    ///   judge needs before it confirms below the key;
+    /// - staging holds other bytes under the key, and the store dealt the key no damage.
+    ///
+    /// The operator then starts the engine again, and its boot refuses the object as BOOT-28 says
+    /// ([`Runner::after_refusal`]: `lsr trust-local`, a snapshot). See
+    /// docs/decisions/D702.md.
+    pub(super) fn course_stop(&mut self, step: Step) -> Result<Step, Violation> {
+        if step != Step::Stopped(StopCause::OtherWriter)
+            || self.actor.refused_through().is_some()
+            || self.foreign_stands()?
+        {
+            return Ok(step);
+        }
+        let Some(next) = self.actor.replicated().and_then(lsr_ltx::Txid::next) else {
+            return Ok(step);
+        };
+        let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(next));
+        let Some(at) = self.staged_gone.iter().rposition(|gone| gone.key == key) else {
+            return Ok(step);
+        };
+        let Some(gone) = self.staged_gone.get(at).copied() else {
+            return Ok(step);
+        };
+        let events = self.w.remote_recorder.events();
+        let untouched =
+            self.w.remote_raw.landed()(&key) == Some(gone.held)
+                && !events.get(gone.events..).unwrap_or_default().iter().any(
+                    |event| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key),
+                );
+        let seen = self.w.remote_faults.seen();
+        let torn = (seen.get(gone.seen..).unwrap_or_default().iter())
+            .filter(|call| call.key == key && call.what == Saw::TornRead)
+            .count();
+        let departs = self
+            .w
+            .staging_departs_from_remote(key)
+            .map_err(|err| bug_fault(format!("reading the stores failed: {err}")))?;
+        if gone.stop_excused
+            || !untouched
+            || torn < TORN_READS
+            || !departs
+            || self.w.remote_faults.dealt().contains(&key)
+        {
+            return Ok(step);
+        }
+        if let Some(gone) = self.staged_gone.get_mut(at) {
+            gone.stop_excused = true;
+        }
+        self.report
+            .reach
+            .bump("stop.other_writer.outside_staged_delete");
         self.restart(CrashKind::Process);
         Ok(Step::Crashed)
     }

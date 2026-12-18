@@ -1440,6 +1440,7 @@ impl Runner {
         self.keep_announced(task_faults0, booting);
         let step = self.after_refusal(step)?;
         let step = self.own_late_stop(step)?;
+        let step = self.course_stop(step)?;
         let step = self.kill_after_fault(step, fired0, taken0);
         self.report.max_wal_frames = self.report.max_wal_frames.max(self.w.sqlite.mx_frame());
         self.verify_ready()?;
