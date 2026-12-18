@@ -1,5 +1,5 @@
 //! A wrong `Latest` on a store with create-only writes fails the run: no accepted limit allows it
-//! (docs/decisions/D716.md, the case left open there). Each history below makes one, and the
+//! (docs/decisions/D716.md, case c there). Each history below makes one, and the
 //! violation it ends in is the expected outcome, so these tests pass while the engine still has
 //! the gap and the judges still see it. A run that no longer fails means one of the two changed.
 
