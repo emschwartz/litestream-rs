@@ -192,7 +192,8 @@ fn a_restore_across_the_overwrite_of_a_key_deleted_in_doubt_is_judged_with_the_f
 /// back honest and shows a whole file other than the staged one, so the engine stops for another
 /// writer: D604's answer when the reads do not lie (BEHAVIOR's BOOT-28). The operator starts it
 /// again, its boot refuses the object, and `lsr trust-local` lets it go on (found with the
-/// `overlap` option, where 32 of 149 runs failed with "engine stopped in a drain: OtherWriter";
+/// `overlap` option, where 16 of 149 runs of this history failed with "the engine stopped in a drain:
+/// OtherWriter";
 /// docs/decisions/D702.md).
 #[test]
 fn a_stop_after_the_reads_stop_lying_before_the_replace_is_excused() {

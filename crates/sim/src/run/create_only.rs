@@ -502,9 +502,11 @@ impl Runner {
     /// - the key is the one the engine uploads next, its confirmed position plus one;
     /// - an outside deletion took the staged file under it ([`Runner::note_staged_gone`]) and the
     ///   replica still holds the bytes it held then, with no put of the key since;
-    /// - reads of the key came back torn at least twice since the deletion, as the boot's tail
-    ///   judge needs before it confirms below the key;
-    /// - staging holds other bytes under the key, and the store dealt the key no damage.
+    /// - this process began an upload of the key since the deletion, and the last two calls on
+    ///   the key before its first such upload are reads of this process's that came back torn, as the boot's tail
+    ///   judge needs before it confirms below the key ([`torn_just_before`]);
+    /// - staging holds a file staged under the key since the deletion, with other bytes, and the
+    ///   store dealt the key no damage.
     ///
     /// The operator then starts the engine again, and its boot refuses the object as BOOT-28 says
     /// ([`Runner::after_refusal`]: `lsr trust-local`, a snapshot). See
@@ -532,17 +534,29 @@ impl Runner {
                 && !events.get(gone.events..).unwrap_or_default().iter().any(
                     |event| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key),
                 );
+        // The first upload of the course's file this process began over the key: the boot
+        // confirmed below the key on the reads just before it, which must have lied. A retry of
+        // that upload is judged by the same reads.
         let seen = self.w.remote_faults.seen();
-        let torn = (seen.get(gone.seen..).unwrap_or_default().iter())
-            .filter(|call| call.key == key && call.what == Saw::TornRead)
-            .count();
+        let life = self.w.remote_faults.life();
+        let begun = (gone.seen..seen.len()).find(|at| {
+            seen.get(*at)
+                .is_some_and(|call| call.key == key && call.what == Saw::Begin && call.life == life)
+        });
+        let lied = begun.is_some_and(|begun| torn_just_before(&seen, gone.seen, key, begun));
+        let staged = (self.w.staging_recorder.events().get(gone.staged..))
+            .unwrap_or_default()
+            .iter()
+            .any(|event| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key))
+            && self.w.staged_level_zero().contains(&key);
         let departs = self
             .w
             .staging_departs_from_remote(key)
             .map_err(|err| bug_fault(format!("reading the stores failed: {err}")))?;
         if gone.stop_excused
             || !untouched
-            || torn < TORN_READS
+            || !lied
+            || !staged
             || !departs
             || self.w.remote_faults.dealt().contains(&key)
         {
@@ -749,6 +763,12 @@ fn torn_twice_before(seen: &[KeyCall], from: usize, key: FileKey, put: usize) ->
     }) else {
         return false;
     };
+    torn_just_before(seen, from, key, begun)
+}
+
+/// Whether the last `TORN_READS` calls on `key` in `seen` after `from` and before the upload
+/// begun at `begun` are reads that returned flipped bytes, made by the process that began it.
+fn torn_just_before(seen: &[KeyCall], from: usize, key: FileKey, begun: usize) -> bool {
     let Some(begin) = seen.get(begun) else {
         return false;
     };

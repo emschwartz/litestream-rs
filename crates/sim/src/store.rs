@@ -513,6 +513,11 @@ impl FaultHandle {
         state.life = state.life.saturating_add(1);
     }
 
+    /// The process whose engine calls now ([`KeyCall::life`]).
+    pub fn life(&self) -> u32 {
+        lock(&self.state).life
+    }
+
     /// Lets a batch of `kind` hold `width` items. Callers then take their
     /// batched paths; the batch still runs one item at a time, last item
     /// first (see [`Faults`]), so the run stays deterministic.

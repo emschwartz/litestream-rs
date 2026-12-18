@@ -439,6 +439,15 @@ fn a_replace_after_the_engine_deleted_a_damaged_staged_file_is_not_excused() {
 /// up to the outside deletion, then `judge` on the runner, then the reads that lie until the boot
 /// confirmed below the key, and the honest read that stops the engine.
 fn course_stop_with(judge: impl FnOnce(&mut Runner)) -> Result<Runner, Violation> {
+    course_stop_judged(judge, |_| {})
+}
+
+/// As [`course_stop_with`], with `settle` on the runner after the lying reads and before the
+/// settle that stops the engine.
+fn course_stop_judged(
+    judge: impl FnOnce(&mut Runner),
+    settle: impl FnOnce(&mut Runner),
+) -> Result<Runner, Violation> {
     use crate::generate::{Hold, HttpFault, HttpShape};
     let mut runner = Runner::configured(
         Seed::new(0),
@@ -457,14 +466,12 @@ fn course_stop_with(judge: impl FnOnce(&mut Runner)) -> Result<Runner, Violation
     ];
     before.iter().try_for_each(|op| runner.apply_judged(op))?;
     judge(&mut runner);
-    let after = [
-        Op::Hold {
-            hold: Hold::LyingReads,
-            ticks: 8,
-        },
-        Op::Settle,
-    ];
-    after.iter().try_for_each(|op| runner.apply_judged(op))?;
+    runner.apply_judged(&Op::Hold {
+        hold: Hold::LyingReads,
+        ticks: 8,
+    })?;
+    settle(&mut runner);
+    runner.apply_judged(&Op::Settle)?;
     Ok(runner)
 }
 
@@ -498,6 +505,26 @@ fn a_second_course_stop_over_the_same_key_is_not_excused() {
             gone.stop_excused = true;
         }
     })
+    .err()
+    .expect("the stop was excused")
+    .to_string();
+    assert!(
+        violation.contains("the engine stopped: OtherWriter"),
+        "{violation}"
+    );
+}
+
+/// The excuse needs the reads the boot judged on to have lied: with an honest read of the key
+/// between them and the upload over it, the boot confirmed below the key on one torn read, and
+/// the stop is the engine's.
+#[test]
+fn a_course_stop_after_one_torn_read_is_not_excused() {
+    let violation = course_stop_judged(
+        |_| {},
+        |runner| {
+            read(runner, &crate::testkit::fkey(0, 2, 2), false);
+        },
+    )
     .err()
     .expect("the stop was excused")
     .to_string();
