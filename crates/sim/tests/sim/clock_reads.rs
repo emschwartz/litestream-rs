@@ -257,3 +257,30 @@ fn a_clock_set_back_deletes_no_level_zero_file_before_its_window() {
         );
     }
 }
+
+/// The clock is set back 50 s while the second file is being sent. S3 dates an object sent in one
+/// request when it lands, here 50 s before both its stamp and the start of its upload. A
+/// level-0 window after it landed the file goes, merged by then, while the clock is still short
+/// of where the upload began. The engine is right to delete it and the retention judge must
+/// say so (docs/decisions/D704.md).
+#[test]
+fn a_file_that_lands_after_the_clock_was_set_back_is_aged_from_its_landing() {
+    let mut ops = vec![FOUR_PAGES];
+    ops.extend(ticks(30));
+    ops.push(FOUR_PAGES);
+    ops.extend(ticks(3));
+    ops.push(Op::ClockJump(-50_000));
+    ops.extend(ticks(12));
+    for _ in 0..2 {
+        ops.extend([Op::ClockJump(12_000), FOUR_PAGES]);
+        ops.extend(ticks(14));
+    }
+    ops.push(Op::Restore);
+    let lives = level_zero_lives(&aged_by_the_bucket(&ops, 128));
+    assert!(
+        lives.iter().any(|[begun, landed, deleted]| {
+            landed < begun && deleted < begun && deleted - landed >= WINDOW
+        }),
+        "no file landed on the clock set back and aged out before it caught up: {lives:?}"
+    );
+}
