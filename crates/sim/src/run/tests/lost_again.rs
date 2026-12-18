@@ -4,6 +4,7 @@
 use lsr_core::{ObjectStore, RestoreTarget};
 
 use super::*;
+use crate::RecorderEvent;
 
 fn commit() -> Op {
     Op::Commit {
@@ -58,6 +59,12 @@ fn a_gap_over_a_lost_id_put_again_is_no_longer_excused() {
     assert_eq!(r.w.still_lost(), std::collections::BTreeSet::new());
     let again = holds(&r, id);
     assert!(!again.is_empty());
+    // An earlier put under the name that the store reported failed says nothing of this one; this
+    // one reported failed does, since the engine may delete it.
+    for key in &again {
+        r.w.remote_recorder.note_rejected(*key);
+    }
+    assert_eq!(r.w.still_lost(), std::collections::BTreeSet::new());
     apply(&mut r, &[Op::Restore]);
     lsr_core::conformance::block_on(r.w.remote_raw.delete(&again)).unwrap();
     assert_refused(&r);
@@ -66,4 +73,35 @@ fn a_gap_over_a_lost_id_put_again_is_no_longer_excused() {
         matches!(found, Violation::RestoreRefused { .. }),
         "{found:?}"
     );
+}
+
+/// The put the store took at a wrong size is doubted, and the good one after it, under the same
+/// name, is not.
+#[test]
+fn only_the_put_reported_wrong_is_doubted() {
+    let opts = Opts {
+        allow_stop: true,
+        ..Opts::default()
+    };
+    let mut r = Runner::configured(Seed::new(1), &opts);
+    let wrong = Op::StoreFault {
+        target: crate::Target::Remote,
+        op: lsr_core::StoreOp::Upload,
+        ahead: 0,
+        shape: crate::FaultShape::SizeMismatch,
+    };
+    for op in [commit(), Op::Settle, wrong, commit(), Op::UntilPublished] {
+        r.apply(&op).unwrap_or_else(|v| panic!("{op:?}: {v}"));
+    }
+    let events = r.w.remote_recorder.events();
+    let doubted = r.w.remote_recorder.doubted_puts();
+    let [first] = Vec::from_iter(doubted)[..] else {
+        panic!("one put was reported wrong");
+    };
+    let RecorderEvent::Put { key, .. } = events[first] else {
+        panic!("a doubted event is a put");
+    };
+    let again =
+        |event: &RecorderEvent| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key);
+    assert!(events[first.saturating_add(1)..].iter().any(again));
 }

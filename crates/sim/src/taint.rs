@@ -20,7 +20,9 @@
 //!   writer's last put and at or past the newest transaction of its files, that transaction
 //!   included: a file the other writer put at the same transaction still stands beside the
 //!   snapshot, and a restore may take either. A restore past the snapshot starts from it and reads
-//!   only the engine's own later files. It takes no operator: an engine that went on without
+//!   only the engine's own later files, unless a merged file reaches from at or below the
+//!   snapshot's end to past it: that one may hold the other writer's pages, and a restore lays them
+//!   over the snapshot. A snapshot ends nothing while such a file stands. It takes no operator: an engine that went on without
 //!   seeing the writer, or a fresh one, ends the range the same way
 //!   (`docs/decisions/D717.md`). Targets outside it are judged at full strictness and counted as
 //!   clean.
@@ -41,7 +43,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use lsr_core::{Level, RestoreTarget};
+use lsr_core::{FileKey, Level, RestoreTarget};
 use lsr_ltx::{Txid, TxidRange};
 
 use crate::reach::Reach;
@@ -116,6 +118,7 @@ impl Taint {
         // The snapshots the engine has put and not deleted: with none, the next one may be merged
         // from level 0 (docs/decisions/D205.md), the other writer's files among its inputs.
         let mut held = BTreeSet::new();
+        let merged = standing_merged(recorder);
         let until =
             recorder
                 .events()
@@ -127,6 +130,9 @@ impl Taint {
                         let ends = position >= last
                             && through >= top
                             && !held.is_empty()
+                            && !merged
+                                .iter()
+                                .any(|file| file.min() <= through && through < file.max())
                             && !self.late.contains(&position);
                         held.insert(*key);
                         ends.then_some(through)
@@ -225,6 +231,22 @@ impl Span {
     }
 }
 
+/// The ranges of the merged files the engine has put and not deleted.
+fn standing_merged(recorder: &RecorderLog) -> Vec<TxidRange> {
+    let mut standing = BTreeSet::new();
+    for event in &recorder.events() {
+        match event {
+            RecorderEvent::Put { key, .. } => {
+                if key.level() != Level::ZERO && key.level() != Level::SNAPSHOT {
+                    standing.insert(*key);
+                }
+            }
+            RecorderEvent::Delete { keys, .. } => standing.retain(|key| !keys.contains(key)),
+        }
+    }
+    standing.iter().map(FileKey::range).collect()
+}
+
 fn bump(count: &Cell<u64>) {
     count.set(count.get().saturating_add(1));
 }
@@ -286,6 +308,25 @@ mod tests {
         assert!(span.holds(Txid::new(5).unwrap()) && !span.holds(Txid::new(6).unwrap()));
         taint.put(range(7, 7), log.len());
         assert!(taint.span(&log).is_some_and(Span::open));
+    }
+
+    /// A merged file across the snapshot's end may hold the other writer's pages, which a restore
+    /// lays over the snapshot: the range ends once it is gone, or at a snapshot that covers it.
+    #[test]
+    fn a_merged_file_across_the_snapshots_end_keeps_the_range_open() {
+        let merged = |min, max| FileKey::new(Level::new(1).unwrap(), range(min, max));
+        let put = |key| (key, Some((Vec::new(), None, WriteMode::New)));
+        let (log, taint) = tainted();
+        log.landed_late(vec![snapshot(6), put(merged(1, 6)), put(merged(7, 9))]);
+        assert!(!taint.span(&log).is_some_and(Span::open), "none across it");
+        log.landed_late(vec![put(merged(5, 8))]);
+        assert!(taint.span(&log).is_some_and(Span::open));
+        log.landed_late(vec![snapshot(9)]);
+        let span = taint.span(&log).unwrap();
+        assert!(span.holds(Txid::new(9).unwrap()) && !span.holds(Txid::new(10).unwrap()));
+        log.landed_late(vec![(merged(5, 8), None)]);
+        let span = taint.span(&log).unwrap();
+        assert!(span.holds(Txid::new(6).unwrap()) && !span.holds(Txid::new(7).unwrap()));
     }
 
     /// With no snapshot on the replica the engine may merge its next one from level 0

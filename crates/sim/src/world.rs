@@ -1296,20 +1296,21 @@ impl World {
 
     /// The lost transactions the engine has not put again since: a restore may refuse over these
     /// alone (`docs/decisions/D717.md`). A put the store reported failed or wrong does not count,
-    /// since the engine deletes what it left.
+    /// since the engine deletes what it left; a later put under the same name does.
     #[must_use]
     pub fn still_lost(&self) -> BTreeSet<Txid> {
         if self.lost_at.is_empty() {
             return BTreeSet::new();
         }
         let events = self.remote_recorder.events();
-        let distrusted = self.distrusted();
+        let doubted = self.remote_recorder.doubted_puts();
         let put_since = |txid: Txid, at: usize| {
-            events.iter().skip(at).any(|event| match event {
+            let mut since = events.iter().enumerate().skip(at);
+            since.any(|(place, event)| match event {
                 crate::RecorderEvent::Put { key, .. } => {
                     key.range().min() <= txid
                         && txid <= key.range().max()
-                        && !distrusted.contains(key)
+                        && !doubted.contains(&place)
                 }
                 crate::RecorderEvent::Delete { .. } => false,
             })
