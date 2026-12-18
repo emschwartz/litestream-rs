@@ -701,11 +701,13 @@ fn a_first_put_landing_after_a_wipe_is_a_stop_that_a_restart_clears() {
     }
 }
 
-/// The same stop where no hand took the sent copy is not excused: the staged file stopped reading
-/// and the boot deleted it. Nor does a wipe before the send excuse it, since the copy that was
-/// sent was staged after that wipe (docs/decisions/D685.md).
+/// The same stop where the staged copy rotted on disk after the send, with no hand touching
+/// staging: the boot that reads it deletes it, and the late put stops the engine. The owner
+/// accepted this stop (docs/decisions/D690.md), so it is excused as a wipe is, and a restart
+/// clears it. A copy damaged before the send excuses nothing
+/// (`run::tests::late::a_copy_damaged_before_the_send_excuses_no_stop_over_the_first_file`).
 #[test]
-fn a_first_put_landing_after_its_staged_copy_rotted_is_not_excused() {
+fn a_first_put_landing_after_its_staged_copy_rotted_is_excused() {
     let rot = [
         Op::Restart,
         Op::StagingDamage(MetaOp::FlipNewestByte),
@@ -713,21 +715,8 @@ fn a_first_put_landing_after_its_staged_copy_rotted_is_not_excused() {
         Op::Tick,
         Op::Tick,
     ];
-    let after_rot = first_put_lands_before_anything_is_staged(&rot);
-    let mut wiped_before_the_send = vec![
-        commit(),
-        Op::Tick,
-        Op::Tick,
-        Op::EnvFault(EnvFault::WipeStaging),
-    ];
-    wiped_before_the_send.extend_from_slice(&after_rot);
-    for ops in [after_rot, wiped_before_the_send] {
-        let failure = run_ops(Seed::new(1), &ops, &s3()).expect_err("the stop was excused");
-        assert!(
-            failure
-                .to_string()
-                .contains("the engine stopped: OtherWriter"),
-            "{failure}"
-        );
-    }
+    let ops = first_put_lands_before_anything_is_staged(&rot);
+    let report = run_ops(Seed::new(1), &ops, &s3()).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(report.reach.get("stop.other_writer.own_late"), 1);
+    assert_eq!(report.reach.get("refusal.trust_local"), 0);
 }

@@ -603,3 +603,67 @@ fn a_wipe_under_an_open_put_excuses_the_id_it_sent() {
         report.reach
     );
 }
+
+/// The first file's staged copy is damaged on disk before its put is sent. The boot deletes it and
+/// stages the file again, and that put stays on its way. The copy that was sent is then lost
+/// with no record (no outside edit, no damage), and the late put lands before the next process
+/// stages anything: its stop for another writer is not excused, since the only damage the run
+/// saw came before the send (docs/decisions/D690.md). The same history with the damage after
+/// the send is excused.
+#[test]
+fn a_copy_damaged_before_the_send_excuses_no_stop_over_the_first_file() {
+    use lsr_store_s3::{Fault, Shape};
+    for damaged_after_the_send in [false, true] {
+        let mut runner = Runner::configured(
+            Seed::new(1),
+            &Opts {
+                remote_s3: true,
+                ..Opts::default()
+            },
+        );
+        let wire = wire(&runner);
+        let damage = Op::StagingDamage(MetaOp::FlipNewestByte);
+        apply_all(&mut runner, &[commit_op(), Op::Tick, Op::Tick]);
+        if !damaged_after_the_send {
+            apply_all(&mut runner, std::slice::from_ref(&damage));
+        }
+        wire.push(Fault::LandsLate { on: Shape::Put });
+        for _ in 0..20 {
+            if wire.late() > 0 {
+                break;
+            }
+            apply_all(&mut runner, &[Op::Tick]);
+        }
+        assert_eq!(wire.late(), 1, "the put is on its way");
+        if damaged_after_the_send {
+            apply_all(&mut runner, std::slice::from_ref(&damage));
+        } else {
+            apply_all(&mut runner, &[Op::Restart]);
+            assert!(
+                runner.w.delete_newest_staged().unwrap(),
+                "a copy was staged"
+            );
+        }
+        // Up to the next process's boot: it reads a damaged copy twice before it deletes it.
+        let boot = if damaged_after_the_send { 3 } else { 1 };
+        apply_all(&mut runner, &vec![Op::Tick; boot]);
+        assert!(runner.w.staged_level_zero().is_empty(), "nothing is staged");
+        apply_all(&mut runner, &[Op::LandLate(0)]);
+        let ops = [Op::WalDamage {
+            op: WalOp::FlipLastFrameBit,
+            ticks: 2,
+        }];
+        let ran = ops.iter().try_for_each(|op| runner.apply(op));
+        if damaged_after_the_send {
+            ran.unwrap_or_else(|v| panic!("{v}"));
+            assert_eq!(runner.report.reach.get("stop.other_writer.own_late"), 1);
+        } else {
+            let violation = ran.expect_err("the stop was excused").to_string();
+            assert!(
+                violation.contains("the engine stopped: OtherWriter"),
+                "{violation}"
+            );
+            assert_eq!(runner.report.reach.get("stop.other_writer.own_late"), 0);
+        }
+    }
+}
