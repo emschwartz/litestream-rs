@@ -118,6 +118,27 @@ fn scenarios_leave_their_mark_in_the_manifest() {
     }
 }
 
+/// Go from v0.5.20 snapshots at a boot it cannot follow a WAL reset at, so its boundary-snapshot
+/// fixture holds a full image in the middle of its history: a level-0 file past the first
+/// transaction that holds every page. From v0.5.21 (upstream #1514) only the first snapshot, [1, 1],
+/// is on level 9 alone; the boundary snapshot stays a level-0 file [k, k], and no level-9 file
+/// ends at its transaction but a scheduled snapshot's.
+#[test]
+fn the_boundary_snapshot_fixture_holds_a_full_image_mid_stream() {
+    let mut checked = 0;
+    for dir in all_fixtures().expect("list") {
+        let m = Manifest::load(&dir).expect("load");
+        let build = lsr_compat::GoBuild::new(&m.go_version);
+        if m.scenario != Scenario::BoundarySnapshot.name() || !build.requires_reset_proof() {
+            continue;
+        }
+        let ends = lsr_compat::boundary_snapshot_ends(&Manifest::replica_dir(&dir)).expect("ends");
+        assert!(!ends.is_empty(), "{}: no full image past the first transaction", dir.display());
+        checked += 1;
+    }
+    assert!(checked > 0, "no fixture of a build that snapshots at the restart");
+}
+
 #[test]
 fn the_gap_fixture_records_the_hole_not_just_gos_answer() {
     for dir in all_fixtures().expect("list") {

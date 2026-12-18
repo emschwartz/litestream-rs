@@ -895,13 +895,15 @@ mod live {
         use super::super::fs;
 
         use lsr_compat::{
-            AppFixture, GoBuild, Kind, PageEncoding, Replicator, Shape, Summary, Target,
-            builds_under_test, go_restore, list, lsr_binary, position, rust_restore, snapshots,
+            AppFixture, GoBuild, Kind, Outside, PageEncoding, Replicator, Shape, Summary, Target,
+            boundary_snapshot_ends, builds_under_test, go_restore, list, lsr_binary, position, rust_restore, snapshots,
             wait_boot_file, wait_staged_past, wait_until, wait_uploaded, write_config,
             write_config_no_scheduled_snapshot,
         };
-        use lsr_core::{Level, RestoreTarget};
+        use lsr_core::conformance::block_on;
+        use lsr_core::{Depth, Level, RestoreTarget, verify};
         use lsr_ltx::Txid;
+        use lsr_store_fs::FsStore;
 
         const UP: Duration = Duration::from_secs(30);
         const COMMITS: u32 = 8;
@@ -1170,6 +1172,182 @@ mod live {
                     go_restore(&bin, &config, &fixture, target, "go-first.db"),
                     at_first,
                     "{name}, {meta:?}: Go at the level-9 transaction"
+                );
+            }
+        }
+
+        /// Go v0.5.21 (upstream #1514) uploads only a database's first snapshot, [1, 1], to level 9.
+        /// A boundary snapshot after that, the one it takes at a boot it cannot follow a WAL reset
+        /// at, stays a level-0 file holding every page, named [k, k], in the replica and in Go's
+        /// meta directory. `lsr` takes a replica stopped right after one over, with Go's meta
+        /// directory and with a fresh one, runs its compaction over it, and verify finds nothing
+        /// wrong. Builds that go on past a reset without a snapshot are skipped.
+        #[test]
+        #[ignore = "runs the pinned Go binaries; just compat"]
+        fn lsr_takes_over_and_maintains_a_replica_after_a_boundary_snapshot() {
+            let lsr = lsr_binary().expect("lsr builds");
+            for build in builds_under_test() {
+                if !build.requires_reset_proof() {
+                    println!("{}: may go on past a WAL reset without a snapshot", build.name());
+                    continue;
+                }
+                for meta in [Meta::Gos, Meta::Fresh] {
+                    take_over_a_boundary_snapshot(&build, &lsr, meta);
+                }
+            }
+        }
+
+        /// Go replicates, stops, the application commits and truncates the WAL while it is down,
+        /// and Go starts again: it cannot follow the reset, so it snapshots at boot, and is
+        /// stopped as soon as that snapshot is on the replica. Returns the snapshot's transaction.
+        fn go_leaves_a_boundary_snapshot(bin: &Path, fixture: &mut AppFixture) -> Txid {
+            let config = fixture.dir().join("go.yml");
+            write_config_no_scheduled_snapshot(&config, &fixture.db, &fixture.replica)
+                .expect("config");
+            let mut go = Replicator::start(bin, &config, &fixture.dir().join("go-1.log"))
+                .expect("start Go");
+            go.wait_up(UP).expect("Go comes up");
+            let mut at = Some(wait_staged_past(&mut go, fixture, None).expect("the first file"));
+            for _ in 0..4 {
+                fixture
+                    .commit(Shape::Insert { bytes: 300 })
+                    .expect("commit");
+                at = Some(wait_staged_past(&mut go, fixture, at).expect("staged"));
+            }
+            wait_uploaded(&mut go, fixture).expect("uploaded");
+            go.stop().expect("Go stops cleanly");
+
+            fixture
+                .commit(Shape::Insert { bytes: 300 })
+                .expect("commit while Go is down");
+            fixture.checkpoint(Outside::Truncate).expect("truncate");
+            // The next write starts a WAL with new salts, which Go finds at its boot.
+            fixture
+                .commit(Shape::Insert { bytes: 300 })
+                .expect("commit into the new WAL");
+            let mut go = Replicator::start(bin, &config, &fixture.dir().join("go-2.log"))
+                .expect("restart Go");
+            go.wait_up(UP).expect("Go comes up again");
+            wait_until("the boot's snapshot on the replica", UP, || {
+                go.ensure_running()?;
+                Ok(!boundary_snapshot_ends(&fixture.replica)?.is_empty())
+            })
+            .map_err(|err| go.explain(err))
+            .expect("Go snapshots at boot");
+            go.stop().expect("Go stops cleanly");
+
+            let ends = boundary_snapshot_ends(&fixture.replica).expect("ends");
+            let k = Txid::new(*ends.iter().max().expect("a boundary snapshot")).expect("txid");
+            assert!(k.get() > 1, "the snapshot is mid-stream");
+            // Only the first snapshot is on level 9: the boundary snapshot is no [1, k] file there.
+            assert_eq!(
+                snapshots(&fixture.replica).expect("l9").len(),
+                1,
+                "a boundary snapshot went to level 9"
+            );
+            assert_eq!(position(fixture).expect("position"), Some(k));
+            let local = list(&fixture.meta).expect("list").files;
+            assert!(
+                local
+                    .iter()
+                    .any(|f| f.key.level() == Level::ZERO && f.key.range().max() == k),
+                "Go's meta directory holds no file for {k}"
+            );
+            k
+        }
+
+        fn take_over_a_boundary_snapshot(build: &GoBuild, lsr: &Path, meta: Meta) {
+            let name = build.name();
+            println!("{name}, {meta:?}");
+            let bin = build.binary().expect("the build under test is present");
+            let mut fixture = AppFixture::create(4096, 59).expect("fixture");
+            fixture.prepare_for_processes(200).expect("prepare");
+            let k = go_leaves_a_boundary_snapshot(&bin, &mut fixture);
+            let before_k = Txid::new(k.get() - 1).expect("txid");
+            let at_snapshot = fixture.hash_now().expect("hash");
+            let snapshots_before = snapshots(&fixture.replica).expect("l9");
+            if let Meta::Fresh = meta {
+                fs::remove_dir_all(&fixture.meta).expect("remove Go's meta");
+            }
+
+            // lsr runs Go's config: the same fast compaction levels, so maintenance runs over
+            // the replica while the commits come.
+            let config = fixture.dir().join("go.yml");
+            let log = fixture.dir().join("lsr.log");
+            let mut rs = Replicator::start_lsr_config(lsr, &config, &log).expect("start lsr");
+            rs.wait_up(UP).expect("lsr comes up");
+            let mut at = k;
+            for i in 0..COMMITS {
+                fixture
+                    .commit(Shape::Insert { bytes: 300 })
+                    .expect("commit");
+                if let (0, Meta::Gos) = (i, meta) {
+                    let boot = wait_boot_file(&mut rs, &fixture, k).expect("the boot's file");
+                    assert_continued(name, Kind::Rust, Some(&boot), k);
+                }
+                at = wait_staged_past(&mut rs, &fixture, Some(at)).expect("staged");
+                wait_uploaded(&mut rs, &fixture).expect("uploaded");
+            }
+            // Compaction goes on past the snapshot's transaction.
+            wait_until("a compacted file past the snapshot", UP, || {
+                rs.ensure_running()?;
+                Ok(list(&fixture.replica)?.files.iter().any(|f| {
+                    f.key.level() > Level::ZERO
+                        && f.key.level() != Level::SNAPSHOT
+                        && f.key.range().min() > k
+                }))
+            })
+            .map_err(|err| rs.explain(err))
+            .expect("lsr compacts above the snapshot");
+            rs.stop().expect("lsr stops cleanly");
+            assert_eq!(
+                snapshots(&fixture.replica).expect("l9"),
+                snapshots_before,
+                "{name}, {meta:?}: lsr took a snapshot"
+            );
+
+            let at_end = fixture.hash_now().expect("hash");
+            assert_ne!(at_end, at_snapshot, "{name}, {meta:?}: the commits changed pages");
+            assert_eq!(
+                rust_restore(&fixture, RestoreTarget::Latest, "rs-end.db"),
+                at_end,
+                "{name}, {meta:?}"
+            );
+            assert_eq!(
+                rust_restore(&fixture, RestoreTarget::Txid(k), "rs-k.db"),
+                at_snapshot,
+                "{name}, {meta:?}: the snapshot's transaction"
+            );
+            let report = block_on(verify(
+                &FsStore::new(fixture.replica.clone()),
+                Depth::Contents,
+            ))
+            .expect("verify walks the replica");
+            assert!(
+                report.findings().is_empty(),
+                "{name}, {meta:?}: verify finds the replica damaged: {:?}",
+                report.findings()
+            );
+            // A frame-encoding Go cannot read the block-encoded files lsr wrote.
+            if build.page_encoding() == PageEncoding::Block {
+                assert_eq!(
+                    go_restore(&bin, &config, &fixture, Target::Latest, "go-end.db"),
+                    at_end,
+                    "{name}, {meta:?}: Go"
+                );
+                let target = Target::Txid { txid: k.get() };
+                assert_eq!(
+                    go_restore(&bin, &config, &fixture, target, "go-k.db"),
+                    at_snapshot,
+                    "{name}, {meta:?}: Go at the snapshot's transaction"
+                );
+                // The history below the snapshot is still there for both.
+                let below = rust_restore(&fixture, RestoreTarget::Txid(before_k), "rs-below.db");
+                let target = Target::Txid { txid: before_k.get() };
+                assert_eq!(
+                    go_restore(&bin, &config, &fixture, target, "go-below.db"),
+                    below,
+                    "{name}, {meta:?}: Go and lsr below the snapshot"
                 );
             }
         }

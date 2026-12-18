@@ -139,13 +139,13 @@ fn tally_all() -> Tally {
 /// planner change that sends every target one way fails here.
 #[test]
 fn every_target_agrees_with_go() {
-    // The manifests' own instants never fall inside a compacted file, so that outcome is
-    // counted by the dense-instant test below.
+    // The manifests' own instants almost never fall inside a compacted file (one does, in the
+    // boundary-snapshot fixture), so that outcome is counted by the dense-instant test below.
     assert_eq!(
         tally_all(),
         Tally {
-            same: 90,
-            via_inside_file: 0,
+            same: 119,
+            via_inside_file: 1,
             gap: 30
         }
     );
@@ -345,5 +345,5 @@ fn dense_as_of_instants_never_fall_between_outcomes() {
             }
         }
     }
-    assert_eq!((restored, inside, no_snapshot), (223, 1, 2));
+    assert_eq!((restored, inside, no_snapshot), (302, 4, 2));
 }

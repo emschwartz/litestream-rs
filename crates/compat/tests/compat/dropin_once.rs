@@ -77,9 +77,10 @@ impl Side {
         names
     }
 
-    /// The newest transaction on the replica at levels 0 to 8.
+    /// The newest transaction on the replica, at any level: Go v0.5.21 (upstream #1514) uploads a
+    /// database's first snapshot to level 9 only, so a replica may hold nothing below it.
     fn newest(&self) -> u64 {
-        (0..9_u8)
+        (0..=9_u8)
             .flat_map(|level| self.level(level))
             .filter_map(|name| parse_file_name(&name).ok())
             .map(|range| range.max().get())
@@ -170,7 +171,10 @@ fn a_second_run_at_the_same_position_writes_the_same_snapshot_on_both() {
     }
 }
 
-/// `-once` alone writes no level-9 file on either side.
+/// `-once` alone takes no snapshot of its own on either side. Go from v0.5.21 (upstream #1514)
+/// uploads a database's first transaction, its base, to level 9 only, as the file [1, 1] and
+/// nothing else; litestream-rs puts that base on level 0 and writes no level-9 file until a
+/// snapshot is due (docs/differences-from-go.md).
 #[test]
 #[ignore = "runs the pinned Go binaries; just compat"]
 fn once_alone_writes_no_snapshot_on_either_side() {
@@ -179,6 +183,11 @@ fn once_alone_writes_no_snapshot_on_either_side() {
         let side = Side::new();
         side.write(5);
         assert_eq!(side.once(binary, &[]).0, Some(0));
-        assert!(side.level(9).is_empty(), "{}", binary.display());
+        if binary == &go {
+            assert_eq!(side.level(9), ["0000000000000001-0000000000000001.ltx"]);
+            assert!(side.level(0).is_empty(), "{}", binary.display());
+        } else {
+            assert!(side.level(9).is_empty(), "{}", binary.display());
+        }
     }
 }
