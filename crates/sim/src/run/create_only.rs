@@ -639,6 +639,7 @@ impl Runner {
             self.excused_to_from = Some(self.w.remote_recorder.events().len());
             self.report.reach.bump("history.excused.level_zero_resent");
         }
+        self.w.taint.landed_late(from..events.len());
         if let Some(sent) = sent.as_ref().filter(|sent| sent.process < self.processes) {
             let taken = self.copies_lost.get(sent.copies_lost..).unwrap_or_default();
             self.own_late

@@ -1872,14 +1872,6 @@ impl RecorderLog {
         lock(&self.state).doubted_puts.clone()
     }
 
-    /// Records `changes` as requests the store answered at once, for a test that has no store.
-    #[cfg(test)]
-    pub(crate) fn answered(&self, changes: Vec<crate::remote::LateChange>) {
-        let doubted = self.doubted_puts();
-        self.landed_late(changes);
-        self.with(|s| s.doubted_puts = doubted);
-    }
-
     /// Marks the newest put of `key` as one whose sender is told it failed or was wrong.
     pub fn doubt_newest_put(&self, key: &FileKey) {
         self.with(|s| {
