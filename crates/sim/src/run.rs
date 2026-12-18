@@ -332,6 +332,11 @@ pub struct Opts {
     /// ticks that compact and delete under it ([`Weights::restore_polls`]); 0, the default,
     /// runs none.
     pub restore_polls: u8,
+    /// How many files the run's restores may apply before its checks are thinned: until then every
+    /// check judges every restore point, and after that one in [`FULL_ONE_IN`] does and the others
+    /// judge `Latest` and a few instants. The checks that end a history are always full. `None`,
+    /// the default, thins nothing (`docs/decisions/D697.md`).
+    pub restore_budget: Option<std::num::NonZeroU64>,
     /// One restore the test places itself (start, target and polls), instead of the drawn ones;
     /// `None`, the default, places none.
     pub restore_script: Option<ScriptedRestore>,
@@ -522,7 +527,7 @@ struct Runner {
     own_late: Vec<create_only::OwnLate>,
     /// Each level-0 key whose staged copy an outside hand took (a deletion, a wipe, a backup put
     /// back) or the disk damaged, in order; never the engine's own delete
-    /// (docs/decisions/D685.md, D690.md).
+    /// (docs/decisions/D685.md, D697.md).
     copies_lost: Vec<FileKey>,
     /// The newest process that booted without staged copies of what earlier processes put: its
     /// boot cause says staging was empty, damaged, or held files the WAL could not vouch for.
@@ -700,6 +705,9 @@ struct Runner {
     announcing: Announced,
     /// A restore polled between ticks ([`Opts::restore_polls`]), when the run draws one.
     restoring: Option<during_ticks::Restoring>,
+    /// [`Opts::restore_budget`], and the checks that came due once it was spent.
+    restore_budget: Option<std::num::NonZeroU64>,
+    past_budget: u64,
 }
 
 /// Whether a step on the WAL undoes an earlier one.
@@ -718,6 +726,9 @@ fn below(rng: &SeededEntropy, upper: u64) -> u64 {
 fn small(rng: &SeededEntropy, upper: u64) -> u32 {
     u32::try_from(below(rng, upper)).unwrap_or(u32::MAX)
 }
+
+/// Of the checks due after [`Opts::restore_budget`] is spent, the one in this many that is full.
+const FULL_ONE_IN: u64 = 64;
 
 /// Ticks a restarted engine gets to stop again for a recorded other writer:
 /// the stop comes at its first tick unless a fault delays the listing.
@@ -756,6 +767,7 @@ impl Runner {
         runner.permanent.clone_from(&opts.permanent);
         runner.restoring =
             during_ticks::Restoring::new(seed, opts.restore_polls, opts.restore_script);
+        runner.restore_budget = opts.restore_budget;
         runner.latency = opts
             .latency_tail
             .then(|| SeededEntropy::new(seed.stream(43)));
@@ -870,6 +882,8 @@ impl Runner {
             announced: Announced::default(),
             announcing: Announced::default(),
             restoring: None,
+            restore_budget: None,
+            past_budget: 0,
             puts_judged: 0,
             put_back: 0,
             saved_database: None,
@@ -2936,7 +2950,7 @@ impl Runner {
         if judged {
             self.judge_held(crate::generate::Hold::SecondWriter, None)?;
         } else {
-            self.restore_all()?;
+            self.check_restores()?;
         }
         if stopped_here && self.restart_while_stopped()? {
             self.resolve_other_writer()?;
@@ -3533,6 +3547,35 @@ impl Runner {
         })
     }
 
+    /// A check inside the history: [`Self::restore_all`], or, once the run's restores have applied
+    /// [`Opts::restore_budget`] files, that for one check in [`FULL_ONE_IN`] and the history
+    /// judge's `Latest` and random instants for the others. Neither kind draws from a stream the
+    /// other leaves alone or touches the engine, so a budget never changes the history it judges.
+    /// What the oracle judges of puts and deletes covers the whole run so far at each full check,
+    /// the last included; what a thinned check loses is the restores of the replica as it stood.
+    /// A thinned check is not recorded as an oracle check ([`Seen::Oracle`]): it ran none. A run
+    /// without the history judge has nothing to thin to, and every check is full.
+    fn check_restores(&mut self) -> Result<(), Violation> {
+        // Without the history judge a thinned check would judge nothing.
+        if !self.judges.history
+            || self
+                .restore_budget
+                .is_none_or(|budget| self.w.restores.files() < budget.get())
+        {
+            return self.restore_all();
+        }
+        self.past_budget = self.past_budget.saturating_add(1);
+        if self.past_budget.is_multiple_of(FULL_ONE_IN) {
+            self.report.reach.bump("check.past_budget");
+            return self.restore_all();
+        }
+        self.report.reach.bump("check.thinned");
+        self.report.checks = self.report.checks.saturating_add(1);
+        self.judge_history(crate::history::Ask::default())?;
+        self.replica_page_size()?;
+        Ok(())
+    }
+
     /// Both judges over the whole replica; where one fails and the other passes, the
     /// disagreement is counted in reach, keyed by the failing judge and its violation.
     fn restore_all(&mut self) -> Result<(), Violation> {
@@ -3906,7 +3949,7 @@ impl Runner {
             Op::ShutdownWithRetention => self.shutdown(false, true)?,
             Op::Stop { grace_ms } => self.stop_within(*grace_ms)?,
             Op::RequestSnapshot => self.actor.request_snapshot(),
-            Op::Restore => self.restore_all()?,
+            Op::Restore => self.check_restores()?,
             Op::Restart => self.restart(CrashKind::Process),
             Op::TrustLocal => self.trust_local()?,
             Op::PowerLoss => self.restart(CrashKind::Power),
@@ -3944,7 +3987,7 @@ impl Runner {
                 let newest = self.w.staged_level_zero().last().copied();
                 self.meta(*op)?;
                 // A staged copy damaged on disk after its process ended is lost to the next boot
-                // as a deleted one is: the boot that reads it deletes it (docs/decisions/D690.md).
+                // as a deleted one is: the boot that reads it deletes it (docs/decisions/D697.md).
                 // Damage under a running engine is not counted: that engine drops the copy itself.
                 if matches!(op, MetaOp::FlipNewestByte | MetaOp::TruncateNewest)
                     && let Some(key) = newest
@@ -4584,6 +4627,7 @@ pub fn drawn_opts(weights: &Weights, opts: &Opts) -> Opts {
         ladder: weights.ladder.clone(),
         permanent: weights.permanent.clone(),
         restore_polls: weights.restore_polls,
+        restore_budget: weights.restore_budget,
         ..opts.clone()
     }
 }

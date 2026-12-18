@@ -82,6 +82,8 @@ mod replay;
 mod requests;
 #[cfg(test)]
 #[cfg(test)]
+mod restore_budget;
+#[cfg(test)]
 mod restore_during_ticks;
 #[cfg(test)]
 mod restored_staging;
