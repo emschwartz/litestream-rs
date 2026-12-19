@@ -2770,7 +2770,8 @@ impl Runner {
     /// Holds a `RemoteCorrupt` report to the object it is about. Maintenance's is about the input
     /// it named (`Event::CorruptInput`; a report that names none is not judged here): the replica
     /// held it damaged or a read of it lied while the job ran ([`Self::job_damage`]), or the other
-    /// writer's chain explains it ([`Self::foreign_compaction_refused`]). The sync and upload tasks' is about the replica's
+    /// writer's chain explains it ([`Self::foreign_compaction_refused`], or
+    /// [`Self::refilled_by_another`] after a bucket rollback). The sync and upload tasks' is about the replica's
     /// newest transaction: that file is damaged, or a read of one ending there lied in this tick.
     /// Damage elsewhere on the replica, or a fault the run only expected, explains no refusal of
     /// a sound file.
@@ -2782,7 +2783,9 @@ impl Runner {
                 let Some(key) = self.corrupt_input else {
                     return Ok(());
                 };
-                self.job_damage.contains(&key) || self.foreign_compaction_refused(key)
+                self.job_damage.contains(&key)
+                    || self.foreign_compaction_refused(key)
+                    || self.refilled_by_another(key)
             }
             Task::Sync | Task::Upload => {
                 let tip = self.w.remote_newest();
@@ -2802,6 +2805,57 @@ impl Runner {
                 cause: DegradedCause::RemoteCorrupt,
             })
         }
+    }
+
+    /// Whether the merge that named the engine's level-0 file `key` refused a chain a bucket
+    /// rollback let another writer into: the rollback took one of the engine's transactions, the
+    /// other writer put a file of a smaller database under its id, and the engine's later files
+    /// were built on the one that went (`docs/decisions/D730.md`). Proved from the store's bytes:
+    /// some page of `key` is past the end of that file and within the newest input, no later
+    /// input holds it, and no later file of the engine's owed a copy ([`Self::owes_no_copy`]).
+    fn refilled_by_another(&self, key: FileKey) -> bool {
+        let read = |key: &FileKey| crate::world::read_all(&self.w.remote_raw, key).ok();
+        let foreign = |key: &FileKey| {
+            read(key)
+                .is_some_and(|bytes| self.w.go.holds(key, crate::store::content_digest(&bytes)))
+        };
+        let file = |key: &FileKey| read(key).as_deref().and_then(crate::world::decoded);
+        if key.level() != lsr_core::Level::ZERO || foreign(&key) {
+            return false;
+        }
+        let Some(named) = file(&key) else {
+            return false;
+        };
+        // The merge's inputs after `key`: the files that follow on from it. The job may have read
+        // others, for a listing or an upload.
+        let mut later = Vec::new();
+        let mut next = key.range().max().next();
+        for input in (self.corrupt_reads.iter()).filter(|read| read.level() == key.level()) {
+            if Some(input.range().min()) == next {
+                let Some(file) = file(input) else {
+                    return false;
+                };
+                later.push((*input, file, foreign(input)));
+                next = input.range().max().next();
+            }
+        }
+        let Some(end) = (later.iter().max_by_key(|(input, ..)| input.range().max()))
+            .map(|(_, newest, _)| newest.fields.commit)
+        else {
+            return false;
+        };
+        let smallest = (later.iter())
+            .filter(|(input, _, foreign)| *foreign && self.w.lost.contains(&input.range().max()))
+            .map(|(_, theirs, _)| theirs.fields.commit)
+            .min();
+        named.pages.iter().map(|(page, _)| page.get()).any(|page| {
+            smallest.is_some_and(|commit| commit < page)
+                && page <= end
+                && later.iter().all(|(input, file, foreign)| {
+                    file.pages.iter().all(|(held, _)| held.get() != page)
+                        && (*foreign || self.owes_no_copy(page, *input))
+                })
+        })
     }
 
     /// Whether an object the store left short or changed (a size mismatch on a replace, a
@@ -2843,7 +2897,8 @@ impl Runner {
     }
 
     /// Whether the merge that named `key` refused a file the other writer put, for a page its own
-    /// chain dropped. At level 0 the file must sit at ids a takeover record of this process
+    /// chain dropped. At level 0 the file must sit at an id a bucket rollback took from the engine
+    /// (`docs/decisions/D730.md`), or at ids a takeover record of this process
     /// covers, no further than the run's own record allows ([`Self::record_allows`]): the
     /// engine took the file as its own by that record and built on it, the limit of one
     /// replicator per path (`docs/decisions/D588.md`, D633). Never by what the engine staged or
@@ -2864,6 +2919,7 @@ impl Runner {
     fn foreign_compaction_refused(&self, key: FileKey) -> bool {
         if key.level() == lsr_core::Level::ZERO
             && self.taken_through.min(self.record_allows()) < Some(key.range().max())
+            && !self.w.lost.contains(&key.range().max())
         {
             return false;
         }
