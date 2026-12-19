@@ -5,6 +5,8 @@ mod held_back;
 mod in_flight;
 mod late;
 mod late_landing;
+mod late_put;
+mod lost_again;
 mod newer_landing;
 mod torn_replace;
 mod wal_backlog;
@@ -488,29 +490,67 @@ fn a_removal_that_took_nothing_excuses_no_regression() {
     );
 }
 
-/// A gap a restore in flight reports is excused only when a rollback took every transaction in it,
-/// and never for a restore to a transaction it could plan when it began.
+/// A gap a restore in flight reports is excused only when a rollback took every transaction in it
+/// and none was put again before the restore began, and never for a restore to a transaction it
+/// could plan when it began.
 #[test]
 fn a_gap_is_explained_only_by_a_lost_transaction_inside_it() {
     use lsr_core::RestoreTarget::{Latest, Txid as To};
+    let commit = || Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let mut runner = Runner::configured(
+        Seed::new(1),
+        &Opts {
+            allow_stop: true,
+            ..Opts::default()
+        },
+    );
+    let apply = |runner: &mut Runner, ops: &[Op]| {
+        for op in ops {
+            runner.apply(op).unwrap_or_else(|v| panic!("{op:?}: {v}"));
+        }
+    };
+    let published = [commit(), Op::UntilPublished];
+    for _ in 0..3 {
+        apply(&mut runner, &published);
+    }
+    apply(
+        &mut runner,
+        &[Op::Remote(crate::generate::RemoteOp::RollBack)],
+    );
+    apply(&mut runner, &published);
+    let lost: Vec<u64> = runner.w.lost.iter().map(|id| id.get()).collect();
+    let [id] = *lost.as_slice() else {
+        panic!("one transaction is lost: {lost:?}");
+    };
     let txid = |n| lsr_ltx::Txid::new(n).unwrap();
-    let mut runner = Runner::configured(Seed::new(1), &Opts::default());
-    runner.w.lost.insert(txid(5));
+    let gap = |have, next| lsr_core::PlanOutcome::Gap {
+        have_through: txid(have),
+        next_starts: txid(next),
+    };
+    let before = runner.w.remote_recorder.len();
     for (target, have, next, explained) in [
-        (Latest, 4, 6, true),
-        (To(txid(7)), 4, 6, false),
-        (Latest, 3, 6, false),
-        (Latest, 4, 7, false),
-        (Latest, 5, 6, false),
+        (Latest, id - 1, id + 1, true),
+        (To(txid(id + 2)), id - 1, id + 1, false),
+        (Latest, id - 2, id + 1, false),
+        (Latest, id - 1, id + 2, false),
+        (Latest, id, id + 1, false),
     ] {
-        let gap = lsr_core::PlanOutcome::Gap {
-            have_through: txid(have),
-            next_starts: txid(next),
-        };
         assert_eq!(
-            runner.gap_over_lost(target, &gap),
+            runner.gap_over_lost(before, target, &gap(have, next)),
             explained,
             "{target:?}: {have} to {next}"
         );
     }
+    // A snapshot puts the transaction again: a restore begun since has no such excuse.
+    apply(
+        &mut runner,
+        &[Op::Settle, Op::ClockJump(60_000), Op::Settle],
+    );
+    let after = runner.w.remote_recorder.len();
+    let over = gap(id - 1, id + 1);
+    assert!(runner.gap_over_lost(before, Latest, &over));
+    assert!(!runner.gap_over_lost(after, Latest, &over));
 }

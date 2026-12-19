@@ -264,7 +264,8 @@ fn put_twice(first: Put, second: Put) -> Overwritten {
     let at = runner.w.remote_recorder.len();
     let now = put(second);
     let sent =
-        crate::oracle::sent_twice_of(&runner.w.model, &runner.w.remote_recorder, &[key]).remove(0);
+        crate::oracle::sent_twice_of(&runner.w.model, &runner.w.remote_recorder, &[key], None)
+            .remove(0);
     let commits: Vec<_> = sent.contents.iter().map(|(_, commit)| *commit).collect();
     let of = |put: Put| Some(runner.w.model.commits()[put.of].id);
     assert_eq!(commits, [of(first), of(second)]);

@@ -24,7 +24,7 @@ use lsr_core::{
 use lsr_ltx::{Timestamp, Txid};
 
 use super::as_of::Judge;
-use super::{Checked, PathAnswer, Violation, bug_fault, first_diff};
+use super::{Checked, PastKey, PathAnswer, Violation, bug_fault, first_diff};
 use crate::contract::chains::minimal;
 use crate::store::{RecorderEvent, RecorderLog};
 
@@ -59,13 +59,13 @@ pub(super) fn stale_files(
         .collect()
 }
 
-/// A key an outside deletion of staging let be sent with two contents whose replica copy holds
-/// the older one, the put that was in doubt (`docs/decisions/D435.md`). The files put after the
-/// deletion were built on the newer content, so a restore past the key's id, up to the next
-/// snapshot, builds a database no commit had: the cost D435 accepts for restores through the key.
-/// Such a restore is judged as the same restore over a copy of the replica with the newer
-/// content put back (`docs/decisions/D463.md`), so every other file on its path is still held
-/// to the commit it covers.
+/// A key sent with two contents whose replica copy holds the older one, the put that was in
+/// doubt. The later files were built on the newer content, so a restore past the key's id, up to
+/// the next snapshot, builds a database no commit had: what D435 accepts after an outside deletion
+/// of staging, and `docs/decisions/D716.md` after an earlier process's late put, each under its
+/// own conditions ([`PastKey`]). Such a restore is judged as the same restore over a copy of the
+/// replica with the newer content put back (`docs/decisions/D463.md`), so every other file on its
+/// path is still held to the commit it covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OlderHeld {
     /// The key.
@@ -77,13 +77,27 @@ pub struct OlderHeld {
     /// The end of the first snapshot (level 9) at or past the key's id, which a restore that
     /// far starts from instead of reading the key.
     pub until: Option<Txid>,
+    /// The limit that allows a restore past the key, or none.
+    pub past: Option<PastKey>,
 }
 
 impl OlderHeld {
-    /// Whether a restore that reached `reached` passed through the key.
+    /// The limit that allows a restore of `target` that reached `reached` through the key:
+    /// none when it did not pass the key, or when no accepted limit covers it.
     #[must_use]
-    pub fn passes(&self, reached: Txid) -> bool {
-        self.key.range().max() < reached && self.until.is_none_or(|until| reached < until)
+    pub fn passes(&self, target: RestoreTarget, reached: Txid) -> Option<PastKey> {
+        let through =
+            self.key.range().max() < reached && self.until.is_none_or(|until| reached < until);
+        self.allows(target).filter(|_| through)
+    }
+
+    /// The limit that allows a restore of `target` to read the key's older content at all.
+    #[must_use]
+    pub fn allows(&self, target: RestoreTarget) -> Option<PastKey> {
+        self.past.filter(|past| match past {
+            PastKey::OutsideHand | PastKey::NoCreateOnly => true,
+            PastKey::FreedByRetention => target != RestoreTarget::Latest,
+        })
     }
 
     /// The same restore of `target` over a copy of `remote` (listed as `files`) whose key holds
@@ -173,6 +187,7 @@ pub(crate) fn older_held(
             held: digest,
             newer,
             until,
+            past: sent.past,
         });
     }
     Ok(out)
@@ -304,11 +319,13 @@ impl Judge<'_> {
         Ok(())
     }
 
-    /// Whether a file of `chain` that an outside deletion of staging excuses holds, as the
-    /// replica has it now, the older of its two contents.
+    /// Whether a file of `chain` holds, as the replica has it now, the older of its two contents
+    /// under a limit that allows a restore past it ([`PastKey`]).
     pub(super) fn holds_other_content(&self, chain: &[FileKey]) -> Result<bool, Violation> {
         let older = older_held(self.remote, self.files, self.sent_twice)?;
-        Ok(chain.iter().any(|key| older.iter().any(|o| o.key == *key)))
+        Ok(older
+            .iter()
+            .any(|o| o.past.is_some() && chain.contains(&o.key)))
     }
 
     /// A fresh store holding `chain`'s files, each with the bytes and the created-at time the
