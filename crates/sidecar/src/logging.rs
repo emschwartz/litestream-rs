@@ -668,6 +668,7 @@ fn engine_line(event: &EngineEvent) -> Option<Line> {
             vec![
                 ("key", key.to_string().into()),
                 ("why", seam.to_string().into()),
+                ("remedy", crate::health::SEAM_REMEDY.into()),
             ],
         ),
         EngineEvent::CorruptInput { key, seam: None } => (

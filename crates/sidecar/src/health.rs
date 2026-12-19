@@ -176,7 +176,11 @@ pub(crate) const fn cause_name(cause: DegradedCause) -> &'static str {
     }
 }
 
-/// A degraded cause in full: the text of a refused bucket, which says what to do; the store's
+/// What ends the refusals over two level-0 files that do not line up (`docs/decisions/D718.md`).
+pub(crate) const SEAM_REMEDY: &str = "the next level-9 snapshot makes the latest restore work \
+     again, and if merges are still refused after it, restarting lsr lets them go on";
+
+/// A degraded cause in full: the text of a refused bucket or of a file that cannot be used, which says what to do; the store's
 /// error code for a refused request (`denial`, from `Health::denial`); else the cause with its
 /// numbers. A refusal's message stays out: `/healthz` answers without authentication, and a
 /// provider's message can name the account, the role and the bucket. The log carries it.
@@ -186,6 +190,10 @@ pub(crate) fn cause_detail(cause: DegradedCause, denial: Option<&Denial>) -> Str
         (DegradedCause::StoreDenied, Some(denial)) => {
             denial.code().unwrap_or("denied, no code given").to_owned()
         }
+        (DegradedCause::RemoteCorrupt, _) => format!(
+            "a file on the replica cannot be used. If the log says that it does not follow the file \
+             before it: {SEAM_REMEDY}"
+        ),
         _ => cause
             .refusal()
             .map_or_else(|| format!("{cause:?}"), |why| why.to_string()),
@@ -504,6 +512,16 @@ mod tests {
             after.contains("litestream_db_size{db=\"/app.db\"} 8192\n"),
             "{after}"
         );
+    }
+
+    /// The log and `/healthz` both say what ends a refusal over a replaced file, the restart
+    /// included: waiting for a snapshot alone may not.
+    #[test]
+    fn a_corrupt_replica_file_is_reported_with_what_ends_the_refusal() {
+        let detail = cause_detail(DegradedCause::RemoteCorrupt, None);
+        assert!(detail.contains(SEAM_REMEDY), "{detail}");
+        assert!(SEAM_REMEDY.contains("next level-9 snapshot"));
+        assert!(SEAM_REMEDY.contains("restarting lsr"));
     }
 
     /// One name for every access refusal, and the store's own words beside it: the provider's

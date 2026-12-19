@@ -85,7 +85,7 @@ pub(crate) enum BrokenLink {
     "continues the WAL at byte {} of generation {:08x}-{:08x}, but the file before it, {previous}, \
      covers {} bytes from byte {} of generation {:08x}-{:08x}: one of the two was replaced by other \
      content, so together they are no state of the database. Transactions before {} still restore, \
-     and so do the latest state and later ones once the next snapshot is on the replica",
+     and so do the latest state and later ones once the next level-9 snapshot is on the replica",
     starts.offset(), starts.salts().0, starts.salts().1,
     ended.size(), ended.offset(), ended.salts().0, ended.salts().1,
     previous.range().min()

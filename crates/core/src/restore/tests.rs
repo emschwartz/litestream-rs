@@ -267,7 +267,7 @@ fn a_file_that_does_not_continue_the_wal_is_refused_and_the_error_says_what_to_d
          0000/0000000000000002-0000000000000002.ltx, covers 536 bytes from byte 1104 of generation \
          00000007-00000009: one of the two was replaced by other content, so together they are no \
          state of the database. Transactions before 0000000000000002 still restore, and so do the \
-         latest state and later ones once the next snapshot is on the replica"
+         latest state and later ones once the next level-9 snapshot is on the replica"
     );
     assert_eq!(sink.published(), None);
 

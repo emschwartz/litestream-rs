@@ -217,6 +217,7 @@ fn an_input_that_does_not_follow_the_one_before_it_names_both_files() {
     );
     assert!(text.contains(&line), "{text}");
     assert!(text.contains(&staged(5).to_string()));
+    assert!(text.contains(crate::health::SEAM_REMEDY), "{text}");
 }
 
 /// The line for the application's checkpoints says a checkpoint ran only when one did: a WAL
