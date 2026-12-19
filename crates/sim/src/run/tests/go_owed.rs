@@ -30,17 +30,26 @@ fn only_a_step_that_failed_on_the_disk_puts_the_stop_off() {
 /// by; every other tick's listing is maintenance's (docs/decisions/D727.md).
 #[test]
 fn only_an_upload_tick_has_the_uploaders_listing() {
+    let degraded = |cause| Event::Degraded {
+        task: Task::Upload,
+        cause,
+        since: Timestamp::from_unix_millis(1),
+        until: Timestamp::from_unix_millis(2),
+    };
     let uploads = [
         Event::Uploaded(lsr_core::Did::Listed { newest: None }),
         Event::Resnapshot(lsr_core::SnapshotCause::NewestStagedFileUnreadable),
         retrying(Fault::StagedLost),
         Event::TakeoverWanted(lsr_core::TakeoverRecord::through(Txid::MIN)),
+        degraded(DegradedCause::StoreDenied),
     ];
     for event in &uploads {
         assert!(uploader_listed(Some(event)), "{event:?}");
     }
     let events = [
         Event::Idle,
+        Event::Resnapshot(lsr_core::SnapshotCause::GenerationChanged),
+        degraded(DegradedCause::RemoteRegressed),
         Event::Retrying {
             waits: Waits::Task(Task::Maintenance),
             fault: Fault::StoreTransient,

@@ -4904,14 +4904,16 @@ mod remote_s3;
 mod staging_fs;
 /// Whether a tick's listings were the uploader's: one task runs a tick, and this one's event is an
 /// upload step that went through, or that listed and then failed on the file it sends next or
-/// dropped it (`docs/decisions/D727.md`). The sync step snapshots again too, and pruning wants a
-/// takeover record too; neither lists the replica.
+/// dropped it (`docs/decisions/D727.md`). A sync step snapshots again for other causes, and can
+/// follow maintenance's own listing (a snapshot's proof). Pruning wants a takeover record too, and
+/// lists nothing. A replica that lost files is reported on the upload task by maintenance's listing
+/// as well, so that report is never taken for the uploader's.
 const fn uploader_listed(event: Option<&Event>) -> bool {
     matches!(
         event,
         Some(
             Event::Uploaded(_)
-                | Event::Resnapshot(_)
+                | Event::Resnapshot(lsr_core::SnapshotCause::NewestStagedFileUnreadable)
                 | Event::TakeoverWanted(_)
                 | Event::Retrying {
                     waits: lsr_core::Waits::Task(Task::Upload)
@@ -4919,6 +4921,10 @@ const fn uploader_listed(event: Option<&Event>) -> bool {
                     ..
                 }
         )
+    ) || matches!(
+        event,
+        Some(Event::Degraded { task: Task::Upload, cause, .. })
+            if !matches!(cause, DegradedCause::RemoteRegressed)
     )
 }
 
