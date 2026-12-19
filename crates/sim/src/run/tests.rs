@@ -1,9 +1,12 @@
 use super::*;
 
+mod corrupt_report;
 mod go_owed;
 mod held_back;
+mod in_flight;
 mod late;
 mod late_landing;
+mod late_page_size;
 mod late_put;
 mod lost_again;
 mod newer_landing;
@@ -441,4 +444,115 @@ fn the_counter_excuse_rests_on_the_counters_alone() {
     assert!(excuses(&database(3, 9), Some(&unreadable), true));
     assert!(excuses(&database(3, 9), None, true));
     assert!(!excuses(&database(3, 9), None, false));
+}
+
+/// A step that takes files from the replica and finds none to take excuses nothing: the replica
+/// going back by another hand afterwards still fails.
+#[test]
+fn a_removal_that_took_nothing_excuses_no_regression() {
+    let commit = Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let mut runner = Runner::configured(
+        Seed::new(1),
+        &Opts {
+            drawn: true,
+            ..Opts::default()
+        },
+    );
+    for op in [
+        commit.clone(),
+        Op::Settle,
+        Op::ShutdownWithSnapshot,
+        commit,
+        Op::UntilPublished,
+    ] {
+        runner.apply(&op).unwrap();
+    }
+    runner
+        .judge_history(crate::history::Ask::default())
+        .unwrap();
+    let level_zero: Vec<_> = (runner.w.remote_level_zero().unwrap().iter())
+        .map(|info| info.key)
+        .collect();
+    runner.w.remote_delete(&level_zero).unwrap();
+    runner
+        .apply(&Op::Remote(crate::generate::RemoteOp::RemoveUnrecognized))
+        .unwrap();
+    let judged = runner.judge_history(crate::history::Ask::default());
+    assert!(
+        matches!(
+            judged,
+            Err(Violation::History(
+                lsr_history::Anomaly::WentBackwards { .. }
+            ))
+        ),
+        "{judged:?}"
+    );
+}
+
+/// A gap a restore in flight reports is excused only when a rollback took every transaction in it
+/// and none was put again before the restore began, and never for a restore to a transaction it
+/// could plan when it began.
+#[test]
+fn a_gap_is_explained_only_by_a_lost_transaction_inside_it() {
+    use lsr_core::RestoreTarget::{Latest, Txid as To};
+    let commit = || Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let mut runner = Runner::configured(
+        Seed::new(1),
+        &Opts {
+            allow_stop: true,
+            ..Opts::default()
+        },
+    );
+    let apply = |runner: &mut Runner, ops: &[Op]| {
+        for op in ops {
+            runner.apply(op).unwrap_or_else(|v| panic!("{op:?}: {v}"));
+        }
+    };
+    let published = [commit(), Op::UntilPublished];
+    for _ in 0..3 {
+        apply(&mut runner, &published);
+    }
+    apply(
+        &mut runner,
+        &[Op::Remote(crate::generate::RemoteOp::RollBack)],
+    );
+    apply(&mut runner, &published);
+    let lost: Vec<u64> = runner.w.lost.iter().map(|id| id.get()).collect();
+    let [id] = *lost.as_slice() else {
+        panic!("one transaction is lost: {lost:?}");
+    };
+    let txid = |n| lsr_ltx::Txid::new(n).unwrap();
+    let gap = |have, next| lsr_core::PlanOutcome::Gap {
+        have_through: txid(have),
+        next_starts: txid(next),
+    };
+    let before = runner.w.remote_recorder.len();
+    for (target, have, next, explained) in [
+        (Latest, id - 1, id + 1, true),
+        (To(txid(id + 2)), id - 1, id + 1, false),
+        (Latest, id - 2, id + 1, false),
+        (Latest, id - 1, id + 2, false),
+        (Latest, id, id + 1, false),
+    ] {
+        assert_eq!(
+            runner.gap_over_lost(before, target, &gap(have, next)),
+            explained,
+            "{target:?}: {have} to {next}"
+        );
+    }
+    // A snapshot puts the transaction again: a restore begun since has no such excuse.
+    apply(
+        &mut runner,
+        &[Op::Settle, Op::ClockJump(60_000), Op::Settle],
+    );
+    let after = runner.w.remote_recorder.len();
+    let over = gap(id - 1, id + 1);
+    assert!(runner.gap_over_lost(before, Latest, &over));
+    assert!(!runner.gap_over_lost(after, Latest, &over));
 }

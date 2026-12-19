@@ -1927,6 +1927,13 @@ impl RecorderLog {
         s.seq
     }
 
+    /// Notes `key` as one a later process sent again ([`Self::resent_later`]), as a test's stand-in
+    /// for it.
+    #[cfg(test)]
+    pub(crate) fn note_resent_later(&self, key: FileKey) {
+        lock(&self.state).resent_later.push(key);
+    }
+
     /// Where among the events each put stands whose sender was told it failed or was wrong: the
     /// engine may delete what that one put left.
     #[must_use]

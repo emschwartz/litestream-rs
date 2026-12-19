@@ -1302,13 +1302,20 @@ impl World {
     /// since the engine deletes what it left; a later put under the same name does.
     #[must_use]
     pub fn still_lost(&self) -> BTreeSet<Txid> {
+        self.still_lost_before(usize::MAX)
+    }
+
+    /// [`Self::still_lost`], counting only the puts among the recorder's first `end` events: what
+    /// a restore that began then could not find.
+    #[must_use]
+    pub fn still_lost_before(&self, end: usize) -> BTreeSet<Txid> {
         if self.lost_at.is_empty() {
             return BTreeSet::new();
         }
         let events = self.remote_recorder.events();
         let doubted = self.remote_recorder.doubted_puts();
         let put_since = |txid: Txid, at: usize| {
-            let mut since = events.iter().enumerate().skip(at);
+            let mut since = events.iter().enumerate().take(end).skip(at);
             since.any(|(place, event)| match event {
                 crate::RecorderEvent::Put { key, .. } => {
                     key.range().min() <= txid
