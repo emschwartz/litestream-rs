@@ -1077,11 +1077,11 @@ fn held_requests_of_the_same_bytes_land_with_their_own_begun_times() {
     assert_eq!(begun, vec![1_000, 3_000]);
 }
 
-/// A rollback ends what a key may hold, and settles a put of it that was in doubt, unless the
-/// bucket still holds a put of the key to land later: then every content counts on, and other
-/// pages sent under the key race it (docs/decisions/D724.md).
+/// A rollback ends what a key held, and settles a put of it that was in doubt, unless the bucket
+/// still holds that put to land later: other pages sent under the key then race it
+/// (docs/decisions/D724.md).
 #[test]
-fn a_rollback_takes_a_content_for_good_only_with_no_put_held_to_land() {
+fn a_rollback_settles_a_put_in_doubt_only_with_none_held_to_land() {
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum First {
         Answered,
@@ -1118,6 +1118,7 @@ fn a_rollback_takes_a_content_for_good_only_with_no_put_held_to_land() {
     for first in [First::Answered, First::LandedUnanswered] {
         assert_eq!(run(first), (1, vec![]), "{first:?}");
     }
+    // Nothing had landed when the rollback came, so no event came before it.
     assert_eq!(run(First::HeldToLand), (0, vec![key]));
 }
 
