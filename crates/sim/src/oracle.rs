@@ -985,8 +985,8 @@ pub(crate) fn put_commit(
 
 /// The keys among `deleted` that the recorder shows put with two contents, each with them. A
 /// content a bucket rollback took for good is none of them (`docs/decisions/D724.md`), but for one
-/// case: the only content sent or landed since is older than it, so an old put landed under the
-/// name the rollback freed. The files after the key may be built on the one it took
+/// case: the only content since is older than it and landed late, so an old put took the name the
+/// rollback freed. The files after the key may be built on the one it took
 /// (`docs/decisions/D718.md`).
 pub(crate) fn sent_twice_of(
     model: &Model,
@@ -998,6 +998,7 @@ pub(crate) fn sent_twice_of(
     for key in deleted {
         let mut contents: Vec<(u64, Option<CommitId>)> = Vec::new();
         let mut taken: Option<(u64, Option<CommitId>)> = None;
+        let mut sent_since = false;
         let since = recorder.held_since(key);
         for (at, event) in events.iter().enumerate() {
             let RecorderEvent::Put {
@@ -1018,12 +1019,16 @@ pub(crate) fn sent_twice_of(
             };
             if at < since {
                 taken = Some(content());
-            } else if !contents.iter().any(|(d, _)| d == digest) {
+                continue;
+            }
+            sent_since |= !recorder.put_landed_late(at);
+            if !contents.iter().any(|(d, _)| d == digest) {
                 contents.push(content());
             }
         }
         if let ([(_, Some(landed))], Some((_, Some(newer)))) = (contents.as_slice(), taken)
             && *landed < newer
+            && !sent_since
         {
             contents.extend(taken);
         }
@@ -1033,13 +1038,17 @@ pub(crate) fn sent_twice_of(
                 .filter_map(|(digest, commit)| commit.map(|commit| (commit, *digest)))
                 .max_by_key(|(commit, _)| *commit)
                 .and_then(|(_, digest)| recorder.body(key, digest));
-            // Every level-9 snapshot the bucket ever took, whatever retention deleted since: once
-            // one ends at or past the key, a restore that far has had a chain that skips the key.
+            // Every level-9 snapshot the bucket ever took, whatever retention deleted since, but for
+            // one a bucket rollback took: once one ends at or past the key, a restore that far has
+            // had a chain that skips the key.
             let id = key.range().max();
             let snapshot = events
                 .iter()
-                .filter_map(|event| match event {
-                    RecorderEvent::Put { key, .. } if key.level().is_snapshot() => {
+                .enumerate()
+                .filter_map(|(at, event)| match event {
+                    RecorderEvent::Put { key, .. }
+                        if key.level().is_snapshot() && at >= recorder.held_since(key) =>
+                    {
                         Some(key.range().max())
                     }
                     RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,

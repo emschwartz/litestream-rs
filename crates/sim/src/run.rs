@@ -2923,7 +2923,11 @@ impl Runner {
     /// two headers show it, and one of the two holds the older of two contents sent under its key
     /// (`docs/decisions/D718.md`).
     fn replaced_input(&self, key: FileKey) -> Result<bool, Violation> {
-        let Some(previous) = self.corrupt_previous else {
+        let follows = |previous: &FileKey| {
+            previous.level() == lsr_core::Level::ZERO
+                && previous.range().max().next() == Some(key.range().min())
+        };
+        let Some(previous) = self.corrupt_previous.filter(follows) else {
             return Ok(false);
         };
         let seam = [previous, key];

@@ -301,6 +301,10 @@ fn with_the_merged_file_gone_latest_is_refused_and_no_merge_takes_the_old_file()
     (r.corrupt_input, r.corrupt_previous) = (Some(key(7)), Some(key(6)));
     r.judge_corrupt_report(lsr_core::Task::Maintenance)
         .unwrap_err();
+    // Nor one that compares the replaced file with another than the next.
+    (r.corrupt_input, r.corrupt_previous) = (Some(key(7)), Some(key(5)));
+    r.judge_corrupt_report(lsr_core::Task::Maintenance)
+        .unwrap_err();
     // Nor a report about the second file that gives another reason.
     (r.corrupt_input, r.corrupt_previous) = (Some(key(6)), None);
     r.judge_corrupt_report(lsr_core::Task::Maintenance)

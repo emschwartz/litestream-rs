@@ -1000,31 +1000,47 @@ fn a_content_a_rollback_took_for_good_is_not_one_of_the_two() {
     assert_eq!(contents(false), [3]);
 }
 
-/// An older content that lands after a rollback took the newer one is told from it: later files
-/// may be built on the one that went. A newer content put after a rollback took the older one is
-/// the only one the key may hold (docs/decisions/D718.md, D724.md).
+/// Lands `bytes` under `key` from a request that had failed.
+fn land(f: &Fixture, key: FileKey, bytes: &[u8]) {
+    let range = key.range();
+    put(&f.raw, 0, range.min().get(), range.max().get(), bytes);
+    let late = Some((bytes.to_vec(), None, lsr_core::WriteMode::New));
+    f.recorder.landed_late(vec![(key, late)]);
+}
+
+/// An older content that lands late after a rollback took the newer one is told from it: later
+/// files may be built on the one that went. One the engine sends then is its own doing, and a
+/// newer content put after a rollback took the older one is the only one the key may hold
+/// (docs/decisions/D718.md, D724.md). A snapshot the rollback took covers the key no more.
 #[test]
 fn an_older_content_landing_after_a_rollback_took_the_newer_is_one_of_two() {
-    let contents = |older_lands: bool| {
+    let key = fkey(0, 2, 2);
+    let newer = ltx_pages(2, 2, TWO_PAGES[1], Some(origin(2, 2)));
+    let sent = |then: &dyn Fn(&Fixture)| {
         let f = two_page_fixture();
-        let key = fkey(0, 2, 2);
-        if !older_lands {
-            put(&f.store, 0, 2, 2, &older_two());
-        }
-        f.recorder.rolled_back(&[key], true);
-        let newer = ltx_pages(2, 2, TWO_PAGES[1], Some(origin(2, 2)));
         put(
             &f.store,
-            0,
+            9,
+            1,
             2,
-            2,
-            &if older_lands { older_two() } else { newer },
+            &ltx_pages(1, 2, &[(1, 11), (2, 21)], None),
         );
-        let sent = sent_twice_of(&f.model, &f.recorder, &[key]);
-        sent.iter().map(|s| s.contents.len()).collect::<Vec<_>>()
+        f.recorder.rolled_back(&[key, fkey(9, 1, 2)], true);
+        then(&f);
+        sent_twice_of(&f.model, &f.recorder, &[key])
     };
-    assert_eq!(contents(true), [2]);
-    assert!(contents(false).is_empty());
+    let late = sent(&|f| land(f, key, &older_two()));
+    let [one] = late.as_slice() else {
+        panic!("{late:?}");
+    };
+    assert_eq!((one.contents.len(), one.snapshot), (2, None));
+    assert!(sent(&|f| put(&f.store, 0, 2, 2, &older_two())).is_empty());
+    assert!(sent(&|f| put(&f.store, 0, 2, 2, &newer)).is_empty());
+    let both = sent(&|f| {
+        land(f, key, &older_two());
+        put(&f.store, 0, 2, 2, &older_two());
+    });
+    assert!(both.is_empty(), "{both:?}");
 }
 
 /// The same with the older content at the newest id: it does not continue the file before it, so
@@ -1037,7 +1053,7 @@ fn a_refusal_at_the_replaced_key_is_judged_by_the_newer_commit() {
     block_on(f.raw.delete(&keys)).unwrap();
     f.recorder.rolled_back(&keys, true);
     let older = ltx_pages(3, 3, TWO_PAGES[1], Some(origin(2, 2)));
-    put(&f.store, 0, 3, 3, &older);
+    land(&f, fkey(0, 3, 3), &older);
     let sent = sent_twice_of(&f.model, &f.recorder, &keys);
     let remote = crate::remote::Bucket::Mem(f.raw.clone());
     let lost = BTreeSet::from([txid(3), txid(4)]);

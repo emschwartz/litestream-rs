@@ -1605,6 +1605,8 @@ struct TapState {
     rejected: Vec<FileKey>,
     // Where in `events` each put stands whose sender was told it failed or was wrong.
     doubted_puts: BTreeSet<usize>,
+    // The places of the puts that landed after their request had failed.
+    late_puts: BTreeSet<usize>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
     listed: Listed,
     // By key, since [`RecorderLog::take_whole_reads`] last took them: the bytes read in one run
@@ -1865,6 +1867,12 @@ impl RecorderLog {
                 }
             }
         });
+    }
+
+    /// Whether the put at `place` landed after its request had failed ([`Self::landed_late`]).
+    #[must_use]
+    pub fn put_landed_late(&self, place: usize) -> bool {
+        lock(&self.state).late_puts.contains(&place)
     }
 
     /// Where the events that can still say what `key` holds begin: past the last rollback that
@@ -2162,6 +2170,7 @@ impl RecorderLog {
                 s.filled(&key);
                 s.events.push(event);
                 s.doubted_puts.insert(place);
+                s.late_puts.insert(place);
             }
             // A held request that landed and changed nothing names no key: once the bucket holds
             // none, no put in doubt is left.
