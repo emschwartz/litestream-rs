@@ -239,6 +239,13 @@ impl FaultState {
         });
     }
 
+    /// Notes that the put of `key` the recorder just took is reported failed or wrong.
+    fn note_doubted(&self, key: &FileKey) {
+        if let Some(log) = &self.positions {
+            log.doubt_newest_put(key);
+        }
+    }
+
     fn count(&mut self, op: StoreOp) -> &mut u32 {
         match op {
             StoreOp::List => &mut self.lists,
@@ -1124,6 +1131,7 @@ impl<U: Upload> FaultsUpload<U> {
             }
             Verdict::AfterPublish(err) => {
                 self.inner.commit().await?;
+                lock(&self.state).note_doubted(&self.key);
                 if let Some(volatile) = &self.volatile {
                     volatile.mark_volatile(self.key);
                 }
@@ -1131,6 +1139,7 @@ impl<U: Upload> FaultsUpload<U> {
             }
             Verdict::SizeMismatch => {
                 let mut info = self.inner.commit().await?;
+                lock(&self.state).note_doubted(&self.key);
                 // Not damage the store hid: it said the size, so the engine is
                 // told. A level-0 write must not delete it (a delete whose answer
                 // is lost may land after the key was written again), so the short
@@ -1155,10 +1164,12 @@ impl<U: Upload> FaultsUpload<U> {
             }
             Verdict::Checksum => {
                 self.inner.commit().await?;
+                lock(&self.state).note_doubted(&self.key);
                 Err(checksum_mismatch(self.key))
             }
             Verdict::Corrupt => {
                 let info = self.inner.commit().await?;
+                lock(&self.state).note_doubted(&self.key);
                 if let Some(raw) = &self.raw {
                     damage(raw, &info).await?;
                     lock(&self.state).damaged.push(info.key);
@@ -1592,6 +1603,8 @@ struct TapState {
     late: Option<Late>,
     // Objects a commit reported failed that the bucket took all the same.
     rejected: Vec<FileKey>,
+    // Where in `events` each put stands whose sender was told it failed or was wrong.
+    doubted_puts: BTreeSet<usize>,
     // What listings answered since [`RecorderLog::take_listed`] last took it.
     listed: Listed,
     // By key, since [`RecorderLog::take_whole_reads`] last took them: the bytes read in one run
@@ -1852,6 +1865,23 @@ impl RecorderLog {
         s.seq
     }
 
+    /// Where among the events each put stands whose sender was told it failed or was wrong: the
+    /// engine may delete what that one put left.
+    #[must_use]
+    pub fn doubted_puts(&self) -> BTreeSet<usize> {
+        lock(&self.state).doubted_puts.clone()
+    }
+
+    /// Marks the newest put of `key` as one whose sender is told it failed or was wrong.
+    pub fn doubt_newest_put(&self, key: &FileKey) {
+        self.with(|s| {
+            let newest = s.events.iter().rposition(
+                |event| matches!(event, RecorderEvent::Put { key: put, .. } if put == key),
+            );
+            s.doubted_puts.extend(newest);
+        });
+    }
+
     /// Notes `key` as one whose commit the store reported failed, as a test's stand-in for it.
     #[cfg(test)]
     pub(crate) fn note_rejected(&self, key: FileKey) {
@@ -2020,6 +2050,8 @@ impl RecorderLog {
         self.with(|s| {
             let (at, high) = s.times();
             for (key, now) in changes {
+                // The sender of a request that landed late was told nothing, or that it failed.
+                let place = s.events.len();
                 let event = match now {
                     None => {
                         s.deleted(vec![key]);
@@ -2045,6 +2077,7 @@ impl RecorderLog {
                     }
                 };
                 s.events.push(event);
+                s.doubted_puts.insert(place);
             }
             // A held request that landed and changed nothing names no key: once the bucket holds
             // none, no put in doubt is left.
@@ -2731,6 +2764,10 @@ impl<S: ObjectStore> TapUpload<S> {
                 s.counts.committed_bytes = s.counts.committed_bytes.saturating_add(wrote);
                 s.counted_whole.insert(open_id);
                 let (at, high) = s.times();
+                if outcome.is_err() {
+                    let place = s.events.len();
+                    s.doubted_puts.insert(place);
+                }
                 s.events.push(RecorderEvent::Put {
                     key,
                     mode,

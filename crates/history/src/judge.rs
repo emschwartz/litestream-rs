@@ -430,6 +430,19 @@ impl Judge {
         let nodes = Self::found(log, target, digest)?;
         let newest = nodes.last().copied().unwrap_or(NodeId::ROOT);
         if log.clock_went_back() {
+            // A commit begun after the last step and at or after the instant has a later stamp
+            // than the instant on one clock that only went forward. An older commit has no time to
+            // compare.
+            let after = |n: &NodeId| {
+                log.since_last_step(*n) && log.begun_at(*n).is_some_and(|at| at >= instant)
+            };
+            if nodes.iter().all(after) {
+                return Err(Anomaly::AsOfTooNew {
+                    instant,
+                    node: newest.get(),
+                    begun: log.begun_at(newest).unwrap_or(i64::MAX),
+                });
+            }
             self.counts.as_of_untimed = self.counts.as_of_untimed.saturating_add(1);
             return Ok(newest);
         }
