@@ -34,6 +34,7 @@ fn only_an_upload_tick_has_the_uploaders_listing() {
         Event::Uploaded(lsr_core::Did::Listed { newest: None }),
         Event::Resnapshot(lsr_core::SnapshotCause::NewestStagedFileUnreadable),
         retrying(Fault::StagedLost),
+        Event::TakeoverWanted(lsr_core::TakeoverRecord::through(Txid::MIN)),
     ];
     for event in &uploads {
         assert!(uploader_listed(Some(event)), "{event:?}");
