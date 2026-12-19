@@ -3011,14 +3011,7 @@ impl Runner {
         if !self.go_watch || booting || skipped || self.remote_read_faults() != read_faults {
             return Ok(());
         }
-        let failed_locally = staging_fired
-            && matches!(
-                stats.event,
-                Some(Event::Retrying {
-                    fault: lsr_core::Fault::LocalIo,
-                    ..
-                })
-            );
+        let failed_locally = staging_fired && failed_on_disk(stats.event.as_ref());
         let wrote = stats.remote.begins > 0 || stats.remote.commits > 0;
         // An upload of the engine's own file may have gone up before the listing that failed.
         let maintained =
@@ -4904,6 +4897,18 @@ const fn still_imposed(stall: lsr_core::Stall) -> bool {
 
 mod remote_s3;
 mod staging_fs;
+/// Whether a tick's event is a step that failed on the disk staging is on: a failed read or
+/// write, or no room left (`docs/decisions/D726.md`).
+const fn failed_on_disk(event: Option<&Event>) -> bool {
+    matches!(
+        event,
+        Some(Event::Retrying {
+            fault: lsr_core::Fault::LocalIo | lsr_core::Fault::LocalDiskFull,
+            ..
+        })
+    )
+}
+
 /// Whether D609 lets a boot carry on above the replica's files, so no stop is owed: only over a
 /// new working folder, and then when the counter in the database image `local` (pages of `size`
 /// bytes) is at or above the restored replica's, or the replica's cannot be read (nothing to
