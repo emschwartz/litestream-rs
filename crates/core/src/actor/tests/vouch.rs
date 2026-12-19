@@ -1163,7 +1163,38 @@ fn a_rolled_back_id_put_again_with_its_answer_lost_is_not_another_writers() {
     assert_eq!(super::restored(&rig), 2);
 }
 
-/// The same of a compaction output: the rollback takes level 1's file of id 2 as well, the
+/// A bucket rollback takes a transaction this process put, and the put again fails before anything
+/// is sent. What stands at the id then is another writer's, so the engine still holds the length
+/// of its own put against it, and stops at maintenance's next listing.
+#[test]
+fn a_rolled_back_id_whose_put_again_never_left_is_still_judged() {
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    let own = Rig::files(&rig.remote, Level::ZERO);
+    roll_back_to_before(&rig, tx(2));
+    let err = super::transient(StoreOp::Upload);
+    rig.remote.inner.inject_failure(StoreOp::Upload, err);
+    let mut now = T0 + 60_000;
+    let retried = (0..20).any(|_| {
+        let tick = rig.tick(&mut actor, now);
+        if let Some(Next::At(at)) = next_of(&tick) {
+            now = now.max(at.unix_millis());
+        }
+        matches!(event(&tick), Some(Event::Retrying { .. }))
+    });
+    assert!(retried);
+    let mut theirs = *own
+        .iter()
+        .find(|info| info.key.range().max() == tx(2))
+        .unwrap();
+    theirs.size += 1;
+    let stopped = actor.listing_replaced(&mut |_| {}, [&theirs], ts(now));
+    assert!(matches!(stopped, Some(Tick::Stopped(_))), "{stopped:?}");
+}
+
+/// An output lost the same way as that id: the rollback takes level 1's file of id 2 as well, the
 /// output made again from the new id 2 has another length, and its answer is lost. The next
 /// listing shows this engine's own file.
 #[test]

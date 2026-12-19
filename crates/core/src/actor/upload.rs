@@ -55,9 +55,6 @@ impl Actor {
         let tick_budget = budget;
         for _ in 0..limit {
             let plan = plan_upload(&self.engine.reach.state(), self.staged());
-            if let UploadPlan::Upload(key) = plan {
-                self.engine.known.put_again(key);
-            }
             let bound = self.upload_bound(plan);
             let guard = self.guard();
             let uploaded = upload_step(
@@ -176,6 +173,14 @@ impl Actor {
         now: Timestamp,
     ) -> Tick {
         self.set_upload(failed.state);
+        // Only a commit the store left in doubt sends the uploader back to its listing, and a
+        // refused checksum may have been answered for bytes that landed.
+        if let UploadPlan::Upload(key) = plan
+            && (matches!(failed.state, UploadState::ListFirst { .. })
+                || failed.fault == Fault::UploadChecksumMismatch)
+        {
+            self.engine.known.in_doubt(key);
+        }
         // One failed read says nothing about the staged bytes: the
         // file is dropped only when a read on a later tick fails too.
         if let (Fault::StagedLost, UploadPlan::Upload(key)) = (failed.fault, plan)

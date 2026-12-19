@@ -187,7 +187,6 @@ impl Actor {
         now: Timestamp,
     ) -> Tick {
         let outcome = if let Some((inputs, level)) = job.merge() {
-            (self.engine.known).put_again(FileKey::new(level, inputs.range()));
             // Boxed, as the merge's slices are below: a merge's futures are the deepest the
             // replicator thread polls (`lsr_replica::stack`).
             let begun = Box::pin(Merging::begin(inputs, level, (env.staging, env.remote)));
@@ -247,6 +246,13 @@ impl Actor {
                 return self.ran_maintained(MaintainedEvent::Replan, now);
             }
             Outcome::Failed(err) => {
+                // A refused create-only output is a `Replan`: what the key holds is not ours.
+                if let MaintainError::Compact(CompactError::Dest(_)) = &err
+                    && let Some((inputs, level)) = job.merge()
+                {
+                    let output = FileKey::new(level, inputs.range());
+                    self.engine.known.in_doubt(output);
+                }
                 let fault = Fault::from_maintain(&err);
                 // Running a merge over a damaged input again reads every input again; Go does
                 // so once a level interval (its compaction monitor waits for the next one after
