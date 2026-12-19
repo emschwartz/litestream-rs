@@ -127,6 +127,9 @@ pub const REQUIRED: &[&str] = &[
     "send.commit_between_slices",
     "send.then_a_fault",
     "send.then_the_process_ended",
+    // A level with sources compacts them once the clock has passed every window, judged at the
+    // end of a run (docs/decisions/D705.md; ledger: compaction-closes-every-later-window-sim).
+    "later_windows.judged",
     // Gray weather (docs/decisions/D276.md): a replica call that hung until the client's
     // timeout, an endpoint that hung every upload long enough for health to be judged
     // (ledger: retry-waits-from-tick-start), a slow staging disk, a pause inside a tick

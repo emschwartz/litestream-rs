@@ -5,4 +5,4 @@ name = "compacted-file-deleted-early"
 fix = "plant"
 package = "lsr-sim"
 tests = ["retention_windows::the_windows_are_reached_and_every_kind_of_file_is_deleted"]
-unaided = 10
+unaided = 50

@@ -7,4 +7,4 @@ patch = "upload-streak-outlives-success"
 tests = [
     "actor::tests::a_failure_after_progress_waits_as_a_first_failure",
 ]
-unaided = 188
+unaided = 300

@@ -193,11 +193,12 @@ classes! {
     // Undrawn: a copy put back is an operator's act (docs/decisions/D173.md): scenarios only.
     MetaSave = "Meta.Save", Undrawn;
     MetaRestore = "Meta.Restore", Undrawn;
-    // Undrawn: the generator draws DeleteNewest, TruncateNewest and StripNewestOrigin only
-    // with the engine down (StagingDamage), never under a running engine.
+    // Undrawn: the generator draws DeleteNewest and StripNewestOrigin only with the engine down
+    // (StagingDamage), never under a running engine. A flipped byte and a cut copy it draws
+    // both ways.
     MetaDeleteNewest = "Meta.DeleteNewest", Undrawn;
     MetaFlipNewestByte = "Meta.FlipNewestByte", Once;
-    MetaTruncateNewest = "Meta.TruncateNewest", Undrawn;
+    MetaTruncateNewest = "Meta.TruncateNewest", Once;
     MetaStripNewestOrigin = "Meta.StripNewestOrigin", Undrawn;
     MetaDeleteAll = "Meta.DeleteAll", Once;
     // Undrawn: a copy put back is an operator's act (docs/decisions/D173.md): scenarios only.

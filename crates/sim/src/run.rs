@@ -4920,6 +4920,17 @@ pub fn run_ops(seed: Seed, ops: &[Op], opts: &Opts) -> Result<RunReport, Failure
             .remote_rejected
             .extend(runner.w.remote_recorder.rejected());
     }
+    // Last, so the work the jump causes is in none of the tallies above (a required mark is
+    // reached by the run, not by the check's own compactions).
+    runner
+        .later_windows_compact()
+        .map_err(|violation| Failure {
+            seed,
+            step: steps,
+            steps,
+            violation,
+            trace: std::mem::take(&mut runner.report.trace),
+        })?;
     Ok(runner.report)
 }
 
@@ -4930,6 +4941,7 @@ mod fail_stop;
 mod hold;
 mod idle;
 mod in_tick;
+mod later_windows;
 mod marks;
 mod permanent;
 mod tail;

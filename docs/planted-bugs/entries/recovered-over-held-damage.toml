@@ -7,4 +7,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["remote_corrupt::maintenance_does_not_recover_while_a_level_waits_over_a_damaged_input"]
-unaided_miss = "Found at seed 58 from c81dedb0f until ceb70c1d7, which removed the first start's bridge and cap (docs/decisions/D600.md): the run that found it failed on a level-1 file 1-3 built from them, and compactions on that seed fell from 57 to 2. Its named scenario kills it."
+unaided_miss = "Not found in 300 seeds, after the draws of docs/decisions/D732.md as before them. Found at seed 58 until ceb70c1d7, which removed the first start's bridge and cap (docs/decisions/D600.md): the run that found it failed on a level-1 file 1-3 built from them, and compactions on that seed fell from 57 to 2. Its named scenario kills it."

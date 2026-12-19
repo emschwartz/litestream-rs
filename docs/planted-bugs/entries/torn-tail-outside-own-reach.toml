@@ -10,4 +10,4 @@ package = "lsr-core"
 tests = [
     "vouch::a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_lost",
 ]
-unaided_miss = "Found at seed 29 until ceb70c1d7, through the send-again law, which D600 now excuses across processes as an accepted limit (judge.sent_again.level_zero_resent): the same seed counts the resend and fails nothing. Its named core test kills it."
+unaided_miss = "Not found in 300 seeds, after the draws of docs/decisions/D732.md as before them. Found at seed 29 until ceb70c1d7, through the send-again law, which D600 now excuses across processes as an accepted limit (judge.sent_again.level_zero_resent): the same seed counts the resend and fails nothing. Its named core test kills it."

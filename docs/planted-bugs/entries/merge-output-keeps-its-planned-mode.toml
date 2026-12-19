@@ -5,4 +5,4 @@ name = "merge-output-keeps-its-planned-mode"
 fix = "claude/bytes-untaken"
 package = "lsr-core"
 tests = ["compact::tests::an_output_not_begun_yet_writes_under_the_mode_it_is_told"]
-unaided = 248
+unaided = 52

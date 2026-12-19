@@ -7,4 +7,4 @@ package = "lsr-core"
 tests = [
     "actor::tests::sliced_snapshot::a_commit_waits_at_most_a_share_of_slices_of_a_file_and_a_snapshot_together",
 ]
-unaided = 156
+unaided = 50

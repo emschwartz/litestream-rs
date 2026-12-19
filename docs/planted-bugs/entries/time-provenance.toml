@@ -5,4 +5,4 @@ tests = [
     "plan::tests::a_fallback_created_at_does_not_date_the_next_transaction",
     "lazy::a_fallback_created_at_does_not_date_the_next_transaction",
 ]
-unaided = 188
+unaided_miss = "Not found in 300 seeds. Found at seed 47 until the draws of docs/decisions/D732.md moved the swarm's histories; its reach depended on a draw, as docs/decisions/D692.md found for the plants budgeted by a lucky seed. Its named tests kill it."
