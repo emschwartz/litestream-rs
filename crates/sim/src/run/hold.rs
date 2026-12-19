@@ -23,7 +23,7 @@ use lsr_core::{
 };
 use lsr_ltx::{Timestamp, Txid, TxidRange};
 
-use crate::generate::{Hold, WalOp};
+use crate::generate::Hold;
 use crate::history::restored_digest;
 use crate::oracle::Violation;
 use crate::reach::variant;
@@ -351,7 +351,7 @@ impl Runner {
     pub(super) fn hold(&mut self, hold: Hold, ticks: u8) -> Result<(), Violation> {
         self.report.reach.bump(format!("hold.{}", name(hold)));
         if let Hold::Wal(op) = hold {
-            return self.wal_damage_held(op, ticks);
+            return self.wal_damage_healed(op, ticks);
         }
         if hold == Hold::SecondWriter {
             return self.second_writer_judged(ticks);
@@ -603,11 +603,6 @@ impl Runner {
             }
             (Err(err), Ok(_)) => Err(wrong(format!("an error the fault does not explain: {err}"))),
         }
-    }
-
-    /// WAL damage held for `ticks` ticks, judged in the middle and at the end, then healed.
-    fn wal_damage_held(&mut self, op: WalOp, ticks: u8) -> Result<(), Violation> {
-        self.wal_damage_judged(op, ticks, true)
     }
 
     /// One drawn step of an overlapping hold, before its tick: the app commits, or the

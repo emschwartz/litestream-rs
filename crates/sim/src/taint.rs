@@ -187,6 +187,12 @@ impl Span {
         self.until.is_none()
     }
 
+    /// The range's first transaction.
+    #[must_use]
+    pub const fn first(self) -> Txid {
+        self.from
+    }
+
     /// Whether `txid` lies inside the range.
     #[must_use]
     pub fn holds(self, txid: Txid) -> bool {

@@ -3,6 +3,8 @@
 //! deleted id, the replica's copy reads torn, and the tail judge puts the course's file over it:
 //! the case `docs/decisions/D604.md` accepts.
 
+use lsr_core::RestoreTarget;
+use lsr_ltx::Txid;
 use lsr_sim::generate::{Hold, HttpFault, HttpShape, MetaOp, Op};
 use lsr_sim::run::{RunReport, run_ops};
 use lsr_sim::{AfterRestart, Opts, Seed};
@@ -226,4 +228,62 @@ fn a_stop_after_the_reads_stop_lying_before_the_replace_is_excused() {
         report.reach.get("judge.torn_replace.outside_staged_delete"),
         0
     );
+}
+
+/// Two files deleted from staging, not one, and the limit docs/decisions/D643.md documents. Every
+/// file here holds one page of a two-page database, so the course's second file 4 is as long as
+/// the replica's and nothing notices it is never uploaded; its file 5 goes over the replica's 5,
+/// which reads torn, and on the replica it follows the first file 4. A restore to 5 then exits 0
+/// with the pages of 4, and one to 6 with a database no commit left. Each judge must go on failing
+/// this by itself: no excuse covers it.
+#[test]
+fn two_files_deleted_from_staging_give_a_database_no_commit_left_and_the_judges_say_so() {
+    let mut ops = vec![Op::Shrink { pages: 6 }, Op::UntilPublished];
+    for _ in 0..4 {
+        ops.push(Op::Commit {
+            pages: 1,
+            grow: false,
+        });
+        ops.push(Op::UntilPublished);
+    }
+    ops.extend([
+        Op::Shutdown,
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Hold {
+            hold: Hold::LyingReads,
+            ticks: 12,
+        },
+        Op::Restore,
+    ]);
+    for judges in [
+        lsr_sim::Judges {
+            oracle: true,
+            history: false,
+        },
+        lsr_sim::Judges {
+            oracle: false,
+            history: true,
+        },
+    ] {
+        let opts = Opts {
+            judges,
+            ..Opts::default()
+        };
+        let failure = run_ops(Seed::new(1830), &ops, &opts).expect_err("the documented limit");
+        let at_the_key = matches!(
+            failure.violation,
+            lsr_sim::Violation::RestoreMismatch { target, .. }
+                if target == RestoreTarget::Txid(Txid::new(5).unwrap())
+        );
+        let no_commit = matches!(
+            failure.violation,
+            lsr_sim::Violation::History(lsr_history::Anomaly::NotInHistory { .. })
+        );
+        assert_eq!(
+            (at_the_key, no_commit),
+            (judges.oracle, judges.history),
+            "{failure}"
+        );
+    }
 }
