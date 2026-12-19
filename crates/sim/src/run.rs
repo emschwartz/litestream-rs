@@ -4903,9 +4903,21 @@ const fn still_imposed(stall: lsr_core::Stall) -> bool {
 mod remote_s3;
 mod staging_fs;
 /// Whether a tick's listings were the uploader's: one task runs a tick, and this one's event is an
-/// upload step that went through (`docs/decisions/D727.md`).
+/// upload step that went through, or that listed and then failed on the file it sends next
+/// (`docs/decisions/D727.md`). The sync step snapshots again too, and lists no replica.
 const fn uploader_listed(event: Option<&Event>) -> bool {
-    matches!(event, Some(Event::Uploaded(_)))
+    matches!(
+        event,
+        Some(
+            Event::Uploaded(_)
+                | Event::Resnapshot(_)
+                | Event::Retrying {
+                    waits: lsr_core::Waits::Task(Task::Upload)
+                        | lsr_core::Waits::AtOnce(Task::Upload),
+                    ..
+                }
+        )
+    )
 }
 
 /// Whether a tick's event is a step that failed on the disk staging is on: a failed read or

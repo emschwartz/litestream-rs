@@ -30,11 +30,26 @@ fn only_a_step_that_failed_on_the_disk_puts_the_stop_off() {
 /// by; every other tick's listing is maintenance's (docs/decisions/D727.md).
 #[test]
 fn only_an_upload_tick_has_the_uploaders_listing() {
-    let put = Event::Uploaded(lsr_core::Did::Listed { newest: None });
-    assert!(uploader_listed(Some(&put)));
+    let uploads = [
+        Event::Uploaded(lsr_core::Did::Listed { newest: None }),
+        Event::Resnapshot(lsr_core::SnapshotCause::NewestStagedFileUnreadable),
+        retrying(Fault::StagedLost),
+    ];
+    for event in &uploads {
+        assert!(uploader_listed(Some(event)), "{event:?}");
+    }
     let events = [
         Event::Idle,
-        retrying(Fault::StoreTransient),
+        Event::Retrying {
+            waits: Waits::Task(Task::Maintenance),
+            fault: Fault::StoreTransient,
+            until: Timestamp::from_unix_millis(1),
+        },
+        Event::Retrying {
+            waits: Waits::Level,
+            fault: Fault::StoreTransient,
+            until: Timestamp::from_unix_millis(1),
+        },
         Event::Maintained {
             event: lsr_core::MaintainedEvent::Waiting { held: None },
         },
