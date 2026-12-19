@@ -1,0 +1,8 @@
+# The same plant as dropped-torn-tail-called-anothers, against the simulator.
+name = "dropped-torn-tail-called-anothers-sim"
+patch = "dropped-torn-tail-called-anothers"
+fix = "claude/lone-other-writer"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["torn_tail::a_torn_tail_whose_copy_the_boot_dropped_is_not_another_writers"]
+unaided_miss = "It needs a put the store kept short, an older staged file that rots before the next start, and a sync step that fails right after that boot; fresh seeds met it once, and the named tests stage the three directly."

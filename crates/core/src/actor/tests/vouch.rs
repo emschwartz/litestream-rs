@@ -524,6 +524,39 @@ fn maintenance_before_the_snapshot_takes_an_id_a_running_drop_vouched_for_as_its
     );
 }
 
+/// The same at a boot. The last process's put of 3 left the object one byte short. The boot reads
+/// it torn beside a whole staged 3, to be put over it, but the staged 2 is damaged, so it keeps a
+/// takeover record through 3 and drops both. Staging refuses the next file for a while, so nothing
+/// is staged above 1 when maintenance lists and finds 3. That is the engine's own upload: it
+/// waits, and the next file staged at 3 goes over the short one.
+#[test]
+fn maintenance_after_a_boot_dropped_the_copy_for_a_torn_tail_takes_the_tail_as_its_own() {
+    let mut rig = three();
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let mut bytes = block_on(rig.remote.inner.read(&FileKey::staged(tx(3)), 0, all)).unwrap();
+    bytes.pop();
+    super::witness::put_l0(&rig.remote.inner, 3, &bytes);
+    super::tear(&rig, 2, super::flipped);
+    for _ in 0..2 {
+        rig.staging.inner.inject_failure(
+            StoreOp::Upload,
+            StoreError::Transient {
+                op: StoreOp::Upload,
+                kind: ErrorKind::ConnectionReset,
+            },
+        );
+    }
+    let mut actor = go_like_actor();
+    let seen = rig.follow(&mut actor, T0 + 2, 60);
+    no_stop(&seen);
+    assert_eq!(rig.takeover.map(TakeoverRecord::txid), Some(tx(3)));
+    let at = |wanted: fn(&Event) -> bool| seen.iter().filter_map(event).position(wanted);
+    let listed = at(|event| matches!(event, Event::Maintained { .. }));
+    let staged = at(|event| matches!(event, Event::Synced { .. }));
+    assert!(listed.is_some() && listed < staged, "{seen:?}");
+    assert_eq!(super::restored(&rig), 3);
+}
+
 /// The replica refuses every begin, so the engine stages 4, 5 and 6 but sends no put past 3.
 /// Then staging is wiped, and another writer puts its own file at 5. The drop vouches only for
 /// ids the engine sent a put's commit for, as its takeover record does, so the file at 5 is

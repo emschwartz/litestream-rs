@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/reach.rs b/crates/core/src/reach.rs
+--- a/crates/core/src/reach.rs
++++ b/crates/core/src/reach.rs
+@@ -117,7 +117,7 @@ impl ReplicaReach {
+     /// it staged, confirmed, sent (a torn tail among them, whose staged copy the boot that read it
+     /// may have dropped: `docs/decisions/D731.md`), or took as its own by a drop.
+     pub(crate) fn own_through(&self, staged: Option<Txid>) -> Option<Txid> {
+-        staged.max(self.own_reach()).max(self.vouched)
++        staged.max(self.confirmed()).max(self.vouched)
+     }
+ 
+     /// Whose a listing's newest id `listed` is, given the newest id this engine staged.
