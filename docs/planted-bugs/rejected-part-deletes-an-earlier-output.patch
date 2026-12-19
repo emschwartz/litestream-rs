@@ -1,7 +1,17 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index 5d0c50ab1..4eb3febb9 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1346,7 +1346,8 @@
+@@ -1186,7 +1186,7 @@ async fn judge<R: Role>(
+         Err(CompactError::Commit(StoreError::AlreadyExists { .. })) => {
+             Outcome::Replan { key: output }
+         }
+-        Err(CompactError::Commit(err)) if leaves_bad_output(&err) => {
++        Err(CompactError::Dest(err) | CompactError::Commit(err)) if leaves_bad_output(&err) => {
+             remove_rejected(replica, output, err).await
+         }
+         Err(
+@@ -1249,7 +1249,8 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
              // Go leaves such an output listed, as cover a restore may not be able to read. Its
              // delete is the one request more than Go's (`docs/decisions/D377.md`).
              CorruptCause::PartCountMismatch { .. } => true,

@@ -1948,6 +1948,7 @@ fn a_rejected_part_of_a_create_only_output_deletes_nothing_under_its_key() {
         },
     );
     let again = block_on(run_compact_as(&job, &from, &to, WriteMode::New));
+    assert_eq!(whole(&replica, &job.output_key()), held);
     assert!(
         matches!(
             again,
@@ -1955,7 +1956,6 @@ fn a_rejected_part_of_a_create_only_output_deletes_nothing_under_its_key() {
         ),
         "{again:?}"
     );
-    assert_eq!(whole(&replica, &job.output_key()), held);
 }
 
 #[test]
@@ -2182,22 +2182,21 @@ fn a_create_only_output_refused_before_its_key_never_deletes_the_output_there() 
     let first = block_on(run_compact_as(&job, &from, &to, WriteMode::New));
     assert!(matches!(first, Outcome::Compacted { .. }), "{first:?}");
     let held = whole(&replica, &job.output_key());
-    replica.inject_failure(
-        StoreOp::Upload,
-        StoreError::Corrupt {
-            key: None,
-            cause: crate::store::CorruptCause::ChecksumMismatch { part: None },
-        },
-    );
-    let again = block_on(run_compact_as(&job, &from, &to, WriteMode::New));
+    let refuses = crate::mem::short::DigestLiar(replica.clone());
+    let again = block_on(run_compact_as(
+        &job,
+        &from,
+        &Replica(&refuses),
+        WriteMode::New,
+    ));
+    assert_eq!(whole(&replica, &job.output_key()), held);
     assert!(
         matches!(
             again,
-            Outcome::Failed(MaintainError::Compact(CompactError::Dest(_)))
+            Outcome::Failed(MaintainError::Compact(CompactError::Commit(_)))
         ),
         "{again:?}"
     );
-    assert_eq!(whole(&replica, &job.output_key()), held);
 }
 
 fn level_one_run(due: &Due) -> Option<(u64, u64)> {

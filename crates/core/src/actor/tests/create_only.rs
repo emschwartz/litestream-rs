@@ -145,21 +145,25 @@ fn a_refused_compaction_output_is_written_again_by_replacing() {
     let before = Rig::files(&rig.remote, one).len();
     rig.remote.inner.refuse_create_only();
     let mut restarted = Actor::new(cfg());
-    let seen = rig.settle(&mut restarted, T0 + 60_000);
-    assert!(
-        seen.iter().any(|tick| matches!(
+    let refused = |tick: &Tick| {
+        matches!(
             event(tick),
             Some(Event::Degraded {
                 task: Task::Maintenance,
                 cause: DegradedCause::ConditionalWritesUnsupported,
                 ..
             })
-        )),
-        "{seen:?}"
-    );
+        )
+    };
+    let mut seen = Vec::new();
+    while !seen.last().is_some_and(refused) {
+        assert!(seen.len() < 100, "no output was refused: {seen:?}");
+        seen.push(rig.tick(&mut restarted, T0 + 60_000));
+    }
     assert_eq!(Rig::files(&rig.remote, one).len(), before, "{seen:?}");
-    // From the refusal on every level-0 upload replaces, so the upload task says so before
-    // the first one does (the simulator's judge of D79).
+    // From the refusal on every level-0 upload replaces, so the upload task says so in the
+    // refusing tick (the simulator's judge of D79). A tick later is too late to look: the next
+    // maintenance listing puts the cause back (D722), and an upload may replace before it.
     assert_eq!(
         cause(&restarted),
         Some(DegradedCause::ConditionalWritesUnsupported),
