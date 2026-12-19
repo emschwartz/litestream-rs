@@ -3025,7 +3025,8 @@ impl Runner {
                     crate::RecorderEvent::Delete { .. } => true,
                 });
         let cut_short = shown.failed && !maintained;
-        match self.go_owed(&shown.shown)? {
+        let uploaders = uploader_listed(stats.event.as_ref());
+        match self.go_owed(&shown.shown, uploaders)? {
             Some(_) if cut_short => {
                 self.report
                     .reach
@@ -3050,12 +3051,15 @@ impl Runner {
     /// engine staged, confirmed or sent a put for (no writer identity tells it from the engine's
     /// own at an id the engine already holds, and a put whose answer was lost may hold its id on
     /// the replica after a drop has emptied staging below it: docs/decisions/D400.md), or over a
-    /// key the engine remembers putting at another length. What this process sent is read at
+    /// key the engine remembers putting at another length, which the engine judges from its
+    /// maintenance listings alone and not from the uploader's (`uploaders`,
+    /// docs/decisions/D727.md). What this process sent is read at
     /// the store, below the engine; the confirmed tip, from the engine, no further than the
     /// run's own record allows (docs/decisions/D550.md).
     fn go_owed(
         &self,
         shown: &[(lsr_core::FileKey, u64)],
+        uploaders: bool,
     ) -> Result<Option<lsr_core::FileKey>, Violation> {
         let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
             .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
@@ -3077,9 +3081,10 @@ impl Runner {
             }
             let past =
                 info.key.level() == lsr_core::Level::ZERO && ours < Some(info.key.range().max());
-            let over = self
-                .engine_known
-                .owes(&info.key, info.size, &self.w.remote_recorder);
+            let over = !uploaders
+                && self
+                    .engine_known
+                    .owes(&info.key, info.size, &self.w.remote_recorder);
             (past || over).then_some(info.key)
         }))
     }
@@ -4897,6 +4902,12 @@ const fn still_imposed(stall: lsr_core::Stall) -> bool {
 
 mod remote_s3;
 mod staging_fs;
+/// Whether a tick's listings were the uploader's: one task runs a tick, and this one's event is an
+/// upload step that went through (`docs/decisions/D727.md`).
+const fn uploader_listed(event: Option<&Event>) -> bool {
+    matches!(event, Some(Event::Uploaded(_)))
+}
+
 /// Whether a tick's event is a step that failed on the disk staging is on: a failed read or
 /// write, or no room left (`docs/decisions/D726.md`).
 const fn failed_on_disk(event: Option<&Event>) -> bool {

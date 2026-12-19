@@ -25,3 +25,22 @@ fn only_a_step_that_failed_on_the_disk_puts_the_stop_off() {
     assert!(!failed_on_disk(Some(&Event::Idle)));
     assert!(!failed_on_disk(None));
 }
+
+/// The uploader lists to find where the replica ends and passes the lengths of the files it put
+/// by; every other tick's listing is maintenance's (docs/decisions/D727.md).
+#[test]
+fn only_an_upload_tick_has_the_uploaders_listing() {
+    let put = Event::Uploaded(lsr_core::Did::Listed { newest: None });
+    assert!(uploader_listed(Some(&put)));
+    let events = [
+        Event::Idle,
+        retrying(Fault::StoreTransient),
+        Event::Maintained {
+            event: lsr_core::MaintainedEvent::Waiting { held: None },
+        },
+    ];
+    for event in &events {
+        assert!(!uploader_listed(Some(event)), "{event:?}");
+    }
+    assert!(!uploader_listed(None));
+}
