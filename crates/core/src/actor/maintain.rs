@@ -247,7 +247,7 @@ impl Actor {
             }
             Outcome::Failed(err) => {
                 // A refused create-only output is a `Replan`: what the key holds is not ours.
-                if let MaintainError::Compact(CompactError::Dest(_)) = &err
+                if let MaintainError::Compact(CompactError::Commit(_)) = &err
                     && let Some((inputs, level)) = job.merge()
                 {
                     let output = FileKey::new(level, inputs.range());

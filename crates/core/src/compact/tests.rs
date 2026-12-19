@@ -215,6 +215,7 @@ fn input_fault(err: CompactError) -> (FileKey, InputFault) {
         | CompactError::Source(_)
         | CompactError::Local(_)
         | CompactError::Dest(_)
+        | CompactError::Commit(_)
         | CompactError::Encode(_)
         | CompactError::SnapshotLevel { .. }
         | CompactError::Bug(_)
@@ -982,7 +983,7 @@ fn a_commit_that_fails_before_publishing_leaves_the_destination_empty() {
     let dest = Spy::default();
     dest.script().fail_commit = Some(transient(StoreOp::Upload));
     let err = error_of(compact_infos(&source, &dest, &infos, 1));
-    assert!(matches!(err, CompactError::Dest(_)));
+    assert!(matches!(err, CompactError::Commit(_)));
     assert!(nothing_published(&dest.inner));
 }
 
@@ -993,7 +994,7 @@ fn a_commit_that_fails_after_publishing_reports_the_error_and_the_file_is_whole(
     let dest = MemStore::new();
     dest.inject_failure_after_publish(transient(StoreOp::Upload));
     let err = error_of(compact_infos(&source, &dest, &infos, 1));
-    assert!(matches!(err, CompactError::Dest(_)));
+    assert!(matches!(err, CompactError::Commit(_)));
     let published = list(&dest, 1);
     assert_eq!(published.len(), 1);
     let (verified, _) = decode_all(&read_all(&dest, &published[0].key)).unwrap();
@@ -1530,7 +1531,7 @@ fn an_output_acknowledged_short_is_reported_and_left_to_the_caller() {
     assert!(
         matches!(
             err,
-            CompactError::Dest(StoreError::Corrupt {
+            CompactError::Commit(StoreError::Corrupt {
                 cause: crate::store::CorruptCause::CommitSizeMismatch { removed: false, .. },
                 ..
             })
@@ -1902,6 +1903,8 @@ fn an_output_not_begun_yet_writes_under_the_mode_it_is_told() {
     assert_eq!(job.begun_as(), Some(WriteMode::New));
     assert!(matches!(
         block_on(job.commit(trailer)),
-        Err(CompactError::Dest(StoreError::CreateOnlyUnsupported { .. }))
+        Err(CompactError::Commit(
+            StoreError::CreateOnlyUnsupported { .. }
+        ))
     ));
 }

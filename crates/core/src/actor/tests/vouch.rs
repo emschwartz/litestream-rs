@@ -1253,3 +1253,56 @@ fn a_rolled_back_output_put_again_with_its_answer_lost_is_not_another_writers() 
         "{seen:?}"
     );
 }
+
+/// The same of an output whose put again failed before its commit: another writer's file at the
+/// key is judged by the length of the put the rollback took.
+#[test]
+fn a_rolled_back_output_whose_put_again_never_left_is_still_judged() {
+    let two = FileKey::new(Level::new(1).unwrap(), TxidRange::single(tx(2)));
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    let mut now = T0 + 60_000;
+    let mut own = None;
+    for _ in 0..50 {
+        let files = Rig::files(&rig.remote, two.level());
+        own = files.into_iter().find(|info| info.key == two);
+        if own.is_some() {
+            break;
+        }
+        rig.follow(&mut actor, now, 1);
+        now += 1_000;
+    }
+    let mut theirs = own.unwrap();
+    theirs.size += 1;
+    roll_back_to_before(&rig, tx(2));
+    let (mut injected, mut failed) = (false, false);
+    for _ in 0..50 {
+        let tick = rig.tick(&mut actor, now);
+        // Id 2 is confirmed again and nothing else is to upload: the next put is level 1's.
+        if !injected && matches!(event(&tick), Some(Event::Uploaded(_))) {
+            let err = super::transient(StoreOp::Upload);
+            rig.remote.inner.inject_failure(StoreOp::Upload, err);
+            injected = true;
+        }
+        failed = matches!(
+            event(&tick),
+            Some(Event::Retrying {
+                waits: Waits::Level,
+                ..
+            })
+        );
+        if failed {
+            break;
+        }
+        match next_of(&tick) {
+            Some(Next::At(at)) => now = now.max(at.unix_millis()),
+            Some(Next::OnWalChange) => now += 120_000,
+            Some(Next::Now) | None => {}
+        }
+    }
+    assert!(failed);
+    let stopped = actor.listing_replaced(&mut |_| {}, [&theirs], ts(now));
+    assert!(matches!(stopped, Some(Tick::Stopped(_))), "{stopped:?}");
+}
