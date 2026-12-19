@@ -1076,3 +1076,27 @@ fn held_requests_of_the_same_bytes_land_with_their_own_begun_times() {
         .collect();
     assert_eq!(begun, vec![1_000, 3_000]);
 }
+
+/// A rollback ends what a key may hold only when no put of the key was in doubt: one in doubt may
+/// still land afterwards, so every content counts on (docs/decisions/D724.md).
+#[test]
+fn a_rollback_takes_a_content_for_good_only_with_no_put_in_doubt() {
+    let key = fkey(0, 1, 1);
+    let since = |fails: bool| {
+        let faults = if fails {
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))]
+        } else {
+            vec![]
+        };
+        let recorder = Recorder::new(Faults::new(MemStore::new(), faults, 1));
+        let log = recorder.log();
+        let put = block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None)));
+        assert_eq!(put.is_err(), fails);
+        log.rolled_back(&[key]);
+        (log.held_since(&key), log.len())
+    };
+    let (from, events) = since(false);
+    assert!(events > 0);
+    assert_eq!(from, events);
+    assert_eq!(since(true).0, 0);
+}

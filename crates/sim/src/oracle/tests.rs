@@ -1008,3 +1008,24 @@ fn a_limit_allows_only_the_targets_it_was_accepted_for() {
     assert_eq!(one.passes(id, txid(2)), None, "at the key itself");
     assert_eq!(one.passes(id, txid(5)), None, "at the next snapshot");
 }
+
+/// A content the replica held, acknowledged, until a bucket rollback took it is none of the two a
+/// key may hold (docs/decisions/D724.md): the puts after it are. The same three puts with no
+/// rollback are three contents, which no excuse covers.
+#[test]
+fn a_content_a_rollback_took_for_good_is_not_one_of_the_two() {
+    let contents = |rolled_back: bool| {
+        let f = two_page_fixture();
+        let key = fkey(0, 2, 2);
+        if rolled_back {
+            f.recorder.rolled_back(&[key]);
+        }
+        put(&f.store, 0, 2, 2, &older_two());
+        let third = ltx_pages(2, 2, &[(1, 12), (2, 22)], Some(origin(2, 2)));
+        put(&f.store, 0, 2, 2, &third);
+        let sent = sent_twice_of(&f.model, &f.recorder, &[key], HAND);
+        sent.iter().map(|s| s.contents.len()).collect::<Vec<_>>()
+    };
+    assert_eq!(contents(true), [2]);
+    assert_eq!(contents(false), [3]);
+}

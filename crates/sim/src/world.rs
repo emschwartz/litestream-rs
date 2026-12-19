@@ -1269,6 +1269,7 @@ impl World {
             files.iter().partition(|f| f.key.range().max() == newest);
         let keys: Vec<FileKey> = gone.iter().map(|f| f.key).collect();
         self.remote_delete(&keys)?;
+        self.remote_recorder.rolled_back(&keys);
         let lowest = self.lose_uncovered(&keys, &kept);
         Ok(Some(lowest.map_or(newest, |lowest| lowest.min(newest))))
     }

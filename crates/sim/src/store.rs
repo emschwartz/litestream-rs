@@ -1651,6 +1651,9 @@ struct TapState {
     sent_again: Vec<SentAgain>,
     // Counts begun uploads and boot sweeps, so each knows which came first.
     seq: u64,
+    // The keys a bucket rollback took with no put of them in doubt, each with how many events
+    // came before ([`RecorderLog::rolled_back`]).
+    taken_whole: BTreeMap<FileKey, usize>,
 }
 
 impl std::fmt::Debug for TapState {
@@ -1803,6 +1806,26 @@ impl RecorderLog {
     /// in doubt for.
     pub fn forget(&self, keys: &[FileKey]) {
         lock(&self.state).forget(keys);
+    }
+
+    /// A bucket rollback took `keys` from the replica. Where no put of a key was in doubt, the
+    /// content it held is gone for good: nothing can land it again.
+    pub fn rolled_back(&self, keys: &[FileKey]) {
+        self.with(|s| {
+            let at = s.events.len();
+            for key in keys {
+                if !s.doubted_pages.contains_key(key) {
+                    s.taken_whole.insert(*key, at);
+                }
+            }
+        });
+    }
+
+    /// Where the events that can still say what `key` holds begin: past the last rollback that
+    /// took it with no put of it in doubt ([`Self::rolled_back`]), or at the first.
+    #[must_use]
+    pub fn held_since(&self, key: &FileKey) -> usize {
+        lock(&self.state).taken_whole.get(key).copied().unwrap_or(0)
     }
 
     /// The keys sent again with other pages after a put of them was answered with a failure
