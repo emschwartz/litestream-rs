@@ -3316,6 +3316,7 @@ impl Runner {
             }
         }
         if matches!(op, RemoteOp::RollBack) {
+            self.forget_taken_damage();
             if let Some(from) = rolled_from {
                 self.w.acked.forget_from(from);
                 // The engine may upload past the hole before it lists again, so the replica's
@@ -3326,6 +3327,20 @@ impl Runner {
             self.expect(StopCause::RemoteRegressed);
         }
         self.step_done(&format!("{op:?}"), done.map_err(StagedEditError::from))
+    }
+
+    /// A bucket rollback took files: a damaged input a merge failed over that went with them is no
+    /// longer in its way, and a file put again under its key is another object
+    /// ([`Self::judge_recovery_over_damage`]).
+    fn forget_taken_damage(&mut self) {
+        let Self {
+            damage_found, w, ..
+        } = self;
+        damage_found.retain(|level, found| {
+            found
+                .key
+                .is_none_or(|key| w.remote_merge_inputs(*level).contains(&key))
+        });
     }
 
     fn env_fault(&mut self, fault: EnvFault) -> Result<(), Violation> {
