@@ -3385,7 +3385,7 @@ impl Runner {
                     })
                 })
             }
-            RemoteOp::RollBack => self.w.remote_roll_back().map(|from| {
+            RemoteOp::RollBack => self.w.remote_roll_back(self.booted).map(|from| {
                 rolled_from = from;
                 from.is_some()
             }),

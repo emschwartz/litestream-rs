@@ -1115,7 +1115,7 @@ fn a_rollback_settles_a_put_in_doubt_only_with_none_held_to_land() {
         let log = recorder.log();
         let put = block_on(put_bytes(&recorder, key, &bytes));
         assert_eq!(put.is_err(), first != First::Answered);
-        log.rolled_back(&[key]);
+        log.rolled_back(&[key], true);
         let since = log.held_since(&key);
         drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
         (since, log.sent_other_pages())
@@ -1178,6 +1178,8 @@ fn a_rollback_below_a_doubted_key_lets_a_later_process_send_it_again() {
         None,
         /// The process puts the file below again before it ends.
         BelowPutAgain,
+        /// The same after a restart, the rollback landing before that process booted.
+        BeforeTheBoot,
         /// A second rollback takes the key too, and its next put is in doubt again.
         BelowThenTheKey,
     }
@@ -1198,20 +1200,25 @@ fn a_rollback_below_a_doubted_key_lets_a_later_process_send_it_again() {
         }
         let log = recorder.log();
         if rollback == Rollback::BeforeTheDoubt {
-            log.rolled_back(&[below]);
+            log.rolled_back(&[below], true);
         }
         assert!(block_on(put_bytes(&recorder, key, &ltx(2, 2, 1, 1, None))).is_err());
         match rollback {
-            Rollback::Below => log.rolled_back(&[below]),
-            Rollback::OfTheKey => log.rolled_back(&[key]),
+            Rollback::Below => log.rolled_back(&[below], true),
+            Rollback::OfTheKey => log.rolled_back(&[key], true),
             Rollback::BelowPutAgain => {
-                log.rolled_back(&[below]);
+                log.rolled_back(&[below], true);
+                block_on(put_bytes(&recorder, below, &ltx(1, 1, 1, 1, None))).unwrap();
+            }
+            Rollback::BeforeTheBoot => {
+                log.process_began();
+                log.rolled_back(&[below], false);
                 block_on(put_bytes(&recorder, below, &ltx(1, 1, 1, 1, None))).unwrap();
             }
             Rollback::BelowThenTheKey => {
-                log.rolled_back(&[below]);
+                log.rolled_back(&[below], true);
                 block_on(recorder.delete(&[key])).unwrap();
-                log.rolled_back(&[key]);
+                log.rolled_back(&[key], true);
                 assert!(block_on(put_bytes(&recorder, key, &ltx(2, 2, 1, 1, None))).is_err());
             }
             Rollback::BeforeTheDoubt | Rollback::None => {}
@@ -1225,6 +1232,7 @@ fn a_rollback_below_a_doubted_key_lets_a_later_process_send_it_again() {
     };
     assert_eq!(resent(Rollback::Below, true), [key]);
     assert_eq!(resent(Rollback::Below, false), [], "one process");
+    assert_eq!(resent(Rollback::BeforeTheBoot, false), [key]);
     for rollback in [
         Rollback::OfTheKey,
         Rollback::BeforeTheDoubt,

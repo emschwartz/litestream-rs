@@ -1657,7 +1657,8 @@ struct TapState {
     // ([`RecorderLog::rolled_back`]).
     taken_at: BTreeMap<FileKey, usize>,
     // The level-0 keys with a put in doubt that a bucket rollback left standing over a hole, each
-    // with the process that ran then: the hole counts once that process ended before filling it.
+    // with the last process that had booted then: the hole counts for the ones after it, once that
+    // process ended before filling it.
     stranded: BTreeMap<FileKey, u64>,
 }
 
@@ -1829,17 +1830,23 @@ impl RecorderLog {
 
     /// A bucket rollback took `keys` from the replica: what each held is gone for good, and a put
     /// the bucket holds to land later is noted when it lands. Where it holds none, a put that was in
-    /// doubt is settled with the key: it had landed, or never will. A level-0 key past them all whose put was in doubt now has a hole
+    /// doubt is settled with the key: it had landed, or never will. `booted` is whether the running
+    /// process had booted: if not, it finds the hole itself. A level-0 key past them all whose put was in doubt now has a hole
     /// below it.
-    pub fn rolled_back(&self, keys: &[FileKey]) {
+    pub fn rolled_back(&self, keys: &[FileKey], booted: bool) {
         let newest = keys.iter().map(|key| key.range().max()).max();
         self.with(|s| {
             let past = |key: &&FileKey| {
                 key.level() == Level::ZERO && newest.is_some_and(|end| end < key.range().min())
             };
             let stranded: Vec<FileKey> = s.doubted_pages.keys().filter(past).copied().collect();
+            let before = if booted {
+                s.process
+            } else {
+                s.process.saturating_sub(1)
+            };
             for key in stranded {
-                s.stranded.entry(key).or_insert(s.process);
+                s.stranded.entry(key).or_insert(before);
             }
             let at = s.events.len();
             for key in keys {
