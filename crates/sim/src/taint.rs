@@ -17,7 +17,7 @@
 //!
 //! - **The range.** From the lowest level-0 transaction the other writer ever put, up to the
 //!   newest transaction of the first snapshot the engine writes after the operator resolved the
-//!   stop (`lsr trust-local` and a restart), that transaction included: a file the other writer
+//!   stop (`lsr trust-local` and a restart) that reaches the range, that transaction included: a file the other writer
 //!   put at the same transaction still stands beside the snapshot, and a restore may take
 //!   either. With no resolution it never ends. Targets outside
 //!   it are judged at full strictness and counted as clean.
@@ -121,8 +121,9 @@ impl Taint {
                 .skip(at)
                 .filter(|(position, _)| !self.late.contains(position))
                 .find_map(|(_, event)| match event {
+                    // One that ends below the range says nothing of the files in it.
                     RecorderEvent::Put { key, .. } if key.level() == Level::SNAPSHOT => {
-                        Some(key.range().max())
+                        Some(key.range().max()).filter(|end| *end >= from)
                     }
                     RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
                 })
@@ -232,6 +233,24 @@ mod tests {
         let range = TxidRange::new(txid(1), txid(through)).unwrap();
         let key = FileKey::new(Level::SNAPSHOT, range);
         (key, Some((Vec::new(), None, WriteMode::New)))
+    }
+
+    /// A bucket rollback can leave another writer's file 3 above a replica whose own files end at 2:
+    /// a snapshot that ends at 2 leaves the range open, and one that reaches it ends it
+    /// (docs/decisions/D728.md).
+    #[test]
+    fn a_snapshot_that_ends_below_the_range_does_not_end_it() {
+        let log = RecorderLog::default();
+        let mut taint = Taint::default();
+        taint.put(Txid::new(3).unwrap());
+        taint.resolve(0);
+        log.landed_late(vec![snapshot(2)]);
+        let span = taint.span(&log).unwrap();
+        assert!(span.open() && span.holds(Txid::new(3).unwrap()));
+        log.landed_late(vec![snapshot(3)]);
+        let span = taint.span(&log).unwrap();
+        assert!(!span.open() && span.holds(Txid::new(3).unwrap()));
+        assert!(!span.holds(Txid::new(4).unwrap()));
     }
 
     /// A snapshot sent before the stop was resolved says nothing about what followed, so the
