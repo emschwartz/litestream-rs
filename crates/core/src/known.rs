@@ -78,6 +78,13 @@ impl Known {
         }
     }
 
+    /// Forgets `key`, whose put failed and may have landed: an earlier put of it is gone from the
+    /// replica (a bucket rolled back), and the length remembered from it would make the new file
+    /// another writer's (`docs/decisions/D723.md`).
+    pub(crate) fn in_doubt(&mut self, key: FileKey) {
+        self.deleted(&[key]);
+    }
+
     /// How many files are remembered.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {

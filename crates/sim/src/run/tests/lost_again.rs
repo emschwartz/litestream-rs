@@ -105,3 +105,51 @@ fn only_the_put_reported_wrong_is_doubted() {
         |event: &RecorderEvent| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key);
     assert!(events[first.saturating_add(1)..].iter().any(again));
 }
+
+/// What a bucket rollback takes was changed by another hand, at its place among the recorder's
+/// events: a merge sent before it and again after it may read other inputs
+/// (docs/decisions/D725.md). The keys it leaves were not.
+#[test]
+fn a_rollback_changes_the_keys_it_takes_and_no_others() {
+    let mut r = Runner::configured(Seed::new(1), &Opts::default());
+    for op in [commit(), Op::Settle, commit(), Op::Settle] {
+        r.apply(&op).unwrap();
+    }
+    let before: Vec<FileKey> = r.w.remote_raw.stored().iter().map(|f| f.key).collect();
+    assert_eq!(r.w.foreign, []);
+    r.apply(&Op::Remote(RemoteOp::RollBack)).unwrap();
+    let left: Vec<FileKey> = r.w.remote_raw.stored().iter().map(|f| f.key).collect();
+    let mut touched: Vec<FileKey> = r.w.foreign.iter().map(|(_, key)| *key).collect();
+    let mut took: Vec<FileKey> = before
+        .iter()
+        .filter(|k| !left.contains(k))
+        .copied()
+        .collect();
+    touched.sort_unstable();
+    took.sort_unstable();
+    assert!(!took.is_empty() && !left.is_empty());
+    assert_eq!(touched, took);
+    let at = r.w.remote_recorder.len();
+    assert!(r.w.foreign.iter().all(|(place, _)| *place == at));
+}
+
+/// A damaged input a merge failed over goes with the bucket rollback that takes it: a merge of the
+/// file put again under its key is no recovery over damage. One the rollback left still stands in
+/// the way.
+#[test]
+fn a_rollback_takes_the_damage_found_in_the_files_it_takes_alone() {
+    let left = |id: u64| {
+        let mut r = Runner::configured(Seed::new(1), &Opts::default());
+        for id in [1, 2] {
+            let bytes = crate::testkit::ltx(id, id, 1, 7, None);
+            crate::testkit::put(&r.w.remote, 0, id, id, &bytes);
+        }
+        let key = Some(crate::testkit::fkey(0, id, id));
+        let found = FoundDamage { key };
+        r.damage_found.insert(lsr_core::Level::ZERO, found);
+        r.remote(RemoteOp::RollBack).unwrap();
+        r.damage_found.len()
+    };
+    assert_eq!(left(1), 1);
+    assert_eq!(left(2), 0);
+}

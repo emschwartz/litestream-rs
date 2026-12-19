@@ -45,7 +45,9 @@ const fn retry_after(err: &MaintainError) -> Option<Duration> {
     let store = match err {
         MaintainError::Compact(err) => {
             match err {
-                CompactError::Source(err) | CompactError::Dest(err) => err,
+                CompactError::Source(err) | CompactError::Dest(err) | CompactError::Commit(err) => {
+                    err
+                }
                 // A local store names no wait.
                 CompactError::Local(_)
                 | CompactError::InputVanished { .. }

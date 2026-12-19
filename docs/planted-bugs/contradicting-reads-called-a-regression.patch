@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index bf575109f..573f9ab1d 100644
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -1232,7 +1232,7 @@ async fn taken<L: Role, S: Role>(
+             // The listing shows the key, whose object verified above and then read torn twice:
+             // the reads contradict one another, and nothing went back
+             // (docs/decisions/D721.md).
+-            Fault::StoreTransient
++            Fault::RemoteRegressed
+         };
+         return Err(fail(list_first(state), fault));
+     }

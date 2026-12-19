@@ -1,0 +1,6 @@
+# The listing that ends a regression clears the whole degraded state, the standing report of unguarded writes with it.
+name = "regression-end-hides-unguarded-writes"
+fix = "claude/regressed-and-rollbacks"
+package = "lsr-core"
+tests = ["the_cause_comes_back_when_a_listing_ends_a_regression"]
+unaided_miss = "It needs a bucket rollback on a store without create-only writes, and the random mix draws no rollback; the core unit test rolls the bucket back directly."

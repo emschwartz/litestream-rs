@@ -5,9 +5,9 @@ diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
          },
          Err(CompactError::InputVanished { key }) => Outcome::Replan { key },
          // The key is taken, and what it holds stands: the answer a read of the key gives.
--        Err(CompactError::Dest(StoreError::AlreadyExists { .. })) => {
+-        Err(CompactError::Commit(StoreError::AlreadyExists { .. })) => {
 -            Outcome::Replan { key: output }
 -        }
-         Err(CompactError::Dest(err)) if leaves_bad_output(&err) => {
+         Err(CompactError::Commit(err)) if leaves_bad_output(&err) => {
              remove_rejected(replica, output, err).await
          }

@@ -536,3 +536,33 @@ fn a_remote_delete_drops_the_kept_bytes_of_its_keys() {
     w.remote_delete(&[key]).unwrap();
     assert!(w.remote_recorder.body(&key, digest).is_none());
 }
+
+/// The other writer merges its own copy of a file where it has one. After a bucket rollback and a
+/// change of the database's page size that copy can be of the old size, and Go's merge of two sizes
+/// is outside what it models: it puts nothing (docs/decisions/D322.md).
+#[test]
+fn the_other_writer_merges_no_copy_of_another_page_size() {
+    let merged = |stale: bool| {
+        let mut w = world();
+        for id in [1, 2] {
+            crate::testkit::put(
+                &w.remote,
+                0,
+                id,
+                id,
+                &crate::testkit::ltx(id, id, 1, 7, None),
+            );
+        }
+        w.go_start().unwrap();
+        if stale {
+            // The size of its old copies is the database's no longer.
+            let size = lsr_ltx::PageSize::new(1024).unwrap();
+            assert_ne!(size, ps());
+            w.go.page_size = Some(size);
+        }
+        w.go.level_one = None;
+        w.go_compact().unwrap()
+    };
+    assert!(merged(false));
+    assert!(!merged(true));
+}
