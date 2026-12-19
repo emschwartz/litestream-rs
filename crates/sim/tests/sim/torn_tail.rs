@@ -117,5 +117,20 @@ fn a_torn_tail_whose_copy_the_boot_dropped_is_not_another_writers() {
         Op::Settle,
         Op::Restore,
     ];
-    run_ops(Seed::new(1), &ops, &Opts::default()).unwrap_or_else(|failure| panic!("{failure}"));
+    let opts = Opts {
+        trace: true,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    // The boot dropped staged files the replica may hold, and maintenance listed the short file
+    // before anything was staged again.
+    assert_eq!(report.reach.get("takeover.wanted"), 1);
+    let at = |wanted: &str, from: usize| {
+        (report.trace.iter().skip(from))
+            .position(|line| line.contains(wanted))
+            .map(|found| found + from)
+            .unwrap_or_else(|| panic!("no {wanted} past {from}: {:#?}", report.trace))
+    };
+    let booted = at("cause: Some(NewestStagedFileUnreadable)", 0);
+    assert!(at("Maintained", booted) < at("Synced", booted));
 }
