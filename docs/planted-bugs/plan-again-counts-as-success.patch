@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index c3c79601c..11ea99936 100644
+index 2bd583244..5e44eef30 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
 @@ -241,10 +241,7 @@ impl Actor {
@@ -13,7 +13,7 @@ index c3c79601c..11ea99936 100644
 +            Outcome::Replan { .. } => MaintainedEvent::Replan,
              Outcome::Failed(err) => {
                  // A refused create-only output is a `Replan`: what the key holds is not ours.
-                 if let MaintainError::Compact(CompactError::Dest(_)) = &err
+                 if let MaintainError::Compact(CompactError::Commit(_)) = &err
 @@ -395,6 +392,7 @@ impl Actor {
              // The listing changed under the job; the next listing is what to plan from.
              Outcome::Replan { .. } | Outcome::Deleted { .. } => {

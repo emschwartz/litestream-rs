@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index c3c79601c..60931483f 100644
+index 2bd583244..60931483f 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
 @@ -246,13 +246,6 @@ impl Actor {
@@ -7,7 +7,7 @@ index c3c79601c..60931483f 100644
              }
              Outcome::Failed(err) => {
 -                // A refused create-only output is a `Replan`: what the key holds is not ours.
--                if let MaintainError::Compact(CompactError::Dest(_)) = &err
+-                if let MaintainError::Compact(CompactError::Commit(_)) = &err
 -                    && let Some((inputs, level)) = job.merge()
 -                {
 -                    let output = FileKey::new(level, inputs.range());

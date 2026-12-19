@@ -30,3 +30,4 @@ index 0df99fcd3..42514a005 100644
 +        upload.keep_attempts(&was);
          self.stand_unguarded();
      }
+ 
