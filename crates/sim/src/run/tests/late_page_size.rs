@@ -37,6 +37,18 @@ fn landed(seed: u64) -> Runner {
     r
 }
 
+/// The put is sent, staging is lost, and the page size changes with the engine down.
+const fn lose_and_resize() -> [Op; 4] {
+    [
+        Op::Tick,
+        Op::Tick,
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::Vacuum {
+            page_size: PageSize::new(2048),
+        },
+    ]
+}
+
 /// As [`landed`], with the put still on its way and nothing staged since the loss.
 fn in_doubt(seed: u64) -> Runner {
     let opts = Opts {
@@ -50,16 +62,10 @@ fn in_doubt(seed: u64) -> Runner {
             Op::Tick,
             Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
             COMMIT,
-            Op::Tick,
-            Op::Tick,
-            Op::EnvFault(EnvFault::WipeStaging),
-            Op::Vacuum {
-                page_size: PageSize::new(2048),
-            },
-            COMMIT,
-            Op::Tick,
         ],
     );
+    apply(&mut r, &lose_and_resize());
+    apply(&mut r, &[COMMIT, Op::Tick]);
     assert!(r.w.staged_keys().unwrap().is_empty());
     r
 }
@@ -80,9 +86,14 @@ fn the_old_first_file_restores_and_the_engine_stops() {
     ] {
         assert_eq!(restored(&r, target).unwrap().unwrap(), (latest, reached));
     }
-    let before = RestoreTarget::AsOf(Timestamp::from_unix_millis(0));
+    let events = r.w.remote_recorder.events();
+    let [crate::RecorderEvent::Put { created_at, .. }] = events.as_slice() else {
+        panic!("one put landed: {events:?}");
+    };
+    let after = RestoreTarget::AsOf(Timestamp::from_unix_millis(created_at.unix_millis() + 1));
+    assert_eq!(restored(&r, after).unwrap().unwrap(), (latest, reached));
     assert!(matches!(
-        restored(&r, before).unwrap(),
+        restored(&r, RestoreTarget::AsOf(*created_at)).unwrap(),
         Err(lsr_core::RestoreError::NoPlan(_))
     ));
     assert_eq!(counted(&r), 0);
@@ -125,7 +136,7 @@ fn level_zero(id: u64) -> FileKey {
 #[test]
 fn two_page_sizes_fail_the_run_without_each_condition() {
     type Break = fn(&mut Runner, &Runner);
-    let breaks: [(&str, Break); 7] = [
+    let breaks: [(&str, Break); 8] = [
         ("no late put from a process before the loss", |r, _| {
             r.late_unseen.clear();
         }),
@@ -149,6 +160,15 @@ fn two_page_sizes_fail_the_run_without_each_condition() {
             let copy = bytes(&r.w.staging_raw, level_zero(1));
             put(&r.w.staging, level_zero(2), &copy);
             lsr_core::conformance::block_on(r.w.staging_raw.delete(&[level_zero(1)])).unwrap();
+        }),
+        ("a copy of its key that a backup put back", |r, _| {
+            let (copy, old) = (
+                bytes(&r.w.staging_raw, level_zero(1)),
+                bytes(&r.w.remote_raw, level_zero(1)),
+            );
+            put(&r.w.staging, level_zero(2), &copy);
+            let damaged: Vec<u8> = old.iter().copied().chain([0]).collect();
+            put(&r.w.staging_raw, level_zero(1), &damaged);
         }),
         ("staged files of two sizes", |r, _| {
             let file = bytes(&r.w.remote_raw, level_zero(1));
@@ -177,6 +197,33 @@ fn two_page_sizes_fail_the_run_without_each_condition() {
         broken(&mut r, &other);
         assert!(r.judge_page_sizes().is_err(), "{what}");
     }
+}
+
+/// On a store without create-only writes the old put can replace the new file 1. `Latest` then goes
+/// back to the older commit, so the page sizes of that state are not excused here.
+#[test]
+fn a_late_put_over_a_published_file_is_not_excused() {
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only: true,
+        ..Opts::default()
+    };
+    let mut r = Runner::configured(Seed::new(1), &opts);
+    // The first put asks for a create-only write and is refused; the second one is held.
+    apply(&mut r, &[Op::Tick, COMMIT, Op::Tick, Op::Tick]);
+    apply(
+        &mut r,
+        &[Op::HttpFault(HttpFault::LandsLate(HttpShape::Put))],
+    );
+    apply(&mut r, &lose_and_resize());
+    apply(&mut r, &[COMMIT, Op::UntilPublished]);
+    let published = bytes(&r.w.remote_raw, level_zero(1));
+    apply(&mut r, &[Op::LandLate(0)]);
+    assert_ne!(bytes(&r.w.remote_raw, level_zero(1)), published);
+    assert_eq!(r.w.remote_raw.stored().len(), 1);
+    assert!(r.w.staged_digest(&level_zero(1)).is_some());
+    assert!(r.late_unseen.is_empty());
+    assert!(r.judge_page_sizes().is_err());
 }
 
 /// Without a boot that reported staging lost after the put was sent, its landing excuses nothing.

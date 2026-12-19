@@ -459,18 +459,20 @@ impl Runner {
         });
     }
 
-    /// Whether files of two page sizes (`sizes`, the replica's last) are what an earlier
-    /// process's put of the first file leaves when it lands late (docs/decisions/D719.md): the
-    /// replica was empty when the next process booted with nothing staged, so that process staged
-    /// its files at the size the database has now, and then the old put took the name it was about
-    /// to upload to. All of these must hold:
+    /// Whether files of two page sizes (`sizes`, the replica's last) are what an earlier process's
+    /// put of the first file leaves when it lands late (docs/decisions/D719.md): the replica was
+    /// empty when the next process booted with nothing staged, so that process stages its files at
+    /// the size the database has now, and the old put took a name nothing had held. All of these
+    /// must hold:
     /// - the replica holds one file, the first transaction's at level 0, and its bytes are those
-    ///   the late request put;
-    /// - staging holds the same key, staged by a process that booted before the landing;
+    ///   the late request put, under a name no put had landed at before;
+    /// - staging holds the engine's own copy of that key, staged by a process that booted before
+    ///   the landing;
     /// - every staged file has one page size.
     ///
-    /// The engine's upload of the key is then refused and it stops for another writer, so nothing
-    /// is ever published over the old file: one beside it fails the run.
+    /// The engine then finds the name taken and stops for another writer, or on a store without
+    /// create-only writes puts its own file over the old one. It publishes nothing beside the old
+    /// file: that fails the run.
     pub(super) fn late_first_file(&self, sizes: &[(FileKey, lsr_ltx::PageSize)]) -> bool {
         let held = self.w.remote_raw.stored();
         let ([only], Some((_, staged))) = (held.as_slice(), sizes.split_last()) else {
@@ -478,17 +480,17 @@ impl Runner {
         };
         let key = only.key;
         let first = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN));
-        let one_size = staged
-            .first()
-            .is_some_and(|(_, size)| staged.iter().all(|(_, other)| other == size));
+        let copy_size = staged
+            .iter()
+            .find_map(|(at, size)| (*at == key).then_some(size));
         let (now, copy) = (self.w.remote_raw.landed()(&key), self.w.staged_digest(&key));
         key == first
-            && one_size
+            && copy_size.is_some_and(|size| staged.iter().all(|(_, other)| other == size))
             && self.late_unseen.iter().any(|late| {
                 late.key == key
                     && now == Some(late.digest)
                     && match late.stager {
-                        Stager::Running => copy.is_some(),
+                        Stager::Running => true,
                         Stager::Ended(digest) => copy == Some(digest),
                     }
             })
@@ -753,15 +755,22 @@ impl Runner {
     }
 
     /// Notes each level-0 object the late request that landed at events `from..` put
-    /// ([`LateUnseen`]). A process that has not booted yet will list it, so under one only the copy
-    /// already staged counts.
+    /// ([`LateUnseen`]) under a name the replica never held. Over a name that was taken it can take
+    /// a restore back, which the restore judges answer for (docs/decisions/D716.md). A process that
+    /// has not booted yet will list the object, so under one only the copy already staged counts.
     fn note_late_unseen(&mut self, from: usize) {
         let booted = self.actor.booted();
         let events = self.w.remote_recorder.events();
-        for event in events.get(from..).unwrap_or_default() {
+        for (at, event) in events.iter().enumerate().skip(from) {
             let RecorderEvent::Put { key, digest, .. } = event else {
                 continue;
             };
+            let taken_before = events.iter().take(at).any(
+                |event| matches!(event, RecorderEvent::Put { key: earlier, .. } if earlier == key),
+            );
+            if taken_before {
+                continue;
+            }
             let stager = if booted {
                 Some(Stager::Running)
             } else {
