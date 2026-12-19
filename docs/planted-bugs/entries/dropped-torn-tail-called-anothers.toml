@@ -1,0 +1,11 @@
+# A listing is judged without the torn file a boot took for this engine's own: once that boot has
+# dropped the staged copy meant to go over it, maintenance stops the engine for another writer
+# that never ran (docs/decisions/D731.md).
+name = "dropped-torn-tail-called-anothers"
+fix = "claude/lone-other-writer"
+package = "lsr-core"
+tests = [
+    "vouch::maintenance_after_a_boot_dropped_the_copy_for_a_torn_tail_takes_the_tail_as_its_own",
+    "reach::tests::every_short_history_keeps_the_laws",
+]
+unaided_miss = "It needs a put the store kept short, an older staged file that rots before the next start, and a sync step that fails right after that boot; fresh seeds met it once, and the named tests stage the three directly."
