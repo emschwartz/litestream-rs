@@ -3,15 +3,18 @@
 //! replica object that reads torn. The boot takes the object for its own torn upload and puts
 //! the course's file over it, so one transaction id holds two contents. The simulator excuses
 //! exactly this history (`Runner::judge_torn_replaced`), and this scenario pins it.
+//!
+//! The other scenario is a torn object whose staged copy the boot itself drops: the object stays
+//! the engine's own (docs/decisions/D731.md).
 
-use lsr_core::{Level, WriteMode};
+use lsr_core::{Level, StoreOp, WriteMode};
 use lsr_ltx::Txid;
-use lsr_sim::generate::{Hold, MetaOp};
+use lsr_sim::generate::{Hold, MetaOp, WalOp};
 use lsr_sim::ladder::Ladder;
 use lsr_sim::remote::Parts;
 use lsr_sim::run::{Condition, run_ops};
 use lsr_sim::store::RecorderEvent;
-use lsr_sim::{AfterRestart, ClockLaw, Op, Opts, Seed};
+use lsr_sim::{AfterRestart, ClockLaw, FaultShape, Op, Opts, Seed, Target};
 
 /// The engine replicates a commit and drains. Staging then loses its newest file, and the
 /// replica's reads lie, so the next process cannot list it and begins a local course: the
@@ -76,4 +79,43 @@ fn a_torn_tail_over_an_outside_staged_delete_is_replaced_and_excused() {
         })
         .collect();
     assert_eq!(puts_at_4, [WriteMode::New, WriteMode::Replace]);
+}
+
+/// The store keeps the put of the newest file one byte short, and its process ends before it can
+/// put the file again. An older staged file has rotted, so the next boot drops it with every file
+/// after it, the whole copy of the short one among them. The WAL does not read then, so nothing is
+/// staged when maintenance lists the replica and finds the short file. No other writer ever ran:
+/// the engine goes on, and its next file goes over the short one.
+#[test]
+fn a_torn_tail_whose_copy_the_boot_dropped_is_not_another_writers() {
+    let commit = Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let ops = [
+        commit.clone(),
+        Op::Settle,
+        commit.clone(),
+        Op::Settle,
+        Op::Meta(MetaOp::FlipNewestByte),
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+        commit.clone(),
+        Op::Tick,
+        Op::Tick,
+        Op::Restart,
+        Op::WalDamage {
+            op: WalOp::TearHeader,
+            ticks: 6,
+        },
+        commit,
+        Op::UntilPublished,
+        Op::Settle,
+        Op::Restore,
+    ];
+    run_ops(Seed::new(1), &ops, &Opts::default()).unwrap_or_else(|failure| panic!("{failure}"));
 }

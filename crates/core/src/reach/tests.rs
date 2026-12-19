@@ -468,10 +468,10 @@ impl World {
 
     /// A maintenance listing may come at any tick (`Actor::listing_untrusted`): it stops for a
     /// newest file past the engine's own reach. One the simulator's judge calls another writer's
-    /// (`Runner::go_owed`) it must stop for, judged after every step as the simulator judges
-    /// every tick. Its stop for an own file is not branched on here: a stop for another writer
-    /// is reached through the uploader's listings and the boot.
-    fn maintenance_misses(&self) -> Result<(), Law> {
+    /// (`Runner::go_owed`) it must stop for, and an own put it must not stop for, unless an
+    /// earlier process lost that put and it landed after it ended ([`Self::foreign`]). Judged
+    /// after every step, as the simulator judges every tick.
+    fn maintenance_judged(&self) -> Result<(), Law> {
         let Some(engine) = self.engine.as_ref() else {
             return Ok(());
         };
@@ -483,6 +483,9 @@ impl World {
         let ours = self.judged_ours().max(num(engine.reach.confirmed()));
         if content.writer == Writer::Other && newest > ours && !stops {
             return Err(Law::OtherWriterMissed(key));
+        }
+        if content.writer == Writer::Own && stops && !self.orphans.contains(&(key, content)) {
+            return Err(Law::OwnPutForeign(key));
         }
         Ok(())
     }
@@ -648,8 +651,9 @@ impl World {
     /// Whether a boot can read the replica's tail torn (`torn`) and drop the newest staged file
     /// (`lose`). Any tail may read torn, whoever put it and whatever staging holds under its
     /// key (`docs/decisions/D495.md`); one with no staged copy that verifies fails the boot's
-    /// listing, which is taken again. Only a staged file above every key the replica lists is
-    /// dropped here.
+    /// listing, which is taken again. Only a staged file above what the listing confirmed is
+    /// dropped here: one above every key the replica lists, or the copy that was to go over a
+    /// tail read torn.
     fn boot_possible(&self, torn: bool, lose: bool) -> bool {
         let start = UploadState::ListFirst { confirmed: None };
         if torn
@@ -664,7 +668,7 @@ impl World {
                 Listing::Diverged(_) | Listing::Foreign(_) | Listing::Corrupt => return false,
             };
             let from = self.staged.last().map_or(0, |((from, _), _)| *from);
-            return from > tip.max(self.replica_newest());
+            return from > tip;
         }
         true
     }
@@ -856,7 +860,7 @@ fn explore(start: World, depth: usize) -> Explored {
                 let Some(judged) = after.step(event) else {
                     continue;
                 };
-                let judged = judged.and_then(|()| after.maintenance_misses());
+                let judged = judged.and_then(|()| after.maintenance_judged());
                 let mut path: Vec<Event> = path.clone();
                 path.push(event);
                 explored.histories = explored.histories.saturating_add(1);
@@ -898,7 +902,7 @@ fn replay(events: &[Event]) -> Result<(), Law> {
         world
             .step(*event)
             .expect("an event the history cannot take")?;
-        world.maintenance_misses()?;
+        world.maintenance_judged()?;
     }
     Ok(())
 }
