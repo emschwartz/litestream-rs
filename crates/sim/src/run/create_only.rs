@@ -60,6 +60,27 @@ pub(super) struct OwnLate {
     copies_lost: bool,
 }
 
+/// A level-0 object a late request put after a process booted without staged copies of what its
+/// sender put ([`Runner::staging_lost_at`]), so that process's listing did not show it
+/// ([`Runner::late_first_file`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LateUnseen {
+    pub(super) key: FileKey,
+    /// The bytes it put there.
+    digest: u64,
+    stager: Stager,
+}
+
+/// Which staged copies of the key were staged without knowledge of the object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stager {
+    /// Any: the process it landed under still runs.
+    Running,
+    /// The one with this digest, which a process left that ended since. A later process lists the
+    /// object as it boots, so nothing it stages is excused.
+    Ended(u64),
+}
+
 impl LateSent {
     /// The replica events and files to judge `put`, which this request landed, against: those
     /// of when it was sent, with the file as the replica holds it now in place of any copy
@@ -425,6 +446,54 @@ impl Runner {
         })
     }
 
+    /// The running process ends: of what it could not know of, only the copies it leaves staged
+    /// count from here on ([`Stager`]).
+    pub(super) fn pin_late_unseen(&mut self) {
+        let w = &self.w;
+        self.late_unseen.retain_mut(|late| match late.stager {
+            Stager::Ended(_) => true,
+            Stager::Running => w
+                .staged_digest(&late.key)
+                .map(|digest| late.stager = Stager::Ended(digest))
+                .is_some(),
+        });
+    }
+
+    /// Whether files of two page sizes (`sizes`, the replica's last) are what an earlier
+    /// process's put of the first file leaves when it lands late (docs/decisions/D719.md): the
+    /// replica was empty when the next process booted with nothing staged, so that process staged
+    /// its files at the size the database has now, and then the old put took the name it was about
+    /// to upload to. All of these must hold:
+    /// - the replica holds one file, the first transaction's at level 0, and its bytes are those
+    ///   the late request put;
+    /// - staging holds the same key, staged by a process that booted before the landing;
+    /// - every staged file has one page size.
+    ///
+    /// The engine's upload of the key is then refused and it stops for another writer, so nothing
+    /// is ever published over the old file: one beside it fails the run.
+    pub(super) fn late_first_file(&self, sizes: &[(FileKey, lsr_ltx::PageSize)]) -> bool {
+        let held = self.w.remote_raw.stored();
+        let ([only], Some((_, staged))) = (held.as_slice(), sizes.split_last()) else {
+            return false;
+        };
+        let key = only.key;
+        let first = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN));
+        let one_size = staged
+            .first()
+            .is_some_and(|(_, size)| staged.iter().all(|(_, other)| other == size));
+        let (now, copy) = (self.w.remote_raw.landed()(&key), self.w.staged_digest(&key));
+        key == first
+            && one_size
+            && self.late_unseen.iter().any(|late| {
+                late.key == key
+                    && now == Some(late.digest)
+                    && match late.stager {
+                        Stager::Running => copy.is_some(),
+                        Stager::Ended(digest) => copy == Some(digest),
+                    }
+            })
+    }
+
     /// A running engine that stopped for another writer over a file this database's own earlier
     /// process put: a request that process sent landed late, after staging lost the file it sent
     /// (damage, a wipe) and the app committed on, so the replica holds a whole LTX file under a
@@ -658,6 +727,9 @@ impl Runner {
         }
         if let Some(sent) = sent {
             let lost_since = self.staging_lost_at.is_some_and(|lost| lost > sent.process);
+            if lost_since {
+                self.note_late_unseen(from);
+            }
             if lost_since && self.actor.booted() {
                 let landed = events.get(from..).unwrap_or_default();
                 self.late_from_earlier
@@ -678,6 +750,31 @@ impl Runner {
             );
         }
         Ok(true)
+    }
+
+    /// Notes each level-0 object the late request that landed at events `from..` put
+    /// ([`LateUnseen`]). A process that has not booted yet will list it, so under one only the copy
+    /// already staged counts.
+    fn note_late_unseen(&mut self, from: usize) {
+        let booted = self.actor.booted();
+        let events = self.w.remote_recorder.events();
+        for event in events.get(from..).unwrap_or_default() {
+            let RecorderEvent::Put { key, digest, .. } = event else {
+                continue;
+            };
+            let stager = if booted {
+                Some(Stager::Running)
+            } else {
+                self.w.staged_digest(key).map(Stager::Ended)
+            };
+            if let Some(stager) = stager.filter(|_| key.level() == Level::ZERO) {
+                self.late_unseen.push(LateUnseen {
+                    key: *key,
+                    digest: *digest,
+                    stager,
+                });
+            }
+        }
     }
 
     /// Notes each key the late request that landed at events `from..` put over a file of the

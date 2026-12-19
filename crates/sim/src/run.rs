@@ -543,6 +543,8 @@ struct Runner {
     /// Nothing this process can read tells such a file from another writer's
     /// (`run::create_only`, docs/decisions/D399.md).
     late_from_earlier: Vec<FileKey>,
+    /// The same puts, kept across restarts for the page-size check ([`Self::late_first_file`]).
+    late_unseen: Vec<create_only::LateUnseen>,
     /// The running process stopped for another writer while such a late file stood
     /// (`run::create_only`): the stop is right, and it stays right while the engine stays stopped.
     late_stop_excused: bool,
@@ -849,6 +851,7 @@ impl Runner {
             copies_lost: Vec::new(),
             staging_lost_at: None,
             late_from_earlier: Vec::new(),
+            late_unseen: Vec::new(),
             late_stop_excused: false,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -944,6 +947,7 @@ impl Runner {
         self.announcing = Announced::default();
         self.engine_known.forget();
         self.late_from_earlier.clear();
+        self.pin_late_unseen();
         self.late_stop_excused = false;
         self.level_zero_begun_at_boot = self.w.remote_recorder.level_zero_begun();
         self.create_only_refused_at_boot = self.w.remote_recorder.counts().create_only_refused;
@@ -2702,20 +2706,33 @@ impl Runner {
         self.crashed(CrashKind::Process);
     }
 
-    /// The one page size of every file staged or published: a replica prefix
+    /// The page sizes of every file staged or published: a replica prefix
     /// holds one, so a change the replica did not follow stops the engine
-    /// before it stages anything. `None` while there is no file.
-    fn replica_page_size(&self) -> Result<Option<PageSize>, Violation> {
+    /// before it stages anything. The exception is [`Self::late_first_file`].
+    fn page_sizes(&self) -> Result<PageSizes, Violation> {
         let sizes = self.w.page_sizes(self.put_back).map_err(bug_fault)?;
         let Some((_, first)) = sizes.first() else {
-            return Ok(None);
+            return Ok(PageSizes::NoFile);
         };
         if let Some((key, other)) = sizes.iter().find(|(_, size)| size != first) {
+            if self.late_first_file(&sizes) {
+                return Ok(PageSizes::LateFirstFile);
+            }
             return Err(bug_fault(format!(
                 "{key} has page size {other:?} where the replica has {first:?}"
             )));
         }
-        Ok(Some(*first))
+        Ok(PageSizes::One(*first))
+    }
+
+    /// Fails the run over files of two page sizes, and counts the one case allowed. Every caller
+    /// has judged the restores first.
+    fn judge_page_sizes(&mut self) -> Result<(), Violation> {
+        match self.page_sizes()? {
+            PageSizes::NoFile | PageSizes::One(_) => {}
+            PageSizes::LateFirstFile => self.report.reach.bump("check.late_put.first_file"),
+        }
+        Ok(())
     }
 
     /// Whether a stop is one the run expects: a scenario's, or a page-size
@@ -2726,7 +2743,8 @@ impl Runner {
             // wiped staging directory) while the engine still remembers it.
             let remembered = self.expected_sizes.contains(&was);
             return now == self.w.sqlite.page_size()
-                && (remembered || self.replica_page_size().ok().flatten() == Some(was));
+                && (remembered
+                    || matches!(self.page_sizes(), Ok(PageSizes::One(size)) if size == was));
         }
         // An object a size mismatch left short and a delete could not remove
         // is real damage in the replica, as a corrupted publish is.
@@ -3648,8 +3666,7 @@ impl Runner {
         self.report.reach.bump("check.thinned");
         self.report.checks = self.report.checks.saturating_add(1);
         self.judge_history(crate::history::Ask::default())?;
-        self.replica_page_size()?;
-        Ok(())
+        self.judge_page_sizes()
     }
 
     /// Both judges over the whole replica; where one fails and the other passes, the
@@ -3680,7 +3697,7 @@ impl Runner {
             checked?.tally(&mut self.report.reach);
         }
         history?;
-        self.replica_page_size()?;
+        self.judge_page_sizes()?;
         if self.record {
             self.report.seen.push(Seen::Oracle);
         }
@@ -4377,8 +4394,19 @@ impl Runner {
                 .reach
                 .add("check.deletes.at_end", u64::from(judged.compacted));
         }
-        self.replica_page_size().map(drop)
+        self.judge_page_sizes()
     }
+}
+
+/// The page sizes of the files staged and published ([`Runner::page_sizes`]).
+enum PageSizes {
+    /// There is no file.
+    NoFile,
+    /// Every file has this one.
+    One(PageSize),
+    /// The replica's only file has another than the staged ones, and is one the engine could not
+    /// know of when it staged them ([`Runner::late_first_file`]).
+    LateFirstFile,
 }
 
 /// A level whose merge the store's record showed failing over a damaged input in this process
