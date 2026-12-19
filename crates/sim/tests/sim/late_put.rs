@@ -4,10 +4,11 @@
 //! it, and the wrong restore is the recorded limit (docs/decisions/D718.md). Each is counted under
 //! its own name, and `run::tests::wal_seam` in the crate holds what each restore gives.
 
-use lsr_sim::generate::{EnvFault, HttpFault, HttpShape};
+use lsr_core::StoreOp;
+use lsr_sim::generate::{EnvFault, HttpFault, HttpShape, Target};
 use lsr_sim::ladder::Ladder;
 use lsr_sim::run::{RunReport, run_ops};
-use lsr_sim::{Op, Opts, Seed};
+use lsr_sim::{FaultShape, Op, Opts, Seed};
 
 fn commit() -> Op {
     Op::Commit {
@@ -72,6 +73,56 @@ fn without_create_only_writes_the_restores_past_it_are_refused() {
         assert!(refused.iter().all(|n| *n > 0), "seed {seed}: {refused:?}");
         assert_eq!(unseen, [0, 0], "seed {seed}");
     }
+}
+
+/// The same, and the store then keeps the newest file short. A restore to that file is refused at
+/// the two that do not line up, and would stop on the short one if they did
+/// (docs/decisions/D733.md). The engine's retry of the put ends it.
+#[test]
+fn a_short_newest_file_past_the_two_leaves_the_refusal_right() {
+    let short = Op::StoreFault {
+        target: Target::Remote,
+        op: StoreOp::Upload,
+        ahead: 0,
+        shape: FaultShape::SizeMismatch,
+    };
+    let mut ops = vec![
+        commit(),
+        Op::UntilPublished,
+        Op::OtherProcessReader { begin: true },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::EnvFault(EnvFault::WipeStaging),
+        commit(),
+        Op::UntilPublished,
+        commit(),
+        Op::UntilPublished,
+        Op::LandLate(0),
+        short,
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::Restore,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only: true,
+        allow_stop: true,
+        record: true,
+        ..Opts::default()
+    };
+    for seed in [1, 2] {
+        let report = run(seed, &ops, &opts);
+        assert!(!report.remote_damaged.is_empty(), "no short file was kept");
+        let (refused, unseen) = counted(&report);
+        assert!(refused.iter().all(|n| *n > 0), "seed {seed}: {refused:?}");
+        assert_eq!(unseen, [0, 0], "seed {seed}");
+    }
+    ops.extend([Op::UntilPublished, Op::Restore]);
+    run(1, &ops, &opts);
 }
 
 /// With create-only writes the store refuses the old put, and no restore needs a limit.

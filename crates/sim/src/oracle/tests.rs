@@ -814,7 +814,7 @@ fn a_refusal_of_files_that_line_up_is_not_explained() {
         until: None,
     }];
     let seam = [fkey(0, 2, 2), fkey(0, 3, 3)];
-    let built = with_newer(&remote, &files, &older, seam, RestoreTarget::Latest).unwrap();
+    let built = with_newer(&remote, &files, &older, seam, RestoreTarget::Latest, &[]).unwrap();
     assert!(built.is_none());
 }
 
@@ -834,12 +834,25 @@ fn with_three(three: &[u8]) -> Result<Checked, Violation> {
 }
 
 fn with_three_acked(three: &[u8], acked: &Acked) -> Result<Checked, Violation> {
+    with_three_and_four(three, None, &[], acked)
+}
+
+/// The same with `four` under key 4, and `damaged` as the objects the store says it damaged.
+fn with_three_and_four(
+    three: &[u8],
+    four: Option<&[u8]>,
+    damaged: &[FileKey],
+    acked: &Acked,
+) -> Result<Checked, Violation> {
     let f = two_page_fixture();
     let older = older_two();
     let newer = ltx_pages(2, 2, TWO_PAGES[1], Some(origin(2, 2)));
     put(&f.raw, 0, 2, 2, &older);
     put(&f.raw, 0, 3, 3, three);
-    drop(block_on(f.raw.delete(&[fkey(0, 4, 4)])));
+    match four {
+        Some(four) => put(&f.raw, 0, 4, 4, four),
+        None => drop(block_on(f.raw.delete(&[fkey(0, 4, 4)]))),
+    }
     let commit = |n: usize| f.model.commits().get(n).map(|rec| rec.id);
     let sent_twice = [SentTwice {
         key: fkey(0, 2, 2),
@@ -852,10 +865,42 @@ fn with_three_acked(three: &[u8], acked: &Acked) -> Result<Checked, Violation> {
     }];
     let ground = Ground {
         sent_twice: &sent_twice,
+        damaged,
         ..Ground::default()
     };
     let remote = crate::remote::Bucket::Mem(f.raw.clone());
     check_with(&f.model, &f.recorder, &remote, acked, ground)
+}
+
+/// The store kept the newest file short, past the two refused files. With the newer content put
+/// back the restore still stops, on the short file, so the refusal stands
+/// (docs/decisions/D733.md). A short file the store did not damage explains nothing, nor does a
+/// damaged key whose file reads but does not continue the WAL, nor a short file past a wrong one.
+#[test]
+fn a_refusal_stands_where_the_repaired_restore_stops_on_a_damaged_file() {
+    let three = |pages| ltx_pages(3, 3, pages, Some(origin(3, 3)));
+    let sound = three(TWO_PAGES[2]);
+    let mut short = ltx_pages(4, 4, &[(1, 13)], Some(origin(4, 4)));
+    short.pop();
+    let key = fkey(0, 4, 4);
+    let judge = |three: &[u8], four: &[u8], damaged: &[FileKey]| {
+        with_three_and_four(three, Some(four), damaged, &Acked::new())
+    };
+    let done = judge(&sound, &short, &[key]).unwrap();
+    assert!(
+        done.restores_refused_older > 0 && done.damaged > 0,
+        "{done:?}"
+    );
+    let elsewhere = ltx_pages(4, 4, &[(1, 13)], Some(origin(3, 4)));
+    for (three, four, damaged) in [
+        (&sound, &short, [].as_slice()),
+        (&sound, &short, &[fkey(0, 1, 1)]),
+        (&sound, &elsewhere, &[key]),
+        (&three(&[(1, 99)]), &short, &[key]),
+    ] {
+        let got = judge(three, four, damaged).unwrap_err();
+        assert!(matches!(got, Violation::BugFault { .. }), "{got:?}");
+    }
 }
 
 /// The window past a key holding its older content ends at the first snapshot the bucket took at

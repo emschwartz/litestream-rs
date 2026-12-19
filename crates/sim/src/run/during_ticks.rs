@@ -57,7 +57,7 @@ use lsr_ltx::{Timestamp, Txid};
 use thiserror::Error;
 
 use super::Runner;
-use crate::oracle::{Violation, bug_fault};
+use crate::oracle::{Violation, WithNewer, bug_fault};
 use crate::store::{RecorderEvent, YieldEachCall};
 
 /// A tick without a restore in flight starts one with odds one in this.
@@ -631,8 +631,16 @@ impl Runner {
         let remote = &self.w.remote_raw;
         let files = crate::oracle::replica_files(remote);
         let older = crate::oracle::older_held(remote, &files, &sent)?;
-        let built = crate::oracle::with_newer(remote, &files, &older, seam, target)?;
-        Ok(built.is_some_and(|built| !self.w.history.log().find(&built.digest).is_empty()))
+        let damaged = self.w.remote_faults.damaged();
+        Ok(
+            match crate::oracle::with_newer(remote, &files, &older, seam, target, &damaged)? {
+                Some(WithNewer::Built(built)) => {
+                    !self.w.history.log().find(&built.digest).is_empty()
+                }
+                Some(WithNewer::Damaged(_)) => true,
+                None => false,
+            },
+        )
     }
 
     /// Whether a restore of `Latest` or a transaction that reached `got` and built
@@ -768,7 +776,7 @@ impl Runner {
             let now = crate::history::restored_digest(remote, to)?;
             let before = crate::oracle::restored_with(remote, &files, &[(key, &body)], to)?;
             if now.is_ok_and(|built| built == got)
-                && before.is_some_and(|built| (built.digest, built.reached) == start)
+                && before.is_ok_and(|built| (built.digest, built.reached) == start)
             {
                 return Ok(true);
             }
