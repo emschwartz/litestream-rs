@@ -650,7 +650,7 @@ fn a_running_drop_vouches_for_no_id_whose_put_failed_before_its_commit() {
 }
 
 /// The bucket rolls back: every replica file ending at `newest` is gone.
-fn roll_back_to_before(rig: &Rig, newest: Txid) {
+pub(super) fn roll_back_to_before(rig: &Rig, newest: Txid) {
     let all = block_on(crate::Inventory::load(&rig.remote.inner)).unwrap();
     let gone: Vec<FileKey> = all
         .files()

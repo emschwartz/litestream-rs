@@ -141,10 +141,18 @@ impl Actor {
     /// again whatever other cause the success just cleared (D79). Every success of the upload
     /// task goes through here.
     pub(super) fn upload_succeeded(&mut self) {
-        let upload = self.kept.tasks.get_mut(Task::Upload);
-        upload.succeed();
+        self.kept.tasks.get_mut(Task::Upload).succeed();
+        self.stand_unguarded();
+    }
+
+    /// Puts the cause of a store without create-only writes back on the upload task when
+    /// whatever held the task's degraded state in its place has just ended.
+    pub(super) fn stand_unguarded(&mut self) {
         if let Some(since) = self.kept.create_only.refused_since() {
-            upload.stand(DegradedCause::ConditionalWritesUnsupported, since);
+            self.kept
+                .tasks
+                .get_mut(Task::Upload)
+                .stand(DegradedCause::ConditionalWritesUnsupported, since);
         }
     }
 

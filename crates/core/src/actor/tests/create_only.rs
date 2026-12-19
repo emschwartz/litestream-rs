@@ -377,3 +377,31 @@ fn only_a_refused_upload_spends_the_retry_at_once() {
     assert!(!state.upload_refused(ts(6)));
     assert_eq!(state.refused_since(), Some(ts(1)));
 }
+
+/// A bucket rollback takes the upload task's degraded state for a while. The listing that ends
+/// the regression clears it, and no upload need follow, so the missing conditional writes show
+/// again at once: the next level-0 upload replaces, and health must have said so before it.
+#[test]
+fn the_cause_comes_back_when_a_listing_ends_a_regression() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(cfg());
+    rig.settle(&mut actor, T0);
+    rig.remote.inner.refuse_create_only();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    rig.settle(&mut actor, T0 + 60_000);
+    assert_eq!(newest_on_replica(&rig), Some(2));
+    super::vouch::roll_back_to_before(&rig, Txid::new(2).unwrap());
+    let mut seen = rig.follow(&mut actor, T0 + 120_000, 100);
+    seen.extend(rig.follow(&mut actor, T0 + 240_000, 100));
+    assert!(
+        seen.iter()
+            .any(|tick| degraded_by(tick, DegradedCause::RemoteRegressed)),
+        "{seen:?}"
+    );
+    assert_eq!(newest_on_replica(&rig), Some(2));
+    assert_eq!(
+        cause(&actor),
+        Some(DegradedCause::ConditionalWritesUnsupported),
+        "{seen:?}"
+    );
+}

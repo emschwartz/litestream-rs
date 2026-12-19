@@ -176,6 +176,7 @@ impl Actor {
     pub(super) fn listing_confirmed(&mut self) {
         if matches!(self.engine.reach.state(), UploadState::At(_)) && self.uploads_idle() {
             self.kept.tasks.get_mut(Task::Upload).listing_confirms();
+            self.stand_unguarded();
         }
     }
 
