@@ -1737,7 +1737,7 @@ fn a_commit_that_fails_after_publish_is_failed_and_the_next_plan_skips_the_level
     assert!(
         matches!(
             &out,
-            Outcome::Failed(MaintainError::Compact(CompactError::Dest(_)))
+            Outcome::Failed(MaintainError::Compact(CompactError::Commit(_)))
         ),
         "{out:?}"
     );
@@ -1855,7 +1855,7 @@ fn a_store_without_create_only_writes_takes_no_create_only_output() {
     assert!(
         matches!(
             &out,
-            Outcome::Failed(MaintainError::Compact(CompactError::Dest(
+            Outcome::Failed(MaintainError::Compact(CompactError::Commit(
                 StoreError::CreateOnlyUnsupported { .. }
             )))
         ),
@@ -2160,7 +2160,7 @@ fn an_output_refused_against_its_checksum_is_not_deleted() {
         assert!(
             matches!(
                 ran,
-                Outcome::Failed(MaintainError::Compact(CompactError::Dest(_)))
+                Outcome::Failed(MaintainError::Compact(CompactError::Commit(_)))
             ),
             "{guard:?}: {ran:?}"
         );

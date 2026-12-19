@@ -1218,6 +1218,13 @@ mod live {
                 at = Some(wait_staged_past(&mut go, fixture, at).expect("staged"));
             }
             wait_uploaded(&mut go, fixture).expect("uploaded");
+            // Through v0.5.20 the first snapshot is written beside the syncs, not before them.
+            wait_until("the first snapshot on level 9", UP, || {
+                go.ensure_running()?;
+                Ok(!snapshots(&fixture.replica)?.is_empty())
+            })
+            .map_err(|err| go.explain(err))
+            .expect("Go takes its first snapshot");
             go.stop().expect("Go stops cleanly");
 
             fixture

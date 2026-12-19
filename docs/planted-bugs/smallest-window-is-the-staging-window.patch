@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
-index 9ceeb383a..e1912fe31 100644
+index 863f3d79d..014160608 100644
 --- a/crates/core/src/compact.rs
 +++ b/crates/core/src/compact.rs
-@@ -63,7 +63,7 @@ use lsr_ltx::{
+@@ -62,7 +62,7 @@ use lsr_ltx::{
  };
  use thiserror::Error;
  
@@ -10,8 +10,8 @@ index 9ceeb383a..e1912fe31 100644
 +use crate::fault::role::{Replica, Role, STAGING_WINDOW};
  use crate::fault::{BugSite, Fault};
  use crate::layout::{FileInfo, FileKey, Level};
- use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, Next, ReadFault, check_link};
-@@ -359,7 +359,7 @@ impl Budget {
+ use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, Next, ReadFault, WalSeam, check_link};
+@@ -362,7 +362,7 @@ impl Budget {
          let share = S::COMPACT_BUDGET
              .checked_div(u64::try_from(inputs).unwrap_or(u64::MAX))
              .unwrap_or(most);

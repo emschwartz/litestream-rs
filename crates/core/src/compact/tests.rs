@@ -215,6 +215,7 @@ fn input_fault(err: CompactError) -> (FileKey, InputFault) {
         | CompactError::Source(_)
         | CompactError::Local(_)
         | CompactError::Dest(_)
+        | CompactError::Commit(_)
         | CompactError::Encode(_)
         | CompactError::SnapshotLevel { .. }
         | CompactError::Bug(_)
@@ -804,6 +805,37 @@ fn a_broken_checksum_link_is_refused_and_nothing_is_published() {
     assert_eq!(dest.script().aborts, 1);
 }
 
+/// The files of a history whose transaction 2 was staged twice: the older put of it landed over
+/// the newer one, and the file of transaction 3 was staged after the newer.
+fn replaced_two() -> [Spec; 3] {
+    let mut specs = [
+        Spec::plain(512, 3, 1, 1, &[(1, 1), (2, 2), (3, 3)]),
+        Spec::plain(512, 3, 2, 2, &[(2, 9)]),
+        Spec::plain(512, 3, 3, 3, &[(3, 6)]),
+    ];
+    for (spec, (offset, size)) in specs.iter_mut().zip([(32, 1608), (1640, 536), (2712, 536)]) {
+        spec.wal = WalOrigin::new(offset, size, 7, 9);
+    }
+    specs
+}
+
+#[test]
+fn an_input_that_does_not_continue_the_wal_is_refused_and_nothing_is_published() {
+    let source = MemStore::new();
+    let infos = put_all(&source, 0, &replaced_two());
+    let dest = Spy::default();
+    let (at, fault) = input_fault(error_of(compact_infos(&source, &dest, &infos, 1)));
+    assert_eq!(at, key(0, 3, 3));
+    assert!(
+        matches!(fault, InputFault::WalSeam(seam)
+            if seam.previous == key(0, 2, 2) && seam.starts.offset() == 2712),
+        "{fault:?}"
+    );
+    assert!(nothing_published(&dest));
+    assert_eq!(dest.open_uploads(), 0);
+    assert_eq!(dest.script().aborts, 1);
+}
+
 // Faults, each at each point.
 
 fn four(source: &MemStore) -> Vec<FileInfo> {
@@ -982,7 +1014,7 @@ fn a_commit_that_fails_before_publishing_leaves_the_destination_empty() {
     let dest = Spy::default();
     dest.script().fail_commit = Some(transient(StoreOp::Upload));
     let err = error_of(compact_infos(&source, &dest, &infos, 1));
-    assert!(matches!(err, CompactError::Dest(_)));
+    assert!(matches!(err, CompactError::Commit(_)));
     assert!(nothing_published(&dest.inner));
 }
 
@@ -993,7 +1025,7 @@ fn a_commit_that_fails_after_publishing_reports_the_error_and_the_file_is_whole(
     let dest = MemStore::new();
     dest.inject_failure_after_publish(transient(StoreOp::Upload));
     let err = error_of(compact_infos(&source, &dest, &infos, 1));
-    assert!(matches!(err, CompactError::Dest(_)));
+    assert!(matches!(err, CompactError::Commit(_)));
     let published = list(&dest, 1);
     assert_eq!(published.len(), 1);
     let (verified, _) = decode_all(&read_all(&dest, &published[0].key)).unwrap();
@@ -1530,7 +1562,7 @@ fn an_output_acknowledged_short_is_reported_and_left_to_the_caller() {
     assert!(
         matches!(
             err,
-            CompactError::Dest(StoreError::Corrupt {
+            CompactError::Commit(StoreError::Corrupt {
                 cause: crate::store::CorruptCause::CommitSizeMismatch { removed: false, .. },
                 ..
             })
@@ -1902,6 +1934,8 @@ fn an_output_not_begun_yet_writes_under_the_mode_it_is_told() {
     assert_eq!(job.begun_as(), Some(WriteMode::New));
     assert!(matches!(
         block_on(job.commit(trailer)),
-        Err(CompactError::Dest(StoreError::CreateOnlyUnsupported { .. }))
+        Err(CompactError::Commit(
+            StoreError::CreateOnlyUnsupported { .. }
+        ))
     ));
 }

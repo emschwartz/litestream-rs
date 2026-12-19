@@ -758,6 +758,7 @@ fn finding_parts(finding: &Finding) -> (&'static str, String) {
                 key_path(key)
             ),
         ),
+        Finding::WalSeam { key, seam, .. } => ("wal_seam", format!("{} {seam}", key_path(key))),
         Finding::Vanished { key } => (
             "vanished",
             format!(

@@ -11,7 +11,7 @@
 //! `Faults<YieldEachCall<Recorder<MemStore>>>`. Both keep a raw `MemStore` handle for the
 //! oracle and for power loss, so neither a fault nor a yield touches a check.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lsr_core::conformance::block_on;
@@ -334,6 +334,8 @@ pub struct World {
     pub restores: crate::restores::Restores,
     /// Transactions a bucket rollback took from the replica for good.
     pub lost: BTreeSet<Txid>,
+    /// For each of them, how many events the replica's recorder held when it was last taken.
+    lost_at: BTreeMap<Txid, usize>,
     /// The newest staged files an outside hand deleted while the engine ran
     /// (`MetaOp::DeleteNewest`) whose put had been sent before, and answered with a failure that
     /// may still land. Deleting the engine's staged files is an accepted limit
@@ -348,8 +350,8 @@ pub struct World {
     /// laws on one id and one key ([`World::sent_twice`]).
     pub torn_replaced: Vec<FileKey>,
     /// The keys another hand changed at the store, each with the replica recorder's length then:
-    /// every put of the other writer's, and every late put that landed over a file of the other
-    /// writer's. A merge that read one of them may be sent again with other pages
+    /// every put of the other writer's, every late put that landed over a file of the other
+    /// writer's, and every key a bucket rollback took (`docs/decisions/D725.md`). A merge that read one of them may be sent again with other pages
     /// (`docs/decisions/D445.md`).
     pub foreign: Vec<(usize, FileKey)>,
     /// Power losses whose recovery brought back a commit an earlier loss took.
@@ -540,6 +542,7 @@ impl World {
             history,
             restores: crate::restores::Restores::default(),
             lost: BTreeSet::new(),
+            lost_at: BTreeMap::new(),
             staged_deleted: Vec::new(),
             torn_replaced: Vec::new(),
             foreign: Vec::new(),
@@ -1280,11 +1283,11 @@ impl World {
 
     /// Deletes every replica file, at every level, that ends at the newest
     /// transaction; `None` when the replica is empty, otherwise the lowest
-    /// transaction no kept file covers any more.
+    /// transaction no kept file covers any more. `booted` is whether the running process had booted.
     ///
     /// # Errors
     /// The store's error when it cannot list or delete.
-    pub fn remote_roll_back(&mut self) -> Result<Option<Txid>, StoreError> {
+    pub fn remote_roll_back(&mut self, booted: bool) -> Result<Option<Txid>, StoreError> {
         use lsr_core::Level;
         let mut files = Vec::new();
         for level in Level::ALL {
@@ -1297,6 +1300,9 @@ impl World {
             files.iter().partition(|f| f.key.range().max() == newest);
         let keys: Vec<FileKey> = gone.iter().map(|f| f.key).collect();
         self.remote_delete(&keys)?;
+        self.remote_recorder.rolled_back(&keys, booted);
+        let at = self.remote_recorder.len();
+        self.foreign.extend(keys.iter().map(|key| (at, *key)));
         let lowest = self.lose_uncovered(&keys, &kept);
         Ok(Some(lowest.map_or(newest, |lowest| lowest.min(newest))))
     }
@@ -1314,11 +1320,47 @@ impl World {
                 });
                 if let (false, Some(txid)) = (covered, Txid::new(raw)) {
                     self.lost.insert(txid);
+                    self.lost_at.insert(txid, self.remote_recorder.len());
                     lowest = Some(lowest.map_or(txid, |lowest| lowest.min(txid)));
                 }
             }
         }
         lowest
+    }
+
+    /// The lost transactions the engine has not put again since: a restore may refuse over these
+    /// alone (`docs/decisions/D717.md`). A put the store reported failed or wrong does not count,
+    /// since the engine deletes what it left; a later put under the same name does.
+    #[must_use]
+    pub fn still_lost(&self) -> BTreeSet<Txid> {
+        self.still_lost_before(usize::MAX)
+    }
+
+    /// [`Self::still_lost`], counting only the puts among the recorder's first `end` events: what
+    /// a restore that began then could not find.
+    #[must_use]
+    pub fn still_lost_before(&self, end: usize) -> BTreeSet<Txid> {
+        if self.lost_at.is_empty() {
+            return BTreeSet::new();
+        }
+        let events = self.remote_recorder.events();
+        let doubted = self.remote_recorder.doubted_puts();
+        let put_since = |txid: Txid, at: usize| {
+            let mut since = events.iter().enumerate().take(end).skip(at);
+            since.any(|(place, event)| match event {
+                crate::RecorderEvent::Put { key, .. } => {
+                    key.range().min() <= txid
+                        && txid <= key.range().max()
+                        && !doubted.contains(&place)
+                }
+                crate::RecorderEvent::Delete { .. } => false,
+            })
+        };
+        self.lost_at
+            .iter()
+            .filter(|(txid, at)| !put_since(**txid, **at))
+            .map(|(txid, _)| *txid)
+            .collect()
     }
 
     /// The replica keys the engine may distrust so far: a commit the store reported failed or
@@ -1888,6 +1930,7 @@ impl World {
     /// The first [`Violation`].
     pub fn check(&self, retention: Option<Windows>) -> Result<Checked, Violation> {
         let exempt = self.deletable();
+        let still_lost = self.still_lost();
         let sent_twice = self.sent_twice();
         let damaged = self.remote_faults.damaged();
         let ground = Ground {
@@ -1895,6 +1938,7 @@ impl World {
             retention,
             exempt: &exempt,
             lost: &self.lost,
+            still_lost: &still_lost,
             taint: Some(&self.taint),
             damaged: &damaged,
             sent_twice: &sent_twice,
@@ -1928,21 +1972,22 @@ impl World {
         crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.resent_keys())
     }
 
+    /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`].
+    fn outside_keys(&self) -> Vec<FileKey> {
+        let mut keys = self.staged_deleted.clone();
+        keys.extend(&self.torn_replaced);
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
     /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`] that the replica was
     /// sent with two contents, each with the contents: after the outside deletion nothing says
     /// which one the key holds. A subset of [`Self::sent_twice`], without the keys a later
     /// process sent again (docs/decisions/D600.md).
     #[must_use]
     pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
-        let mut keys: Vec<FileKey> = self
-            .staged_deleted
-            .iter()
-            .chain(&self.torn_replaced)
-            .copied()
-            .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &keys)
+        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.outside_keys())
     }
 
     /// The level-0 keys that may hold either of two contents, as an accepted limit: the keys of
@@ -1953,8 +1998,7 @@ impl World {
     /// never excused.
     #[must_use]
     pub fn resent_keys(&self) -> Vec<FileKey> {
-        let mut keys = self.staged_deleted.clone();
-        keys.extend(&self.torn_replaced);
+        let mut keys = self.outside_keys();
         keys.extend(self.remote_recorder.resent_later());
         keys.sort_unstable();
         keys.dedup();

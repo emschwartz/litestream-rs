@@ -114,9 +114,10 @@ impl ReplicaReach {
     }
 
     /// The newest id a listing may show as this engine's own, given the newest it staged: what
-    /// it staged, confirmed, or took as its own by a drop.
+    /// it staged, confirmed, sent (a torn tail among them, whose staged copy the boot that read it
+    /// may have dropped: `docs/decisions/D731.md`), or took as its own by a drop.
     pub(crate) fn own_through(&self, staged: Option<Txid>) -> Option<Txid> {
-        staged.max(self.confirmed()).max(self.vouched)
+        staged.max(self.own_reach()).max(self.vouched)
     }
 
     /// Whose a listing's newest id `listed` is, given the newest id this engine staged.

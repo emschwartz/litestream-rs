@@ -2,7 +2,7 @@ use std::convert::Infallible;
 
 use lsr_ltx::{
     DecodeError, Encoder, Event, Header, HeaderFields, PageNo, PageSize, Section, Timestamp, Txid,
-    TxidRange,
+    TxidRange, WalOrigin,
 };
 
 use super::*;
@@ -361,4 +361,142 @@ fn a_stream_that_fails_part_way_is_a_store_fault_after_the_pages_before_it() {
     ));
     assert!(!pages.is_empty() && pages.len() < 40, "{pages:?}");
     assert_eq!(read.bytes_read(), 500);
+}
+/// What the link rule says of a file at `after` following one at `before`, each with its WAL
+/// range as (offset, size, salt1, salt2).
+type At = (u8, u64, u64, Option<(u64, u64, u32, u32)>);
+
+fn linked(before: At, after: At) -> Result<(), BrokenLink> {
+    let read = |(level, min, max, wal): At| {
+        let txids = TxidRange::new(Txid::new(min).unwrap(), Txid::new(max).unwrap()).unwrap();
+        let header = Header::new(HeaderFields {
+            tracked: false,
+            page_size: PS,
+            commit: 1,
+            txids,
+            timestamp: Timestamp::from_unix_millis(1),
+            pre_apply: None,
+            wal: wal.map(|(offset, size, a, b)| WalOrigin::new(offset, size, a, b).unwrap()),
+            node_id: 0,
+        })
+        .unwrap();
+        let mut encoder = Encoder::new(Vec::new(), header).unwrap();
+        encoder
+            .write_page(PageNo::new(1, PS).unwrap(), &[1; 512])
+            .unwrap();
+        let key = FileKey::new(Level::new(level).unwrap(), txids);
+        let store = MemStore::new();
+        block_on(async {
+            let mut upload = store
+                .begin_upload(&key, Timestamp::from_unix_millis(1), WriteMode::Replace)
+                .await
+                .unwrap();
+            let bytes = encoder.finish(None).unwrap().0;
+            upload.write(&bytes).await.unwrap();
+            upload.commit().await.unwrap();
+        });
+        let mut read = LtxRead::new(key, len(4096));
+        (key, pages_of(&store, &mut read).1.unwrap())
+    };
+    let ((first, ended), (second, starts)) = (read(before), read(after));
+    check_link(LinkEnd::of(first, &ended), second, starts.header())
+}
+
+const LAST: u64 = i64::MAX.unsigned_abs();
+
+#[test]
+fn a_level_zero_file_that_continues_the_wal_elsewhere_is_refused() {
+    let two = |wal| (0, 2, 2, Some(wal));
+    let three = |wal| (0, 3, 3, Some(wal));
+    for (why, before, after) in [
+        ("a byte range between", (1104, 536, 7, 9), (2176, 536, 7, 9)),
+        (
+            "the file before runs past it",
+            (1104, 1072, 7, 9),
+            (1640, 536, 7, 9),
+        ),
+        ("another first salt", (1104, 536, 7, 9), (1640, 536, 8, 9)),
+        ("another second salt", (1104, 536, 7, 9), (1640, 536, 7, 8)),
+        ("an empty range elsewhere", (32, 0, 7, 9), (568, 536, 7, 9)),
+        (
+            "an end past every offset",
+            (LAST, LAST, 7, 9),
+            (LAST, 0, 7, 9),
+        ),
+    ] {
+        let Err(BrokenLink::Wal(seam)) = linked(two(before), three(after)) else {
+            panic!("{why} passed");
+        };
+        assert_eq!(
+            seam.previous,
+            FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()))
+        );
+        assert_eq!(
+            (seam.ended.offset(), seam.starts.offset()),
+            (before.0, after.0),
+            "{why}"
+        );
+    }
+}
+
+/// What Go and this port write beside each other, and what the headers cannot tell.
+#[test]
+fn every_neighbour_a_writer_leaves_passes() {
+    let next = (0, 3, 3, Some((2176, 536, 7, 9)));
+    for (why, before, after) in [
+        (
+            "from where the file before ended",
+            (0, 2, 2, Some((1640, 536, 7, 9))),
+            next,
+        ),
+        (
+            "after an empty range at that byte",
+            (0, 2, 2, Some((2176, 0, 7, 9))),
+            next,
+        ),
+        (
+            "an empty range",
+            (0, 2, 2, Some((1640, 536, 7, 9))),
+            (0, 3, 3, Some((2176, 0, 7, 9))),
+        ),
+        (
+            "a new generation",
+            (0, 2, 2, Some((1640, 536, 7, 9))),
+            (0, 3, 3, Some((32, 536, 8, 1))),
+        ),
+        (
+            "a whole image of the same one",
+            (0, 2, 2, Some((1640, 536, 7, 9))),
+            (0, 3, 3, Some((32, 2680, 7, 9))),
+        ),
+        ("after a file with no range", (0, 2, 2, None), next),
+        (
+            "a file with no range",
+            (0, 2, 2, Some((32, 536, 7, 9))),
+            (0, 3, 3, None),
+        ),
+        ("after a merged file", (1, 1, 2, None), next),
+        (
+            "after a Go snapshot, which names another range",
+            (9, 1, 2, Some((2176, 1072, 7, 9))),
+            next,
+        ),
+        (
+            "a merged file",
+            (0, 2, 2, Some((32, 536, 7, 9))),
+            (1, 3, 4, Some((2176, 536, 7, 9))),
+        ),
+        (
+            "a transaction further on",
+            (0, 1, 1, Some((32, 536, 7, 9))),
+            next,
+        ),
+        (
+            "the same transaction again",
+            (0, 3, 3, Some((32, 536, 7, 9))),
+            next,
+        ),
+    ] {
+        assert_eq!(linked(before, after), Ok(()), "{why}");
+    }
 }

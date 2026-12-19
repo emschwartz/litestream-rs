@@ -754,6 +754,8 @@ pub struct Checked {
     pub restores_past_older: u32,
     /// Those of them judged as the same restore with the newer content put back.
     pub restores_through_older: u32,
+    /// Restores refused because the file after such a key does not continue it.
+    pub restores_refused_older: u32,
     /// Files those chains held, counted once each.
     pub chain_files: u32,
     /// Replicas that offered more than one chain: the planner had a choice to force.
@@ -788,8 +790,12 @@ impl Checked {
         reach.add("check.paths.excused", u64::from(self.chains_excused));
         reach.add("check.txid.past_older", u64::from(self.restores_past_older));
         reach.add(
-            "check.txid.through_older",
+            "check.late_put.unseen",
             u64::from(self.restores_through_older),
+        );
+        reach.add(
+            "check.late_put.refused",
+            u64::from(self.restores_refused_older),
         );
         reach.add("check.paths.files", u64::from(self.chain_files));
         reach.add("check.paths.choice", u64::from(self.chain_choice));
@@ -986,7 +992,11 @@ pub(crate) fn put_commit(
         .or_else(|| model.find(salts, end, at))
 }
 
-/// The keys among `deleted` that the recorder shows put with two contents, each with them.
+/// The keys among `deleted` that the recorder shows put with two contents, each with them. A
+/// content a bucket rollback took for good is none of them (`docs/decisions/D724.md`), but for one
+/// case: the only content since is older than it and landed late, so an old put took the name the
+/// rollback freed. The files after the key may be built on the one it took
+/// (`docs/decisions/D718.md`).
 pub(crate) fn sent_twice_of(
     model: &Model,
     recorder: &RecorderLog,
@@ -996,6 +1006,9 @@ pub(crate) fn sent_twice_of(
     let mut out = Vec::new();
     for key in deleted {
         let mut contents: Vec<(u64, Option<CommitId>)> = Vec::new();
+        let mut taken: Option<(u64, Option<CommitId>)> = None;
+        let mut sent_since = false;
+        let since = recorder.held_since(key);
         for (at, event) in events.iter().enumerate() {
             let RecorderEvent::Put {
                 key: put,
@@ -1006,10 +1019,27 @@ pub(crate) fn sent_twice_of(
             else {
                 continue;
             };
-            if put == key && !contents.iter().any(|(d, _)| d == digest) {
-                let commit = put_commit(model, key.range().max(), (*origin, *digest), at);
-                contents.push((*digest, commit));
+            if put != key {
+                continue;
             }
+            let content = || {
+                let commit = put_commit(model, key.range().max(), (*origin, *digest), at);
+                (*digest, commit)
+            };
+            if at < since {
+                taken = Some(content());
+                continue;
+            }
+            sent_since |= !recorder.put_landed_late(at);
+            if !contents.iter().any(|(d, _)| d == digest) {
+                contents.push(content());
+            }
+        }
+        if let ([(_, Some(landed))], Some((_, Some(newer)))) = (contents.as_slice(), taken)
+            && *landed < newer
+            && !sent_since
+        {
+            contents.extend(taken);
         }
         if contents.len() > 1 {
             let newer = contents
@@ -1017,13 +1047,17 @@ pub(crate) fn sent_twice_of(
                 .filter_map(|(digest, commit)| commit.map(|commit| (commit, *digest)))
                 .max_by_key(|(commit, _)| *commit)
                 .and_then(|(_, digest)| recorder.body(key, digest));
-            // Every level-9 snapshot the bucket ever took, whatever retention deleted since: once
-            // one ends at or past the key, a restore that far has had a chain that skips the key.
+            // Every level-9 snapshot the bucket ever took, whatever retention deleted since, but for
+            // one a bucket rollback took: once one ends at or past the key, a restore that far has
+            // had a chain that skips the key.
             let id = key.range().max();
             let snapshot = events
                 .iter()
-                .filter_map(|event| match event {
-                    RecorderEvent::Put { key, .. } if key.level().is_snapshot() => {
+                .enumerate()
+                .filter_map(|(at, event)| match event {
+                    RecorderEvent::Put { key, .. }
+                        if key.level().is_snapshot() && at >= recorder.held_since(key) =>
+                    {
                         Some(key.range().max())
                     }
                     RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
@@ -1041,9 +1075,10 @@ pub(crate) fn sent_twice_of(
     out
 }
 
-/// A level-0 key the replica was sent with two contents after an outside hand deleted the staged
-/// file it was sent from (an accepted limit, docs/decisions/D435.md). The key's first put was
-/// sent before the deletion and answered with a failure that may still land.
+/// A level-0 key the replica was sent with two contents: an outside hand deleted the staged file it
+/// was sent from (docs/decisions/D435.md), or a later process made its id again with staging lost
+/// (docs/decisions/D600.md). The key's first put was sent before that and answered with a failure
+/// that may still land.
 #[derive(Clone, Debug)]
 pub struct SentTwice {
     /// The key.
@@ -1119,8 +1154,10 @@ pub struct Ground<'a> {
     /// reported failed or wrong.
     pub exempt: &'a [FileKey],
     /// Transactions taken from the replica for good from outside (a bucket
-    /// rollback): a gap over one of them is the loss, not a bug.
+    /// rollback): an id the engine may give new content.
     pub lost: &'a BTreeSet<Txid>,
+    /// Those of them the engine has not put again since: a gap over one is the loss, not a bug.
+    pub still_lost: &'a BTreeSet<Txid>,
     /// The transactions another writer's files taint ([`crate::taint`]).
     pub taint: Option<&'a crate::taint::Taint>,
     /// Objects the store damaged as it published them: a restore may stop on
@@ -1158,6 +1195,7 @@ impl Default for Ground<'_> {
             retention: None,
             exempt: &[],
             lost: &NONE_LOST,
+            still_lost: &NONE_LOST,
             taint: None,
             damaged: &[],
             sent_twice: &[],
@@ -1210,7 +1248,7 @@ pub fn check_with(
         cover: &cover,
         stale: &stale,
         staging: ground.staging,
-        lost: ground.lost,
+        still_lost: ground.still_lost,
         damaged: ground.damaged,
         sent_twice: ground.sent_twice,
         taint: ground
@@ -1219,6 +1257,7 @@ pub fn check_with(
         nodes: std::cell::OnceCell::new(),
         past_older: std::cell::Cell::new(0),
         through_older: std::cell::Cell::new(0),
+        refused_older: std::cell::Cell::new(0),
         restores: ground.restores.unwrap_or(&unshared),
     };
     let oldest = files
@@ -1240,7 +1279,9 @@ pub fn check_with(
             None => Ok(out),
         };
     }
-    let Some(latest) = judge.latest(&reach, newest_of(files), &mut out)? else {
+    let latest = judge.latest(&reach, newest_of(files), &mut out)?;
+    judge.count_into(&mut out);
+    let Some(latest) = latest else {
         return Ok(out);
     };
     if let Some(acked) = acked.binding(ground.lost).filter(|a| *a > latest) {
@@ -1259,8 +1300,7 @@ pub fn check_with(
     }
     judge.all(latest, &mut out)?;
     judge.paths(latest, &mut out)?;
-    out.restores_past_older = judge.past_older.get();
-    out.restores_through_older = judge.through_older.get();
+    judge.count_into(&mut out);
     Ok(out)
 }
 
@@ -1283,7 +1323,7 @@ mod levels;
 pub mod lost_restore_points;
 mod paths;
 pub use paths::OlderHeld;
-pub(crate) use paths::{older_held, restored_with};
+pub(crate) use paths::{older_held, out_of_line, restored_with, with_newer};
 mod reread;
 mod retention;
 mod witness;

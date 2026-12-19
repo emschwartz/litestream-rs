@@ -1,0 +1,6 @@
+# A compaction output put again after a rollback is judged by the length of the put the rollback took, so a lost answer stops the engine for a writer that is not there.
+name = "own-output-after-rollback-called-anothers"
+fix = "claude/regressed-and-rollbacks"
+package = "lsr-core"
+tests = ["a_rolled_back_output_put_again_with_its_answer_lost_is_not_another_writers"]
+unaided_miss = "It needs a bucket rollback, an unreadable staged file and a lost answer in one process, and the random mix draws no rollback; the core unit test stages the three directly."

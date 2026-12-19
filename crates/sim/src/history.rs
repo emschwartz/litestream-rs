@@ -84,6 +84,8 @@ enum Restored {
     Unjudged,
     /// The restore refused a file inside another writer's range ([`crate::taint`]).
     TaintRefused,
+    /// The restore refused the second of these files for not following the first.
+    Seam([FileKey; 2], String),
 }
 
 fn restore(
@@ -104,6 +106,11 @@ fn restore(
         {
             return Ok(Restored::TaintRefused);
         }
+        Err(Refused::Unusable {
+            key,
+            why,
+            seam: Some(before),
+        }) => return Ok(Restored::Seam([before, key], why)),
         Err(other) => return Err(bug_fault(format!("restore {target:?}: {other}"))),
     };
     Ok(Restored::Content(built.digest, built.reached))
@@ -139,6 +146,8 @@ pub struct History {
     // newer content put back.
     past_older: u32,
     through_older: u32,
+    // Restores refused because the file after one of them does not continue it.
+    refused_older: u32,
 }
 
 impl History {
@@ -160,6 +169,7 @@ impl History {
             older: Vec::new(),
             past_older: 0,
             through_older: 0,
+            refused_older: 0,
         }
     }
 
@@ -398,6 +408,21 @@ impl History {
         taint: Option<crate::taint::Span>,
     ) -> Result<Restored, Violation> {
         let restored = restore(restores, remote, target, damaged, taint)?;
+        if let Restored::Seam(seam, why) = restored {
+            let files = crate::oracle::replica_files(remote);
+            let built = crate::oracle::with_newer(remote, &files, &self.older, seam, target)?;
+            // Inside another writer's range `Self::clean` counts the state by its content.
+            let sound = |b: &crate::restores::Built| {
+                taint.is_some_and(|span| span.holds_target(target, Some(b.reached)))
+                    || !self.log.find(&b.digest).is_empty()
+            };
+            let Some(built) = built.filter(sound) else {
+                return Err(bug_fault(format!("restore {target:?}: {why}")));
+            };
+            // Judged on as what it would have given: the bounds on what a restore may miss hold.
+            self.refused_older = self.refused_older.saturating_add(1);
+            return Ok(Restored::Content(built.digest, built.reached));
+        }
         if let Restored::Content(digest, _) = restored
             && self.corrupt.contains(&digest)
         {
@@ -489,7 +514,8 @@ impl History {
         );
         reach.add("history.unjudged", u64::from(self.unjudged));
         reach.add("history.past_older", u64::from(self.past_older));
-        reach.add("history.through_older", u64::from(self.through_older));
+        reach.add("history.late_put.unseen", u64::from(self.through_older));
+        reach.add("history.late_put.refused", u64::from(self.refused_older));
         reach.add(
             "history.rewinds",
             u64::try_from(self.log.rewinds().len()).unwrap_or(u64::MAX),

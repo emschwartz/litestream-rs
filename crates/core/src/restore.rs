@@ -67,7 +67,7 @@ use thiserror::Error;
 use crate::created_at::{ResolveError, ResolvedCreatedAt, drive, resolve_counted};
 use crate::inventory::{Inventory, InventoryError, Listing, Scope};
 use crate::layout::{FileInfo, FileKey};
-use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, ReadFault, check_link};
+use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, ReadFault, WalSeam, check_link};
 use crate::plan::{
     AsOfPlanner, ContiguousChain, KeyTarget, PlanOutcome, RestoreTarget, plan, plan_after,
 };
@@ -274,6 +274,9 @@ pub enum FileFault {
         /// This file's pre-apply checksum.
         found: DbChecksum,
     },
+    /// The file does not continue the WAL where the one before it ended.
+    #[error(transparent)]
+    WalSeam(#[from] WalSeam),
     /// The chain ends in a database of zero pages.
     #[error("the restored database has no pages")]
     EmptyDatabase,
@@ -554,8 +557,8 @@ impl From<RestoreError> for Abort {
     }
 }
 
-/// The file applied last, which fixes the page size and checksum for the next.
-type Previous<'a> = Option<&'a Verified>;
+/// The file applied last, which fixes the page size, checksum and WAL place for the next.
+type Previous<'a> = Option<(FileKey, &'a Verified)>;
 
 /// What an attempt's files are for, kept when the rest of them is planned again.
 #[derive(Clone, Copy)]
@@ -1001,7 +1004,9 @@ async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
         let mut files = window::Lookahead::new(store, chain.files(), done);
         while let Some((index, info, mut stream)) = files.next_file() {
             let before = *bytes_read;
-            let held = (Some(&last), goal.before);
+            let applied = index.checked_sub(1).and_then(|at| chain.files().get(at));
+            let previous = applied.unwrap_or(chain.snapshot()).key;
+            let held = (Some((previous, &last)), goal.before);
             match apply_file(info, &mut *stream, held, sink, bytes_read).await {
                 Ok(verified) => last = verified,
                 // Nothing of the missing file reached the sink, which holds exactly the files
@@ -1218,7 +1223,7 @@ fn check_header(key: FileKey, header: &Header, previous: Previous<'_>) -> Result
             header: header.txids(),
         });
     }
-    let Some(previous) = previous else {
+    let Some((before, previous)) = previous else {
         return Ok(());
     };
     let expected = previous.header().page_size();
@@ -1228,6 +1233,8 @@ fn check_header(key: FileKey, header: &Header, previous: Previous<'_>) -> Result
             found: header.page_size(),
         });
     }
-    check_link(LinkEnd::of(previous), header)
-        .map_err(|BrokenLink { expected, found }| FileFault::ChecksumChain { expected, found })
+    check_link(LinkEnd::of(before, previous), key, header).map_err(|broken| match broken {
+        BrokenLink::Checksum { expected, found } => FileFault::ChecksumChain { expected, found },
+        BrokenLink::Wal(seam) => FileFault::WalSeam(seam),
+    })
 }

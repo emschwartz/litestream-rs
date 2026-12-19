@@ -1780,6 +1780,29 @@ fn a_relist_that_still_hides_the_refused_key_is_a_regression() {
     assert_eq!(read_all(&remote.inner, &key(1)), theirs);
 }
 
+/// A create-only put refused because the key holds this engine's own earlier put, and the
+/// reads of that object contradict one another: it verifies once, every compare differs, and the
+/// relist, which shows the key, reads it torn twice. Nothing left the replica, so the step
+/// reports no regression. It is a store fault to retry, and an honest read then confirms the
+/// object without writing over it.
+#[test]
+fn reads_that_contradict_one_another_after_a_refusal_are_no_regression() {
+    let (staging, remote) = (MemStore::new(), Probe::default());
+    let bytes = stage(&staging, 1);
+    put_bytes(&remote.inner, key(1), &bytes);
+    // The header of each compare of the ends, the refusal's and the relist's. The first read of
+    // the whole object, its verification after the refusal, is clean; the whole compare and the
+    // relist's two verifications are not.
+    remote.log().flip_heads = 4;
+    remote.log().flip_object_reads = vec![2, 3, 4];
+    let failed = failure(next(UploadState::At(None), &staging, &remote, 1));
+    assert_eq!(failed.fault, Fault::StoreTransient);
+    assert_eq!(remote.log().modes, [WriteMode::New]);
+    let listed = next(failed.state, &staging, &remote, 1).unwrap();
+    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
+    assert_eq!(remote.log().modes, [WriteMode::New]);
+}
+
 /// A drop of this engine's own staged files vouched for id 2, and the file staged at it since
 /// holds other bytes than the upload the drop deleted. The replica's object at 2 fails two
 /// reads (a read that lied looks the same as a rotted object). Written over, it would give

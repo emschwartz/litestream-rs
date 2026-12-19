@@ -23,26 +23,32 @@
 use std::convert::Infallible;
 use std::mem;
 
-use lsr_ltx::{DbChecksum, DecodeError, Decoder, Event, Header, Txid, Verified};
+use lsr_ltx::{DbChecksum, DecodeError, Decoder, Event, Header, Txid, Verified, WalOrigin};
+use thiserror::Error;
 
 use crate::fault::Fault;
-use crate::layout::FileKey;
+use crate::layout::{FileKey, Level};
 use crate::store::{ObjectStore, ReadLen, ReadStream, StoreError};
 
 /// Where a verified file ends, for the file applied after it to be checked
-/// against: its last transaction and, when it tracks one, the database
-/// checksum after it.
+/// against: its last transaction, when it tracks one the database checksum
+/// after it, and for a level-0 file the WAL range its pages came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LinkEnd {
+    key: FileKey,
     through: Txid,
     post_apply: Option<DbChecksum>,
+    wal: Option<WalOrigin>,
 }
 
 impl LinkEnd {
-    pub(crate) fn of(verified: &Verified) -> Self {
+    /// The end of `key`, which read as `verified`.
+    pub(crate) fn of(key: FileKey, verified: &Verified) -> Self {
         Self {
+            key,
             through: verified.header().txids().max(),
             post_apply: verified.trailer().post_apply(),
+            wal: level_zero_wal(key, verified.header()),
         }
     }
 
@@ -52,25 +58,79 @@ impl LinkEnd {
     }
 }
 
-/// Two neighbouring files that do not chain: the first ends at a database
-/// checksum that is not the one the second says it starts from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BrokenLink {
-    pub(crate) expected: DbChecksum,
-    pub(crate) found: DbChecksum,
+/// The WAL range of a level-0 file. Another level's says nothing of where the next file starts: a
+/// merged file has none, and Go's snapshots name one that older releases let run past the
+/// snapshot's last transaction.
+fn level_zero_wal(key: FileKey, header: &Header) -> Option<WalOrigin> {
+    header.fields().wal.filter(|_| key.level() == Level::ZERO)
 }
 
-/// The checksum-chain rule, stated once for restore, verify and compaction.
+/// Two neighbouring files that do not chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrokenLink {
+    /// The first ends at a database checksum that is not the one the second says it starts from.
+    Checksum {
+        expected: DbChecksum,
+        found: DbChecksum,
+    },
+    /// The second continues the WAL from a place the first did not end at.
+    Wal(WalSeam),
+}
+
+/// A level-0 file that continues the database's WAL from a place the level-0 file before it did
+/// not end at: one of the two was replaced, as a lost upload that lands after a restart reused its
+/// transaction id replaces it (`docs/decisions/D718.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[error(
+    "continues the WAL at byte {} of generation {:08x}-{:08x}, but the file before it, {previous}, \
+     covers {} bytes from byte {} of generation {:08x}-{:08x}: one of the two was replaced by other \
+     content, so together they are no state of the database. Transactions before {} still restore, \
+     and so do the latest state and later ones once the next level-9 snapshot is on the replica",
+    starts.offset(), starts.salts().0, starts.salts().1,
+    ended.size(), ended.offset(), ended.salts().0, ended.salts().1,
+    previous.range().min()
+)]
+pub struct WalSeam {
+    /// The file before.
+    pub previous: FileKey,
+    /// The WAL range that file covers.
+    pub ended: WalOrigin,
+    /// The WAL range of the file that does not follow it.
+    pub starts: WalOrigin,
+}
+
+/// Where the first frame of a WAL generation starts: past the WAL's header.
+const FIRST_FRAME: u64 = 32;
+
+/// The rules two neighbouring files are held to, stated once for restore, verify and compaction.
 ///
+/// The WAL: a level-0 file that starts past a generation's first frame was staged from where the
+/// file before it ended, by Go and by this port alike, so it starts at that byte of the same
+/// generation. One that starts at the first frame is a new generation or a whole image, and may
+/// follow anything: a file replaced before it is not seen (`docs/decisions/D718.md`).
+///
+/// The database checksum:
 /// A file's pre-apply checksum is the database before its own first
 /// transaction, so it can be compared with the file before only when it
 /// starts right after that file ends: an overlapping file's predecessor has
 /// already moved past that state. Files that track no checksum (every file Go
 /// and this port write today) have nothing to compare and pass.
-pub(crate) fn check_link(before: LinkEnd, header: &Header) -> Result<(), BrokenLink> {
+pub(crate) fn check_link(before: LinkEnd, key: FileKey, header: &Header) -> Result<(), BrokenLink> {
+    if let (Some(ended), Some(starts)) = (before.wal, level_zero_wal(key, header))
+        && before.followed_by(header)
+        && starts.offset() > FIRST_FRAME
+        && (ended.salts() != starts.salts()
+            || ended.offset().checked_add(ended.size()) != Some(starts.offset()))
+    {
+        return Err(BrokenLink::Wal(WalSeam {
+            previous: before.key,
+            ended,
+            starts,
+        }));
+    }
     match (before.post_apply, header.fields().pre_apply) {
         (Some(expected), Some(found)) if before.followed_by(header) && expected != found => {
-            Err(BrokenLink { expected, found })
+            Err(BrokenLink::Checksum { expected, found })
         }
         (Some(_) | None, Some(_) | None) => Ok(()),
     }

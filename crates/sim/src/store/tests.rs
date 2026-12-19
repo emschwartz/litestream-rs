@@ -1076,3 +1076,170 @@ fn held_requests_of_the_same_bytes_land_with_their_own_begun_times() {
         .collect();
     assert_eq!(begun, vec![1_000, 3_000]);
 }
+
+/// A rollback ends what a key held, and settles a put of it that was in doubt, unless the bucket
+/// still holds that put to land later: other pages sent under the key then race it
+/// (docs/decisions/D724.md).
+#[test]
+fn a_rollback_settles_a_put_in_doubt_only_with_none_held_to_land() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum First {
+        Answered,
+        LandedUnanswered,
+        HeldToLand,
+        /// The bucket held the same bytes already, and holds the request that replaces them.
+        HeldOverTheSame,
+    }
+    let key = fkey(0, 1, 1);
+    let bytes = ltx(1, 1, 1, 1, None);
+    let digest = content_digest(&bytes);
+    let run = |first: First| {
+        let faults = if first == First::Answered {
+            vec![]
+        } else {
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))]
+        };
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        // The count of held requests grows across the first put only when the bucket held it.
+        let late = Arc::new(move || match first {
+            First::HeldToLand | First::HeldOverTheSame => {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+            First::Answered | First::LandedUnanswered => 0,
+        });
+        let landed = Arc::new(move |_: &FileKey| {
+            matches!(first, First::LandedUnanswered | First::HeldOverTheSame).then_some(digest)
+        });
+        let store = Faults::new(MemStore::new(), faults, 1);
+        let recorder = Recorder::new(store).landed_through(landed, late);
+        let log = recorder.log();
+        let put = block_on(put_bytes(&recorder, key, &bytes));
+        assert_eq!(put.is_err(), first != First::Answered);
+        log.rolled_back(&[key], true);
+        let since = log.held_since(&key);
+        drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+        (since, log.sent_other_pages())
+    };
+    for first in [First::Answered, First::LandedUnanswered] {
+        assert_eq!(run(first), (1, vec![]), "{first:?}");
+    }
+    // Nothing had landed when the rollback came, so no event came before it.
+    assert_eq!(run(First::HeldToLand), (0, vec![key]));
+    assert_eq!(run(First::HeldOverTheSame), (1, vec![key]));
+}
+
+/// The judge's copy of what the engine remembers putting: a file listed at another length is owed
+/// a stop until the replica took a delete of the key or the engine committed another put of it,
+/// whose answer it may never have got. One never committed says nothing, nor does an output
+/// refused because its key is taken (docs/decisions/D723.md).
+#[test]
+fn another_length_is_owed_a_stop_only_until_the_key_is_put_again() {
+    for (level, owed) in [(0, false), (1, true)] {
+        let key = fkey(level, 1, 1);
+        let recorder = Recorder::new(MemStore::new());
+        let log = recorder.log();
+        block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).unwrap();
+        let info = block_on(recorder.list(key.level(), None, lsr_core::PageLimit::ONE))
+            .unwrap()
+            .files[0];
+        let mut known = crate::go_writer::EngineKnown::default();
+        known.put(&info, log.len());
+        assert!(!known.owes(&key, info.size, &log), "the length it put");
+        assert!(known.owes(&key, info.size + 1, &log));
+        // Another key's put says nothing of this one.
+        block_on(put_bytes(&recorder, fkey(0, 2, 2), &ltx(2, 2, 1, 1, None))).unwrap();
+        assert!(known.owes(&key, info.size + 1, &log));
+        let at = Timestamp::from_unix_millis(5);
+        let unsent = block_on(recorder.begin_upload(&key, at, WriteMode::New)).unwrap();
+        block_on(unsent.abort()).unwrap();
+        assert!(known.owes(&key, info.size + 1, &log));
+        let refused = block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None)));
+        assert!(matches!(refused, Err(StoreError::AlreadyExists { .. })));
+        assert_eq!(known.owes(&key, info.size + 1, &log), owed, "level {level}");
+        block_on(recorder.delete(&[key])).unwrap();
+        known.put(&info, log.len());
+        block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))).unwrap();
+        assert!(!known.owes(&key, info.size + 1, &log), "level {level}");
+    }
+}
+
+/// A bucket rollback that takes the file below a doubted key leaves a hole under it: the next
+/// start drops the staged file and numbers again, the accepted limit of docs/decisions/D600.md as
+/// widened by docs/decisions/D729.md. A rollback that took the key itself, or one before the put
+/// was in doubt, leaves no such hole. Nor does one filled before the process ended, or one whose
+/// doubted put a later rollback took. The process that sent the key first is never excused.
+#[test]
+fn a_rollback_below_a_doubted_key_lets_a_later_process_send_it_again() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Rollback {
+        Below,
+        OfTheKey,
+        BeforeTheDoubt,
+        None,
+        /// The process puts the file below again before it ends.
+        BelowPutAgain,
+        /// The same after a restart, the rollback landing before that process booted.
+        BeforeTheBoot,
+        /// A second rollback takes the key too, and its next put is in doubt again.
+        BelowThenTheKey,
+    }
+    let (below, key) = (fkey(0, 1, 1), fkey(0, 2, 2));
+    let resent = |rollback: Rollback, restart: bool| {
+        let lost = |nth| (StoreOp::Upload, nth, FaultShape::ErrorAfterPublish(boom()));
+        let twice = rollback == Rollback::BelowThenTheKey;
+        let faults = if twice {
+            vec![lost(0), lost(1)]
+        } else {
+            vec![lost(0)]
+        };
+        let mut recorder = Recorder::new(Faults::new(MemStore::new(), faults, 1));
+        if twice {
+            // The bucket says the first put landed, so the rollback that takes it settles it.
+            let held = content_digest(&ltx(2, 2, 1, 1, None));
+            recorder = recorder.landed_through(Arc::new(move |_| Some(held)), Arc::new(|| 0));
+        }
+        let log = recorder.log();
+        if rollback == Rollback::BeforeTheDoubt {
+            log.rolled_back(&[below], true);
+        }
+        assert!(block_on(put_bytes(&recorder, key, &ltx(2, 2, 1, 1, None))).is_err());
+        match rollback {
+            Rollback::Below => log.rolled_back(&[below], true),
+            Rollback::OfTheKey => log.rolled_back(&[key], true),
+            Rollback::BelowPutAgain => {
+                log.rolled_back(&[below], true);
+                block_on(put_bytes(&recorder, below, &ltx(1, 1, 1, 1, None))).unwrap();
+            }
+            Rollback::BeforeTheBoot => {
+                log.process_began();
+                log.rolled_back(&[below], false);
+                block_on(put_bytes(&recorder, below, &ltx(1, 1, 1, 1, None))).unwrap();
+            }
+            Rollback::BelowThenTheKey => {
+                log.rolled_back(&[below], true);
+                block_on(recorder.delete(&[key])).unwrap();
+                log.rolled_back(&[key], true);
+                assert!(block_on(put_bytes(&recorder, key, &ltx(2, 2, 1, 1, None))).is_err());
+            }
+            Rollback::BeforeTheDoubt | Rollback::None => {}
+        }
+        if restart {
+            log.process_began();
+        }
+        drop(block_on(put_bytes(&recorder, key, &ltx(2, 2, 1, 2, None))));
+        assert_eq!(log.sent_other_pages(), [key]);
+        log.resent_later()
+    };
+    assert_eq!(resent(Rollback::Below, true), [key]);
+    assert_eq!(resent(Rollback::Below, false), [], "one process");
+    assert_eq!(resent(Rollback::BeforeTheBoot, false), [key]);
+    for rollback in [
+        Rollback::OfTheKey,
+        Rollback::BeforeTheDoubt,
+        Rollback::None,
+        Rollback::BelowPutAgain,
+        Rollback::BelowThenTheKey,
+    ] {
+        assert_eq!(resent(rollback, true), [], "{rollback:?}");
+    }
+}

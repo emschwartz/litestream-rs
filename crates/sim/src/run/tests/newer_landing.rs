@@ -76,7 +76,7 @@ fn overwritten(seed: u64, commits: usize, deleted: usize) -> Overwritten {
     let now = crate::history::restored_digest(raw, to).unwrap().unwrap();
     let body = runner.w.remote_recorder.body(&key, first).unwrap();
     let files = crate::oracle::replica_files(raw);
-    let built = crate::oracle::restored_with(raw, &files, (key, &body), to)
+    let built = crate::oracle::restored_with(raw, &files, &[(key, &body)], to)
         .unwrap()
         .expect("the restore before the replace");
     let start = (built.digest, built.reached);
@@ -166,20 +166,39 @@ fn a_replace_the_runner_did_not_excuse_explains_nothing() {
     assert!(!h.explained());
 }
 
+/// A later process that had lost its staging sent the key again over an earlier process's late
+/// put: the limit docs/decisions/D600.md accepts, held to the same proof.
+#[test]
+fn a_key_a_later_process_sent_again_is_explained() {
+    let mut h = history();
+    h.runner.w.torn_replaced.clear();
+    h.runner.w.remote_recorder.note_resent_later(h.key);
+    assert!(h.explained());
+}
+
 /// One file put by hand: every page of the run's commit `of` (1 is its first), named by its WAL
-/// range, with page 1 filled with `fill` when given.
+/// range, with page 1 filled with `fill` when given, or with the pages of the commit `pages`.
 #[derive(Clone, Copy)]
 struct Put {
     of: usize,
+    pages: usize,
     fill: Option<u8>,
 }
 
 const fn whole(of: usize) -> Put {
-    Put { of, fill: None }
+    Put {
+        of,
+        pages: of,
+        fill: None,
+    }
 }
 
 const fn spoiled(of: usize) -> Put {
-    Put { of, fill: Some(7) }
+    Put {
+        of,
+        pages: of,
+        fill: Some(7),
+    }
 }
 
 /// Two replicated commits, then the next transaction put twice by hand: `first`, then `second`
@@ -205,13 +224,14 @@ fn put_twice(first: Put, second: Put) -> Overwritten {
     let stamp = Timestamp::from_unix_millis(1);
     let put = |put: Put| {
         let commit = &runner.w.model.commits()[put.of];
-        let size = commit.image.page_size();
+        let image = &runner.w.model.commits()[put.pages].image;
+        let size = image.page_size();
         let (salts, end) = (commit.salts, commit.end.get());
         let wal = WalOrigin::new(32, end.saturating_sub(32), salts.salt1, salts.salt2);
         let header = Header::new(HeaderFields {
             tracked: false,
             page_size: size,
-            commit: commit.image.db_size(),
+            commit: image.db_size(),
             txids: range,
             timestamp: stamp,
             pre_apply: None,
@@ -220,10 +240,10 @@ fn put_twice(first: Put, second: Put) -> Overwritten {
         })
         .unwrap();
         let mut file = Encoder::new(Vec::new(), header).unwrap();
-        for pgno in 1..=commit.image.db_size() {
+        for pgno in 1..=image.db_size() {
             let page = match put.fill {
                 Some(fill) if pgno == 1 => vec![fill; size.bytes()],
-                Some(_) | None => commit.image.page(pgno).unwrap().to_vec(),
+                Some(_) | None => image.page(pgno).unwrap().to_vec(),
             };
             file.write_page(PageNo::new(pgno, size).unwrap(), &page)
                 .unwrap();
@@ -272,6 +292,18 @@ fn a_replace_by_an_older_commit_is_not_explained() {
 fn pages_no_commit_left_are_not_explained() {
     assert!(!put_twice(whole(1), spoiled(2)).explained());
     assert!(!put_twice(spoiled(1), whole(2)).explained());
+}
+
+/// The second content gives back an earlier commit's pages, not those of the commit it names: what
+/// a restore meets when staging lost more than its newest file (docs/decisions/D643.md).
+#[test]
+fn pages_of_another_commit_than_the_second_content_names_are_not_explained() {
+    let stale = Put {
+        of: 2,
+        pages: 0,
+        fill: None,
+    };
+    assert!(!put_twice(whole(1), stale).explained());
 }
 
 /// Puts `bytes` over `h`'s key as the engine does, whatever the commit answers.

@@ -92,3 +92,43 @@ fn every_required_mark_has_a_scenario_or_a_reason() {
         );
     }
 }
+
+/// Restores are judged while each drawn shape of WAL damage is in place, not only once the
+/// application has healed it.
+#[test]
+fn every_drawn_shape_of_wal_damage_is_judged_while_in_place() {
+    use lsr_sim::generate::WalOp;
+    use lsr_sim::{Op, Opts};
+    for (name, op) in [
+        ("TearHeader", WalOp::TearHeader),
+        ("TruncateAtFrame", WalOp::TruncateAtFrame(1)),
+        ("RegrowSameSalts", WalOp::RegrowSameSalts(7)),
+        (
+            "RegrowWithoutCommitMarks",
+            WalOp::RegrowWithoutCommitMarks(7),
+        ),
+        ("FlipLastFrameBit", WalOp::FlipLastFrameBit),
+    ] {
+        let commit = || Op::Commit {
+            pages: 1,
+            grow: false,
+        };
+        let ops = [
+            commit(),
+            Op::UntilPublished,
+            commit(),
+            Op::Tick,
+            Op::Spill,
+            Op::Rollback,
+            Op::WalDamage { op, ticks: 4 },
+        ];
+        let opts = Opts {
+            drawn: true,
+            ..Opts::default()
+        };
+        let report = lsr_sim::run::run_ops(Seed::new(1), &ops, &opts)
+            .unwrap_or_else(|failure| panic!("{name}: {failure}"));
+        let key = format!("fault.WalDamage.{name}.judged_during");
+        assert!(report.reach.get(&key) > 0, "{key}");
+    }
+}

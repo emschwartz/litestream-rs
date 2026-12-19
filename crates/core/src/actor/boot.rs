@@ -621,8 +621,13 @@ pub(super) const fn step_of(recovered: Recovered) -> Result<Step, Stepped> {
 /// Names, through `notice`, the input a failed merge could not take
 /// ([`Event::CorruptInput`]), so the log says which before the tick reports the fault.
 pub(super) fn notice_refused_input(notice: &mut dyn FnMut(&Event), outcome: &Outcome) {
-    if let Outcome::Failed(MaintainError::Compact(CompactError::Input { key, .. })) = outcome {
-        notice(&Event::CorruptInput { key: *key });
+    if let Outcome::Failed(MaintainError::Compact(CompactError::Input { key, fault })) = outcome {
+        let seam = if let InputFault::WalSeam(seam) = fault {
+            Some(*seam)
+        } else {
+            None
+        };
+        notice(&Event::CorruptInput { key: *key, seam });
     }
 }
 

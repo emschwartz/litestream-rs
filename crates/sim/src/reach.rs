@@ -194,16 +194,28 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "restores past a key an outside deletion of staging let hold its older content: only histories with that deletion and a late put reach it (docs/decisions/D463.md)",
     ),
     (
-        "check.txid.through_older",
-        "those of them judged with the newer content put back, as rare; a floor of past over through is asserted in late::a_restore_past_a_key_holding_its_older_content_is_judged_with_the_newer_content (docs/decisions/D463.md)",
+        "check.late_put.unseen",
+        "those of them that gave a database no commit made where no file on the path shows that the key was replaced (docs/decisions/D718.md), judged with the newer content put back, as rare; late_put::where_the_next_file_starts_a_wal_the_wrong_restore_is_counted_under_its_own_name holds it",
+    ),
+    (
+        "check.late_put.refused",
+        "restores refused over such a key because the file after it does not continue it (docs/decisions/D718.md): needs a lost staged file and a later landing; the other scenarios of late_put hold it",
     ),
     (
         "history.past_older",
         "the history judge's count of the same restores past such a key (docs/decisions/D463.md)",
     ),
     (
-        "history.through_older",
-        "the history judge's count of those judged with the newer content put back (docs/decisions/D463.md)",
+        "history.late_put.unseen",
+        "the history judge's count of those wrong with nothing to show it (docs/decisions/D718.md)",
+    ),
+    (
+        "history.late_put.refused",
+        "the history judge's count of the refused ones (docs/decisions/D718.md)",
+    ),
+    (
+        "check.late_put.first_file",
+        "checks that met an earlier process's late put of the first file, alone on the replica at another page size than the files staged since (docs/decisions/D719.md): needs an empty replica, a lost staged file, a page-size change and the landing; run::tests::late_page_size holds it",
     ),
     (
         "recovery_over_damage.judged",

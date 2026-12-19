@@ -71,6 +71,8 @@ pub struct Log {
     rewinds: Vec<Rewind>,
     latest_time: i64,
     clock_went_back: bool,
+    last_time: i64,
+    since_step: u32,
 }
 
 impl Log {
@@ -93,12 +95,13 @@ impl Log {
             rewinds: Vec::new(),
             latest_time: at,
             clock_went_back: false,
+            last_time: at,
+            since_step: 0,
         }
     }
 
     fn push(&mut self, digest: Digest, begun: i64, at: i64, acknowledged: bool) -> NodeId {
         self.note_time(begun);
-        self.note_time(at);
         let id = NodeId(u32::try_from(self.nodes.len()).unwrap_or(u32::MAX));
         let depth = self
             .node(self.head)
@@ -112,6 +115,9 @@ impl Log {
             acknowledged,
         });
         self.by_digest.entry(digest).or_default().push(id);
+        // After the node is in: a clock that stepped back during the statement leaves the node
+        // begun before the step.
+        self.note_time(at);
         id
     }
 
@@ -162,8 +168,13 @@ impl Log {
     }
 
     /// Tells the log the driver's clock reads `now`. A reading earlier than one before means the
-    /// clock went back, and instants can no longer be compared with commit times.
+    /// clock went back, and instants can no longer be compared with the times of commits made
+    /// before it.
     pub fn note_time(&mut self, now: i64) {
+        if now < self.last_time {
+            self.since_step = self.len();
+        }
+        self.last_time = now;
         if now < self.latest_time {
             self.clock_went_back = true;
         }
@@ -174,6 +185,13 @@ impl Log {
     #[must_use]
     pub const fn clock_went_back(&self) -> bool {
         self.clock_went_back
+    }
+
+    /// Whether the statement that made `id` began after the driver's clock last went back: no
+    /// step separates its begin time from any reading since.
+    #[must_use]
+    pub const fn since_last_step(&self, id: NodeId) -> bool {
+        id.get() >= self.since_step
     }
 
     /// The node the local database holds now.

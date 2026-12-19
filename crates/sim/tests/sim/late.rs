@@ -199,7 +199,8 @@ fn a_snapshot_that_lands_late_keeps_the_time_its_upload_began() {
 /// the next start, its staging gone, stages other changes under id 2, retention deletes that file,
 /// and the first put then lands under the freed name. A restore to transaction 2 returns the old
 /// file's database with no error. The judge counts the key as sent twice and passes the run, as
-/// the limit allows; the latest restore and later points are right.
+/// the limit allows; no restore past the key is wrong in this history (`late_put` holds those
+/// that are, docs/decisions/D716.md).
 #[test]
 fn a_late_put_after_retention_at_a_reused_id_is_the_accepted_limit() {
     use lsr_sim::generate::{Hold, MetaOp, WalOp};
@@ -488,8 +489,8 @@ fn without_the_outside_delete_no_restore_passes_older_content() {
     .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(report.reach.get("check.txid.past_older"), 0);
     assert_eq!(report.reach.get("history.past_older"), 0);
-    assert_eq!(report.reach.get("check.txid.through_older"), 0);
-    assert_eq!(report.reach.get("history.through_older"), 0);
+    assert_eq!(report.reach.get("check.late_put.unseen"), 0);
+    assert_eq!(report.reach.get("history.late_put.unseen"), 0);
 }
 
 /// On a bucket without create-only writes, a replacing put is held and its process crashes;

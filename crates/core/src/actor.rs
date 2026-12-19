@@ -127,7 +127,7 @@ use crate::checkpoint::{
     CheckpointConfig, CheckpointFailed, CheckpointOutcome, CheckpointState, Decision, Observed,
     Staged, after_checkpoint, after_sync, checkpoint, decide, lock_busy_wait, next_wake,
 };
-use crate::compact::CompactError;
+use crate::compact::{CompactError, InputFault};
 use crate::counts::{Counted, WorkCounts};
 use crate::env::Clock;
 use crate::fault::role::{Replica, Role, Staging};
@@ -138,6 +138,7 @@ use crate::fault::{
 use crate::identity::{self, ByCounter};
 use crate::inventory::{EmptyLevels, Inventory};
 use crate::layout::{FileInfo, FileKey, Level};
+use crate::ltx_read::WalSeam;
 use crate::maintain::{
     Due, Job, MAX_DELETE, MaintainError, Maintenance, Merging, Outcome, RetentionHold, due_full,
     listing_after_upload, run_delete,
@@ -373,6 +374,9 @@ pub enum Event {
     CorruptInput {
         /// The input that could not be merged.
         key: FileKey,
+        /// The input before it and where each stands in the WAL, when the fault is that this one
+        /// does not follow it.
+        seam: Option<WalSeam>,
     },
 }
 

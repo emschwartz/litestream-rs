@@ -52,6 +52,8 @@ mod ladder;
 #[cfg(test)]
 mod late;
 #[cfg(test)]
+mod late_put;
+#[cfg(test)]
 mod later_windows;
 #[cfg(test)]
 mod level_holes;

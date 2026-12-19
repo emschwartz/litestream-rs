@@ -50,7 +50,7 @@ use thiserror::Error;
 use self::dry_run::latest_restore;
 use crate::inventory::{Inventory, InventoryError, is_snapshot_start};
 use crate::layout::{CreatedAt, FileInfo, FileKey, Level};
-use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, ReadFault, check_link};
+use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, ReadFault, WalSeam, check_link};
 use crate::plan::{KeyTarget, PlanOutcome, plan};
 use crate::restore::{MAX_ATTEMPTS, RestoreError};
 use crate::store::{ObjectStore, ReadLen, StoreError};
@@ -201,6 +201,15 @@ pub enum Finding {
         /// Whether the latest restore applies these two files in a row.
         in_latest_plan: bool,
     },
+    /// A file does not continue the WAL where the previous file in its level ended.
+    WalSeam {
+        /// The later file.
+        key: FileKey,
+        /// The earlier file, and where each of the two stands in the WAL.
+        seam: WalSeam,
+        /// Whether the latest restore applies these two files in a row.
+        in_latest_plan: bool,
+    },
     /// The dry run of `restore(Latest)` failed. Not reported when a per-file
     /// finding on the same file already says why.
     LatestRestoreFails {
@@ -250,6 +259,10 @@ impl Finding {
             | Self::ChecksumChain {
                 in_latest_plan: true,
                 ..
+            }
+            | Self::WalSeam {
+                in_latest_plan: true,
+                ..
             } => Severity::Unrestorable,
             Self::Gap {
                 at_newest: false, ..
@@ -260,7 +273,8 @@ impl Finding {
             | Self::RangeMismatch { .. }
             | Self::NotASnapshot { .. }
             | Self::PageSizeDiffers { .. }
-            | Self::ChecksumChain { .. } => Severity::Degraded,
+            | Self::ChecksumChain { .. }
+            | Self::WalSeam { .. } => Severity::Degraded,
             Self::UnrecognizedNames { .. }
             | Self::TimestampsDiffer { .. }
             | Self::Vanished { .. }
@@ -275,7 +289,8 @@ impl Finding {
             | Self::RangeMismatch { key, .. }
             | Self::NotASnapshot { key, .. }
             | Self::PageSizeDiffers { key, .. }
-            | Self::ChecksumChain { key, .. } => Some(*key),
+            | Self::ChecksumChain { key, .. }
+            | Self::WalSeam { key, .. } => Some(*key),
             Self::LatestRestoreFails { key, .. } => *key,
             Self::NoSnapshot
             | Self::Gap { .. }
@@ -839,19 +854,28 @@ impl<'a> Walk<'a> {
         let header = verified.header();
         let level = key.level();
         if let Some(before) = self.before.as_ref().filter(|before| before.level == level)
-            && let Err(BrokenLink { expected, found }) = check_link(before.end, header)
+            && let Err(broken) = check_link(before.end, *key, header)
         {
-            findings.push(Finding::ChecksumChain {
-                key: *key,
-                expected,
-                found,
-                in_latest_plan: self.plan_previous(*key) == Some(before.key),
+            let key = *key;
+            let in_latest_plan = self.plan_previous(key) == Some(before.key);
+            findings.push(match broken {
+                BrokenLink::Checksum { expected, found } => Finding::ChecksumChain {
+                    key,
+                    expected,
+                    found,
+                    in_latest_plan,
+                },
+                BrokenLink::Wal(seam) => Finding::WalSeam {
+                    key,
+                    seam,
+                    in_latest_plan,
+                },
             });
         }
         self.before = Some(Before {
             key: *key,
             level,
-            end: LinkEnd::of(verified),
+            end: LinkEnd::of(*key, verified),
         });
     }
 }

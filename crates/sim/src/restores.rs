@@ -27,8 +27,8 @@ use std::rc::Rc;
 
 use lsr_core::conformance::block_on;
 use lsr_core::{
-    AsOfInside, Database, FileKey, Inventory, MemSink, NoPlan, ObjectStore, RestoreError,
-    RestoreOptions, RestoreTarget, restore_with,
+    AsOfInside, Database, FileFault, FileKey, Inventory, MemSink, NoPlan, ObjectStore,
+    RestoreError, RestoreOptions, RestoreTarget, restore_with,
 };
 use lsr_history::Digest;
 use lsr_ltx::Txid;
@@ -63,6 +63,8 @@ pub enum Refused {
         key: FileKey,
         /// What the restore said of it.
         why: String,
+        /// The file before it, when it was refused for not following that one.
+        seam: Option<FileKey>,
     },
     /// Any other failure, which is run again.
     Other(RestoreError),
@@ -82,7 +84,11 @@ impl std::fmt::Display for Refused {
 #[derive(Clone, Debug)]
 enum Answer {
     Built(Built),
-    Unusable { key: FileKey, why: String },
+    Unusable {
+        key: FileKey,
+        why: String,
+        seam: Option<FileKey>,
+    },
 }
 
 /// A transaction and the fingerprint of every listed file that ends at or before it: each
@@ -187,7 +193,7 @@ impl Restores {
         {
             return Ok(match answer {
                 Answer::Built(built) => Ok(built),
-                Answer::Unusable { key, why } => Err(Refused::Unusable { key, why }),
+                Answer::Unusable { key, why, seam } => Err(Refused::Unusable { key, why, seam }),
             });
         }
         let frozen = self.state.borrow().frozen.clone();
@@ -203,9 +209,14 @@ impl Restores {
         let answer = match done {
             Ok((built, _)) => Answer::Built(built),
             Err(RestoreError::NoPlan(no)) => return Ok(Err(Refused::NoPlan(no))),
-            Err(err @ RestoreError::File { key, .. }) => Answer::Unusable {
+            Err(RestoreError::File { key, fault }) => Answer::Unusable {
                 key,
-                why: err.to_string(),
+                seam: if let FileFault::WalSeam(seam) = &fault {
+                    Some(seam.previous)
+                } else {
+                    None
+                },
+                why: RestoreError::File { key, fault }.to_string(),
             },
             Err(err) => return Ok(Err(Refused::Other(err))),
         };
@@ -214,7 +225,7 @@ impl Restores {
         }
         Ok(match answer {
             Answer::Built(built) => Ok(built),
-            Answer::Unusable { key, why } => Err(Refused::Unusable { key, why }),
+            Answer::Unusable { key, why, seam } => Err(Refused::Unusable { key, why, seam }),
         })
     }
 

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use lsr_ltx::{
     DbChecksum, DbPages, Encoder, Header, HeaderFields, PageChecksum, PageNo, PageRef, PageSize,
-    Section, Timestamp, Txid, TxidRange, lock_page,
+    Section, Timestamp, Txid, TxidRange, WalOrigin, lock_page,
 };
 use proptest::prelude::*;
 
@@ -64,6 +64,7 @@ struct Spec {
     max: u64,
     pre: Option<DbChecksum>,
     post: Option<DbChecksum>,
+    wal: Option<WalOrigin>,
     pages: Vec<(u32, u8)>,
 }
 
@@ -77,6 +78,7 @@ impl Spec {
             max,
             pre: None,
             post: None,
+            wal: None,
             pages: pages.to_vec(),
         }
     }
@@ -89,7 +91,7 @@ impl Spec {
             txids: range(self.min, self.max),
             timestamp: Timestamp::from_unix_millis(i64::try_from(self.max).unwrap() * 1000),
             pre_apply: self.pre,
-            wal: None,
+            wal: self.wal,
             node_id: 0,
         })
         .unwrap();
@@ -240,6 +242,54 @@ fn a_checksum_chain_break_is_reported_and_publishes_nothing() {
             if expected == checksum(ps, &first) && found == wrong
     ));
     assert_eq!(sink.published(), None);
+}
+
+/// A level-0 file of one page at `txid`, with the WAL range it was staged from.
+fn staged(store: &MemStore, txid: u64, offset: u64, size: u64) {
+    let mut spec = Spec::plain(512, 2, txid, txid, &[(2, u8::try_from(txid).unwrap())]);
+    spec.wal = WalOrigin::new(offset, size, 7, 9);
+    put_spec(store, 0, &spec);
+}
+
+/// An older upload of transaction 2 landed over the file that transaction 3 was staged after.
+#[test]
+fn a_file_that_does_not_continue_the_wal_is_refused_and_the_error_says_what_to_do() {
+    let store = MemStore::new();
+    put_spec(&store, 9, &Spec::plain(512, 2, 1, 1, &[(1, 1), (2, 1)]));
+    staged(&store, 2, 1104, 536);
+    staged(&store, 3, 2176, 536);
+    let (result, sink) = run(&store, RestoreTarget::Latest);
+    let (at, fault) = file_fault(result);
+    assert_eq!(at, key(0, 3, 3));
+    assert_eq!(
+        fault.to_string(),
+        "continues the WAL at byte 2176 of generation 00000007-00000009, but the file before it, \
+         0000/0000000000000002-0000000000000002.ltx, covers 536 bytes from byte 1104 of generation \
+         00000007-00000009: one of the two was replaced by other content, so together they are no \
+         state of the database. Transactions before 0000000000000002 still restore, and so do the \
+         latest state and later ones once the next level-9 snapshot is on the replica"
+    );
+    assert_eq!(sink.published(), None);
+
+    // Both ways out the error names: the transaction before, and a snapshot past the two.
+    run(&store, RestoreTarget::Txid(txid(1))).0.unwrap();
+    put_spec(&store, 9, &Spec::plain(512, 2, 1, 3, &[(1, 1), (2, 3)]));
+    let (result, sink) = run(&store, RestoreTarget::Latest);
+    result.unwrap();
+    assert_eq!(seeds(&sink.published().unwrap()), [1, 3]);
+}
+
+/// The file before is the one applied before, also when it is not the snapshot.
+#[test]
+fn a_chain_that_continues_the_wal_restores() {
+    let store = MemStore::new();
+    put_spec(&store, 9, &Spec::plain(512, 2, 1, 1, &[(1, 1), (2, 1)]));
+    staged(&store, 2, 1104, 536);
+    staged(&store, 3, 1640, 1072);
+    staged(&store, 4, 2712, 536);
+    let (result, sink) = run(&store, RestoreTarget::Latest);
+    result.unwrap();
+    assert_eq!(seeds(&sink.published().unwrap()), [1, 4]);
 }
 
 /// An overlapping file's pre-apply checksum cannot be compared, so only the database's own
@@ -1098,6 +1148,7 @@ impl Model {
             max: u64::try_from(max).unwrap(),
             pre: (tracked && min > 1).then(|| checksum(self.ps, self.at(min - 1))),
             post: tracked.then(|| checksum(self.ps, state)),
+            wal: None,
             pages,
         }
     }

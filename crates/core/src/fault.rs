@@ -955,7 +955,9 @@ impl Fault {
     pub(crate) fn from_compact(err: &CompactError) -> Self {
         match err {
             CompactError::InputVanished { .. } => Self::RemoteObjectMissing,
-            CompactError::Source(err) | CompactError::Dest(err) => Self::from_remote(err),
+            CompactError::Source(err) | CompactError::Dest(err) | CompactError::Commit(err) => {
+                Self::from_remote(err)
+            }
             CompactError::Local(err) => Self::from_staging(err),
             CompactError::Input { .. } | CompactError::Encode(_) => Self::RemoteCorrupt,
             CompactError::Inputs(_) | CompactError::SnapshotLevel { .. } => {
