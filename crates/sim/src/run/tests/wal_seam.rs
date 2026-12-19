@@ -192,6 +192,42 @@ fn a_refusal_across_the_landing_is_explained_by_it() {
     assert!(!explained(after, [key(3), key(4)]));
 }
 
+/// A restore that lives across ticks, refused at the two files while the store holds the newest
+/// file short: with the newer content put back it stops on the short file, which explains the
+/// refusal of these two files and of no others (docs/decisions/D733.md).
+#[test]
+fn a_refusal_during_ticks_is_explained_where_the_newest_file_is_short() {
+    let mut r = runner(1, true, None);
+    let mut ops = vec![
+        commit(),
+        Op::UntilPublished,
+        Op::OtherProcessReader { begin: true },
+    ];
+    ops.extend(reused());
+    ops.extend([
+        Op::UntilPublished,
+        commit(),
+        Op::UntilPublished,
+        Op::LandLate(0),
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+        commit(),
+        Op::Tick,
+        Op::Tick,
+    ]);
+    apply(&mut r, &ops);
+    let key = |id: u64| crate::testkit::fkey(0, id, id);
+    assert_eq!(r.w.remote_faults.damaged(), [key(4)]);
+    let began = r.w.remote_recorder.len();
+    let explained = |seam| r.seam_explained(to(4), began, seam).unwrap();
+    assert!(explained([key(2), key(3)]));
+    assert!(!explained([key(3), key(4)]));
+}
+
 /// The same, with the merged file over the reused id 5 gone too: the store took it at a wrong size,
 /// and the engine's one delete of it landed late (docs/decisions/D612.md).
 fn no_merged_file_left() -> Runner {

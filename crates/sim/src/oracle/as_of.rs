@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lsr_core::{CreatedAtSource, FileInfo, FileKey, PlanOutcome, RestoreTarget};
 use lsr_ltx::{Timestamp, Txid};
 
-use super::{Checked, Violation, bug_fault, first_diff};
+use super::{Checked, Violation, WithNewer, bug_fault, first_diff};
 use crate::contract::{self, Answer};
 use crate::model::{CommitId, Model};
 use crate::restores::Refused;
@@ -403,10 +403,10 @@ impl Judge<'_> {
         Ok(false)
     }
 
-    /// What a restore of `target` that refused the two files of `seam` builds with the newer
+    /// What a restore of `target` that refused the two files of `seam` gives with the newer
     /// content put back, when the refusal was right: one of the two holds the older of two
     /// contents, their headers show it, and this is the commit the model has for the transaction
-    /// it reaches. Where that transaction is the replaced key's own and a bucket rollback took the
+    /// it reaches, or a stop on an object the store damaged. Where that transaction is the replaced key's own and a bucket rollback took the
     /// newer content, the model has the commit of the older one, which landed last: the newer
     /// content's own commit then counts. Inside another writer's range any state does, as for a
     /// restore that builds one there ([`crate::taint`]).
@@ -414,10 +414,15 @@ impl Judge<'_> {
         &self,
         target: RestoreTarget,
         seam: [FileKey; 2],
-    ) -> Result<Option<crate::restores::Built>, Violation> {
+    ) -> Result<Option<Answer>, Violation> {
         let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
-        let built = super::with_newer(self.remote, self.files, &older, seam, target)?;
-        Ok(built.filter(|built| {
+        let (remote, files, damaged) = (self.remote, self.files, self.damaged);
+        let built = match super::with_newer(remote, files, &older, seam, target, damaged)? {
+            Some(WithNewer::Built(built)) => built,
+            Some(WithNewer::Damaged(key)) => return Ok(Some(Answer::Unreadable(key))),
+            None => return Ok(None),
+        };
+        let sound = || {
             let reached = Some(built.reached);
             if (self.taint).is_some_and(|(_, span)| span.holds_target(target, reached)) {
                 return true;
@@ -429,6 +434,10 @@ impl Judge<'_> {
                 .chain(at_the_key)
                 .filter_map(|id| self.model.rec(id))
                 .any(|commit| self.restores.image(commit) == built.digest)
+        };
+        Ok(sound().then_some(Answer::Reached {
+            txid: built.reached,
+            inside: built.inside,
         }))
     }
 
@@ -471,21 +480,19 @@ impl Judge<'_> {
                     Refused::Unusable { key, seam, .. } => seam.map(|before| [before, *key]),
                     Refused::NoPlan(_) | Refused::Other(_) => None,
                 };
-                let built = match seam {
+                let answer = match seam {
                     Some(seam) => self.rightly_refused(target, seam)?,
                     None => None,
                 };
-                let Some(built) = built else {
+                let Some(answer) = answer else {
                     return Err(bug_fault(format!("restore {target:?}: {other}")));
                 };
                 // Judged on as what it would have given, so that a refusal hides no acknowledged
-                // file that is gone, and no wrong instant or transaction.
+                // file that is gone, and no wrong instant or transaction, beyond what a restore
+                // that stops on a damaged object hides anyway.
                 self.refused_older
                     .set(self.refused_older.get().saturating_add(1));
-                return Ok(Answer::Reached {
-                    txid: built.reached,
-                    inside: built.inside,
-                });
+                return Ok(answer);
             }
         };
         let reached = done.reached;

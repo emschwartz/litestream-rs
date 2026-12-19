@@ -34,7 +34,7 @@ use lsr_history::{AheadMode, Counts, Digest, Judge, Log, NodeId, Signals};
 use lsr_ltx::{Timestamp, Txid};
 
 use crate::model::{Model, PageImage};
-use crate::oracle::{Violation, bug_fault};
+use crate::oracle::{Violation, WithNewer, bug_fault};
 use crate::reach::Reach;
 use crate::restores::{Refused, Restores};
 
@@ -410,18 +410,28 @@ impl History {
         let restored = restore(restores, remote, target, damaged, taint)?;
         if let Restored::Seam(seam, why) = restored {
             let files = crate::oracle::replica_files(remote);
-            let built = crate::oracle::with_newer(remote, &files, &self.older, seam, target)?;
+            let built =
+                crate::oracle::with_newer(remote, &files, &self.older, seam, target, damaged)?;
             // Inside another writer's range `Self::clean` counts the state by its content.
             let sound = |b: &crate::restores::Built| {
                 taint.is_some_and(|span| span.holds_target(target, Some(b.reached)))
                     || !self.log.find(&b.digest).is_empty()
             };
-            let Some(built) = built.filter(sound) else {
-                return Err(bug_fault(format!("restore {target:?}: {why}")));
-            };
             // Judged on as what it would have given: the bounds on what a restore may miss hold.
+            let restored = match built {
+                Some(WithNewer::Built(built)) if sound(&built) => {
+                    Restored::Content(built.digest, built.reached)
+                }
+                Some(WithNewer::Damaged(_)) => {
+                    self.unjudged = self.unjudged.saturating_add(1);
+                    Restored::Unjudged
+                }
+                Some(WithNewer::Built(_)) | None => {
+                    return Err(bug_fault(format!("restore {target:?}: {why}")));
+                }
+            };
             self.refused_older = self.refused_older.saturating_add(1);
-            return Ok(Restored::Content(built.digest, built.reached));
+            return Ok(restored);
         }
         if let Restored::Content(digest, _) = restored
             && self.corrupt.contains(&digest)

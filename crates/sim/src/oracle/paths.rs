@@ -105,7 +105,7 @@ impl OlderHeld {
         let Some(newer) = self.newer.as_ref() else {
             return Ok(None);
         };
-        let Some(built) = restored_with(remote, files, &[(self.key, newer)], target)? else {
+        let Ok(built) = restored_with(remote, files, &[(self.key, newer)], target)? else {
             return Ok(None);
         };
         let path = path_to(files, built.reached)?;
@@ -189,10 +189,20 @@ fn read_whole(
     block_on(remote.read(key, 0, len)).map_err(|e| bug_fault(format!("reading {key:?}: {e}")))
 }
 
-/// What a restore of `target` that refused the two files of `seam` builds once every key of
+/// What a refused restore gives once the newer content is put back ([`with_newer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WithNewer {
+    /// It builds this.
+    Built(crate::restores::Built),
+    /// It stops on this object, which the store damaged and which does not decode, as a restore
+    /// that met no replaced file may (`docs/decisions/D733.md`).
+    Damaged(FileKey),
+}
+
+/// What a restore of `target` that refused the two files of `seam` gives once every key of
 /// `older` holds its newer content: the refusal is right when one of the two is such a key, their
-/// headers do not line up, and this is a state a commit made. `None` when one of the first two
-/// is not so, or that restore fails.
+/// headers do not line up, and this is a state a commit made or a stop on an object of `damaged`.
+/// `None` when one of the first two is not so, or that restore fails in any other way.
 ///
 /// # Errors
 /// As [`restored_with`].
@@ -202,7 +212,8 @@ pub(crate) fn with_newer(
     older: &[OlderHeld],
     seam: [FileKey; 2],
     target: RestoreTarget,
-) -> Result<Option<crate::restores::Built>, Violation> {
+    damaged: &[FileKey],
+) -> Result<Option<WithNewer>, Violation> {
     if !older.iter().any(|one| seam.contains(&one.key)) || !out_of_line(remote, files, seam)? {
         return Ok(None);
     }
@@ -210,11 +221,19 @@ pub(crate) fn with_newer(
         .iter()
         .filter_map(|one| Some((one.key, one.newer.as_ref()?.as_slice())))
         .collect();
-    restored_with(remote, files, &newer, target)
+    Ok(match restored_with(remote, files, &newer, target)? {
+        Ok(built) => Some(WithNewer::Built(built)),
+        // Only bytes that do not read: a stop on a file that reads whole is the engine's to explain.
+        Err(RestoreError::File {
+            key,
+            fault: FileFault::Decode(_),
+        }) if damaged.contains(&key) => Some(WithNewer::Damaged(key)),
+        Err(_) => None,
+    })
 }
 
 /// The restore of `target` over a copy of `remote` (listed as `files`) whose keys in `put_back`
-/// hold the bytes given: `None` when that restore fails.
+/// hold the bytes given, or that restore's own error.
 ///
 /// # Errors
 /// A bug fault when the copy cannot be made or the restore publishes nothing.
@@ -223,11 +242,9 @@ pub(crate) fn restored_with(
     files: &[FileInfo],
     put_back: &[(FileKey, &[u8])],
     target: RestoreTarget,
-) -> Result<Option<crate::restores::Built>, Violation> {
+) -> Result<Result<crate::restores::Built, RestoreError>, Violation> {
     let store = copy_of(remote, files, files.iter().map(|f| f.key), put_back)?;
-    Ok(crate::restores::run(&store, target)?
-        .ok()
-        .map(|(built, _)| built))
+    Ok(crate::restores::run(&store, target)?.map(|(built, _)| built))
 }
 
 /// The keys of `sent_twice` whose copy in `remote` (listed as `files`) holds the older of

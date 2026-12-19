@@ -236,6 +236,32 @@ fn a_short_level_0_object_is_damage_the_store_keeps() {
     }
 }
 
+/// An object the store corrupted, or a level-0 one it kept short, is damage until the key holds
+/// other bytes: one sent again whole must read (docs/decisions/D733.md).
+#[test]
+fn a_damaged_object_sent_again_is_damage_no_more() {
+    for shape in [FaultShape::CorruptPublish, FaultShape::SizeMismatch] {
+        let raw = MemStore::new();
+        let faults = Faults::new(raw.clone(), vec![(StoreOp::Upload, 0, shape)], 1)
+            .corrupting_through(crate::remote::Bucket::Mem(raw.clone()));
+        let key = fkey(0, 1, 1);
+        let bytes = ltx(1, 1, 1, 1, None);
+        let send = || {
+            block_on(async {
+                let at = Timestamp::from_unix_millis(5);
+                let mut up = faults.begin_upload(&key, at, WriteMode::Replace).await?;
+                up.write(&bytes).await?;
+                up.commit().await
+            })
+        };
+        drop(send());
+        assert_eq!(faults.handle().damaged(), [key]);
+        send().unwrap();
+        assert!(faults.handle().damaged().is_empty());
+        assert_eq!(faults.handle().dealt(), [key]);
+    }
+}
+
 /// A short output the engine could not delete is damage the store keeps; one never deleted is
 /// not, so a restore that meets it stays judged.
 #[test]

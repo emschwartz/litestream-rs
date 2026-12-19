@@ -156,9 +156,9 @@ struct FaultState {
     schedule: Vec<Entry>,
     rng: SeededEntropy,
     damaged: Vec<FileKey>,
-    // Level-0 objects a size mismatch left short, with the short object's digest: damage only
-    // while the store holds those bytes.
-    short_kept: Vec<(FileKey, Option<u64>)>,
+    // Objects a corrupt publish changed and level-0 objects a size mismatch left short, with the
+    // digest of what the store then held: damage only while it holds those bytes.
+    spoiled: Vec<(FileKey, Option<u64>)>,
     rejected: Vec<FileKey>,
     // Objects a size mismatch left one byte short, while they are.
     short: Vec<FileKey>,
@@ -423,11 +423,11 @@ impl FaultHandle {
     /// delete failed or was cut off by a crash before it returned. In order: where the damage really landed, whatever the
     /// scenario meant to hit.
     ///
-    /// A short level-0 object counts while the bucket holds the short bytes, whatever wrote the
-    /// key again: a retry, one whose answer was lost, or a request that landed late.
+    /// A changed object, or a short level-0 one, counts while the bucket holds those bytes, whatever
+    /// wrote the key again: a retry, one whose answer was lost, or a request that landed late.
     #[must_use]
     pub fn damaged(&self) -> Vec<FileKey> {
-        let short = lock(&self.state).short_kept.clone();
+        let short = lock(&self.state).spoiled.clone();
         let landed = self.raw.as_ref().map(crate::remote::Bucket::landed);
         let mut damaged: Vec<FileKey> = short
             .into_iter()
@@ -449,7 +449,7 @@ impl FaultHandle {
     #[must_use]
     pub fn dealt(&self) -> Vec<FileKey> {
         let state = lock(&self.state);
-        let short = state.short_kept.iter().map(|(key, _)| key);
+        let short = state.spoiled.iter().map(|(key, _)| key);
         let mut dealt: Vec<FileKey> = Vec::new();
         for key in short
             .chain(&state.damaged)
@@ -647,7 +647,7 @@ impl<S> Faults<S> {
             schedule,
             rng: SeededEntropy::new(seed),
             damaged: Vec::new(),
-            short_kept: Vec::new(),
+            spoiled: Vec::new(),
             short: Vec::new(),
             deleting: Vec::new(),
             kept_then_removed: Vec::new(),
@@ -1154,7 +1154,7 @@ impl<U: Upload> FaultsUpload<U> {
                     let mut state = lock(&self.state);
                     let kept = self.key.level() == Level::ZERO;
                     if kept {
-                        state.short_kept.push((info.key, held));
+                        state.spoiled.push((info.key, held));
                     } else {
                         state.short.push(info.key);
                     }
@@ -1172,7 +1172,8 @@ impl<U: Upload> FaultsUpload<U> {
                 lock(&self.state).note_doubted(&self.key);
                 if let Some(raw) = &self.raw {
                     damage(raw, &info).await?;
-                    lock(&self.state).damaged.push(info.key);
+                    let held = raw.landed()(&info.key);
+                    lock(&self.state).spoiled.push((info.key, held));
                 }
                 Err(checksum_mismatch(self.key))
             }
