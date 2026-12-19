@@ -309,7 +309,7 @@ fn level_one() -> Level {
 /// What the running engine was told it put, as its own record of its puts (`Known` in
 /// `lsr-core`) holds it: the length of each acknowledged level 0 to 8 put since the process
 /// started, up to 16,384 level-0 files and the newest 64 of each level above, let go when the
-/// replica took a delete of the key. Read from the engine's own events, never from the
+/// replica took a delete of the key or another put of it began. Read from the engine's own events, never from the
 /// recorder, which also sees puts whose answer the engine never got.
 #[derive(Debug, Default)]
 pub struct EngineKnown {
@@ -338,7 +338,8 @@ impl EngineKnown {
     }
 
     /// Whether the engine would hold `key` listed at `size` as another writer's: it remembers
-    /// a put of the key at another length, and the replica took no delete of it since.
+    /// a put of the key at another length, and the replica took no delete of it since, nor the
+    /// engine began another put of it.
     #[must_use]
     pub fn owes(&self, key: &FileKey, size: u64, recorder: &crate::store::RecorderLog) -> bool {
         let Some((put, seq, at)) = self.puts.get(key).copied() else {
@@ -358,6 +359,8 @@ impl EngineKnown {
             .iter()
             .filter(|(other, (_, later, _))| other.level() == key.level() && *later > seq)
             .count();
-        put != size && !deleted && newer < cap
+        // The engine forgets a key it is about to put again (docs/decisions/D723.md).
+        let put_again = recorder.last_begun(key) >= Some(at);
+        put != size && !deleted && !put_again && newer < cap
     }
 }

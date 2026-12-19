@@ -1100,3 +1100,26 @@ fn a_rollback_takes_a_content_for_good_only_with_no_put_in_doubt() {
     assert_eq!(from, events);
     assert_eq!(since(true).0, 0);
 }
+
+/// The judge's copy of what the engine remembers putting: a file listed at another length is owed
+/// a stop until the replica took a delete of the key or the engine began another put of it, whose
+/// answer it may never have got (docs/decisions/D723.md).
+#[test]
+fn another_length_is_owed_a_stop_only_until_the_key_is_put_again() {
+    let key = fkey(0, 1, 1);
+    let recorder = Recorder::new(MemStore::new());
+    let log = recorder.log();
+    block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).unwrap();
+    let info = block_on(recorder.list(key.level(), None, lsr_core::PageLimit::ONE))
+        .unwrap()
+        .files[0];
+    let mut known = crate::go_writer::EngineKnown::default();
+    known.put(&info, log.len());
+    assert!(!known.owes(&key, info.size, &log), "the length it put");
+    assert!(known.owes(&key, info.size + 1, &log));
+    // Another key's put says nothing of this one.
+    block_on(put_bytes(&recorder, fkey(0, 2, 2), &ltx(2, 2, 1, 1, None))).unwrap();
+    assert!(known.owes(&key, info.size + 1, &log));
+    drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+    assert!(!known.owes(&key, info.size + 1, &log));
+}

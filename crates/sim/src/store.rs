@@ -1626,6 +1626,8 @@ struct TapState {
     // The newest transaction of each level-0 upload begun, in order, noted before the store
     // answers: a put whose answer is lost may still hold its id on the replica.
     begun_level_zero: Vec<Txid>,
+    // How many events there were when the last upload of each key began.
+    last_begun: BTreeMap<FileKey, usize>,
     // The pages of each key's first put answered with a failure that may still have landed
     // (`pages_digest`), and the keys sent again with others after one, in order.
     doubted_pages: BTreeMap<FileKey, u64>,
@@ -2006,6 +2008,12 @@ impl RecorderLog {
             .and_then(|begun| begun.iter().max().copied())
     }
 
+    /// How many events there were when the last upload of `key` began.
+    #[must_use]
+    pub fn last_begun(&self, key: &FileKey) -> Option<usize> {
+        lock(&self.state).last_begun.get(key).copied()
+    }
+
     /// The id the next upload to begin takes: every upload begun after this reading has one at
     /// or above it.
     #[must_use]
@@ -2289,6 +2297,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             if key.level() == Level::ZERO {
                 s.begun_level_zero.push(key.range().max());
             }
+            s.last_begun.insert(*key, s.events.len());
         });
 
         let inner = self
