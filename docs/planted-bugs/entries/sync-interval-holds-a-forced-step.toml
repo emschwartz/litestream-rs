@@ -7,4 +7,4 @@ tests = [
     "actor::tests::steady::a_snapshot_asked_for_does_not_wait_for_the_interval",
     "actor::tests::steady::the_rest_of_a_capped_sync_follows_at_once",
 ]
-unaided_miss = "Found at seed 4 until ceb70c1d7, which removed the first start's bridge and cap (docs/decisions/D600.md): the run that found it held the cap file staged after a bridge for the interval, so the drain never ended. The other forced steps are not reached by a draw, and its two named core tests kill it."
+unaided_miss = "Not found in 300 seeds. Found at seed 4 until ceb70c1d7 removed the first start's bridge and cap (docs/decisions/D600.md). The draws of docs/decisions/D732.md do not build a forced step the interval holds: a snapshot waiting with no WAL movement arises (147 times over 300 clean seeds) and fails nothing, and a capped sync's rest or a stage that may have landed never arises in a clean run. Its two named core tests kill it."

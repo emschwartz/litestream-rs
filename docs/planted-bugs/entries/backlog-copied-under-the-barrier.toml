@@ -8,4 +8,4 @@ tests = [
     "checkpoint::tests::a_backlog_past_the_bound_is_copied_with_no_barrier_held",
     "checkpoint::tests::a_backlog_at_the_bound_is_copied_under_the_barrier",
 ]
-unaided = 50
+unaided = 68

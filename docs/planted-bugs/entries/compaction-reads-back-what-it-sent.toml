@@ -4,4 +4,4 @@ name = "compaction-reads-back-what-it-sent"
 fix = "claude/steady-requests"
 package = "lsr-core"
 tests = ["actor::tests::steady::a_steady_writer_reads_no_level_zero_file_back"]
-unaided_miss = "The plant costs requests, memory or bytes and changes no restored page; the swarm's oracles judge pages and needless snapshots, not request counts or buffer sizes, and only the cost tests count those."
+unaided = 300

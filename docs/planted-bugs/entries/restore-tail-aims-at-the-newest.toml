@@ -6,4 +6,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["restore_during_ticks::restores_that_live_across_compactions_give_what_they_began_with"]
-unaided = 300
+unaided = 108

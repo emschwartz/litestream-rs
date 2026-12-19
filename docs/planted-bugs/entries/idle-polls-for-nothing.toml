@@ -5,4 +5,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["idle::a_compaction_that_comes_due_at_rest_may_list"]
-unaided = 100
+unaided = 50

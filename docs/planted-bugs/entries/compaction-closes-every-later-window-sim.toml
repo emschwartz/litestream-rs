@@ -7,4 +7,4 @@ fix = "claude/swarm-reach-775"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["later_windows::sources_waiting_at_the_end_are_compacted_once_every_window_has_closed"]
-unaided_miss = "Not yet measured."
+unaided = 50

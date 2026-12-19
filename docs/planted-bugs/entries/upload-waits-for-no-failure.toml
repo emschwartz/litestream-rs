@@ -8,4 +8,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["liveness::a_commit_waits_for_no_retry_that_no_failure_asked_for"]
-unaided = 100
+unaided = 50

@@ -7,4 +7,4 @@ tests = [
     "maintain::tests::a_level_this_engine_compacted_waits_for_its_next_window",
     "maintain::tests::a_compaction_in_the_window_before_leaves_this_one_open",
 ]
-unaided_miss = "Its only swarm signal was the idle drain never going quiet, which a settled flag gave a clean engine and not this one; the settled flag went (a864d25b2, docs/decisions/D614.md), so an idle engine waits on its retention checks for good and the drain judge ends on them (PERIODIC_CHECKS), and nothing else judges that a later window compacts."
+unaided = 50

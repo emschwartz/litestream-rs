@@ -8,4 +8,4 @@ test_bin = "sim"
 tests = [
     "barrier::a_backlog_a_reader_held_back_is_not_copied_under_the_barrier",
 ]
-unaided = 50
+unaided = 68

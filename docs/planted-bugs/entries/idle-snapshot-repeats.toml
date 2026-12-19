@@ -5,4 +5,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["idle::a_backlog_of_many_files_after_the_last_boot_is_work_and_not_a_stuck_drain"]
-unaided = 100
+unaided = 50

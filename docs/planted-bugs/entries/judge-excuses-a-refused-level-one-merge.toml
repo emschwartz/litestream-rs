@@ -7,4 +7,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["remote_corrupt::a_refused_merge_of_the_engines_level_one_files_is_judged_in_full"]
-unaided = 228
+unaided = 92

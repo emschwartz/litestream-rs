@@ -7,4 +7,4 @@ fix = "plant"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["remote_corrupt::each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs"]
-unaided = 100
+unaided = 50
