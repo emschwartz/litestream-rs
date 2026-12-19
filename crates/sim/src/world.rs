@@ -350,8 +350,8 @@ pub struct World {
     /// laws on one id and one key ([`World::sent_twice`]).
     pub torn_replaced: Vec<FileKey>,
     /// The keys another hand changed at the store, each with the replica recorder's length then:
-    /// every put of the other writer's, and every late put that landed over a file of the other
-    /// writer's. A merge that read one of them may be sent again with other pages
+    /// every put of the other writer's, every late put that landed over a file of the other
+    /// writer's, and every key a bucket rollback took (`docs/decisions/D725.md`). A merge that read one of them may be sent again with other pages
     /// (`docs/decisions/D445.md`).
     pub foreign: Vec<(usize, FileKey)>,
     /// Power losses whose recovery brought back a commit an earlier loss took.
@@ -1270,6 +1270,8 @@ impl World {
         let keys: Vec<FileKey> = gone.iter().map(|f| f.key).collect();
         self.remote_delete(&keys)?;
         self.remote_recorder.rolled_back(&keys);
+        let at = self.remote_recorder.len();
+        self.foreign.extend(keys.iter().map(|key| (at, *key)));
         let lowest = self.lose_uncovered(&keys, &kept);
         Ok(Some(lowest.map_or(newest, |lowest| lowest.min(newest))))
     }
