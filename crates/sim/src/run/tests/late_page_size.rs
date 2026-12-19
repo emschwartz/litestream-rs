@@ -200,7 +200,8 @@ fn two_page_sizes_fail_the_run_without_each_condition() {
 }
 
 /// On a store without create-only writes the old put can replace the new file 1. `Latest` then goes
-/// back to the older commit, so the page sizes of that state are not excused here.
+/// back to the older commit, so the page sizes of that state are not excused here, though every
+/// other condition holds.
 #[test]
 fn a_late_put_over_a_published_file_is_not_excused() {
     let opts = Opts {
@@ -209,7 +210,7 @@ fn a_late_put_over_a_published_file_is_not_excused() {
         ..Opts::default()
     };
     let mut r = Runner::configured(Seed::new(1), &opts);
-    // The first put asks for a create-only write and is refused; the second one is held.
+    // The first put asks for a create-only write and is refused; the one after it is held.
     apply(&mut r, &[Op::Tick, COMMIT, Op::Tick, Op::Tick]);
     apply(
         &mut r,
@@ -222,7 +223,7 @@ fn a_late_put_over_a_published_file_is_not_excused() {
     assert_ne!(bytes(&r.w.remote_raw, level_zero(1)), published);
     assert_eq!(r.w.remote_raw.stored().len(), 1);
     assert!(r.w.staged_digest(&level_zero(1)).is_some());
-    assert!(r.late_unseen.is_empty());
+    assert_eq!(r.late_unseen.len(), 1);
     assert!(r.judge_page_sizes().is_err());
 }
 

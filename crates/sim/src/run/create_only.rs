@@ -465,14 +465,14 @@ impl Runner {
     /// the size the database has now, and the old put took a name nothing had held. All of these
     /// must hold:
     /// - the replica holds one file, the first transaction's at level 0, and its bytes are those
-    ///   the late request put, under a name no put had landed at before;
+    ///   the late request put, the only put ever to land under that name: one that lands over
+    ///   another can take a restore back (docs/decisions/D716.md);
     /// - staging holds the engine's own copy of that key, staged by a process that booted before
     ///   the landing;
     /// - every staged file has one page size.
     ///
-    /// The engine then finds the name taken and stops for another writer, or on a store without
-    /// create-only writes puts its own file over the old one. It publishes nothing beside the old
-    /// file: that fails the run.
+    /// The engine then finds the name taken and stops for another writer. It publishes nothing
+    /// beside the old file: that fails the run.
     pub(super) fn late_first_file(&self, sizes: &[(FileKey, lsr_ltx::PageSize)]) -> bool {
         let held = self.w.remote_raw.stored();
         let ([only], Some((_, staged))) = (held.as_slice(), sizes.split_last()) else {
@@ -484,7 +484,12 @@ impl Runner {
             .iter()
             .find_map(|(at, size)| (*at == key).then_some(size));
         let (now, copy) = (self.w.remote_raw.landed()(&key), self.w.staged_digest(&key));
+        let events = self.w.remote_recorder.events();
+        let puts = events
+            .iter()
+            .filter(|event| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key));
         key == first
+            && puts.count() == 1
             && copy_size.is_some_and(|size| staged.iter().all(|(_, other)| other == size))
             && self.late_unseen.iter().any(|late| {
                 late.key == key
@@ -755,22 +760,15 @@ impl Runner {
     }
 
     /// Notes each level-0 object the late request that landed at events `from..` put
-    /// ([`LateUnseen`]) under a name the replica never held. Over a name that was taken it can take
-    /// a restore back, which the restore judges answer for (docs/decisions/D716.md). A process that
-    /// has not booted yet will list the object, so under one only the copy already staged counts.
+    /// ([`LateUnseen`]). A process that has not booted yet will list the object, so under one only
+    /// the copy already staged counts.
     fn note_late_unseen(&mut self, from: usize) {
         let booted = self.actor.booted();
         let events = self.w.remote_recorder.events();
-        for (at, event) in events.iter().enumerate().skip(from) {
+        for event in events.get(from..).unwrap_or_default() {
             let RecorderEvent::Put { key, digest, .. } = event else {
                 continue;
             };
-            let taken_before = events.iter().take(at).any(
-                |event| matches!(event, RecorderEvent::Put { key: earlier, .. } if earlier == key),
-            );
-            if taken_before {
-                continue;
-            }
             let stager = if booted {
                 Some(Stager::Running)
             } else {
