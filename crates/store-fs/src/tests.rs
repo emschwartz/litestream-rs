@@ -118,38 +118,45 @@ fn commit_lands_where_go_looks_with_the_created_at_as_mtime() {
 
 #[test]
 fn fs_commit_size_mismatch_is_caught_before_rename() {
-    let h = FsHarness::new();
-    let target = key(9, 1, 7);
-    let err = block_on(async {
-        let mut up = h
-            .store
-            .begin_upload(
-                &target,
-                Timestamp::from_unix_millis(5_000),
-                WriteMode::Replace,
-            )
-            .await
-            .unwrap();
-        up.write(b"data").await.unwrap();
-        up.sink.file().unwrap().set_len(2).unwrap();
-        up.commit().await.unwrap_err()
-    });
-    assert!(
-        matches!(
-            err,
-            StoreError::Corrupt {
-                cause: CorruptCause::CommitSizeMismatch {
-                    wrote: 4,
-                    stored: 2,
-                    removed: true
-                },
-                ..
+    // Nothing is under the key, whether or not the scratch file could be removed: a caller told
+    // otherwise would delete the key, and an earlier sound file with it.
+    for scratch_goes in [true, false] {
+        let h = FsHarness::new();
+        let target = key(9, 1, 7);
+        let err = block_on(async {
+            let mut up = h
+                .store
+                .begin_upload(
+                    &target,
+                    Timestamp::from_unix_millis(5_000),
+                    WriteMode::Replace,
+                )
+                .await
+                .unwrap();
+            up.write(b"data").await.unwrap();
+            up.sink.file().unwrap().set_len(2).unwrap();
+            if !scratch_goes {
+                fs::remove_file(&up.scratch).unwrap();
             }
-        ),
-        "{err:?}"
-    );
-    let dir = h.dir.path().join("replica/ltx/9");
-    assert_eq!(fs::read_dir(dir).unwrap().count(), 0, "nothing published");
+            up.commit().await.unwrap_err()
+        });
+        assert!(
+            matches!(
+                err,
+                StoreError::Corrupt {
+                    cause: CorruptCause::CommitSizeMismatch {
+                        wrote: 4,
+                        stored: 2,
+                        removed: true
+                    },
+                    ..
+                }
+            ),
+            "scratch goes: {scratch_goes}: {err:?}"
+        );
+        let dir = h.dir.path().join("replica/ltx/9");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0, "nothing published");
+    }
 }
 
 #[test]

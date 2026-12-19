@@ -1,0 +1,16 @@
+diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
+index c409fb329..063cdce68 100644
+--- a/crates/core/src/fault.rs
++++ b/crates/core/src/fault.rs
+@@ -835,10 +835,7 @@ impl Fault {
+             StoreError::ScratchExhausted { .. } => Self::LocalDiskFull,
+             StoreError::CreateOnlyUnsupported { .. } => Self::CreateOnlyUnsupported,
+             StoreError::Corrupt { cause, .. } => match cause {
+-                // Found before anything was published: the key holds what it held, which a
+-                // snapshot's delete must not take (`Self::leaves_bad_snapshot`).
+-                CorruptCause::CommitSizeMismatch { removed: true, .. } => Self::StoreTransient,
+-                CorruptCause::CommitSizeMismatch { removed: false, .. }
++                CorruptCause::CommitSizeMismatch { .. }
+                 | CorruptCause::PartCountMismatch { .. } => Self::UploadAmbiguous,
+                 CorruptCause::ChecksumMismatch { .. } => Self::UploadChecksumMismatch,
+                 CorruptCause::NotARegularFile

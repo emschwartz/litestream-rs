@@ -593,8 +593,11 @@ fn from_remote_scratch_exhausted_is_local_disk_full() {
 }
 
 #[test]
-fn from_remote_commit_size_mismatch_is_upload_ambiguous() {
-    for removed in [true, false] {
+fn from_remote_commit_size_mismatch_is_ambiguous_only_when_the_key_holds_it() {
+    for (removed, expected) in [
+        (true, Fault::StoreTransient),
+        (false, Fault::UploadAmbiguous),
+    ] {
         let err = StoreError::Corrupt {
             key: Some(key()),
             cause: CorruptCause::CommitSizeMismatch {
@@ -603,7 +606,7 @@ fn from_remote_commit_size_mismatch_is_upload_ambiguous() {
                 removed,
             },
         };
-        assert_eq!(store_fault(&err), Fault::UploadAmbiguous);
+        assert_eq!(store_fault(&err), expected);
     }
 }
 

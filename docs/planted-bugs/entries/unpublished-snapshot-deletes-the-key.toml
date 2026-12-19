@@ -1,0 +1,8 @@
+# A level-9 snapshot a directory store found short before its rename published nothing, yet its
+# failure reads as an object of this attempt under the key, so the key is deleted, and an earlier
+# attempt's sound snapshot with it.
+name = "unpublished-snapshot-deletes-the-key"
+fix = "claude/plants-after-823"
+package = "lsr-core"
+tests = ["actor::tests::rejected_snapshot::a_snapshot_that_fails_before_its_commit_deletes_nothing"]
+unaided_miss = "Needs a directory store whose scratch file is shorter than what was written, at a snapshot; the simulator's store answers a wrong size only after it published."

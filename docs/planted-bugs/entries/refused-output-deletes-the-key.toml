@@ -10,5 +10,6 @@ tests = [
     "maintain::tests::a_create_only_output_refused_before_its_key_never_deletes_the_output_there",
     "actor::tests::rejected_snapshot::a_refused_snapshot_is_kept",
     "actor::tests::rejected_snapshot::a_snapshot_that_fails_before_its_commit_deletes_nothing",
+    "actor::tests::once::a_refused_final_snapshot_is_kept",
 ]
 unaided_miss = "Needs a store that refuses an output against its checksum while the key holds an earlier sound attempt, a fault pair the swarm does not draw; only the named core tests set it up."

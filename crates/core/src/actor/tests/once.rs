@@ -167,3 +167,28 @@ fn the_request_survives_a_rebuild() {
         FinalSnapshot::Written(_)
     ));
 }
+
+/// A final snapshot the store refused against its checksum is not deleted: the key may hold an
+/// earlier run's sound snapshot (`docs/decisions/D280.md`).
+#[test]
+fn a_refused_final_snapshot_is_kept() {
+    let (mut rig, mut actor) = caught_up();
+    drain_with_snapshot(&mut rig, &mut actor, T0 + 10);
+    let [held] = snapshots(&rig)[..] else {
+        panic!("one snapshot");
+    };
+    rig.remote
+        .inner
+        .inject_failure_after_publish(StoreError::Corrupt {
+            key: None,
+            cause: crate::store::CorruptCause::ChecksumMismatch { part: None },
+        });
+    let mut again = Actor::new(cfg());
+    drain_with_snapshot(&mut rig, &mut again, T0 + 20);
+    assert!(!rig.remote.deleted().contains(&held.key));
+    assert_eq!(snapshots(&rig).len(), 1);
+    assert_eq!(
+        again.final_snapshot(),
+        FinalSnapshot::Failed(FinalSnapshotFailure::Fault(Fault::UploadChecksumMismatch))
+    );
+}

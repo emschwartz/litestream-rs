@@ -113,7 +113,7 @@ fn a_snapshot_joined_from_another_number_of_parts_is_deleted_and_taken_again() {
 
 /// A snapshot that fails before its commit published nothing, so nothing is
 /// deleted: the key may hold an earlier good object. A part the store refused against its
-/// checksum is such a failure.
+/// checksum is such a failure, and so is a file a directory store found short before its rename.
 #[test]
 fn a_snapshot_that_fails_before_its_commit_deletes_nothing() {
     let refused_part = StoreError::Corrupt {
@@ -122,8 +122,17 @@ fn a_snapshot_that_fails_before_its_commit_deletes_nothing() {
             part: crate::store::PartNumber::new(1),
         },
     };
+    let short_before_the_rename = StoreError::Corrupt {
+        key: None,
+        cause: CorruptCause::CommitSizeMismatch {
+            wrote: 10,
+            stored: 9,
+            removed: true,
+        },
+    };
     for (failure, expected) in [
         (transient(StoreOp::Upload), Fault::StoreTransient),
+        (short_before_the_rename, Fault::StoreTransient),
         (refused_part, Fault::UploadChecksumMismatch),
     ] {
         let (mut rig, mut actor) = before_first_snapshot();

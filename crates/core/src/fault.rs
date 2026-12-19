@@ -835,7 +835,10 @@ impl Fault {
             StoreError::ScratchExhausted { .. } => Self::LocalDiskFull,
             StoreError::CreateOnlyUnsupported { .. } => Self::CreateOnlyUnsupported,
             StoreError::Corrupt { cause, .. } => match cause {
-                CorruptCause::CommitSizeMismatch { .. }
+                // Found before anything was published: the key holds what it held, which a
+                // snapshot's delete must not take (`Self::leaves_bad_snapshot`).
+                CorruptCause::CommitSizeMismatch { removed: true, .. } => Self::StoreTransient,
+                CorruptCause::CommitSizeMismatch { removed: false, .. }
                 | CorruptCause::PartCountMismatch { .. } => Self::UploadAmbiguous,
                 CorruptCause::ChecksumMismatch { .. } => Self::UploadChecksumMismatch,
                 CorruptCause::NotARegularFile
