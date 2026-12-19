@@ -257,29 +257,7 @@ classes! {
 
 /// A count the gate would require that a class cannot earn, with the reason. Each is a known gap in what the soak
 /// exercises, not a pass.
-pub const EXEMPT: &[(&str, &str)] = &[
-    // Lasting faults no restore is judged during.
-    (
-        "fault.WalDamage.TearHeader.judged_during",
-        "drawn WAL damage is not judged while in place; Hold.Wal judges this shape",
-    ),
-    (
-        "fault.WalDamage.TruncateAtFrame.judged_during",
-        "drawn WAL damage is not judged while in place; Hold.Wal judges this shape",
-    ),
-    (
-        "fault.WalDamage.RegrowSameSalts.judged_during",
-        "never judged while in place, by WalDamage or Hold.Wal (which draws no regrow); a finding",
-    ),
-    (
-        "fault.WalDamage.RegrowWithoutCommitMarks.judged_during",
-        "never judged while in place, by WalDamage or Hold.Wal (which draws no regrow); a finding",
-    ),
-    (
-        "fault.WalDamage.FlipLastFrameBit.judged_during",
-        "drawn WAL damage is not judged while in place; Hold.Wal judges this shape",
-    ),
-];
+pub const EXEMPT: &[(&str, &str)] = &[];
 
 impl Class {
     /// The class of a step.

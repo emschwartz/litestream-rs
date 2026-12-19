@@ -454,6 +454,10 @@ struct Runner {
     /// The replica keys the engine read since its last maintenance event or boot: the inputs of
     /// a merge still under way among them.
     job_reads: std::collections::BTreeSet<FileKey>,
+    /// The replica keys found damaged at the end of a tick, or whose reads lied in one, since the
+    /// maintenance job under way began. A sliced merge reads an input some ticks before it
+    /// decodes it and names it corrupt.
+    job_damage: std::collections::BTreeSet<FileKey>,
     /// [`Self::job_reads`] as the tick that named [`Self::corrupt_input`] left them: the refused
     /// merge's inputs.
     corrupt_reads: std::collections::BTreeSet<FileKey>,
@@ -539,6 +543,8 @@ struct Runner {
     /// Nothing this process can read tells such a file from another writer's
     /// (`run::create_only`, docs/decisions/D399.md).
     late_from_earlier: Vec<FileKey>,
+    /// The same puts, kept across restarts for the page-size check ([`Self::late_first_file`]).
+    late_unseen: Vec<create_only::LateUnseen>,
     /// The running process stopped for another writer while such a late file stood
     /// (`run::create_only`): the stop is right, and it stays right while the engine stays stopped.
     late_stop_excused: bool,
@@ -664,6 +670,8 @@ struct Runner {
     /// The replica keys read since maintenance's last job ended, as the store saw them
     /// (`RecorderLog::take_whole_reads`): one attempt's, over every tick it was sliced across.
     attempt_reads: crate::store::Reads,
+    // How many replica reads had lied ([`crate::store::Faults::flipped`]) when the tick began.
+    tick_flips: usize,
     /// The levels whose merge, as the store's record of the reads showed, failed over a damaged
     /// input in this process ([`Runner::judge_recovery_over_damage`]).
     damage_found: std::collections::BTreeMap<lsr_core::Level, FoundDamage>,
@@ -794,6 +802,7 @@ impl Runner {
             level_zero_begun_at_boot: 0,
             corrupt_input: None,
             job_reads: std::collections::BTreeSet::new(),
+            job_damage: std::collections::BTreeSet::new(),
             corrupt_reads: std::collections::BTreeSet::new(),
             excused_to_from: None,
             create_only_refused_at_boot: 0,
@@ -842,6 +851,7 @@ impl Runner {
             copies_lost: Vec::new(),
             staging_lost_at: None,
             late_from_earlier: Vec::new(),
+            late_unseen: Vec::new(),
             late_stop_excused: false,
             retention: RetentionMode::Enforce,
             degraded: [false; 5],
@@ -893,6 +903,7 @@ impl Runner {
             boot_inputs: 0,
             corrupt: crate::budget::CorruptRetries::default(),
             attempt_reads: crate::store::Reads::default(),
+            tick_flips: 0,
             damage_found: std::collections::BTreeMap::new(),
             corrupt_wait: None,
             regressions: 0,
@@ -936,6 +947,7 @@ impl Runner {
         self.announcing = Announced::default();
         self.engine_known.forget();
         self.late_from_earlier.clear();
+        self.pin_late_unseen();
         self.late_stop_excused = false;
         self.level_zero_begun_at_boot = self.w.remote_recorder.level_zero_begun();
         self.create_only_refused_at_boot = self.w.remote_recorder.counts().create_only_refused;
@@ -945,6 +957,7 @@ impl Runner {
         // Go compacts at once when it starts, so a new process's first merge is Go's too.
         self.corrupt.process_started();
         self.attempt_reads = crate::store::Reads::default();
+        self.job_damage.clear();
         self.damage_found.clear();
         self.booted = false;
         self.refusal_judged = None;
@@ -1034,6 +1047,7 @@ impl Runner {
         let staging = self.w.staging.clone();
         let remote = self.w.remote.clone();
         let clock = std::sync::Arc::clone(&self.w.sim_clock);
+        self.tick_flips = self.w.remote_faults.flipped().len();
         // The tick's own reading is the first of its clock reads.
         let now = clock.now();
         self.w.high.note(now);
@@ -1060,6 +1074,7 @@ impl Runner {
         self.corrupt_input = corrupt.get();
         self.job_reads
             .extend(self.w.remote_recorder.take_read_keys());
+        self.note_job_damage();
         self.corrupt_reads = if self.corrupt_input.is_some() {
             std::mem::take(&mut self.job_reads)
         } else {
@@ -1718,8 +1733,17 @@ impl Runner {
         {
             self.charge_corrupt_retry(began);
         }
+        if let Event::Degraded {
+            task,
+            cause: DegradedCause::RemoteCorrupt,
+            ..
+        } = event
+        {
+            self.judge_corrupt_report(*task)?;
+        }
         if ends_attempt(event) {
             self.attempt_reads = crate::store::Reads::default();
+            self.job_damage.clear();
         }
         self.note_wait(event);
         // A boot makes the replica the engine's doing again: an excuse for a late put's older
@@ -2683,20 +2707,33 @@ impl Runner {
         self.crashed(CrashKind::Process);
     }
 
-    /// The one page size of every file staged or published: a replica prefix
+    /// The page sizes of every file staged or published: a replica prefix
     /// holds one, so a change the replica did not follow stops the engine
-    /// before it stages anything. `None` while there is no file.
-    fn replica_page_size(&self) -> Result<Option<PageSize>, Violation> {
+    /// before it stages anything. The exception is [`Self::late_first_file`].
+    fn page_sizes(&self) -> Result<PageSizes, Violation> {
         let sizes = self.w.page_sizes(self.put_back).map_err(bug_fault)?;
         let Some((_, first)) = sizes.first() else {
-            return Ok(None);
+            return Ok(PageSizes::NoFile);
         };
         if let Some((key, other)) = sizes.iter().find(|(_, size)| size != first) {
+            if self.late_first_file(&sizes) {
+                return Ok(PageSizes::LateFirstFile);
+            }
             return Err(bug_fault(format!(
                 "{key} has page size {other:?} where the replica has {first:?}"
             )));
         }
-        Ok(Some(*first))
+        Ok(PageSizes::One(*first))
+    }
+
+    /// Fails the run over files of two page sizes, and counts the one case allowed. Every caller
+    /// has judged the restores first.
+    fn judge_page_sizes(&mut self) -> Result<(), Violation> {
+        match self.page_sizes()? {
+            PageSizes::NoFile | PageSizes::One(_) => {}
+            PageSizes::LateFirstFile => self.report.reach.bump("check.late_put.first_file"),
+        }
+        Ok(())
     }
 
     /// Whether a stop is one the run expects: a scenario's, or a page-size
@@ -2707,7 +2744,8 @@ impl Runner {
             // wiped staging directory) while the engine still remembers it.
             let remembered = self.expected_sizes.contains(&was);
             return now == self.w.sqlite.page_size()
-                && (remembered || self.replica_page_size().ok().flatten() == Some(was));
+                && (remembered
+                    || matches!(self.page_sizes(), Ok(PageSizes::One(size)) if size == was));
         }
         // An object a size mismatch left short and a delete could not remove
         // is real damage in the replica, as a corrupted publish is.
@@ -2718,6 +2756,56 @@ impl Runner {
                 .expected
                 .iter()
                 .any(|want| std::mem::discriminant(want) == std::mem::discriminant(&cause))
+    }
+
+    /// Notes what a maintenance job that has read from the replica may have met by the end of a
+    /// tick ([`Self::job_damage`]).
+    fn note_job_damage(&mut self) {
+        if !self.job_reads.is_empty() {
+            let faults = &self.w.remote_faults;
+            self.job_damage.extend(faults.damaged());
+            (self.job_damage).extend(faults.flipped().split_off(self.tick_flips));
+        }
+    }
+
+    /// Holds a `RemoteCorrupt` report to the object it is about. Maintenance's is about the input
+    /// it named (`Event::CorruptInput`; a report that names none is not judged here): the replica
+    /// held it damaged or a read of it lied while the job ran ([`Self::job_damage`]), or the other
+    /// writer's chain explains it ([`Self::foreign_compaction_refused`]), or the file does not
+    /// continue the one before it because one of the two was replaced ([`Self::replaced_input`]).
+    /// The sync and upload tasks' is about the replica's newest transaction: that file is damaged, or a read of one ending there lied in this tick.
+    /// Damage elsewhere on the replica, or a fault the run only expected, explains no refusal of
+    /// a sound file.
+    fn judge_corrupt_report(&mut self, task: Task) -> Result<(), Violation> {
+        let faults = &self.w.remote_faults;
+        let lied = faults.flipped().split_off(self.tick_flips);
+        let explained = match task {
+            Task::Maintenance => {
+                let Some(key) = self.corrupt_input else {
+                    return Ok(());
+                };
+                self.job_damage.contains(&key)
+                    || self.foreign_compaction_refused(key)
+                    || self.replaced_input(key)?
+            }
+            Task::Sync | Task::Upload => {
+                let tip = self.w.remote_newest();
+                self.damaged_tip_key().is_some()
+                    || (lied.iter()).any(|key| Some(key.range().max().get()) == tip)
+            }
+            // Neither reads the replica.
+            Task::Checkpoint | Task::Prune => false,
+        };
+        self.report
+            .reach
+            .bump(format!("corrupt_report.{task:?}.judged"));
+        if explained {
+            Ok(())
+        } else {
+            Err(Violation::UnexpectedDegraded {
+                cause: DegradedCause::RemoteCorrupt,
+            })
+        }
     }
 
     /// Whether an object the store left short or changed (a size mismatch on a replace, a
@@ -2758,16 +2846,25 @@ impl Runner {
         excused
     }
 
-    /// Whether maintenance waits because the level-0 file its merge named does not line up with the
-    /// one before it, by their headers, and one of the two holds the older of two contents sent
-    /// under its key (`docs/decisions/D718.md`).
+    /// Whether `cause` is maintenance's `RemoteCorrupt` over a file [`Self::replaced_input`]
+    /// explains.
     fn replaced_input_refused(&self, cause: DegradedCause) -> Result<bool, Violation> {
         let maintenance = self.actor.degraded(Task::Maintenance);
-        let Some(key) = self.corrupt_input.filter(|_| {
-            cause == DegradedCause::RemoteCorrupt && maintenance.is_some_and(|d| d.cause == cause)
-        }) else {
-            return Ok(false);
-        };
+        match self.corrupt_input {
+            Some(key)
+                if cause == DegradedCause::RemoteCorrupt
+                    && maintenance.is_some_and(|d| d.cause == cause) =>
+            {
+                self.replaced_input(key)
+            }
+            Some(_) | None => Ok(false),
+        }
+    }
+
+    /// Whether the level-0 file `key` does not line up with the one before it, by their headers,
+    /// and one of the two holds the older of two contents sent under its key
+    /// (`docs/decisions/D718.md`).
+    fn replaced_input(&self, key: FileKey) -> Result<bool, Violation> {
         let files = crate::oracle::replica_files(&self.w.remote_raw);
         let before = files.iter().find(|file| {
             file.key.level() == key.level()
@@ -2995,6 +3092,7 @@ impl Runner {
             self.report.reach.bump("second_writer.quiet");
             return Ok(false);
         }
+        self.replica_edited();
         let draw = if owe_put { 2 } else { self.go_rng.below(8) };
         if draw == 0 && self.w.go_same_size().map_err(failed)? {
             self.report.reach.bump("second_writer.same_size_unseen");
@@ -3330,15 +3428,22 @@ impl Runner {
                 rolled_from = from;
                 from.is_some()
             }),
-            RemoteOp::DropCreatedAt => self.w.remote_drop_created_at(),
+            RemoteOp::DropCreatedAt => {
+                // A file's listed time is now later than its header's, and a compaction of it is
+                // stamped from the header: an `AsOf` fixed before the compaction legitimately
+                // reaches further after it, so restores between ticks end here.
+                self.restoring = None;
+                self.w.remote_drop_created_at()
+            }
             RemoteOp::RefuseCreateOnly => {
                 self.refuse_create_only();
                 Ok(true)
             }
         };
         if matches!(op, RemoteOp::RollBack | RemoteOp::RemoveUnrecognized) {
-            self.w.history.excuse_regression();
+            // An operation that found nothing to take excuses nothing.
             if matches!(done, Ok(true)) {
+                self.w.history.excuse_regression();
                 self.regressions = self.regressions.saturating_add(1);
             }
         }
@@ -3598,8 +3703,7 @@ impl Runner {
         self.report.reach.bump("check.thinned");
         self.report.checks = self.report.checks.saturating_add(1);
         self.judge_history(crate::history::Ask::default())?;
-        self.replica_page_size()?;
-        Ok(())
+        self.judge_page_sizes()
     }
 
     /// Both judges over the whole replica; where one fails and the other passes, the
@@ -3630,7 +3734,7 @@ impl Runner {
             checked?.tally(&mut self.report.reach);
         }
         history?;
-        self.replica_page_size()?;
+        self.judge_page_sizes()?;
         if self.record {
             self.report.seen.push(Seen::Oracle);
         }
@@ -3847,14 +3951,9 @@ impl Runner {
 
     /// The WAL is damaged, the engine runs `ticks` ticks, then the app heals
     /// it: a flipped bit back, then its connections let go, another process
-    /// truncates, and it commits a page.
-    fn wal_damage_healed(&mut self, op: WalOp, ticks: u8) -> Result<(), Violation> {
-        self.wal_damage_judged(op, ticks, false)
-    }
-
-    /// [`Self::wal_damage_healed`], and with `judged` the replica is judged while the damage
+    /// truncates, and it commits a page. The replica is judged while the damage
     /// holds, in the middle of the ticks and after them ([`hold`]).
-    fn wal_damage_judged(&mut self, op: WalOp, ticks: u8, judged: bool) -> Result<(), Violation> {
+    fn wal_damage_healed(&mut self, op: WalOp, ticks: u8) -> Result<(), Violation> {
         // A regrowth rewrites the generation from frame 1; frames a checkpoint
         // already copied would then differ from the database file, which
         // makes the database two things at once (SQLite's readers and its
@@ -3883,13 +3982,11 @@ impl Runner {
         self.report.reach.bump(format!("wal.{}", variant(&op)));
         for at in 0..ticks {
             self.tick()?;
-            if judged && at == ticks / 2 {
+            if at == ticks / 2 {
                 self.judge_held(crate::generate::Hold::Wal(op), None)?;
             }
         }
-        if judged {
-            self.judge_held(crate::generate::Hold::Wal(op), None)?;
-        }
+        self.judge_held(crate::generate::Hold::Wal(op), None)?;
         if op == WalOp::FlipLastFrameBit {
             self.wal_damage_as(op, Heal::Yes)?;
         }
@@ -4334,8 +4431,19 @@ impl Runner {
                 .reach
                 .add("check.deletes.at_end", u64::from(judged.compacted));
         }
-        self.replica_page_size().map(drop)
+        self.judge_page_sizes()
     }
+}
+
+/// The page sizes of the files staged and published ([`Runner::page_sizes`]).
+enum PageSizes {
+    /// There is no file.
+    NoFile,
+    /// Every file has this one.
+    One(PageSize),
+    /// The replica's only file has another than the staged ones, and is one the engine could not
+    /// know of when it staged them ([`Runner::late_first_file`]).
+    LateFirstFile,
 }
 
 /// A level whose merge the store's record showed failing over a damaged input in this process

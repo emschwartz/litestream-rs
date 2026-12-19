@@ -293,6 +293,12 @@ fn with_the_merged_file_gone_latest_is_refused_and_no_merge_takes_the_old_file()
         maintenance(&r).map(|d| d.cause),
         Some(lsr_core::DegradedCause::RemoteCorrupt)
     );
+    // The two files explain a report about the second of them, and about no sound file beside it.
+    r.corrupt_input = Some(crate::testkit::fkey(0, 6, 6));
+    r.judge_corrupt_report(lsr_core::Task::Maintenance).unwrap();
+    r.corrupt_input = Some(crate::testkit::fkey(0, 7, 7));
+    r.judge_corrupt_report(lsr_core::Task::Maintenance)
+        .unwrap_err();
 }
 
 fn snapshot_past(r: &Runner, id: u64) -> bool {

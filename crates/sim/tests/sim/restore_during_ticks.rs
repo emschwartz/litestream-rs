@@ -297,3 +297,63 @@ fn backwards_stamps_excuse_a_restore_whose_start_went_past_them() {
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert!(report.reach.get("restore.during.backwards_stamps") > 0);
 }
+
+/// A bucket rolled back ends the restore in flight, not the judging: restores begun on the edited
+/// replica are judged, across every later edit.
+#[test]
+fn restores_begun_after_the_replica_was_edited_are_judged() {
+    let mut reach = Reach::default();
+    for n in 1..=10 {
+        let mut ops = history();
+        for at in [40, 120, 200] {
+            ops.insert(at, Op::Remote(lsr_sim::generate::RemoteOp::RollBack));
+        }
+        let opts = Opts {
+            allow_stop: true,
+            ladder: Some(ladder()),
+            restore_polls: 1,
+            ..Opts::default()
+        };
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => reach.merge(&report.reach),
+            Err(failure) => panic!("{failure}"),
+        }
+    }
+    assert!(reach.get("restore.during.dropped") > 0, "{reach:?}");
+    assert!(reach.get("restore.during.completed") > 50, "{reach:?}");
+}
+
+/// The engine puts a file above the hole a rollback left before it lists again, and a restore
+/// that began below the hole then meets both sides of it. It is refused, and the refusal is
+/// explained by the transactions the rollback took.
+#[test]
+fn a_restore_refused_over_a_rollbacks_hole_is_explained() {
+    let opts = Opts {
+        allow_stop: true,
+        restore_polls: 2,
+        ladder: Some(
+            Ladder::new(vec![2_000, 6_000], 24_000, 48_000, Some(5_000), 1_000).expect("in order"),
+        ),
+        ..Opts::default()
+    };
+    let commit = || Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let mut reach = Reach::default();
+    for n in 0..60 {
+        let mut ops = Vec::new();
+        for _ in 0..n % 6 + 2 {
+            ops.extend([commit(), Op::Tick, Op::Tick, Op::Tick]);
+        }
+        ops.push(Op::Remote(lsr_sim::generate::RemoteOp::RollBack));
+        for _ in 0..12 {
+            ops.extend([commit(), Op::Tick, Op::Tick, Op::Restore, Op::Tick]);
+        }
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => reach.merge(&report.reach),
+            Err(failure) => panic!("{failure}"),
+        }
+    }
+    assert!(reach.get("restore.during.over_lost") > 0, "{reach:?}");
+}

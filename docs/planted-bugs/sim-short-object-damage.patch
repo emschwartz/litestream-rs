@@ -1,10 +1,10 @@
 diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
-index 1b5c79d..975161a 100644
+index be5cddf30..2ada883b0 100644
 --- a/crates/sim/src/run.rs
 +++ b/crates/sim/src/run.rs
-@@ -2691,10 +2691,7 @@ impl Runner {
-             return now == self.w.sqlite.page_size()
-                 && (remembered || self.replica_page_size().ok().flatten() == Some(was));
+@@ -2746,10 +2746,7 @@ impl Runner {
+                 && (remembered
+                     || matches!(self.page_sizes(), Ok(PageSizes::One(size)) if size == was));
          }
 -        // An object a size mismatch left short and a delete could not remove
 -        // is real damage in the replica, as a corrupted publish is.

@@ -211,6 +211,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the history judge's count of the refused ones (docs/decisions/D718.md)",
     ),
     (
+        "check.late_put.first_file",
+        "checks that met an earlier process's late put of the first file, alone on the replica at another page size than the files staged since (docs/decisions/D719.md): needs an empty replica, a lost staged file, a page-size change and the landing; run::tests::late_page_size holds it",
+    ),
+    (
         "recovery_over_damage.judged",
         "a maintenance recovery after the store's record showed a level's merge failing over a damaged input, judged against that level's inputs (docs/decisions/D458.md): needs a corrupt publish no boot's read-back finds and then a recovery; the scenario `remote_corrupt::an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered` floors it",
     ),
