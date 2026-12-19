@@ -2775,9 +2775,11 @@ impl Runner {
     /// Holds a `RemoteCorrupt` report to the object it is about. Maintenance's is about the input
     /// it named (`Event::CorruptInput`; a report that names none is not judged here): the replica
     /// held it damaged or a read of it lied while the job ran ([`Self::job_damage`]), or the other
-    /// writer's chain explains it ([`Self::foreign_compaction_refused`]), or the file does not
-    /// continue the one before it because one of the two was replaced ([`Self::replaced_input`]).
-    /// The sync and upload tasks' is about the replica's newest transaction: that file is damaged, or a read of one ending there lied in this tick.
+    /// writer's chain explains it ([`Self::foreign_compaction_refused`], or
+    /// [`Self::refilled_by_another`] after a bucket rollback), or the file does not continue the
+    /// one before it because one of the two was replaced ([`Self::replaced_input`]). The sync and
+    /// upload tasks' is about the replica's newest transaction: that file is damaged, or a read of
+    /// one ending there lied in this tick.
     /// Damage elsewhere on the replica, or a fault the run only expected, explains no refusal of
     /// a sound file.
     fn judge_corrupt_report(&mut self, task: Task) -> Result<(), Violation> {
@@ -2790,6 +2792,7 @@ impl Runner {
                 };
                 self.job_damage.contains(&key)
                     || self.foreign_compaction_refused(key)
+                    || self.refilled_by_another(key)
                     || self.replaced_input(key)?
             }
             Task::Sync | Task::Upload => {
@@ -2810,6 +2813,57 @@ impl Runner {
                 cause: DegradedCause::RemoteCorrupt,
             })
         }
+    }
+
+    /// Whether the merge that named the engine's level-0 file `key` refused a chain a bucket
+    /// rollback let another writer into: the rollback took one of the engine's transactions, the
+    /// other writer put a file of a smaller database under its id, and the engine's later files
+    /// were built on the one that went (`docs/decisions/D730.md`). Proved from the store's bytes:
+    /// some page of `key` is past the end of that file and within the newest input, no later
+    /// input holds it, and no later file of the engine's owed a copy ([`Self::owes_no_copy`]).
+    fn refilled_by_another(&self, key: FileKey) -> bool {
+        let read = |key: &FileKey| crate::world::read_all(&self.w.remote_raw, key).ok();
+        let foreign = |key: &FileKey| {
+            read(key)
+                .is_some_and(|bytes| self.w.go.holds(key, crate::store::content_digest(&bytes)))
+        };
+        let file = |key: &FileKey| read(key).as_deref().and_then(crate::world::decoded);
+        if key.level() != lsr_core::Level::ZERO || foreign(&key) {
+            return false;
+        }
+        let Some(named) = file(&key) else {
+            return false;
+        };
+        // The merge's inputs after `key`: the files that follow on from it. The job may have read
+        // others, for a listing or an upload.
+        let mut later = Vec::new();
+        let mut next = key.range().max().next();
+        for input in (self.corrupt_reads.iter()).filter(|read| read.level() == key.level()) {
+            if Some(input.range().min()) == next {
+                let Some(file) = file(input) else {
+                    return false;
+                };
+                later.push((*input, file, foreign(input)));
+                next = input.range().max().next();
+            }
+        }
+        let Some(end) = (later.iter().max_by_key(|(input, ..)| input.range().max()))
+            .map(|(_, newest, _)| newest.fields.commit)
+        else {
+            return false;
+        };
+        let smallest = (later.iter())
+            .filter(|(input, _, foreign)| *foreign && self.w.lost.contains(&input.range().max()))
+            .map(|(_, theirs, _)| theirs.fields.commit)
+            .min();
+        named.pages.iter().map(|(page, _)| page.get()).any(|page| {
+            smallest.is_some_and(|commit| commit < page)
+                && page <= end
+                && later.iter().all(|(input, file, foreign)| {
+                    file.pages.iter().all(|(held, _)| held.get() != page)
+                        && (*foreign || self.owes_no_copy(page, *input))
+                })
+        })
     }
 
     /// Whether an object the store left short or changed (a size mismatch on a replace, a
@@ -2883,7 +2937,8 @@ impl Runner {
     }
 
     /// Whether the merge that named `key` refused a file the other writer put, for a page its own
-    /// chain dropped. At level 0 the file must sit at ids a takeover record of this process
+    /// chain dropped. At level 0 the file must sit at an id a bucket rollback took from the engine
+    /// (`docs/decisions/D730.md`), or at ids a takeover record of this process
     /// covers, no further than the run's own record allows ([`Self::record_allows`]): the
     /// engine took the file as its own by that record and built on it, the limit of one
     /// replicator per path (`docs/decisions/D588.md`, D633). Never by what the engine staged or
@@ -2904,6 +2959,7 @@ impl Runner {
     fn foreign_compaction_refused(&self, key: FileKey) -> bool {
         if key.level() == lsr_core::Level::ZERO
             && self.taken_through.min(self.record_allows()) < Some(key.range().max())
+            && !self.w.lost.contains(&key.range().max())
         {
             return false;
         }
@@ -3137,14 +3193,7 @@ impl Runner {
         if !self.go_watch || booting || skipped || self.remote_read_faults() != read_faults {
             return Ok(());
         }
-        let failed_locally = staging_fired
-            && matches!(
-                stats.event,
-                Some(Event::Retrying {
-                    fault: lsr_core::Fault::LocalIo,
-                    ..
-                })
-            );
+        let failed_locally = staging_fired && failed_on_disk(stats.event.as_ref());
         let wrote = stats.remote.begins > 0 || stats.remote.commits > 0;
         // An upload of the engine's own file may have gone up before the listing that failed.
         let maintained =
@@ -3158,7 +3207,8 @@ impl Runner {
                     crate::RecorderEvent::Delete { .. } => true,
                 });
         let cut_short = shown.failed && !maintained;
-        match self.go_owed(&shown.shown)? {
+        let uploaders = uploader_listed(stats.event.as_ref());
+        match self.go_owed(&shown.shown, uploaders)? {
             Some(_) if cut_short => {
                 self.report
                     .reach
@@ -3183,12 +3233,15 @@ impl Runner {
     /// engine staged, confirmed or sent a put for (no writer identity tells it from the engine's
     /// own at an id the engine already holds, and a put whose answer was lost may hold its id on
     /// the replica after a drop has emptied staging below it: docs/decisions/D400.md), or over a
-    /// key the engine remembers putting at another length. What this process sent is read at
+    /// key the engine remembers putting at another length, which the engine judges from its
+    /// maintenance listings alone and not from the uploader's (`uploaders`,
+    /// docs/decisions/D727.md). What this process sent is read at
     /// the store, below the engine; the confirmed tip, from the engine, no further than the
     /// run's own record allows (docs/decisions/D550.md).
     fn go_owed(
         &self,
         shown: &[(lsr_core::FileKey, u64)],
+        uploaders: bool,
     ) -> Result<Option<lsr_core::FileKey>, Violation> {
         let held = lsr_core::conformance::block_on(lsr_core::Inventory::load(&self.w.remote_raw))
             .map_err(|err| bug_fault(format!("listing the replica failed: {err}")))?;
@@ -3210,9 +3263,10 @@ impl Runner {
             }
             let past =
                 info.key.level() == lsr_core::Level::ZERO && ours < Some(info.key.range().max());
-            let over = self
-                .engine_known
-                .owes(&info.key, info.size, &self.w.remote_recorder);
+            let over = !uploaders
+                && self
+                    .engine_known
+                    .owes(&info.key, info.size, &self.w.remote_recorder);
             (past || over).then_some(info.key)
         }))
     }
@@ -3427,7 +3481,7 @@ impl Runner {
                     })
                 })
             }
-            RemoteOp::RollBack => self.w.remote_roll_back().map(|from| {
+            RemoteOp::RollBack => self.w.remote_roll_back(self.booted).map(|from| {
                 rolled_from = from;
                 from.is_some()
             }),
@@ -3451,6 +3505,7 @@ impl Runner {
             }
         }
         if matches!(op, RemoteOp::RollBack) {
+            self.forget_taken_damage();
             if let Some(from) = rolled_from {
                 self.w.acked.forget_from(from);
                 // The engine may upload past the hole before it lists again, so the replica's
@@ -3461,6 +3516,20 @@ impl Runner {
             self.expect(StopCause::RemoteRegressed);
         }
         self.step_done(&format!("{op:?}"), done.map_err(StagedEditError::from))
+    }
+
+    /// A bucket rollback took files: a damaged input a merge failed over that went with them is no
+    /// longer in its way, and a file put again under its key is another object
+    /// ([`Self::judge_recovery_over_damage`]).
+    fn forget_taken_damage(&mut self) {
+        let Self {
+            damage_found, w, ..
+        } = self;
+        damage_found.retain(|level, found| {
+            found
+                .key
+                .is_none_or(|key| w.remote_merge_inputs(*level).contains(&key))
+        });
     }
 
     fn env_fault(&mut self, fault: EnvFault) -> Result<(), Violation> {
@@ -5040,6 +5109,44 @@ const fn still_imposed(stall: lsr_core::Stall) -> bool {
 
 mod remote_s3;
 mod staging_fs;
+/// Whether a tick's listings were the uploader's: one task runs a tick, and this one's event is an
+/// upload step that went through, or that listed and then failed on the file it sends next or
+/// dropped it (`docs/decisions/D727.md`). A sync step snapshots again for other causes, and can
+/// follow maintenance's own listing (a snapshot's proof). Pruning wants a takeover record too, and
+/// lists nothing. A replica that lost files is reported on the upload task by maintenance's listing
+/// as well, so that report is never taken for the uploader's.
+const fn uploader_listed(event: Option<&Event>) -> bool {
+    matches!(
+        event,
+        Some(
+            Event::Uploaded(_)
+                | Event::Resnapshot(lsr_core::SnapshotCause::NewestStagedFileUnreadable)
+                | Event::TakeoverWanted(_)
+                | Event::Retrying {
+                    waits: lsr_core::Waits::Task(Task::Upload)
+                        | lsr_core::Waits::AtOnce(Task::Upload),
+                    ..
+                }
+        )
+    ) || matches!(
+        event,
+        Some(Event::Degraded { task: Task::Upload, cause, .. })
+            if !matches!(cause, DegradedCause::RemoteRegressed)
+    )
+}
+
+/// Whether a tick's event is a step that failed on the disk staging is on: a failed read or
+/// write, or no room left (`docs/decisions/D726.md`).
+const fn failed_on_disk(event: Option<&Event>) -> bool {
+    matches!(
+        event,
+        Some(Event::Retrying {
+            fault: lsr_core::Fault::LocalIo | lsr_core::Fault::LocalDiskFull,
+            ..
+        })
+    )
+}
+
 /// Whether D609 lets a boot carry on above the replica's files, so no stop is owed: only over a
 /// new working folder, and then when the counter in the database image `local` (pages of `size`
 /// bytes) is at or above the restored replica's, or the replica's cannot be read (nothing to

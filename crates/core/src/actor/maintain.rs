@@ -176,6 +176,7 @@ impl Actor {
     pub(super) fn listing_confirmed(&mut self) {
         if matches!(self.engine.reach.state(), UploadState::At(_)) && self.uploads_idle() {
             self.kept.tasks.get_mut(Task::Upload).listing_confirms();
+            self.stand_unguarded();
         }
     }
 
@@ -245,6 +246,13 @@ impl Actor {
                 return self.ran_maintained(MaintainedEvent::Replan, now);
             }
             Outcome::Failed(err) => {
+                // A refused create-only output is a `Replan`: what the key holds is not ours.
+                if let MaintainError::Compact(CompactError::Commit(_)) = &err
+                    && let Some((inputs, level)) = job.merge()
+                {
+                    let output = FileKey::new(level, inputs.range());
+                    self.engine.known.in_doubt(output);
+                }
                 let fault = Fault::from_maintain(&err);
                 // Running a merge over a damaged input again reads every input again; Go does
                 // so once a level interval (its compaction monitor waits for the next one after

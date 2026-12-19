@@ -983,7 +983,8 @@ pub(crate) fn put_commit(
         .or_else(|| model.find(salts, end, at))
 }
 
-/// The keys among `deleted` that the recorder shows put with two contents, each with them.
+/// The keys among `deleted` that the recorder shows put with two contents, each with them. A
+/// content a bucket rollback took for good is none of them (`docs/decisions/D724.md`).
 pub(crate) fn sent_twice_of(
     model: &Model,
     recorder: &RecorderLog,
@@ -993,7 +994,8 @@ pub(crate) fn sent_twice_of(
     let mut out = Vec::new();
     for key in deleted {
         let mut contents: Vec<(u64, Option<CommitId>)> = Vec::new();
-        for (at, event) in events.iter().enumerate() {
+        let since = recorder.held_since(key);
+        for (at, event) in events.iter().enumerate().skip(since) {
             let RecorderEvent::Put {
                 key: put,
                 digest,

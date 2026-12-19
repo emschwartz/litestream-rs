@@ -1183,16 +1183,17 @@ async fn judge<R: Role>(
         },
         Err(CompactError::InputVanished { key }) => Outcome::Replan { key },
         // The key is taken, and what it holds stands: the answer a read of the key gives.
-        Err(CompactError::Dest(StoreError::AlreadyExists { .. })) => {
+        Err(CompactError::Commit(StoreError::AlreadyExists { .. })) => {
             Outcome::Replan { key: output }
         }
-        Err(CompactError::Dest(err)) if leaves_bad_output(&err) => {
+        Err(CompactError::Commit(err)) if leaves_bad_output(&err) => {
             remove_rejected(replica, output, err).await
         }
         Err(
             err @ (CompactError::Source(_)
             | CompactError::Local(_)
             | CompactError::Dest(_)
+            | CompactError::Commit(_)
             | CompactError::Input { .. }
             | CompactError::Encode(_)
             | CompactError::SnapshotLevel { .. }
@@ -1271,7 +1272,7 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
 /// (`docs/decisions/D612.md`).
 async fn remove_rejected<R: ObjectStore>(replica: &R, key: FileKey, err: StoreError) -> Outcome {
     drop(crate::publish::remove_one(replica, key, crate::publish::Why::RejectedOutput).await);
-    Outcome::Failed(MaintainError::Compact(CompactError::Dest(err)))
+    Outcome::Failed(MaintainError::Compact(CompactError::Commit(err)))
 }
 
 /// Runs one delete call. A key already gone is not an error.

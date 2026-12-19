@@ -32,9 +32,9 @@ use crate::world::{World, decoded, encoded, read_all};
 #[derive(Debug, Default)]
 pub struct GoWriter {
     next: Option<Txid>,
-    page_size: Option<lsr_ltx::PageSize>,
+    pub(crate) page_size: Option<lsr_ltx::PageSize>,
     cut: Option<Rc<PageImage>>,
-    level_one: Option<Txid>,
+    pub(crate) level_one: Option<Txid>,
     own: BTreeMap<FileKey, Vec<u8>>,
     /// Puts over a key the engine had put.
     pub overwrote_own_id: u64,
@@ -196,6 +196,11 @@ impl World {
             let Some(file) = decoded(&bytes) else {
                 return Ok(false);
             };
+            // Its own copy may be older than the replica's file: a bucket rolled back and the
+            // database's page size changed since. That is outside this writer's law (`go_start`).
+            if Some(file.fields.page_size) != self.go.page_size {
+                return Ok(false);
+            }
             for (pgno, data) in file.pages {
                 merged.insert(pgno.get(), (pgno, data));
             }
@@ -289,7 +294,7 @@ impl World {
         {
             self.go.overwrote_own_id = self.go.overwrote_own_id.saturating_add(1);
         }
-        self.taint.put(key.range().min());
+        self.taint.put(key.range());
         self.foreign.push((self.remote_recorder.len(), key));
         self.go.own.insert(key, bytes);
         Ok(())
@@ -309,7 +314,7 @@ fn level_one() -> Level {
 /// What the running engine was told it put, as its own record of its puts (`Known` in
 /// `lsr-core`) holds it: the length of each acknowledged level 0 to 8 put since the process
 /// started, up to 16,384 level-0 files and the newest 64 of each level above, let go when the
-/// replica took a delete of the key. Read from the engine's own events, never from the
+/// replica took a delete of the key or the store was asked to commit another put of it. Read from the engine's own events, never from the
 /// recorder, which also sees puts whose answer the engine never got.
 #[derive(Debug, Default)]
 pub struct EngineKnown {
@@ -338,7 +343,8 @@ impl EngineKnown {
     }
 
     /// Whether the engine would hold `key` listed at `size` as another writer's: it remembers
-    /// a put of the key at another length, and the replica took no delete of it since.
+    /// a put of the key at another length, and since then the replica took no delete of it and the
+    /// store was not asked to commit another put of it.
     #[must_use]
     pub fn owes(&self, key: &FileKey, size: u64, recorder: &crate::store::RecorderLog) -> bool {
         let Some((put, seq, at)) = self.puts.get(key).copied() else {
@@ -358,6 +364,8 @@ impl EngineKnown {
             .iter()
             .filter(|(other, (_, later, _))| other.level() == key.level() && *later > seq)
             .count();
-        put != size && !deleted && newer < cap
+        // The engine forgets a key whose put again may have landed (docs/decisions/D723.md).
+        let put_again = recorder.last_committed(key) >= Some(at);
+        put != size && !deleted && !put_again && newer < cap
     }
 }

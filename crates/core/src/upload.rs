@@ -60,7 +60,8 @@
 //!   the listing's rules above ([`Did::Diverged`], or
 //!   `Fault::RemoteAheadOfLocal` when the replica is ahead). A listing that still ends below
 //!   the refused key hides a file the bucket holds: `Fault::RemoteRegressed`, never a second
-//!   put of the key in the same step.
+//!   put of the key in the same step. One that shows the key, whose object now reads torn
+//!   after it verified, is a store whose reads contradict one another: `Fault::StoreTransient`.
 //!
 //! A failure before the commit leaves the state alone (nothing could have been
 //! published). A failure of the commit itself gives [`UploadState::ListFirst`],
@@ -1218,15 +1219,22 @@ async fn taken<L: Role, S: Role>(
     )
     .await?;
     reach.listed(listed.state, inventory.newest());
-    // The bucket just refused the key as taken, yet the listing ends below it: a listing that
-    // hides the newest file. Taken as it stands, it would plan the same key again, and the
-    // refusal, the read-back and the relist would repeat with no wait inside one tick (issue
-    // #540). The listing ends below a file the replica holds, which is a regression's
-    // signal and wait.
+    // Ending below the key the bucket just refused as taken would plan the same key again, and
+    // the refusal, the read-back and the relist would repeat with no wait inside one tick (issue
+    // #540), so the step fails and waits. What it reports depends on why.
     if listed.state.confirmed() < Some(key.range().max())
         && !matches!(listed.did, Did::Diverged { .. })
     {
-        return Err(fail(list_first(state), Fault::RemoteRegressed));
+        let fault = if inventory.newest() < Some(key.range().max()) {
+            // The listing ends below a file the replica holds: a regression's signal.
+            Fault::RemoteRegressed
+        } else {
+            // The listing shows the key, whose object verified above and then read torn twice:
+            // the reads contradict one another, and nothing went back
+            // (docs/decisions/D721.md).
+            Fault::StoreTransient
+        };
+        return Err(fail(list_first(state), fault));
     }
     Ok(Some(listed))
 }

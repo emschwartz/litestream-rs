@@ -24,9 +24,9 @@ index 834cbcfb4..e9220d295 100644
 -            .commit()
 +            .commit_unchecked()
              .await
--            .map_err(|err| CompactError::Dest(err.into_error()))?
+-            .map_err(|err| CompactError::Commit(err.into_error()))?
 -            .info();
-+            .map_err(CompactError::Dest)?;
++            .map_err(CompactError::Commit)?;
          Ok(Compacted {
              info,
              header: writing.header,

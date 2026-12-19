@@ -978,3 +978,24 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
     let out = judge(&BTreeSet::from([fkey(0, 3, 3)])).unwrap();
     assert_eq!(out.chains, 1, "the level-1 file's chain alone is left");
 }
+
+/// A content the replica held, acknowledged, until a bucket rollback took it is none of the two a
+/// key may hold (docs/decisions/D724.md): the puts after it are. The same three puts with no
+/// rollback are three contents, which no excuse covers.
+#[test]
+fn a_content_a_rollback_took_for_good_is_not_one_of_the_two() {
+    let contents = |rolled_back: bool| {
+        let f = two_page_fixture();
+        let key = fkey(0, 2, 2);
+        if rolled_back {
+            f.recorder.rolled_back(&[key], true);
+        }
+        put(&f.store, 0, 2, 2, &older_two());
+        let third = ltx_pages(2, 2, &[(1, 12), (2, 22)], Some(origin(2, 2)));
+        put(&f.store, 0, 2, 2, &third);
+        let sent = sent_twice_of(&f.model, &f.recorder, &[key]);
+        sent.iter().map(|s| s.contents.len()).collect::<Vec<_>>()
+    };
+    assert_eq!(contents(true), [2]);
+    assert_eq!(contents(false), [3]);
+}

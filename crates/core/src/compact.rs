@@ -28,9 +28,9 @@
 //! [lsr_ltx::Verified] and every checksum link held. Headers are all read and
 //! checked before the upload begins. On any error the upload is aborted; a
 //! failed abort never replaces the original error. A commit that fails after
-//! the object became visible is reported as [CompactError::Dest]: the caller
+//! the object became visible is reported as [CompactError::Commit]: the caller
 //! lists before it trusts the destination. Exception: the output's commit is
-//! checked against the bytes written (`crate::publish`), so a `Dest` error
+//! checked against the bytes written (`crate::publish`), so a `Commit` error
 //! holding `Corrupt { cause: CommitSizeMismatch { .. } }` means the store
 //! acknowledged a short object. It is left under its key (`removed: false`):
 //! the caller must not trust a listing of the output key, and removes it under
@@ -247,7 +247,7 @@ pub enum InputFault {
 }
 
 /// Why a compaction failed. The destination holds no new file unless the
-/// commit itself failed after publishing, which is a [Self::Dest] error to be
+/// commit itself failed after publishing, which is a [Self::Commit] error to be
 /// settled by listing.
 #[derive(Debug, Error)]
 pub enum CompactError {
@@ -269,9 +269,12 @@ pub enum CompactError {
     /// The inputs and the output level do not go together.
     #[error("{0}")]
     Inputs(#[from] InputsError),
-    /// Writing the output failed.
+    /// Writing the output failed before its commit: nothing was published.
     #[error("writing the output: {0}")]
     Dest(#[source] StoreError),
+    /// The output's commit failed: the output may be visible all the same.
+    #[error("committing the output: {0}")]
+    Commit(#[source] StoreError),
     /// An input is unusable.
     #[error("{key}: {fault}")]
     Input {
@@ -967,7 +970,7 @@ impl Compacting {
     /// Publishes the output, `trailer` being what [`Self::slice`] answered.
     ///
     /// # Errors
-    /// [`CompactError::Dest`]: settled by listing, as for a whole compaction.
+    /// [`CompactError::Commit`]: settled by listing, as for a whole compaction.
     pub(crate) async fn commit(self, trailer: Trailer) -> Result<Compacted, CompactError> {
         let Stage::Writing(writing) = self.stage else {
             return Err(CompactError::Bug(BugSite::Encode.hit()));
@@ -976,7 +979,7 @@ impl Compacting {
             .upload
             .commit()
             .await
-            .map_err(|err| CompactError::Dest(err.into_error()))?
+            .map_err(|err| CompactError::Commit(err.into_error()))?
             .info();
         Ok(Compacted {
             info,
@@ -1105,7 +1108,7 @@ impl Writing {
 ///
 /// # Errors
 /// [CompactError]; the destination holds no new file unless a commit failed
-/// after publishing (a [CompactError::Dest]), which the caller settles by
+/// after publishing (a [CompactError::Commit]), which the caller settles by
 /// listing. No retry happens here.
 pub async fn compact<S: ObjectStore, D: ObjectStore>(
     source: &S,

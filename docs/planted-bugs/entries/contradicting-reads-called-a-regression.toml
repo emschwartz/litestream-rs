@@ -1,0 +1,6 @@
+# A refused put whose read-back contradicts itself is reported as a replica that lost its newest files.
+name = "contradicting-reads-called-a-regression"
+fix = "claude/regressed-and-rollbacks"
+package = "lsr-core"
+tests = ["reads_that_contradict_one_another_after_a_refusal_are_no_regression"]
+unaided_miss = "It needs a checksum refusal of a put that landed, then one clean whole read among lying ones; the nightly mix met it in none of the seeds tried, and the core unit test sets the reads directly."
