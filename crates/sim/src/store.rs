@@ -1626,8 +1626,8 @@ struct TapState {
     // The newest transaction of each level-0 upload begun, in order, noted before the store
     // answers: a put whose answer is lost may still hold its id on the replica.
     begun_level_zero: Vec<Txid>,
-    // How many events there were when the last upload of each key began.
-    last_begun: BTreeMap<FileKey, usize>,
+    // How many events there were when each key was last committed (`RecorderLog::last_committed`).
+    last_committed: BTreeMap<FileKey, usize>,
     // The pages of each key's first put answered with a failure that may still have landed
     // (`pages_digest`), and the keys sent again with others after one, in order.
     doubted_pages: BTreeMap<FileKey, u64>,
@@ -2028,10 +2028,11 @@ impl RecorderLog {
             .and_then(|begun| begun.iter().max().copied())
     }
 
-    /// How many events there were when the last upload of `key` began.
+    /// How many events there were when an upload of `key` was last committed, whatever the answer
+    /// but that an output's key is taken: the engine then knows the put is not what the key holds.
     #[must_use]
-    pub fn last_begun(&self, key: &FileKey) -> Option<usize> {
-        lock(&self.state).last_begun.get(key).copied()
+    pub fn last_committed(&self, key: &FileKey) -> Option<usize> {
+        lock(&self.state).last_committed.get(key).copied()
     }
 
     /// The id the next upload to begin takes: every upload begun after this reading has one at
@@ -2317,7 +2318,6 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             if key.level() == Level::ZERO {
                 s.begun_level_zero.push(key.range().max());
             }
-            s.last_begun.insert(*key, s.events.len());
         });
 
         let inner = self
@@ -2700,6 +2700,10 @@ impl<S: ObjectStore> TapUpload<S> {
         let outcome = inner.commit().await;
         log.with(|s| {
             bump(&mut s.counts.commits);
+            let taken = matches!(outcome, Err(StoreError::AlreadyExists { .. }));
+            if key.level() == Level::ZERO || !taken {
+                s.last_committed.insert(key, s.events.len());
+            }
             // A put answered with a failure may still land, any time, unless the store's own word
             // rules it out (`may_land`): a later put of the key with other pages races it, and
             // either may be what the key holds. The engine's belief never excuses one.

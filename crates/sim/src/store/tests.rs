@@ -1123,26 +1123,38 @@ fn a_rollback_settles_a_put_in_doubt_only_with_none_held_to_land() {
 }
 
 /// The judge's copy of what the engine remembers putting: a file listed at another length is owed
-/// a stop until the replica took a delete of the key or the engine began another put of it, whose
-/// answer it may never have got (docs/decisions/D723.md).
+/// a stop until the replica took a delete of the key or the engine committed another put of it,
+/// whose answer it may never have got. One never committed says nothing, nor does an output
+/// refused because its key is taken (docs/decisions/D723.md).
 #[test]
 fn another_length_is_owed_a_stop_only_until_the_key_is_put_again() {
-    let key = fkey(0, 1, 1);
-    let recorder = Recorder::new(MemStore::new());
-    let log = recorder.log();
-    block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).unwrap();
-    let info = block_on(recorder.list(key.level(), None, lsr_core::PageLimit::ONE))
-        .unwrap()
-        .files[0];
-    let mut known = crate::go_writer::EngineKnown::default();
-    known.put(&info, log.len());
-    assert!(!known.owes(&key, info.size, &log), "the length it put");
-    assert!(known.owes(&key, info.size + 1, &log));
-    // Another key's put says nothing of this one.
-    block_on(put_bytes(&recorder, fkey(0, 2, 2), &ltx(2, 2, 1, 1, None))).unwrap();
-    assert!(known.owes(&key, info.size + 1, &log));
-    drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
-    assert!(!known.owes(&key, info.size + 1, &log));
+    for (level, owed) in [(0, false), (1, true)] {
+        let key = fkey(level, 1, 1);
+        let recorder = Recorder::new(MemStore::new());
+        let log = recorder.log();
+        block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None))).unwrap();
+        let info = block_on(recorder.list(key.level(), None, lsr_core::PageLimit::ONE))
+            .unwrap()
+            .files[0];
+        let mut known = crate::go_writer::EngineKnown::default();
+        known.put(&info, log.len());
+        assert!(!known.owes(&key, info.size, &log), "the length it put");
+        assert!(known.owes(&key, info.size + 1, &log));
+        // Another key's put says nothing of this one.
+        block_on(put_bytes(&recorder, fkey(0, 2, 2), &ltx(2, 2, 1, 1, None))).unwrap();
+        assert!(known.owes(&key, info.size + 1, &log));
+        let at = Timestamp::from_unix_millis(5);
+        let unsent = block_on(recorder.begin_upload(&key, at, WriteMode::New)).unwrap();
+        block_on(unsent.abort()).unwrap();
+        assert!(known.owes(&key, info.size + 1, &log));
+        let refused = block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None)));
+        assert!(matches!(refused, Err(StoreError::AlreadyExists { .. })));
+        assert_eq!(known.owes(&key, info.size + 1, &log), owed, "level {level}");
+        block_on(recorder.delete(&[key])).unwrap();
+        known.put(&info, log.len());
+        block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))).unwrap();
+        assert!(!known.owes(&key, info.size + 1, &log), "level {level}");
+    }
 }
 
 /// A bucket rollback that takes the file below a doubted key leaves a hole under it: the next
