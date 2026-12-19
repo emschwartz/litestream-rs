@@ -1653,8 +1653,8 @@ struct TapState {
     sent_again: Vec<SentAgain>,
     // Counts begun uploads and boot sweeps, so each knows which came first.
     seq: u64,
-    // The keys a bucket rollback took with no put of them in doubt, each with how many events
-    // came before ([`RecorderLog::rolled_back`]).
+    // The keys a bucket rollback took with no put of them held to land later, each with how many
+    // events came before ([`RecorderLog::rolled_back`]).
     taken_whole: BTreeMap<FileKey, usize>,
     // The level-0 keys with a put in doubt that a bucket rollback left standing over a hole.
     stranded: BTreeSet<FileKey>,
@@ -1814,9 +1814,10 @@ impl RecorderLog {
         lock(&self.state).forget(keys);
     }
 
-    /// A bucket rollback took `keys` from the replica. Where no put of a key was in doubt, the
-    /// content it held is gone for good: nothing can land it again. A level-0 key past them all
-    /// whose put was in doubt now has a hole below it.
+    /// A bucket rollback took `keys` from the replica. Where the bucket holds no put of a key to
+    /// land later, what it held is gone for good, and a put that was in doubt is settled with it: it
+    /// had landed, or never will. A level-0 key past them all whose put was in doubt now has a hole
+    /// below it.
     pub fn rolled_back(&self, keys: &[FileKey]) {
         let newest = keys.iter().map(|key| key.range().max()).max();
         self.with(|s| {
@@ -1827,15 +1828,23 @@ impl RecorderLog {
                 .extend(s.doubted_pages.keys().filter(past).copied());
             let at = s.events.len();
             for key in keys {
-                if !s.doubted_pages.contains_key(key) {
+                let in_doubt = if s.landed.is_some() {
+                    s.unlanded.keys().any(|(held, _)| held == key)
+                } else {
+                    s.doubted_pages.contains_key(key)
+                };
+                if !in_doubt {
                     s.taken_whole.insert(*key, at);
+                    s.doubted_pages.remove(key);
+                    s.doubted_process.remove(key);
+                    s.doubted_inputs.remove(key);
                 }
             }
         });
     }
 
     /// Where the events that can still say what `key` holds begin: past the last rollback that
-    /// took it with no put of it in doubt ([`Self::rolled_back`]), or at the first.
+    /// took it with no put of it held to land later ([`Self::rolled_back`]), or at the first.
     #[must_use]
     pub fn held_since(&self, key: &FileKey) -> usize {
         lock(&self.state).taken_whole.get(key).copied().unwrap_or(0)

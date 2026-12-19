@@ -1077,28 +1077,48 @@ fn held_requests_of_the_same_bytes_land_with_their_own_begun_times() {
     assert_eq!(begun, vec![1_000, 3_000]);
 }
 
-/// A rollback ends what a key may hold only when no put of the key was in doubt: one in doubt may
-/// still land afterwards, so every content counts on (docs/decisions/D724.md).
+/// A rollback ends what a key may hold, and settles a put of it that was in doubt, unless the
+/// bucket still holds a put of the key to land later: then every content counts on, and other
+/// pages sent under the key race it (docs/decisions/D724.md).
 #[test]
-fn a_rollback_takes_a_content_for_good_only_with_no_put_in_doubt() {
+fn a_rollback_takes_a_content_for_good_only_with_no_put_held_to_land() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum First {
+        Answered,
+        LandedUnanswered,
+        HeldToLand,
+    }
     let key = fkey(0, 1, 1);
-    let since = |fails: bool| {
-        let faults = if fails {
-            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))]
-        } else {
+    let bytes = ltx(1, 1, 1, 1, None);
+    let digest = content_digest(&bytes);
+    let run = |first: First| {
+        let faults = if first == First::Answered {
             vec![]
+        } else {
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))]
         };
-        let recorder = Recorder::new(Faults::new(MemStore::new(), faults, 1));
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        // The count of held requests grows across the first put only when the bucket held it.
+        let late = Arc::new(move || match first {
+            First::HeldToLand => asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            First::Answered | First::LandedUnanswered => 0,
+        });
+        let landed =
+            Arc::new(move |_: &FileKey| (first == First::LandedUnanswered).then_some(digest));
+        let store = Faults::new(MemStore::new(), faults, 1);
+        let recorder = Recorder::new(store).landed_through(landed, late);
         let log = recorder.log();
-        let put = block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 1, None)));
-        assert_eq!(put.is_err(), fails);
+        let put = block_on(put_bytes(&recorder, key, &bytes));
+        assert_eq!(put.is_err(), first != First::Answered);
         log.rolled_back(&[key]);
-        (log.held_since(&key), log.len())
+        let since = log.held_since(&key);
+        drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
+        (since, log.sent_other_pages())
     };
-    let (from, events) = since(false);
-    assert!(events > 0);
-    assert_eq!(from, events);
-    assert_eq!(since(true).0, 0);
+    for first in [First::Answered, First::LandedUnanswered] {
+        assert_eq!(run(first), (1, vec![]), "{first:?}");
+    }
+    assert_eq!(run(First::HeldToLand), (0, vec![key]));
 }
 
 /// The judge's copy of what the engine remembers putting: a file listed at another length is owed
