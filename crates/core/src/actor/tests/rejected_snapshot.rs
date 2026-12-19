@@ -112,26 +112,39 @@ fn a_snapshot_joined_from_another_number_of_parts_is_deleted_and_taken_again() {
 }
 
 /// A snapshot that fails before its commit published nothing, so nothing is
-/// deleted: the key may hold an earlier good object.
+/// deleted: the key may hold an earlier good object. A part the store refused against its
+/// checksum is such a failure, and so is a file a directory store found short before its rename.
 #[test]
 fn a_snapshot_that_fails_before_its_commit_deletes_nothing() {
-    let (mut rig, mut actor) = before_first_snapshot();
-    let before = rig.remote.deleted();
-    rig.remote
-        .inner
-        .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
-    let tick = rig.tick(&mut actor, T0);
-    assert!(
-        matches!(
-            event(&tick),
-            Some(Event::Retrying {
-                fault: Fault::StoreTransient,
-                ..
-            })
-        ),
-        "{tick:?}"
-    );
-    assert_eq!(rig.remote.deleted(), before);
+    let refused_part = StoreError::Corrupt {
+        key: None,
+        cause: CorruptCause::ChecksumMismatch {
+            part: crate::store::PartNumber::new(1),
+        },
+    };
+    let short_before_the_rename = StoreError::Corrupt {
+        key: None,
+        cause: CorruptCause::CommitSizeMismatch {
+            wrote: 10,
+            stored: 9,
+            removed: true,
+        },
+    };
+    for (failure, expected) in [
+        (transient(StoreOp::Upload), Fault::StoreTransient),
+        (short_before_the_rename, Fault::StoreTransient),
+        (refused_part, Fault::UploadChecksumMismatch),
+    ] {
+        let (mut rig, mut actor) = before_first_snapshot();
+        let before = rig.remote.deleted();
+        rig.remote.inner.inject_failure(StoreOp::Upload, failure);
+        let tick = rig.tick(&mut actor, T0);
+        assert_eq!(rig.remote.deleted(), before, "{expected:?}");
+        assert!(
+            matches!(event(&tick), Some(Event::Retrying { fault, .. }) if *fault == expected),
+            "{tick:?}"
+        );
+    }
 }
 
 fn created(info: &FileInfo) -> i64 {

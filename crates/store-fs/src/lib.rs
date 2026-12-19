@@ -751,15 +751,16 @@ impl<F: Fs> FsUpload<F> {
                 let _removed = self.fs.remove_file(&self.scratch);
                 Err(StoreError::AlreadyExists { key: self.key })
             }
-            // Caught before the rename, so nothing wrong was ever published.
+            // Caught before the rename, so nothing wrong was ever published, whether or not the
+            // scratch file goes.
             Ok(Err(Some(stored))) => {
-                let removed = self.fs.remove_file(&self.scratch).is_ok();
+                let _removed = self.fs.remove_file(&self.scratch);
                 Err(StoreError::Corrupt {
                     key: Some(self.key),
                     cause: CorruptCause::CommitSizeMismatch {
                         wrote: self.written,
                         stored,
-                        removed,
+                        removed: true,
                     },
                 })
             }

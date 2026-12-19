@@ -1,7 +1,26 @@
+diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
+index c409fb329..2d5272024 100644
+--- a/crates/core/src/fault.rs
++++ b/crates/core/src/fault.rs
+@@ -838,9 +838,10 @@ impl Fault {
+                 // Found before anything was published: the key holds what it held, which a
+                 // snapshot's delete must not take (`Self::leaves_bad_snapshot`).
+                 CorruptCause::CommitSizeMismatch { removed: true, .. } => Self::StoreTransient,
+-                CorruptCause::CommitSizeMismatch { removed: false, .. }
+-                | CorruptCause::PartCountMismatch { .. } => Self::UploadAmbiguous,
+-                CorruptCause::ChecksumMismatch { .. } => Self::UploadChecksumMismatch,
++                CorruptCause::CommitSizeMismatch { removed: false, .. } => Self::UploadAmbiguous,
++                CorruptCause::ChecksumMismatch { .. } | CorruptCause::PartCountMismatch { .. } => {
++                    Self::UploadChecksumMismatch
++                }
+                 CorruptCause::NotARegularFile
+                 | CorruptCause::TimestampOutOfRange
+                 | CorruptCause::BadCreatedAt => Self::RemoteCorrupt,
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index 5d0c50ab1..ac87348e3 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -1345,7 +1345,7 @@
+@@ -1248,7 +1248,7 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
              CorruptCause::CommitSizeMismatch { removed, .. } => !*removed,
              // Go leaves such an output listed, as cover a restore may not be able to read. Its
              // delete is the one request more than Go's (`docs/decisions/D377.md`).
@@ -10,21 +29,3 @@ diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
              CorruptCause::ChecksumMismatch { .. }
              | CorruptCause::NotARegularFile
              | CorruptCause::TimestampOutOfRange
-diff --git a/crates/core/src/fault.rs b/crates/core/src/fault.rs
---- a/crates/core/src/fault.rs
-+++ b/crates/core/src/fault.rs
-@@ -977,10 +977,11 @@
-             StoreError::ScratchExhausted { .. } => Self::LocalDiskFull,
-             StoreError::CreateOnlyUnsupported { .. } => Self::CreateOnlyUnsupported,
-             StoreError::Corrupt { cause, .. } => match cause {
--                CorruptCause::CommitSizeMismatch { .. }
--                | CorruptCause::PartCountMismatch { .. } => Self::UploadAmbiguous,
--                CorruptCause::ChecksumMismatch { .. } => Self::UploadChecksumMismatch,
-+                CorruptCause::CommitSizeMismatch { .. } => Self::UploadAmbiguous,
-+                CorruptCause::ChecksumMismatch { .. } | CorruptCause::PartCountMismatch { .. } => {
-+                    Self::UploadChecksumMismatch
-+                }
-                 CorruptCause::NotARegularFile
-                 | CorruptCause::TimestampOutOfRange
-                 | CorruptCause::BadCreatedAt => Self::RemoteCorrupt,
-             },

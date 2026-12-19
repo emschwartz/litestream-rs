@@ -83,7 +83,8 @@ impl Upload for LyingUpload {
 }
 
 /// A store whose commits publish the object and then report that it holds other
-/// bytes than were sent: a digest that does not match.
+/// bytes than were sent: a digest that does not match. A create-only commit of a taken key is
+/// answered the same way and writes nothing, since S3 checks the body before it looks at the key.
 #[derive(Debug)]
 pub(crate) struct DigestLiar(pub(crate) MemStore);
 
@@ -147,9 +148,13 @@ impl Upload for RejectedUpload {
     }
 
     async fn commit(self) -> Result<FileInfo, StoreError> {
-        let info = self.0.commit().await?;
+        let key = match self.0.commit().await {
+            Ok(info) => info.key,
+            Err(StoreError::AlreadyExists { key }) => key,
+            Err(err) => return Err(err),
+        };
         Err(StoreError::Corrupt {
-            key: Some(info.key),
+            key: Some(key),
             cause: crate::store::CorruptCause::ChecksumMismatch { part: None },
         })
     }
