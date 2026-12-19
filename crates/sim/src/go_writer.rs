@@ -32,9 +32,9 @@ use crate::world::{World, decoded, encoded, read_all};
 #[derive(Debug, Default)]
 pub struct GoWriter {
     next: Option<Txid>,
-    page_size: Option<lsr_ltx::PageSize>,
+    pub(crate) page_size: Option<lsr_ltx::PageSize>,
     cut: Option<Rc<PageImage>>,
-    level_one: Option<Txid>,
+    pub(crate) level_one: Option<Txid>,
     own: BTreeMap<FileKey, Vec<u8>>,
     /// Puts over a key the engine had put.
     pub overwrote_own_id: u64,
@@ -196,6 +196,11 @@ impl World {
             let Some(file) = decoded(&bytes) else {
                 return Ok(false);
             };
+            // Its own copy may be older than the replica's file: a bucket rolled back and the
+            // database's page size changed since. That is outside this writer's law (`go_start`).
+            if Some(file.fields.page_size) != self.go.page_size {
+                return Ok(false);
+            }
             for (pgno, data) in file.pages {
                 merged.insert(pgno.get(), (pgno, data));
             }
