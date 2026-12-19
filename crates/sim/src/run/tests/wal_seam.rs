@@ -294,9 +294,15 @@ fn with_the_merged_file_gone_latest_is_refused_and_no_merge_takes_the_old_file()
         Some(lsr_core::DegradedCause::RemoteCorrupt)
     );
     // The two files explain a report about the second of them, and about no sound file beside it.
-    r.corrupt_input = Some(crate::testkit::fkey(0, 6, 6));
+    let key = |id: u64| crate::testkit::fkey(0, id, id);
+    r.corrupt_input = Some(key(6));
+    r.corrupt_previous = Some(key(5));
     r.judge_corrupt_report(lsr_core::Task::Maintenance).unwrap();
-    r.corrupt_input = Some(crate::testkit::fkey(0, 7, 7));
+    (r.corrupt_input, r.corrupt_previous) = (Some(key(7)), Some(key(6)));
+    r.judge_corrupt_report(lsr_core::Task::Maintenance)
+        .unwrap_err();
+    // Nor a report about the second file that gives another reason.
+    (r.corrupt_input, r.corrupt_previous) = (Some(key(6)), None);
     r.judge_corrupt_report(lsr_core::Task::Maintenance)
         .unwrap_err();
 }
@@ -425,4 +431,61 @@ fn where_the_next_file_starts_a_wal_the_first_snapshot_takes_the_old_file_in() {
     let snapshot = first_snapshot(&mut r);
     let reached = RestoreTarget::Txid(snapshot.range().max());
     assert_eq!(gives(&r, reached), Gives::Wrong);
+}
+
+/// Without create-only writes the old put can land before level 1 has merged the id. Level 1 then
+/// has no file past the two, every merge starts at them, and retention keeps what level 1 lacks:
+/// snapshots and restarts change nothing. Deleting the two files does. The latest state is right
+/// all along.
+#[test]
+fn with_no_merged_file_past_the_two_only_deleting_them_lets_merges_go_on() {
+    let ladder =
+        crate::ladder::Ladder::new(vec![2525, 26_090], 277_039, 400_000, Some(16_256), 1000);
+    let mut r = runner(1, true, ladder);
+    let round = |r: &mut Runner, jump: i64, times: u32| {
+        for _ in 0..times {
+            apply(r, &[commit(), Op::UntilPublished, Op::ClockJump(jump)]);
+            // Enough ticks for the levels, then a snapshot, then retention.
+            apply(r, &vec![Op::Tick; 12]);
+        }
+    };
+    apply(&mut r, &[commit(), Op::UntilPublished, Op::Tick]);
+    round(&mut r, 6000, 4);
+    apply(&mut r, &[Op::OtherProcessReader { begin: true }]);
+    apply(&mut r, &reused());
+    apply(
+        &mut r,
+        &[
+            Op::UntilPublished,
+            commit(),
+            Op::UntilPublished,
+            Op::Restart,
+            Op::LandLate(0),
+            Op::OtherProcessReader { begin: false },
+        ],
+    );
+    assert_eq!(gives(&r, RestoreTarget::Latest), Gives::Seam { at: 7 });
+    // Each stretch is past the snapshot interval and the retention period.
+    for _ in 0..2 {
+        round(&mut r, 100_000, 10);
+        assert!(snapshot_past(&r, 7));
+        assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
+        assert!(maintenance(&r).is_some() && held(&r, 6) && held(&r, 7));
+        apply(&mut r, &[Op::Restart]);
+    }
+    round(&mut r, 100_000, 10);
+    assert!(maintenance(&r).is_some() && held(&r, 6) && held(&r, 7));
+    let two = [6, 7].map(|id| crate::testkit::fkey(0, id, id));
+    r.w.remote_delete(&two).unwrap();
+    apply(&mut r, &[Op::Restart]);
+    for _ in 0..20 {
+        round(&mut r, 100_000, 5);
+        if !held(&r, 8) {
+            break;
+        }
+    }
+    assert_eq!(maintenance(&r), None);
+    assert!(!held(&r, 8), "retention deletes level 0 again");
+    assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
+    apply(&mut r, &[Op::Restore]);
 }

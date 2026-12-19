@@ -451,6 +451,8 @@ struct Runner {
     /// The input the last tick's merge could not take, as the engine named it
     /// (`Event::CorruptInput`).
     corrupt_input: Option<FileKey>,
+    /// The file before it, when the engine said that the input does not continue that one.
+    corrupt_previous: Option<FileKey>,
     /// The replica keys the engine read since its last maintenance event or boot: the inputs of
     /// a merge still under way among them.
     job_reads: std::collections::BTreeSet<FileKey>,
@@ -801,6 +803,7 @@ impl Runner {
             engine_known: crate::go_writer::EngineKnown::default(),
             level_zero_begun_at_boot: 0,
             corrupt_input: None,
+            corrupt_previous: None,
             job_reads: std::collections::BTreeSet::new(),
             job_damage: std::collections::BTreeSet::new(),
             corrupt_reads: std::collections::BTreeSet::new(),
@@ -1063,15 +1066,16 @@ impl Runner {
                 remote: &remote,
                 clock: clock.as_ref(),
                 notice: &mut |event| {
-                    if let Event::CorruptInput { key, .. } = event {
-                        corrupt.set(Some(*key));
+                    if let Event::CorruptInput { key, seam } = event {
+                        corrupt.set(Some((*key, seam.map(|seam| seam.previous))));
                     }
                 },
             };
             actor.tick(env, now).await
         };
         let ended = self.w.run_tick(fut, plan);
-        self.corrupt_input = corrupt.get();
+        self.corrupt_input = corrupt.get().map(|(key, _)| key);
+        self.corrupt_previous = corrupt.get().and_then(|(_, previous)| previous);
         self.job_reads
             .extend(self.w.remote_recorder.take_read_keys());
         self.note_job_damage();
@@ -2861,19 +2865,18 @@ impl Runner {
         }
     }
 
-    /// Whether the level-0 file `key` does not line up with the one before it, by their headers,
-    /// and one of the two holds the older of two contents sent under its key
+    /// Whether the engine said that the level-0 file `key` does not continue the one before it, the
+    /// two headers show it, and one of the two holds the older of two contents sent under its key
     /// (`docs/decisions/D718.md`).
     fn replaced_input(&self, key: FileKey) -> Result<bool, Violation> {
-        let files = crate::oracle::replica_files(&self.w.remote_raw);
-        let before = files.iter().find(|file| {
-            file.key.level() == key.level()
-                && file.key.range().max().next() == Some(key.range().min())
-        });
-        let (Some(before), true) = (before, files.iter().any(|file| file.key == key)) else {
+        let Some(previous) = self.corrupt_previous else {
             return Ok(false);
         };
-        let seam = [before.key, key];
+        let seam = [previous, key];
+        let files = crate::oracle::replica_files(&self.w.remote_raw);
+        if !(seam.iter()).all(|key| files.iter().any(|file| file.key == *key)) {
+            return Ok(false);
+        }
         let older = crate::oracle::older_held(&self.w.remote_raw, &files, &self.w.sent_twice())?;
         Ok(older.iter().any(|one| seam.contains(&one.key))
             && crate::oracle::out_of_line(&self.w.remote_raw, &files, seam)?)
