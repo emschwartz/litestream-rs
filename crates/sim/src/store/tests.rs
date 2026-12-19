@@ -1087,6 +1087,8 @@ fn a_rollback_settles_a_put_in_doubt_only_with_none_held_to_land() {
         Answered,
         LandedUnanswered,
         HeldToLand,
+        /// The bucket held the same bytes already, and holds the request that replaces them.
+        HeldOverTheSame,
     }
     let key = fkey(0, 1, 1);
     let bytes = ltx(1, 1, 1, 1, None);
@@ -1100,11 +1102,14 @@ fn a_rollback_settles_a_put_in_doubt_only_with_none_held_to_land() {
         let asked = std::sync::atomic::AtomicUsize::new(0);
         // The count of held requests grows across the first put only when the bucket held it.
         let late = Arc::new(move || match first {
-            First::HeldToLand => asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            First::HeldToLand | First::HeldOverTheSame => {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
             First::Answered | First::LandedUnanswered => 0,
         });
-        let landed =
-            Arc::new(move |_: &FileKey| (first == First::LandedUnanswered).then_some(digest));
+        let landed = Arc::new(move |_: &FileKey| {
+            matches!(first, First::LandedUnanswered | First::HeldOverTheSame).then_some(digest)
+        });
         let store = Faults::new(MemStore::new(), faults, 1);
         let recorder = Recorder::new(store).landed_through(landed, late);
         let log = recorder.log();
@@ -1120,6 +1125,7 @@ fn a_rollback_settles_a_put_in_doubt_only_with_none_held_to_land() {
     }
     // Nothing had landed when the rollback came, so no event came before it.
     assert_eq!(run(First::HeldToLand), (0, vec![key]));
+    assert_eq!(run(First::HeldOverTheSame), (1, vec![key]));
 }
 
 /// The judge's copy of what the engine remembers putting: a file listed at another length is owed
@@ -1160,7 +1166,8 @@ fn another_length_is_owed_a_stop_only_until_the_key_is_put_again() {
 /// A bucket rollback that takes the file below a doubted key leaves a hole under it: the next
 /// start drops the staged file and numbers again, the accepted limit of docs/decisions/D600.md as
 /// widened by docs/decisions/D729.md. A rollback that took the key itself, or one before the put
-/// was in doubt, leaves no such hole, and the process that sent the key first is never excused.
+/// was in doubt, leaves no such hole. Nor does one filled before the process ended, or one whose
+/// doubted put a later rollback took. The process that sent the key first is never excused.
 #[test]
 fn a_rollback_below_a_doubted_key_lets_a_later_process_send_it_again() {
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1169,14 +1176,26 @@ fn a_rollback_below_a_doubted_key_lets_a_later_process_send_it_again() {
         OfTheKey,
         BeforeTheDoubt,
         None,
+        /// The process puts the file below again before it ends.
+        BelowPutAgain,
+        /// A second rollback takes the key too, and its next put is in doubt again.
+        BelowThenTheKey,
     }
     let (below, key) = (fkey(0, 1, 1), fkey(0, 2, 2));
     let resent = |rollback: Rollback, restart: bool| {
-        let recorder = Recorder::new(Faults::new(
-            MemStore::new(),
-            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
-            1,
-        ));
+        let lost = |nth| (StoreOp::Upload, nth, FaultShape::ErrorAfterPublish(boom()));
+        let twice = rollback == Rollback::BelowThenTheKey;
+        let faults = if twice {
+            vec![lost(0), lost(1)]
+        } else {
+            vec![lost(0)]
+        };
+        let mut recorder = Recorder::new(Faults::new(MemStore::new(), faults, 1));
+        if twice {
+            // The bucket says the first put landed, so the rollback that takes it settles it.
+            let held = content_digest(&ltx(2, 2, 1, 1, None));
+            recorder = recorder.landed_through(Arc::new(move |_| Some(held)), Arc::new(|| 0));
+        }
         let log = recorder.log();
         if rollback == Rollback::BeforeTheDoubt {
             log.rolled_back(&[below]);
@@ -1185,6 +1204,16 @@ fn a_rollback_below_a_doubted_key_lets_a_later_process_send_it_again() {
         match rollback {
             Rollback::Below => log.rolled_back(&[below]),
             Rollback::OfTheKey => log.rolled_back(&[key]),
+            Rollback::BelowPutAgain => {
+                log.rolled_back(&[below]);
+                block_on(put_bytes(&recorder, below, &ltx(1, 1, 1, 1, None))).unwrap();
+            }
+            Rollback::BelowThenTheKey => {
+                log.rolled_back(&[below]);
+                block_on(recorder.delete(&[key])).unwrap();
+                log.rolled_back(&[key]);
+                assert!(block_on(put_bytes(&recorder, key, &ltx(2, 2, 1, 1, None))).is_err());
+            }
             Rollback::BeforeTheDoubt | Rollback::None => {}
         }
         if restart {
@@ -1196,7 +1225,13 @@ fn a_rollback_below_a_doubted_key_lets_a_later_process_send_it_again() {
     };
     assert_eq!(resent(Rollback::Below, true), [key]);
     assert_eq!(resent(Rollback::Below, false), [], "one process");
-    for rollback in [Rollback::OfTheKey, Rollback::BeforeTheDoubt, Rollback::None] {
+    for rollback in [
+        Rollback::OfTheKey,
+        Rollback::BeforeTheDoubt,
+        Rollback::None,
+        Rollback::BelowPutAgain,
+        Rollback::BelowThenTheKey,
+    ] {
         assert_eq!(resent(rollback, true), [], "{rollback:?}");
     }
 }

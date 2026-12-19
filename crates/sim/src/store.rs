@@ -1656,8 +1656,9 @@ struct TapState {
     // The keys a bucket rollback took, each with how many events came before the last one
     // ([`RecorderLog::rolled_back`]).
     taken_at: BTreeMap<FileKey, usize>,
-    // The level-0 keys with a put in doubt that a bucket rollback left standing over a hole.
-    stranded: BTreeSet<FileKey>,
+    // The level-0 keys with a put in doubt that a bucket rollback left standing over a hole, each
+    // with the process that ran then: the hole counts once that process ended before filling it.
+    stranded: BTreeMap<FileKey, u64>,
 }
 
 impl std::fmt::Debug for TapState {
@@ -1676,13 +1677,16 @@ impl TapState {
     /// later start drops the staged file itself (`docs/decisions/D729.md`). Counted by process,
     /// so a loss in the doubting process before its doubted put counts too.
     fn lost_since_doubted(&self, key: FileKey) -> bool {
-        self.stranded.contains(&key)
-            || self.doubted_process.get(&key).is_some_and(|by| {
-                self.staging_lost_in
-                    .range(*by..=self.process)
-                    .next()
-                    .is_some()
-            })
+        let hole = self
+            .stranded
+            .get(&key)
+            .is_some_and(|by| *by != self.process);
+        hole || self.doubted_process.get(&key).is_some_and(|by| {
+            self.staging_lost_in
+                .range(*by..=self.process)
+                .next()
+                .is_some()
+        })
     }
 
     /// Notes that the running process sends level-0 `key` with `pages`: a second content from
@@ -1710,6 +1714,15 @@ impl TapState {
     }
 
     /// Notes an object the bucket took: a level-0 object's bytes are kept until the key is deleted.
+    /// A file that holds the transaction just below a key a rollback stranded landed while the
+    /// process of that rollback runs: no later start finds the hole
+    /// (`docs/decisions/D729.md`).
+    fn filled(&mut self, by: &FileKey) {
+        let (end, process) = (by.range().max().next(), self.process);
+        self.stranded
+            .retain(|key, then| *then != process || end < Some(key.range().min()));
+    }
+
     fn landed_body(
         &mut self,
         key: FileKey,
@@ -1824,8 +1837,10 @@ impl RecorderLog {
             let past = |key: &&FileKey| {
                 key.level() == Level::ZERO && newest.is_some_and(|end| end < key.range().min())
             };
-            s.stranded
-                .extend(s.doubted_pages.keys().filter(past).copied());
+            let stranded: Vec<FileKey> = s.doubted_pages.keys().filter(past).copied().collect();
+            for key in stranded {
+                s.stranded.entry(key).or_insert(s.process);
+            }
             let at = s.events.len();
             for key in keys {
                 s.taken_at.insert(*key, at);
@@ -1838,6 +1853,8 @@ impl RecorderLog {
                     s.doubted_pages.remove(key);
                     s.doubted_process.remove(key);
                     s.doubted_inputs.remove(key);
+                    s.first_sent.remove(key);
+                    s.stranded.remove(key);
                 }
             }
         });
@@ -2128,6 +2145,7 @@ impl RecorderLog {
                         }
                     }
                 };
+                s.filled(&key);
                 s.events.push(event);
                 s.doubted_puts.insert(place);
             }
@@ -2715,17 +2733,15 @@ impl<S: ObjectStore> TapUpload<S> {
             };
             let merged = key.level() != Level::ZERO;
             // What the bucket says of a failed put, when there is one to ask.
+            let held_late = outcome.is_err() && s.late.as_ref().map(|late| late()) > late_before;
             let beneath = match (&outcome, &s.landed) {
-                (Err(_), Some(probe)) => {
-                    let late = s.late.as_ref().map(|late| late());
-                    Some(if probe(&key) == Some(digest) {
-                        Beneath::Holds
-                    } else if late > late_before {
-                        Beneath::HeldLate
-                    } else {
-                        Beneath::Neither
-                    })
-                }
+                (Err(_), Some(probe)) => Some(if probe(&key) == Some(digest) {
+                    Beneath::Holds
+                } else if held_late {
+                    Beneath::HeldLate
+                } else {
+                    Beneath::Neither
+                }),
                 (Ok(_) | Err(_), _) => None,
             };
             if let Some(pages) = pages {
@@ -2783,9 +2799,8 @@ impl<S: ObjectStore> TapUpload<S> {
             // Only a request the bucket holds to land late can still land: a put the bucket
             // neither took nor holds, or that no bucket can land late, is resolved, and keeping
             // it would keep its key's bytes past every delete (`TapState::forget`).
-            if beneath == Some(Beneath::HeldLate)
-                && outcome.as_ref().is_err_and(|err| may_land(err, beneath))
-            {
+            // It can hold the request and the same bytes at once: a replace of what the key holds.
+            if held_late && outcome.as_ref().is_err_and(|err| may_land(err, beneath)) {
                 s.unlanded.entry((key, digest)).or_default().push(begun);
             }
             let held = |s: &TapState| {
@@ -2824,6 +2839,7 @@ impl<S: ObjectStore> TapUpload<S> {
                     let place = s.events.len();
                     s.doubted_puts.insert(place);
                 }
+                s.filled(&key);
                 s.events.push(RecorderEvent::Put {
                     key,
                     mode,
