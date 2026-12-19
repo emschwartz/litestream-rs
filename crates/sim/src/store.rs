@@ -1656,6 +1656,8 @@ struct TapState {
     // The keys a bucket rollback took with no put of them in doubt, each with how many events
     // came before ([`RecorderLog::rolled_back`]).
     taken_whole: BTreeMap<FileKey, usize>,
+    // The level-0 keys with a put in doubt that a bucket rollback left standing over a hole.
+    stranded: BTreeSet<FileKey>,
 }
 
 impl std::fmt::Debug for TapState {
@@ -1670,15 +1672,17 @@ impl std::fmt::Debug for TapState {
 
 impl TapState {
     /// Whether staging lost files in the process whose put of `key` was in doubt or in one since,
-    /// up to the running one. Counted by process, so a loss in the doubting process before its
-    /// doubted put counts too.
+    /// up to the running one, or a bucket rollback took the file just below the key since, so a
+    /// later start drops the staged file itself (`docs/decisions/D729.md`). Counted by process,
+    /// so a loss in the doubting process before its doubted put counts too.
     fn lost_since_doubted(&self, key: FileKey) -> bool {
-        self.doubted_process.get(&key).is_some_and(|by| {
-            self.staging_lost_in
-                .range(*by..=self.process)
-                .next()
-                .is_some()
-        })
+        self.stranded.contains(&key)
+            || self.doubted_process.get(&key).is_some_and(|by| {
+                self.staging_lost_in
+                    .range(*by..=self.process)
+                    .next()
+                    .is_some()
+            })
     }
 
     /// Notes that the running process sends level-0 `key` with `pages`: a second content from
@@ -1811,9 +1815,16 @@ impl RecorderLog {
     }
 
     /// A bucket rollback took `keys` from the replica. Where no put of a key was in doubt, the
-    /// content it held is gone for good: nothing can land it again.
+    /// content it held is gone for good: nothing can land it again. A level-0 key past them all
+    /// whose put was in doubt now has a hole below it.
     pub fn rolled_back(&self, keys: &[FileKey]) {
+        let newest = keys.iter().map(|key| key.range().max()).max();
         self.with(|s| {
+            let past = |key: &&FileKey| {
+                key.level() == Level::ZERO && newest.is_some_and(|end| end < key.range().min())
+            };
+            s.stranded
+                .extend(s.doubted_pages.keys().filter(past).copied());
             let at = s.events.len();
             for key in keys {
                 if !s.doubted_pages.contains_key(key) {

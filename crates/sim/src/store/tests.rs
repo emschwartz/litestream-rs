@@ -1123,3 +1123,47 @@ fn another_length_is_owed_a_stop_only_until_the_key_is_put_again() {
     drop(block_on(put_bytes(&recorder, key, &ltx(1, 1, 1, 2, None))));
     assert!(!known.owes(&key, info.size + 1, &log));
 }
+
+/// A bucket rollback that takes the file below a doubted key leaves a hole under it: the next
+/// start drops the staged file and numbers again, the accepted limit of docs/decisions/D600.md as
+/// widened by docs/decisions/D729.md. A rollback that took the key itself, or one before the put
+/// was in doubt, leaves no such hole, and the process that sent the key first is never excused.
+#[test]
+fn a_rollback_below_a_doubted_key_lets_a_later_process_send_it_again() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Rollback {
+        Below,
+        OfTheKey,
+        BeforeTheDoubt,
+        None,
+    }
+    let (below, key) = (fkey(0, 1, 1), fkey(0, 2, 2));
+    let resent = |rollback: Rollback, restart: bool| {
+        let recorder = Recorder::new(Faults::new(
+            MemStore::new(),
+            vec![(StoreOp::Upload, 0, FaultShape::ErrorAfterPublish(boom()))],
+            1,
+        ));
+        let log = recorder.log();
+        if rollback == Rollback::BeforeTheDoubt {
+            log.rolled_back(&[below]);
+        }
+        assert!(block_on(put_bytes(&recorder, key, &ltx(2, 2, 1, 1, None))).is_err());
+        match rollback {
+            Rollback::Below => log.rolled_back(&[below]),
+            Rollback::OfTheKey => log.rolled_back(&[key]),
+            Rollback::BeforeTheDoubt | Rollback::None => {}
+        }
+        if restart {
+            log.process_began();
+        }
+        drop(block_on(put_bytes(&recorder, key, &ltx(2, 2, 1, 2, None))));
+        assert_eq!(log.sent_other_pages(), [key]);
+        log.resent_later()
+    };
+    assert_eq!(resent(Rollback::Below, true), [key]);
+    assert_eq!(resent(Rollback::Below, false), [], "one process");
+    for rollback in [Rollback::OfTheKey, Rollback::BeforeTheDoubt, Rollback::None] {
+        assert_eq!(resent(rollback, true), [], "{rollback:?}");
+    }
+}
