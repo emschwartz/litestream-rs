@@ -17,7 +17,8 @@
 //!
 //! - **The range.** From the lowest level-0 transaction the other writer ever put, up to the
 //!   newest transaction of the first snapshot the engine writes after the operator resolved the
-//!   stop (`lsr trust-local` and a restart) that reaches the range, that transaction included: a file the other writer
+//!   stop (`lsr trust-local` and a restart) that reaches the newest one the other writer put,
+//!   that transaction included: a file the other writer
 //!   put at the same transaction still stands beside the snapshot, and a restore may take
 //!   either. With no resolution it never ends. Targets outside
 //!   it are judged at full strictness and counted as clean.
@@ -48,6 +49,8 @@ use crate::store::{RecorderEvent, RecorderLog};
 #[derive(Debug, Default)]
 pub struct Taint {
     from: Option<Txid>,
+    // The newest transaction another writer put.
+    newest: Option<Txid>,
     resolved_at: Option<usize>,
     late: BTreeSet<usize>,
     signalled: bool,
@@ -80,10 +83,12 @@ pub enum Verdict {
 }
 
 impl Taint {
-    /// Another writer put a file whose transactions start at `txid`: the range reaches it,
-    /// and a resolution before it no longer ends the range.
-    pub fn put(&mut self, txid: Txid) {
-        self.from = Some(self.from.map_or(txid, |from| from.min(txid)));
+    /// Another writer put a file of the transactions `range`: the tainted range reaches it,
+    /// and a resolution before it no longer ends that range.
+    pub fn put(&mut self, range: lsr_ltx::TxidRange) {
+        let first = range.min();
+        self.from = Some(self.from.map_or(first, |from| from.min(first)));
+        self.newest = self.newest.max(Some(range.max()));
         self.resolved_at = None;
     }
 
@@ -121,9 +126,9 @@ impl Taint {
                 .skip(at)
                 .filter(|(position, _)| !self.late.contains(position))
                 .find_map(|(_, event)| match event {
-                    // One that ends below the range says nothing of the files in it.
+                    // One that ends below another writer's file says nothing of that file.
                     RecorderEvent::Put { key, .. } if key.level() == Level::SNAPSHOT => {
-                        Some(key.range().max()).filter(|end| *end >= from)
+                        Some(key.range().max()).filter(|end| Some(*end) >= self.newest)
                     }
                     RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
                 })
@@ -235,22 +240,30 @@ mod tests {
         (key, Some((Vec::new(), None, WriteMode::New)))
     }
 
-    /// A bucket rollback can leave another writer's file 3 above a replica whose own files end at 2:
-    /// a snapshot that ends at 2 leaves the range open, and one that reaches it ends it
+    fn one(txid: u64) -> TxidRange {
+        TxidRange::single(Txid::new(txid).unwrap())
+    }
+
+    /// The other writer put 3 and 5, and a bucket rollback left this engine below them: a snapshot
+    /// that ends below either leaves the range open, and one that reaches both ends it
     /// (docs/decisions/D728.md).
     #[test]
-    fn a_snapshot_that_ends_below_the_range_does_not_end_it() {
+    fn a_snapshot_that_ends_below_another_writers_file_does_not_end_the_range() {
         let log = RecorderLog::default();
         let mut taint = Taint::default();
-        taint.put(Txid::new(3).unwrap());
+        taint.put(one(5));
+        taint.put(one(3));
         taint.resolve(0);
-        log.landed_late(vec![snapshot(2)]);
+        for below in [2, 4] {
+            log.landed_late(vec![snapshot(below)]);
+            let span = taint.span(&log).unwrap();
+            assert!(span.open() && span.holds(Txid::new(5).unwrap()), "{below}");
+        }
+        log.landed_late(vec![snapshot(5)]);
         let span = taint.span(&log).unwrap();
-        assert!(span.open() && span.holds(Txid::new(3).unwrap()));
-        log.landed_late(vec![snapshot(3)]);
-        let span = taint.span(&log).unwrap();
-        assert!(!span.open() && span.holds(Txid::new(3).unwrap()));
-        assert!(!span.holds(Txid::new(4).unwrap()));
+        assert!(!span.open() && span.holds(Txid::new(5).unwrap()));
+        assert!(!span.holds(Txid::new(2).unwrap()));
+        assert!(!span.holds(Txid::new(6).unwrap()));
     }
 
     /// A snapshot sent before the stop was resolved says nothing about what followed, so the
@@ -259,7 +272,7 @@ mod tests {
     fn a_snapshot_that_lands_late_does_not_end_the_range() {
         let log = RecorderLog::default();
         let mut taint = Taint::default();
-        taint.put(Txid::new(3).unwrap());
+        taint.put(one(3));
         taint.resolve(0);
         log.landed_late(vec![snapshot(2)]);
         taint.landed_late(0..1);
