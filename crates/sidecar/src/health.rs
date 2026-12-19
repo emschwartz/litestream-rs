@@ -176,9 +176,11 @@ pub(crate) const fn cause_name(cause: DegradedCause) -> &'static str {
     }
 }
 
-/// What ends the refusals over two level-0 files that do not line up (`docs/decisions/D718.md`).
+/// What ends the refusals over two level-0 files that do not line up (`docs/decisions/D718.md`). A
+/// restart is enough only when a merged file past the two is there already.
 pub(crate) const SEAM_REMEDY: &str = "the next level-9 snapshot makes the latest restore work \
-     again, and if merges are still refused after it, restarting lsr lets them go on";
+     again. If merges are still refused after it, restart lsr. If they are refused after another \
+     snapshot too, delete the two files the log names from the replica and restart lsr";
 
 /// A degraded cause in full: the text of a refused bucket or of a file that cannot be used, which says what to do; the store's
 /// error code for a refused request (`denial`, from `Health::denial`); else the cause with its
@@ -521,7 +523,8 @@ mod tests {
         let detail = cause_detail(DegradedCause::RemoteCorrupt, None);
         assert!(detail.contains(SEAM_REMEDY), "{detail}");
         assert!(SEAM_REMEDY.contains("next level-9 snapshot"));
-        assert!(SEAM_REMEDY.contains("restarting lsr"));
+        assert!(SEAM_REMEDY.contains("restart lsr"));
+        assert!(SEAM_REMEDY.contains("delete the two files"));
     }
 
     /// One name for every access refusal, and the store's own words beside it: the provider's

@@ -1182,9 +1182,9 @@ circumstance = "Two neighbouring level-0 merge inputs do not line up: the second
 response = "degraded, `RemoteCorrupt`, kept on that level's own wait, and nothing is published. The level reads the same files again once an interval. A replica's first snapshot, which is merged from level 0, is read from the database instead at its next try"
 signal = "`remote_corrupt` on maintenance; the log names both files at each try"
 at_risk = "Restores across the two files are refused (REST-20). Level-0 files pile up: while maintenance is degraded retention keeps the restore point from when that began, which is made of the same two files, so a later snapshot alone does not let the merge go on"
-recovery = "If merges are still refused after the next level-9 snapshot, restart `lsr`: retention then deletes the two files after its period, and merges go on. `/healthz` and the log line say so"
+recovery = "If merges are still refused after the next level-9 snapshot, restart `lsr`: where level 1 already has a file past the two, retention then deletes them and merges go on. Where it has none (seen without create-only writes) retention never deletes them, and level 0 grows without end: after another level-9 snapshot, delete the two files the log names and restart. `/healthz` and the log line say so"
 detected_by = "core::`an_input_that_does_not_continue_the_wal_is_refused_and_nothing_is_published`, sim::`run::tests::wal_seam::with_the_merged_file_gone_latest_is_refused_and_no_merge_takes_the_old_file`, sim::`run::tests::wal_seam::the_first_snapshot_does_not_take_the_old_file_in`; plant::`wal-seam-unchecked`"
-recovered_by = "sim::`run::tests::wal_seam::the_next_snapshot_clears_the_refused_restore_and_a_restart_lets_the_merge_go_on`"
+recovered_by = "sim::`run::tests::wal_seam::the_next_snapshot_clears_the_refused_restore_and_a_restart_lets_the_merge_go_on`, sim::`run::tests::wal_seam::with_no_merged_file_past_the_two_only_deleting_them_lets_merges_go_on`"
 
 [[row]]
 table = "Maintenance and retention"
