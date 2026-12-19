@@ -55,6 +55,9 @@ impl Actor {
         let tick_budget = budget;
         for _ in 0..limit {
             let plan = plan_upload(&self.engine.reach.state(), self.staged());
+            if let UploadPlan::Upload(key) = plan {
+                self.engine.known.put_again(key);
+            }
             let bound = self.upload_bound(plan);
             let guard = self.guard();
             let uploaded = upload_step(

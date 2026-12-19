@@ -1126,3 +1126,99 @@ fn a_tail_judged_torn_at_boot_stays_the_engines_own_after_its_staged_copy_is_los
     assert!(puts.contains(&FileKey::staged(tx(4))), "{seen:?}");
     assert_eq!(super::restored(&rig), 4);
 }
+
+/// A bucket rollback takes a transaction this process put, the staged copy turns unreadable, and
+/// the snapshot that takes its id has another length. The store publishes it and loses the
+/// answer, so a listing confirms it. The file is this engine's own: the length remembered from
+/// the put the rollback took must not make it another writer's.
+#[test]
+fn a_rolled_back_id_put_again_with_its_answer_lost_is_not_another_writers() {
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    roll_back_to_before(&rig, tx(2));
+    super::tear(&rig, 2, super::flipped);
+    let mut now = T0 + 60_000;
+    let mut lost = false;
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        let tick = rig.tick(&mut actor, now);
+        if matches!(event(&tick), Some(Event::Resnapshot(_))) {
+            rig.remote
+                .inner
+                .inject_failure_after_publish(super::transient(StoreOp::Upload));
+            lost = true;
+        }
+        if let Some(Next::At(at)) = next_of(&tick) {
+            now = now.max(at.unix_millis());
+        }
+        seen.push(tick);
+    }
+    assert!(lost, "{seen:?}");
+    assert!(
+        !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
+        "{seen:?}"
+    );
+    assert_eq!(super::restored(&rig), 2);
+}
+
+/// The same of a compaction output: the rollback takes level 1's file of id 2 as well, the
+/// output made again from the new id 2 has another length, and its answer is lost. The next
+/// listing shows this engine's own file.
+#[test]
+fn a_rolled_back_output_put_again_with_its_answer_lost_is_not_another_writers() {
+    let one = Level::new(1).unwrap();
+    let two = FileKey::new(one, TxidRange::single(tx(2)));
+    let size = |rig: &Rig| {
+        Rig::files(&rig.remote, one)
+            .iter()
+            .find(|f| f.key == two)
+            .map(|f| f.size)
+    };
+    let mut rig = Rig::new();
+    let mut actor = go_like_actor();
+    rig.settle(&mut actor, T0);
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    let mut now = T0 + 60_000;
+    for _ in 0..50 {
+        if size(&rig).is_some() {
+            break;
+        }
+        rig.follow(&mut actor, now, 1);
+        now += 1_000;
+    }
+    let before = size(&rig);
+    assert!(before.is_some(), "level 1 holds id 2");
+    roll_back_to_before(&rig, tx(2));
+    super::tear(&rig, 2, super::flipped);
+    let (mut lost, mut seen) = (false, Vec::new());
+    for _ in 0..200 {
+        let tick = rig.tick(&mut actor, now);
+        // Id 2 is confirmed again and nothing else is to upload: the next put is level 1's.
+        if !lost && matches!(event(&tick), Some(Event::Uploaded(_))) {
+            rig.remote
+                .inner
+                .inject_failure_after_publish(super::transient(StoreOp::Upload));
+            lost = true;
+        }
+        match next_of(&tick) {
+            Some(Next::At(at)) => now = now.max(at.unix_millis()),
+            Some(Next::OnWalChange) => now += 120_000,
+            Some(Next::Now) | None => {}
+        }
+        seen.push(tick);
+        if matches!(seen.last(), Some(Tick::Stopped(_))) {
+            break;
+        }
+    }
+    assert!(
+        lost && size(&rig).is_some() && size(&rig) != before,
+        "{lost} {before:?} {:?} {seen:?}",
+        size(&rig)
+    );
+    assert!(
+        !seen.iter().any(|tick| matches!(tick, Tick::Stopped(_))),
+        "{seen:?}"
+    );
+}

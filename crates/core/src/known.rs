@@ -78,6 +78,13 @@ impl Known {
         }
     }
 
+    /// Forgets `key`, which this process is about to put: an earlier put of it is gone from the
+    /// replica (a bucket rolled back), and the length remembered from it would make this put,
+    /// published with its answer lost, another writer's (`docs/decisions/D723.md`).
+    pub(crate) fn put_again(&mut self, key: FileKey) {
+        self.deleted(&[key]);
+    }
+
     /// How many files are remembered.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {

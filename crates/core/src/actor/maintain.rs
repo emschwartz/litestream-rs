@@ -187,6 +187,7 @@ impl Actor {
         now: Timestamp,
     ) -> Tick {
         let outcome = if let Some((inputs, level)) = job.merge() {
+            (self.engine.known).put_again(FileKey::new(level, inputs.range()));
             // Boxed, as the merge's slices are below: a merge's futures are the deepest the
             // replicator thread polls (`lsr_replica::stack`).
             let begun = Box::pin(Merging::begin(inputs, level, (env.staging, env.remote)));
