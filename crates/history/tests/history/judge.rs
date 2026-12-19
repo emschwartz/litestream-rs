@@ -261,6 +261,29 @@ fn a_clock_that_went_back_leaves_as_of_untimed() {
     assert_eq!(judge.counts().as_of_untimed, 1);
 }
 
+/// After a step back, a commit begun after the step is still held to the instant; one begun before
+/// it, or while the clock stepped, is not.
+#[test]
+fn as_of_after_a_step_back_still_refuses_a_commit_begun_after_the_instant() {
+    let (mut log, _) = line();
+    log.note_time(5);
+    log.commit(d(4), 12);
+    let mut judge = Judge::new(AheadMode::Fatal);
+    assert!(matches!(
+        judge.as_of(&log, 12, d(4), None),
+        Err(Anomaly::AsOfTooNew { begun: 12, .. })
+    ));
+    judge.as_of(&log, 13, d(4), None).unwrap();
+    // Content 3 was committed at 30, before the step.
+    judge.as_of(&log, 8, d(3), None).unwrap();
+    // The clock goes back to 2 between the begin of the statement and its end.
+    log.commit_between(d(5), 14, 2);
+    judge.as_of(&log, 8, d(5), None).unwrap();
+    // The same content from before the step and after it: either may be what was restored.
+    log.commit(d(3), 20);
+    judge.as_of(&log, 8, d(3), None).unwrap();
+}
+
 #[test]
 fn lag_is_bounded_by_the_head() {
     let (log, _) = line();

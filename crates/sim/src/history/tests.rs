@@ -118,6 +118,7 @@ fn older_two(three: &[(u32, u8)]) -> (History, crate::remote::Bucket, OlderHeld)
         held: crate::store::content_digest(&ltx_pages(2, 2, commits[0], Some(origin(1, 1)))),
         newer: Some(std::sync::Arc::new(newer)),
         until: None,
+        past: Some(crate::oracle::PastKey::OutsideHand),
     };
     (history, crate::remote::Bucket::Mem(remote), held)
 }
@@ -156,7 +157,10 @@ fn a_concurrent_as_of_past_a_key_holding_its_older_content_is_judged_with_the_ne
     history
         .judge_as_of(&remote, vec![held], instant, digest, reached)
         .unwrap();
-    assert_eq!((history.past_older, history.through_older), (1, 1));
+    assert_eq!(
+        (history.past_older, history.through_older.outside_hand),
+        (1, 1)
+    );
 }
 
 /// With the newer content of key 2 put back, a wrong file later on the same path still fails.

@@ -199,7 +199,8 @@ fn a_snapshot_that_lands_late_keeps_the_time_its_upload_began() {
 /// the next start, its staging gone, stages other changes under id 2, retention deletes that file,
 /// and the first put then lands under the freed name. A restore to transaction 2 returns the old
 /// file's database with no error. The judge counts the key as sent twice and passes the run, as
-/// the limit allows; the latest restore and later points are right.
+/// the limit allows; no restore past the key is wrong in this history (`late_put` holds those
+/// that are, docs/decisions/D716.md).
 #[test]
 fn a_late_put_after_retention_at_a_reused_id_is_the_accepted_limit() {
     use lsr_sim::generate::{Hold, MetaOp, WalOp};

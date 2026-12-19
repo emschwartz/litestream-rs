@@ -203,6 +203,22 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the history judge's count of those judged with the newer content put back (docs/decisions/D463.md)",
     ),
     (
+        "check.late_put.no_create_only",
+        "restores past a key an earlier process's late put took back, on a store without create-only writes, judged with the newer content put back (docs/decisions/D716.md): needs that store, a lost staged file and a later landing; late_put::without_create_only_writes_latest_is_counted_under_its_own_name holds it",
+    ),
+    (
+        "history.late_put.no_create_only",
+        "the history judge's count of the same restores (docs/decisions/D716.md)",
+    ),
+    (
+        "check.late_put.freed_by_retention",
+        "restores to a transaction or an instant past a key an earlier process's late put took under a name retention freed, with create-only writes, judged with the newer content put back (docs/decisions/D716.md): needs the landing between two level-0 deletes; late_put::with_create_only_writes_a_later_id_is_counted_under_its_own_name holds it",
+    ),
+    (
+        "history.late_put.freed_by_retention",
+        "the history judge's count of the same restores (docs/decisions/D716.md)",
+    ),
+    (
         "recovery_over_damage.judged",
         "a maintenance recovery after the store's record showed a level's merge failing over a damaged input, judged against that level's inputs (docs/decisions/D458.md): needs a corrupt publish no boot's read-back finds and then a recovery; the scenario `remote_corrupt::an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered` floors it",
     ),

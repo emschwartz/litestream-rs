@@ -744,7 +744,7 @@ pub struct Checked {
     /// Restores that reached past such a key holding its older content.
     pub restores_past_older: u32,
     /// Those of them judged as the same restore with the newer content put back.
-    pub restores_through_older: u32,
+    pub restores_through_older: Through,
     /// Files those chains held, counted once each.
     pub chain_files: u32,
     /// Replicas that offered more than one chain: the planner had a choice to force.
@@ -780,7 +780,15 @@ impl Checked {
         reach.add("check.txid.past_older", u64::from(self.restores_past_older));
         reach.add(
             "check.txid.through_older",
-            u64::from(self.restores_through_older),
+            u64::from(self.restores_through_older.outside_hand),
+        );
+        reach.add(
+            "check.late_put.no_create_only",
+            u64::from(self.restores_through_older.no_create_only),
+        );
+        reach.add(
+            "check.late_put.freed_by_retention",
+            u64::from(self.restores_through_older.freed_by_retention),
         );
         reach.add("check.paths.files", u64::from(self.chain_files));
         reach.add("check.paths.choice", u64::from(self.chain_choice));
@@ -982,6 +990,7 @@ pub(crate) fn sent_twice_of(
     model: &Model,
     recorder: &RecorderLog,
     deleted: &[FileKey],
+    past: Option<PastKey>,
 ) -> Vec<SentTwice> {
     let events = recorder.events();
     let mut out = Vec::new();
@@ -1026,15 +1035,108 @@ pub(crate) fn sent_twice_of(
                 contents,
                 newer,
                 snapshot,
+                past,
             });
         }
     }
     out
 }
 
-/// A level-0 key the replica was sent with two contents after an outside hand deleted the staged
-/// file it was sent from (an accepted limit, docs/decisions/D435.md). The key's first put was
-/// sent before the deletion and answered with a failure that may still land.
+/// Why a restore that reads the older of two contents of a key may go on to build a database no
+/// commit made: one accepted limit each, counted apart ([`OlderHeld`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PastKey {
+    /// An outside hand deleted the staged file (docs/decisions/D435.md, D604.md).
+    OutsideHand,
+    /// An earlier process's put landed late on a store without create-only writes: every restore
+    /// through the key (docs/decisions/D716.md).
+    NoCreateOnly,
+    /// An earlier process's put landed late on a store with create-only writes, under a name
+    /// retention had freed, with the merged file that covers it in place: a restore to a
+    /// transaction or an instant, never `Latest` (docs/decisions/D716.md).
+    FreedByRetention,
+}
+
+/// Restores judged with a key's newer content put back, by the limit that allows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Through {
+    /// [`PastKey::OutsideHand`].
+    pub outside_hand: u32,
+    /// [`PastKey::NoCreateOnly`].
+    pub no_create_only: u32,
+    /// [`PastKey::FreedByRetention`].
+    pub freed_by_retention: u32,
+}
+
+impl Through {
+    /// Counts one more restore `past` allows.
+    #[must_use]
+    pub const fn and(mut self, past: PastKey) -> Self {
+        let count = match past {
+            PastKey::OutsideHand => &mut self.outside_hand,
+            PastKey::NoCreateOnly => &mut self.no_create_only,
+            PastKey::FreedByRetention => &mut self.freed_by_retention,
+        };
+        *count = count.saturating_add(1);
+        self
+    }
+}
+
+/// Whether retention freed `key` before the put that landed last under it, and a file above level
+/// 0 that does not come from that put has covered it ever since, up to the replica as it stands
+/// (listed as `files`). The recorder must show, with no other event of the key between them: a put
+/// of the key, the engine's own delete of it while a file above level 0 covered it (what level-0
+/// retention asks for), then the last put, with such a file there. A hand outside the engine
+/// deletes past the recorder, so it frees nothing here, and a covering file it took is one the
+/// recorder holds and the replica does not.
+pub(crate) fn freed_by_retention(
+    recorder: &RecorderLog,
+    files: &[FileInfo],
+    key: &FileKey,
+) -> bool {
+    let covers = |other: &FileKey| {
+        let (outer, inner) = (other.range(), key.range());
+        other.level() != lsr_core::Level::ZERO
+            && outer.min() <= inner.min()
+            && inner.max() <= outer.max()
+    };
+    let mut covering: BTreeSet<FileKey> = BTreeSet::new();
+    // The key was last put; or last deleted, by retention; or last put under the name that freed,
+    // and covered since.
+    let (mut held, mut freed, mut landed) = (false, false, false);
+    for event in &recorder.events() {
+        match event {
+            RecorderEvent::Put { key: put, .. } if put == key => {
+                landed = freed && !covering.is_empty();
+                (held, freed) = (true, false);
+            }
+            // A snapshot is read from the database, a merge from the files below it: one written
+            // after the landing may hold the old content.
+            RecorderEvent::Put { key: put, .. }
+                if covers(put) && (!landed || put.level().is_snapshot()) =>
+            {
+                covering.insert(*put);
+            }
+            RecorderEvent::Put { .. } => {}
+            RecorderEvent::Delete { keys, .. } => {
+                if keys.contains(key) {
+                    (held, freed) = (false, held && !covering.is_empty());
+                }
+                covering.retain(|cover| !keys.contains(cover));
+                landed = landed && !keys.contains(key) && !covering.is_empty();
+            }
+        }
+    }
+    landed
+        && covering
+            .iter()
+            .all(|cover| files.iter().any(|file| file.key == *cover))
+}
+
+/// A level-0 key the replica was sent with two contents: an outside hand deleted the staged file it
+/// was sent from (docs/decisions/D435.md), or a later process made its id again with staging lost
+/// (docs/decisions/D600.md). The key's first put was sent before that and answered with a failure
+/// that may still land.
 #[derive(Clone, Debug)]
 pub struct SentTwice {
     /// The key.
@@ -1049,6 +1151,9 @@ pub struct SentTwice {
     /// the recorder saw it put: kept after retention deletes it, so the window it closed never
     /// opens again.
     pub snapshot: Option<Txid>,
+    /// The limit that allows a restore to go on past the key while it holds the older content, or
+    /// none: such a restore then fails as any wrong one does.
+    pub past: Option<PastKey>,
 }
 
 /// Whether `txid` may cover a commit other than `first` from recorder position `at`: only when
@@ -1110,8 +1215,10 @@ pub struct Ground<'a> {
     /// reported failed or wrong.
     pub exempt: &'a [FileKey],
     /// Transactions taken from the replica for good from outside (a bucket
-    /// rollback): a gap over one of them is the loss, not a bug.
+    /// rollback): an id the engine may give new content.
     pub lost: &'a BTreeSet<Txid>,
+    /// Those of them the engine has not put again since: a gap over one is the loss, not a bug.
+    pub still_lost: &'a BTreeSet<Txid>,
     /// The transactions another writer's files taint ([`crate::taint`]).
     pub taint: Option<&'a crate::taint::Taint>,
     /// Objects the store damaged as it published them: a restore may stop on
@@ -1149,6 +1256,7 @@ impl Default for Ground<'_> {
             retention: None,
             exempt: &[],
             lost: &NONE_LOST,
+            still_lost: &NONE_LOST,
             taint: None,
             damaged: &[],
             sent_twice: &[],
@@ -1201,7 +1309,7 @@ pub fn check_with(
         cover: &cover,
         stale: &stale,
         staging: ground.staging,
-        lost: ground.lost,
+        still_lost: ground.still_lost,
         damaged: ground.damaged,
         sent_twice: ground.sent_twice,
         taint: ground
@@ -1209,7 +1317,7 @@ pub fn check_with(
             .and_then(|taint| taint.span(recorder).map(|span| (taint, span))),
         nodes: std::cell::OnceCell::new(),
         past_older: std::cell::Cell::new(0),
-        through_older: std::cell::Cell::new(0),
+        through_older: std::cell::Cell::default(),
         restores: ground.restores.unwrap_or(&unshared),
     };
     let oldest = files
