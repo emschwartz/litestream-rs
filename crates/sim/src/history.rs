@@ -411,7 +411,12 @@ impl History {
         if let Restored::Seam(seam, why) = restored {
             let files = crate::oracle::replica_files(remote);
             let built = crate::oracle::with_newer(remote, &files, &self.older, seam, target)?;
-            let Some(built) = built.filter(|b| !self.log.find(&b.digest).is_empty()) else {
+            // Inside another writer's range `Self::clean` counts the state by its content.
+            let sound = |b: &crate::restores::Built| {
+                taint.is_some_and(|span| span.holds_target(target, Some(b.reached)))
+                    || !self.log.find(&b.digest).is_empty()
+            };
+            let Some(built) = built.filter(sound) else {
                 return Err(bug_fault(format!("restore {target:?}: {why}")));
             };
             // Judged on as what it would have given: the bounds on what a restore may miss hold.

@@ -999,3 +999,58 @@ fn a_content_a_rollback_took_for_good_is_not_one_of_the_two() {
     assert_eq!(contents(true), [2]);
     assert_eq!(contents(false), [3]);
 }
+
+/// An older content that lands after a rollback took the newer one is told from it: later files
+/// may be built on the one that went. A newer content put after a rollback took the older one is
+/// the only one the key may hold (docs/decisions/D718.md, D724.md).
+#[test]
+fn an_older_content_landing_after_a_rollback_took_the_newer_is_one_of_two() {
+    let contents = |older_lands: bool| {
+        let f = two_page_fixture();
+        let key = fkey(0, 2, 2);
+        if !older_lands {
+            put(&f.store, 0, 2, 2, &older_two());
+        }
+        f.recorder.rolled_back(&[key], true);
+        let newer = ltx_pages(2, 2, TWO_PAGES[1], Some(origin(2, 2)));
+        put(
+            &f.store,
+            0,
+            2,
+            2,
+            &if older_lands { older_two() } else { newer },
+        );
+        let sent = sent_twice_of(&f.model, &f.recorder, &[key]);
+        sent.iter().map(|s| s.contents.len()).collect::<Vec<_>>()
+    };
+    assert_eq!(contents(true), [2]);
+    assert!(contents(false).is_empty());
+}
+
+/// The same with the older content at the newest id: it does not continue the file before it, so
+/// the restore to that id is refused. The model names the older commit there, which landed last,
+/// and the refusal is judged by the newer one's (docs/decisions/D718.md).
+#[test]
+fn a_refusal_at_the_replaced_key_is_judged_by_the_newer_commit() {
+    let f = two_page_fixture();
+    let keys = [fkey(0, 3, 3), fkey(0, 4, 4)];
+    block_on(f.raw.delete(&keys)).unwrap();
+    f.recorder.rolled_back(&keys, true);
+    let older = ltx_pages(3, 3, TWO_PAGES[1], Some(origin(2, 2)));
+    put(&f.store, 0, 3, 3, &older);
+    let sent = sent_twice_of(&f.model, &f.recorder, &keys);
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let lost = BTreeSet::from([txid(3), txid(4)]);
+    let judge = |sent_twice: &[SentTwice]| {
+        let ground = Ground {
+            sent_twice,
+            lost: &lost,
+            ..Ground::default()
+        };
+        check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground)
+    };
+    let done = judge(&sent).unwrap();
+    assert!(done.restores_refused_older > 0, "{done:?}");
+    let got = judge(&[]).unwrap_err();
+    assert!(matches!(got, Violation::BugFault { .. }), "{got:?}");
+}

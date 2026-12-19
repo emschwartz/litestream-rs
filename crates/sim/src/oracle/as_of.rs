@@ -406,7 +406,10 @@ impl Judge<'_> {
     /// What a restore of `target` that refused the two files of `seam` builds with the newer
     /// content put back, when the refusal was right: one of the two holds the older of two
     /// contents, their headers show it, and this is the commit the model has for the transaction
-    /// it reaches.
+    /// it reaches. Where that transaction is the replaced key's own and a bucket rollback took the
+    /// newer content, the model has the commit of the older one, which landed last: the newer
+    /// content's own commit then counts. Inside another writer's range any state does, as for a
+    /// restore that builds one there ([`crate::taint`]).
     fn rightly_refused(
         &self,
         target: RestoreTarget,
@@ -415,10 +418,17 @@ impl Judge<'_> {
         let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
         let built = super::with_newer(self.remote, self.files, &older, seam, target)?;
         Ok(built.filter(|built| {
-            self.cover
-                .get(&built.reached)
-                .and_then(|id| self.model.rec(*id))
-                .is_some_and(|commit| self.restores.image(commit) == built.digest)
+            let reached = Some(built.reached);
+            if (self.taint).is_some_and(|(_, span)| span.holds_target(target, reached)) {
+                return true;
+            }
+            let at_the_key = (self.sent_twice.iter())
+                .filter(|sent| seam.contains(&sent.key) && sent.key.range().max() == built.reached)
+                .filter_map(|sent| sent.contents.iter().filter_map(|(_, commit)| *commit).max());
+            (self.cover.get(&built.reached).copied().into_iter())
+                .chain(at_the_key)
+                .filter_map(|id| self.model.rec(id))
+                .any(|commit| self.restores.image(commit) == built.digest)
         }))
     }
 

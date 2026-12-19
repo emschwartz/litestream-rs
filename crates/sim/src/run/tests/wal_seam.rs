@@ -489,3 +489,44 @@ fn with_no_merged_file_past_the_two_only_deleting_them_lets_merges_go_on() {
     assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
     apply(&mut r, &[Op::Restore]);
 }
+
+/// A bucket rollback takes the newer file of an id, the old put lands under the name that frees,
+/// and the file staged on the newer one goes up: `Latest` is refused, with create-only writes
+/// too. The judge still knows the content the rollback took (docs/decisions/D718.md, D724.md).
+/// A state another writer's file makes wrong past the two is judged as that writer's.
+#[test]
+fn after_a_rollback_freed_the_name_latest_is_refused() {
+    for foreign in [None, Some(false), Some(true)] {
+        let mut r = runner(1, false, None);
+        apply(
+            &mut r,
+            &[
+                commit(),
+                Op::UntilPublished,
+                Op::OtherProcessReader { begin: true },
+            ],
+        );
+        apply(&mut r, &reused());
+        apply(
+            &mut r,
+            &[
+                Op::UntilPublished,
+                commit(),
+                Op::Remote(crate::generate::RemoteOp::RollBack),
+                Op::LandLate(0),
+                Op::UntilPublished,
+            ],
+        );
+        assert_eq!(gives(&r, RestoreTarget::Latest), Gives::Seam { at: 3 });
+        if let Some(known) = foreign {
+            let bytes = crate::testkit::ltx(4, 4, 1, 99, None);
+            crate::testkit::put(&r.w.remote_raw, 0, 4, 4, &bytes);
+            if known {
+                r.w.taint
+                    .put(lsr_ltx::TxidRange::single(Txid::new(4).unwrap()));
+            }
+        }
+        let judged = r.apply(&Op::Restore);
+        assert_eq!(judged.is_ok(), foreign != Some(false), "{judged:?}");
+    }
+}

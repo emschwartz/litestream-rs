@@ -984,7 +984,10 @@ pub(crate) fn put_commit(
 }
 
 /// The keys among `deleted` that the recorder shows put with two contents, each with them. A
-/// content a bucket rollback took for good is none of them (`docs/decisions/D724.md`).
+/// content a bucket rollback took for good is none of them (`docs/decisions/D724.md`), but for one
+/// case: the only content sent or landed since is older than it, so an old put landed under the
+/// name the rollback freed. The files after the key may be built on the one it took
+/// (`docs/decisions/D718.md`).
 pub(crate) fn sent_twice_of(
     model: &Model,
     recorder: &RecorderLog,
@@ -994,8 +997,9 @@ pub(crate) fn sent_twice_of(
     let mut out = Vec::new();
     for key in deleted {
         let mut contents: Vec<(u64, Option<CommitId>)> = Vec::new();
+        let mut taken: Option<(u64, Option<CommitId>)> = None;
         let since = recorder.held_since(key);
-        for (at, event) in events.iter().enumerate().skip(since) {
+        for (at, event) in events.iter().enumerate() {
             let RecorderEvent::Put {
                 key: put,
                 digest,
@@ -1005,10 +1009,23 @@ pub(crate) fn sent_twice_of(
             else {
                 continue;
             };
-            if put == key && !contents.iter().any(|(d, _)| d == digest) {
-                let commit = put_commit(model, key.range().max(), (*origin, *digest), at);
-                contents.push((*digest, commit));
+            if put != key {
+                continue;
             }
+            let content = || {
+                let commit = put_commit(model, key.range().max(), (*origin, *digest), at);
+                (*digest, commit)
+            };
+            if at < since {
+                taken = Some(content());
+            } else if !contents.iter().any(|(d, _)| d == digest) {
+                contents.push(content());
+            }
+        }
+        if let ([(_, Some(landed))], Some((_, Some(newer)))) = (contents.as_slice(), taken)
+            && *landed < newer
+        {
+            contents.extend(taken);
         }
         if contents.len() > 1 {
             let newer = contents
