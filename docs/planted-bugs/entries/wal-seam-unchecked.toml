@@ -1,0 +1,13 @@
+# The check that a level-0 file continues the WAL where the one before it ended never compares: it
+# looks at level-1 files, which name no WAL range. A restore across a replaced file then builds a
+# database no commit made, with no error, and a merge copies it (docs/decisions/D718.md).
+name = "wal-seam-unchecked"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "a_level_zero_file_that_continues_the_wal_elsewhere_is_refused",
+    "an_input_that_does_not_continue_the_wal_is_refused_and_nothing_is_published",
+    "a_file_that_does_not_continue_the_wal_is_refused_and_the_error_says_what_to_do",
+    "a_file_that_does_not_continue_the_wal_is_a_finding_naming_both",
+]
+unaided_miss = "Needs a lost answer, staging lost before the next start, and the old put landing after the new file is gone or on a store without create-only writes; no seed of 20,512 drew it (docs/decisions/D716.md)."
