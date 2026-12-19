@@ -26,7 +26,7 @@ use crate::exec::{Polls, RunEnd, run_until};
 use crate::history::History;
 use crate::model::{CommitId, Model, PageImage, Recovery};
 use crate::oracle::{
-    Acked, Checked, DeletesJudged, Ground, PastKey, Violation, Windows, check_with, deletes,
+    Acked, Checked, DeletesJudged, Ground, Violation, Windows, check_with, deletes,
 };
 use crate::remote::{Bucket, Parts, RemoteBackend, S3Remote};
 use crate::seed::Seed;
@@ -366,8 +366,6 @@ pub struct World {
     /// The replica's store has no conditional writes: every create-only commit is refused
     /// ([`lsr_core::MemStore::refuse_create_only`], D79).
     pub no_create_only: bool,
-    /// How many events the replica's recorder held when that began.
-    no_create_only_from: usize,
     crash_entropy: SeededEntropy,
     in_tick: Option<CommittedInTick>,
     // When the app's armed in-tick commit landed, by the app's own clock read.
@@ -553,7 +551,6 @@ impl World {
             taint: crate::taint::Taint::default(),
             put_over: Vec::new(),
             no_create_only: false,
-            no_create_only_from: 0,
             crash_entropy: SeededEntropy::new(seed.stream(5)),
             in_tick: None,
             in_tick_time: Arc::default(),
@@ -1938,42 +1935,7 @@ impl World {
     /// contents the replica was sent: nothing says which one the key holds.
     #[must_use]
     pub fn sent_twice(&self) -> Vec<crate::oracle::SentTwice> {
-        let outside = self.outside_keys();
-        let mut late = self.remote_recorder.resent_later();
-        late.sort_unstable();
-        late.dedup();
-        late.retain(|key| !outside.contains(key));
-        let mut sent =
-            crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &late, None);
-        if !sent.is_empty() {
-            let files = self.remote_raw.stored();
-            let events = self.remote_recorder.events();
-            for one in &mut sent {
-                let landed = events.iter().rposition(
-                    |event| matches!(event, crate::RecorderEvent::Put { key, .. } if *key == one.key),
-                );
-                let replaced = self.no_create_only
-                    && landed.is_some_and(|landed| landed >= self.no_create_only_from);
-                one.past = if replaced {
-                    Some(PastKey::NoCreateOnly)
-                } else {
-                    crate::oracle::freed_by_retention(&self.remote_recorder, &files, &one.key)
-                        .then_some(PastKey::FreedByRetention)
-                };
-            }
-        }
-        sent.extend(self.sent_twice_outside());
-        sent
-    }
-
-    /// The replica's store refuses every create-only commit from now on. What landed before was
-    /// refused or not by the condition, so it is not excused by its absence.
-    pub fn refuse_create_only(&mut self) {
-        self.remote_raw.refuse_create_only();
-        if !self.no_create_only {
-            self.no_create_only = true;
-            self.no_create_only_from = self.remote_recorder.len();
-        }
+        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.resent_keys())
     }
 
     /// The keys of [`World::staged_deleted`] and [`World::torn_replaced`].
@@ -1991,12 +1953,7 @@ impl World {
     /// process sent again (docs/decisions/D600.md).
     #[must_use]
     pub fn sent_twice_outside(&self) -> Vec<crate::oracle::SentTwice> {
-        crate::oracle::sent_twice_of(
-            &self.model,
-            &self.remote_recorder,
-            &self.outside_keys(),
-            Some(PastKey::OutsideHand),
-        )
+        crate::oracle::sent_twice_of(&self.model, &self.remote_recorder, &self.outside_keys())
     }
 
     /// The level-0 keys that may hold either of two contents, as an accepted limit: the keys of

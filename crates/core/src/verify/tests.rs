@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use lsr_ltx::{
     DbChecksum, Encoder, Header, HeaderFields, PageChecksum, PageNo, Section, Timestamp, TxidRange,
+    WalOrigin,
 };
 
 use super::*;
@@ -56,6 +57,7 @@ struct Spec {
     max: u64,
     pre: Option<DbChecksum>,
     post: Option<DbChecksum>,
+    wal: Option<WalOrigin>,
     pages: Vec<(u32, u8)>,
 }
 
@@ -69,6 +71,7 @@ impl Spec {
             max,
             pre: None,
             post: None,
+            wal: None,
             pages: pages.to_vec(),
         }
     }
@@ -81,7 +84,7 @@ impl Spec {
             txids: range(self.min, self.max),
             timestamp: Timestamp::from_unix_millis(i64::try_from(self.max).unwrap() * 1000),
             pre_apply: self.pre,
-            wal: None,
+            wal: self.wal,
             node_id: 0,
         })
         .unwrap();
@@ -621,6 +624,30 @@ fn a_file_that_does_not_start_where_its_neighbour_ended_breaks_the_checksum_chai
         "{finding:?}"
     );
     assert_eq!(finding.severity(), Severity::Unrestorable);
+}
+
+/// The seam is one finding: unrestorable while the latest restore reads the two files in a row,
+/// and older history once a merged file covers them.
+#[test]
+fn a_file_that_does_not_continue_the_wal_is_a_finding_naming_both() {
+    let store = MemStore::new();
+    snapshot(&store, 1);
+    for (n, offset) in [(2, 1104), (3, 2176)] {
+        let mut spec = Spec::plain(512, n, n, &[(1, 4)]);
+        spec.wal = WalOrigin::new(offset, 536, 7, 9);
+        put(&store, 0, n, n, &spec.encode());
+    }
+    for severity in [Severity::Unrestorable, Severity::Degraded] {
+        let report = contents(&store);
+        let finding = only(&report);
+        assert!(
+            matches!(finding, Finding::WalSeam { key: k, seam, .. }
+                if *k == key(0, 3, 3) && seam.previous == key(0, 2, 2)),
+            "{finding:?}"
+        );
+        assert_eq!(finding.severity(), severity);
+        put(&store, 1, 2, 3, &Spec::plain(512, 2, 3, &[(1, 4)]).encode());
+    }
 }
 
 #[test]

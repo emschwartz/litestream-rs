@@ -451,6 +451,8 @@ struct Runner {
     /// The input the last tick's merge could not take, as the engine named it
     /// (`Event::CorruptInput`).
     corrupt_input: Option<FileKey>,
+    /// The file before it, when the engine said that the input does not continue that one.
+    corrupt_previous: Option<FileKey>,
     /// The replica keys the engine read since its last maintenance event or boot: the inputs of
     /// a merge still under way among them.
     job_reads: std::collections::BTreeSet<FileKey>,
@@ -801,6 +803,7 @@ impl Runner {
             engine_known: crate::go_writer::EngineKnown::default(),
             level_zero_begun_at_boot: 0,
             corrupt_input: None,
+            corrupt_previous: None,
             job_reads: std::collections::BTreeSet::new(),
             job_damage: std::collections::BTreeSet::new(),
             corrupt_reads: std::collections::BTreeSet::new(),
@@ -1063,15 +1066,16 @@ impl Runner {
                 remote: &remote,
                 clock: clock.as_ref(),
                 notice: &mut |event| {
-                    if let Event::CorruptInput { key } = event {
-                        corrupt.set(Some(*key));
+                    if let Event::CorruptInput { key, seam } = event {
+                        corrupt.set(Some((*key, seam.map(|seam| seam.previous))));
                     }
                 },
             };
             actor.tick(env, now).await
         };
         let ended = self.w.run_tick(fut, plan);
-        self.corrupt_input = corrupt.get();
+        self.corrupt_input = corrupt.get().map(|(key, _)| key);
+        self.corrupt_previous = corrupt.get().and_then(|(_, previous)| previous);
         self.job_reads
             .extend(self.w.remote_recorder.take_read_keys());
         self.note_job_damage();
@@ -2130,7 +2134,8 @@ impl Runner {
     /// they were reported as a stall.
     fn degraded_expected(&self, cause: DegradedCause) -> Result<(), Violation> {
         let expected = cause.stop().is_none_or(|stop| self.stop_expected(stop))
-            || self.foreign_input_refused(cause);
+            || self.foreign_input_refused(cause)
+            || self.replaced_input_refused(cause)?;
         if cause != DegradedCause::Bug && expected {
             Ok(())
         } else {
@@ -2771,8 +2776,10 @@ impl Runner {
     /// it named (`Event::CorruptInput`; a report that names none is not judged here): the replica
     /// held it damaged or a read of it lied while the job ran ([`Self::job_damage`]), or the other
     /// writer's chain explains it ([`Self::foreign_compaction_refused`], or
-    /// [`Self::refilled_by_another`] after a bucket rollback). The sync and upload tasks' is about the replica's
-    /// newest transaction: that file is damaged, or a read of one ending there lied in this tick.
+    /// [`Self::refilled_by_another`] after a bucket rollback), or the file does not continue the
+    /// one before it because one of the two was replaced ([`Self::replaced_input`]). The sync and
+    /// upload tasks' is about the replica's newest transaction: that file is damaged, or a read of
+    /// one ending there lied in this tick.
     /// Damage elsewhere on the replica, or a fault the run only expected, explains no refusal of
     /// a sound file.
     fn judge_corrupt_report(&mut self, task: Task) -> Result<(), Violation> {
@@ -2786,6 +2793,7 @@ impl Runner {
                 self.job_damage.contains(&key)
                     || self.foreign_compaction_refused(key)
                     || self.refilled_by_another(key)
+                    || self.replaced_input(key)?
             }
             Task::Sync | Task::Upload => {
                 let tip = self.w.remote_newest();
@@ -2894,6 +2902,42 @@ impl Runner {
             self.w.taint.corrupt_excused();
         }
         excused
+    }
+
+    /// Whether `cause` is maintenance's `RemoteCorrupt` over a file [`Self::replaced_input`]
+    /// explains.
+    fn replaced_input_refused(&self, cause: DegradedCause) -> Result<bool, Violation> {
+        let maintenance = self.actor.degraded(Task::Maintenance);
+        match self.corrupt_input {
+            Some(key)
+                if cause == DegradedCause::RemoteCorrupt
+                    && maintenance.is_some_and(|d| d.cause == cause) =>
+            {
+                self.replaced_input(key)
+            }
+            Some(_) | None => Ok(false),
+        }
+    }
+
+    /// Whether the engine said that the level-0 file `key` does not continue the one before it, the
+    /// two headers show it, and one of the two holds the older of two contents sent under its key
+    /// (`docs/decisions/D718.md`).
+    fn replaced_input(&self, key: FileKey) -> Result<bool, Violation> {
+        let follows = |previous: &FileKey| {
+            previous.level() == lsr_core::Level::ZERO
+                && previous.range().max().next() == Some(key.range().min())
+        };
+        let Some(previous) = self.corrupt_previous.filter(follows) else {
+            return Ok(false);
+        };
+        let seam = [previous, key];
+        let files = crate::oracle::replica_files(&self.w.remote_raw);
+        if !(seam.iter()).all(|key| files.iter().any(|file| file.key == *key)) {
+            return Ok(false);
+        }
+        let older = crate::oracle::older_held(&self.w.remote_raw, &files, &self.w.sent_twice())?;
+        Ok(older.iter().any(|one| seam.contains(&one.key))
+            && crate::oracle::out_of_line(&self.w.remote_raw, &files, seam)?)
     }
 
     /// Whether the merge that named `key` refused a file the other writer put, for a page its own

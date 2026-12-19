@@ -18,13 +18,13 @@ use std::sync::Arc;
 
 use lsr_core::conformance::block_on;
 use lsr_core::{
-    FileInfo, FileKey, MemSink, MemStore, ObjectStore, ReadLen, RestoreError, RestoreOptions,
-    RestoreTarget, Upload, WriteMode, restore_with,
+    FileFault, FileInfo, FileKey, Inventory, KeyTarget, Level, MemSink, MemStore, ObjectStore,
+    ReadLen, RestoreError, RestoreOptions, RestoreTarget, Upload, WriteMode, plan, restore_with,
 };
-use lsr_ltx::{Timestamp, Txid};
+use lsr_ltx::{HEADER_LEN, Header, Timestamp, Txid, WalOrigin};
 
 use super::as_of::Judge;
-use super::{Checked, PastKey, PathAnswer, Violation, bug_fault, first_diff};
+use super::{Checked, PathAnswer, Violation, bug_fault, first_diff};
 use crate::contract::chains::minimal;
 use crate::store::{RecorderEvent, RecorderLog};
 
@@ -61,11 +61,14 @@ pub(super) fn stale_files(
 
 /// A key sent with two contents whose replica copy holds the older one, the put that was in
 /// doubt. The later files were built on the newer content, so a restore past the key's id, up to
-/// the next snapshot, builds a database no commit had: what D435 accepts after an outside deletion
-/// of staging, and `docs/decisions/D716.md` after an earlier process's late put, each under its
-/// own conditions ([`PastKey`]). Such a restore is judged as the same restore over a copy of the
-/// replica with the newer content put back (`docs/decisions/D463.md`), so every other file on its
-/// path is still held to the commit it covers.
+/// the next snapshot, reads files that do not belong together. Two answers are right:
+///
+/// - The restore refuses, because the level-0 file after the key does not continue the WAL where
+///   the key's file ended (`docs/decisions/D718.md`, [`with_newer`]).
+/// - It builds a database no commit had, where nothing shows that ([`OlderHeld::unseen`]), the
+///   limit the same decision records. It is judged as the same restore over a copy of the replica
+///   with the newer content put back (`docs/decisions/D463.md`), so every other file on its path
+///   is still held to the commit it covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OlderHeld {
     /// The key.
@@ -77,31 +80,19 @@ pub struct OlderHeld {
     /// The end of the first snapshot (level 9) at or past the key's id, which a restore that
     /// far starts from instead of reading the key.
     pub until: Option<Txid>,
-    /// The limit that allows a restore past the key, or none.
-    pub past: Option<PastKey>,
 }
 
 impl OlderHeld {
-    /// The limit that allows a restore of `target` that reached `reached` through the key:
-    /// none when it did not pass the key, or when no accepted limit covers it.
+    /// Whether a restore that reached `reached` may have gone on past the key.
     #[must_use]
-    pub fn passes(&self, target: RestoreTarget, reached: Txid) -> Option<PastKey> {
-        let through =
-            self.key.range().max() < reached && self.until.is_none_or(|until| reached < until);
-        self.allows(target).filter(|_| through)
-    }
-
-    /// The limit that allows a restore of `target` to read the key's older content at all.
-    #[must_use]
-    pub fn allows(&self, target: RestoreTarget) -> Option<PastKey> {
-        self.past.filter(|past| match past {
-            PastKey::OutsideHand | PastKey::NoCreateOnly => true,
-            PastKey::FreedByRetention => target != RestoreTarget::Latest,
-        })
+    pub fn passes(&self, reached: Txid) -> bool {
+        self.key.range().max() < reached && self.until.is_none_or(|until| reached < until)
     }
 
     /// The same restore of `target` over a copy of `remote` (listed as `files`) whose key holds
-    /// the newer content: `None` when the recorder kept no newer bytes or that restore fails.
+    /// the newer content: `None` when the recorder kept no newer bytes, that restore fails, or
+    /// the file after the key on its path shows that the key was replaced, so that a restore
+    /// which did not refuse is wrong whatever the newer content gives.
     ///
     /// # Errors
     /// A bug fault when the copy cannot be made or the restore publishes nothing.
@@ -114,22 +105,126 @@ impl OlderHeld {
         let Some(newer) = self.newer.as_ref() else {
             return Ok(None);
         };
-        restored_with(remote, files, (self.key, newer), target)
+        let Some(built) = restored_with(remote, files, &[(self.key, newer)], target)? else {
+            return Ok(None);
+        };
+        let path = path_to(files, built.reached)?;
+        Ok(self.unseen(remote, files, &path)?.then_some(built))
+    }
+
+    /// Whether nothing on `path` shows that the key was replaced: the path ends at the key, or
+    /// the file after it is no level-0 file, starts a WAL generation, or starts where the older
+    /// content ended too. Read from the two headers, not from what the engine said of them.
+    fn unseen(
+        &self,
+        remote: &crate::remote::Bucket,
+        files: &[FileInfo],
+        path: &[FileKey],
+    ) -> Result<bool, Violation> {
+        let mut rest = path.iter().skip_while(|key| **key != self.key).skip(1);
+        let Some(next) = rest.next().filter(|next| next.level() == Level::ZERO) else {
+            return Ok(true);
+        };
+        Ok(!out_of_line(remote, files, [self.key, *next])?)
     }
 }
 
-/// The restore of `target` over a copy of `remote` (listed as `files`) whose key `put_back.0`
-/// holds the bytes `put_back.1`: `None` when that restore fails.
+/// Whether the headers of two neighbouring level-0 files show that one was replaced: the second
+/// starts past the WAL's first frame, and not where the first ends under the same salts. Read
+/// from the replica's bytes, not from what the engine said of them.
+///
+/// # Errors
+/// A bug fault when a file is not listed, or its header does not decode.
+pub(crate) fn out_of_line(
+    remote: &crate::remote::Bucket,
+    files: &[FileInfo],
+    [first, second]: [FileKey; 2],
+) -> Result<bool, Violation> {
+    let wal = |key: &FileKey| -> Result<Option<WalOrigin>, Violation> {
+        let bytes = read_whole(remote, files, key)?;
+        let header = bytes
+            .first_chunk::<HEADER_LEN>()
+            .and_then(|raw| Header::decode(raw).ok())
+            .ok_or_else(|| bug_fault(format!("the header of {key:?} does not decode")))?;
+        Ok(header.fields().wal)
+    };
+    if first.level() != Level::ZERO || second.level() != Level::ZERO {
+        return Ok(false);
+    }
+    let (Some(held), Some(starts)) = (wal(&first)?, wal(&second)?) else {
+        return Ok(false);
+    };
+    let first_frame = u64::try_from(lsr_wal::HEADER_LEN).unwrap_or(u64::MAX);
+    let follows = held.salts() == starts.salts()
+        && held.offset().checked_add(held.size()) == Some(starts.offset());
+    Ok(starts.offset() > first_frame && !follows)
+}
+
+/// The files a restore to `reached` applies, in order, by the planner's own choice.
+fn path_to(files: &[FileInfo], reached: Txid) -> Result<Vec<FileKey>, Violation> {
+    let inventory = Inventory::from_files(files.iter().copied())
+        .map_err(|e| bug_fault(format!("listing the replica: {e}")))?;
+    let outcome = plan(&inventory, KeyTarget::Txid(reached));
+    Ok(outcome.chain().map_or_else(Vec::new, |chain| {
+        std::iter::once(chain.snapshot())
+            .chain(chain.files())
+            .map(|file| file.key)
+            .collect()
+    }))
+}
+
+fn read_whole(
+    remote: &crate::remote::Bucket,
+    files: &[FileInfo],
+    key: &FileKey,
+) -> Result<Vec<u8>, Violation> {
+    let file = files
+        .iter()
+        .find(|f| f.key == *key)
+        .ok_or_else(|| bug_fault(format!("{key:?} is not in the listing")))?;
+    let len = u32::try_from(file.size)
+        .ok()
+        .and_then(ReadLen::new)
+        .ok_or_else(|| bug_fault(format!("{key:?} has size {}", file.size)))?;
+    block_on(remote.read(key, 0, len)).map_err(|e| bug_fault(format!("reading {key:?}: {e}")))
+}
+
+/// What a restore of `target` that refused the two files of `seam` builds once every key of
+/// `older` holds its newer content: the refusal is right when one of the two is such a key, their
+/// headers do not line up, and this is a state a commit made. `None` when one of the first two
+/// is not so, or that restore fails.
+///
+/// # Errors
+/// As [`restored_with`].
+pub(crate) fn with_newer(
+    remote: &crate::remote::Bucket,
+    files: &[FileInfo],
+    older: &[OlderHeld],
+    seam: [FileKey; 2],
+    target: RestoreTarget,
+) -> Result<Option<crate::restores::Built>, Violation> {
+    if !older.iter().any(|one| seam.contains(&one.key)) || !out_of_line(remote, files, seam)? {
+        return Ok(None);
+    }
+    let newer: Vec<(FileKey, &[u8])> = older
+        .iter()
+        .filter_map(|one| Some((one.key, one.newer.as_ref()?.as_slice())))
+        .collect();
+    restored_with(remote, files, &newer, target)
+}
+
+/// The restore of `target` over a copy of `remote` (listed as `files`) whose keys in `put_back`
+/// hold the bytes given: `None` when that restore fails.
 ///
 /// # Errors
 /// A bug fault when the copy cannot be made or the restore publishes nothing.
 pub(crate) fn restored_with(
     remote: &crate::remote::Bucket,
     files: &[FileInfo],
-    put_back: (FileKey, &[u8]),
+    put_back: &[(FileKey, &[u8])],
     target: RestoreTarget,
 ) -> Result<Option<crate::restores::Built>, Violation> {
-    let store = copy_of(remote, files, files.iter().map(|f| f.key), Some(put_back))?;
+    let store = copy_of(remote, files, files.iter().map(|f| f.key), put_back)?;
     Ok(crate::restores::run(&store, target)?
         .ok()
         .map(|(built, _)| built))
@@ -187,19 +282,18 @@ pub(crate) fn older_held(
             held: digest,
             newer,
             until,
-            past: sent.past,
         });
     }
     Ok(out)
 }
 
 /// A fresh store holding `keys` of `remote` (listed as `files`), each with the bytes and the
-/// created-at time the replica holds, except the key `put_back` names, which holds its bytes.
+/// created-at time the replica holds, except the keys `put_back` names, which hold its bytes.
 fn copy_of(
     remote: &crate::remote::Bucket,
     files: &[FileInfo],
     keys: impl Iterator<Item = FileKey>,
-    put_back: Option<(FileKey, &[u8])>,
+    put_back: &[(FileKey, &[u8])],
 ) -> Result<MemStore, Violation> {
     let fail = |what: &dyn std::fmt::Display| bug_fault(format!("copying a chain: {what}"));
     let store = MemStore::new();
@@ -211,15 +305,9 @@ fn copy_of(
         let created = file
             .created_at()
             .map_or(Timestamp::from_unix_millis(0), |c| c.at());
-        let bytes = match put_back {
-            Some((put, bytes)) if put == key => bytes.to_vec(),
-            Some(_) | None => {
-                let len = u32::try_from(file.size)
-                    .ok()
-                    .and_then(ReadLen::new)
-                    .ok_or_else(|| fail(&format_args!("{key:?} has size {}", file.size)))?;
-                block_on(remote.read(&key, 0, len)).map_err(|e| fail(&e))?
-            }
+        let bytes = match put_back.iter().find(|(put, _)| *put == key) {
+            Some((_, bytes)) => bytes.to_vec(),
+            None => read_whole(remote, files, &key)?,
         };
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let mut up = block_on(store.begin_sized_upload(&key, created, WriteMode::New, Some(size)))
@@ -267,9 +355,14 @@ impl Judge<'_> {
             })?;
         let mut excused = 0_u32;
         for chain in &found.chains {
-            // A file the replica was sent two contents for, after an outside deletion of
-            // staging, may hold the older: the chain it is in builds another database.
-            if self.holds_other_content(chain)? {
+            // A file the replica was sent two contents for may hold the older: the chain it is in
+            // builds another database, or is refused where the file after it shows that.
+            let older = self.older_in(chain)?;
+            let mut unseen = false;
+            for held in &older {
+                unseen |= held.unseen(self.remote, self.files, chain)?;
+            }
+            if unseen {
                 excused = excused.saturating_add(1);
                 continue;
             }
@@ -280,17 +373,30 @@ impl Judge<'_> {
             };
             let store = self.copy(chain)?;
             let sink = MemSink::new();
-            let done = block_on(restore_with(
+            let done = match block_on(restore_with(
                 &store,
                 RestoreTarget::Latest,
                 RestoreOptions::default(),
                 sink.clone(),
-            ))
-            .map_err(|e: RestoreError| {
-                differs(PathAnswer::Failed {
-                    detail: e.to_string(),
-                })
-            })?;
+            )) {
+                Ok(done) => done,
+                Err(RestoreError::File {
+                    key,
+                    fault: FileFault::WalSeam(seam),
+                }) if older
+                    .iter()
+                    .any(|held| [seam.previous, key].contains(&held.key))
+                    && out_of_line(self.remote, self.files, [seam.previous, key])? =>
+                {
+                    excused = excused.saturating_add(1);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(differs(PathAnswer::Failed {
+                        detail: e.to_string(),
+                    }));
+                }
+            };
             self.restores.applied(done.files());
             if done.reached() != latest {
                 return Err(differs(PathAnswer::Reached {
@@ -319,19 +425,18 @@ impl Judge<'_> {
         Ok(())
     }
 
-    /// Whether a file of `chain` holds, as the replica has it now, the older of its two contents
-    /// under a limit that allows a restore past it ([`PastKey`]).
-    pub(super) fn holds_other_content(&self, chain: &[FileKey]) -> Result<bool, Violation> {
-        let older = older_held(self.remote, self.files, self.sent_twice)?;
-        Ok(older
-            .iter()
-            .any(|o| o.past.is_some() && chain.contains(&o.key)))
+    /// The files of `chain` that hold, as the replica has them now, the older of their two
+    /// contents.
+    fn older_in(&self, chain: &[FileKey]) -> Result<Vec<OlderHeld>, Violation> {
+        let mut older = older_held(self.remote, self.files, self.sent_twice)?;
+        older.retain(|one| chain.contains(&one.key));
+        Ok(older)
     }
 
     /// A fresh store holding `chain`'s files, each with the bytes and the created-at time the
     /// replica holds.
     fn copy(&self, chain: &[FileKey]) -> Result<MemStore, Violation> {
-        copy_of(self.remote, self.files, chain.iter().copied(), None)
+        copy_of(self.remote, self.files, chain.iter().copied(), &[])
     }
 }
 

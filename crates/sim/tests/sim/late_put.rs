@@ -1,7 +1,8 @@
 //! An earlier process's put of a level-0 file that lands after a later process reused its id, and
-//! the restores past that id (docs/decisions/D716.md): what each of the two accepted limits
-//! allows is counted under its own name, and what neither allows fails the run
-//! (`run::tests::late_put` in the crate holds the failing side).
+//! the restores past that id. The file after it does not continue the WAL where the old one ended,
+//! so a restore across the two is refused; where that file starts a WAL generation nothing shows
+//! it, and the wrong restore is the recorded limit (docs/decisions/D718.md). Each is counted under
+//! its own name, and `run::tests::wal_seam` in the crate holds what each restore gives.
 
 use lsr_sim::generate::{EnvFault, HttpFault, HttpShape};
 use lsr_sim::ladder::Ladder;
@@ -19,21 +20,14 @@ fn run(seed: u64, ops: &[Op], opts: &Opts) -> RunReport {
     run_ops(Seed::new(seed), ops, opts).unwrap_or_else(|failure| panic!("{failure}"))
 }
 
-/// Restores judged with the newer content put back: per limit, the oracle's and the history
-/// judge's.
-fn allowed(report: &RunReport) -> [[u64; 2]; 3] {
-    [
-        ["check.txid.through_older", "history.through_older"],
-        [
-            "check.late_put.no_create_only",
-            "history.late_put.no_create_only",
-        ],
-        [
-            "check.late_put.freed_by_retention",
-            "history.late_put.freed_by_retention",
-        ],
-    ]
-    .map(|names| names.map(|name| report.reach.get(name)))
+/// Restores refused because the next file does not follow the old one, and those that gave a
+/// database no commit made with nothing to show it: the oracle's and the history judge's.
+fn counted(report: &RunReport) -> ([u64; 2], [u64; 2]) {
+    let of = |names: [&str; 2]| names.map(|name| report.reach.get(name));
+    (
+        of(["check.late_put.refused", "history.late_put.refused"]),
+        of(["check.late_put.unseen", "history.late_put.unseen"]),
+    )
 }
 
 /// The put of id 2 times out, the staging directory is lost, the next process makes id 2 again
@@ -70,14 +64,13 @@ fn over_a_standing_file(seed: u64, no_create_only: bool) -> RunReport {
     report
 }
 
-/// Without create-only writes the old put replaces the new file: `Latest` (seed 1) and later ids
-/// (seed 2) build databases no commit made.
+/// Without create-only writes the old put replaces the new file, and restores past it are refused.
 #[test]
-fn without_create_only_writes_latest_is_counted_under_its_own_name() {
+fn without_create_only_writes_the_restores_past_it_are_refused() {
     for seed in [1, 2] {
-        let [outside, plain, freed] = allowed(&over_a_standing_file(seed, true));
-        assert!(plain.iter().all(|n| *n > 0), "seed {seed}: {plain:?}");
-        assert_eq!((outside, freed), ([0, 0], [0, 0]), "seed {seed}");
+        let (refused, unseen) = counted(&over_a_standing_file(seed, true));
+        assert!(refused.iter().all(|n| *n > 0), "seed {seed}: {refused:?}");
+        assert_eq!(unseen, [0, 0], "seed {seed}");
     }
 }
 
@@ -85,7 +78,10 @@ fn without_create_only_writes_latest_is_counted_under_its_own_name() {
 #[test]
 fn with_create_only_writes_a_standing_file_is_never_replaced() {
     for seed in [1, 2] {
-        assert_eq!(allowed(&over_a_standing_file(seed, false)), [[0, 0]; 3]);
+        assert_eq!(
+            counted(&over_a_standing_file(seed, false)),
+            ([0, 0], [0, 0])
+        );
     }
 }
 
@@ -133,17 +129,60 @@ fn around_retention(freed: bool) -> RunReport {
 }
 
 /// Retention has deleted the new file 2, with 3 and 4 and the merged file over 2 to 4 in place: a
-/// restore to 3 reads the old 2 and the new 3.
+/// restore to 3 would read the old 2 and the new 3.
 #[test]
-fn with_create_only_writes_a_later_id_is_counted_under_its_own_name() {
-    let [outside, plain, freed] = allowed(&around_retention(true));
-    assert!(freed.iter().all(|n| *n > 0), "{freed:?}");
-    assert_eq!((outside, plain), ([0, 0], [0, 0]));
+fn with_create_only_writes_a_later_id_is_refused() {
+    let (refused, unseen) = counted(&around_retention(true));
+    assert!(refused.iter().all(|n| *n > 0), "{refused:?}");
+    assert_eq!(unseen, [0, 0]);
 }
 
 /// The old put arrives while the new file 2 still stands: refused, and nothing is wrong after
 /// retention either.
 #[test]
 fn with_create_only_writes_a_put_before_retention_changes_nothing() {
-    assert_eq!(allowed(&around_retention(false)), [[0, 0]; 3]);
+    assert_eq!(counted(&around_retention(false)), ([0, 0], [0, 0]));
+}
+
+/// The file after the reused id starts a WAL generation, so nothing in it says what came before:
+/// the restore past the two gives a database no commit made, with no error. That is the limit
+/// docs/decisions/D718.md records. It passes, counted under its own name.
+#[test]
+fn where_the_next_file_starts_a_wal_the_wrong_restore_is_counted_under_its_own_name() {
+    let ops = [
+        commit(),
+        Op::UntilPublished,
+        Op::OtherProcessReader { begin: true },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        commit(),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::EnvFault(EnvFault::WipeStaging),
+        commit(),
+        Op::UntilPublished,
+        Op::OtherProcessReader { begin: false },
+        Op::ClockJump(120_000),
+        Op::Tick,
+        Op::Tick,
+        Op::OtherProcessCheckpoint(lsr_sim::sqlite::OtherProcessMode::Truncate),
+        commit(),
+        Op::UntilPublished,
+        commit(),
+        Op::UntilPublished,
+        Op::LandLate(0),
+        Op::Restore,
+    ];
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only: true,
+        allow_stop: true,
+        ..Opts::default()
+    };
+    for seed in [1, 2] {
+        let report = run_ops(Seed::new(seed), &ops, &opts).unwrap();
+        let (refused, unseen) = counted(&report);
+        assert!(unseen.iter().all(|n| *n > 0), "seed {seed}: {unseen:?}");
+        assert_eq!(refused, [0, 0], "seed {seed}");
+    }
 }

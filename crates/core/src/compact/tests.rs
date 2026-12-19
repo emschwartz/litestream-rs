@@ -805,6 +805,37 @@ fn a_broken_checksum_link_is_refused_and_nothing_is_published() {
     assert_eq!(dest.script().aborts, 1);
 }
 
+/// The files of a history whose transaction 2 was staged twice: the older put of it landed over
+/// the newer one, and the file of transaction 3 was staged after the newer.
+fn replaced_two() -> [Spec; 3] {
+    let mut specs = [
+        Spec::plain(512, 3, 1, 1, &[(1, 1), (2, 2), (3, 3)]),
+        Spec::plain(512, 3, 2, 2, &[(2, 9)]),
+        Spec::plain(512, 3, 3, 3, &[(3, 6)]),
+    ];
+    for (spec, (offset, size)) in specs.iter_mut().zip([(32, 1608), (1640, 536), (2712, 536)]) {
+        spec.wal = WalOrigin::new(offset, size, 7, 9);
+    }
+    specs
+}
+
+#[test]
+fn an_input_that_does_not_continue_the_wal_is_refused_and_nothing_is_published() {
+    let source = MemStore::new();
+    let infos = put_all(&source, 0, &replaced_two());
+    let dest = Spy::default();
+    let (at, fault) = input_fault(error_of(compact_infos(&source, &dest, &infos, 1)));
+    assert_eq!(at, key(0, 3, 3));
+    assert!(
+        matches!(fault, InputFault::WalSeam(seam)
+            if seam.previous == key(0, 2, 2) && seam.starts.offset() == 2712),
+        "{fault:?}"
+    );
+    assert!(nothing_published(&dest));
+    assert_eq!(dest.open_uploads(), 0);
+    assert_eq!(dest.script().aborts, 1);
+}
+
 // Faults, each at each point.
 
 fn four(source: &MemStore) -> Vec<FileInfo> {

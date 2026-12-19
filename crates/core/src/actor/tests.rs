@@ -2972,3 +2972,29 @@ fn an_abandoned_commit_after_a_restart_is_counted_as_a_read_lock_violation() {
     );
     assert_eq!(actor.read_lock_violations(), 1);
 }
+
+/// A merge that could not take an input says which through the event the log writes, with the file
+/// before it when the input does not follow that one: the degraded state alone names neither.
+#[test]
+fn a_refused_merge_input_is_named_with_the_file_it_does_not_follow() {
+    let staged = |id| FileKey::staged(Txid::new(id).unwrap());
+    let at = |offset| lsr_ltx::WalOrigin::new(offset, 536, 7, 9).unwrap();
+    let seam = WalSeam {
+        previous: staged(5),
+        ended: at(1104),
+        starts: at(2176),
+    };
+    let range = InputFault::RangeMismatch {
+        header: TxidRange::single(Txid::MIN),
+    };
+    for (fault, seam) in [(InputFault::WalSeam(seam), Some(seam)), (range, None)] {
+        let key = staged(6);
+        let failed = MaintainError::Compact(CompactError::Input { key, fault });
+        let mut named = Vec::new();
+        super::boot::notice_refused_input(
+            &mut |event| named.push(event.clone()),
+            &Outcome::Failed(failed),
+        );
+        assert_eq!(named, [Event::CorruptInput { key, seam }]);
+    }
+}

@@ -10,9 +10,6 @@ use crate::sqlite::AppCommit;
 use crate::store::Recorder;
 use crate::testkit::{PAGE, SALTS, fkey, ltx, ltx_pages, origin, pgno, ps, put, txid, wal_end};
 
-/// What allows a restore past the keys of these tests, where no other limit is named.
-const HAND: Option<PastKey> = Some(PastKey::OutsideHand);
-
 /// Three one-frame commits of page 1 filled 10, 11, 12, and a replica that
 /// holds them faithfully as three level-0 files.
 struct Fixture {
@@ -27,6 +24,11 @@ fn page(fill: u8) -> Vec<u8> {
 }
 
 fn fixture() -> Fixture {
+    fixture_of(3)
+}
+
+/// [`fixture`] with the first `held` of the files on the replica.
+fn fixture_of(held: u32) -> Fixture {
     let raw = MemStore::new();
     let store = Recorder::new(raw.clone());
     let recorder = store.log();
@@ -44,7 +46,9 @@ fn fixture() -> Fixture {
             recorder.len(),
         );
         let t = u64::from(n);
-        put(&store, 0, t, t, &ltx(t, t, 1, fill, Some(origin(n, n))));
+        if n <= held {
+            put(&store, 0, t, t, &ltx(t, t, 1, fill, Some(origin(n, n))));
+        }
     }
     Fixture {
         model,
@@ -195,7 +199,7 @@ fn an_id_whose_commit_a_power_loss_cut_may_cover_its_replacement() {
 }
 
 fn run_with_deleted(f: &Fixture, deleted: &[FileKey]) -> Result<Checked, Violation> {
-    let sent_twice = sent_twice_of(&f.model, &f.recorder, deleted, HAND);
+    let sent_twice = sent_twice_of(&f.model, &f.recorder, deleted);
     check_with(
         &f.model,
         &f.recorder,
@@ -212,8 +216,8 @@ fn run_with_deleted(f: &Fixture, deleted: &[FileKey]) -> Result<Checked, Violati
 /// commits: the same history without that word, or for another key, is the engine's reuse.
 #[test]
 fn a_key_sent_twice_after_an_outside_staged_delete_may_name_two_commits() {
-    let f = fixture();
-    put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 12, Some(origin(3, 3))));
+    let f = fixture_of(2);
+    put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 12, Some(origin(2, 3))));
     for deleted in [vec![], vec![fkey(0, 3, 3)]] {
         let got = run_with_deleted(&f, &deleted).unwrap_err();
         assert!(
@@ -227,8 +231,8 @@ fn a_key_sent_twice_after_an_outside_staged_delete_may_name_two_commits() {
 /// The excuse is for the two contents only: a restore that builds a third database fails.
 #[test]
 fn a_restore_of_a_key_sent_twice_must_build_one_of_its_two_commits() {
-    let f = fixture();
-    put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 99, Some(origin(3, 3))));
+    let f = fixture_of(2);
+    put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 99, Some(origin(2, 3))));
     let got = run_with_deleted(&f, &[fkey(0, 2, 2)]).unwrap_err();
     assert!(matches!(got, Violation::RestoreMismatch { .. }), "{got:?}");
 }
@@ -260,7 +264,7 @@ fn a_frameless_put_that_lands_late_names_the_commit_its_bytes_were_staged_from()
     );
     put(&f.store, 0, 4, 4, &ltx(4, 4, 1, 13, Some(origin(4, 4))));
     put(&f.store, 0, 4, 4, &cap);
-    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 4, 4)], HAND);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 4, 4)]);
     let commits: Vec<Option<CommitId>> = sent
         .iter()
         .flat_map(|s| s.contents.iter().map(|(_, commit)| *commit))
@@ -592,7 +596,6 @@ fn chains_with_contents(
         contents: contents(&f, crate::store::content_digest(bytes)),
         newer: None,
         snapshot: None,
-        past: HAND,
     }];
     let judge = as_of::Judge {
         remote: &remote,
@@ -607,7 +610,8 @@ fn chains_with_contents(
         taint: None,
         nodes: std::cell::OnceCell::new(),
         past_older: std::cell::Cell::new(0),
-        through_older: std::cell::Cell::default(),
+        through_older: std::cell::Cell::new(0),
+        refused_older: std::cell::Cell::new(0),
         restores: &restores,
     };
     let mut out = Checked::default();
@@ -700,10 +704,16 @@ fn older_two() -> Vec<u8> {
     ltx_pages(2, 2, TWO_PAGES[0], Some(origin(1, 1)))
 }
 
+/// The WAL range of the first frame after the WAL was restarted behind [`origin`]'s last.
+fn restarted() -> lsr_ltx::WalOrigin {
+    let first = origin(1, 1);
+    lsr_ltx::WalOrigin::new(first.offset(), first.size(), SALTS.salt1 + 1, SALTS.salt2).unwrap()
+}
+
 /// The newer key 2, then 3 and 4 on it, then the late older put over 2, then a snapshot of 1 to
-/// 4. A restore to 3 still reads key 2 (the snapshot ends past it) and takes page 2 from the
-/// older content: it is judged with the newer bytes put back, so the recorder must still hold
-/// them after the snapshot (docs/decisions/D463.md).
+/// 4. A restore to 3 still reads key 2 (the snapshot ends past it), whose older content ends
+/// where 3 does not start: it is refused, and the refusal is judged with the newer bytes put
+/// back, so the recorder must still hold them after the snapshot (docs/decisions/D463.md).
 #[test]
 fn a_restore_below_a_later_snapshot_still_has_the_newer_bytes() {
     let f = two_page_fixture();
@@ -715,7 +725,7 @@ fn a_restore_below_a_later_snapshot_still_has_the_newer_bytes() {
         4,
         &ltx_pages(1, 4, &[(1, 13), (2, 21)], None),
     );
-    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)], HAND);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
     assert!(
         sent.len() == 1 && sent.iter().all(|s| s.newer.is_some()),
         "{sent:?}"
@@ -726,44 +736,19 @@ fn a_restore_below_a_later_snapshot_still_has_the_newer_bytes() {
     };
     let remote = crate::remote::Bucket::Mem(f.raw.clone());
     let done = check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground).unwrap();
-    assert!(done.restores_through_older.outside_hand > 0, "{done:?}");
+    assert!(done.restores_refused_older > 0, "{done:?}");
+    assert_eq!(done.restores_through_older, 0, "{done:?}");
 }
 
 /// A restore past a key that holds its older content is judged with the newer bytes put back, so
 /// a wrong file later on the same path still fails (docs/decisions/D463.md). Key 2 holds the older
 /// of its two contents, its newer bytes are kept, and file 3 holds a page 1 no commit had. Only key
 /// 2 writes page 2 on the path to 3, so the restore takes page 2 from the key and page 1 from the
-/// wrong file: the repaired copy fixes the one and must still fail on the other.
+/// wrong file: the repaired copy fixes the one and must still fail on the other. File 3 starts a
+/// WAL generation, so nothing shows that key 2 was replaced.
 #[test]
 fn a_wrong_file_past_a_key_holding_its_older_content_still_fails() {
-    let f = two_page_fixture();
-    let older = older_two();
-    let newer = ltx_pages(2, 2, TWO_PAGES[1], Some(origin(2, 2)));
-    put(&f.raw, 0, 2, 2, &older);
-    put(
-        &f.raw,
-        0,
-        3,
-        3,
-        &ltx_pages(3, 3, &[(1, 99)], Some(origin(3, 3))),
-    );
-    let commit = |n: usize| f.model.commits().get(n).map(|rec| rec.id);
-    let sent_twice = [SentTwice {
-        key: fkey(0, 2, 2),
-        contents: vec![
-            (crate::store::content_digest(&newer), commit(2)),
-            (crate::store::content_digest(&older), commit(1)),
-        ],
-        newer: Some(std::sync::Arc::new(newer)),
-        snapshot: None,
-        past: HAND,
-    }];
-    let ground = Ground {
-        sent_twice: &sent_twice,
-        ..Ground::default()
-    };
-    let remote = crate::remote::Bucket::Mem(f.raw.clone());
-    let got = check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground).unwrap_err();
+    let got = with_three(&ltx_pages(3, 3, &[(1, 99)], Some(restarted()))).unwrap_err();
     assert!(
         matches!(
             got,
@@ -776,6 +761,103 @@ fn a_wrong_file_past_a_key_holding_its_older_content_still_fails() {
     );
 }
 
+/// The same with a sound file 3: the restore gives a database no commit made and nothing on its
+/// path shows it, the limit docs/decisions/D718.md records. It is counted.
+#[test]
+fn a_restore_past_a_replaced_key_is_counted_where_the_next_file_starts_a_wal() {
+    let done = with_three(&ltx_pages(3, 3, TWO_PAGES[2], Some(restarted()))).unwrap();
+    assert!(done.restores_through_older > 0, "{done:?}");
+    assert_eq!(done.restores_refused_older, 0, "{done:?}");
+}
+
+/// File 3 continues the WAL past the older content's end, so the restore is refused, which is
+/// right only if the newer content makes the refused files a state a commit made.
+#[test]
+fn a_refused_restore_is_right_only_where_the_newer_content_makes_it_sound() {
+    let done = with_three(&ltx_pages(3, 3, TWO_PAGES[2], Some(origin(3, 3)))).unwrap();
+    assert!(done.restores_refused_older > 0, "{done:?}");
+    assert_eq!(done.restores_through_older, 0, "{done:?}");
+    let got = with_three(&ltx_pages(3, 3, &[(1, 99)], Some(origin(3, 3)))).unwrap_err();
+    assert!(matches!(got, Violation::BugFault { .. }), "{got:?}");
+}
+
+/// A refused restore is judged on as the one with the newer content put back: it must still reach
+/// what the application was told is on the replica.
+#[test]
+fn a_rightly_refused_restore_hides_no_acknowledged_transaction_that_is_gone() {
+    let mut acked = Acked::new();
+    acked.record(txid(4));
+    let three = ltx_pages(3, 3, TWO_PAGES[2], Some(origin(3, 3)));
+    let got = with_three_acked(&three, &acked).unwrap_err();
+    assert!(
+        matches!(
+            got,
+            Violation::LatestLostAck {
+                acked: 4,
+                latest: Some(3)
+            }
+        ),
+        "{got:?}"
+    );
+}
+
+/// Files whose headers line up were refused for nothing, whatever an older content explains.
+#[test]
+fn a_refusal_of_files_that_line_up_is_not_explained() {
+    let f = fixture();
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let files = replica_files(&remote);
+    let older = [OlderHeld {
+        key: fkey(0, 2, 2),
+        held: 0,
+        newer: Some(std::sync::Arc::new(ltx(2, 2, 1, 11, Some(origin(2, 2))))),
+        until: None,
+    }];
+    let seam = [fkey(0, 2, 2), fkey(0, 3, 3)];
+    let built = with_newer(&remote, &files, &older, seam, RestoreTarget::Latest).unwrap();
+    assert!(built.is_none());
+}
+
+/// Two files that do not line up and hold what the recorder saw: nothing explains a refusal.
+#[test]
+fn a_refused_restore_over_files_put_once_fails() {
+    let f = fixture_of(2);
+    put(&f.store, 0, 3, 3, &ltx(3, 3, 1, 12, Some(origin(2, 3))));
+    let got = run(&f, &Acked::new()).unwrap_err();
+    assert!(matches!(got, Violation::BugFault { .. }), "{got:?}");
+}
+
+/// Judges the replica where key 2 holds the older of its two contents, its newer bytes are kept,
+/// and key 3 holds `three`.
+fn with_three(three: &[u8]) -> Result<Checked, Violation> {
+    with_three_acked(three, &Acked::new())
+}
+
+fn with_three_acked(three: &[u8], acked: &Acked) -> Result<Checked, Violation> {
+    let f = two_page_fixture();
+    let older = older_two();
+    let newer = ltx_pages(2, 2, TWO_PAGES[1], Some(origin(2, 2)));
+    put(&f.raw, 0, 2, 2, &older);
+    put(&f.raw, 0, 3, 3, three);
+    drop(block_on(f.raw.delete(&[fkey(0, 4, 4)])));
+    let commit = |n: usize| f.model.commits().get(n).map(|rec| rec.id);
+    let sent_twice = [SentTwice {
+        key: fkey(0, 2, 2),
+        contents: vec![
+            (crate::store::content_digest(&newer), commit(2)),
+            (crate::store::content_digest(&older), commit(1)),
+        ],
+        newer: Some(std::sync::Arc::new(newer)),
+        snapshot: None,
+    }];
+    let ground = Ground {
+        sent_twice: &sent_twice,
+        ..Ground::default()
+    };
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    check_with(&f.model, &f.recorder, &remote, acked, ground)
+}
+
 /// The window past a key holding its older content ends at the first snapshot the bucket took at
 /// or past the key, and stays shut after retention deletes that snapshot (docs/decisions/D463.md).
 #[test]
@@ -784,7 +866,7 @@ fn a_deleted_snapshot_keeps_the_older_content_window_shut() {
     put(&f.store, 9, 1, 2, &ltx(1, 2, 1, 11, None));
     block_on(f.store.delete(&[fkey(9, 1, 2)])).unwrap();
     put(&f.store, 0, 2, 2, &ltx(2, 2, 1, 10, Some(origin(1, 1))));
-    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)], HAND);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
     let [one] = sent.as_slice() else {
         panic!("{sent:?}");
     };
@@ -797,7 +879,7 @@ fn a_deleted_snapshot_keeps_the_older_content_window_shut() {
         panic!("{older:?}");
     };
     assert_eq!(held.until, Some(txid(2)));
-    assert_eq!(held.passes(RestoreTarget::Latest, txid(3)), None);
+    assert!(!held.passes(txid(3)));
 }
 
 /// The recorder keeps a level-0 object's bytes, under each content the key took, until a delete
@@ -882,7 +964,8 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
             taint: None,
             nodes: std::cell::OnceCell::new(),
             past_older: std::cell::Cell::new(0),
-            through_older: std::cell::Cell::default(),
+            through_older: std::cell::Cell::new(0),
+            refused_older: std::cell::Cell::new(0),
             restores: &restores,
         };
         let mut out = Checked::default();
@@ -894,119 +977,6 @@ fn a_stale_file_is_left_out_and_the_chains_beside_it_are_judged() {
     );
     let out = judge(&BTreeSet::from([fkey(0, 3, 3)])).unwrap();
     assert_eq!(out.chains, 1, "the level-1 file's chain alone is left");
-}
-
-/// The replica after the engine's own delete of key 2 (`covered` by a level-1 file or not) and the
-/// landing of its older content, with `then` applied last.
-fn freed(covered: bool, then: impl FnOnce(&Fixture)) -> Fixture {
-    let f = two_page_fixture();
-    if covered {
-        put(
-            &f.store,
-            1,
-            1,
-            3,
-            &ltx_pages(1, 3, &[(1, 12), (2, 21)], None),
-        );
-    }
-    block_on(f.store.delete(&[fkey(0, 2, 2)])).unwrap();
-    put(&f.store, 0, 2, 2, &older_two());
-    then(&f);
-    f
-}
-
-fn is_freed(f: &Fixture) -> bool {
-    let remote = crate::remote::Bucket::Mem(f.raw.clone());
-    freed_by_retention(&f.recorder, &replica_files(&remote), &fkey(0, 2, 2))
-}
-
-/// The conditions of docs/decisions/D716.md for a store with create-only writes: the engine's own
-/// delete of a covered key freed the name, and a file that covers it and was there before the
-/// landing, or a snapshot, still stands.
-#[test]
-fn only_a_name_retention_freed_below_a_standing_merged_file_counts() {
-    assert!(is_freed(&freed(true, |_| ())));
-    // Nothing covered the key when it was deleted: not retention's delete.
-    assert!(!is_freed(&freed(false, |_| ())));
-    // Nor did a merged file written after the landing, which may have read the older content.
-    let late_cover = |f: &Fixture| {
-        put(
-            &f.store,
-            1,
-            1,
-            3,
-            &ltx_pages(1, 3, &[(1, 12), (2, 21)], None),
-        );
-    };
-    assert!(!is_freed(&freed(false, late_cover)));
-    // The merged file is gone, by the engine's delete or by an outside hand.
-    assert!(!is_freed(&freed(true, |f| {
-        block_on(f.store.delete(&[fkey(1, 1, 3)])).unwrap();
-    })));
-    assert!(!is_freed(&freed(true, |f| {
-        block_on(f.raw.delete(&[fkey(1, 1, 3)])).unwrap();
-    })));
-    // Another file made after the landing takes the merged file's place, which a delete then takes.
-    // A snapshot is read from the database and covers the key; a merge may have read the key. Made
-    // after the key stood uncovered, or with the merged file gone by an outside hand, neither does.
-    for level in [2, 9] {
-        let cover = |f: &Fixture| {
-            let bytes = ltx_pages(1, 3, &[(1, 12), (2, 21)], None);
-            put(&f.store, level, 1, 3, &bytes);
-        };
-        let gone = |f: &Fixture| block_on(f.store.delete(&[fkey(1, 1, 3)])).unwrap();
-        let before = freed(true, |f| {
-            cover(f);
-            gone(f);
-        });
-        assert_eq!(is_freed(&before), level == 9, "level {level}");
-        let after = freed(true, |f| {
-            gone(f);
-            cover(f);
-        });
-        assert!(!is_freed(&after), "level {level}");
-        let outside = freed(true, |f| {
-            block_on(f.raw.delete(&[fkey(1, 1, 3)])).unwrap();
-            cover(f);
-        });
-        assert!(!is_freed(&outside), "level {level}");
-    }
-    // The key was never deleted: its name was not free.
-    let f = two_page_fixture();
-    put(
-        &f.store,
-        1,
-        1,
-        3,
-        &ltx_pages(1, 3, &[(1, 12), (2, 21)], None),
-    );
-    put(&f.store, 0, 2, 2, &older_two());
-    assert!(!is_freed(&f));
-}
-
-/// Each limit allows the restores it was accepted for (docs/decisions/D716.md): with create-only
-/// writes a wrong `Latest` is none of them, and a key no limit covers allows nothing.
-#[test]
-fn a_limit_allows_only_the_targets_it_was_accepted_for() {
-    let held = |past| OlderHeld {
-        key: fkey(0, 2, 2),
-        held: 0,
-        newer: None,
-        until: Some(txid(5)),
-        past,
-    };
-    let id = RestoreTarget::Txid(txid(3));
-    let at = RestoreTarget::AsOf(lsr_ltx::Timestamp::from_unix_millis(1));
-    let of = |past: Option<PastKey>| {
-        [RestoreTarget::Latest, id, at].map(|target| held(past).passes(target, txid(3)).is_some())
-    };
-    assert_eq!(of(Some(PastKey::OutsideHand)), [true, true, true]);
-    assert_eq!(of(Some(PastKey::NoCreateOnly)), [true, true, true]);
-    assert_eq!(of(Some(PastKey::FreedByRetention)), [false, true, true]);
-    assert_eq!(of(None), [false, false, false]);
-    let one = held(Some(PastKey::NoCreateOnly));
-    assert_eq!(one.passes(id, txid(2)), None, "at the key itself");
-    assert_eq!(one.passes(id, txid(5)), None, "at the next snapshot");
 }
 
 /// A content the replica held, acknowledged, until a bucket rollback took it is none of the two a
@@ -1023,9 +993,80 @@ fn a_content_a_rollback_took_for_good_is_not_one_of_the_two() {
         put(&f.store, 0, 2, 2, &older_two());
         let third = ltx_pages(2, 2, &[(1, 12), (2, 22)], Some(origin(2, 2)));
         put(&f.store, 0, 2, 2, &third);
-        let sent = sent_twice_of(&f.model, &f.recorder, &[key], HAND);
+        let sent = sent_twice_of(&f.model, &f.recorder, &[key]);
         sent.iter().map(|s| s.contents.len()).collect::<Vec<_>>()
     };
     assert_eq!(contents(true), [2]);
     assert_eq!(contents(false), [3]);
+}
+
+/// Lands `bytes` under `key` from a request that had failed.
+fn land(f: &Fixture, key: FileKey, bytes: &[u8]) {
+    let range = key.range();
+    put(&f.raw, 0, range.min().get(), range.max().get(), bytes);
+    let late = Some((bytes.to_vec(), None, lsr_core::WriteMode::New));
+    f.recorder.landed_late(vec![(key, late)]);
+}
+
+/// An older content that lands late after a rollback took the newer one is told from it: later
+/// files may be built on the one that went. One the engine sends then is its own doing, and a
+/// newer content put after a rollback took the older one is the only one the key may hold
+/// (docs/decisions/D718.md, D724.md). A snapshot the rollback took covers the key no more.
+#[test]
+fn an_older_content_landing_after_a_rollback_took_the_newer_is_one_of_two() {
+    let key = fkey(0, 2, 2);
+    let newer = ltx_pages(2, 2, TWO_PAGES[1], Some(origin(2, 2)));
+    let sent = |then: &dyn Fn(&Fixture)| {
+        let f = two_page_fixture();
+        put(
+            &f.store,
+            9,
+            1,
+            2,
+            &ltx_pages(1, 2, &[(1, 11), (2, 21)], None),
+        );
+        f.recorder.rolled_back(&[key, fkey(9, 1, 2)], true);
+        then(&f);
+        sent_twice_of(&f.model, &f.recorder, &[key])
+    };
+    let late = sent(&|f| land(f, key, &older_two()));
+    let [one] = late.as_slice() else {
+        panic!("{late:?}");
+    };
+    assert_eq!((one.contents.len(), one.snapshot), (2, None));
+    assert!(sent(&|f| put(&f.store, 0, 2, 2, &older_two())).is_empty());
+    assert!(sent(&|f| put(&f.store, 0, 2, 2, &newer)).is_empty());
+    let both = sent(&|f| {
+        land(f, key, &older_two());
+        put(&f.store, 0, 2, 2, &older_two());
+    });
+    assert!(both.is_empty(), "{both:?}");
+}
+
+/// The same with the older content at the newest id: it does not continue the file before it, so
+/// the restore to that id is refused. The model names the older commit there, which landed last,
+/// and the refusal is judged by the newer one's (docs/decisions/D718.md).
+#[test]
+fn a_refusal_at_the_replaced_key_is_judged_by_the_newer_commit() {
+    let f = two_page_fixture();
+    let keys = [fkey(0, 3, 3), fkey(0, 4, 4)];
+    block_on(f.raw.delete(&keys)).unwrap();
+    f.recorder.rolled_back(&keys, true);
+    let older = ltx_pages(3, 3, TWO_PAGES[1], Some(origin(2, 2)));
+    land(&f, fkey(0, 3, 3), &older);
+    let sent = sent_twice_of(&f.model, &f.recorder, &keys);
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let lost = BTreeSet::from([txid(3), txid(4)]);
+    let judge = |sent_twice: &[SentTwice]| {
+        let ground = Ground {
+            sent_twice,
+            lost: &lost,
+            ..Ground::default()
+        };
+        check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground)
+    };
+    let done = judge(&sent).unwrap();
+    assert!(done.restores_refused_older > 0, "{done:?}");
+    let got = judge(&[]).unwrap_err();
+    assert!(matches!(got, Violation::BugFault { .. }), "{got:?}");
 }

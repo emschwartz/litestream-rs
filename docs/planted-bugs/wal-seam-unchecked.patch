@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/ltx_read.rs b/crates/core/src/ltx_read.rs
+index ff4fcd9..1a14c10 100644
+--- a/crates/core/src/ltx_read.rs
++++ b/crates/core/src/ltx_read.rs
+@@ -62,7 +62,7 @@ impl LinkEnd {
+ /// merged file has none, and Go's snapshots name one that older releases let run past the
+ /// snapshot's last transaction.
+ fn level_zero_wal(key: FileKey, header: &Header) -> Option<WalOrigin> {
+-    header.fields().wal.filter(|_| key.level() == Level::ZERO)
++    header.fields().wal.filter(|_| key.level() == Level::ONE)
+ }
+ 
+ /// Two neighbouring files that do not chain.

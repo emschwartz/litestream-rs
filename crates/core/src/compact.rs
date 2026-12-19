@@ -65,7 +65,7 @@ use thiserror::Error;
 use crate::fault::role::{Replica, Role, SMALLEST_WINDOW};
 use crate::fault::{BugSite, Fault};
 use crate::layout::{FileInfo, FileKey, Level};
-use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, Next, ReadFault, check_link};
+use crate::ltx_read::{BrokenLink, LinkEnd, LtxRead, Next, ReadFault, WalSeam, check_link};
 use crate::publish::{Handoff, Open, Parts, Writer};
 use crate::store::{ObjectStore, ReadLen, ReadStream, Rest, StoreError, Upload, WriteMode};
 use crate::sync::Outbound;
@@ -225,6 +225,9 @@ pub enum InputFault {
         /// This input's pre-apply checksum.
         found: DbChecksum,
     },
+    /// The input does not continue the WAL where the one before it ended.
+    #[error(transparent)]
+    WalSeam(#[from] WalSeam),
     /// The page's newest copy is in this input but a later input shrank the
     /// database below it and never rewrote it, which SQLite cannot produce.
     #[error("page {} survives a shrink below it", pgno.get())]
@@ -762,12 +765,15 @@ impl Merge {
         let mut before = &self.first;
         for after in &self.rest {
             if let Some(done) = before.verified
-                && let Err(BrokenLink { expected, found }) =
-                    check_link(LinkEnd::of(&done), &after.header)
+                && let Err(broken) =
+                    check_link(LinkEnd::of(before.key(), &done), after.key(), &after.header)
             {
-                return Err(after
-                    .reader
-                    .fault(InputFault::ChecksumChain { expected, found }));
+                return Err(after.reader.fault(match broken {
+                    BrokenLink::Checksum { expected, found } => {
+                        InputFault::ChecksumChain { expected, found }
+                    }
+                    BrokenLink::Wal(seam) => InputFault::WalSeam(seam),
+                }));
             }
             before = after;
         }

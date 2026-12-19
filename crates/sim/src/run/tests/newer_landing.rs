@@ -76,7 +76,7 @@ fn overwritten(seed: u64, commits: usize, deleted: usize) -> Overwritten {
     let now = crate::history::restored_digest(raw, to).unwrap().unwrap();
     let body = runner.w.remote_recorder.body(&key, first).unwrap();
     let files = crate::oracle::replica_files(raw);
-    let built = crate::oracle::restored_with(raw, &files, (key, &body), to)
+    let built = crate::oracle::restored_with(raw, &files, &[(key, &body)], to)
         .unwrap()
         .expect("the restore before the replace");
     let start = (built.digest, built.reached);
@@ -264,8 +264,7 @@ fn put_twice(first: Put, second: Put) -> Overwritten {
     let at = runner.w.remote_recorder.len();
     let now = put(second);
     let sent =
-        crate::oracle::sent_twice_of(&runner.w.model, &runner.w.remote_recorder, &[key], None)
-            .remove(0);
+        crate::oracle::sent_twice_of(&runner.w.model, &runner.w.remote_recorder, &[key]).remove(0);
     let commits: Vec<_> = sent.contents.iter().map(|(_, commit)| *commit).collect();
     let of = |put: Put| Some(runner.w.model.commits()[put.of].id);
     assert_eq!(commits, [of(first), of(second)]);

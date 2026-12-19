@@ -342,7 +342,8 @@ impl Runner {
     /// From now on the replica's store refuses every create-only commit; the engine's stop on it
     /// is legitimate.
     pub(super) fn refuse_create_only(&mut self) {
-        self.w.refuse_create_only();
+        self.w.remote_raw.refuse_create_only();
+        self.w.no_create_only = true;
         self.expect(StopCause::ConditionalWritesUnsupported);
         self.report.reach.bump("remote.no_create_only");
     }

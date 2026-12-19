@@ -130,7 +130,9 @@ pub struct Judge<'a> {
     pub past_older: std::cell::Cell<u32>,
     /// Those of them judged by the same restore with the newer content put back
     /// ([`Judge::repaired_builds`]).
-    pub through_older: std::cell::Cell<super::Through>,
+    pub through_older: std::cell::Cell<u32>,
+    /// Restores refused because the file after such a key does not continue it.
+    pub refused_older: std::cell::Cell<u32>,
     /// The restores the check shares with the history judge ([`crate::restores`]).
     pub restores: &'a crate::restores::Restores,
 }
@@ -379,37 +381,68 @@ impl Judge<'_> {
         nodes.contains(&digest)
     }
 
-    /// Whether a restore of `target` that reached `reached` passed through the older of two
-    /// contents sent under one key, where a limit allows it
-    /// ([`super::paths::OlderHeld`]), counting it into `past_older`; and if so, whether the same
-    /// restore over a copy of the replica with the newer content put back reaches `reached` and
-    /// builds `want`: then the limit that allows it. A wrong file anywhere else on the path still
-    /// fails it.
+    /// Whether a restore of `target` that reached `reached` passed the older of two contents sent
+    /// under one key, where nothing on the path shows it ([`super::paths::OlderHeld`]), and the
+    /// same restore over a copy of the replica with the newer content put back reaches `reached`
+    /// and builds `want`. A wrong file anywhere else on the path still fails it.
     fn repaired_builds(
         &self,
         target: RestoreTarget,
         reached: Txid,
         want: lsr_history::Digest,
-    ) -> Result<Option<super::PastKey>, Violation> {
+    ) -> Result<bool, Violation> {
         let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
-        let allowed = older
-            .iter()
-            .filter_map(|o| Some((o, o.passes(target, reached)?)));
-        for (one, past) in allowed {
+        for one in older.iter().filter(|o| o.passes(reached)) {
             if let Some(built) = one.repaired(self.remote, self.files, target)?
                 && built.reached == reached
                 && built.digest == want
             {
-                return Ok(Some(past));
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
-    /// Counts a restore of `target` that reached `reached` past a key holding its older content.
-    fn count_past_older(&self, target: RestoreTarget, reached: Txid) -> Result<(), Violation> {
+    /// What a restore of `target` that refused the two files of `seam` builds with the newer
+    /// content put back, when the refusal was right: one of the two holds the older of two
+    /// contents, their headers show it, and this is the commit the model has for the transaction
+    /// it reaches. Where that transaction is the replaced key's own and a bucket rollback took the
+    /// newer content, the model has the commit of the older one, which landed last: the newer
+    /// content's own commit then counts. Inside another writer's range any state does, as for a
+    /// restore that builds one there ([`crate::taint`]).
+    fn rightly_refused(
+        &self,
+        target: RestoreTarget,
+        seam: [FileKey; 2],
+    ) -> Result<Option<crate::restores::Built>, Violation> {
         let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
-        if older.iter().any(|o| o.passes(target, reached).is_some()) {
+        let built = super::with_newer(self.remote, self.files, &older, seam, target)?;
+        Ok(built.filter(|built| {
+            let reached = Some(built.reached);
+            if (self.taint).is_some_and(|(_, span)| span.holds_target(target, reached)) {
+                return true;
+            }
+            let at_the_key = (self.sent_twice.iter())
+                .filter(|sent| seam.contains(&sent.key) && sent.key.range().max() == built.reached)
+                .filter_map(|sent| sent.contents.iter().filter_map(|(_, commit)| *commit).max());
+            (self.cover.get(&built.reached).copied().into_iter())
+                .chain(at_the_key)
+                .filter_map(|id| self.model.rec(id))
+                .any(|commit| self.restores.image(commit) == built.digest)
+        }))
+    }
+
+    /// Writes the counts of restores past a key holding its older content into `out`.
+    pub fn count_into(&self, out: &mut Checked) {
+        out.restores_past_older = self.past_older.get();
+        out.restores_through_older = self.through_older.get();
+        out.restores_refused_older = self.refused_older.get();
+    }
+
+    /// Counts a restore that reached `reached` past a key holding its older content.
+    fn count_past_older(&self, reached: Txid) -> Result<(), Violation> {
+        let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
+        if older.iter().any(|o| o.passes(reached)) {
             self.past_older.set(self.past_older.get().saturating_add(1));
         }
         Ok(())
@@ -433,7 +466,27 @@ impl Judge<'_> {
             Err(Refused::Unusable { key, .. }) if self.damaged.contains(&key) => {
                 return Ok(Answer::Unreadable(key));
             }
-            Err(other) => return Err(bug_fault(format!("restore {target:?}: {other}"))),
+            Err(other) => {
+                let seam = match &other {
+                    Refused::Unusable { key, seam, .. } => seam.map(|before| [before, *key]),
+                    Refused::NoPlan(_) | Refused::Other(_) => None,
+                };
+                let built = match seam {
+                    Some(seam) => self.rightly_refused(target, seam)?,
+                    None => None,
+                };
+                let Some(built) = built else {
+                    return Err(bug_fault(format!("restore {target:?}: {other}")));
+                };
+                // Judged on as what it would have given, so that a refusal hides no acknowledged
+                // file that is gone, and no wrong instant or transaction.
+                self.refused_older
+                    .set(self.refused_older.get().saturating_add(1));
+                return Ok(Answer::Reached {
+                    txid: built.reached,
+                    inside: built.inside,
+                });
+            }
         };
         let reached = done.reached;
         if let Some((taint, span)) = self.taint {
@@ -473,7 +526,7 @@ impl Judge<'_> {
             .ok_or_else(|| {
                 bug_fault(format!("no commit known for transaction {}", reached.get()))
             })?;
-        self.count_past_older(target, reached)?;
+        self.count_past_older(reached)?;
         // Equal digests are equal images. Unequal ones are compared page by page, on a database
         // the restore builds again, to name the first page that differs; an image that differs
         // only in what the comparison ignores (the page size) passes, as it always has.
@@ -481,10 +534,9 @@ impl Judge<'_> {
             && let Ok((_, db)) = crate::restores::run(self.remote, target)?
             && let Some(page) = first_diff(&commit.image, &db)
         {
-            if let Some(past) =
-                self.repaired_builds(target, reached, self.restores.image(commit))?
-            {
-                self.through_older.set(self.through_older.get().and(past));
+            if self.repaired_builds(target, reached, self.restores.image(commit))? {
+                self.through_older
+                    .set(self.through_older.get().saturating_add(1));
                 return Ok(Answer::Reached {
                     txid: reached,
                     inside: done.inside,

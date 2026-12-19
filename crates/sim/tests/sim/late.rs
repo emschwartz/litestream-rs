@@ -489,8 +489,8 @@ fn without_the_outside_delete_no_restore_passes_older_content() {
     .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(report.reach.get("check.txid.past_older"), 0);
     assert_eq!(report.reach.get("history.past_older"), 0);
-    assert_eq!(report.reach.get("check.txid.through_older"), 0);
-    assert_eq!(report.reach.get("history.through_older"), 0);
+    assert_eq!(report.reach.get("check.late_put.unseen"), 0);
+    assert_eq!(report.reach.get("history.late_put.unseen"), 0);
 }
 
 /// On a bucket without create-only writes, a replacing put is held and its process crashes;

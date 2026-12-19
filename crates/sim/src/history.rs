@@ -84,6 +84,8 @@ enum Restored {
     Unjudged,
     /// The restore refused a file inside another writer's range ([`crate::taint`]).
     TaintRefused,
+    /// The restore refused the second of these files for not following the first.
+    Seam([FileKey; 2], String),
 }
 
 fn restore(
@@ -104,6 +106,11 @@ fn restore(
         {
             return Ok(Restored::TaintRefused);
         }
+        Err(Refused::Unusable {
+            key,
+            why,
+            seam: Some(before),
+        }) => return Ok(Restored::Seam([before, key], why)),
         Err(other) => return Err(bug_fault(format!("restore {target:?}: {other}"))),
     };
     Ok(Restored::Content(built.digest, built.reached))
@@ -138,7 +145,9 @@ pub struct History {
     // Restores that reached past one of them, and those judged as the same restore with the
     // newer content put back.
     past_older: u32,
-    through_older: crate::oracle::Through,
+    through_older: u32,
+    // Restores refused because the file after one of them does not continue it.
+    refused_older: u32,
 }
 
 impl History {
@@ -159,7 +168,8 @@ impl History {
             corrupt: std::collections::BTreeSet::new(),
             older: Vec::new(),
             past_older: 0,
-            through_older: crate::oracle::Through::default(),
+            through_older: 0,
+            refused_older: 0,
         }
     }
 
@@ -341,8 +351,7 @@ impl History {
         let Restored::Content(digest, reached) = restored else {
             return Ok(restored);
         };
-        let through = |o: &crate::oracle::OlderHeld| o.passes(target, reached);
-        if !self.older.iter().any(|o| through(o).is_some()) {
+        if !self.older.iter().any(|o| o.passes(reached)) {
             return Ok(restored);
         }
         self.past_older = self.past_older.saturating_add(1);
@@ -350,11 +359,11 @@ impl History {
             return Ok(restored);
         }
         let files = crate::oracle::replica_files(remote);
-        for (one, past) in self.older.iter().filter_map(|o| Some((o, through(o)?))) {
+        for one in self.older.iter().filter(|o| o.passes(reached)) {
             if let Some(built) = one.repaired(remote, &files, target)?
                 && built.reached == reached
             {
-                self.through_older = self.through_older.and(past);
+                self.through_older = self.through_older.saturating_add(1);
                 return Ok(Restored::Content(built.digest, reached));
             }
         }
@@ -399,6 +408,21 @@ impl History {
         taint: Option<crate::taint::Span>,
     ) -> Result<Restored, Violation> {
         let restored = restore(restores, remote, target, damaged, taint)?;
+        if let Restored::Seam(seam, why) = restored {
+            let files = crate::oracle::replica_files(remote);
+            let built = crate::oracle::with_newer(remote, &files, &self.older, seam, target)?;
+            // Inside another writer's range `Self::clean` counts the state by its content.
+            let sound = |b: &crate::restores::Built| {
+                taint.is_some_and(|span| span.holds_target(target, Some(b.reached)))
+                    || !self.log.find(&b.digest).is_empty()
+            };
+            let Some(built) = built.filter(sound) else {
+                return Err(bug_fault(format!("restore {target:?}: {why}")));
+            };
+            // Judged on as what it would have given: the bounds on what a restore may miss hold.
+            self.refused_older = self.refused_older.saturating_add(1);
+            return Ok(Restored::Content(built.digest, built.reached));
+        }
         if let Restored::Content(digest, _) = restored
             && self.corrupt.contains(&digest)
         {
@@ -490,18 +514,8 @@ impl History {
         );
         reach.add("history.unjudged", u64::from(self.unjudged));
         reach.add("history.past_older", u64::from(self.past_older));
-        reach.add(
-            "history.through_older",
-            u64::from(self.through_older.outside_hand),
-        );
-        reach.add(
-            "history.late_put.no_create_only",
-            u64::from(self.through_older.no_create_only),
-        );
-        reach.add(
-            "history.late_put.freed_by_retention",
-            u64::from(self.through_older.freed_by_retention),
-        );
+        reach.add("history.late_put.unseen", u64::from(self.through_older));
+        reach.add("history.late_put.refused", u64::from(self.refused_older));
         reach.add(
             "history.rewinds",
             u64::try_from(self.log.rewinds().len()).unwrap_or(u64::MAX),
