@@ -1323,7 +1323,7 @@ mod levels;
 pub mod lost_restore_points;
 mod paths;
 pub use paths::OlderHeld;
-pub(crate) use paths::{older_held, out_of_line, restored_with, with_newer};
+pub(crate) use paths::{WithNewer, older_held, out_of_line, restored_with, with_newer};
 mod reread;
 mod retention;
 mod witness;
