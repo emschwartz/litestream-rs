@@ -86,11 +86,113 @@ fn a_tick_of_many_requests_fails_as_one_of_many_bytes_does() {
 fn a_boot_that_reads_a_replica_file_whole_fails() {
     let quiet = counts(0, 0, 0);
     let read = counts(10, 8 << 20, 0);
-    let mut spare = Spare::boot(&Profile::DEFAULT, (100, 64 << 20));
+    let mut spare = Spare::boot(&Profile::DEFAULT, (100, 64 << 20), 0);
     assert!(over(
         judged(&read, &quiet, &mut spare),
         Bound::RemoteTickMicros
     ));
+}
+
+/// The replica reads of a boot that cannot confirm the replica's newest file from its ends (D405,
+/// D738): its newest level-0 file, `newest` bytes long, read whole `wholes` times and once in a
+/// compare chunk, then the prefix the recovery reads of it.
+fn boot_reads(newest: u64, wholes: u64) -> RecorderCounts {
+    let prefix = newest.min(READ_PIECE).saturating_add(100);
+    counts(
+        wholes.saturating_add(7),
+        wholes
+            .saturating_mul(newest)
+            .saturating_add(newest.min(COMPARE_CHUNK))
+            .saturating_add(prefix),
+        0,
+    )
+}
+
+fn boot_with(newest: u64) -> Spare {
+    Spare::boot(&Profile::DEFAULT, (1, 1 << 10), newest)
+}
+
+/// The first seed of D738 read a file of 290,059 bytes this way (two whole reads, as the engine
+/// makes them when no read comes back torn), and the reads are past the bound alone.
+#[test]
+fn a_boot_may_read_the_replicas_newest_file_whole_as_the_engine_does() {
+    let quiet = counts(0, 0, 0);
+    let reads = boot_reads(290_059, 2);
+    assert_eq!(reads.read_bytes, 1_132_421);
+    assert!(reads.read_bytes > ALLOWANCE.read());
+    judged(&reads, &quiet, &mut boot_with(290_059)).unwrap();
+    assert!(over(
+        judged(&reads, &quiet, &mut Spare::default()),
+        Bound::RemoteTickMicros
+    ));
+}
+
+/// The checker can fail: with a file that fills more than the read share, one whole read more than
+/// the engine's path makes fails, so does a boot whose replica holds a smaller newest file than the
+/// one it read, and so does a tick that is not a boot or that confirmed the file from its ends.
+#[test]
+fn a_boot_may_not_read_the_replicas_newest_file_more_often_than_the_engine_does() {
+    let quiet = counts(0, 0, 0);
+    let newest = 2 << 20;
+    judged(
+        &boot_reads(newest, BOOT_WHOLE_READS),
+        &quiet,
+        &mut boot_with(newest),
+    )
+    .unwrap();
+    for (reads, spare) in [
+        (boot_reads(newest, BOOT_WHOLE_READS + 1), boot_with(newest)),
+        (boot_reads(newest, BOOT_WHOLE_READS), boot_with(newest / 2)),
+        (boot_reads(newest, BOOT_WHOLE_READS), Spare::default()),
+    ] {
+        assert!(over(
+            judged(&reads, &quiet, &mut { spare }),
+            Bound::RemoteTickMicros
+        ));
+    }
+}
+
+/// The replica's share is read bytes only: a boot that reads its newest file whole twice and
+/// also makes more requests than a tick may, or writes past a slice, fails on those.
+#[test]
+fn a_boots_replica_reads_excuse_no_requests_and_no_writes() {
+    let quiet = counts(0, 0, 0);
+    let newest = 2 << 20;
+    let reads = boot_reads(newest, BOOT_WHOLE_READS);
+    let chatty = RecorderCounts {
+        reads: BASE_REQUESTS + 200,
+        ..reads
+    };
+    let writing = RecorderCounts {
+        written_bytes: ALLOWANCE.written(Store::Remote) + (64 << 10),
+        ..reads
+    };
+    for counts in [chatty, writing] {
+        assert!(over(
+            judged(&counts, &quiet, &mut boot_with(newest)),
+            Bound::RemoteTickMicros
+        ));
+    }
+}
+
+/// What a boot confirms from the ends alone: the same length, the first 100 bytes and the last 25.
+#[test]
+fn copies_match_by_their_length_and_ends() {
+    let ours: Vec<u8> = (0..=255).cycle().take(1000).collect();
+    assert!(same_ends(&ours, &ours));
+    let mut body = ours.clone();
+    body[500] ^= 1;
+    assert!(
+        same_ends(&ours, &body),
+        "a body damaged behind equal ends passes (D272)"
+    );
+    for at in [0, ENDS_HEAD - 1, 1000 - ENDS_TAIL, 999] {
+        let mut other = ours.clone();
+        other[at] ^= 1;
+        assert!(!same_ends(&ours, &other), "{at}");
+    }
+    assert!(!same_ends(&ours, &ours[..999]));
+    assert!(!same_ends(&ours, &[]));
 }
 
 #[test]
@@ -102,7 +204,7 @@ fn staging_is_judged_on_its_own_bound_and_spare() {
         Bound::StagingTickMicros
     ));
     let read = counts(4, 32 << 20, 0);
-    let mut spare = Spare::boot(&Profile::DEFAULT, (1, 16 << 20));
+    let mut spare = Spare::boot(&Profile::DEFAULT, (1, 16 << 20), 0);
     judged(&quiet, &read, &mut spare).unwrap();
     assert!(over(
         judged(&quiet, &read, &mut spare),
