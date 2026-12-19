@@ -2106,7 +2106,8 @@ impl Runner {
     /// they were reported as a stall.
     fn degraded_expected(&self, cause: DegradedCause) -> Result<(), Violation> {
         let expected = cause.stop().is_none_or(|stop| self.stop_expected(stop))
-            || self.foreign_input_refused(cause);
+            || self.foreign_input_refused(cause)
+            || self.replaced_input_refused(cause)?;
         if cause != DegradedCause::Bug && expected {
             Ok(())
         } else {
@@ -2755,6 +2756,30 @@ impl Runner {
             self.w.taint.corrupt_excused();
         }
         excused
+    }
+
+    /// Whether maintenance waits because the level-0 file its merge named does not line up with the
+    /// one before it, by their headers, and one of the two holds the older of two contents sent
+    /// under its key (`docs/decisions/D718.md`).
+    fn replaced_input_refused(&self, cause: DegradedCause) -> Result<bool, Violation> {
+        let maintenance = self.actor.degraded(Task::Maintenance);
+        let Some(key) = self.corrupt_input.filter(|_| {
+            cause == DegradedCause::RemoteCorrupt && maintenance.is_some_and(|d| d.cause == cause)
+        }) else {
+            return Ok(false);
+        };
+        let files = crate::oracle::replica_files(&self.w.remote_raw);
+        let before = files.iter().find(|file| {
+            file.key.level() == key.level()
+                && file.key.range().max().next() == Some(key.range().min())
+        });
+        let (Some(before), true) = (before, files.iter().any(|file| file.key == key)) else {
+            return Ok(false);
+        };
+        let seam = [before.key, key];
+        let older = crate::oracle::older_held(&self.w.remote_raw, &files, &self.w.sent_twice())?;
+        Ok(older.iter().any(|one| seam.contains(&one.key))
+            && crate::oracle::out_of_line(&self.w.remote_raw, &files, seam)?)
     }
 
     /// Whether the merge that named `key` refused a file the other writer put, for a page its own

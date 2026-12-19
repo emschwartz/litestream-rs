@@ -77,7 +77,6 @@ fn runner(seed: u64, no_create_only: bool, ladder: Option<crate::ladder::Ladder>
     let opts = Opts {
         remote_s3: true,
         no_create_only,
-        allow_stop: true,
         ladder,
         ..Opts::default()
     };
@@ -180,6 +179,9 @@ fn with_the_merged_file_deleted_by_hand_latest_is_refused() {
 fn a_refusal_across_the_landing_is_explained_by_it() {
     let mut r = between_two_deletes(false);
     let began = r.w.remote_recorder.len();
+    let seam = [2, 3].map(|id| crate::testkit::fkey(0, id, id));
+    // Retention deleted the new 2 in this restore's life, and nothing else happened to it.
+    assert!(!r.seam_explained(to(3), 0, seam).unwrap());
     apply(&mut r, &[Op::LandLate(0)]);
     let after = r.w.remote_recorder.len();
     let key = |id: u64| crate::testkit::fkey(0, id, id);

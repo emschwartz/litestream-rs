@@ -513,9 +513,11 @@ impl Runner {
     }
 
     /// Whether a restore that lived since recorder event `began` was right to refuse the two files
-    /// of `seam`: one is a key sent with two contents, and either it holds the older one now and
-    /// the restore with the newer put back builds a state a commit made, or the replica changed
-    /// the key during the restore's life, so that the restore may have read either content.
+    /// of `seam`. One is a key sent with two contents, and one of these holds:
+    /// - the replica changed one of the two during the restore's life, and a key sent twice held
+    ///   its older content at some moment of it, which the restore may have read;
+    /// - nothing changed, and the headers and the restore with the newer content put back say
+    ///   that the refusal is right ([`crate::oracle::with_newer`]).
     pub(super) fn seam_explained(
         &self,
         target: RestoreTarget,
@@ -523,14 +525,21 @@ impl Runner {
         seam: [FileKey; 2],
     ) -> Result<bool, Violation> {
         let sent = self.w.sent_twice();
-        let of = |key: &FileKey| seam.contains(key) && sent.iter().any(|sent| sent.key == *key);
         let events = self.w.remote_recorder.events();
         let changed = events.iter().skip(began).any(|event| match event {
-            RecorderEvent::Put { key, .. } => of(key),
-            RecorderEvent::Delete { keys, .. } => keys.iter().any(of),
+            RecorderEvent::Put { key, .. } => seam.contains(key),
+            RecorderEvent::Delete { keys, .. } => keys.iter().any(|key| seam.contains(key)),
         });
         if changed {
-            return Ok(true);
+            return Ok(sent.iter().any(|one| {
+                let newest = one.contents.iter().filter_map(|(_, commit)| *commit).max();
+                let older = |content: &u64| {
+                    one.contents
+                        .iter()
+                        .any(|(digest, commit)| digest == content && *commit < newest)
+                };
+                seam.contains(&one.key) && held_since(&events, began, &one.key).any(|d| older(&d))
+            }));
         }
         let remote = &self.w.remote_raw;
         let files = crate::oracle::replica_files(remote);
@@ -739,4 +748,24 @@ const fn refused_by_deletes(outcome: &PlanOutcome) -> bool {
         | PlanOutcome::AsOfInsideFile { .. }
         | PlanOutcome::MalformedSnapshot { .. } => false,
     }
+}
+
+/// The contents `key` held at recorder event `began` and took after it.
+fn held_since<'a>(
+    events: &'a [RecorderEvent],
+    began: usize,
+    key: &'a FileKey,
+) -> impl Iterator<Item = u64> + 'a {
+    let (before, after) = events.split_at(began.min(events.len()));
+    let put = move |event: &RecorderEvent| match event {
+        RecorderEvent::Put {
+            key: put, digest, ..
+        } if put == key => Some(Some(*digest)),
+        RecorderEvent::Delete { keys, .. } if keys.contains(key) => Some(None),
+        RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
+    };
+    let at_start = before.iter().rev().find_map(put).flatten();
+    at_start
+        .into_iter()
+        .chain(after.iter().filter_map(move |event| put(event).flatten()))
 }

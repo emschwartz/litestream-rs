@@ -403,17 +403,18 @@ impl Judge<'_> {
         Ok(false)
     }
 
-    /// Whether a restore of `target` was right to refuse the two files of `seam`: one holds the
-    /// older of two contents, and with the newer put back the restore builds the commit the model
-    /// has for the transaction it reaches.
-    fn refusal_is_right(
+    /// What a restore of `target` that refused the two files of `seam` builds with the newer
+    /// content put back, when the refusal was right: one of the two holds the older of two
+    /// contents, their headers show it, and this is the commit the model has for the transaction
+    /// it reaches.
+    fn rightly_refused(
         &self,
         target: RestoreTarget,
         seam: [FileKey; 2],
-    ) -> Result<bool, Violation> {
+    ) -> Result<Option<crate::restores::Built>, Violation> {
         let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
         let built = super::with_newer(self.remote, self.files, &older, seam, target)?;
-        Ok(built.is_some_and(|built| {
+        Ok(built.filter(|built| {
             self.cover
                 .get(&built.reached)
                 .and_then(|id| self.model.rec(*id))
@@ -455,16 +456,27 @@ impl Judge<'_> {
             Err(Refused::Unusable { key, .. }) if self.damaged.contains(&key) => {
                 return Ok(Answer::Unreadable(key));
             }
-            Err(Refused::Unusable {
-                key,
-                seam: Some(before),
-                ..
-            }) if self.refusal_is_right(target, [before, key])? => {
+            Err(other) => {
+                let seam = match &other {
+                    Refused::Unusable { key, seam, .. } => seam.map(|before| [before, *key]),
+                    Refused::NoPlan(_) | Refused::Other(_) => None,
+                };
+                let built = match seam {
+                    Some(seam) => self.rightly_refused(target, seam)?,
+                    None => None,
+                };
+                let Some(built) = built else {
+                    return Err(bug_fault(format!("restore {target:?}: {other}")));
+                };
+                // Judged on as what it would have given, so that a refusal hides no acknowledged
+                // file that is gone, and no wrong instant or transaction.
                 self.refused_older
                     .set(self.refused_older.get().saturating_add(1));
-                return Ok(Answer::Unreadable(key));
+                return Ok(Answer::Reached {
+                    txid: built.reached,
+                    inside: built.inside,
+                });
             }
-            Err(other) => return Err(bug_fault(format!("restore {target:?}: {other}"))),
         };
         let reached = done.reached;
         if let Some((taint, span)) = self.taint {

@@ -411,11 +411,12 @@ impl History {
         if let Restored::Seam(seam, why) = restored {
             let files = crate::oracle::replica_files(remote);
             let built = crate::oracle::with_newer(remote, &files, &self.older, seam, target)?;
-            if built.is_none_or(|built| self.log.find(&built.digest).is_empty()) {
+            let Some(built) = built.filter(|b| !self.log.find(&b.digest).is_empty()) else {
                 return Err(bug_fault(format!("restore {target:?}: {why}")));
-            }
+            };
+            // Judged on as what it would have given: the bounds on what a restore may miss hold.
             self.refused_older = self.refused_older.saturating_add(1);
-            return Ok(Restored::Unjudged);
+            return Ok(Restored::Content(built.digest, built.reached));
         }
         if let Restored::Content(digest, _) = restored
             && self.corrupt.contains(&digest)

@@ -125,24 +125,39 @@ impl OlderHeld {
         let Some(next) = rest.next().filter(|next| next.level() == Level::ZERO) else {
             return Ok(true);
         };
-        let wal = |key: &FileKey| -> Result<Option<WalOrigin>, Violation> {
-            let bytes = read_whole(remote, files, key)?;
-            let header = bytes
-                .first_chunk::<HEADER_LEN>()
-                .and_then(|raw| Header::decode(raw).ok())
-                .ok_or_else(|| bug_fault(format!("the header of {key:?} does not decode")))?;
-            Ok(header.fields().wal)
-        };
-        let Some(starts) = wal(next)? else {
-            return Ok(true);
-        };
-        let first_frame = u64::try_from(lsr_wal::HEADER_LEN).unwrap_or(u64::MAX);
-        let follows = wal(&self.key)?.is_some_and(|held| {
-            held.salts() == starts.salts()
-                && held.offset().checked_add(held.size()) == Some(starts.offset())
-        });
-        Ok(starts.offset() <= first_frame || follows)
+        Ok(!out_of_line(remote, files, [self.key, *next])?)
     }
+}
+
+/// Whether the headers of two neighbouring level-0 files show that one was replaced: the second
+/// starts past the WAL's first frame, and not where the first ends under the same salts. Read
+/// from the replica's bytes, not from what the engine said of them.
+///
+/// # Errors
+/// A bug fault when a file is not listed, or its header does not decode.
+pub(crate) fn out_of_line(
+    remote: &crate::remote::Bucket,
+    files: &[FileInfo],
+    [first, second]: [FileKey; 2],
+) -> Result<bool, Violation> {
+    let wal = |key: &FileKey| -> Result<Option<WalOrigin>, Violation> {
+        let bytes = read_whole(remote, files, key)?;
+        let header = bytes
+            .first_chunk::<HEADER_LEN>()
+            .and_then(|raw| Header::decode(raw).ok())
+            .ok_or_else(|| bug_fault(format!("the header of {key:?} does not decode")))?;
+        Ok(header.fields().wal)
+    };
+    if first.level() != Level::ZERO || second.level() != Level::ZERO {
+        return Ok(false);
+    }
+    let (Some(held), Some(starts)) = (wal(&first)?, wal(&second)?) else {
+        return Ok(false);
+    };
+    let first_frame = u64::try_from(lsr_wal::HEADER_LEN).unwrap_or(u64::MAX);
+    let follows = held.salts() == starts.salts()
+        && held.offset().checked_add(held.size()) == Some(starts.offset());
+    Ok(starts.offset() > first_frame && !follows)
 }
 
 /// The files a restore to `reached` applies, in order, by the planner's own choice.
@@ -175,8 +190,9 @@ fn read_whole(
 }
 
 /// What a restore of `target` that refused the two files of `seam` builds once every key of
-/// `older` holds its newer content: the refusal is right when one of the two is such a key and
-/// this is a state a commit made. `None` when neither is, or that restore fails.
+/// `older` holds its newer content: the refusal is right when one of the two is such a key, their
+/// headers do not line up, and this is a state a commit made. `None` when one of the first two
+/// is not so, or that restore fails.
 ///
 /// # Errors
 /// As [`restored_with`].
@@ -187,7 +203,7 @@ pub(crate) fn with_newer(
     seam: [FileKey; 2],
     target: RestoreTarget,
 ) -> Result<Option<crate::restores::Built>, Violation> {
-    if !older.iter().any(|one| seam.contains(&one.key)) {
+    if !older.iter().any(|one| seam.contains(&one.key)) || !out_of_line(remote, files, seam)? {
         return Ok(None);
     }
     let newer: Vec<(FileKey, &[u8])> = older
@@ -342,9 +358,11 @@ impl Judge<'_> {
             // A file the replica was sent two contents for may hold the older: the chain it is in
             // builds another database, or is refused where the file after it shows that.
             let older = self.older_in(chain)?;
-            if let Some(held) = &older
-                && held.unseen(self.remote, self.files, chain)?
-            {
+            let mut unseen = false;
+            for held in &older {
+                unseen |= held.unseen(self.remote, self.files, chain)?;
+            }
+            if unseen {
                 excused = excused.saturating_add(1);
                 continue;
             }
@@ -365,7 +383,11 @@ impl Judge<'_> {
                 Err(RestoreError::File {
                     key,
                     fault: FileFault::WalSeam(seam),
-                }) if older.is_some_and(|held| [seam.previous, key].contains(&held.key)) => {
+                }) if older
+                    .iter()
+                    .any(|held| [seam.previous, key].contains(&held.key))
+                    && out_of_line(self.remote, self.files, [seam.previous, key])? =>
+                {
                     excused = excused.saturating_add(1);
                     continue;
                 }
@@ -403,11 +425,12 @@ impl Judge<'_> {
         Ok(())
     }
 
-    /// The first file of `chain` that holds, as the replica has it now, the older of its two
+    /// The files of `chain` that hold, as the replica has them now, the older of their two
     /// contents.
-    fn older_in(&self, chain: &[FileKey]) -> Result<Option<OlderHeld>, Violation> {
-        let older = older_held(self.remote, self.files, self.sent_twice)?;
-        Ok(older.into_iter().find(|one| chain.contains(&one.key)))
+    fn older_in(&self, chain: &[FileKey]) -> Result<Vec<OlderHeld>, Violation> {
+        let mut older = older_held(self.remote, self.files, self.sent_twice)?;
+        older.retain(|one| chain.contains(&one.key));
+        Ok(older)
     }
 
     /// A fresh store holding `chain`'s files, each with the bytes and the created-at time the

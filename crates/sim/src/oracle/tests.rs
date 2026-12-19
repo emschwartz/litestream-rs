@@ -781,6 +781,43 @@ fn a_refused_restore_is_right_only_where_the_newer_content_makes_it_sound() {
     assert!(matches!(got, Violation::BugFault { .. }), "{got:?}");
 }
 
+/// A refused restore is judged on as the one with the newer content put back: it must still reach
+/// what the application was told is on the replica.
+#[test]
+fn a_rightly_refused_restore_hides_no_acknowledged_transaction_that_is_gone() {
+    let mut acked = Acked::new();
+    acked.record(txid(4));
+    let three = ltx_pages(3, 3, TWO_PAGES[2], Some(origin(3, 3)));
+    let got = with_three_acked(&three, &acked).unwrap_err();
+    assert!(
+        matches!(
+            got,
+            Violation::LatestLostAck {
+                acked: 4,
+                latest: Some(3)
+            }
+        ),
+        "{got:?}"
+    );
+}
+
+/// Files whose headers line up were refused for nothing, whatever an older content explains.
+#[test]
+fn a_refusal_of_files_that_line_up_is_not_explained() {
+    let f = fixture();
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let files = replica_files(&remote);
+    let older = [OlderHeld {
+        key: fkey(0, 2, 2),
+        held: 0,
+        newer: Some(std::sync::Arc::new(ltx(2, 2, 1, 11, Some(origin(2, 2))))),
+        until: None,
+    }];
+    let seam = [fkey(0, 2, 2), fkey(0, 3, 3)];
+    let built = with_newer(&remote, &files, &older, seam, RestoreTarget::Latest).unwrap();
+    assert!(built.is_none());
+}
+
 /// Two files that do not line up and hold what the recorder saw: nothing explains a refusal.
 #[test]
 fn a_refused_restore_over_files_put_once_fails() {
@@ -793,6 +830,10 @@ fn a_refused_restore_over_files_put_once_fails() {
 /// Judges the replica where key 2 holds the older of its two contents, its newer bytes are kept,
 /// and key 3 holds `three`.
 fn with_three(three: &[u8]) -> Result<Checked, Violation> {
+    with_three_acked(three, &Acked::new())
+}
+
+fn with_three_acked(three: &[u8], acked: &Acked) -> Result<Checked, Violation> {
     let f = two_page_fixture();
     let older = older_two();
     let newer = ltx_pages(2, 2, TWO_PAGES[1], Some(origin(2, 2)));
@@ -814,7 +855,7 @@ fn with_three(three: &[u8]) -> Result<Checked, Violation> {
         ..Ground::default()
     };
     let remote = crate::remote::Bucket::Mem(f.raw.clone());
-    check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground)
+    check_with(&f.model, &f.recorder, &remote, acked, ground)
 }
 
 /// The window past a key holding its older content ends at the first snapshot the bucket took at
