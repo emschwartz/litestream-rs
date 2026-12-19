@@ -108,16 +108,16 @@ fn without_create_only_writes_latest_is_refused() {
         );
         assert_eq!(gives(&r, to(3)), Gives::Seam { at: 3 }, "seed {seed}");
         assert_eq!(gives(&r, to(1)), Gives::AState, "seed {seed}");
+        apply(&mut r, &[Op::Restore]);
     }
 }
 
-/// A store with create-only writes: the old put of 2 takes the name retention freed, beside 3 and
-/// 4 and under the merged file over all three.
-#[test]
-fn after_retention_freed_the_name_a_later_id_is_refused_and_latest_is_right() {
+/// The put of 2 is on its way, and retention has deleted the new 2 and left 3, under the merged
+/// file over both and 4.
+fn between_two_deletes(no_create_only: bool) -> Runner {
     let ladder =
         crate::ladder::Ladder::new(vec![2525, 26_090], 277_039, 400_000, Some(16_256), 1000);
-    let mut r = runner(11778, false, ladder);
+    let mut r = runner(11778, no_create_only, ladder);
     let mut ops = vec![Op::UntilPublished, Op::Tick];
     ops.extend(reused());
     ops.extend([
@@ -142,11 +142,52 @@ fn after_retention_freed_the_name_a_later_id_is_refused_and_latest_is_right() {
         !held(&r, 2) && held(&r, 3),
         "retention stopped between them"
     );
+    r
+}
+
+/// A store with create-only writes: the old put of 2 takes the name retention freed.
+#[test]
+fn after_retention_freed_the_name_a_later_id_is_refused_and_latest_is_right() {
+    let mut r = between_two_deletes(false);
     apply(&mut r, &[Op::LandLate(0)]);
     assert!(held(&r, 2), "the old put took the freed name");
     assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
     assert_eq!(gives(&r, to(3)), Gives::Seam { at: 3 });
     assert_eq!(gives(&r, to(1)), Gives::AState);
+    apply(&mut r, &[Op::Restore]);
+}
+
+/// The same, and an outside hand then deletes the merged file: `Latest` reads the old 2 and the
+/// new 3, and is refused.
+#[test]
+fn with_the_merged_file_deleted_by_hand_latest_is_refused() {
+    let mut r = between_two_deletes(false);
+    apply(&mut r, &[Op::LandLate(0)]);
+    let merged: Vec<FileKey> = crate::oracle::replica_files(&r.w.remote_raw)
+        .iter()
+        .map(|f| f.key)
+        .filter(|k| k.level() != Level::ZERO && k.range().max().get() >= 2)
+        .collect();
+    r.w.remote_delete(&merged).unwrap();
+    assert_eq!(gives(&r, RestoreTarget::Latest), Gives::Seam { at: 3 });
+    apply(&mut r, &[Op::Restore]);
+}
+
+/// A restore polled across the landing can read the old file where its start read the new one. Its
+/// refusal is explained by the landing, and by nothing once the landing was before it began and
+/// the key is another.
+#[test]
+fn a_refusal_across_the_landing_is_explained_by_it() {
+    let mut r = between_two_deletes(false);
+    let began = r.w.remote_recorder.len();
+    apply(&mut r, &[Op::LandLate(0)]);
+    let after = r.w.remote_recorder.len();
+    let key = |id: u64| crate::testkit::fkey(0, id, id);
+    let explained = |began, seam| r.seam_explained(to(3), began, seam).unwrap();
+    assert!(explained(began, [key(2), key(3)]));
+    assert!(explained(after, [key(2), key(3)]));
+    assert!(!explained(began, [key(3), key(4)]));
+    assert!(!explained(after, [key(3), key(4)]));
 }
 
 /// The same, with the merged file over the reused id 5 gone too: the store took it at a wrong size,
@@ -224,6 +265,7 @@ fn with_the_merged_file_gone_latest_is_refused_and_no_merge_takes_the_old_file()
     const LEVEL_ONE: i64 = 2525;
     let mut r = no_merged_file_left();
     assert_eq!(gives(&r, RestoreTarget::Latest), Gives::Seam { at: 6 });
+    apply(&mut r, &[Op::Restore]);
     let mut tries: Vec<i64> = Vec::new();
     let mut seen = maintenance(&r).map_or(0, |d| d.retries);
     for _ in 0..20 {
@@ -289,4 +331,90 @@ fn the_next_snapshot_clears_the_refused_restore_and_a_restart_lets_the_merge_go_
     assert_eq!(maintenance(&r), None);
     assert!(!held(&r, 5) && !merged_the_old_file(&r));
     assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
+}
+
+/// An operator need not wait for the schedule: a stop that ends with a forced snapshot makes the
+/// latest state right.
+#[test]
+fn a_forced_snapshot_clears_the_refused_restore_at_once() {
+    let mut r = no_merged_file_left();
+    assert_eq!(gives(&r, RestoreTarget::Latest), Gives::Seam { at: 6 });
+    apply(&mut r, &[Op::ShutdownWithSnapshot]);
+    assert!(snapshot_past(&r, 6));
+    assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
+}
+
+/// A store without create-only writes whose replica has no snapshot yet when the old put of 2
+/// replaces the new one. The first snapshot is merged from the replica's files when staging holds
+/// them no longer (docs/decisions/D205.md).
+fn replaced_before_the_first_snapshot(new_wal: bool) -> Runner {
+    let ladder =
+        crate::ladder::Ladder::new(vec![2525, 26_090], 277_039, 400_000, Some(16_256), 1000);
+    let mut r = runner(1, true, ladder);
+    let mut ops = vec![
+        commit(),
+        Op::UntilPublished,
+        Op::OtherProcessReader { begin: true },
+    ];
+    ops.extend(reused());
+    ops.extend([Op::UntilPublished, Op::OtherProcessReader { begin: false }]);
+    if new_wal {
+        ops.extend([
+            Op::ClockJump(120_000),
+            Op::Tick,
+            Op::Tick,
+            Op::OtherProcessCheckpoint(crate::sqlite::OtherProcessMode::Truncate),
+        ]);
+    }
+    ops.extend([commit(), Op::UntilPublished, commit(), Op::UntilPublished]);
+    ops.push(Op::LandLate(0));
+    apply(&mut r, &ops);
+    r
+}
+
+/// The level-9 file the engine published first after its staging directory was lost.
+fn first_snapshot(r: &mut Runner) -> FileKey {
+    apply(r, &[Op::EnvFault(EnvFault::WipeStaging)]);
+    for _ in 0..10 {
+        apply(
+            r,
+            &[
+                commit(),
+                Op::UntilPublished,
+                Op::ClockJump(3000),
+                Op::Tick,
+                Op::Tick,
+            ],
+        );
+        let files = crate::oracle::replica_files(&r.w.remote_raw);
+        if let Some(file) = files.iter().find(|f| f.key.level().is_snapshot()) {
+            return file.key;
+        }
+    }
+    panic!("no snapshot in ten rounds");
+}
+
+/// The merge meets the two files and publishes nothing, and the snapshot that follows is read
+/// from the database: the old content stays out of every later file, and the latest state is
+/// right again.
+#[test]
+fn the_first_snapshot_does_not_take_the_old_file_in() {
+    let mut r = replaced_before_the_first_snapshot(false);
+    assert_eq!(gives(&r, RestoreTarget::Latest), Gives::Seam { at: 3 });
+    let snapshot = first_snapshot(&mut r);
+    let reached = RestoreTarget::Txid(snapshot.range().max());
+    assert_eq!(gives(&r, reached), Gives::AState);
+    assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
+}
+
+/// Where the file after the old one starts a WAL generation, nothing shows the replacement: the
+/// first snapshot takes the old content in, and stays wrong after retention deletes the old file.
+/// This is the limit docs/decisions/D718.md records; a change that closes it changes this test.
+#[test]
+fn where_the_next_file_starts_a_wal_the_first_snapshot_takes_the_old_file_in() {
+    let mut r = replaced_before_the_first_snapshot(true);
+    assert_eq!(gives(&r, RestoreTarget::Latest), Gives::Wrong);
+    let snapshot = first_snapshot(&mut r);
+    let reached = RestoreTarget::Txid(snapshot.range().max());
+    assert_eq!(gives(&r, reached), Gives::Wrong);
 }

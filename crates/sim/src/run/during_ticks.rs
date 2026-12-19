@@ -47,8 +47,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use lsr_core::{
-    AsOfInside, Entropy, FileKey, Level, MemSink, PlanOutcome, RestoreError, RestoreOptions,
-    RestoreTarget, Restored, SeededEntropy, restore_noting,
+    AsOfInside, Entropy, FileFault, FileKey, Level, MemSink, PlanOutcome, RestoreError,
+    RestoreOptions, RestoreTarget, Restored, SeededEntropy, restore_noting,
 };
 use lsr_history::Digest;
 use lsr_ltx::{Timestamp, Txid};
@@ -344,6 +344,13 @@ impl Runner {
                         self.report.reach.bump("restore.during.unjudged");
                         Ok(())
                     }
+                    RestoreError::File {
+                        key,
+                        fault: FileFault::WalSeam(seam),
+                    } if self.seam_explained(target, active.began, [seam.previous, *key])? => {
+                        self.report.reach.bump("restore.during.seam_refused");
+                        Ok(())
+                    }
                     RestoreError::Inventory(_)
                     | RestoreError::NoPlan(_)
                     | RestoreError::Store(_)
@@ -385,13 +392,7 @@ impl Runner {
                         return Ok(());
                     }
                     if restored.reached() == *began
-                        && self.older_landing_explains(
-                            target,
-                            active.began,
-                            *began,
-                            Some(*want),
-                            digest,
-                        )?
+                        && self.older_landing_explains(active.began, *began, Some(*want), digest)?
                     {
                         self.report.reach.bump("restore.during.older_landed");
                         return Ok(());
@@ -443,7 +444,6 @@ impl Runner {
                 }
                 let excused = (differs || self.w.history.log().find(&digest).is_empty())
                     && self.older_landing_explains(
-                        target,
                         active.began,
                         got,
                         differs.then_some(*began),
@@ -512,11 +512,36 @@ impl Runner {
             })
     }
 
-    /// Whether a restore of `target` (`Latest` or a transaction) that reached `got` and built
+    /// Whether a restore that lived since recorder event `began` was right to refuse the two files
+    /// of `seam`: one is a key sent with two contents, and either it holds the older one now and
+    /// the restore with the newer put back builds a state a commit made, or the replica changed
+    /// the key during the restore's life, so that the restore may have read either content.
+    pub(super) fn seam_explained(
+        &self,
+        target: RestoreTarget,
+        began: usize,
+        seam: [FileKey; 2],
+    ) -> Result<bool, Violation> {
+        let sent = self.w.sent_twice();
+        let of = |key: &FileKey| seam.contains(key) && sent.iter().any(|sent| sent.key == *key);
+        let events = self.w.remote_recorder.events();
+        let changed = events.iter().skip(began).any(|event| match event {
+            RecorderEvent::Put { key, .. } => of(key),
+            RecorderEvent::Delete { keys, .. } => keys.iter().any(of),
+        });
+        if changed {
+            return Ok(true);
+        }
+        let remote = &self.w.remote_raw;
+        let files = crate::oracle::replica_files(remote);
+        let older = crate::oracle::older_held(remote, &files, &sent)?;
+        let built = crate::oracle::with_newer(remote, &files, &older, seam, target)?;
+        Ok(built.is_some_and(|built| !self.w.history.log().find(&built.digest).is_empty()))
+    }
+
+    /// Whether a restore of `Latest` or a transaction that reached `got` and built
     /// `digest` is explained by a put in doubt that landed late over a key sent with two contents,
-    /// where a limit allows `target` to read it ([`crate::oracle::OlderHeld::allows`]: an outside
-    /// deletion of staging, docs/decisions/D435.md, or an earlier process's put,
-    /// docs/decisions/D716.md): the key holds the older content now
+    /// where no file on the path shows it (docs/decisions/D718.md): the key holds the older content now
     /// ([`crate::oracle::older_held`]) at or below `got`, with no snapshot between that the
     /// restore would start from instead; `digest` is what a restore to `got` builds from the
     /// replica as it stands; and that restore with the key's newer content put back builds
@@ -530,7 +555,6 @@ impl Runner {
     /// A bug fault when the replica cannot be read or the repair's restore cannot run.
     pub(super) fn older_landing_explains(
         &self,
-        target: RestoreTarget,
         began: usize,
         got: Txid,
         differs: Option<Digest>,
@@ -546,8 +570,7 @@ impl Runner {
             })
         };
         let on_path = older.iter().filter(|o| {
-            o.allows(target).is_some()
-                && o.key.range().max() <= got
+            o.key.range().max() <= got
                 && o.until.is_none_or(|until| got < until)
                 && (differs.is_none() || landed(o))
         });
@@ -635,7 +658,7 @@ impl Runner {
                 continue;
             };
             let now = crate::history::restored_digest(remote, to)?;
-            let before = crate::oracle::restored_with(remote, &files, (key, &body), to)?;
+            let before = crate::oracle::restored_with(remote, &files, &[(key, &body)], to)?;
             if now.is_ok_and(|built| built == got)
                 && before.is_some_and(|built| (built.digest, built.reached) == start)
             {

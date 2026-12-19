@@ -84,14 +84,10 @@ fn a_restore_across_the_landing_whose_repair_gives_its_start_is_explained() {
     let (runner, _, at, got, now, start) = landed();
     assert!(
         runner
-            .older_landing_explains(RestoreTarget::Latest, at, got, Some(start), now)
+            .older_landing_explains(at, got, Some(start), now)
             .unwrap()
     );
-    assert!(
-        runner
-            .older_landing_explains(RestoreTarget::Latest, at, got, None, now)
-            .unwrap()
-    );
+    assert!(runner.older_landing_explains(at, got, None, now).unwrap());
 }
 
 /// Pages a restore of the replica as it stands does not build.
@@ -101,14 +97,10 @@ fn pages_the_replica_does_not_give_are_not_explained() {
     let other = Digest::of_pages(512, std::iter::once(&[7_u8; 512][..]));
     assert!(
         !runner
-            .older_landing_explains(RestoreTarget::Latest, at, got, Some(start), other)
+            .older_landing_explains(at, got, Some(start), other)
             .unwrap()
     );
-    assert!(
-        !runner
-            .older_landing_explains(RestoreTarget::Latest, at, got, None, other)
-            .unwrap()
-    );
+    assert!(!runner.older_landing_explains(at, got, None, other).unwrap());
 }
 
 /// A restore that began after the older content landed saw it at its start: a difference from
@@ -119,12 +111,12 @@ fn a_difference_from_a_start_after_the_landing_is_not_explained() {
     let after = at.saturating_add(1);
     assert!(
         !runner
-            .older_landing_explains(RestoreTarget::Latest, after, got, Some(start), now)
+            .older_landing_explains(after, got, Some(start), now)
             .unwrap()
     );
     assert!(
         runner
-            .older_landing_explains(RestoreTarget::Latest, after, got, None, now)
+            .older_landing_explains(after, got, None, now)
             .unwrap()
     );
 }
@@ -135,7 +127,7 @@ fn a_start_the_repair_does_not_give_is_not_explained() {
     let (runner, _, at, got, now, _) = landed();
     assert!(
         !runner
-            .older_landing_explains(RestoreTarget::Latest, at, got, Some(now), now)
+            .older_landing_explains(at, got, Some(now), now)
             .unwrap()
     );
 }
@@ -151,12 +143,8 @@ fn a_restore_below_the_key_is_not_explained() {
             .unwrap();
     assert!(
         !runner
-            .older_landing_explains(RestoreTarget::Latest, at, below, Some(start), now)
+            .older_landing_explains(at, below, Some(start), now)
             .unwrap()
     );
-    assert!(
-        !runner
-            .older_landing_explains(RestoreTarget::Latest, at, below, None, now)
-            .unwrap()
-    );
+    assert!(!runner.older_landing_explains(at, below, None, now).unwrap());
 }
