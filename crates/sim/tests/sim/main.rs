@@ -7,6 +7,8 @@
 mod after_restart;
 mod barrier;
 #[cfg(test)]
+mod boot_compare;
+#[cfg(test)]
 #[cfg(test)]
 mod clock_reads;
 #[cfg(test)]
