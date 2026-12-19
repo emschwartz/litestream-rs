@@ -1,16 +1,24 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index df2a4a6a1..e7450994b 100644
+index bf575109f..7f163e9d3 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -871,11 +871,6 @@ async fn taken<L: Role, S: Role>(
-     // refusal, the read-back and the relist would repeat with no wait inside one tick (issue
-     // #540). The listing ends below a file the replica holds, which is a regression's
-     // signal and wait.
+@@ -1222,20 +1222,6 @@ async fn taken<L: Role, S: Role>(
+     // Ending below the key the bucket just refused as taken would plan the same key again, and
+     // the refusal, the read-back and the relist would repeat with no wait inside one tick (issue
+     // #540), so the step fails and waits. What it reports depends on why.
 -    if listed.state.confirmed() < Some(key.range().max())
 -        && !matches!(listed.did, Did::Diverged { .. })
 -    {
--        return Err(fail(list_first(state), Fault::RemoteRegressed));
+-        let fault = if inventory.newest() < Some(key.range().max()) {
+-            // The listing ends below a file the replica holds: a regression's signal.
+-            Fault::RemoteRegressed
+-        } else {
+-            // The listing shows the key, whose object verified above and then read torn twice:
+-            // the reads contradict one another, and nothing went back
+-            // (docs/decisions/D721.md).
+-            Fault::StoreTransient
+-        };
+-        return Err(fail(list_first(state), fault));
 -    }
      Ok(Some(listed))
  }
- 
