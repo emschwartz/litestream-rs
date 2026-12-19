@@ -165,6 +165,39 @@ pub fn tail_factor(draw: u64) -> u64 {
 /// replica made 263 requests, two an input) and ten listings, with room to spare.
 pub const BASE_REQUESTS: u64 = 320;
 
+/// How much of a file a boot's compare of the two copies reads at once: the chunk of the
+/// engine's whole compare of a staged file and the replica's copy (`lsr_core`'s upload
+/// `CHUNK`, 256 KiB).
+pub const COMPARE_CHUNK: u64 = 256 << 10;
+
+/// The bytes of a file's start, and of its end, that the engine compares first when a boot finds
+/// the same file staged and on the replica (`lsr_core`'s `sound_ends`, `docs/decisions/D405.md`):
+/// the LTX header and the page index terminator, index size and trailer.
+pub const ENDS_HEAD: usize = 100;
+/// See [`ENDS_HEAD`].
+pub const ENDS_TAIL: usize = 25;
+
+/// Whether two copies of a file have the length and the ends a boot confirms them by, without
+/// reading either whole.
+#[must_use]
+pub fn same_ends(ours: &[u8], theirs: &[u8]) -> bool {
+    ours.len() == theirs.len()
+        && ours
+            .iter()
+            .take(ENDS_HEAD)
+            .eq(theirs.iter().take(ENDS_HEAD))
+        && ours
+            .iter()
+            .rev()
+            .take(ENDS_TAIL)
+            .eq(theirs.iter().rev().take(ENDS_TAIL))
+}
+
+/// The most times a boot reads the replica's newest level-0 file whole in one tick: the
+/// verification before it trusts the listing (`remote_torn`), twice when its first read comes
+/// back torn, and the whole compare that decides a difference (`docs/decisions/D738.md`).
+pub const BOOT_WHOLE_READS: u64 = 3;
+
 /// Staging reads one part the S3 replica sends may make of its staged bytes, before the
 /// re-reads each cell is allowed (`s3_rereads`): room to spare.
 pub const REREADS_PER_PART: u64 = 2;
@@ -310,6 +343,16 @@ pub fn judge(
     let staging_extra = parts
         .saturating_add(s3_rereads(remote.0))
         .saturating_add(remote.1);
+    // The replica's bytes a boot may read past the bound are taken from the tick's excess over
+    // its read share, before it is priced: a boot's reads cannot excuse requests or writes.
+    let excused = spare.take_remote_bytes(remote.0.read_bytes.saturating_sub(allowance.read()));
+    let remote = (
+        &RecorderCounts {
+            read_bytes: remote.0.read_bytes.saturating_sub(excused),
+            ..*remote.0
+        },
+        remote.1,
+    );
     for (store, link, (counts, puts), extra, what) in [
         (
             Store::Remote,
@@ -337,28 +380,50 @@ pub fn judge(
     Ok(())
 }
 
-/// What a boot may spend past one tick's bound on staging, in microseconds, for its own tick
-/// only (emptied on the first tick after it): every staged file read whole by the boot's check
-/// of what it finds there, and moved to its own name. Staging is the local disk.
+/// What a boot may spend past one tick's bound, for its own tick only (emptied on the first
+/// tick after it).
 ///
-/// No boot read of the replica is allowed past the bound (`docs/decisions/D265.md`).
+/// On staging, in microseconds: every staged file read whole by the boot's check of what it
+/// finds there, and moved to its own name. Staging is the local disk.
+///
+/// On the replica, in bytes read: its newest level-0 file, `newest` bytes long in the
+/// replica's own listing, read whole [`BOOT_WHOLE_READS`] times and once in a
+/// [`COMPARE_CHUNK`], by a boot that cannot confirm it from its ends: `newest` is 0 when staging
+/// holds a copy with the same length and ends (`docs/decisions/D405.md`, "Still whole in one
+/// tick"). No other replica read of a boot is allowed past the bound
+/// (`docs/decisions/D265.md`): a boot that confirms the file from its ends, one that reads a
+/// replica with no level-0 file, and any tick that is not a boot get nothing. The allowance is a
+/// count of bytes and does not know which file they came from.
+///
 /// Filled from the stores' own sizes and counts, never from the engine's; a tick that spends
 /// more than this and its own bound fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spare {
     staging: u64,
+    remote_bytes: u64,
 }
 
 impl Spare {
-    /// A boot that finds `staged` files holding `bytes` bytes staged.
+    /// A boot that finds `staged` files holding `bytes` bytes staged, and a replica whose
+    /// newest level-0 file is `newest` bytes long.
     #[must_use]
-    pub fn boot(profile: &Profile, (staged, bytes): (u64, u64)) -> Self {
+    pub fn boot(profile: &Profile, (staged, bytes): (u64, u64), newest: u64) -> Self {
         Self {
             staging: profile.staging.micros(
                 staged.saturating_mul(REQUESTS_PER_STAGED_FILE),
                 bytes.saturating_mul(2),
             ),
+            remote_bytes: newest
+                .saturating_mul(BOOT_WHOLE_READS)
+                .saturating_add(newest.min(COMPARE_CHUNK)),
         }
+    }
+
+    /// Takes up to `want` bytes of the replica's spare; what it gave.
+    pub fn take_remote_bytes(&mut self, want: u64) -> u64 {
+        let given = want.min(self.remote_bytes);
+        self.remote_bytes = self.remote_bytes.saturating_sub(given);
+        given
     }
 
     /// Takes up to `want` microseconds of the spare; what it gave.

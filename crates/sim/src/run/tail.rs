@@ -530,15 +530,16 @@ impl Runner {
         Ok(())
     }
 
-    /// A boot's spare for its whole-file pass over staging ([`Spare`]), from staging's own
-    /// sizes.
+    /// A boot's spare ([`Spare`]) for its whole-file pass over staging and for its compare of the
+    /// replica's newest level-0 file, from the two stores' own sizes.
     pub(super) fn boot_spare(&self) -> Spare {
         let staged = self.w.staged_files().unwrap_or_default();
         let bytes = staged
             .iter()
             .fold(0_u64, |sum, info| sum.saturating_add(info.size));
         let files = u64::try_from(staged.len()).unwrap_or(u64::MAX);
-        Spare::boot(&Profile::DEFAULT, (files, bytes))
+        let newest = self.w.replica_newest_unmatched().unwrap_or(0);
+        Spare::boot(&Profile::DEFAULT, (files, bytes), newest)
     }
 
     pub(super) fn replica_frontier(&self) -> Option<Txid> {

@@ -1260,6 +1260,20 @@ impl World {
         Ok(peaks)
     }
 
+    /// The size of the replica's newest level-0 file when a boot has to read it whole to judge
+    /// it: staging holds no copy of it, or one that differs in size or in the ends the engine
+    /// compares first ([`crate::cost::same_ends`]). `None` when the replica holds none, or its
+    /// copy is the staged one as far as those ends show, which a boot confirms from them alone.
+    #[must_use]
+    pub fn replica_newest_unmatched(&self) -> Option<u64> {
+        let newest = self.remote_level_zero().ok()?.last().copied()?;
+        let theirs = read_all(&self.remote_raw, &newest.key).ok()?;
+        let matched = self
+            .read_staged(&newest.key)
+            .is_ok_and(|ours| crate::cost::same_ends(&ours, &theirs));
+        (!matched).then_some(newest.size)
+    }
+
     /// The commit the replica's newest level-0 file holds, as the oracle maps it: `None` when
     /// there is none or it cannot be read.
     #[must_use]
