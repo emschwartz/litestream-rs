@@ -126,9 +126,10 @@ impl Taint {
                 .skip(at)
                 .filter(|(position, _)| !self.late.contains(position))
                 .find_map(|(_, event)| match event {
-                    // One that ends below another writer's file says nothing of that file.
+                    // After a bucket rollback it can end below a file another writer put, whose
+                    // transactions stay in the range.
                     RecorderEvent::Put { key, .. } if key.level() == Level::SNAPSHOT => {
-                        Some(key.range().max()).filter(|end| Some(*end) >= self.newest)
+                        Some(key.range().max()).max(self.newest)
                     }
                     RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
                 })
@@ -245,25 +246,22 @@ mod tests {
     }
 
     /// The other writer put 3 and 5, and a bucket rollback left this engine below them: a snapshot
-    /// that ends below either leaves the range open, and one that reaches both ends it
+    /// that ends below either ends the range at 5, and one past both at its own end
     /// (docs/decisions/D728.md).
     #[test]
-    fn a_snapshot_that_ends_below_another_writers_file_does_not_end_the_range() {
-        let log = RecorderLog::default();
-        let mut taint = Taint::default();
-        taint.put(one(5));
-        taint.put(one(3));
-        taint.resolve(0);
-        for below in [2, 4] {
-            log.landed_late(vec![snapshot(below)]);
+    fn a_snapshot_ends_the_range_no_lower_than_another_writers_newest_file() {
+        for (through, end) in [(2, 5), (4, 5), (5, 5), (7, 7)] {
+            let log = RecorderLog::default();
+            let mut taint = Taint::default();
+            taint.put(one(5));
+            taint.put(one(3));
+            taint.resolve(0);
+            log.landed_late(vec![snapshot(through)]);
             let span = taint.span(&log).unwrap();
-            assert!(span.open() && span.holds(Txid::new(5).unwrap()), "{below}");
+            let holds = |txid| span.holds(Txid::new(txid).unwrap());
+            assert!(!span.open() && holds(3) && holds(end), "{through}");
+            assert!(!holds(2) && !holds(end + 1), "{through}");
         }
-        log.landed_late(vec![snapshot(5)]);
-        let span = taint.span(&log).unwrap();
-        assert!(!span.open() && span.holds(Txid::new(5).unwrap()));
-        assert!(!span.holds(Txid::new(2).unwrap()));
-        assert!(!span.holds(Txid::new(6).unwrap()));
     }
 
     /// A snapshot sent before the stop was resolved says nothing about what followed, so the
