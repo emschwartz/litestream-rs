@@ -254,3 +254,29 @@ fn with_signals_required_a_rewind_needs_the_engine_s_own_report() {
     let out = judge_with(&lines, &["--signals-required"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
 }
+
+#[test]
+fn a_recovery_that_resurrects_a_commit_from_a_cut_branch_is_followed() {
+    let (mut lines, one, two) = two_commits();
+    let other = one.next(b"another two");
+    let stranger = one.next(b"never committed");
+    // Rewind to `one`, commit `other`, then recover `two` from the cut branch.
+    lines.push(format!("E 6 {} 1", hex(&one)));
+    lines.push(format!("I 7 {} 2", hex(&other)));
+    lines.push("A 8 2".to_owned());
+    lines.push(format!("L 9 {}", hex(&other)));
+    lines.push(format!("E 10 {} 2", hex(&two)));
+    lines.push(format!("L 11 {}", hex(&two)));
+    let out = judge(&lines);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    // A digest no commit ever made is still refused.
+    lines.push(format!("E 12 {} 2", hex(&stranger)));
+    let out = judge(&lines);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("a state no commit made"),
+        "{}",
+        text(&out)
+    );
+}

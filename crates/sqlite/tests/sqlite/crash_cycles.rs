@@ -278,8 +278,17 @@ impl History {
     }
 
     /// SQLite recovered `rows`: `false` when no commit left them so.
+    ///
+    /// Checks the current branch first (`find_from`), then any committed node in the tree: under
+    /// `CrashLaw::Blocks`, a later power loss can resurrect a committed state from a sibling
+    /// branch that an earlier loss cut off (matching `Model::adopt_recovered`).
     fn recovered(&mut self, rows: &Rows, now: i64) -> bool {
-        let Some(node) = self.log.find_from(&digest(rows), self.log.head()) else {
+        let d = digest(rows);
+        let Some(node) = self
+            .log
+            .find_from(&d, self.log.head())
+            .or_else(|| self.log.find(&d).last().copied())
+        else {
             return false;
         };
         self.log.recover(node, now);
@@ -885,6 +894,36 @@ fn a_recovery_that_brings_back_a_lost_commit_is_followed_seed_113() {
     if let (Some((cycle, anomaly)), _, _, _, _) = run(113, 6) {
         panic!("cycle {cycle}: {anomaly:?}");
     }
+}
+
+/// Under the block crash law, a second power loss can resurrect a committed state from a sibling
+/// branch that an earlier loss cut off (reproduced on seed 19 cycle 4 with `wal_barrier`
+/// disabled). `History::recovered` must follow that commit as `Model::adopt_recovered` does,
+/// while still refusing any state no commit made.
+#[test]
+fn history_follows_a_resurrected_sibling_branch_and_refuses_unknown() {
+    let mut history = History::new(0);
+    let mut one = Rows::new();
+    one.insert(1, vec![1]);
+    history.committed(&one, 1);
+
+    let mut cut = one.clone();
+    cut.insert(2, vec![2]);
+    history.committed(&cut, 2);
+
+    assert!(history.recovered(&one, 3));
+    let mut other = one.clone();
+    other.insert(3, vec![3]);
+    history.committed(&other, 4);
+
+    // Recovering `cut` from the sibling branch must succeed and record a rewind.
+    assert!(history.recovered(&cut, 5));
+    assert_eq!(history.log.rewinds().len(), 2);
+
+    // A state no commit ever made is still refused.
+    let mut unknown = one;
+    unknown.insert(99, vec![99]);
+    assert!(!history.recovered(&unknown, 6));
 }
 
 /// The campaign: `LSR_CRASH_SEEDS` seeds of `LSR_CRASH_CYCLES` cycles from `LSR_CRASH_BASE`,

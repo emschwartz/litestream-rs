@@ -119,7 +119,12 @@ impl Replay {
     fn recovered(&mut self, line: usize, d: Digest, at: i64) {
         self.settle_unknown();
         let log = self.log(at);
-        match log.find_from(&d, log.head()) {
+        // Prefer the current branch, then fall back to any committed node in the tree: under
+        // torn/reordered disk writes, SQLite's recovery can resurrect a commit from a cut branch.
+        let found = log
+            .find_from(&d, log.head())
+            .or_else(|| log.find(&d).last().copied());
+        match found {
             Some(node) => log.recover(node, at),
             None => self.report(
                 line,
