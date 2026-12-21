@@ -1,20 +1,16 @@
-//! The SQLite this crate runs on is one its layout reads have been verified against.
+//! The SQLite this crate runs on must be at least [`MINIMUM_SQLITE_VERSION`] (3.51.3).
 //!
-//! The `identity` module reads the descriptor out of SQLite's private `struct unixFile`, and
-//! `shm` reads the wal-index header through SQLite's own mapping. Neither layout is part of
-//! SQLite's interface, so a build nobody has checked could lay them out otherwise, and a read of
-//! the wrong field is a wrong descriptor or a wrong committed end, not an error. The library that
-//! answers at run time must therefore be one of [`VERIFIED`]: its version number and its source
-//! id (the check-in hash, which tells two builds of one version apart and is the same for every
-//! compile of one check-in, a distribution's included) are compared with each entry, and
-//! anything else refuses to open.
+//! Nothing older than 3.51.3 is accepted: 3.51.2 shipped a bug in the WAL reset. Builds at or
+//! above 3.51.3 are accepted regardless of their `SQLITE_SOURCE_ID` (newer patch/minor releases
+//! and distribution-patched builds included). The only cross-process structure this crate reads
+//! from SQLite is the `-shm` wal-index header (`WalIndexHdr` and `WalCkptInfo` in `shm.rs`),
+//! whose on-disk ABI has been stable since SQLite 3.7 and is validated on every read by
+//! `iVersion == 3_007_000` and the 40-byte `aCksum` (docs/decisions/D743.md).
 //!
-//! Each entry is a build the whole lsr-sqlite suite has run against: CI runs it once per
-//! libsqlite3-sys version in the workspace's range (`just sqlite-build`), on that version's
-//! bundled SQLite. A new build gets onto the list by reviewing `identity` and `shm` against
-//! its `sqlite3.c` (`struct unixFile`, `WalIndexHdr`, `WalCkptInfo`, `WALINDEX_MAX_VERSION`),
-//! adding its libsqlite3-sys version to the CI matrix and its entry here, and seeing the suite
-//! pass on it (docs/decisions/D200.md).
+//! [`VERIFIED`] records the builds CI runs the full `lsr-sqlite` suite against (`just
+//! sqlite-build`). A build at or above [`MINIMUM_SQLITE_VERSION`] whose `(SQLITE_VERSION_NUMBER,
+//! SQLITE_SOURCE_ID)` is not in [`VERIFIED`] is reported as [`BuildStatus::Untested`] so callers
+//! can emit a one-time warning while continuing to replicate.
 //!
 //! This sees only the SQLite this crate's calls reach. A second copy linked into the
 //! application for its own connections breaks the one-SQLite rule (see the crate doc) without
@@ -24,7 +20,28 @@ use std::ffi::c_int;
 
 use crate::error::OpenError;
 
-/// One SQLite build the layout reads have been verified against.
+/// The oldest SQLite version number this library requires: 3.51.3.
+/// 3.51.2 shipped a bug in the WAL reset.
+pub const MINIMUM_SQLITE_VERSION: c_int = 3_051_003;
+
+/// Whether the running SQLite build is one CI has verified, or another build at or above
+/// [`MINIMUM_SQLITE_VERSION`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildStatus {
+    /// `(SQLITE_VERSION_NUMBER, SQLITE_SOURCE_ID)` matches a build verified in CI.
+    Verified,
+    /// The version meets [`MINIMUM_SQLITE_VERSION`], but `(SQLITE_VERSION_NUMBER,
+    /// SQLITE_SOURCE_ID)` is not in the CI-verified list (for example, a newer release or a
+    /// distribution-patched build).
+    Untested {
+        /// `sqlite3_libversion_number()` of the running library.
+        version: c_int,
+        /// `sqlite3_sourceid()` of the running library.
+        source_id: String,
+    },
+}
+
+/// One SQLite build the full `lsr-sqlite` suite has been verified against in CI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Build {
     /// `SQLITE_VERSION_NUMBER`.
@@ -33,8 +50,7 @@ pub(crate) struct Build {
     pub(crate) source_id: &'static str,
 }
 
-/// Every verified build, oldest first, with the libsqlite3-sys versions that bundle it. Nothing
-/// older than 3.51.3: 3.51.2 shipped a bug in the WAL reset.
+/// Builds verified in CI, oldest first, with the libsqlite3-sys versions that bundle them.
 pub(crate) const VERIFIED: [Build; 5] = [
     // libsqlite3-sys 0.37.0.
     Build {
@@ -63,28 +79,31 @@ pub(crate) const VERIFIED: [Build; 5] = [
     },
 ];
 
-/// The version numbers of [`VERIFIED`], for the refusal (a test holds the two equal).
-const VERIFIED_NUMBERS: [c_int; 5] = [3_051_003, 3_053_001, 3_053_002, 3_054_000, 3_054_001];
-
 /// Checks the SQLite that answers this crate's calls.
 ///
 /// # Errors
-/// [`OpenError::SqliteBuild`] when it is not a verified build.
-pub(crate) fn check_linked() -> Result<(), OpenError> {
+/// [`OpenError::SqliteBuild`] when the running SQLite is older than [`MINIMUM_SQLITE_VERSION`].
+pub fn check_linked() -> Result<BuildStatus, OpenError> {
     check(crate::capi::version_number(), &crate::capi::source_id())
 }
 
-fn check(found: c_int, source_id: &str) -> Result<(), OpenError> {
+fn check(found: c_int, source_id: &str) -> Result<BuildStatus, OpenError> {
+    if found < MINIMUM_SQLITE_VERSION {
+        return Err(OpenError::SqliteBuild {
+            found,
+            source_id: source_id.to_owned(),
+            minimum: MINIMUM_SQLITE_VERSION,
+        });
+    }
     if VERIFIED
         .iter()
         .any(|build| build.number == found && build.source_id == source_id)
     {
-        return Ok(());
+        return Ok(BuildStatus::Verified);
     }
-    Err(OpenError::SqliteBuild {
-        found,
+    Ok(BuildStatus::Untested {
+        version: found,
         source_id: source_id.to_owned(),
-        verified: &VERIFIED_NUMBERS,
     })
 }
 

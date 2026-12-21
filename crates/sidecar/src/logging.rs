@@ -421,6 +421,14 @@ impl EventSink for DbEvents {
                 vec![("kind", debug(kind))],
             ),
             Event::Verified { txid, outcome } => verified_line(*txid, *outcome),
+            Event::UntestedSqliteBuild { version, source_id } => (
+                LogLevel::Warn,
+                "the SQLite in use is not one of the builds verified in CI; replication continues",
+                vec![
+                    ("version", version.as_str().into()),
+                    ("source_id", source_id.as_str().into()),
+                ],
+            ),
             Event::WritesBlocked { why } => (
                 failstop::writes_blocked_level(*why),
                 failstop::WRITES_BLOCKED,

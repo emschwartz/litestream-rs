@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use lsr_core::SourceError;
 
 use crate::capi::{BusyState, Connection, Handle, default_delay};
-use crate::conn::{DatabaseFile, SqliteConfig, connect};
+use crate::conn::{SqliteConfig, connect};
 use crate::error::{OpenError, SetupError, source_error};
 
 /// Whether a [`WriteGate`] holds the database's write lock now. Cheap to clone: every clone
@@ -113,10 +113,10 @@ impl WriteGate {
     /// The database must already be in WAL mode ([`crate::Sqlite::open`] puts it there).
     ///
     /// # Errors
-    /// [`OpenError`] when SQLite refuses the file or the SQLite answering is not a verified
-    /// build.
+    /// [`OpenError`] when SQLite refuses the file or the SQLite answering is older than
+    /// [`crate::MINIMUM_SQLITE_VERSION`].
     pub fn open(path: &Path, config: &SqliteConfig, held: WritesHeld) -> Result<Self, OpenError> {
-        crate::version::check_linked()?;
+        let _status = crate::version::check_linked()?;
         let sqlite = |source| OpenError::Sqlite {
             path: path.to_owned(),
             source,
@@ -125,13 +125,6 @@ impl WriteGate {
         conn.handle().persist_wal().map_err(sqlite)?;
         held.set(false);
         Ok(Self { conn, held })
-    }
-
-    /// The database file the gate's connection holds open, from SQLite's own descriptor; `None`
-    /// when it cannot be told (as [`crate::Sqlite::database_file`]).
-    #[must_use]
-    pub fn database_file(&self) -> Option<DatabaseFile> {
-        crate::identity::opened(self.conn.handle())
     }
 
     /// Whether the gate holds the write lock now: whether SQLite has its connection in a

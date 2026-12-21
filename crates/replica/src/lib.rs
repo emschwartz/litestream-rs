@@ -42,12 +42,13 @@
 //!
 //! # One SQLite, and which builds
 //!
-//! The application and the replicator share one SQLite: `libsqlite3-sys` 0.37 to 0.40 (SQLite
-//! 3.51.3 to 3.54.1), so an application's rusqlite, sqlx or other binding in that range builds
-//! beside this crate. The default `bundled` feature compiles the SQLite `libsqlite3-sys`
-//! bundles. With default features off the application links its own, which must be one of the
-//! builds `lsr-sqlite` lists as verified, or [`Replicator::start`] refuses it
-//! ([`StartError::SqliteBuild`], `docs/decisions/D200.md`).
+//! The application and the replicator share one SQLite: 3.51.3 or newer (`libsqlite3-sys` 0.37
+//! to 0.40 in this workspace), so an application's rusqlite, sqlx or other binding in that range
+//! builds beside this crate. The default `bundled` feature compiles the SQLite `libsqlite3-sys`
+//! bundles. With default features off the application links its own, which must be 3.51.3 or
+//! newer, or [`Replicator::start`] refuses it ([`StartError::SqliteBuild`],
+//! `docs/decisions/D743.md`). Builds at or above 3.51.3 that CI has not verified emit a one-time
+//! [`Event::UntestedSqliteBuild`] at start and continue.
 //!
 //! # TLS
 //!

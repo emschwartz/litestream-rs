@@ -415,16 +415,16 @@ impl Replicator {
             &SqliteConfig::default(),
             shared.writes_held.clone(),
         )?;
-        // Every connection must hold the file `start` registered, by its own descriptor: a file
-        // swapped in at the path between the opens would be gated or replicated in its place.
-        let registered =
-            |opened: Option<DatabaseFile>| opened.is_none_or(|file| file == shared.database);
-        let replaced = || StartError::Open {
-            kind: io::ErrorKind::NotFound,
-        };
-        let engine = sqlite.database_file().map_err(|_split| replaced())?;
-        if !registered(engine) || !registered(gate.database_file()) {
-            return Err(replaced());
+        // Check that the path still names the file `start` registered after opening the
+        // connections: a file swapped in before or during the opens is refused.
+        match DatabaseFile::of(database) {
+            Ok(now) if now == shared.database => {}
+            Ok(_) => {
+                return Err(StartError::Open {
+                    kind: io::ErrorKind::NotFound,
+                });
+            }
+            Err(err) => return Err(StartError::Open { kind: err.kind() }),
         }
         if let Some(why) = blocks_writes(config.if_replication_stops, Gate::Pending) {
             // Taken before `start` returns, so nothing the application writes lands before the

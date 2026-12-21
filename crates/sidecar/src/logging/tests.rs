@@ -445,3 +445,25 @@ fn the_boot_lines_keep_their_wording() {
         "time=1970-01-01T00:00:00.000Z level=INFO msg=\"replica position recovered; snapshot required\" db=app.db cause=FirstSync\n"
     );
 }
+
+#[test]
+fn an_untested_sqlite_build_warns_with_version_and_source_id() {
+    let out = Captured::default();
+    let log = Arc::new(Logger::to(
+        LogLevel::Warn,
+        LogFormat::Text,
+        Arc::new(At),
+        Box::new(out.clone()),
+    ));
+    DbEvents::new(Arc::clone(&log), Path::new("/data/app.db")).event(&Event::UntestedSqliteBuild {
+        version: "3.55.0".to_owned(),
+        source_id: "2027-01-15 00:00:00 future".to_owned(),
+    });
+    let line = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    assert!(line.contains("level=WARN"), "{line}");
+    assert!(line.contains("version=3.55.0"), "{line}");
+    assert!(
+        line.contains("source_id=\"2027-01-15 00:00:00 future\""),
+        "{line}"
+    );
+}

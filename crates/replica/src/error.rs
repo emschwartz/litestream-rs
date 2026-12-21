@@ -67,22 +67,22 @@ pub enum StartError {
         /// The size SQLite reported.
         bytes: u32,
     },
-    /// The SQLite linked into the process is not one of the builds the replicator's reads of
-    /// SQLite's private layouts are verified against: a system library outside the list,
-    /// SQLCipher, a loadable-extension build, or a libsqlite3-sys outside 0.37 to 0.40. Build
-    /// with the `bundled` feature (the default), or link one of the verified builds.
+    /// The SQLite linked into the process is older than the minimum version this library requires
+    /// (3.51.3; 3.51.2 shipped a bug in the WAL reset). Build with the `bundled` feature (the
+    /// default), or link SQLite 3.51.3 or newer.
     #[error(
-        "the SQLite in use is version {} ({source_id}), not a build this library is verified against ({}): link the SQLite bundled by libsqlite3-sys 0.37 to 0.40, or one of those builds",
+        "the SQLite in use is version {} ({source_id}), older than the minimum {} this library requires: link SQLite {} or newer",
         lsr_sqlite::dotted(*.found),
-        .verified.iter().map(|v| lsr_sqlite::dotted(*v)).collect::<Vec<_>>().join(", ")
+        lsr_sqlite::dotted(*.minimum),
+        lsr_sqlite::dotted(*.minimum)
     )]
     SqliteBuild {
         /// `sqlite3_libversion_number()` of the running library.
         found: std::ffi::c_int,
         /// `sqlite3_sourceid()` of the running library.
         source_id: String,
-        /// The version numbers of the verified builds, oldest first.
-        verified: &'static [std::ffi::c_int],
+        /// The oldest SQLite version number this library requires.
+        minimum: std::ffi::c_int,
     },
     /// The replicator thread, or the runtime its store runs on (one worker thread, see
     /// `lsr_replica::block_on`), could not be started. Each database needs threads of its own
@@ -118,11 +118,11 @@ impl From<lsr_sqlite::OpenError> for StartError {
             lsr_sqlite::OpenError::SqliteBuild {
                 found,
                 source_id,
-                verified,
+                minimum,
             } => Self::SqliteBuild {
                 found,
                 source_id,
-                verified,
+                minimum,
             },
         }
     }

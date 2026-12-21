@@ -311,14 +311,14 @@ sqlite-build $LSR_SQLITE_SYS $LSR_RUSQLITE:
     cargo nextest run -p lsr-sqlite --all-features --no-fail-fast
 
 # The lsr-sqlite build against the system's SQLite in place of the bundled one
-# (`LIBSQLITE3_SYS_USE_PKG_CONFIG`, which overrides `bundled`): the open accepts it exactly when
-# it is a listed build, and when its version is in the range the whole suite runs on it.
+# (`LIBSQLITE3_SYS_USE_PKG_CONFIG`, which overrides `bundled`): the open accepts any SQLite at
+# or above 3.51.3, and when its version is in range the whole suite runs on it.
 sqlite-system:
     #!/usr/bin/env bash
     set -euo pipefail
     export LIBSQLITE3_SYS_USE_PKG_CONFIG=1 CARGO_TARGET_DIR=target/sqlite-system
     echo "system SQLite: $(pkg-config --modversion sqlite3)"
-    cargo nextest run -p lsr-sqlite --all-features --locked --lib -E 'test(=version::tests::the_linked_build_is_accepted_exactly_when_it_is_listed)'
+    cargo nextest run -p lsr-sqlite --all-features --locked --lib -E 'test(=version::tests::the_linked_build_is_accepted_when_at_least_the_minimum)'
     if pkg-config --atleast-version=3.51.3 sqlite3; then
         cargo nextest run -p lsr-sqlite --all-features --locked --no-fail-fast
     else

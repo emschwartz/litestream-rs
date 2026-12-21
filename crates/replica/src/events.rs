@@ -104,6 +104,15 @@ pub enum Event {
         /// How it ended.
         outcome: VerifyOutcome,
     },
+    /// The SQLite in use meets the minimum version (3.51.3) but is not one of the builds CI has
+    /// verified (for example, a newer release or a distribution-patched build). Replication
+    /// continues; emitted once at start (`docs/decisions/D743.md`).
+    UntestedSqliteBuild {
+        /// Dotted SQLite version (for example, `"3.55.0"`).
+        version: String,
+        /// `sqlite3_sourceid()` of the running library.
+        source_id: String,
+    },
 }
 
 /// Takes every event but `Idle`, on the replicator's thread; must not block.

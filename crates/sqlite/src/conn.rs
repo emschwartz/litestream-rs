@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::capi::{Connection, Handle, MAIN, SqliteError};
-use crate::error::{OpenError, SetupError, SplitOpen};
+use crate::error::{OpenError, SetupError};
 use crate::ffi;
 use crate::pages::{FileHandle, WalSync, file_pointer};
 use crate::shm::{self, Region};
@@ -183,13 +183,13 @@ impl Sqlite {
     /// first read transaction (the first epoch of a holder no earlier open had) and maps the
     /// wal-index. It returns once the read transaction is held, so nothing can checkpoint past it.
     ///
-    /// It first refuses any SQLite build this crate's layout reads are not verified against (the
-    /// `version` module).
+    /// It first refuses any SQLite older than [`crate::MINIMUM_SQLITE_VERSION`] (the `version`
+    /// module).
     ///
     /// # Errors
     /// [`OpenError`]; nothing stays open or pinned.
     pub fn open_with(path: &Path, config: &SqliteConfig) -> Result<Self, OpenError> {
-        crate::version::check_linked()?;
+        let _status = crate::version::check_linked()?;
         let sqlite = |source| OpenError::Sqlite {
             path: path.to_owned(),
             source,
@@ -256,24 +256,6 @@ impl Sqlite {
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
         })
-    }
-
-    /// The database file both connections hold open, from SQLite's own descriptors rather than
-    /// the path, which may name another file by now: a file swapped in after the open, or between
-    /// the reader's open and the writer's, cannot pass. `Ok(None)` when it cannot be told (a VFS
-    /// other than SQLite's unix ones, or not Unix); the caller falls back to the path.
-    ///
-    /// # Errors
-    /// [`SplitOpen`] when the reader and the writer hold different files.
-    pub fn database_file(&self) -> Result<Option<DatabaseFile>, SplitOpen> {
-        let inner = self.lock();
-        let reader = crate::identity::opened(inner.reader.handle());
-        let writer = crate::identity::opened(inner.writer.handle());
-        match (reader, writer) {
-            (Some(reader), Some(writer)) if reader != writer => Err(SplitOpen { reader, writer }),
-            (Some(reader), Some(_)) => Ok(Some(reader)),
-            (None, _) | (_, None) => Ok(None),
-        }
     }
 
     /// The write-ahead log's path, for tests that copy or inspect it.
@@ -791,23 +773,6 @@ mod tests {
             Err(SourceError::Io(io::ErrorKind::InvalidInput)),
             "a lock is released once"
         );
-    }
-
-    /// The path is swapped between the reader's open and the writer's: each descriptor names
-    /// its own file, and the identity is refused rather than taken from either.
-    #[cfg(unix)]
-    #[test]
-    fn a_reader_and_writer_on_different_files_are_a_split_open() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let sqlite = opened(dir.path());
-        let reader = DatabaseFile::of(&dir.path().join("app.db")).unwrap();
-        let other = tempfile::TempDir::new().unwrap();
-        let swapped = opened(other.path());
-        let writer = DatabaseFile::of(&other.path().join("app.db")).unwrap();
-        drop(swapped);
-        sqlite.lock().writer =
-            connect(&other.path().join("app.db"), &SqliteConfig::default()).unwrap();
-        assert_eq!(sqlite.database_file(), Err(SplitOpen { reader, writer }));
     }
 
     /// SQLite can end a read transaction itself (an I/O error rolls it back). The read lock is

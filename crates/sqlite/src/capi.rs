@@ -501,23 +501,6 @@ impl<'a> Handle<'a> {
         self.pointer_control(MAIN, ffi::SQLITE_FCNTL_JOURNAL_POINTER)
     }
 
-    /// The name of the VFS the main database was opened with (`SQLITE_FCNTL_VFS_POINTER`).
-    #[expect(
-        unsafe_code,
-        reason = "the VFS's name is read through the pointer SQLite hands out"
-    )]
-    pub(crate) fn vfs_name(self) -> Option<String> {
-        let vfs = self
-            .pointer_control::<ffi::sqlite3_vfs>(MAIN, ffi::SQLITE_FCNTL_VFS_POINTER)
-            .ok()?;
-        if vfs.is_null() {
-            return None;
-        }
-        // SAFETY: a registered VFS lives at least as long as a connection that uses it, and
-        // `zName` is its first-version field.
-        owned(unsafe { (*vfs).zName })
-    }
-
     /// What sleeps `ms` through the VFS this connection opened its database with, as SQLite's own
     /// busy handler does (`sqliteDefaultBusyCallback` calls `sqlite3OsSleep` on the connection's
     /// VFS; [`sleep`] takes the default one), or through the default VFS when SQLite names none.

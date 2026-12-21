@@ -323,6 +323,14 @@ impl Worker {
             Ok(None) => {}
             Err(unusable) => worker.emit(&Event::TrustRecordUnusable(unusable)),
         }
+        if let Ok(lsr_sqlite::BuildStatus::Untested { version, source_id }) =
+            lsr_sqlite::sqlite_build_status()
+        {
+            worker.emit(&Event::UntestedSqliteBuild {
+                version: lsr_sqlite::dotted(version),
+                source_id,
+            });
+        }
         worker
     }
 
@@ -465,8 +473,7 @@ impl Worker {
 
     /// The connections, reopened if a panic closed them, while the path still names the
     /// registered file. That is checked before the open, which writes to the file it opens,
-    /// and again after it, for a file swapped in between: on both descriptors SQLite opened,
-    /// so a swap after either open cannot pass, and on the path, which the WAL is read by.
+    /// and again after it, for a file swapped in between.
     fn connection(&mut self) -> Result<Sqlite, Reopen> {
         if let Some(sqlite) = &self.sqlite {
             return Ok(sqlite.clone());
@@ -479,12 +486,7 @@ impl Worker {
         };
         registered(&self.database)?;
         let sqlite = Sqlite::open(&self.database).map_err(|_open| Reopen::Failed)?;
-        match sqlite.database_file() {
-            Ok(Some(opened)) if opened == self.shared.database => {}
-            Ok(Some(_)) | Err(_) => return Err(Reopen::Replaced),
-            Ok(None) => {}
-        }
-        // The WAL is still read by path, so the path must name the file the descriptors do.
+        // Check again after the open: the path must still name the registered file.
         registered(&self.database)?;
         self.sqlite = Some(sqlite.clone());
         Ok(sqlite)

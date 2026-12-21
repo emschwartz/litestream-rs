@@ -22,21 +22,21 @@ pub enum OpenError {
         /// What SQLite said.
         source: SqliteError,
     },
-    /// The SQLite answering at run time is not a build this crate's reads of SQLite's private
-    /// layouts have been verified against: a system library outside the verified list, SQLCipher,
-    /// a loadable-extension build, a libsqlite3-sys version outside the supported range.
+    /// The SQLite answering at run time is older than [`crate::MINIMUM_SQLITE_VERSION`]
+    /// (3.51.3; 3.51.2 shipped a bug in the WAL reset).
     #[error(
-        "the SQLite in use is version {} ({source_id}), not a build this library is verified against ({}): link the SQLite bundled by libsqlite3-sys 0.37 to 0.40, or one of those builds",
+        "the SQLite in use is version {} ({source_id}), older than the minimum {} this library requires: link SQLite {} or newer",
         dotted(*.found),
-        .verified.iter().map(|v| dotted(*v)).collect::<Vec<_>>().join(", ")
+        dotted(*.minimum),
+        dotted(*.minimum)
     )]
     SqliteBuild {
         /// `sqlite3_libversion_number()` of the running library.
         found: c_int,
         /// `sqlite3_sourceid()` of the running library.
         source_id: String,
-        /// The version numbers of the verified builds, oldest first.
-        verified: &'static [c_int],
+        /// The oldest SQLite version number this library requires.
+        minimum: c_int,
     },
     /// `PRAGMA journal_mode = wal` left the database in another mode (an in-memory database, or a
     /// VFS without shared memory). Replication reads the WAL, so there is nothing to replicate.
@@ -69,29 +69,6 @@ pub fn dotted(number: c_int) -> String {
         .unwrap_or(0);
     let patch = number.checked_rem(1_000).unwrap_or(0);
     format!("{major}.{minor}.{patch}")
-}
-
-/// The reader and the writer opened different database files: the path was swapped between
-/// their two opens.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the reader and the writer hold different database files")]
-pub struct SplitOpen {
-    pub(crate) reader: crate::DatabaseFile,
-    pub(crate) writer: crate::DatabaseFile,
-}
-
-impl SplitOpen {
-    /// The reader's file.
-    #[must_use]
-    pub const fn reader(&self) -> &crate::DatabaseFile {
-        &self.reader
-    }
-
-    /// The writer's file.
-    #[must_use]
-    pub const fn writer(&self) -> &crate::DatabaseFile {
-        &self.writer
-    }
 }
 
 /// Why the reader's `sqlite3_file` was not used. Each case would otherwise make SQLite open a
