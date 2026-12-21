@@ -170,5 +170,5 @@ Generated from `crates/config/src/keys.rs` by `crates/config/src/keys/table.rs`;
 | Key | What it does |
 | --- | --- |
 | `app-autocheckpoint` | `Config.app_autocheckpoint`: the `wal_autocheckpoint` the application's connections run, in frames (`0` or `off` for none; SQLite's 1000 when unset). It decides nothing: health uses it to tell when the application's own checkpoints cannot run. |
-| `if-replication-stops` | `Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report` or `hold-start` (the default) (docs/running.md). |
+| `if-replication-stops` | `Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report` or `hold-start` (default: `hold-start` for the library and `-exec`, `report` for plain `lsr replicate`) (docs/running.md). |
 | `snapshot-read-limit` | `Config.snapshot_read_limit`: the most bytes a second read from the database file for a whole-database read (the first copy, a level-9 snapshot, the scheduled verify); unset, as fast as the disk allows (docs/running.md). |

@@ -513,7 +513,7 @@ impl S3Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RustSettings {
     pub(crate) app_autocheckpoint: Option<std::num::NonZeroU32>,
-    pub(crate) if_replication_stops: lsr_replica::IfReplicationStops,
+    pub(crate) if_replication_stops: Option<lsr_replica::IfReplicationStops>,
     pub(crate) snapshot_read_limit: Option<std::num::NonZeroU64>,
 }
 
@@ -525,9 +525,11 @@ impl RustSettings {
     pub fn app_autocheckpoint(self) -> Option<std::num::NonZeroU32> {
         self.app_autocheckpoint
     }
-    /// `if-replication-stops`: `report` or `hold-start` (the default).
+    /// `if-replication-stops`: `report` or `hold-start`, or `None` when absent. The library
+    /// plan and `-exec` default to `hold-start`; plain `lsr replicate` defaults to `report`
+    /// (`docs/decisions/D744.md`).
     #[must_use]
-    pub fn if_replication_stops(self) -> lsr_replica::IfReplicationStops {
+    pub fn if_replication_stops(self) -> Option<lsr_replica::IfReplicationStops> {
         self.if_replication_stops
     }
     /// `snapshot-read-limit`: the most bytes a second the engine reads from the database file

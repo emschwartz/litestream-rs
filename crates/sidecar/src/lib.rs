@@ -54,7 +54,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use lsr_config::{Expand, GoConfig, Loaded, LogLevel, Plan, ProcessEnv, expand_path};
-use lsr_replica::Runtime;
+use lsr_replica::{IfReplicationStops, Runtime};
 
 pub use check::{Checked, check};
 pub use daemon::{End, Finished};
@@ -110,6 +110,7 @@ pub fn run(args: &[String]) -> Result<Outcome, SidecarError> {
         command,
         addr,
         plan,
+        if_replication_stops,
     } = prepare(flags.exec.as_deref(), flags.once, config).map_err(|refused| refused.first)?;
     announce(&log, level, &loaded, &plan);
     let board = Board::default();
@@ -128,6 +129,7 @@ pub fn run(args: &[String]) -> Result<Outcome, SidecarError> {
         } else {
             Mode::Serving
         },
+        if_replication_stops,
     ));
     let finished = if flags.once {
         daemon.stop(
@@ -192,6 +194,7 @@ struct Prepared {
     command: Option<ExecCommand>,
     addr: Option<http::Target>,
     plan: Plan,
+    if_replication_stops: IfReplicationStops,
 }
 
 /// Why a loaded config cannot start: at least one refusal, in the order the daemon checks.
@@ -218,11 +221,26 @@ fn prepare(exec_flag: Option<&str>, once: bool, config: &GoConfig) -> Result<Pre
         rest: rest.into_iter().flatten().collect(),
     };
     match (command, addr, plan) {
-        (Ok(command), Ok(addr), Ok(plan)) => Ok(Prepared {
-            command,
-            addr,
-            plan,
-        }),
+        (Ok(command), Ok(addr), Ok(plan)) => {
+            // Plain `lsr replicate` has no `-exec` child, so it may restart beside a live
+            // application; default an unset `if-replication-stops` to `report` so a restart
+            // refusal or stop cannot wedge the application's writes (docs/decisions/D744.md).
+            let if_replication_stops =
+                config
+                    .rust()
+                    .if_replication_stops()
+                    .unwrap_or(if command.is_some() {
+                        IfReplicationStops::HoldStart
+                    } else {
+                        IfReplicationStops::Report
+                    });
+            Ok(Prepared {
+                command,
+                addr,
+                plan,
+                if_replication_stops,
+            })
+        }
         (Err(first), addr, plan) => Err(refused(first, [addr.err(), plan.err()])),
         (Ok(_), Err(first), plan) => Err(refused(first, [plan.err(), None])),
         (Ok(_), Ok(_), Err(first)) => Err(refused(first, [None, None])),

@@ -329,10 +329,13 @@ fn app_autocheckpoint_defaults_to_sqlite_s_and_can_be_off() {
     );
 }
 
-/// The fail-stop setting: `hold-start` unless stated; an unknown value, `stop-app` included
-/// (`docs/decisions/D603.md`), is refused.
+/// The fail-stop setting: `None` on `GoConfig` when absent (so the daemon can default plain
+/// `lsr replicate` to `report`, `docs/decisions/D744.md`) and `hold-start` in the library plan;
+/// an unknown value, `stop-app` included (`docs/decisions/D603.md`), is refused.
 #[test]
 fn if_replication_stops_defaults_to_hold_start() {
+    let loaded = GoConfig::parse(&db_with(""), Expand::Off, &TestEnv::default()).unwrap();
+    assert_eq!(loaded.config.rust().if_replication_stops(), None);
     let config = |head: &str| one(&format!("{head}{}", db_with(""))).config().clone();
     let default = config("");
     assert_eq!(default.if_replication_stops, IfReplicationStops::HoldStart);
@@ -340,6 +343,16 @@ fn if_replication_stops_defaults_to_hold_start() {
         ("report", IfReplicationStops::Report),
         ("hold-start", IfReplicationStops::HoldStart),
     ] {
+        let text = format!(
+            "litestream-rs:\n  if-replication-stops: {value}\n{}",
+            db_with("")
+        );
+        let parsed = GoConfig::parse(&text, Expand::Off, &TestEnv::default()).unwrap();
+        assert_eq!(
+            parsed.config.rust().if_replication_stops(),
+            Some(want),
+            "{value}"
+        );
         let got = config(&format!(
             "litestream-rs:\n  if-replication-stops: {value}\n"
         ));

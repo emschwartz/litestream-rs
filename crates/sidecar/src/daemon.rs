@@ -43,8 +43,8 @@ use lsr_core::Clock;
 use lsr_replica::StartOptions;
 use lsr_replica::{
     Config, DynStore, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfMissing,
-    Replicator, RestoreError, Runtime, StartError, StopOutcome, Trip, Unfinished, lock,
-    restore_if_missing,
+    IfReplicationStops, Replicator, RestoreError, Runtime, StartError, StopOutcome, Trip,
+    Unfinished, lock, restore_if_missing,
 };
 
 use crate::exec::ChildEnd;
@@ -192,6 +192,7 @@ pub(crate) enum Mode {
 /// The daemon over a plan.
 pub(crate) struct Daemon {
     mode: Mode,
+    if_replication_stops: IfReplicationStops,
     log: Arc<Logger>,
     clock: Arc<dyn Clock>,
     started: Started,
@@ -219,9 +220,11 @@ impl Daemon {
         started: Started,
         board: Board,
         mode: Mode,
+        if_replication_stops: IfReplicationStops,
     ) -> Self {
         let daemon = Self {
             mode,
+            if_replication_stops,
             log,
             clock: Runtime::system().clock,
             started,
@@ -314,6 +317,7 @@ impl Daemon {
         }
         // The log sink goes in with the start: one set afterwards can miss the boot's line.
         let mut config = slot.plan.config().clone();
+        config.if_replication_stops = self.if_replication_stops;
         if self.mode == Mode::Once {
             config.maintenance = config.maintenance.one_off();
         }
@@ -820,6 +824,7 @@ mod tests {
             started.clone(),
             Board::default(),
             Mode::Serving,
+            IfReplicationStops::Report,
         )
     }
 
@@ -865,6 +870,7 @@ mod tests {
             Started::default(),
             Board::default(),
             Mode::Serving,
+            IfReplicationStops::Report,
         );
         daemon.initialized(plan.dbs().first().unwrap());
         let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
@@ -899,6 +905,7 @@ mod tests {
             Started::default(),
             Board::default(),
             Mode::Serving,
+            IfReplicationStops::Report,
         );
         let end = End::Stopped(StopOutcome::DeadlineReached(Unfinished {
             unsynced_wal_bytes: Some(115_009_832),
@@ -955,7 +962,15 @@ mod tests {
         ));
         let board = Board::default();
         let started = Started::default();
-        let daemon = Daemon::start(&plan, false, log, started, board.clone(), Mode::Serving);
+        let daemon = Daemon::start(
+            &plan,
+            false,
+            log,
+            started,
+            board.clone(),
+            Mode::Serving,
+            IfReplicationStops::Report,
+        );
         let state = |board: &Board| board.views().remove(0).state;
         assert!(matches!(state(&board), DbState::Waiting));
         assert!(daemon.retry_waiting(), "still locked: still waiting");
@@ -998,6 +1013,7 @@ mod tests {
                 Started::default(),
                 board.clone(),
                 Mode::Serving,
+                IfReplicationStops::Report,
             );
             (app, daemon, board)
         };
@@ -1023,7 +1039,15 @@ mod tests {
             Box::new(io::sink()),
         ));
         let board = Board::default();
-        let daemon = Daemon::start(&plan, false, log, Started::default(), board.clone(), mode);
+        let daemon = Daemon::start(
+            &plan,
+            false,
+            log,
+            Started::default(),
+            board.clone(),
+            mode,
+            IfReplicationStops::Report,
+        );
         (daemon, board)
     }
 
@@ -1078,5 +1102,67 @@ mod tests {
         assert_eq!(daemon.left(begun), Duration::ZERO);
         assert_eq!(started.budget(Duration::from_secs(30)), Duration::ZERO);
         assert_eq!(daemon.left(daemon.now()), Duration::ZERO);
+    }
+
+    /// Plain `lsr replicate` defaults an unset `if-replication-stops` to `report`, `-exec`
+    /// (flag or config key) defaults it to `hold-start`, and an explicit setting always wins
+    /// (`docs/decisions/D744.md`).
+    #[test]
+    fn if_replication_stops_default_depends_on_exec() {
+        let parse = |extra: &str| {
+            let text = format!("{extra}dbs: []\n");
+            GoConfig::parse(&text, Expand::Off, &ProcessEnv)
+                .unwrap()
+                .config
+        };
+        let plain = parse("");
+        assert_eq!(
+            crate::prepare(None, false, &plain)
+                .unwrap()
+                .if_replication_stops,
+            IfReplicationStops::Report
+        );
+        assert_eq!(
+            crate::prepare(None, true, &plain)
+                .unwrap()
+                .if_replication_stops,
+            IfReplicationStops::Report
+        );
+        assert_eq!(
+            crate::prepare(Some("myapp"), false, &plain)
+                .unwrap()
+                .if_replication_stops,
+            IfReplicationStops::HoldStart
+        );
+
+        let with_exec_key = parse("exec: myapp\n");
+        assert_eq!(
+            crate::prepare(None, false, &with_exec_key)
+                .unwrap()
+                .if_replication_stops,
+            IfReplicationStops::HoldStart
+        );
+
+        let explicit_hold = parse("litestream-rs:\n  if-replication-stops: hold-start\n");
+        assert_eq!(
+            crate::prepare(None, false, &explicit_hold)
+                .unwrap()
+                .if_replication_stops,
+            IfReplicationStops::HoldStart
+        );
+        assert_eq!(
+            crate::prepare(None, true, &explicit_hold)
+                .unwrap()
+                .if_replication_stops,
+            IfReplicationStops::HoldStart
+        );
+
+        let explicit_report = parse("litestream-rs:\n  if-replication-stops: report\n");
+        assert_eq!(
+            crate::prepare(Some("myapp"), false, &explicit_report)
+                .unwrap()
+                .if_replication_stops,
+            IfReplicationStops::Report
+        );
     }
 }

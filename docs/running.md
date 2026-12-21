@@ -88,9 +88,9 @@ On AWS the keys need the policy in Litestream's S3 guide. Two more actions are o
 lsr replicate -config litestream.yml -exec "myapp --port 8080"
 ```
 
-`lsr` starts the command once every database is ready, forwards signals to it, and exits when it exits, after a final sync. Under the default `if-replication-stops: hold-start` the command is not started when a replicator stops at start or the store refuses its credentials. Add `-restore-if-db-not-exists` to restore a missing database from the replica first; with no backup yet it starts normally.
+`lsr` starts the command once every database is ready, forwards signals to it, and exits when it exits, after a final sync. Under `-exec` the default `if-replication-stops` is `hold-start`, so the command is not started when a replicator stops at start or the store refuses its credentials. Add `-restore-if-db-not-exists` to restore a missing database from the replica first; with no backup yet it starts normally.
 
-`-exec` is not required: other processes can write to the database while `lsr` runs beside them. For them, "held" means a write fails with SQLite's "database is locked" ([how-it-works.md](how-it-works.md)).
+`-exec` is not required: other processes can write to the database while `lsr` runs beside them. Without `-exec`, an unset `if-replication-stops` defaults to `report` so a sidecar restart cannot lock out a live application's writes ([decisions/D744.md](decisions/D744.md)). Set `if-replication-stops: hold-start` explicitly to hold writes in that mode too, where "held" means a write fails with SQLite's "database is locked" ([how-it-works.md](how-it-works.md)).
 
 ## Restore
 

@@ -334,13 +334,15 @@ fn fetch(addr: SocketAddr, path: &str) -> (u16, String) {
 
 /// Asks until `done` holds: the health is written after the tick whose event was seen.
 fn until(addr: SocketAddr, path: &str, done: impl Fn(u16, &str) -> bool) -> (u16, String) {
+    let mut last = (0, String::new());
     for _ in 0..100_000 {
         let (status, body) = fetch(addr, path);
         if done(status, &body) {
             return (status, body);
         }
+        last = (status, body);
     }
-    panic!("{path} never matched");
+    panic!("{path} never matched; last was ({}): {}", last.0, last.1);
 }
 
 /// The address the daemon logs as bound.
@@ -849,6 +851,146 @@ fn the_child_starts_before_the_boot_snapshot_is_staged() {
     let decided = index(&out, "snapshot required");
     assert!(decided < child, "{out:#?}");
     restores_to(setup.dir.path(), &setup.replica, &database(&setup.db));
+}
+
+/// Advances `setup.replica` from a second writer (`other.db`) past `setup.db`'s meta directory
+/// so the next start of `lsr replicate` on `setup.db` stops at boot with `other_writer`.
+fn seed_other_writer(setup: &Setup, app: &rusqlite::Connection) {
+    write(app, 1);
+    app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    let out = lsr()
+        .args(["replicate", "-once", "-config"])
+        .arg(&setup.config)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let other = setup.dir.path().join("other.db");
+    std::fs::copy(&setup.db, &other).unwrap();
+    let meta = setup.dir.path().join(".app.db-litestream");
+    let other_meta = setup.dir.path().join(".other.db-litestream");
+    copy_dir(&meta, &other_meta);
+
+    let other_conn = database(&other);
+    write(&other_conn, 99);
+    drop(other_conn);
+    let url = format!("file://{}", setup.replica.display());
+    let out = lsr()
+        .args(["replicate", "-once"])
+        .arg(&other)
+        .arg(&url)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Plain `lsr replicate` without `-exec` defaults an unset `if-replication-stops` to `report`:
+/// a stop at boot (`other_writer`) reports 503 on `/healthz` and never holds a live
+/// application's writes (`docs/decisions/D744.md`).
+#[test]
+fn plain_sidecar_defaults_to_report_and_does_not_hold_writes() {
+    let setup = setup("addr: 127.0.0.1:0\n", "    monitor-interval: 20ms\n");
+    let app = database(&setup.db);
+    seed_other_writer(&setup, &app);
+    let mut command = lsr();
+    command.args(["replicate", "-config"]).arg(&setup.config);
+    let mut daemon = Daemon::spawn(command);
+    let addr = bound(&mut daemon);
+    let (status, body) = until(addr, "/healthz", |status, body| {
+        status == 503 && body.contains("other_writer")
+    });
+    assert_eq!(status, 503, "{body}");
+
+    // Writes go through with zero busy timeout: the replicator holds no write lock.
+    app.busy_timeout(Duration::ZERO).unwrap();
+    app.execute_batch("BEGIN IMMEDIATE; INSERT INTO t (v) VALUES (99); COMMIT;")
+        .unwrap();
+
+    daemon.signal("TERM");
+    let (_, out) = daemon.finish();
+    assert!(
+        !out.iter().any(|l| l.contains("writes blocked")),
+        "plain sidecar must not block writes by default: {out:#?}"
+    );
+}
+
+/// Plain `lsr replicate` still honors an explicit `if-replication-stops: hold-start`: a stop at
+/// boot holds the database's write lock until the replicator exits.
+#[test]
+fn plain_sidecar_honors_explicit_hold_start() {
+    let setup = setup(
+        "addr: 127.0.0.1:0\nlitestream-rs:\n  if-replication-stops: hold-start\n",
+        "    monitor-interval: 20ms\n",
+    );
+    let app = database(&setup.db);
+    seed_other_writer(&setup, &app);
+    let mut command = lsr();
+    command.args(["replicate", "-config"]).arg(&setup.config);
+    let mut daemon = Daemon::spawn(command);
+    let addr = bound(&mut daemon);
+    let (status, body) = until(addr, "/healthz", |status, body| {
+        status == 503 && body.contains("other_writer")
+    });
+    assert_eq!(status, 503, "{body}");
+    daemon.wait_for(&["writes blocked"]);
+
+    app.busy_timeout(Duration::ZERO).unwrap();
+    let err = app.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseBusy,
+                    ..
+                },
+                _
+            )
+        ),
+        "expected SQLITE_BUSY while hold-start is active, got {err:?}"
+    );
+
+    daemon.signal("TERM");
+    let _ = daemon.finish();
+}
+
+/// `lsr replicate -exec` still defaults an unset `if-replication-stops` to `hold-start`: a stop
+/// at boot refuses to start the child and exits with `AppStopped` (4) on shutdown.
+#[test]
+fn exec_defaults_to_hold_start_and_refuses_child_start() {
+    let setup = setup("addr: 127.0.0.1:0\n", "    monitor-interval: 20ms\n");
+    let app = database(&setup.db);
+    seed_other_writer(&setup, &app);
+    drop(app);
+    let mut daemon = Daemon::spawn(with_child(&setup, "signal", 0));
+    let addr = bound(&mut daemon);
+    let (status, body) = until(addr, "/healthz", |status, body| {
+        status == 503 && body.contains("other_writer")
+    });
+    assert_eq!(status, 503, "{body}");
+    daemon.wait_for(&["start refused"]);
+
+    daemon.signal("TERM");
+    let (exit, out) = daemon.finish();
+    assert_eq!(exit.code(), Some(4), "{out:#?}");
+    assert!(
+        !out.iter().any(|l| l.contains("child: ready")),
+        "child must not start when hold-start trips: {out:#?}"
+    );
 }
 
 /// How many LTX files are under `dir`, at any depth.

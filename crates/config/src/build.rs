@@ -557,13 +557,14 @@ fn snapshot_read_limit(fields: Option<&Fields>, walk: &mut Walk) -> Option<NonZe
     limit
 }
 
-/// `if-replication-stops` (decisions D13, D14): `hold-start` when absent.
-fn if_replication_stops(fields: Option<&Fields>, walk: &mut Walk) -> IfReplicationStops {
+/// `if-replication-stops` (decisions D13, D14, D744): `None` when absent, so the daemon can
+/// default plain `lsr replicate` to `report` while `-exec` and the library default to `hold-start`.
+fn if_replication_stops(fields: Option<&Fields>, walk: &mut Walk) -> Option<IfReplicationStops> {
     let table = [
         ("report", IfReplicationStops::Report),
         ("hold-start", IfReplicationStops::HoldStart),
     ];
-    choice(fields, "if-replication-stops", &table, walk).unwrap_or(IfReplicationStops::HoldStart)
+    choice(fields, "if-replication-stops", &table, walk)
 }
 
 /// `app-autocheckpoint`: frames, or `0` and `off` for none; SQLite's 1000 when absent.

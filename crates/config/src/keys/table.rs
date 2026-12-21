@@ -210,7 +210,7 @@ const SETS: &[(&str, &str)] = &[
     ),
     (
         "rust.if-replication-stops",
-        "`Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report` or `hold-start` (the default) (docs/running.md).",
+        "`Config.if_replication_stops`: what a stopped or stuck replicator does to the application: `report` or `hold-start` (default: `hold-start` for the library and `-exec`, `report` for plain `lsr replicate`) (docs/running.md).",
     ),
     (
         "rust.snapshot-read-limit",
