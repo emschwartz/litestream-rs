@@ -447,6 +447,10 @@ impl WalSource for Sqlite {
         Ok(Some(file))
     }
 
+    fn open_reader(&mut self) -> Result<Option<lsr_core::OpenedWal<File>>, SourceError> {
+        Ok(self.open()?.map(lsr_wal::WalReader::open_file))
+    }
+
     fn len(&mut self) -> Result<Option<WalFileLen>, SourceError> {
         Ok(self
             .lock()

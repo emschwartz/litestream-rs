@@ -525,10 +525,10 @@ fn wal_moved<W: WalSource>(
 /// A WAL reader, or `None` when there is no file or its header is torn
 /// (`recover` classifies both).
 fn open_reader<W: WalSource>(wal: &mut W) -> Result<Option<WalReader<W::Wal>>, Fault> {
-    let Some(file) = wal.open().map_err(Fault::from_source)? else {
+    let Some(opened) = wal.open_reader().map_err(Fault::from_source)? else {
         return Ok(None);
     };
-    match WalReader::open(file) {
+    match opened {
         Ok(reader) => Ok(Some(reader)),
         Err(OpenError::Io(_)) => Err(Fault::LocalIo),
         Err(OpenError::Truncated { .. } | OpenError::Header(_)) => Ok(None),

@@ -249,7 +249,7 @@ impl Snapshotting {
             if !clear.await.map_err(|err| S::fault(&err))? {
                 break;
             }
-            self.filling.encode(&plan, &mut reader, db)?;
+            self.filling.encode(&plan, &mut reader, None, db)?;
             let sent = self.handoff.send(open, self.filling.out(), room);
             left = sent.await.map_err(|err| S::fault(&err))?;
             // A pass hands over a byte, and all that waits while room is left: else the loop spins.
@@ -368,11 +368,11 @@ fn committed_untorn<W: WalSource>(wal: &mut W) -> Result<CommittedRead, Fault> {
 
 /// The WAL opened and its header read.
 fn open_wal<W: WalSource>(wal: &mut W) -> Result<WalReader<W::Wal>, Fault> {
-    let file = wal
-        .open()
+    let opened = wal
+        .open_reader()
         .map_err(Fault::from_source)?
         .ok_or(Fault::WalUnlinked)?;
-    WalReader::open(file).map_err(open_fault)
+    opened.map_err(open_fault)
 }
 
 /// A WAL whose header cannot be read: a torn header is a restart in progress, so

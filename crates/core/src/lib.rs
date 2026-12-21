@@ -137,8 +137,8 @@ pub use retry::{
 };
 pub use snapshot::SnapshotFailed;
 pub use source::{
-    Barrier, CheckpointMode, CheckpointRun, Checkpointer, CommittedRead, PageSource, SourceError,
-    WalSource,
+    Barrier, CheckpointMode, CheckpointRun, Checkpointer, CommittedRead, OpenedWal, PageSource,
+    SourceError, WalSource,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use source::{

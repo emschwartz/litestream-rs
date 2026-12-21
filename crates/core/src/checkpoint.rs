@@ -625,12 +625,12 @@ struct Protocol<'a, W, P, C, L> {
 
 impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C, L> {
     fn reader(&mut self) -> Result<WalReader<W::Wal>, Fault> {
-        let file = self
+        let opened = self
             .wal
-            .open()
+            .open_reader()
             .map_err(Fault::from_source)?
             .ok_or(Fault::WalUnlinked)?;
-        WalReader::open(file).map_err(|err| open_fault(&err))
+        opened.map_err(|err| open_fault(&err))
     }
 
     fn header(&mut self) -> Result<WalHeader, Fault> {
