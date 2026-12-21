@@ -1,13 +1,12 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 09ce5ccde..78023ce5c 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -858,7 +858,7 @@ async fn taken<L: Role, S: Role>(
-         .map_err(relist)?
-         .is_none()
-     {
+@@ -1129,7 +1129,7 @@ async fn taken<L: Role, S: Role>(
+     // The staged copy must verify on a read of its own before the replica's object is judged
+     // against it.
+     let Some(ours) = staged_verified(staging, &key).await.map_err(relist)? else {
 -        return Err(fail(state, Fault::StagedLost));
 +        return Ok(Some(already));
-     }
-     if remote_torn(remote, &key).await.map_err(relist)? {
-         // The staged file replaces it, sent a slice a step from its first byte as any file is.
+     };
+     let Some(theirs) = verified(remote, &key, CHUNK, S::fault)
+         .await
