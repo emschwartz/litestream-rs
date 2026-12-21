@@ -1,14 +1,12 @@
 diff --git a/crates/core/src/sync.rs b/crates/core/src/sync.rs
-index 5a468d5ce..e10caa327 100644
 --- a/crates/core/src/sync.rs
 +++ b/crates/core/src/sync.rs
-@@ -750,7 +750,7 @@ impl Filling {
+@@ -670,7 +670,7 @@ impl Filling {
          if self.next != u32::MAX {
-             let mut buf = vec![0_u8; plan.page_size.bytes()];
+             let mut buf = Vec::new();
              let plan = plan.starting_at(self.next);
 -            let mut listed = plan.iter().peekable();
 +            let mut listed = plan.iter().collect::<Vec<_>>().into_iter().peekable();
              // One run per call, so a window never serves a byte older than the call.
              let mut run = wal.page_run();
              while let Some(page) = listed.next() {
-Updated 1 path from the index

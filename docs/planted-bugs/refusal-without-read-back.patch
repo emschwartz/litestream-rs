@@ -1,13 +1,19 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1120,10 +1120,7 @@ async fn taken<L: Role, S: Role>(
+@@ -1221,16 +1221,7 @@ async fn taken<L: Role, S: Role>(
      };
      // Most often this process's own put, whose answer was lost: equal ends say so without
      // reading a body that may be the whole database (D405).
--    if same_ends(staging, remote, &key, file.size, Length::Unlisted)
--        .await
--        .map_err(relist)?
+-    if same_ends(
+-        staging,
+-        remote,
+-        (&staged_key, &dest),
+-        file.size,
+-        Length::Unlisted,
+-    )
+-    .await
+-    .map_err(relist)?
 -    {
 +    if true {
          return Ok(Some(already));

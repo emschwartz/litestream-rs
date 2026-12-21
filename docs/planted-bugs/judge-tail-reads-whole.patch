@@ -1,13 +1,16 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -598,8 +598,6 @@ async fn judge_tail<L: Role, S: Role>(
+@@ -631,11 +631,7 @@ async fn judge_tail<L: Role, S: Role>(
+     };
      // Equal ends at the listed size are the same file (D405): the body is not read, so a
      // snapshot at the tip costs a restart a few hundred bytes, not the database.
--    if size == staged.size && same_ends(staging, remote, &key, size, Length::Listed).await? {
+-    if size == staged.size
+-        && same_ends(staging, remote, (&staged_key, &key), size, Length::Listed).await?
+-    {
 -        return Ok(TailVerdict::Sound);
 -    }
 +    let _ = (size, staged);
-     let Some(ours) = staged_verified(staging, &key).await? else {
+     let Some(ours) = staged_verified(staging, &staged_key).await? else {
          // Torn staged copy: it says nothing about the replica's object. Past every id this
          // engine may have put unconfirmed (`own_bound`), though, the object is not its own: the

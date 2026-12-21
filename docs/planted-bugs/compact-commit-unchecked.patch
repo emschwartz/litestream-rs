@@ -1,14 +1,13 @@
 diff --git a/crates/core/src/compact.rs b/crates/core/src/compact.rs
-index 834cbcfb4..e9220d295 100644
 --- a/crates/core/src/compact.rs
 +++ b/crates/core/src/compact.rs
-@@ -619,10 +619,11 @@ impl Opening {
-         let encoder = Encoder::new(out, header).map_err(CompactError::Encode)?;
+@@ -616,10 +616,11 @@ impl Opening {
          let key = FileKey::new(self.level, self.range);
          let created_at = header.fields().timestamp;
--        let upload = Writer::begin(dest, &key, created_at, mode, None)
+         let max_len = output_size_bound(self.input_bytes, header.page_size(), header.commit());
+-        let upload = Writer::begin(dest, &key, created_at, mode, Some(max_len))
 +        let raw = dest
-+            .begin_sized_upload(&key, created_at, mode, None)
++            .begin_sized_upload(&key, created_at, mode, Some(max_len))
              .await
 -            .map_err(CompactError::Dest)?
 -            .boxed();
@@ -17,7 +16,7 @@ index 834cbcfb4..e9220d295 100644
          Ok(Writing {
              merge,
              header,
-@@ -969,10 +970,9 @@ impl Compacting {
+@@ -972,10 +973,9 @@ impl Compacting {
          };
          let info = writing
              .upload
@@ -31,10 +30,9 @@ index 834cbcfb4..e9220d295 100644
              info,
              header: writing.header,
 diff --git a/crates/core/src/publish.rs b/crates/core/src/publish.rs
-index 88376b642..8da264907 100644
 --- a/crates/core/src/publish.rs
 +++ b/crates/core/src/publish.rs
-@@ -291,6 +291,24 @@ impl<U: Upload> Writer<U> {
+@@ -310,6 +310,24 @@ impl<U: Upload> Writer<U> {
          self.upload.abort().await
      }
  
@@ -59,10 +57,3 @@ index 88376b642..8da264907 100644
      /// Publishes the object into the store it was begun in, checked against the bytes written.
      ///
      /// # Errors
-@@ -424,4 +442,4 @@ pub(crate) const fn settle(
- #[cfg(test)]
- mod guard;
- #[cfg(test)]
--mod tests;
-+mod tests;
-\ No newline at end of file

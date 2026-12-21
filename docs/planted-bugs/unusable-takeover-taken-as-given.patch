@@ -1,8 +1,7 @@
 diff --git a/crates/replica/src/thread.rs b/crates/replica/src/thread.rs
-index dee7f60ac..60222a040 100644
 --- a/crates/replica/src/thread.rs
 +++ b/crates/replica/src/thread.rs
-@@ -321,7 +321,12 @@ impl Worker {
+@@ -325,7 +325,12 @@ impl Worker {
          match takeover {
              Ok(Some(takeover)) => worker.actor.remember_takeover(takeover),
              Ok(None) => {}
@@ -14,5 +13,5 @@ index dee7f60ac..60222a040 100644
 +                    .remember_takeover(TakeoverRecord::through(lsr_ltx::Txid::MAX));
 +            }
          }
-         worker
-     }
+         if let Ok(lsr_sqlite::BuildStatus::Untested { version, source_id }) =
+             lsr_sqlite::sqlite_build_status()

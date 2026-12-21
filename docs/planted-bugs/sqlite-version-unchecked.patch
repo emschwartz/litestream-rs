@@ -1,13 +1,12 @@
 diff --git a/crates/sqlite/src/version.rs b/crates/sqlite/src/version.rs
-index f3494ab81..72398785f 100644
 --- a/crates/sqlite/src/version.rs
 +++ b/crates/sqlite/src/version.rs
-@@ -77,7 +77,7 @@ pub(crate) fn check_linked() -> Result<(), OpenError> {
- fn check(found: c_int, source_id: &str) -> Result<(), OpenError> {
+@@ -94,7 +94,7 @@ fn check(found: c_int, source_id: &str) -> Result<BuildStatus, OpenError> {
+     }
      if VERIFIED
          .iter()
 -        .any(|build| build.number == found && build.source_id == source_id)
 +        .any(|build| build.number == found || build.source_id == source_id)
      {
-         return Ok(());
+         return Ok(BuildStatus::Verified);
      }

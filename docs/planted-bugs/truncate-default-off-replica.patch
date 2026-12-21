@@ -1,8 +1,7 @@
 diff --git a/crates/replica/src/config.rs b/crates/replica/src/config.rs
-index a0b037d92..c5c4a8319 100644
 --- a/crates/replica/src/config.rs
 +++ b/crates/replica/src/config.rs
-@@ -184,12 +184,16 @@ impl Config {
+@@ -191,12 +191,16 @@ impl Config {
  
      /// The engine's configuration.
      pub(crate) fn actor(&self) -> ActorConfig {
@@ -14,7 +13,7 @@ index a0b037d92..c5c4a8319 100644
              sync: SyncConfig {
                  cap: self.sync_limits.wal_bytes_per_step,
              },
-             sync_interval: self.poll_interval.get(),
+             sync_interval: self.sync_interval.unwrap_or(self.poll_interval).get(),
 -            checkpoint: self.checkpoint,
 +            checkpoint,
              upload: self.upload(),

@@ -1,7 +1,7 @@
 diff --git a/crates/core/src/sync.rs b/crates/core/src/sync.rs
 --- a/crates/core/src/sync.rs
 +++ b/crates/core/src/sync.rs
-@@ -889,7 +889,13 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
+@@ -858,7 +858,13 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
      let page_size = wal.header().page_size();
      let commit = commit_of(&scanned.map, db)?;
      let plan = Plan::new(&scanned.map, start.prev_commit(), commit, page_size);
@@ -14,5 +14,5 @@ diff --git a/crates/core/src/sync.rs b/crates/core/src/sync.rs
 +    };
 +    let header = created_at(&start, &scanned, wal, stamped, now)?;
      let key = FileKey::new(Level::ZERO, header.txids());
-     let (file, last_written) = stage(staging, &key, header, &plan, wal, db).await?;
-     let last_page = match (scanned.last_frame, last_written) {
+     let (file, last_written) = stage(
+         staging,

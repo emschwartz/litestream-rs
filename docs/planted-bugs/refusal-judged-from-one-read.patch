@@ -1,12 +1,15 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1129,7 +1129,7 @@ async fn taken<L: Role, S: Role>(
+@@ -1236,10 +1236,10 @@ async fn taken<L: Role, S: Role>(
      // The staged copy must verify on a read of its own before the replica's object is judged
      // against it.
-     let Some(ours) = staged_verified(staging, &key).await.map_err(relist)? else {
+     let Some(ours) = staged_verified(staging, &staged_key)
+         .await
+         .map_err(relist)?
+     else {
 -        return Err(fail(state, Fault::StagedLost));
 +        return Ok(Some(already));
      };
-     let Some(theirs) = verified(remote, &key, CHUNK, S::fault)
+     let Some(theirs) = verified(remote, &dest, CHUNK, S::fault)
          .await

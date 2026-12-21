@@ -1,11 +1,10 @@
 diff --git a/crates/sqlite/src/capi.rs b/crates/sqlite/src/capi.rs
-index 045fc319d..30f25a7d2 100644
 --- a/crates/sqlite/src/capi.rs
 +++ b/crates/sqlite/src/capi.rs
-@@ -620,7 +620,7 @@ extern "C" fn on_busy<T: BusyState>(arg: *mut c_void, count: c_int) -> c_int {
- extern "C" fn free<T: BusyState>(arg: *mut c_void) {
-     // SAFETY: `arg` came from `Box::into_raw` of a `Box<T>` in [`Handle::install_busy`], and
-     // SQLite calls the destructor once per pointer it was given.
+@@ -718,7 +718,7 @@ extern "C" fn on_wal_commit<T: WalHookState>(
+ extern "C" fn free_client_data<T: 'static>(arg: *mut c_void) {
+     // SAFETY: `arg` came from `Box::into_raw` of a `Box<T>` in `install_busy` or
+     // `install_wal_hook`, and SQLite calls the destructor once per pointer it was given.
 -    drop(unsafe { Box::from_raw(arg.cast::<T>()) });
 +    std::mem::forget(unsafe { Box::from_raw(arg.cast::<T>()) });
  }

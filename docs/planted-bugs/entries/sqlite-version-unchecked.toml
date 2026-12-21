@@ -1,4 +1,4 @@
 name = "sqlite-version-unchecked"
 fix = "claude/sqlite-version-check"
 package = "lsr-sqlite"
-tests = ["version::tests::another_version_or_build_of_sqlite_is_refused"]
+tests = ["version::tests::newer_and_unrecognized_builds_at_or_above_the_minimum_are_accepted_as_untested"]
