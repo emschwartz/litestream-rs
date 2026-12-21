@@ -188,9 +188,6 @@ struct Log {
     /// The reads of a whole object of any key, counted from one, that come back with a byte
     /// flipped.
     flip_object_reads: Vec<u32>,
-    /// How many of the next reads of an object's start that stop short of its end (the
-    /// header of a compare of the ends) come back with a byte flipped.
-    flip_heads: u32,
     /// Reads from the start of a key seen so far.
     whole_reads: u32,
     /// Reads that covered a whole object, seen so far.
@@ -326,11 +323,7 @@ impl ObjectStore for Probe {
             let flip = {
                 let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
                 if !object {
-                    offset == 0
-                        && log.flip_heads.checked_sub(1).is_some_and(|rest| {
-                            log.flip_heads = rest;
-                            true
-                        })
+                    false
                 } else {
                     log.object_reads = log.object_reads.saturating_add(1);
                     let nth = log.object_reads;
@@ -1517,76 +1510,6 @@ fn a_torn_tail_a_higher_level_file_already_holds_is_not_replaced() {
     assert_eq!(read_all(&remote.inner, &key(2)), b"torn");
 }
 
-/// The replica's object verifies and differs from the staged file, and the
-/// first whole read of the staged copy comes back torn. One read never
-/// condemns a file: a second read decides, and the replica's object is not
-/// confirmed as this engine's (the listing reports the divergence).
-#[test]
-fn one_torn_read_of_the_staged_copy_confirms_no_differing_replica_object() {
-    let (staging, remote) = (Probe::default(), MemStore::new());
-    put_bytes(&staging.inner, key(1), &encode(1));
-    put_bytes(&remote, key(1), &encode_pages(1, 200));
-    // The first read of the whole staged copy is its own verification.
-    staging.log().flip_read = Some((key(1), 0));
-    let listed = next_with(UploadState::Unknown, &staging, &remote, 1).unwrap();
-    assert_eq!(listed.did, Did::Diverged { confirmed: txid(1) });
-}
-
-/// The same with the replica's copy: its first verifying read comes back
-/// torn. A verifying object with other bytes is never written over, so one
-/// failed read does not make it a torn object to replace: a second read
-/// decides, and the listing reports the divergence.
-#[test]
-fn one_torn_read_of_the_replica_copy_does_not_write_over_it() {
-    let (staging, remote) = (MemStore::new(), Probe::default());
-    stage(&staging, 1);
-    let theirs = encode_pages(1, 200);
-    put_bytes(&remote.inner, key(1), &theirs);
-    // The first read of the whole replica copy is its own verification.
-    remote.log().flip_read = Some((key(1), 0));
-    let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
-    assert_eq!(listed.did, Did::Diverged { confirmed: txid(1) });
-    assert_eq!(read_all(&remote.inner, &key(1)), theirs);
-}
-
-/// The replica's object is the staged file's own bytes, and the compares of the two copies
-/// read it wrong (both compares of their ends, and the whole compare after the one clean
-/// verification). A compare that differs proves nothing about the object: only a read of it
-/// that verifies whole can be another writer's file, so the listing confirms the object as
-/// this engine's.
-#[test]
-fn compares_that_read_the_replica_copy_wrong_do_not_make_it_another_writers() {
-    let (staging, remote) = (MemStore::new(), Probe::default());
-    let bytes = stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), &bytes);
-    // The header of each compare of the ends, then the whole compare (the second read of the
-    // whole object, after its verification); the read that names the checksum stays clean.
-    remote.log().flip_heads = 2;
-    remote.log().flip_object_reads = vec![2];
-    let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
-    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
-    assert_eq!(
-        listed.did,
-        Did::Listed {
-            newest: Some(txid(1))
-        }
-    );
-}
-
-/// The same, with the read that would name the object's checksum wrong too: nothing verified
-/// the replica's copy against the staged file, so the step is a store fault to retry, never a
-/// divergence.
-#[test]
-fn a_replica_copy_that_never_verifies_on_the_deciding_read_is_a_store_fault() {
-    let (staging, remote) = (MemStore::new(), Probe::default());
-    let bytes = stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), &bytes);
-    remote.log().flip_heads = 2;
-    remote.log().flip_object_reads = vec![2, 3];
-    let failed = next(UploadState::Unknown, &staging, &remote, 1).unwrap_err();
-    assert_eq!(failed.fault, Fault::StoreTransient);
-}
-
 /// A listed tail whose size matches the staged file is confirmed by one
 /// compare of the two copies' ends (`docs/decisions/D405.md`): the replica's
 /// header and its tail, two short reads and never its body. The verify-each-copy
@@ -1780,27 +1703,26 @@ fn a_relist_that_still_hides_the_refused_key_is_a_regression() {
     assert_eq!(read_all(&remote.inner, &key(1)), theirs);
 }
 
-/// A create-only put refused because the key holds this engine's own earlier put, and the
-/// reads of that object contradict one another: it verifies once, every compare differs, and the
-/// relist, which shows the key, reads it torn twice. Nothing left the replica, so the step
-/// reports no regression. It is a store fault to retry, and an honest read then confirms the
-/// object without writing over it.
+/// A create-only put refused because the key holds another verifying object, and the relist
+/// that follows sees the key in the listing but reads it torn (for example, replaced mid-step).
+/// Nothing left the replica, so the step reports `StoreTransient` instead of a regression, and
+/// a clean read on the next step stops for another writer without writing over the object.
 #[test]
 fn reads_that_contradict_one_another_after_a_refusal_are_no_regression() {
     let (staging, remote) = (MemStore::new(), Probe::default());
-    let bytes = stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), &bytes);
-    // The header of each compare of the ends, the refusal's and the relist's. The first read of
-    // the whole object, its verification after the refusal, is clean; the whole compare and the
-    // relist's two verifications are not.
-    remote.log().flip_heads = 4;
-    remote.log().flip_object_reads = vec![2, 3, 4];
+    stage(&staging, 1);
+    let theirs = encode_pages(1, 200);
+    put_bytes(&remote.inner, key(1), &theirs);
+    // The first whole read of the replica object (after the refusal) verifies cleanly and
+    // triggers the relist; the second whole read (inside the relist) comes back torn.
+    remote.log().flip_object_reads = vec![2];
     let failed = failure(next(UploadState::At(None), &staging, &remote, 1));
     assert_eq!(failed.fault, Fault::StoreTransient);
     assert_eq!(remote.log().modes, [WriteMode::New]);
-    let listed = next(failed.state, &staging, &remote, 1).unwrap();
-    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
+    let second = failure(next(failed.state, &staging, &remote, 1));
+    assert_eq!(second.fault, Fault::RemoteAheadOfLocal);
     assert_eq!(remote.log().modes, [WriteMode::New]);
+    assert_eq!(read_all(&remote.inner, &key(1)), theirs);
 }
 
 /// A drop of this engine's own staged files vouched for id 2, and the file staged at it since

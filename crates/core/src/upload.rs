@@ -47,21 +47,21 @@
 //! transaction plus one), so it is a [`WriteMode::New`] write: the bucket, not
 //! a listing, refuses a key that is taken, which a stale listing or another
 //! writer cannot hide. A refused commit reads the object back:
-//! - the same bytes are this engine's own earlier commit whose answer was
-//!   lost: confirmed, as [`Did::AlreadyPut`];
+//! - equal ends at the staged file's length (with an end-of-object probe) are
+//!   this engine's own earlier commit whose answer was lost: confirmed, as
+//!   [`Did::AlreadyPut`];
 //! - a staged copy that does not verify on a read of its own is
-//!   `Fault::StagedLost`, and nothing is judged from it (one read never
-//!   condemns a file; the next tick puts it again);
+//!   `Fault::StagedLost`, and nothing is judged from it;
 //! - an object that is not a whole LTX file naming the key is replaced, as a
 //!   listing's read-back replaces one;
-//! - a verifying object with other bytes, on a second compare too, and a read of each copy
-//!   that verifies whole with a different file checksum (a compare alone may be a read that
-//!   lied), is another writer's or an earlier run's: the replica is listed at once and judged by
-//!   the listing's rules above ([`Did::Diverged`], or
-//!   `Fault::RemoteAheadOfLocal` when the replica is ahead). A listing that still ends below
-//!   the refused key hides a file the bucket holds: `Fault::RemoteRegressed`, never a second
-//!   put of the key in the same step. One that shows the key, whose object now reads torn
-//!   after it verified, is a store whose reads contradict one another: `Fault::StoreTransient`.
+//! - a verifying object with the same whole-file checksum is confirmed as
+//!   [`Did::AlreadyPut`]; one with a different checksum is another writer's or
+//!   an earlier run's, so the replica is listed at once and judged by the
+//!   listing's rules above ([`Did::Diverged`], or `Fault::RemoteAheadOfLocal`
+//!   when the replica is ahead). A listing that still ends below the refused
+//!   key hides a file the bucket holds: `Fault::RemoteRegressed`, never a
+//!   second put of the key in the same step. One that shows the key, whose
+//!   object now reads torn after it verified, is `Fault::StoreTransient`.
 //!
 //! A failure before the commit leaves the state alone (nothing could have been
 //! published). A failure of the commit itself gives [`UploadState::ListFirst`],
@@ -596,20 +596,12 @@ async fn judge_tail<L: Role, S: Role>(
             .map(|()| TailVerdict::Sound);
     };
     // Equal ends at the listed size are the same file (D405): the body is not read, so a
-    // snapshot at the tip costs a restart a few hundred bytes, not the database. One read never
-    // condemns a file, so a difference is read again before the whole-file path.
-    if size == staged.size
-        && (same_ends(staging, remote, &key, size, Length::Listed).await?
-            || same_ends(staging, remote, &key, size, Length::Listed).await?)
-    {
+    // snapshot at the tip costs a restart a few hundred bytes, not the database.
+    if size == staged.size && same_ends(staging, remote, &key, size, Length::Listed).await? {
         return Ok(TailVerdict::Sound);
     }
-    // One read never condemns a file: a staged copy that fails to verify is
-    // read again before it is taken as torn.
-    if staged_verified(staging, &key).await?.is_none()
-        && staged_verified(staging, &key).await?.is_none()
-    {
-        // Torn on two reads: it says nothing about the replica's object. Past every id this
+    let Some(ours) = staged_verified(staging, &key).await? else {
+        // Torn staged copy: it says nothing about the replica's object. Past every id this
         // engine may have put unconfirmed (`own_bound`), though, the object is not its own: the
         // staged copy was never sent, so another writer put it (docs/decisions/D575.md).
         if Some(tail) > own {
@@ -618,26 +610,10 @@ async fn judge_tail<L: Role, S: Role>(
         return remote_decodes(remote, &key)
             .await
             .map(|()| TailVerdict::Sound);
-    }
-    if remote_torn(remote, &key).await? {
+    };
+    let Some(theirs) = verified(remote, &key, CHUNK, S::fault).await? else {
         return Ok(TailVerdict::Replace);
-    }
-    // Both copies verify on their own reads, so the first compare read
-    // something wrong or they differ: a second compare decides, as one read
-    // never condemns a file.
-    if same_bytes(staging, remote, &key).await? {
-        return Ok(TailVerdict::Sound);
-    }
-    // A compare that differs may be a read that lied, so it proves nothing about the replica's
-    // object: only a read of each that verifies whole can show another writer's file. The
-    // trailer's checksum covers the whole file. A copy that does not verify on this read is
-    // one more bad read, and the step is retried.
-    let ours = staged_verified(staging, &key)
-        .await?
-        .ok_or(Fault::StagedLost)?;
-    let theirs = verified(remote, &key, CHUNK, S::fault)
-        .await?
-        .ok_or(Fault::StoreTransient)?;
+    };
     Ok(
         if ours.trailer().file_checksum() == theirs.trailer().file_checksum() {
             TailVerdict::Sound
@@ -696,34 +672,6 @@ async fn same_ends<L: Role, S: Role>(
 /// The probe of [`same_ends`] for an unlisted object's end: its last byte and one past it.
 const END_PROBE: ReadLen = ReadLen::or_chunk(2);
 
-/// Streams both copies and compares them chunk by chunk.
-pub(crate) async fn same_bytes<L: Role, S: Role>(
-    staging: &L,
-    remote: &S,
-    key: &FileKey,
-) -> Result<bool, Fault> {
-    let len = CHUNK;
-    let mut offset = 0_u64;
-    loop {
-        let ours = staging
-            .read(key, offset, len)
-            .await
-            .map_err(|err| L::fault(&err))?;
-        let theirs = remote
-            .read(key, offset, len)
-            .await
-            .map_err(|err| S::fault(&err))?;
-        if ours != theirs {
-            return Ok(false);
-        }
-        let read = u64::try_from(ours.len()).unwrap_or(u64::MAX);
-        offset = offset.saturating_add(read);
-        if read < len.get() {
-            return Ok(true);
-        }
-    }
-}
-
 /// Reads the replica's object through the LTX decoder. It must verify whole and
 /// name exactly `key`; anything else is a corrupt replica.
 async fn remote_decodes<S: Role>(remote: &S, key: &FileKey) -> Result<(), Fault> {
@@ -742,14 +690,6 @@ pub(crate) async fn remote_verifies<S: Role>(remote: &S, key: &FileKey) -> Resul
     verified(remote, key, CHUNK, S::fault)
         .await
         .map(|summary| summary.is_some())
-}
-
-/// Whether the replica's object `key` fails verification on two reads in a
-/// row. Writing over it is decided by this, never by one read: a read that
-/// came back wrong says nothing about the stored bytes, and a verifying
-/// object with other bytes is never written over.
-async fn remote_torn<S: Role>(remote: &S, key: &FileKey) -> Result<bool, Fault> {
-    Ok(!remote_verifies(remote, key).await? && !remote_verifies(remote, key).await?)
 }
 
 /// What verified of the staged file `key`: its summary when it verifies whole and names
@@ -1178,32 +1118,27 @@ async fn taken<L: Role, S: Role>(
         did: Did::AlreadyPut(key),
     };
     // Most often this process's own put, whose answer was lost: equal ends say so without
-    // reading a body that may be the whole database (D405). A difference is read again.
-    let size = file.size;
-    for _ in 0..2 {
-        if same_ends(staging, remote, &key, size, Length::Unlisted)
-            .await
-            .map_err(relist)?
-        {
-            return Ok(Some(already));
-        }
-    }
-    // One read never condemns a file: the staged copy must verify on a read
-    // of its own before the replica's object is judged against it.
-    if staged_verified(staging, &key)
+    // reading a body that may be the whole database (D405).
+    if same_ends(staging, remote, &key, file.size, Length::Unlisted)
         .await
         .map_err(relist)?
-        .is_none()
     {
-        return Err(fail(state, Fault::StagedLost));
+        return Ok(Some(already));
     }
-    if remote_torn(remote, &key).await.map_err(relist)? {
+    // The staged copy must verify on a read of its own before the replica's object is judged
+    // against it.
+    let Some(ours) = staged_verified(staging, &key).await.map_err(relist)? else {
+        return Err(fail(state, Fault::StagedLost));
+    };
+    let Some(theirs) = verified(remote, &key, CHUNK, S::fault)
+        .await
+        .map_err(relist)?
+    else {
         // The staged file replaces it, sent a slice a step from its first byte as any file is.
         in_flight.sending = Some(Sending::start(*file, Begin::Replacing));
         return Ok(None);
-    }
-    // Both verify: a second compare decides, as the listing's read-back does.
-    if same_bytes(staging, remote, &key).await.map_err(relist)? {
+    };
+    if ours.trailer().file_checksum() == theirs.trailer().file_checksum() {
         return Ok(Some(already));
     }
     // The relist judges the refused key from a fresh listing and a byte compare, against what
