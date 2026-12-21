@@ -376,7 +376,7 @@ impl Child {
             .ok_or_else(|| io::Error::other("the child's process id is out of range"))?;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let ours = Arc::clone(&shared);
-        let spawned = stack::spawn("lsr-exec", stack::WAIT_STACK, move || {
+        let spawned = stack::spawn("lsr-exec", move || {
             exited(pid);
             lock(&ours).exited = true;
             let status = child.wait();

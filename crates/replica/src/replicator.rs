@@ -451,10 +451,8 @@ impl Replicator {
             meta_lock,
             takeover,
         );
-        let handle = crate::stack::spawn("lsr-replica", crate::stack::ENGINE_STACK, move || {
-            worker.run()
-        })
-        .map_err(|err| StartError::Thread { kind: err.kind() })?;
+        let handle = crate::stack::spawn("lsr-replica", move || worker.run())
+            .map_err(|err| StartError::Thread { kind: err.kind() })?;
         *lock(&shared.thread) = Some(handle);
         Ok(())
     }
@@ -785,7 +783,7 @@ impl<T: Copy + Send + 'static> Watched<T> {
             watch.watching = true;
             let (shared, deadline, settle) = (Arc::clone(&self.shared), self.deadline, self.settle);
             let slot = Arc::clone(&self.watch);
-            let spawned = crate::stack::spawn(self.name, crate::stack::WAIT_STACK, move || {
+            let spawned = crate::stack::spawn(self.name, move || {
                 let result = settle(&shared, deadline);
                 let waker = {
                     let mut watch = lock(&slot);

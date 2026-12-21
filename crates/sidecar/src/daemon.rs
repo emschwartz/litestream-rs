@@ -452,9 +452,7 @@ impl Daemon {
         let (stop, stopped) = mpsc::sync_channel(1);
         let daemon = Arc::clone(self);
         let spawned =
-            lsr_replica::stack::spawn("lsr-waiter", lsr_replica::stack::ENGINE_STACK, move || {
-                daemon.wait_loop(interval, &stopped)
-            });
+            lsr_replica::stack::spawn("lsr-waiter", move || daemon.wait_loop(interval, &stopped));
         match spawned {
             Ok(thread) => Some(Waiter { stop, thread }),
             Err(error) => {

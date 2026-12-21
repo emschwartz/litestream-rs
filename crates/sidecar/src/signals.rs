@@ -41,7 +41,7 @@ impl Watch {
     pub(crate) fn install(on_signal: impl Fn(i32) + Send + 'static) -> io::Result<Self> {
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
         let handle = signals.handle();
-        let thread = stack::spawn("lsr-signals", stack::WAIT_STACK, move || {
+        let thread = stack::spawn("lsr-signals", move || {
             for signal in signals.forever() {
                 on_signal(signal);
             }

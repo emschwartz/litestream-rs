@@ -16,9 +16,6 @@ bundled = ["lsr-sqlite/bundled"]
 rusqlite = ["dep:rusqlite", "lsr-sqlite/rusqlite"]
 # `Runtime::fake`: a clock that moves only when a test says so.
 testing = ["lsr-core/testing"]
-# Test builds only: threads get half their shipped stack, so the suites prove 2x headroom.
-# A release build refuses it.
-test-half-stack = []
 
 [dependencies]
 lsr-core.workspace = true

@@ -179,9 +179,8 @@ impl Scheduled {
     fn hand_over(&mut self, live: LivePages, now: Timestamp) {
         if let Some((store, park, runtime)) = self.start.take() {
             let job = Arc::clone(&self.job);
-            let spawned = crate::stack::spawn(THREAD, crate::stack::ENGINE_STACK, move || {
-                serve(&job, &store, &*park, &runtime)
-            });
+            let spawned =
+                crate::stack::spawn(THREAD, move || serve(&job, &store, &*park, &runtime));
             if spawned.is_err() {
                 // No thread, so no run: counted, and tried again at the next interval.
                 self.health.runs.incomplete = self.health.runs.incomplete.saturating_add(1);

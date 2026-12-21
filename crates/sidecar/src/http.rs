@@ -156,7 +156,7 @@ pub(crate) fn serve(
         Target::Host { host, port } => TcpListener::bind((host.as_str(), *port))?,
     };
     let local = listener.local_addr()?;
-    stack::spawn("lsr-http", stack::WAIT_STACK, move || {
+    stack::spawn("lsr-http", move || {
         accept(&listener, &board, &clock);
     })?;
     Ok(local)
@@ -182,7 +182,7 @@ impl Slot {
 
     /// Runs `work` on a thread of its own that holds this place until it ends.
     fn run(self, work: impl FnOnce() + Send + 'static) {
-        let spawned = stack::spawn("lsr-http-conn", stack::WAIT_STACK, move || {
+        let spawned = stack::spawn("lsr-http-conn", move || {
             let _slot = self;
             work();
         });
