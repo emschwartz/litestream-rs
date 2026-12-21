@@ -46,6 +46,7 @@ use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use lsr_core::{
     Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent,
@@ -72,8 +73,13 @@ use crate::store::{DynStore, Metered};
 enum Turn {
     /// Work is ready: turn again at once.
     Again,
-    /// Park until this time, or until a command when `None`.
-    Wait(Option<Timestamp>),
+    /// Park until `until`, or until a command when `None`. When `coalesce` is true, the thread is
+    /// already scheduled to wake at or before the next sync is due, so WAL commit hooks may
+    /// suppress redundant unparks until then.
+    Wait {
+        until: Option<Timestamp>,
+        coalesce: bool,
+    },
     /// The thread is done.
     Done(StopOutcome),
 }
@@ -228,6 +234,8 @@ pub(crate) struct Worker {
     gate_retry: Option<Timestamp>,
     /// The clock's last reading, to notice it stepping back.
     last_reading: Option<Timestamp>,
+    /// When the last sync step ran on this engine, to tell whether a wake is a held sync.
+    last_sync: Option<Timestamp>,
 }
 
 /// Owns the worker for the thread's life, so that however the thread ends, the worker and
@@ -308,6 +316,7 @@ impl Worker {
             meta: meta.to_owned(),
             _meta_lock: meta_lock,
             last_reading: None,
+            last_sync: None,
             app_gate: AppGate::default(),
             blocked,
             gate,
@@ -373,11 +382,25 @@ impl Worker {
 
     fn main_loop(&mut self) -> StopOutcome {
         loop {
+            self.shared
+                .coalesce_until
+                .store(i64::MIN, Ordering::Release);
             self.take_commands();
             let now = self.runtime.clock.now();
             match self.turn(now) {
                 Turn::Again => {}
-                Turn::Wait(until) => self.runtime.park.park_from(self.verify_wake(until), now),
+                Turn::Wait { until, coalesce } => {
+                    let wake = self.verify_wake(until);
+                    if coalesce && let Some(at) = wake {
+                        self.shared
+                            .coalesce_until
+                            .store(at.unix_millis(), Ordering::Release);
+                    }
+                    self.runtime.park.park_from(wake, now);
+                    self.shared
+                        .coalesce_until
+                        .store(i64::MIN, Ordering::Release);
+                }
                 Turn::Done(outcome) => {
                     let open = self.shared.connections.count();
                     if open > 0 {
@@ -413,15 +436,18 @@ impl Worker {
 
     /// A wait until `at`, never past a stop's deadline, nor past the retry of a gate that does
     /// not yet hold as judged.
-    fn park_until(&self, at: Option<Timestamp>) -> Turn {
+    fn park_until(&self, at: Option<Timestamp>, coalesce: bool) -> Turn {
         let at = match (at, self.gate_retry) {
             (Some(at), Some(retry)) => Some(at.min(retry)),
             (at, retry) => at.or(retry),
         };
-        Turn::Wait(match (at, self.stop) {
-            (Some(at), Some(deadline)) => Some(at.min(deadline)),
-            (at, deadline) => at.or(deadline),
-        })
+        Turn::Wait {
+            until: match (at, self.stop) {
+                (Some(at), Some(deadline)) => Some(at.min(deadline)),
+                (at, deadline) => at.or(deadline),
+            },
+            coalesce,
+        }
     }
 
     /// Moves this thread's own wall-clock waits (the rebuild's, the next poll, the next
@@ -439,6 +465,7 @@ impl Worker {
                 rebuilt.until = back(rebuilt.until);
             }
             self.next_poll = back(self.next_poll);
+            self.last_sync = None;
             if let Some(scheduled) = self.scheduled.as_mut() {
                 scheduled.step_back(back);
             }
@@ -455,7 +482,7 @@ impl Worker {
                 return Turn::Done(StopOutcome::DeadlineReached(self.counted_high()));
             }
             if rebuilt.until > now {
-                return self.park_until(Some(rebuilt.until));
+                return self.park_until(Some(rebuilt.until), false);
             }
         }
         if let Some(scheduled) = self.scheduled.as_mut() {
@@ -532,6 +559,12 @@ impl Worker {
         self.seen.counters.ticks = self.seen.counters.ticks.saturating_add(1);
         if let Tick::Ran { event, .. } = &tick {
             self.count(event);
+            if matches!(
+                event,
+                EngineEvent::Synced { .. } | EngineEvent::Checkpointed { .. }
+            ) {
+                self.last_sync = Some(now);
+            }
             if let EngineEvent::Booted { .. } = event {
                 self.booted();
             }
@@ -599,12 +632,24 @@ impl Worker {
         if self.stop.is_some() && progress {
             return Turn::Again;
         }
+        let sync_interval = self
+            .config
+            .sync_interval
+            .unwrap_or(self.config.poll_interval)
+            .get();
         match next {
             lsr_core::Next::Now if !idle => Turn::Again,
             lsr_core::Next::Now | lsr_core::Next::OnWalChange => {
-                self.park_until(Some(self.next_poll))
+                self.park_until(Some(self.next_poll), false)
             }
-            lsr_core::Next::At(at) => self.park_until(Some(at.min(self.next_poll).max(now))),
+            lsr_core::Next::At(at) => {
+                let target = at.min(self.next_poll).max(now);
+                let coalesce = idle
+                    && self
+                        .last_sync
+                        .is_some_and(|last| target <= later(last, sync_interval));
+                self.park_until(Some(target), coalesce)
+            }
         }
     }
 
@@ -619,7 +664,7 @@ impl Worker {
         if self.stop.is_some() {
             Turn::Done(StopOutcome::Stopped(cause))
         } else {
-            self.park_until(None)
+            self.park_until(None, false)
         }
     }
 
@@ -713,12 +758,13 @@ impl Worker {
     fn panicked(&mut self, now: Timestamp) -> Turn {
         self.seen.counters.panics = self.seen.counters.panics.saturating_add(1);
         self.sqlite = None;
+        self.last_sync = None;
         self.emit(&Event::Panicked);
         // The dropped engine's reports and what was asked of it go to the fresh one.
         self.actor = self.actor.rebuilt();
         let until = self.schedule_rebuild(DegradedCause::Bug, now);
         self.observe(now);
-        self.park_until(Some(until))
+        self.park_until(Some(until), false)
     }
 
     /// The next rebuild's wait, for `cause`; returns when it ends.
@@ -763,7 +809,7 @@ impl Worker {
             self.emit(&Event::Engine(event));
         }
         self.observe(now);
-        self.park_until(Some(until))
+        self.park_until(Some(until), false)
     }
 
     fn observe(&mut self, now: Timestamp) {

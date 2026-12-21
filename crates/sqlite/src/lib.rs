@@ -86,7 +86,7 @@ pub mod testing;
 mod version;
 
 pub use conn::{
-    ConnectionSetup, DEFAULT_JOURNAL_SIZE_LIMIT, DatabaseFile, Sqlite, SqliteConfig,
+    CommitWake, ConnectionSetup, DEFAULT_JOURNAL_SIZE_LIMIT, DatabaseFile, Sqlite, SqliteConfig,
     create_database, read_only_rows,
 };
 #[cfg(feature = "rusqlite")]

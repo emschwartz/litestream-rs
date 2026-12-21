@@ -447,6 +447,7 @@ fn settings(
     Some(Config {
         meta_dir: None,
         poll_interval: poll?,
+        sync_interval: None,
         retry_interval: retry?,
         checkpoint: checkpoint?,
         maintenance: maintenance?.clone(),

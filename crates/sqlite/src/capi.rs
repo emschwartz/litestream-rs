@@ -609,17 +609,54 @@ impl<'a> Handle<'a> {
     pub(crate) fn install_busy<T: BusyState>(self, state: T) -> Result<(), SqliteError> {
         let arg = Box::into_raw(Box::new(state)).cast::<c_void>();
         // SAFETY: an open handle (the lifetime), used by this thread alone for the two calls, so
-        // no busy wait runs between them. The client data takes `arg` and `free::<T>` frees it
-        // once: at once on failure, with the handler untouched; on success when the connection
-        // closes or the data is replaced. An earlier state it frees now is named only by the
-        // handler, which the next call replaces before any busy wait can run.
-        let stored =
-            unsafe { set_clientdata(self.db.as_ptr(), T::KEY.as_ptr(), arg, Some(free::<T>)) };
+        // no busy wait runs between them. The client data takes `arg` and `free_client_data::<T>`
+        // frees it once: at once on failure, with the handler untouched; on success when the
+        // connection closes or the data is replaced. An earlier state it frees now is named only
+        // by the handler, which the next call replaces before any busy wait can run.
+        let stored = unsafe {
+            set_clientdata(
+                self.db.as_ptr(),
+                T::KEY.as_ptr(),
+                arg,
+                Some(free_client_data::<T>),
+            )
+        };
         self.check(stored)?;
         // SAFETY: an open handle; the handler is a plain function, and `arg` lives as long as
         // the client data that owns it, which is replaced only together with the handler.
         let set = unsafe { ffi::sqlite3_busy_handler(self.db.as_ptr(), Some(on_busy::<T>), arg) };
         self.check(set)
+    }
+
+    /// Installs `state` as this connection's WAL commit hook (`sqlite3_wal_hook`): SQLite calls
+    /// [`WalHookState::on_commit`] after each commit on the main database. The state is stored as
+    /// the connection's client data under `T::KEY`, freed when the connection closes or a new
+    /// state is installed under the same key. Nothing is changed on failure.
+    #[expect(
+        unsafe_code,
+        reason = "client data and WAL hooks are reached only through SQLite's C API"
+    )]
+    pub(crate) fn install_wal_hook<T: WalHookState>(self, state: T) -> Result<(), SqliteError> {
+        let arg = Box::into_raw(Box::new(state)).cast::<c_void>();
+        // SAFETY: an open handle (the lifetime), used by this thread alone for the two calls, so
+        // no commit runs between them. The client data takes `arg` and `free_client_data::<T>`
+        // frees it once: at once on failure, with any earlier hook untouched; on success when the
+        // connection closes or the data is replaced. An earlier state it frees now is named only
+        // by the hook, which the next call replaces before any commit can run.
+        let stored = unsafe {
+            set_clientdata(
+                self.db.as_ptr(),
+                T::KEY.as_ptr(),
+                arg,
+                Some(free_client_data::<T>),
+            )
+        };
+        self.check(stored)?;
+        // SAFETY: an open handle; the hook is a plain function, and `arg` lives as long as the
+        // client data that owns it, which is replaced only together with the hook.
+        let _prev =
+            unsafe { ffi::sqlite3_wal_hook(self.db.as_ptr(), Some(on_wal_commit::<T>), arg) };
+        Ok(())
     }
 }
 
@@ -630,6 +667,15 @@ pub(crate) trait BusyState: Send + Sync + 'static {
 
     /// Whether SQLite should retry after busy wait `count` (from 0).
     fn retry(&self, count: c_int) -> bool;
+}
+
+/// A WAL commit hook's state, kept as a connection's client data under its own key.
+pub(crate) trait WalHookState: Send + Sync + 'static {
+    /// The client data key: one type per key.
+    const KEY: &'static CStr;
+
+    /// Called after a transaction commits to the main database's WAL.
+    fn on_commit(&self);
 }
 
 #[expect(
@@ -645,11 +691,35 @@ extern "C" fn on_busy<T: BusyState>(arg: *mut c_void, count: c_int) -> c_int {
 
 #[expect(
     unsafe_code,
+    reason = "SQLite calls this through a C function pointer with the argument it was given"
+)]
+extern "C" fn on_wal_commit<T: WalHookState>(
+    arg: *mut c_void,
+    _db: *mut ffi::sqlite3,
+    db_name: *const c_char,
+    _pages: c_int,
+) -> c_int {
+    if !db_name.is_null() {
+        // SAFETY: SQLite passes the NUL-terminated schema name of the committed database.
+        let name = unsafe { CStr::from_ptr(db_name) };
+        if name != MAIN {
+            return ffi::SQLITE_OK;
+        }
+    }
+    // SAFETY: `arg` is the `Box<T>` [`Handle::install_wal_hook`] handed SQLite, owned by the
+    // connection's client data, which is replaced only together with this hook.
+    let state = unsafe { &*arg.cast_const().cast::<T>() };
+    let _panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.on_commit()));
+    ffi::SQLITE_OK
+}
+
+#[expect(
+    unsafe_code,
     reason = "SQLite calls this through a C function pointer when it drops the client data"
 )]
-extern "C" fn free<T: BusyState>(arg: *mut c_void) {
-    // SAFETY: `arg` came from `Box::into_raw` of a `Box<T>` in [`Handle::install_busy`], and
-    // SQLite calls the destructor once per pointer it was given.
+extern "C" fn free_client_data<T: 'static>(arg: *mut c_void) {
+    // SAFETY: `arg` came from `Box::into_raw` of a `Box<T>` in `install_busy` or
+    // `install_wal_hook`, and SQLite calls the destructor once per pointer it was given.
     drop(unsafe { Box::from_raw(arg.cast::<T>()) });
 }
 

@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
@@ -30,7 +30,8 @@ use std::{fmt, io};
 use lsr_core::{Clock, Gate, StopCause, Task, Unfinished, blocks_writes};
 use lsr_ltx::Timestamp;
 use lsr_sqlite::{
-    ConnectionSetup, DatabaseFile, OpenConnections, Sqlite, SqliteConfig, WriteGate, WritesHeld,
+    CommitWake, ConnectionSetup, DatabaseFile, OpenConnections, Sqlite, SqliteConfig, WriteGate,
+    WritesHeld,
 };
 
 use crate::config::Config;
@@ -83,6 +84,10 @@ pub(crate) struct Shared {
     pub(crate) writes_held: WritesHeld,
     /// The application connections `connection_setup` set up that are open now.
     pub(crate) connections: OpenConnections,
+    /// While the worker thread is parked waiting for a held sync to come due, WAL commit hooks
+    /// suppress redundant unparks until this clock timestamp (unix millis); `i64::MIN` when
+    /// wakes are not suppressed.
+    pub(crate) coalesce_until: AtomicI64,
     pid: u32,
     state: Mutex<State>,
     changed: Condvar,
@@ -116,6 +121,7 @@ impl Shared {
             meters: Arc::new(Meters::default()),
             writes_held: WritesHeld::new(),
             connections: OpenConnections::new(),
+            coalesce_until: AtomicI64::new(i64::MIN),
             pid: std::process::id(),
             state: Mutex::new(State {
                 health: Health::new(now),
@@ -228,6 +234,23 @@ impl Shared {
                     .unwrap_or_else(PoisonError::into_inner),
             );
         }
+    }
+
+    /// The wakeup callback `ConnectionSetup` installs in `sqlite3_wal_hook`. Holds a `Weak`
+    /// reference to `Shared` so a connection that outlives the replicator becomes a no-op and
+    /// never keeps the replicator's shared state alive.
+    pub(crate) fn commit_wake(self: &Arc<Self>) -> CommitWake {
+        let shared = Arc::downgrade(self);
+        CommitWake::new(move || {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let until = shared.coalesce_until.load(Ordering::Acquire);
+            if until != i64::MIN && shared.clock.now().unix_millis() < until {
+                return;
+            }
+            shared.park.unpark();
+        })
     }
 
     /// Takes this replicator out of the registry, if it is the one registered.
@@ -583,9 +606,11 @@ impl Replicator {
     /// What each of the application's connections may be set up with
     /// ([`ConnectionSetup::apply`], or [`ConnectionSetup::apply_raw`] on a raw handle from
     /// sqlx, diesel or its own FFI): it checks that the connection opens this replicator's
-    /// database (device and inode), sets `wal_autocheckpoint = 0`, and installs a busy handler
+    /// database (device and inode), sets `wal_autocheckpoint = 0`, installs a busy handler
     /// that makes a write fail at once while the replicator holds the application's writes,
-    /// instead of after the connection's busy timeout. Otherwise the handler waits as SQLite's
+    /// instead of after the connection's busy timeout, and installs a `sqlite3_wal_hook` that
+    /// wakes the replicator on commits to the main database while respecting
+    /// [`Config::sync_interval`] coalescing. Otherwise the busy handler waits as SQLite's
     /// default one does, for the busy timeout the connection had when it was set up.
     ///
     /// Skipping it is safe. Fail-stop holds writes with a write transaction of its own
@@ -610,6 +635,7 @@ impl Replicator {
             self.shared.writes_held.clone(),
             self.shared.connections.clone(),
         )
+        .with_commit_wake(self.shared.commit_wake())
     }
 
     /// [`Replicator::connection_setup`] applied to one rusqlite connection.

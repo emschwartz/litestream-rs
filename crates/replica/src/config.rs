@@ -85,6 +85,17 @@ pub struct Config {
     /// level-0 file per interval: the engine ticks more often when it has other work, and
     /// the commits made meanwhile wait for the next interval.
     pub poll_interval: NonZeroDuration,
+    /// The least time between two sync steps that only new commits ask for, when different from
+    /// [`Config::poll_interval`]. `None` (the default) uses [`Config::poll_interval`], so a
+    /// steady writer costs one level-0 file per poll interval, as under Go
+    /// (`docs/decisions/D237.md`).
+    ///
+    /// Embedded applications that set up their connections with
+    /// [`crate::Replicator::connection_setup`] can raise `poll_interval` so idle databases wake
+    /// rarely, while keeping `sync_interval` at `Some(NonZeroDuration::SECOND)` so the first
+    /// commit after an idle stretch replicates at once and sustained write bursts still coalesce
+    /// to one level-0 file per interval (`docs/decisions/D747.md`).
+    pub sync_interval: Option<NonZeroDuration>,
     /// The first retry wait, doubling to 5 minutes (Go's sync interval and backoff cap).
     pub retry_interval: NonZeroDuration,
     /// Go: PASSIVE at 1,000 pages or every minute, TRUNCATE at 121,359 pages (`db.go:32-35`).
@@ -133,6 +144,7 @@ impl Default for Config {
         Self {
             meta_dir: None,
             poll_interval: NonZeroDuration::SECOND,
+            sync_interval: None,
             retry_interval: NonZeroDuration::SECOND,
             checkpoint: CheckpointConfig::default(),
             maintenance: Maintenance::go_default(),
@@ -180,7 +192,7 @@ impl Config {
             sync: SyncConfig {
                 cap: self.sync_limits.wal_bytes_per_step,
             },
-            sync_interval: self.poll_interval.get(),
+            sync_interval: self.sync_interval.unwrap_or(self.poll_interval).get(),
             checkpoint: self.checkpoint,
             upload: self.upload(),
             maintenance: self.maintenance.clone(),
@@ -235,6 +247,12 @@ mod tests {
             Config::default().actor().sync_interval,
             Duration::from_secs(1)
         );
+        let decoupled = Config {
+            poll_interval: NonZeroDuration::new(Duration::from_secs(60)).unwrap(),
+            sync_interval: Some(NonZeroDuration::SECOND),
+            ..Config::default()
+        };
+        assert_eq!(decoupled.actor().sync_interval, Duration::from_secs(1));
     }
 
     #[test]

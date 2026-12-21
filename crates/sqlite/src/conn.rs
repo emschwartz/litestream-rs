@@ -599,15 +599,51 @@ fn setup_for(conn: Handle<'_>, database: &DatabaseFile) -> Result<(), SetupError
     setup(conn)
 }
 
+/// What a set-up application connection calls after each WAL commit on its main database, to
+/// wake the replicator without waiting for the next poll. Cheap to clone, `Send`, `Sync` and
+/// `'static`.
+#[derive(Clone)]
+pub struct CommitWake(Arc<dyn Fn() + Send + Sync>);
+
+impl CommitWake {
+    /// Wraps a cheap, non-blocking wakeup callback invoked from `sqlite3_wal_hook`.
+    #[must_use]
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(wake))
+    }
+
+    /// Invokes the wakeup callback.
+    pub fn wake(&self) {
+        (self.0)();
+    }
+}
+
+impl std::fmt::Debug for CommitWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitWake").finish_non_exhaustive()
+    }
+}
+
+struct WalHook(CommitWake);
+
+impl crate::capi::WalHookState for WalHook {
+    const KEY: &'static std::ffi::CStr = c"lsr-wal-hook";
+
+    fn on_commit(&self) {
+        self.0.wake();
+    }
+}
+
 /// What one application connection needs to be set up for a replicator: the database file it
-/// must open, the replicator's write hold, which the fail-fast busy handler follows, and the
-/// count of open connections it set up. Cheap to clone, `Send` and `'static`, so a pool's
-/// per-connection callback captures it.
+/// must open, the replicator's write hold, which the fail-fast busy handler follows, the count of
+/// open connections it set up, and an optional WAL commit wakeup hook. Cheap to clone, `Send` and
+/// `'static`, so a pool's per-connection callback captures it.
 #[derive(Clone, Debug)]
 pub struct ConnectionSetup {
     database: DatabaseFile,
     held: crate::WritesHeld,
     open: crate::OpenConnections,
+    wake: Option<CommitWake>,
 }
 
 impl ConnectionSetup {
@@ -624,12 +660,32 @@ impl ConnectionSetup {
             database,
             held,
             open,
+            wake: None,
         }
     }
 
+    /// Installs a `sqlite3_wal_hook` after `PRAGMA wal_autocheckpoint = 0` that invokes `wake`
+    /// after each commit on the main database.
+    #[must_use]
+    pub fn with_commit_wake(mut self, wake: CommitWake) -> Self {
+        self.wake = Some(wake);
+        self
+    }
+
+    fn apply_handle(&self, conn: Handle<'_>) -> Result<(), SetupError> {
+        setup_for(conn, &self.database)?;
+        crate::gate::install(conn, &self.held, Some(&self.open))?;
+        if let Some(wake) = &self.wake {
+            conn.install_wal_hook(WalHook(wake.clone()))
+                .map_err(SetupError::Sqlite)?;
+        }
+        Ok(())
+    }
+
     /// Sets up a rusqlite connection: checks that it opens this database (device and inode),
-    /// sets `wal_autocheckpoint = 0`, installs the fail-fast busy handler, and counts the
-    /// connection as open until it closes (once, however often it is set up).
+    /// sets `wal_autocheckpoint = 0`, installs the fail-fast busy handler, installs the WAL
+    /// commit wakeup hook when configured, and counts the connection as open until it closes
+    /// (once, however often it is set up).
     ///
     /// # Errors
     /// [`SetupError::NoFile`] for a connection with no file (in-memory or temporary);
@@ -638,8 +694,7 @@ impl ConnectionSetup {
     #[cfg(feature = "rusqlite")]
     pub fn apply(&self, conn: &rusqlite::Connection) -> Result<(), SetupError> {
         let conn = Handle::of_rusqlite(conn).map_err(SetupError::Sqlite)?;
-        setup_for(conn, &self.database)?;
-        crate::gate::install(conn, &self.held, Some(&self.open))
+        self.apply_handle(conn)
     }
 
     /// As [`ConnectionSetup::apply`], on a raw SQLite handle from any binding (sqlx, diesel,
@@ -648,8 +703,8 @@ impl ConnectionSetup {
     /// # Safety
     /// `db` is an open connection, used by no other thread during the call, and opened by the
     /// SQLite library this crate links: a second copy of SQLite in the process does not share
-    /// its locks with this one (PLAN section 6). Note that `wal_autocheckpoint` replaces any
-    /// `sqlite3_wal_hook` the application set on the connection.
+    /// its locks with this one (PLAN section 6). Note that `wal_autocheckpoint` and the commit
+    /// wakeup hook replace any `sqlite3_wal_hook` the application set on the connection.
     ///
     /// # Errors
     /// As [`ConnectionSetup::apply`]; [`SetupError::Sqlite`] when the handle is null.
@@ -662,8 +717,7 @@ impl ConnectionSetup {
         // thread uses during the call, and the view lives only for the call; nothing closes it.
         let conn = unsafe { Handle::borrow(db) }
             .ok_or_else(|| SetupError::Sqlite(SqliteError::misuse()))?;
-        setup_for(conn, &self.database)?;
-        crate::gate::install(conn, &self.held, Some(&self.open))
+        self.apply_handle(conn)
     }
 
     /// Whether the replicator holds the application's writes now.
@@ -805,5 +859,78 @@ mod tests {
             Err(OpenError::PageSize { bytes: 1000 })
         ));
         assert_eq!(page_size(4096).ok(), PageSize::new(4096));
+    }
+
+    /// A commit wakeup installed through `ConnectionSetup::with_commit_wake` fires on commits
+    /// to `main`, leaves `PRAGMA wal_autocheckpoint` at 0, ignores commits to an attached
+    /// database, frees its state on re-apply and close, and survives a dropped target or a
+    /// panicking callback.
+    #[test]
+    fn commit_wake_fires_on_main_commits_and_frees_with_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("app.db");
+        let aux = dir.path().join("aux.db");
+        let init = rusqlite::Connection::open(&db).unwrap();
+        init.query_row("PRAGMA journal_mode = wal", [], |_row| Ok(()))
+            .unwrap();
+        init.execute_batch("CREATE TABLE t(x)").unwrap();
+        drop(init);
+
+        let database = DatabaseFile::of(&db).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_ref = Arc::clone(&wakes);
+        let setup = ConnectionSetup::new(
+            database.clone(),
+            crate::WritesHeld::new(),
+            crate::OpenConnections::new(),
+        )
+        .with_commit_wake(CommitWake::new(move || {
+            wakes_ref.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        setup.apply(&conn).unwrap();
+        check_app_connection(&conn).unwrap();
+
+        conn.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        conn.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        // Attached database commits do not wake the main database's replicator.
+        conn.execute("ATTACH DATABASE ?1 AS aux", [aux.to_str().unwrap()])
+            .unwrap();
+        conn.execute_batch(
+            "PRAGMA aux.journal_mode = wal; CREATE TABLE aux.a(x); INSERT INTO aux.a VALUES (1);",
+        )
+        .unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        // Re-applying replaces the previous client data without leaking.
+        setup.apply(&conn).unwrap();
+        assert_eq!(Arc::strong_count(&wakes), 2, "setup + one live hook");
+        conn.execute("INSERT INTO t VALUES (3)", []).unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+
+        drop(setup);
+        assert_eq!(Arc::strong_count(&wakes), 2, "test + live hook");
+        drop(conn);
+        assert_eq!(
+            Arc::strong_count(&wakes),
+            1,
+            "closing the connection freed the hook"
+        );
+
+        // A panicking callback does not unwind across SQLite's C boundary.
+        let panicking = ConnectionSetup::new(
+            database,
+            crate::WritesHeld::new(),
+            crate::OpenConnections::new(),
+        )
+        .with_commit_wake(CommitWake::new(|| panic!("boom")));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        panicking.apply(&conn).unwrap();
+        conn.execute("INSERT INTO t VALUES (4)", []).unwrap();
     }
 }
