@@ -118,10 +118,11 @@ fn passive_waiting(inner: &mut Inner) -> Result<(c_int, c_int, c_int), SourceErr
     Ok((rc, log, checkpointed))
 }
 
-/// How many descriptors this process holds on the file at `path`, `None` when they cannot be
-/// listed. One copy of SQLite opens `-shm` once for all its connections in a process
-/// (`unixOpenSharedMemory`) and keeps its locks in that one node, so a second descriptor is
-/// another copy (or another opener) on the wal-index whose locks this copy cannot see.
+/// How many descriptors this process holds on the file at `path` (capped at 2 once a second
+/// descriptor is found), `None` when they cannot be listed. One copy of SQLite opens `-shm`
+/// once for all its connections in a process (`unixOpenSharedMemory`) and keeps its locks in
+/// that one node, so a second descriptor is another copy (or another opener) on the wal-index
+/// whose locks this copy cannot see.
 #[cfg(unix)]
 fn descriptors_on(path: &std::path::Path) -> Option<usize> {
     use std::os::unix::fs::MetadataExt;
@@ -142,6 +143,9 @@ fn descriptors_on(path: &std::path::Path) -> Option<usize> {
             && meta.ino() == target.ino()
         {
             found = found.saturating_add(1);
+            if found > 1 {
+                break;
+            }
         }
     }
     Some(found)
@@ -185,15 +189,13 @@ impl Checkpointer for Sqlite {
 
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
         let mut inner = self.lock();
-        let (rc, log, checkpointed, one_sqlite) = if mode == CheckpointMode::Backlog {
+        let (rc, log, checkpointed, check_shm) = if mode == CheckpointMode::Backlog {
             let (rc, log, checkpointed) = wal_checkpoint(inner.free_writer()?, mode);
             if rc & 0xff == ffi::SQLITE_LOCKED {
                 return Err(SourceError::Busy);
             }
-            (rc, log, checkpointed, true)
+            (rc, log, checkpointed, None)
         } else if mode == CheckpointMode::Truncate {
-            let shm = inner.shm_path();
-            let alone = descriptors_on(&shm) == Some(1);
             let wait = inner.truncate_wait.take();
             let writer = inner.free_writer()?;
             let (rc, log, checkpointed) = match wait {
@@ -212,15 +214,18 @@ impl Checkpointer for Sqlite {
                 }
                 None => wal_checkpoint(writer, mode),
             };
-            let one_sqlite = alone && descriptors_on(&shm) == Some(1);
             // The writer inside a transaction: SQLite ran nothing.
             if rc & 0xff == ffi::SQLITE_LOCKED {
                 return Err(SourceError::Busy);
             }
-            (rc, log, checkpointed, one_sqlite)
+            // Only a TRUNCATE that succeeded relies on the single-SQLite proof (D263, D746):
+            // busy and failed runs never use it, and scanning after releasing the backend lock
+            // avoids holding the lock across the descriptor walk.
+            let shm = (rc & 0xff == ffi::SQLITE_OK).then(|| inner.shm_path());
+            (rc, log, checkpointed, shm)
         } else if mode == CheckpointMode::PassiveWaiting {
             let (rc, log, checkpointed) = passive_waiting(&mut inner)?;
-            (rc, log, checkpointed, true)
+            (rc, log, checkpointed, None)
         } else {
             inner.end_read()?;
             let (rc, log, checkpointed) = wal_checkpoint(inner.reader.handle(), mode);
@@ -230,14 +235,20 @@ impl Checkpointer for Sqlite {
             inner
                 .begin_read()
                 .map_err(|_lost| SourceError::ReadTxLost)?;
-            (rc, log, checkpointed, true)
+            (rc, log, checkpointed, None)
         };
+        let epoch = inner.epoch;
+        drop(inner);
         let (busy, log, checkpointed) = sort_run(rc, log, checkpointed)?;
+        let one_sqlite = match check_shm {
+            Some(shm) => !busy && descriptors_on(&shm) == Some(1),
+            None => mode != CheckpointMode::Truncate,
+        };
         Ok(CheckpointRun {
             busy,
             log,
             checkpointed,
-            epoch: inner.epoch,
+            epoch,
             one_sqlite,
         })
     }

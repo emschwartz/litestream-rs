@@ -1612,3 +1612,63 @@ fn a_replicator_and_its_runtime_print_what_they_hold() {
         StopOutcome::Drained { .. }
     ));
 }
+
+/// Multiple replicators share one process-wide Tokio runtime: stopping one never tears down
+/// the runtime while another is still active, and both replicate and drain cleanly.
+#[test]
+fn multiple_replicators_share_the_runtime_and_stop_independently() {
+    let first_site = Site::new();
+    let second_site = Site::new();
+    let (first_rt, first_clock) = fake();
+    let (second_rt, second_clock) = fake();
+    let first = Replicator::start(
+        &first_site.db,
+        first_site.store(),
+        StartOptions {
+            config: config(),
+            runtime: Some(first_rt),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    let second = Replicator::start(
+        &second_site.db,
+        second_site.store(),
+        StartOptions {
+            config: config(),
+            runtime: Some(second_rt),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    moved_until(&first, &first_clock, (POLL, 240), caught_up);
+    moved_until(&second, &second_clock, (POLL, 240), caught_up);
+
+    first_site.commit(3);
+    second_site.commit(3);
+    first_clock.advance(POLL);
+    second_clock.advance(POLL);
+    moved_until(&first, &first_clock, (POLL, 240), caught_up);
+    let before = moved_until(&second, &second_clock, (POLL, 240), caught_up)
+        .replicated
+        .map(|(txid, _)| txid);
+
+    assert!(matches!(
+        stopped(&first, &first_clock),
+        StopOutcome::Drained { .. }
+    ));
+    first_site.assert_restores(&*first_site.store());
+
+    // Stopping the first replicator must leave the shared runtime working for the second.
+    second_site.commit(5);
+    second_clock.advance(POLL);
+    let after = moved_until(&second, &second_clock, (POLL, 240), |h| {
+        caught_up(h) && h.replicated.map(|(txid, _)| txid) > before
+    });
+    assert!(!after.is_degraded(), "{after:?}");
+    assert!(matches!(
+        stopped(&second, &second_clock),
+        StopOutcome::Drained { .. }
+    ));
+    second_site.assert_restores(&*second_site.store());
+}

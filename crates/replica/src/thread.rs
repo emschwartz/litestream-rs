@@ -202,7 +202,7 @@ pub(crate) struct Worker {
     config: Config,
     runtime: Runtime,
     /// What the stores run on (`crate::exec`): the tick is polled inside it.
-    tokio: tokio::runtime::Runtime,
+    tokio: Arc<tokio::runtime::Runtime>,
     sink: Option<Box<dyn EventSink>>,
     next_poll: Timestamp,
     rebuilt: Option<Rebuilt>,
@@ -260,7 +260,7 @@ impl Worker {
         store: Arc<dyn DynStore>,
         config: Config,
         runtime: Runtime,
-        tokio: tokio::runtime::Runtime,
+        tokio: Arc<tokio::runtime::Runtime>,
         events: Option<Box<dyn EventSink>>,
         meta_lock: MetaLock,
         takeover: Result<Option<TakeoverRecord>, TrustRecordUnusable>,

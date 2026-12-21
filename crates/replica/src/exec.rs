@@ -1,12 +1,14 @@
-//! The runtime the stores run on, and the blocking calls over it.
+//! The shared runtime the stores run on, and the blocking calls over it.
 //!
-//! A replicator's thread owns a Tokio runtime with one worker thread (`runtime`). The thread
-//! polls each tick itself, inside the runtime's `block_on`; the worker drives the sockets and
-//! the timers, and runs what the store starts as tasks of their own (the parts of an upload,
-//! the read-ahead of a restore's spans), so those go on between two ticks while the thread
-//! waits in its `Park`. The scheduled verify thread polls its run on the same runtime
-//! through a handle. A store that does no I/O of its own (the file store, the in-memory bucket)
-//! is ready at once and never touches the runtime.
+//! All active replicators and blocking calls in a process share one Tokio runtime with one
+//! worker thread (`runtime`), held through an `Arc` so stopping one replicator never tears it
+//! down while others are running, and dropping the last holder shuts the worker down cleanly.
+//! Each replicator's thread polls its own tick inside the runtime's `block_on`; the worker
+//! drives the sockets and the timers, and runs what the store starts as tasks of their own
+//! (the parts of an upload, the read-ahead of a restore's spans), so those go on between two
+//! ticks while the thread waits in its `Park`. The scheduled verify thread polls its run on
+//! the same runtime through a handle. A store that does no I/O of its own (the file store,
+//! the in-memory bucket) is ready at once and never touches the runtime.
 //!
 //! A store may keep the waker past the call that showed it: the S3 store keeps the one its
 //! upload was last asked about its parts with, and wakes it when a part's request ends on the
@@ -14,27 +16,40 @@
 //! waits in the runtime's `Park`, so the tick's waker ([`waking`]) ends that park as well.
 //!
 //! [`block_on`] is the same for a caller with no runtime of its own (the `lsr` commands,
-//! restore and verify): a runtime for the call, the future polled on the caller's thread.
+//! restore and verify): it shares the same runtime, with the future polled on the caller's
+//! thread.
 
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Wake, Waker};
 
-use crate::runtime::Park;
+use crate::runtime::{Park, lock};
 
-/// The runtime of a replicator, or of one blocking call: one worker for the sockets, the
-/// timers and the store's own tasks; the caller's thread polls its future.
+/// The process-wide Tokio runtime shared by all active replicators and blocking calls.
+/// Stored as a `Weak` so it shuts down cleanly once the last holder drops.
+static SHARED: Mutex<Weak<tokio::runtime::Runtime>> = Mutex::new(Weak::new());
+
+/// The shared runtime of every active replicator and blocking call: one worker thread for the
+/// sockets, the timers and the store's own tasks; each caller's thread polls its own future.
 ///
 /// # Errors
 /// The worker thread or the I/O driver cannot be made.
-pub(crate) fn runtime() -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("lsr-io")
-        .enable_all()
-        .build()
+pub(crate) fn runtime() -> io::Result<Arc<tokio::runtime::Runtime>> {
+    let mut slot = lock(&SHARED);
+    if let Some(existing) = slot.upgrade() {
+        return Ok(existing);
+    }
+    let built = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("lsr-io")
+            .enable_all()
+            .build()?,
+    );
+    *slot = Arc::downgrade(&built);
+    Ok(built)
 }
 
 /// Runs `future` to completion on the calling thread, over a runtime of its own
@@ -174,5 +189,24 @@ mod tests {
         let outer = runtime().unwrap();
         let inner = outer.block_on(async { block_on(async { 5 }) });
         assert_eq!(inner.unwrap(), 5);
+    }
+
+    /// Multiple callers share one Tokio runtime, dropping one leaves the other working, and
+    /// dropping all of them lets a later caller build a fresh one.
+    #[test]
+    fn multiple_callers_share_one_runtime() {
+        let first = runtime().unwrap();
+        let second = runtime().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.handle().id(), second.handle().id());
+        drop(first);
+        let value = second.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            42
+        });
+        assert_eq!(value, 42);
+        drop(second);
+        let third = runtime().unwrap();
+        assert_eq!(third.block_on(async { 9 }), 9);
     }
 }
