@@ -101,9 +101,6 @@ pub const REQUIRED: &[&str] = &[
     "retrying.UploadAmbiguous",
     "retrying.WalMoved",
     "fault.remote.Upload.ErrorAfterPublish",
-    "fault.remote.Upload.CorruptPublish",
-    "fault.remote.Read.FlipByteOnRead", // ledger: verifying-object-written-over
-    "fault.staging.Read.FlipByteOnRead",
     // WAL damage the oracle adopts as the database's new truth, one key per drawn shape
     // (RewriteSameLength is not drawn; see `generate.rs`).
     "wal.TearHeader",

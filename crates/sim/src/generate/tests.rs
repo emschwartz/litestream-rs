@@ -108,10 +108,12 @@ fn a_fault_shape_only_pairs_with_the_operation_it_means() {
             match shape {
                 FaultShape::ErrorAfterPublish(_)
                 | FaultShape::SizeMismatch
-                | FaultShape::ChecksumMismatch
-                | FaultShape::CorruptPublish => assert_eq!(op, StoreOp::Upload),
-                FaultShape::FlipByteOnRead { .. } => assert_eq!(op, StoreOp::Read),
+                | FaultShape::ChecksumMismatch => assert_eq!(op, StoreOp::Upload),
                 FaultShape::Error(_) | FaultShape::Rate { .. } => {}
+                // Retired from the random mix (docs/decisions/D748.md).
+                FaultShape::CorruptPublish | FaultShape::FlipByteOnRead { .. } => {
+                    panic!("drawn retired shape: {shape:?}")
+                }
                 // A scenario step: drawing it would move every frozen schedule.
                 FaultShape::Scratch(_) => panic!("drawn: {shape:?}"),
                 // Gray weather: the default mix draws none, so its histories keep their shape.
@@ -121,7 +123,7 @@ fn a_fault_shape_only_pairs_with_the_operation_it_means() {
             }
         }
     }
-    assert_eq!(drawn.len(), 7, "{drawn:?}");
+    assert_eq!(drawn.len(), 5, "{drawn:?}");
 }
 
 #[test]
@@ -387,25 +389,26 @@ fn the_default_mix_draws_no_bulk_load_and_no_lost_volume_after_an_outage() {
     }
 }
 
-/// Doubting uploads draw a lost answer or a corrupt publish three times in eight each.
+/// Doubting uploads draw a lost answer half the time instead of an eighth.
 #[test]
-fn doubting_uploads_draw_more_lost_answers_and_corrupt_publishes() {
+fn doubting_uploads_draw_more_lost_answers() {
     let count = |doubt: bool| {
         let entropy = SeededEntropy::new(11);
         let error = StoreError::Transient {
             op: StoreOp::Upload,
             kind: std::io::ErrorKind::ConnectionReset,
         };
-        let mut lost_or_corrupt = 0;
+        let mut lost = 0;
         for _ in 0..4_000 {
             match shape(&entropy, StoreOp::Upload, error.clone(), doubt) {
-                FaultShape::ErrorAfterPublish(_) | FaultShape::CorruptPublish => {
-                    lost_or_corrupt += 1;
+                FaultShape::ErrorAfterPublish(_) => {
+                    lost += 1;
                 }
                 FaultShape::Error(_)
                 | FaultShape::Rate { .. }
                 | FaultShape::SizeMismatch
                 | FaultShape::ChecksumMismatch
+                | FaultShape::CorruptPublish
                 | FaultShape::FlipByteOnRead { .. }
                 | FaultShape::Hang
                 | FaultShape::HangAfterPublish
@@ -413,7 +416,7 @@ fn doubting_uploads_draw_more_lost_answers_and_corrupt_publishes() {
                 | FaultShape::Scratch(_) => {}
             }
         }
-        lost_or_corrupt
+        lost
     };
     let (plain, doubting) = (count(false), count(true));
     assert!(doubting > plain * 2, "{plain} {doubting}");

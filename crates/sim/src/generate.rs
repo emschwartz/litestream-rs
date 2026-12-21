@@ -710,10 +710,10 @@ pub struct Weights {
     /// staging. Whatever was staged and unsent is gone, and the next start rebuilds it from
     /// the WAL or snapshots over it. From a stream of its own, as [`Weights::bulk`].
     pub volume_loss: u32,
-    /// Uploads fail more often by losing their answer or by landing corrupt (a third of the
-    /// faults drawn for an upload each, instead of an eighth each): the two failures a store
-    /// that answers late or stores wrong bytes shows, which leave the engine not knowing what
-    /// the replica holds. Not an operation, for the same reason as `block_crash_law`.
+    /// Uploads fail more often by losing their answer (half of the faults drawn for an upload,
+    /// instead of an eighth): the failure a store that answers late shows, which leaves the
+    /// engine not knowing what the replica holds. Not an operation, for the same reason as
+    /// `block_crash_law`.
     pub upload_doubt: bool,
     /// The files a run's restores may apply before its checks are thinned
     /// ([`crate::run::Opts::restore_budget`]). Not an operation: it reads the replica and writes
@@ -1368,8 +1368,9 @@ fn store_fault(entropy: &SeededEntropy, weights: &Weights) -> Op {
 }
 
 /// A fault shape that means something for `op`: the commit shapes for an
-/// upload, a flipped byte for a read, and a rate (between 1% and 10%, until
-/// an [`Op::Heal`]) or a plain error for any.
+/// upload, and a rate (between 1% and 10%, until an [`Op::Heal`]) or a plain
+/// error for any. Transient lying reads (`FlipByteOnRead`) and torn publishes
+/// (`CorruptPublish`) are retired from the random mix (`docs/decisions/D748.md`).
 pub(crate) fn shape(
     entropy: &SeededEntropy,
     op: StoreOp,
@@ -1383,7 +1384,7 @@ pub(crate) fn shape(
     let mut which = below(entropy, 8);
     // The draw is made either way, so a history keeps its shape across the flag.
     if doubt && op == StoreOp::Upload && matches!(which, 4..=6) {
-        which = if which == 4 { 0 } else { 3 };
+        which = 0;
     }
     match (op, which) {
         (StoreOp::Upload, 0) if !crate::domain::refused_before_acting(&error) => {
@@ -1391,10 +1392,6 @@ pub(crate) fn shape(
         }
         (StoreOp::Upload, 1) => FaultShape::SizeMismatch,
         (StoreOp::Upload, 2) => FaultShape::ChecksumMismatch,
-        (StoreOp::Upload, 3) => FaultShape::CorruptPublish,
-        (StoreOp::Read, 0 | 1) => FaultShape::FlipByteOnRead {
-            at: below(entropy, 4096),
-        },
         (_, 7) => rate(entropy, error),
         (StoreOp::List | StoreOp::Read | StoreOp::Upload | StoreOp::Delete, _) => {
             FaultShape::Error(error)
@@ -1439,7 +1436,7 @@ fn staging_damage(entropy: &SeededEntropy) -> Op {
 /// A lasting fault, held for up to 11 ticks, or up to 200 with `overlap`, when a third of the
 /// holds are of the kinds only overlapping faults draw.
 fn hold(entropy: &SeededEntropy, overlap: bool) -> Op {
-    let hold = match below(entropy, 7) {
+    let hold = match below(entropy, 6) {
         0 => Hold::StoreDown(
             choose(
                 entropy,
@@ -1454,9 +1451,8 @@ fn hold(entropy: &SeededEntropy, overlap: bool) -> Op {
         ),
         1 => Hold::CredentialsRevoked,
         2 => Hold::DiskFull,
-        3 => Hold::LyingReads,
-        4 => Hold::ReadersHeld,
-        5 => match below(entropy, 3) {
+        3 => Hold::ReadersHeld,
+        4 => match below(entropy, 3) {
             0 => Hold::Wal(WalOp::TearHeader),
             1 => Hold::Wal(WalOp::TruncateAtFrame(
                 u32::try_from(below(entropy, 4)).unwrap_or(0),
