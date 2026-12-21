@@ -1,12 +1,14 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -439,7 +439,7 @@
-         staged.key.range().max() != judged
-             && listed
-                 .iter()
--                .any(|info| info.key == staged.key && info.size != staged.size)
-+                .any(|info| info.key == staged.key && info.size != staged.size && false)
+@@ -546,7 +546,7 @@
+         let remote_size = listed
+             .iter()
+             .find(|info| info.key == staged.key)
+             .or_else(|| initial.filter(|_| staged.key == FileKey::staged(Txid::MIN)))
+             .map(|info| info.size);
+-        remote_size.is_some_and(|size| size != staged.size)
++        remote_size.is_some_and(|size| size != staged.size && false)
      });
      for staged in differs {
          // A staged copy that does not verify was torn on the local disk: like a torn newest

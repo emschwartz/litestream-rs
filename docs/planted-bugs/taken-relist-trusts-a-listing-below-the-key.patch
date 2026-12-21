@@ -1,15 +1,14 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index bf575109f..7f163e9d3 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1222,20 +1222,6 @@ async fn taken<L: Role, S: Role>(
+@@ -1313,20 +1313,6 @@ async fn taken<L: Role, S: Role>(
      // Ending below the key the bucket just refused as taken would plan the same key again, and
      // the refusal, the read-back and the relist would repeat with no wait inside one tick (issue
      // #540), so the step fails and waits. What it reports depends on why.
--    if listed.state.confirmed() < Some(key.range().max())
+-    if listed.state.confirmed() < Some(staged_key.range().max())
 -        && !matches!(listed.did, Did::Diverged { .. })
 -    {
--        let fault = if inventory.newest() < Some(key.range().max()) {
+-        let fault = if inventory.newest() < Some(staged_key.range().max()) {
 -            // The listing ends below a file the replica holds: a regression's signal.
 -            Fault::RemoteRegressed
 -        } else {

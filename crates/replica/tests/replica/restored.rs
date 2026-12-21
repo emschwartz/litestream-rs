@@ -25,12 +25,9 @@ const POLL: Duration = Duration::from_secs(1);
 /// while doing nothing passes it within the first polls.
 const BOUND: u64 = 200;
 
-/// The site replicated and stopped, then restored into a new file, with no level-9 snapshot on
-/// the replica: one is due as soon as the next replicator lists it. A drain runs no
-/// maintenance, but the replicator runs on the real clock until the stop reaches it, and a
-/// maintenance tick in that window snapshots (the replica held none). Whether it got there is
-/// a race with the stop, so the snapshot it may have written is removed: the replica's
-/// level-0 chain starts at transaction 1 and restores on its own.
+/// The site replicated and stopped, then restored into a new file. Transaction 1 was uploaded
+/// directly to level 9 (docs/decisions/D749.md), so the replica already holds a snapshot and
+/// restores cleanly.
 fn restored(site: &Site) -> PathBuf {
     let store = site.store();
     let replicator = Replicator::start(
@@ -49,10 +46,6 @@ fn restored(site: &Site) -> PathBuf {
         "{stopped:?}"
     );
     drop(replicator);
-    let snapshots = site.replica.join("ltx").join("9");
-    if snapshots.exists() {
-        std::fs::remove_dir_all(&snapshots).unwrap();
-    }
     let to = site.path("restored");
     restore(&*store, &to, &Restore::default()).unwrap();
     to

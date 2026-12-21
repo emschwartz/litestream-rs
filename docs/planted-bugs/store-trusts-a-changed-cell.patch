@@ -1,11 +1,11 @@
 --- a/crates/store-s3/src/again.rs
 +++ b/crates/store-s3/src/again.rs
-@@ -82,7 +82,7 @@
+@@ -83,7 +83,7 @@
      let bytes = reader.read(offset, was).await?;
-     // The source answers with the bytes seen or with an error. One that gives other bytes
-     // broke that, and they must not leave for the store.
--    if Seen::of(&bytes) != *was {
-+    if Seen::of(&bytes) != *was && false {
+     // The source answers with bytes verified against `was` or with an error. One that
+     // verified other bytes broke that, and they must not leave for the store.
+-    if bytes.seen() != *was {
++    if bytes.seen() != *was && false {
          return Err(invalid_data(StoreOp::Upload));
      }
-     Ok(bytes)
+     Ok(bytes.into_bytes())

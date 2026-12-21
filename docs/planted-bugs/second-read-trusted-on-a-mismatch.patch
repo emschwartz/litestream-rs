@@ -1,13 +1,18 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 521227ec1..f6daf1352 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1085,7 +1085,7 @@ impl Again for Checked {
-                     status: 0,
+@@ -1453,9 +1453,10 @@ impl Again for Checked {
                  }),
                  Some(len) => match self.source.read(offset, len).await {
--                    Ok(bytes) if Seen::of(&bytes) == *was => return Ok(bytes),
-+                    Ok(bytes) if Seen::of(&bytes).len() == was.len() => return Ok(bytes),
-                     Ok(_) => Unread::Changed,
+-                    Ok(bytes) => match was.verify(bytes) {
+-                        Some(verified) => return Ok(verified),
+-                        None => Unread::Changed,
+-                    },
++                    Ok(bytes) if bytes.len() == was.len() => {
++                        let actual = Seen::of(&bytes);
++                        return Ok(actual.verify(bytes).unwrap_or_else(|| unreachable!()));
++                    }
++                    Ok(_) => Unread::Changed,
                      Err(err) => Unread::Failed(err),
                  },
+             };

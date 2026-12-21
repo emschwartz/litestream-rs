@@ -1,18 +1,17 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 2fb16a382..b73727acf 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1639,12 +1639,12 @@ impl Sending {
+@@ -1673,12 +1673,12 @@ impl Sending {
              return Err(PutError::Before(BugSite::UploadNeverOpened.hit()));
          };
          let answer = open.commit().await;
-+        reach.asked(MayHaveLanded(key));
++        reach.asked(MayHaveLanded(dest));
          if let Err(unpublished) = &answer
              && notes.gave(unpublished.error())
          {
              return Err(PutError::Before(notes.fault::<L, S>(unpublished.error())));
          }
--        reach.asked(MayHaveLanded(key));
+-        reach.asked(MayHaveLanded(dest));
          match answer {
-             Ok(published) if published.key() == key => Ok(published.info()),
+             Ok(published) if published.key() == dest => Ok(published.info()),
              Ok(_) => Err(PutError::Commit(Fault::UploadAmbiguous)),
