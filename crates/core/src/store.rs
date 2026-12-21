@@ -764,12 +764,13 @@ pub trait ObjectStore: Send + Sync {
 
     /// Starts writing `key` with `created_at` as its created-at time; `mode`
     /// says whether the commit may replace an object already there. Nothing is
-    /// visible yet. `len` is the exact number of bytes the upload will write
-    /// when the caller knows it before the first one (a staged file being
-    /// copied), so a store can plan its request shape and refuse an object it
-    /// cannot hold before sending anything; `None` when the caller does not
-    /// know (an object still being encoded). A store treats it as a plan, never
-    /// as a promise: the bytes written are what count.
+    /// visible yet. `len` is the number of bytes the upload will write, or an
+    /// upper bound on it, when the caller knows one before the first byte (a
+    /// staged file being copied, or a streamed snapshot or compaction), so a
+    /// store can plan its request shape and refuse an object it cannot hold
+    /// before sending anything; `None` when the caller has no bound. A store
+    /// treats it as a plan, never as a promise: the bytes written are what
+    /// count.
     fn begin_sized_upload(
         &self,
         key: &FileKey,

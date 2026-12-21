@@ -732,3 +732,122 @@ fn a_read_that_moved_before_the_commit_publishes_nothing() {
     assert_eq!(sliced, Err(Fault::ReadTxLost));
     assert_eq!(rig.remote_files(), 0);
 }
+
+/// Wraps a `MemStore` and records the size hint passed to each `begin_sized_upload`.
+struct RecordingStore {
+    inner: MemStore,
+    hints: std::sync::Mutex<Vec<Option<u64>>>,
+}
+
+impl RecordingStore {
+    fn new() -> Self {
+        Self {
+            inner: MemStore::new(),
+            hints: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn hints(&self) -> Vec<Option<u64>> {
+        self.hints.lock().unwrap().clone()
+    }
+}
+
+impl ObjectStore for RecordingStore {
+    type Upload = crate::mem::MemUpload;
+
+    async fn list(
+        &self,
+        level: Level,
+        after: Option<TxidRange>,
+        limit: PageLimit,
+    ) -> Result<crate::store::Listing, StoreError> {
+        self.inner.list(level, after, limit).await
+    }
+
+    async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
+        self.inner.read(key, offset, len).await
+    }
+
+    async fn created_at(&self, file: &FileInfo) -> Result<crate::CreatedAt, StoreError> {
+        self.inner.created_at(file).await
+    }
+
+    async fn read_with_created_at(
+        &self,
+        file: &FileInfo,
+        len: ReadLen,
+    ) -> Result<(Vec<u8>, crate::CreatedAt), StoreError> {
+        self.inner.read_with_created_at(file, len).await
+    }
+
+    async fn begin_sized_upload(
+        &self,
+        key: &FileKey,
+        created_at: Timestamp,
+        mode: WriteMode,
+        len: Option<u64>,
+    ) -> Result<Self::Upload, StoreError> {
+        self.hints.lock().unwrap().push(len);
+        self.inner
+            .begin_sized_upload(key, created_at, mode, len)
+            .await
+    }
+
+    async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
+        self.inner.delete(keys).await
+    }
+
+    async fn remove_scratch(&self) -> Result<u64, StoreError> {
+        self.inner.remove_scratch().await
+    }
+}
+
+/// `Snapshotting::begin` passes an upper-bound size hint to `begin_sized_upload` so stores
+/// like S3 can auto-scale multipart part sizes for databases above 48.8 GiB (10,000 * 5 MiB).
+#[test]
+fn snapshot_begin_passes_upper_bound_size_hint_above_default_part_ceiling() {
+    // 50 GiB database at 4 KiB pages: 13,107,200 pages, over S3's 48.8 GiB (10,000 * 5 MiB)
+    // ceiling at the default 5 MiB part size.
+    let ps = PageSize::new(4096).unwrap();
+    let commit = nz(50 * 1024 * 1024 / 4);
+    let salts = Salts {
+        salt1: 11,
+        salt2: 22,
+    };
+    let mut wal = FakeWal::new(ps, salts);
+    let reader = WalReader::open(Cursor::new(wal.file_bytes())).unwrap();
+    let cursor = reader.cursor_at_start();
+    let last_page = crate::position::LastPage::new(
+        PageNo::new(1, ps).unwrap(),
+        PageChecksum::of(PageNo::new(1, ps).unwrap(), &vec![1_u8; ps.bytes()]),
+    );
+    let pos = Position::new(
+        Txid::MIN,
+        cursor,
+        commit,
+        last_page,
+        ts(1000),
+        Continuity::Broken,
+    );
+    let proof = crate::position::ReachedEnd::new(pos, wal.epoch())
+        .confirm(&wal)
+        .unwrap();
+
+    let remote = RecordingStore::new();
+    let snapshot = block_on(Snapshotting::begin(
+        &proof,
+        &mut wal,
+        &Replica(&remote),
+        ts(2000),
+    ))
+    .unwrap();
+    block_on(snapshot.abort());
+
+    let expected = lsr_ltx::max_encoded_len(ps, commit.get());
+    assert_eq!(remote.hints(), vec![Some(expected)]);
+    let default_ceiling = 10_000_u64 * 5 * 1024 * 1024;
+    assert!(
+        expected > default_ceiling,
+        "hint {expected} must exceed 10,000 * 5 MiB ({default_ceiling}) so S3 scales part size"
+    );
+}

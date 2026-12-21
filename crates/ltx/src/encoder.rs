@@ -20,7 +20,28 @@ use crate::frame::PAGE_HEADER_LEN;
 use crate::index::put_uvarint;
 use crate::order::PageSequence;
 use crate::trailer::check_post_apply;
-use crate::{DbChecksum, EncodeError, HEADER_LEN, Header, PageChecksum, PageNo, Trailer};
+use crate::{
+    DbChecksum, EncodeError, HEADER_LEN, Header, INDEX_TAIL_LEN, PageChecksum, PageNo, PageSize,
+    Trailer,
+};
+
+/// The most bytes [`Encoder`] can write for a file of `page_size` and at most `pages` pages:
+/// header, worst-case LZ4 blocks, end-of-pages marker, worst-case page index and trailer.
+///
+/// Useful as an upload size upper bound when the file is streamed before its compressed length
+/// is known.
+#[must_use]
+pub fn max_encoded_len(page_size: PageSize, pages: u32) -> u64 {
+    let fixed = u64_from(HEADER_LEN)
+        .saturating_add(u64_from(PAGE_HEADER_LEN))
+        .saturating_add(1)
+        .saturating_add(u64_from(INDEX_TAIL_LEN));
+    let per_page = u64_from(PAGE_HEADER_LEN)
+        .saturating_add(4)
+        .saturating_add(u64_from(get_maximum_output_size(page_size.bytes())))
+        .saturating_add(u64_from(MAX_ENTRY));
+    fixed.saturating_add(per_page.saturating_mul(u64::from(pages)))
+}
 
 /// The most one page adds to the index: three varints of at most ten bytes.
 const MAX_ENTRY: usize = 30;
@@ -367,5 +388,71 @@ mod tests {
             assert_eq!(block, lz4_flex::block::compress(page).as_slice());
             at += PAGE_HEADER_LEN + 4 + len;
         }
+    }
+
+    #[test]
+    fn max_encoded_len_bounds_zero_and_incompressible_pages() {
+        let header0 = Header::new(HeaderFields {
+            tracked: true,
+            page_size: PageSize::MIN,
+            commit: 0,
+            txids: TxidRange::single(Txid::MIN),
+            timestamp: Timestamp::from_unix_millis(1),
+            pre_apply: None,
+            wal: None,
+            node_id: 0,
+        })
+        .unwrap();
+        let empty = encode_commit_zero(header0, Some(DbChecksum::EMPTY)).unwrap();
+        assert_eq!(
+            u64::try_from(empty.len()).unwrap(),
+            max_encoded_len(PageSize::MIN, 0)
+        );
+
+        for raw in [512_u32, 4096, 65536] {
+            let size = PageSize::new(raw).unwrap();
+            let header = Header::new(HeaderFields {
+                tracked: false,
+                page_size: size,
+                commit: 4,
+                txids: TxidRange::single(Txid::MIN),
+                timestamp: Timestamp::from_unix_millis(1),
+                pre_apply: None,
+                wal: None,
+                node_id: 0,
+            })
+            .unwrap();
+            let mut encoder = Encoder::new(Vec::new(), header).unwrap();
+            for n in 1..=4_u32 {
+                // Pseudo-random incompressible bytes so LZ4 emits near-worst-case blocks.
+                let page: Vec<u8> = (0..size.bytes())
+                    .map(|i| {
+                        let x = u64::try_from(i)
+                            .unwrap()
+                            .wrapping_add(u64::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        let mixed = x
+                            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                            .wrapping_add(0x94D0_49BB_1331_11EB);
+                        u8::try_from((mixed >> 24) & 0xff).unwrap()
+                    })
+                    .collect();
+                encoder
+                    .write_page(PageNo::new(n, size).unwrap(), &page)
+                    .unwrap();
+            }
+            let (bytes, _) = encoder.finish(None).unwrap();
+            let bound = max_encoded_len(size, 4);
+            assert!(
+                u64::try_from(bytes.len()).unwrap() <= bound,
+                "page size {raw}: {} > {bound}",
+                bytes.len()
+            );
+        }
+
+        // Large databases (past 48.8 GiB and up to u32::MAX pages) do not overflow.
+        let fifty_gib_pages = 50 * 1024 * 1024 / 4; // 50 GiB of 4 KiB pages
+        let bound = max_encoded_len(PageSize::new(4096).unwrap(), fifty_gib_pages);
+        assert!(bound > 50 * 1024 * 1024 * 1024);
+        assert!(max_encoded_len(PageSize::MAX, u32::MAX) < u64::MAX);
     }
 }

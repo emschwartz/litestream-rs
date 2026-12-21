@@ -102,3 +102,56 @@ fn an_object_that_fits_is_cut_at_the_configured_part() {
         drop(upload);
     }
 }
+
+/// An upper-bound hint over 48.8 GiB scales the part size above 5 MiB, and committing fewer
+/// bytes than the hint (even fewer than one scaled part) publishes the exact bytes written as a
+/// single PUT without error.
+#[test]
+fn an_upper_bound_hint_commits_a_smaller_single_put_cleanly() {
+    let (store, wire) = store();
+    let hint = 60 * GIB;
+    let mut upload = begin(&store, Some(hint)).unwrap();
+    let body = vec![0xAB_u8; PART];
+    block_on(upload.write(&body)).unwrap();
+    // 5 MiB is below the ~6.4 MiB scaled part, so no multipart upload started.
+    assert!(wire.requests().is_empty(), "{:?}", wire.requests());
+    let info = block_on(upload.commit()).unwrap();
+    assert_eq!(info.size, u64::try_from(body.len()).unwrap());
+    assert_eq!(
+        wire.requests().len(),
+        1,
+        "single PUT: {:?}",
+        wire.requests()
+    );
+    let got = block_on(store.read(
+        &info.key,
+        0,
+        lsr_core::ReadLen::new(8 * 1024 * 1024).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(got, body);
+}
+
+/// An upper-bound hint over 48.8 GiB scales the part size above 5 MiB, and committing a
+/// multipart object much smaller than the hint completes with the exact bytes written.
+#[test]
+fn an_upper_bound_hint_commits_a_smaller_multipart_object_cleanly() {
+    let (store, _wire) = store();
+    let hint = 60 * GIB;
+    // Scaled part is ceil(60 GiB / 10000) = 6,442,451 bytes (~6.14 MiB).
+    // Writing 8 MiB crosses one scaled part and finishes with a short second part.
+    let body: Vec<u8> = (0..(8 * 1024 * 1024))
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let mut upload = begin(&store, Some(hint)).unwrap();
+    block_on(upload.write(&body)).unwrap();
+    let info = block_on(upload.commit()).unwrap();
+    assert_eq!(info.size, u64::try_from(body.len()).unwrap());
+    let got = block_on(store.read(
+        &info.key,
+        0,
+        lsr_core::ReadLen::new(lsr_core::ReadLen::MAX_RAW).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(got, body);
+}

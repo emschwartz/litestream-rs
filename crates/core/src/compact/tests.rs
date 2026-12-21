@@ -237,6 +237,8 @@ struct Script {
     holds: bool,
     fail_read: Option<(usize, StoreError)>,
     begins: usize,
+    /// Size hints passed to `begin_sized_upload`, in order.
+    begin_lens: Vec<Option<u64>>,
     fail_begin: Option<StoreError>,
     writes: usize,
     /// The length of every chunk written, in order.
@@ -343,6 +345,7 @@ impl ObjectStore for Spy {
             None => {
                 block_on(self.inner.begin_sized_upload(at, created_at, mode, len)).map(|inner| {
                     script.begins += 1;
+                    script.begin_lens.push(len);
                     SpyUpload {
                         inner,
                         script: Arc::clone(&self.script),
@@ -1938,4 +1941,99 @@ fn an_output_not_begun_yet_writes_under_the_mode_it_is_told() {
             StoreError::CreateOnlyUnsupported { .. }
         ))
     ));
+}
+
+/// Compaction passes an upper-bound size hint to `begin_sized_upload` that bounds the actual
+/// output and scales past S3's 48.8 GiB (10,000 * 5 MiB) ceiling when inputs exceed it.
+#[test]
+fn compaction_passes_upper_bound_size_hint_for_part_sizing() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const DEFAULT_CEILING: u64 = 10_000 * 5 * 1024 * 1024;
+    let ps = PageSize::new(4096).unwrap();
+
+    // 1. Small compaction: hint is Some(bound) >= actual output size.
+    let source = MemStore::new();
+    let infos = one_input(&source, 10, false);
+    let dest = Spy::default();
+    let out = block_on(compact(&source, &dest, &inputs(&infos), level(1))).unwrap();
+    let hints = dest.script().begin_lens.clone();
+    assert_eq!(hints.len(), 1);
+    let bound = hints[0].expect("compaction passes a size bound");
+    assert!(
+        bound >= out.info().size,
+        "bound {bound} < actual {}",
+        out.info().size
+    );
+
+    // 2. Inputs totaling 50 GiB on a 60 GiB database: `Compacting` passes a hint over 48.8 GiB
+    // so S3 auto-scales the part size above 5 MiB. Use txid 2 (incremental) so the input file
+    // only needs one page while declaring a 60 GiB commit size.
+    let large_source = MemStore::new();
+    let large_commit = 60 * 1024 * 1024 / 4; // 60 GiB of 4 KiB pages
+    let key = FileKey::new(level(0), TxidRange::new(txid(2), txid(2)).unwrap());
+    let created = Timestamp::from_unix_millis(1000);
+    let header = Header::new(HeaderFields {
+        tracked: false,
+        page_size: ps,
+        commit: large_commit,
+        txids: key.range(),
+        timestamp: created,
+        pre_apply: None,
+        wal: None,
+        node_id: 0,
+    })
+    .unwrap();
+    let mut enc = Encoder::new(Vec::new(), header).unwrap();
+    enc.write_page(PageNo::new(1, ps).unwrap(), &vec![7_u8; ps.bytes()])
+        .unwrap();
+    let (bytes, _) = enc.finish(None).unwrap();
+    put_bytes(&large_source, key, created, &bytes);
+    // Stand in for a 50 GiB listed input without allocating 50 GiB of bytes.
+    let listed = vec![FileInfo {
+        key,
+        size: 50 * GIB,
+        listed: crate::ListedTime::Created(crate::CreatedAt::metadata(created)),
+    }];
+    let large_dest = Spy::default();
+    let mut job = block_on(Compacting::begin(
+        &Replica(&large_source),
+        &inputs(&listed),
+        level(1),
+    ))
+    .unwrap();
+    let _ = block_on(job.slice(
+        &Replica(&large_source),
+        &large_dest,
+        u64::MAX,
+        true,
+        WriteMode::Replace,
+    ))
+    .unwrap();
+    block_on(job.abort());
+
+    let large_hints = large_dest.script().begin_lens.clone();
+    assert_eq!(large_hints.len(), 1);
+    let large_bound = large_hints[0].expect("large compaction passes a size bound");
+    assert!(
+        large_bound > DEFAULT_CEILING,
+        "bound {large_bound} must exceed 10,000 * 5 MiB ({DEFAULT_CEILING})"
+    );
+    assert_eq!(large_bound, output_size_bound(50 * GIB, ps, large_commit));
+
+    // 3. Edge cases of `output_size_bound`:
+    // Small incrementals on a 60 GiB DB stay small (do not oversize the part buffer).
+    assert!(output_size_bound(10 * 1024 * 1024, ps, large_commit) < DEFAULT_CEILING);
+    // 100 GiB of overlapping inputs on a 10 GiB DB are capped by `commit`.
+    let ten_gib_commit = 10 * 1024 * 1024 / 4;
+    assert_eq!(
+        output_size_bound(100 * GIB, ps, ten_gib_commit),
+        lsr_ltx::max_encoded_len(ps, ten_gib_commit)
+    );
+    assert!(output_size_bound(100 * GIB, ps, ten_gib_commit) < DEFAULT_CEILING);
+    // 50 GiB inputs on a 50 GiB DB are capped at the worst-case encoded size for 50 GiB,
+    // which still exceeds the 48.8 GiB ceiling.
+    let fifty_gib_commit = 50 * 1024 * 1024 / 4;
+    let capped = output_size_bound(50 * GIB, ps, fifty_gib_commit);
+    assert_eq!(capped, lsr_ltx::max_encoded_len(ps, fifty_gib_commit));
+    assert!(capped > DEFAULT_CEILING);
 }

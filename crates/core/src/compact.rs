@@ -555,6 +555,8 @@ struct Opening {
     level: Level,
     range: TxidRange,
     budget: Budget,
+    /// Sum of the listed input sizes, used to bound the compacted output for part sizing.
+    input_bytes: u64,
     waiting: std::vec::IntoIter<Reader>,
     opened: Vec<Input>,
     bytes_read: u64,
@@ -618,7 +620,8 @@ impl Opening {
         let encoder = Encoder::new(out, header).map_err(CompactError::Encode)?;
         let key = FileKey::new(self.level, self.range);
         let created_at = header.fields().timestamp;
-        let upload = Writer::begin(dest, &key, created_at, mode, None)
+        let max_len = output_size_bound(self.input_bytes, header.page_size(), header.commit());
+        let upload = Writer::begin(dest, &key, created_at, mode, Some(max_len))
             .await
             .map_err(CompactError::Dest)?
             .boxed();
@@ -877,11 +880,16 @@ impl Compacting {
         for info in &inputs.files {
             waiting.push(Reader::new(source, info.key, budget.chunk).await?);
         }
+        let input_bytes = inputs
+            .files
+            .iter()
+            .fold(0_u64, |sum, info| sum.saturating_add(info.size));
         Ok(Self {
             stage: Stage::Opening(Opening {
                 level,
                 range: inputs.range(),
                 budget,
+                input_bytes,
                 opened: Vec::with_capacity(waiting.len()),
                 waiting: waiting.into_iter(),
                 bytes_read: 0,
@@ -1191,6 +1199,18 @@ fn read_fault(err: StoreError, store_fault: fn(StoreError) -> CompactError) -> C
         | StoreError::RootRefused { .. }
         | StoreError::Refused { .. }) => store_fault(err),
     }
+}
+
+/// Upper bound on a compacted output's encoded size, for upload part sizing.
+///
+/// Uses the sum of input sizes plus 1/8 headroom for LZ4 re-encoding variance and fixed
+/// framing overhead, capped at the worst-case size for `commit` pages so heavy page
+/// overwrites across many inputs do not oversize the part buffer.
+fn output_size_bound(input_bytes: u64, page_size: PageSize, commit: u32) -> u64 {
+    let from_inputs = input_bytes
+        .saturating_add(input_bytes.div_ceil(8))
+        .saturating_add(lsr_ltx::max_encoded_len(page_size, 0));
+    from_inputs.min(lsr_ltx::max_encoded_len(page_size, commit))
 }
 
 /// An abort that fails leaves scratch the store cleans up; the error that made

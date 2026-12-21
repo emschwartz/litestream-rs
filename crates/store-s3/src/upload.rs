@@ -526,7 +526,7 @@ impl<T> std::fmt::Debug for S3Upload<T> {
 }
 
 impl<T> S3Upload<T> {
-    /// An upload of `key`; `len` is its exact length when the caller knows it.
+    /// An upload of `key`; `len` is its length or an upper bound when the caller knows one.
     ///
     /// # Errors
     /// [`StoreError::ObjectTooLarge`] when no part size can carry `len` bytes,

@@ -3,10 +3,11 @@
 //! S3 takes at most 10000 parts in one upload, so a part of the configured
 //! size carries at most `10000 * part` bytes: 48.8 GiB at the default 5 MiB. An
 //! object longer than that used to upload every part it could, be refused at
-//! part 10001, wait, and send the same bytes again for ever. The staged file's
-//! length is known before the upload starts ([`ObjectStore::begin_sized_upload`]),
-//! so the part size is chosen then: the configured size, or the smallest one
-//! that fits the object in 10000 parts when the configured size does not.
+//! part 10001, wait, and send the same bytes again for ever. The object's
+//! length or an upper bound on it is passed before the upload starts
+//! ([`ObjectStore::begin_sized_upload`]), so the part size is chosen then: the
+//! configured size, or the smallest one that fits the length in 10000 parts when
+//! the configured size does not.
 //! Go's uploader sizes parts from the configured size alone and has the same
 //! ceiling, but Go does not retry the object for ever with it.
 //!

@@ -192,7 +192,8 @@ impl Snapshotting {
         .map_err(|_err| failed(BugSite::Encode.hit()))?;
         let filling =
             Filling::new(header, &Plan::new(&map, None, commit, page_size)).map_err(failed)?;
-        let open = Writer::begin(remote, &key, timestamp, WriteMode::Replace, None)
+        let max_len = lsr_ltx::max_encoded_len(page_size, commit.get());
+        let open = Writer::begin(remote, &key, timestamp, WriteMode::Replace, Some(max_len))
             .await
             .map_err(|err| failed(S::fault(&err)))?
             .boxed();

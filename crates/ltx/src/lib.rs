@@ -31,7 +31,7 @@ mod xxh32;
 
 pub use checksum::{DbChecksum, FileChecksum, PageChecksum};
 pub use decoder::{Decoder, Event, ReadDecoder, Verified};
-pub use encoder::Encoder;
+pub use encoder::{Encoder, max_encoded_len};
 /// Test support for crates that read LTX files; not part of the format.
 // Compiled for this crate's own tests too, so `just mutants ltx` (which does not
 // enable the feature) exercises it.
