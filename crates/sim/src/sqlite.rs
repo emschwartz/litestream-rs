@@ -2270,7 +2270,8 @@ impl Checkpointer for SimCheckpointer {
                 log: numbers.log,
                 checkpointed: numbers.checkpointed,
                 epoch: state.epoch,
-                one_sqlite: true,
+                // LiveSqlite skips the `-shm` descriptor walk on a busy TRUNCATE (D746).
+                one_sqlite: !(mode == CheckpointMode::Truncate && numbers.busy),
             });
         }
         // lsr-sqlite releases the read transaction before it asks SQLite and takes it again

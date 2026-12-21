@@ -171,10 +171,9 @@ fn a_second_run_at_the_same_position_writes_the_same_snapshot_on_both() {
     }
 }
 
-/// `-once` alone takes no snapshot of its own on either side. Go from v0.5.21 (upstream #1514)
-/// uploads a database's first transaction, its base, to level 9 only, as the file [1, 1] and
-/// nothing else; litestream-rs puts that base on level 0 and writes no level-9 file until a
-/// snapshot is due (docs/differences-from-go.md).
+/// `-once` alone takes no snapshot of its own on either side: both Go from v0.5.21 (upstream
+/// #1514) and litestream-rs (docs/decisions/D749.md) upload a database's first transaction, its
+/// base, directly to level 9 as `[1, 1]` and leave level 0 empty.
 #[test]
 #[ignore = "runs the pinned Go binaries; just compat"]
 fn once_alone_writes_no_snapshot_on_either_side() {
@@ -183,11 +182,12 @@ fn once_alone_writes_no_snapshot_on_either_side() {
         let side = Side::new();
         side.write(5);
         assert_eq!(side.once(binary, &[]).0, Some(0));
-        if binary == &go {
-            assert_eq!(side.level(9), ["0000000000000001-0000000000000001.ltx"]);
-            assert!(side.level(0).is_empty(), "{}", binary.display());
-        } else {
-            assert!(side.level(9).is_empty(), "{}", binary.display());
-        }
+        assert_eq!(
+            side.level(9),
+            ["0000000000000001-0000000000000001.ltx"],
+            "{}",
+            binary.display()
+        );
+        assert!(side.level(0).is_empty(), "{}", binary.display());
     }
 }

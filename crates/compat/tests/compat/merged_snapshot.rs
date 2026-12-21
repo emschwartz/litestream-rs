@@ -16,21 +16,46 @@ use lsr_compat::{
     builds_in, clock_ending_now, hash_pages, integrity_check, list, scrub_env, wait_until,
     write_config, write_config_no_scheduled_snapshot,
 };
-use lsr_core::Level;
+use lsr_core::{L0Retention, Level, Maintenance};
 use lsr_ltx::{Decoder, Header};
 
-/// Commits the first start meets between staging and uploading its first level-0 files.
+/// Commits added after transaction 1 before the replica is handed to a fresh start with no
+/// level-9 snapshot.
 const WRITES_DURING_FIRST_START: u32 = 4;
-/// Virtual time between an upload and whatever runs next: a snapshot read from the database
-/// would be stamped this much after the newest level-0 file, a merged one with that file's stamp.
+/// Virtual time between the last level-0 file and the start that merges them: a snapshot read
+/// from the database would be stamped this much after the newest level-0 file, a merged one with
+/// that file's stamp.
 const GAP_MS: i64 = 500;
 
+/// Builds a pre-v0.5.21 replica layout (`L0 [1, 1]..[5, 5]` with no level-9 snapshot, as D205
+/// merges) and runs a fresh start over it so maintenance produces a single merged level-9
+/// snapshot without racing a scheduled snapshot window.
 fn first_start() -> Written {
+    let maintenance = Maintenance::new(
+        vec![Duration::from_secs(30), Duration::from_secs(60)],
+        Duration::from_secs(120),
+        Duration::from_secs(300),
+        L0Retention::Keep,
+    )
+    .expect("maintenance");
     let fixture = AppFixture::create(4096, 21).expect("fixture");
-    let mut chain = Chain::start(fixture, clock_ending_now(40).expect("clock")).expect("start");
-    chain
-        .first_start_while_writing(WRITES_DURING_FIRST_START, GAP_MS)
-        .expect("first start");
+    let clock = clock_ending_now(40).expect("clock");
+    let mut seed = Chain::start_scheduled(fixture, clock, maintenance.clone()).expect("seed start");
+    seed.settle().expect("seed settle");
+    for _ in 0..WRITES_DURING_FIRST_START {
+        seed.commit(Shape::Insert { bytes: 64 })
+            .expect("seed commit");
+    }
+    let after = seed.clock_ms();
+    let seeded = seed.finish().expect("seed finish");
+    let base = "0000000000000001-0000000000000001.ltx";
+    let from = seeded.fixture.replica.join("ltx").join("9").join(base);
+    let to = seeded.fixture.replica.join("ltx").join("0").join(base);
+    fs::rename(&from, &to).expect("move base to level 0");
+    let mut chain =
+        Chain::start_scheduled(seeded.fixture, after.saturating_add(GAP_MS), maintenance)
+            .expect("start");
+    chain.settle().expect("settle");
     chain.finish().expect("finish")
 }
 

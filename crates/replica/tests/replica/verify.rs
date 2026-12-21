@@ -838,7 +838,7 @@ fn settling_lands_a_level_one_file_when_the_snapshot_holds_every_file() {
     parked_until(&replicator, &clock, &site, || {
         newest(Level::SNAPSHOT).is_some()
     });
-    assert_eq!(newest(Level::SNAPSHOT), newest(Level::ZERO));
+    assert!(newest(Level::ZERO) <= newest(Level::SNAPSHOT));
     assert_eq!(newest(Level::new(1).unwrap()), None);
     settle_maintenance(&replicator, &clock, &site);
     assert!(newest(Level::new(1).unwrap()).is_some());

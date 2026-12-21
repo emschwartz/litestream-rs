@@ -186,18 +186,18 @@ fn once_with_a_snapshot_that_cannot_be_written_is_not_clean() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("app.db");
     let replica = dir.path().join("replica");
-    let level9 = replica.join("ltx").join("9");
-    std::fs::create_dir_all(&level9).unwrap();
-    std::fs::set_permissions(&level9, std::fs::Permissions::from_mode(0o555)).unwrap();
     let app = database(&db);
     write(&app, 15);
     let cfg = config(dir.path(), &format!("dbs:\n{}", entry(&db, &replica)));
-    let (status, out) = finish(start(&[
-        "-once",
-        "-force-snapshot",
-        "-config",
-        cfg.to_str().unwrap(),
-    ]));
+    let cfg = cfg.to_str().unwrap();
+    // Seed transaction 1 at level 9 (D749) before locking level 9 so the next run's level-0
+    // upload drains cleanly and only the forced level-9 snapshot fails.
+    let (status, out) = finish(start(&["-once", "-config", cfg]));
+    assert_eq!(status.code(), Some(0), "{out}");
+    let level9 = replica.join("ltx").join("9");
+    std::fs::set_permissions(&level9, std::fs::Permissions::from_mode(0o555)).unwrap();
+    write(&app, 15);
+    let (status, out) = finish(start(&["-once", "-force-snapshot", "-config", cfg]));
     std::fs::set_permissions(&level9, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(status.code(), Some(1), "{out}");
     assert!(
@@ -221,13 +221,35 @@ fn once_replicates_everything_committed_and_exits() {
     let (status, out) = finish(start(&["-once", "-config", cfg]));
     assert_eq!(status.code(), Some(0), "{out}");
     restores_to(dir.path(), &replica, &app);
+    let level0 = replica.join("ltx").join("0");
     let level9 = replica.join("ltx").join("9");
-    assert!(std::fs::read_dir(&level9).map_or(true, |d| d.count() == 0));
+    let names = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    assert!(names(&level0).is_empty(), "{out}");
+    assert_eq!(
+        names(&level9),
+        ["0000000000000001-0000000000000001.ltx"],
+        "{out}"
+    );
     write(&app, 16);
     let (status, out) = finish(start(&["-once", "-force-snapshot", "-config", cfg]));
     assert_eq!(status.code(), Some(0), "{out}");
-    let snapshots: Vec<_> = std::fs::read_dir(&level9).unwrap().collect();
-    assert_eq!(snapshots.len(), 1, "{out}");
+    assert_eq!(
+        names(&level9),
+        [
+            "0000000000000001-0000000000000001.ltx",
+            "0000000000000001-0000000000000002.ltx",
+        ],
+        "{out}"
+    );
     let again = TempDir::new().unwrap();
     restores_to(again.path(), &replica, &app);
     write(&app, 17);

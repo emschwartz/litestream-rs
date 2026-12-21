@@ -153,10 +153,10 @@ fn a_crash_loop_of_short_boots_with_no_change_leaves_nothing_growing() {
     daemon.signal("KILL");
     drop(daemon.finish());
     // Go's scratch name and a stranger's file are not this store's: they stay.
-    let level0 = replica.join("ltx").join("0");
+    let level9 = replica.join("ltx").join("9");
     let foreign = [
-        level0.join("0000000000000001-0000000000000001.ltx.tmp"),
-        level0.join("notes.tmp"),
+        level9.join("0000000000000001-0000000000000001.ltx.tmp"),
+        level9.join("notes.tmp"),
     ];
     for path in &foreign {
         std::fs::write(path, b"not ours").unwrap();

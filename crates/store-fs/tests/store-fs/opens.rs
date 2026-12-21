@@ -202,10 +202,15 @@ impl Rig {
     }
 
     fn replica_holds(&self) -> usize {
-        block_on(self.replica.list(Level::ZERO, None, PageLimit::MAX))
-            .unwrap()
-            .files
-            .len()
+        Level::ALL
+            .iter()
+            .map(|level| {
+                block_on(self.replica.list(*level, None, PageLimit::MAX))
+                    .unwrap()
+                    .files
+                    .len()
+            })
+            .sum()
     }
 }
 
@@ -247,9 +252,12 @@ fn a_staged_file_replaced_under_a_send_goes_up_as_it_was_opened() {
             over: path,
         },
     ));
-    assert!(matches!(rig.send().unwrap().did, Did::Put(_)));
+    let Did::Put(info) = rig.send().unwrap().did else {
+        panic!("expected a Put upload");
+    };
+    assert_eq!(info.key, FileKey::snapshot(txid(1)));
     assert!(rig.watched.calls().meddle.is_none());
-    let sent = std::fs::read(rig.replica.file_path(&key())).unwrap();
+    let sent = std::fs::read(rig.replica.file_path(&info.key)).unwrap();
     assert!(sent == original, "the replica holds other bytes");
 }
 
