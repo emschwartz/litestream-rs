@@ -3,7 +3,7 @@
 One page on the mechanism. [go-terms.md](go-terms.md) maps the words used here to Go Litestream's, LTX's and SQLite's. [BEHAVIOR.md](BEHAVIOR.md) is the case-by-case account.
 
 ```text
- application ──commits──▶ app.db-wal ◀──read lock── replicator (one thread)
+ application ──commits──▶ app.db-wal ◀──read lock── replicator (engine thread)
                                                          │ every second: sync the WAL, read new commits
                                                          ▼
                               .app.db-litestream/ltx/0/   staged LTX files
@@ -37,7 +37,7 @@ A merged file holds the newest copy of each page from its inputs, so a restore r
 
 ## The sync loop
 
-One thread per database does everything, one unit of work at a time, in this order of priority:
+One engine thread per database drives every task, one unit of work at a time (with a companion I/O worker thread for store requests), in this order of priority:
 
 1. **Sync.** Every second it reads the wal-index. If commits arrived, it syncs the WAL to disk, reads the new commits, and writes them as one level-0 file in the working folder (`.app.db-litestream` beside the database, [below](#the-working-folder)). Syncing first means that, on a disk that honours its syncs, the bucket never holds a commit a power loss could take from the database.
 2. **Checkpoint**, when one is due, in the same step as a sync that reached the WAL's end.
@@ -91,7 +91,7 @@ A commit that waits long for the replica holds nothing: health and metrics repor
 
 "Held" means the replicator keeps SQLite's write lock, so every write, from any process, fails with "database is locked". Reads go on. Under `lsr replicate -exec` the application is also not started. A store that is down holds writes at start for 15 seconds of failed attempts and then releases them; a store that hangs holds them for the request deadline (60 seconds) as well ([decisions/D207.md](decisions/D207.md)). A refusal holds them until the store accepts.
 
-The hold at start ends once the replica is listed and the start is decided. A first snapshot, when one is needed, is taken after that, with writes allowed. The one long hold is a start with no working folder, which compares the database with the replica before it lets writes through.
+The hold at start ends once the replica is listed and the start is decided. A first snapshot, when one is needed, is taken after that, with writes allowed. With no working folder, deciding the start also reads the replicator counter (`_litestream_seq`) from the database and from at most four replica files of up to 4 MiB each (at most 16 MiB total).
 
 ## The working folder
 
@@ -102,7 +102,7 @@ Beside each database is a folder named `.<name>-litestream`, as with Go, holding
 
 After each staged level-0 file, litestream-rs also rewrites `ltx/wal-checksum`, Go's record of the WAL position that file reaches and the WAL's checksum there. Go builds from upstream commit 8d4bccd on (after the pinned build, in no release yet) read it at start and take a snapshot when it is missing or names another position. litestream-rs writes it and does not read it ([decisions/D632.md](decisions/D632.md)).
 
-Keep the folder on the same durable disk as the database. On a fresh folder the replicator falls back to the page-by-page check above.
+Keep the folder on the same durable disk as the database. On a fresh folder the replicator falls back to the counter check above.
 
 ## Health and metrics
 
