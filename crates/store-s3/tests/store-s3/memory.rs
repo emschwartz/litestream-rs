@@ -402,7 +402,7 @@ impl Again for OnDisk {
         &'a mut self,
         offset: u64,
         was: &'a Seen,
-    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+    ) -> BoxFuture<'a, Result<lsr_core::SeenBytes, StoreError>> {
         Box::pin(async move {
             let failed = |kind| StoreError::Transient {
                 op: StoreOp::Read,
@@ -412,11 +412,8 @@ impl Again for OnDisk {
             self.0
                 .read_exact_at(&mut bytes, offset)
                 .map_err(|err| failed(err.kind()))?;
-            if Seen::of(&bytes) == *was {
-                Ok(bytes)
-            } else {
-                Err(failed(io::ErrorKind::InvalidData))
-            }
+            was.verify(bytes)
+                .ok_or_else(|| failed(io::ErrorKind::InvalidData))
         })
     }
 }

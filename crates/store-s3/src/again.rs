@@ -80,12 +80,12 @@ async fn cell(
         return Err(stopped());
     }
     let bytes = reader.read(offset, was).await?;
-    // The source answers with the bytes seen or with an error. One that gives other bytes
-    // broke that, and they must not leave for the store.
-    if Seen::of(&bytes) != *was {
+    // The source answers with bytes verified against `was` or with an error. One that
+    // verified other bytes broke that, and they must not leave for the store.
+    if bytes.seen() != *was {
         return Err(invalid_data(StoreOp::Upload));
     }
-    Ok(bytes)
+    Ok(bytes.into_bytes())
 }
 
 impl Run {
@@ -235,6 +235,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
+    use lsr_core::SeenBytes;
     use lsr_core::conformance::block_on;
 
     use super::*;
@@ -260,12 +261,14 @@ mod tests {
             &'a mut self,
             offset: u64,
             was: &'a Seen,
-        ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+        ) -> BoxFuture<'a, Result<SeenBytes, StoreError>> {
             self.1.fetch_add(1, Ordering::Relaxed);
             let from = usize::try_from(offset).unwrap();
             let to = from.saturating_add(usize::try_from(was.len()).unwrap());
             let bytes = self.0[from..to].to_vec();
-            Box::pin(std::future::ready(Ok(bytes)))
+            let actual = Seen::of(&bytes);
+            let checked = actual.verify(bytes).unwrap();
+            Box::pin(std::future::ready(Ok(checked)))
         }
     }
 

@@ -701,20 +701,16 @@ impl Again for Handed {
         &'a mut self,
         offset: u64,
         was: &'a lsr_core::Seen,
-    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+    ) -> BoxFuture<'a, Result<lsr_core::SeenBytes, StoreError>> {
         let start = usize::try_from(offset).unwrap();
         let end = start.saturating_add(usize::try_from(was.len()).unwrap());
         let bytes = self.0.get(start..end).map(<[u8]>::to_vec);
         Box::pin(async move {
             let bytes = bytes.unwrap_or_default();
-            if lsr_core::Seen::of(&bytes) == *was {
-                Ok(bytes)
-            } else {
-                Err(StoreError::Transient {
-                    op: StoreOp::Read,
-                    kind: std::io::ErrorKind::InvalidData,
-                })
-            }
+            was.verify(bytes).ok_or(StoreError::Transient {
+                op: StoreOp::Read,
+                kind: std::io::ErrorKind::InvalidData,
+            })
         })
     }
 }

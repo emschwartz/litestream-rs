@@ -18,20 +18,34 @@ const BOUND: usize = 200;
 
 /// The replica caught up through transaction 1; then a restore's database: no
 /// staging, and a WAL file with no header. With `snapshot_due`, the replica
-/// holds no level-9 snapshot, so one is due at once.
+/// holds no level-9 snapshot (only level 0 at transaction 1, as a pre-v0.5.21 replica does),
+/// so one is due at once.
 fn restored_with_no_wal(snapshot_due: bool) -> (Rig, Actor) {
     let (mut rig, _) = caught_up();
+    let snap = FileKey::snapshot(Txid::MIN);
+    if snapshot_due {
+        let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+        let bytes = block_on(rig.remote.inner.read(&snap, 0, all)).unwrap();
+        block_on(rig.remote.inner.delete(&[snap])).unwrap();
+        block_on(async {
+            let mut up = rig
+                .remote
+                .inner
+                .begin_upload(
+                    &FileKey::staged(Txid::MIN),
+                    ts(T0),
+                    crate::store::WriteMode::Replace,
+                )
+                .await
+                .unwrap();
+            up.write(&bytes).await.unwrap();
+            up.commit().await.unwrap();
+        });
+    }
     rig.staging = Counting::default();
     rig.db.write_page(pg(1), &vec![1; PS.bytes()]);
     rig.wal.force_restart();
     rig.wal.truncate_file(0);
-    if snapshot_due {
-        let keys: Vec<FileKey> = Rig::files(&rig.remote, Level::SNAPSHOT)
-            .iter()
-            .map(|info| info.key)
-            .collect();
-        block_on(rig.remote.inner.delete(&keys)).unwrap();
-    }
     let mut actor = Actor::new(cfg());
     actor.remember_takeover(crate::TakeoverRecord::through(Txid::MIN));
     (rig, actor)

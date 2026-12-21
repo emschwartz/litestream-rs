@@ -109,12 +109,12 @@ use crate::fault::role::{Replica, Role, Staging};
 use crate::fault::{BugSite, Fault};
 use crate::inventory::{EmptyLevels, Inventory, InventoryError};
 use crate::layout::{FileInfo, FileKey, Level, ListedTime};
-use crate::ltx_read::verified;
+use crate::ltx_read::{LtxRead, Next as ReadNext, ReadFault, verified};
 use crate::publish::{self, Open, Parts, Unpublished, Writer};
 use crate::reach::{Remember, ReplicaReach};
 use crate::store::{
     Again, BoxFuture, Flight, ListAt, ObjectStore, Opened, PageLimit, ReadLen, Reread, Rest, Seen,
-    StoreError, StoreOp, WriteMode,
+    SeenBytes, StoreError, StoreOp, WriteMode,
 };
 
 /// How much of a staged file is read at once.
@@ -232,6 +232,18 @@ pub struct UploadFailed {
     pub state: UploadState,
     /// What went wrong.
     pub fault: Fault,
+}
+
+/// Where a staged file lands on the replica: the initial `[1, 1]` base goes directly to
+/// level 9 (Go v0.5.21 #1514), avoiding a duplicate full-database upload at level 0 and level 9;
+/// every later staged file goes to level 0.
+#[must_use]
+pub(crate) fn remote_key(staged: FileKey) -> FileKey {
+    if staged == FileKey::staged(Txid::MIN) {
+        FileKey::snapshot(Txid::MIN)
+    } else {
+        staged
+    }
 }
 
 /// The next step from a state, given the newest staged transaction. The file named is the
@@ -486,13 +498,14 @@ pub(crate) async fn list_step<L: Role, S: Role>(
     ))
 }
 
-/// Whether a level 1 to 9 file in `inventory` holds `txid`: it covers it, so the transaction's
-/// level-0 file cannot be written again without giving it a second content.
+/// Whether a level 1 to 9 file in `inventory` (other than the initial `[1, 1]` level-9 base
+/// itself) holds `txid`: it covers it, so the transaction's file cannot be written again
+/// without giving it a second content.
 fn held_above(inventory: &Inventory, txid: Txid) -> bool {
-    inventory
-        .files()
-        .iter()
-        .any(|info| info.key.level() != Level::ZERO && info.key.range().contains(txid))
+    let initial = FileKey::snapshot(Txid::MIN);
+    inventory.files().iter().any(|info| {
+        info.key.level() != Level::ZERO && info.key != initial && info.key.range().contains(txid)
+    })
 }
 
 /// The first level-0 key other than `judged` that `inventory` lists at another length than the
@@ -519,6 +532,10 @@ pub(crate) async fn staged_replaced<L: Role>(
         return Ok(None);
     };
     let listed = inventory.level(Level::ZERO);
+    let initial = inventory
+        .level(Level::SNAPSHOT)
+        .iter()
+        .find(|info| info.key == FileKey::snapshot(Txid::MIN));
     let staged = Inventory::load_from(staging, &[ListAt::first(Level::ZERO)])
         .await
         .map_err(|err| inventory_fault::<L>(&err))?;
@@ -527,10 +544,15 @@ pub(crate) async fn staged_replaced<L: Role>(
         return Ok(None);
     }
     let differs = staged.iter().filter(|staged| {
-        staged.key.range().max() != judged
-            && listed
-                .iter()
-                .any(|info| info.key == staged.key && info.size != staged.size)
+        if staged.key.range().max() == judged {
+            return false;
+        }
+        let remote_size = listed
+            .iter()
+            .find(|info| info.key == staged.key)
+            .or_else(|| initial.filter(|_| staged.key == FileKey::staged(Txid::MIN)))
+            .map(|info| info.size);
+        remote_size.is_some_and(|size| size != staged.size)
     });
     for staged in differs {
         // A staged copy that does not verify was torn on the local disk: like a torn newest
@@ -543,13 +565,25 @@ pub(crate) async fn staged_replaced<L: Role>(
     Ok(None)
 }
 
-/// The level-0 file a listing shows for `txid`, when it shows one.
+/// The file a listing shows for `txid` as the newest uploaded transaction: the level-0 file
+/// for `txid`, or for transaction 1 the initial level-9 `[1, 1]` base (Go v0.5.21 #1514).
 pub(crate) fn listed_tail(inventory: &Inventory, txid: Txid) -> Option<FileInfo> {
     let key = FileKey::staged(txid);
     inventory
         .level(Level::ZERO)
         .iter()
         .find(|info| info.key == key)
+        .or_else(|| {
+            (txid == Txid::MIN)
+                .then(|| {
+                    let snap = FileKey::snapshot(Txid::MIN);
+                    inventory
+                        .level(Level::SNAPSHOT)
+                        .iter()
+                        .find(|info| info.key == snap)
+                })
+                .flatten()
+        })
         .copied()
 }
 
@@ -573,8 +607,8 @@ enum TailVerdict {
     Diverged,
 }
 
-/// Judges the replica's newest level-0 file against the staged file under
-/// the same key; `size` is the replica object's listed size. Only the newest key is read
+/// Judges the replica's newest uploaded file (`key`) against the staged level-0 file for the
+/// same transaction; `size` is the replica object's listed size. Only the newest key is read
 /// back: an older one was confirmed by its own commit, and reading every key at boot would
 /// be a whole replica scan.
 async fn judge_tail<L: Role, S: Role>(
@@ -584,23 +618,26 @@ async fn judge_tail<L: Role, S: Role>(
     own: Option<Txid>,
 ) -> Result<TailVerdict, Fault> {
     let tail = key.range().max();
-    let after = key.range().min().prev().map(TxidRange::single);
+    let staged_key = FileKey::staged(tail);
+    let after = staged_key.range().min().prev().map(TxidRange::single);
     let limit = PageLimit::ONE;
     let page = staging
         .list(Level::ZERO, after, limit)
         .await
         .map_err(|err| L::fault(&err))?;
-    let Some(staged) = page.files.first().filter(|staged| staged.key == key) else {
+    let Some(staged) = page.files.first().filter(|staged| staged.key == staged_key) else {
         return remote_decodes(remote, &key)
             .await
             .map(|()| TailVerdict::Sound);
     };
     // Equal ends at the listed size are the same file (D405): the body is not read, so a
     // snapshot at the tip costs a restart a few hundred bytes, not the database.
-    if size == staged.size && same_ends(staging, remote, &key, size, Length::Listed).await? {
+    if size == staged.size
+        && same_ends(staging, remote, (&staged_key, &key), size, Length::Listed).await?
+    {
         return Ok(TailVerdict::Sound);
     }
-    let Some(ours) = staged_verified(staging, &key).await? else {
+    let Some(ours) = staged_verified(staging, &staged_key).await? else {
         // Torn staged copy: it says nothing about the replica's object. Past every id this
         // engine may have put unconfirmed (`own_bound`), though, the object is not its own: the
         // staged copy was never sent, so another writer put it (docs/decisions/D575.md).
@@ -614,13 +651,77 @@ async fn judge_tail<L: Role, S: Role>(
     let Some(theirs) = verified(remote, &key, CHUNK, S::fault).await? else {
         return Ok(TailVerdict::Replace);
     };
-    Ok(
-        if ours.trailer().file_checksum() == theirs.trailer().file_checksum() {
-            TailVerdict::Sound
-        } else {
-            TailVerdict::Diverged
-        },
-    )
+    if ours.trailer().file_checksum() == theirs.trailer().file_checksum() {
+        return Ok(TailVerdict::Sound);
+    }
+    // A level-9 snapshot rewritten at txid 1 (for example `replicate -once -force-snapshot`)
+    // carries no WAL origin and a newer timestamp, so its file checksum differs from the
+    // staged `[1, 1]` file even when every page matches. Matching pages confirm the same state.
+    if key == FileKey::snapshot(Txid::MIN)
+        && theirs.header().fields().wal.is_none()
+        && ours.header().commit() == theirs.header().commit()
+        && ours.header().page_size() == theirs.header().page_size()
+        && same_pages(staging, &staged_key, remote, &key).await?
+    {
+        return Ok(TailVerdict::Sound);
+    }
+    Ok(TailVerdict::Diverged)
+}
+
+/// Whether `staged_key` in `staging` and `remote_key` in `remote` decode to the exact same
+/// sequence of `(pgno, checksum)` pages, streamed in bounded memory.
+async fn same_pages<L: Role, S: Role>(
+    staging: &L,
+    staged_key: &FileKey,
+    remote: &S,
+    remote_key: &FileKey,
+) -> Result<bool, Fault> {
+    let mut left_stream = staging.read_stream(*staged_key, 0);
+    let mut right_stream = remote.read_stream(*remote_key, 0);
+    let mut left = LtxRead::new(*staged_key, CHUNK);
+    let mut right = LtxRead::new(*remote_key, CHUNK);
+    let extract = |event: lsr_ltx::Event<'_>| -> Result<
+        Option<(lsr_ltx::PageNo, lsr_ltx::PageChecksum)>,
+        std::convert::Infallible,
+    > {
+        Ok(match event {
+            lsr_ltx::Event::Header(_) => None,
+            lsr_ltx::Event::Page(page) => Some((page.pgno(), page.checksum())),
+        })
+    };
+    loop {
+        let a = next_page(&mut left, &mut *left_stream, extract, L::fault).await?;
+        let b = next_page(&mut right, &mut *right_stream, extract, S::fault).await?;
+        match (a, b) {
+            (Some(pa), Some(pb)) if pa == pb => {}
+            (None, None) => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
+}
+
+async fn next_page(
+    reader: &mut LtxRead,
+    stream: &mut (dyn crate::store::ReadStream + '_),
+    extract: impl Fn(
+        lsr_ltx::Event<'_>,
+    ) -> Result<
+        Option<(lsr_ltx::PageNo, lsr_ltx::PageChecksum)>,
+        std::convert::Infallible,
+    >,
+    fault: fn(&StoreError) -> Fault,
+) -> Result<Option<(lsr_ltx::PageNo, lsr_ltx::PageChecksum)>, Fault> {
+    loop {
+        match reader.next(stream, u64::MAX, &extract).await {
+            Ok(ReadNext::Event(Some(page))) => return Ok(Some(page)),
+            Ok(ReadNext::Event(None)) => {}
+            Ok(ReadNext::End(_)) => return Ok(None),
+            Ok(ReadNext::Stopped) => return Err(BugSite::Encode.hit()),
+            Err(ReadFault::Store(err)) => return Err(fault(&err)),
+            Err(ReadFault::Decode(_)) => return Err(Fault::StoreTransient),
+            Err(ReadFault::Rejected(never)) => match never {},
+        }
+    }
 }
 
 /// Whether the replica's object is known to be `size` bytes long.
@@ -642,14 +743,14 @@ enum Length {
 async fn same_ends<L: Role, S: Role>(
     staging: &L,
     remote: &S,
-    key: &FileKey,
+    (staged_key, remote_key): (&FileKey, &FileKey),
     size: u64,
     length: Length,
 ) -> Result<bool, Fault> {
-    let Some(ours) = crate::maintain::sound_ends(staging, key, size).await? else {
+    let Some(ours) = crate::maintain::sound_ends(staging, staged_key, size).await? else {
         return Ok(false);
     };
-    let Some(theirs) = crate::maintain::sound_ends(remote, key, size).await? else {
+    let Some(theirs) = crate::maintain::sound_ends(remote, remote_key, size).await? else {
         return Ok(false);
     };
     if ours != theirs {
@@ -663,7 +764,7 @@ async fn same_ends<L: Role, S: Role>(
         return Ok(false);
     };
     let last = remote
-        .read(key, at, END_PROBE)
+        .read(remote_key, at, END_PROBE)
         .await
         .map_err(|err| S::fault(&err))?;
     Ok(last.len() == 1)
@@ -1111,26 +1212,36 @@ async fn taken<L: Role, S: Role>(
     in_flight: &mut InFlight,
 ) -> Result<Option<Uploaded>, UploadFailed> {
     let state = reach.state();
-    let key = file.key;
+    let staged_key = file.key;
+    let dest = remote_key(staged_key);
     let relist = |fault| fail(list_first(state), fault);
     let already = Uploaded {
-        state: UploadState::At(Some(key.range().max())),
-        did: Did::AlreadyPut(key),
+        state: UploadState::At(Some(staged_key.range().max())),
+        did: Did::AlreadyPut(dest),
     };
     // Most often this process's own put, whose answer was lost: equal ends say so without
     // reading a body that may be the whole database (D405).
-    if same_ends(staging, remote, &key, file.size, Length::Unlisted)
-        .await
-        .map_err(relist)?
+    if same_ends(
+        staging,
+        remote,
+        (&staged_key, &dest),
+        file.size,
+        Length::Unlisted,
+    )
+    .await
+    .map_err(relist)?
     {
         return Ok(Some(already));
     }
     // The staged copy must verify on a read of its own before the replica's object is judged
     // against it.
-    let Some(ours) = staged_verified(staging, &key).await.map_err(relist)? else {
+    let Some(ours) = staged_verified(staging, &staged_key)
+        .await
+        .map_err(relist)?
+    else {
         return Err(fail(state, Fault::StagedLost));
     };
-    let Some(theirs) = verified(remote, &key, CHUNK, S::fault)
+    let Some(theirs) = verified(remote, &dest, CHUNK, S::fault)
         .await
         .map_err(relist)?
     else {
@@ -1157,10 +1268,10 @@ async fn taken<L: Role, S: Role>(
     // Ending below the key the bucket just refused as taken would plan the same key again, and
     // the refusal, the read-back and the relist would repeat with no wait inside one tick (issue
     // #540), so the step fails and waits. What it reports depends on why.
-    if listed.state.confirmed() < Some(key.range().max())
+    if listed.state.confirmed() < Some(staged_key.range().max())
         && !matches!(listed.did, Did::Diverged { .. })
     {
-        let fault = if inventory.newest() < Some(key.range().max()) {
+        let fault = if inventory.newest() < Some(staged_key.range().max()) {
             // The listing ends below a file the replica holds: a regression's signal.
             Fault::RemoteRegressed
         } else {
@@ -1284,7 +1395,7 @@ impl Again for Checked {
         &'a mut self,
         offset: u64,
         was: &'a Seen,
-    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+    ) -> BoxFuture<'a, Result<SeenBytes, StoreError>> {
         Box::pin(async move {
             // More than one read's bytes (or none) is not what this source can check in a
             // bounded read: the store asked for what the contract does not give.
@@ -1294,8 +1405,10 @@ impl Again for Checked {
                     status: 0,
                 }),
                 Some(len) => match self.source.read(offset, len).await {
-                    Ok(bytes) if Seen::of(&bytes) == *was => return Ok(bytes),
-                    Ok(_) => Unread::Changed,
+                    Ok(bytes) => match was.verify(bytes) {
+                        Some(verified) => return Ok(verified),
+                        None => Unread::Changed,
+                    },
                     Err(err) => Unread::Failed(err),
                 },
             };
@@ -1443,8 +1556,9 @@ impl Sending {
                                 Begin::Replacing => WriteMode::Replace,
                             };
                             let len = Some(self.file.size);
+                            let dest = remote_key(*key);
                             let begun =
-                                Writer::begin(remote, key, header.fields().timestamp, mode, len)
+                                Writer::begin(remote, &dest, header.fields().timestamp, mode, len)
                                     .await
                                     .map_err(|err| PutError::Before(S::fault(&err)))?;
                             let held = std::mem::take(held);
@@ -1500,6 +1614,7 @@ impl Sending {
             file, phase, notes, ..
         } = *self;
         let key = file.key;
+        let dest = remote_key(key);
         let Phase::Whole { open } = phase else {
             return Err(PutError::Before(BugSite::UploadNeverOpened.hit()));
         };
@@ -1509,9 +1624,9 @@ impl Sending {
         {
             return Err(PutError::Before(notes.fault::<L, S>(unpublished.error())));
         }
-        reach.asked(MayHaveLanded(key));
+        reach.asked(MayHaveLanded(dest));
         match answer {
-            Ok(published) if published.key() == key => Ok(published.info()),
+            Ok(published) if published.key() == dest => Ok(published.info()),
             Ok(_) => Err(PutError::Commit(Fault::UploadAmbiguous)),
             Err(Unpublished::Taken(_)) => Err(PutError::Taken),
             Err(Unpublished::Rejected(err)) => Err(PutError::Rejected(S::fault(&err))),

@@ -91,7 +91,7 @@ impl RereadsUpload {
         };
         for (offset, was) in std::mem::take(&mut self.kept) {
             let bytes = reader.read(offset, &was).await?;
-            self.inner.write(&bytes).await?;
+            self.inner.write(bytes.as_slice()).await?;
         }
         Ok(())
     }
@@ -251,18 +251,14 @@ impl Again for Handed {
         &'a mut self,
         offset: u64,
         was: &'a Seen,
-    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+    ) -> BoxFuture<'a, Result<crate::store::SeenBytes, StoreError>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let start = usize::try_from(offset).unwrap();
         let end = start.saturating_add(usize::try_from(was.len()).unwrap());
         let bytes = self.bytes.get(start..end).map(<[u8]>::to_vec);
         Box::pin(async move {
             let bytes = bytes.ok_or_else(lost)?;
-            if Seen::of(&bytes) == *was {
-                Ok(bytes)
-            } else {
-                Err(lost())
-            }
+            was.verify(bytes).ok_or_else(lost)
         })
     }
 }

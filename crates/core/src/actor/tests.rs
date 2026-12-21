@@ -791,7 +791,8 @@ fn boot_lists_then_recovers_then_uploads() {
         matches!(event(&upload), Some(Event::Uploaded(Did::Put(_)))),
         "{upload:?}"
     );
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 1);
+    assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
+    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 0);
 }
 
 /// An empty replica names no page size, so boot asks it nothing more: one
@@ -2460,10 +2461,18 @@ fn switching_retention_on_deletes_at_the_same_instant() {
 
 /// The level-0 files of `store` as (first, last) transactions.
 fn ranges(store: &Counting) -> Vec<(u64, u64)> {
-    Rig::files(store, Level::ZERO)
+    let mut out: Vec<(u64, u64)> = Rig::files(store, Level::ZERO)
         .iter()
         .map(|f| (f.key.range().min().get(), f.key.range().max().get()))
-        .collect()
+        .collect();
+    if !out.contains(&(1, 1))
+        && Rig::files(store, Level::SNAPSHOT)
+            .iter()
+            .any(|f| f.key == FileKey::snapshot(Txid::MIN))
+    {
+        out.insert(0, (1, 1));
+    }
+    out
 }
 
 /// Rewrites staged `n` through `torn`, as a power loss leaves a file whose
@@ -2515,7 +2524,7 @@ fn restored(rig: &Rig) -> u8 {
 /// holding every page of the database.
 fn snapshots(rig: &Rig) -> Vec<u64> {
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    Rig::files(&rig.remote, Level::ZERO)
+    let mut out: Vec<u64> = Rig::files(&rig.remote, Level::ZERO)
         .iter()
         .filter(|f| {
             let bytes = block_on(rig.remote.inner.read(&f.key, 0, all)).unwrap();
@@ -2525,7 +2534,15 @@ fn snapshots(rig: &Rig) -> Vec<u64> {
             done.page_count() == u64::from(done.header().commit())
         })
         .map(|f| f.key.range().max().get())
-        .collect()
+        .collect();
+    if !out.contains(&1)
+        && Rig::files(&rig.remote, Level::SNAPSHOT)
+            .iter()
+            .any(|f| f.key == FileKey::snapshot(Txid::MIN))
+    {
+        out.insert(0, 1);
+    }
+    out
 }
 
 fn no_stop(seen: &[Tick]) {

@@ -78,6 +78,10 @@ fn key(n: u64) -> FileKey {
     FileKey::staged(txid(n))
 }
 
+fn rkey(n: u64) -> FileKey {
+    remote_key(key(n))
+}
+
 fn ps() -> PageSize {
     PageSize::new(4096).unwrap()
 }
@@ -557,9 +561,9 @@ fn a_listing_of_an_empty_replica_then_uploads_from_one() {
     let Did::Put(info) = put.did else {
         panic!("expected a put")
     };
-    assert_eq!(info.key, key(1));
+    assert_eq!(info.key, rkey(1));
     assert_eq!(info.size, u64::try_from(bytes.len()).unwrap());
-    assert_eq!(read_all(&remote, &key(1)), bytes);
+    assert_eq!(read_all(&remote, &rkey(1)), bytes);
     assert_eq!(info.created_at().unwrap().at(), created_at(1));
 }
 
@@ -633,7 +637,7 @@ fn a_commit_that_failed_before_publishing_is_listed_once_then_uploaded_again() {
     let put = next(listed.state, &staging, &remote, 1).unwrap();
     assert_eq!(put.state, UploadState::At(Some(txid(1))));
     assert_eq!(remote.log().begins.len(), 2);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 #[test]
@@ -641,9 +645,9 @@ fn a_listed_key_of_another_size_is_uploaded_again_over_the_same_key() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
     let bytes = stage(&staging, 1);
     for removed in [false, true] {
-        block_on(remote.delete(&[key(1)])).unwrap();
+        block_on(remote.delete(&[rkey(1)])).unwrap();
         if !removed {
-            put_bytes(&remote, key(1), &bytes[..bytes.len() - 1]);
+            put_bytes(&remote, rkey(1), &bytes[..bytes.len() - 1]);
         }
         let mismatch = StoreError::Corrupt {
             key: Some(key(1)),
@@ -662,7 +666,7 @@ fn a_listed_key_of_another_size_is_uploaded_again_over_the_same_key() {
         assert_eq!(listed.state, UploadState::At(None), "removed: {removed}");
         let put = next(listed.state, &staging, &remote, 1).unwrap();
         assert_eq!(put.state, UploadState::At(Some(txid(1))));
-        assert_eq!(read_all(&remote, &key(1)), bytes);
+        assert_eq!(read_all(&remote, &rkey(1)), bytes);
     }
 }
 
@@ -685,8 +689,8 @@ fn a_checksum_mismatch_writes_the_key_again_without_trusting_a_listing() {
     let put = next(failed.state, &staging, &remote, 1).unwrap();
     assert_eq!(put.state, UploadState::At(Some(txid(1))));
     assert_eq!(remote.log().lists, 0);
-    assert_eq!(remote.log().begins, vec![key(1), key(1)]);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(remote.log().begins, vec![rkey(1), rkey(1)]);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 #[test]
@@ -694,7 +698,7 @@ fn a_boot_listing_does_not_confirm_a_newest_file_of_the_wrong_size() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
     let bytes = stage(&staging, 1);
     stage(&staging, 2);
-    put_bytes(&remote, key(1), &bytes);
+    put_bytes(&remote, rkey(1), &bytes);
     put_bytes(&remote, key(2), b"short");
     let listed = next(UploadState::Unknown, &staging, &remote, 2).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
@@ -707,7 +711,7 @@ fn a_boot_listing_does_not_confirm_a_newest_file_of_the_wrong_size() {
 fn a_listing_never_moves_confirmed_backwards_through_a_size_check() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
     stage(&staging, 1);
-    put_bytes(&remote, key(1), b"not the staged bytes");
+    put_bytes(&remote, rkey(1), b"not the staged bytes");
     let state = UploadState::ListFirst {
         confirmed: Some(txid(1)),
     };
@@ -720,7 +724,7 @@ fn a_listing_never_moves_confirmed_backwards_through_a_size_check() {
 #[test]
 fn a_listing_does_not_read_back_a_tail_already_confirmed() {
     let (staging, remote) = (MemStore::new(), Probe::default());
-    put_bytes(&remote.inner, key(1), b"never read back");
+    put_bytes(&remote.inner, rkey(1), b"never read back");
     let state = UploadState::ListFirst {
         confirmed: Some(txid(1)),
     };
@@ -760,7 +764,7 @@ fn a_commit_that_answers_with_a_wrong_size_is_not_deleted_and_is_judged_by_readi
     let failed = failure(next(UploadState::At(None), &staging, &remote, 1));
     assert_eq!(failed.fault, Fault::UploadAmbiguous);
     assert_eq!(files(&remote.inner).len(), 1, "nothing was deleted");
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     // Only the answer was wrong: the listing's read-back confirms the file, and it is not sent
     // again.
     remote.log().lie_about_size = false;
@@ -888,7 +892,7 @@ fn a_staged_file_larger_than_one_chunk_is_streamed_whole() {
     };
     let put = next_with(UploadState::At(None), &staging, &remote, 1).unwrap();
     assert!(matches!(put.did, Did::Put(_)));
-    assert_eq!(read_all(&remote, &key(1)), bytes);
+    assert_eq!(read_all(&remote, &rkey(1)), bytes);
     // Read a quarter mebibyte at a time: few round trips, bounded memory.
     let reads = staging.log().reads;
     assert_eq!(
@@ -908,7 +912,7 @@ fn a_listed_copy_that_differs_past_the_first_chunk_is_uploaded_again() {
     let mut other = bytes.clone();
     let last = other.len() - 1;
     other[last] ^= 0x40;
-    put_bytes(&remote, key(1), &other);
+    put_bytes(&remote, rkey(1), &other);
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(None));
 }
@@ -918,7 +922,7 @@ fn a_listed_copy_that_differs_past_the_first_chunk_is_uploaded_again() {
 #[test]
 fn a_large_replica_tail_without_a_staged_copy_verifies_whole() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
-    put_bytes(&remote, key(1), &big_file());
+    put_bytes(&remote, rkey(1), &big_file());
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
 }
@@ -953,7 +957,7 @@ fn a_remote_ahead_of_local_is_a_second_writer() {
 #[test]
 fn a_remote_that_went_backwards_is_a_persistent_fault() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
-    put_bytes(&remote, key(1), &encode(1));
+    put_bytes(&remote, rkey(1), &encode(1));
     let state = UploadState::ListFirst {
         confirmed: Some(txid(2)),
     };
@@ -1096,9 +1100,11 @@ proptest! {
             prop_assert!(after.confirmed() >= confirmed_before);
             confirmed_before = after.confirmed();
             // Whatever is visible is a contiguous prefix of the staged files, byte for byte.
-            for (index, info) in files(&remote.inner).iter().enumerate() {
+            let mut present = files(&remote.inner);
+            present.sort_by_key(|info| info.key.range().max());
+            for (index, info) in present.iter().enumerate() {
                 let want = u64::try_from(index).unwrap().saturating_add(1);
-                prop_assert_eq!(info.key, key(want));
+                prop_assert_eq!(info.key, rkey(want));
                 prop_assert_eq!(read_all(&remote.inner, &info.key), encode(want));
             }
             state = after;
@@ -1131,7 +1137,7 @@ fn review_rejected_commit(staging: &MemStore, remote: &Probe) -> (Vec<u8>, Uploa
     if let Some(b) = wrong.last_mut() {
         *b ^= 0xFF;
     }
-    put_bytes(&remote.inner, key(1), &wrong);
+    put_bytes(&remote.inner, rkey(1), &wrong);
     (bytes, failed.state)
 }
 
@@ -1147,7 +1153,7 @@ fn review_a_restart_after_a_checksum_mismatch_does_not_confirm_the_rejected_byte
     }
     assert_eq!(state, UploadState::At(Some(txid(1))));
     assert_eq!(
-        read_all(&remote.inner, &key(1)),
+        read_all(&remote.inner, &rkey(1)),
         bytes,
         "transaction 1 is confirmed over the bytes the store rejected"
     );
@@ -1168,7 +1174,7 @@ fn review_a_failed_retry_after_a_checksum_mismatch_does_not_confirm_the_rejected
     }
     assert_eq!(state, UploadState::At(Some(txid(1))));
     assert_eq!(
-        read_all(&remote.inner, &key(1)),
+        read_all(&remote.inner, &rkey(1)),
         bytes,
         "transaction 1 is confirmed over the bytes the store rejected"
     );
@@ -1182,11 +1188,11 @@ fn a_listing_confirms_by_content_not_size() {
     if let Some(b) = wrong.last_mut() {
         *b ^= 0xFF;
     }
-    put_bytes(&remote, key(1), &wrong);
+    put_bytes(&remote, rkey(1), &wrong);
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(None));
     next(listed.state, &staging, &remote, 1).unwrap();
-    assert_eq!(read_all(&remote, &key(1)), bytes);
+    assert_eq!(read_all(&remote, &rkey(1)), bytes);
 }
 
 /// The replica's newest object verifies and holds another transaction than
@@ -1198,7 +1204,7 @@ fn a_listing_confirms_by_content_not_size() {
 fn a_verifying_listed_key_unlike_the_staged_file_is_never_written_over() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     stage(&staging, 2);
-    put_bytes(&remote.inner, key(1), &encode(1));
+    put_bytes(&remote.inner, rkey(1), &encode(1));
     let theirs = encode_pages(2, 200);
     put_bytes(&remote.inner, key(2), &theirs);
     let listed = next(UploadState::Unknown, &staging, &remote, 2).unwrap();
@@ -1257,7 +1263,7 @@ fn a_staged_file_replaced_by_another_valid_one_is_sent_and_a_damaged_one_is_refu
 fn a_listing_confirms_a_listed_key_equal_to_the_staged_file() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
     let bytes = stage(&staging, 1);
-    put_bytes(&remote, key(1), &bytes);
+    put_bytes(&remote, rkey(1), &bytes);
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
 }
@@ -1265,13 +1271,13 @@ fn a_listing_confirms_a_listed_key_equal_to_the_staged_file() {
 #[test]
 fn a_listed_key_with_no_staged_file_must_decode() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
-    put_bytes(&remote, key(1), &encode(1));
+    put_bytes(&remote, rkey(1), &encode(1));
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
     // Garbage, and a valid file naming another transaction, are both corrupt.
     for bad in [b"not ltx".to_vec(), encode(2)] {
         let (staging, remote) = (MemStore::new(), MemStore::new());
-        put_bytes(&remote, key(1), &bad);
+        put_bytes(&remote, rkey(1), &bad);
         let failed = failure(next(UploadState::Unknown, &staging, &remote, 1));
         assert_eq!(failed.fault, Fault::RemoteCorrupt);
         assert_eq!(failed.state, UploadState::Unknown);
@@ -1314,8 +1320,8 @@ fn a_rejected_commit_deletes_nothing_and_its_retry_reads_the_key_back() {
     assert_eq!(failed.state, UploadState::At(None));
     assert_eq!(remote.log().deletes, Vec::new());
     let put = next(failed.state, &staging, &remote, 1).unwrap();
-    assert_eq!(put.did, Did::AlreadyPut(key(1)));
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(put.did, Did::AlreadyPut(rkey(1)));
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 /// The store joined another number of parts than were sent, after it published: the next step
@@ -1336,7 +1342,7 @@ fn a_commit_that_joined_another_number_of_parts_lists_before_it_writes_again() {
     let listed = next(failed.state, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
     assert_eq!(remote.log().begins.len(), 1);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 /// A part the store reports wrong during the commit ended the upload before the store was
@@ -1347,7 +1353,7 @@ fn a_part_rejected_during_the_commit_deletes_nothing() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     stage(&staging, 1);
     let theirs = encode_pages(1, 9);
-    put_bytes(&remote.inner, key(1), &theirs);
+    put_bytes(&remote.inner, rkey(1), &theirs);
     remote.log().commit_before.push_back(StoreError::Corrupt {
         key: Some(key(1)),
         cause: CorruptCause::ChecksumMismatch {
@@ -1358,7 +1364,7 @@ fn a_part_rejected_during_the_commit_deletes_nothing() {
     assert_eq!(failed.fault, Fault::UploadChecksumMismatch);
     assert_eq!(failed.state, UploadState::At(None));
     assert_eq!(remote.log().deletes, Vec::new());
-    assert_eq!(read_all(&remote.inner, &key(1)), theirs);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), theirs);
 }
 
 /// An earlier attempt published the staged file and then failed (an ambiguous commit), and the
@@ -1371,7 +1377,7 @@ fn a_part_rejected_during_the_commit_deletes_nothing() {
 fn a_refused_create_only_body_deletes_nothing() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     let bytes = stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), &bytes);
+    put_bytes(&remote.inner, rkey(1), &bytes);
     remote.log().commit_before.push_back(StoreError::Corrupt {
         key: Some(key(1)),
         cause: CorruptCause::ChecksumMismatch { part: None },
@@ -1379,7 +1385,7 @@ fn a_refused_create_only_body_deletes_nothing() {
     let failed = failure(next(UploadState::At(None), &staging, &remote, 1));
     assert_eq!(failed.fault, Fault::UploadChecksumMismatch);
     assert_eq!(remote.log().deletes, Vec::new());
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     let put = next(failed.state, &staging, &remote, 1).unwrap();
     assert_eq!(put.state, UploadState::At(Some(txid(1))));
     assert_eq!(remote.log().deletes, Vec::new());
@@ -1430,11 +1436,11 @@ fn every_upload_asks_the_bucket_to_refuse_a_taken_key() {
 fn a_refused_upload_of_the_same_bytes_is_our_own_earlier_commit() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     let bytes = stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), &bytes);
+    put_bytes(&remote.inner, rkey(1), &bytes);
     let step = next(UploadState::At(None), &staging, &remote, 1).unwrap();
     assert_eq!(step.state, UploadState::At(Some(txid(1))));
-    assert_eq!(step.did, Did::AlreadyPut(key(1)));
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(step.did, Did::AlreadyPut(rkey(1)));
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     assert_eq!(
         remote.log().lists,
         0,
@@ -1467,11 +1473,11 @@ fn a_refused_upload_of_other_verifying_bytes_is_never_written_over() {
 fn a_refused_upload_with_the_replica_ahead_is_another_writer() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), &encode_pages(1, 200));
+    put_bytes(&remote.inner, rkey(1), &encode_pages(1, 200));
     put_bytes(&remote.inner, key(2), &encode_pages(2, 200));
     let failed = next(UploadState::At(None), &staging, &remote, 1).unwrap_err();
     assert_eq!(failed.fault, Fault::RemoteAheadOfLocal);
-    assert_eq!(read_all(&remote.inner, &key(1)), encode_pages(1, 200));
+    assert_eq!(read_all(&remote.inner, &rkey(1)), encode_pages(1, 200));
 }
 
 /// The key holds something that is not a whole LTX file naming it (a torn
@@ -1481,10 +1487,10 @@ fn a_refused_upload_with_the_replica_ahead_is_another_writer() {
 fn a_refused_upload_over_an_object_that_does_not_verify_replaces_it() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     let bytes = stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), b"torn");
+    put_bytes(&remote.inner, rkey(1), b"torn");
     let step = next(UploadState::At(None), &staging, &remote, 1).unwrap();
     assert!(matches!(step.did, Did::Put(_)), "{:?}", step.did);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     assert_eq!(remote.log().modes, [WriteMode::New, WriteMode::Replace]);
 }
 
@@ -1498,7 +1504,7 @@ fn a_torn_tail_a_higher_level_file_already_holds_is_not_replaced() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     stage(&staging, 1);
     stage(&staging, 2);
-    put_bytes(&remote.inner, key(1), &encode(1));
+    put_bytes(&remote.inner, rkey(1), &encode(1));
     put_bytes(&remote.inner, key(2), b"torn");
     let level_one = FileKey::new(
         Level::new(1).unwrap(),
@@ -1518,7 +1524,7 @@ fn a_torn_tail_a_higher_level_file_already_holds_is_not_replaced() {
 fn a_listed_tail_equal_to_the_staged_file_is_confirmed_by_one_compare() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     let bytes = stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), &bytes);
+    put_bytes(&remote.inner, rkey(1), &bytes);
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
     assert_eq!(remote.log().reads, 2);
@@ -1535,7 +1541,7 @@ fn a_listed_tail_whose_trailer_differs_is_replaced_by_the_staged_file() {
     if let Some(last) = torn.last_mut() {
         *last ^= 0xff;
     }
-    put_bytes(&remote.inner, key(1), &torn);
+    put_bytes(&remote.inner, rkey(1), &torn);
     let mut state = UploadState::Unknown;
     for _ in 0..4 {
         match next(state, &staging, &remote, 1) {
@@ -1543,7 +1549,7 @@ fn a_listed_tail_whose_trailer_differs_is_replaced_by_the_staged_file() {
             Err(failed) => state = failed.state,
         }
     }
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 /// A refusal is the bucket saying this key is taken only when it names this
@@ -1583,10 +1589,10 @@ fn a_put_that_lands_after_the_relist_found_nothing_is_confirmed_not_written_twic
         "the write has not landed"
     );
     // The write that was in flight lands now.
-    put_bytes(&remote.inner, key(1), &bytes);
+    put_bytes(&remote.inner, rkey(1), &bytes);
     let step = next(listed.state, &staging, &remote, 1).unwrap();
-    assert_eq!(step.did, Did::AlreadyPut(key(1)));
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(step.did, Did::AlreadyPut(rkey(1)));
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     assert_eq!(
         remote.log().modes,
         [WriteMode::New, WriteMode::New],
@@ -1603,9 +1609,9 @@ fn a_put_that_lands_after_the_relist_found_nothing_is_confirmed_not_written_twic
 fn a_refused_put_of_this_engines_own_file_is_confirmed_by_its_ends() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     let bytes = stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), &bytes);
+    put_bytes(&remote.inner, rkey(1), &bytes);
     let step = next(UploadState::At(None), &staging, &remote, 1).unwrap();
-    assert_eq!(step.did, Did::AlreadyPut(key(1)));
+    assert_eq!(step.did, Did::AlreadyPut(rkey(1)));
     assert_eq!(remote.log().reads, 3);
 }
 
@@ -1618,7 +1624,7 @@ fn a_refused_put_over_a_longer_object_is_not_confirmed_by_its_ends() {
     let bytes = stage(&staging, 1);
     let mut longer = bytes.clone();
     longer.extend_from_slice(b"more");
-    put_bytes(&remote.inner, key(1), &longer);
+    put_bytes(&remote.inner, rkey(1), &longer);
     let step = next(UploadState::At(None), &staging, &remote, 1);
     assert!(
         !matches!(
@@ -1646,7 +1652,7 @@ mod slices;
 fn a_rejected_write_over_an_object_that_was_there_deletes_nothing() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     stage(&staging, 1);
-    put_bytes(&remote.inner, key(1), b"torn");
+    put_bytes(&remote.inner, rkey(1), b"torn");
     // The create-only put is refused (its queued answer goes unused, since the
     // refusal comes first); the replace over the torn object is taken and then
     // rejected.
@@ -1675,14 +1681,14 @@ fn one_torn_read_after_a_refusal_confirms_no_other_object() {
     let (staging, remote) = (Probe::default(), MemStore::new());
     put_bytes(&staging.inner, key(1), &encode(1));
     let theirs = encode_pages(1, 200);
-    put_bytes(&remote, key(1), &theirs);
+    put_bytes(&remote, rkey(1), &theirs);
     // The upload's own read of the staged copy is its first read of the whole object; the
     // second, its verification after the refusal, is the one torn.
     staging.log().flip_read = Some((key(1), 1));
     let failed = next_with(UploadState::At(None), &staging, &remote, 1)
         .expect_err("a torn staged read confirmed the replica's object");
     assert_eq!(failed.fault, Fault::StagedLost);
-    assert_eq!(read_all(&remote, &key(1)), theirs);
+    assert_eq!(read_all(&remote, &rkey(1)), theirs);
 }
 
 /// A create-only put refused because the key holds another verifying object, and the relist
@@ -1695,12 +1701,12 @@ fn a_relist_that_still_hides_the_refused_key_is_a_regression() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     stage(&staging, 1);
     let theirs = encode_pages(1, 200);
-    put_bytes(&remote.inner, key(1), &theirs);
-    remote.log().hidden = Some(key(1));
+    put_bytes(&remote.inner, rkey(1), &theirs);
+    remote.log().hidden = Some(rkey(1));
     let failed = failure(next(UploadState::At(None), &staging, &remote, 1));
     assert_eq!(failed.fault, Fault::RemoteRegressed);
     assert_eq!(remote.log().modes, [WriteMode::New]);
-    assert_eq!(read_all(&remote.inner, &key(1)), theirs);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), theirs);
 }
 
 /// A create-only put refused because the key holds another verifying object, and the relist
@@ -1712,7 +1718,7 @@ fn reads_that_contradict_one_another_after_a_refusal_are_no_regression() {
     let (staging, remote) = (MemStore::new(), Probe::default());
     stage(&staging, 1);
     let theirs = encode_pages(1, 200);
-    put_bytes(&remote.inner, key(1), &theirs);
+    put_bytes(&remote.inner, rkey(1), &theirs);
     // The first whole read of the replica object (after the refusal) verifies cleanly and
     // triggers the relist; the second whole read (inside the relist) comes back torn.
     remote.log().flip_object_reads = vec![2];
@@ -1722,7 +1728,7 @@ fn reads_that_contradict_one_another_after_a_refusal_are_no_regression() {
     let second = failure(next(failed.state, &staging, &remote, 1));
     assert_eq!(second.fault, Fault::RemoteAheadOfLocal);
     assert_eq!(remote.log().modes, [WriteMode::New]);
-    assert_eq!(read_all(&remote.inner, &key(1)), theirs);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), theirs);
 }
 
 /// A drop of this engine's own staged files vouched for id 2, and the file staged at it since
@@ -1734,7 +1740,7 @@ fn reads_that_contradict_one_another_after_a_refusal_are_no_regression() {
 fn a_tail_that_fails_two_reads_beside_a_vouched_id_is_not_written_over() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
     stage(&staging, 2);
-    put_bytes(&remote, key(1), &encode(1));
+    put_bytes(&remote, rkey(1), &encode(1));
     put_bytes(&remote, key(2), b"short");
     let start = UploadState::ListFirst { confirmed: None };
     let list = |vouched| {
@@ -1764,7 +1770,7 @@ fn a_relist_after_a_refusal_keeps_a_torn_tail_at_a_vouched_id() {
     let (staging, remote) = (MemStore::new(), MemStore::new());
     stage(&staging, 1);
     stage(&staging, 2);
-    put_bytes(&remote, key(1), &encode_pages(1, 200));
+    put_bytes(&remote, rkey(1), &encode_pages(1, 200));
     put_bytes(&remote, key(2), b"short");
     let mut reach = ReplicaReach::at(UploadState::At(None)).vouching(txid(2));
     let mut budget = SLICE.get();

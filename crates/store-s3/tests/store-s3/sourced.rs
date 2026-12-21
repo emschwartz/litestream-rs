@@ -139,7 +139,7 @@ impl Again for Source {
         &'a mut self,
         offset: u64,
         was: &'a Seen,
-    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+    ) -> BoxFuture<'a, Result<lsr_core::SeenBytes, StoreError>> {
         let file = &self.0;
         let nth = file.reads.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let failed = file.fail.lock().unwrap().take_if(|(at, _)| *at == nth);
@@ -161,10 +161,11 @@ impl Again for Source {
                 return Err(err);
             }
             let bytes = bytes.ok_or_else(changed)?;
-            if unchecked || Seen::of(&bytes) == *was {
-                Ok(bytes)
+            if unchecked {
+                let actual = Seen::of(&bytes);
+                Ok(actual.verify(bytes).unwrap())
             } else {
-                Err(changed())
+                was.verify(bytes).ok_or_else(changed)
             }
         })
     }
@@ -622,8 +623,12 @@ fn a_source_that_breaks_its_word_publishes_nothing() {
             &'a mut self,
             _offset: u64,
             _was: &'a Seen,
-        ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
-            Box::pin(async { Ok(vec![0; 10]) })
+        ) -> BoxFuture<'a, Result<lsr_core::SeenBytes, StoreError>> {
+            Box::pin(async {
+                let bytes = vec![0; 10];
+                let actual = Seen::of(&bytes);
+                Ok(actual.verify(bytes).unwrap())
+            })
         }
     }
     let harness = FakeHarness::with_config(small_parts());

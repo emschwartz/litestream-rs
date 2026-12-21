@@ -79,9 +79,9 @@ fn a_step_hands_the_replica_its_budget_and_keeps_the_rest_of_the_file_in_flight(
     assert!(matches!(put.unwrap().did, Did::Put(_)));
     let len = u64::try_from(bytes.len()).unwrap();
     assert_eq!(u64::from(slices) + 1, len / budget);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     assert_eq!(remote.log().written, len);
-    assert_eq!(remote.log().begins, [key(1)], "one upload for every slice");
+    assert_eq!(remote.log().begins, [rkey(1)], "one upload for every slice");
     assert_eq!(remote.log().aborts, 0);
     assert_eq!(in_flight.sent(), None);
 }
@@ -126,7 +126,7 @@ proptest! {
             }
         };
         prop_assert!(matches!(put.did, Did::Put(_)));
-        prop_assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+        prop_assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     }
 }
 
@@ -174,7 +174,7 @@ fn a_send_opens_a_store_that_holds_its_file_once_and_reads_only_what_it_holds() 
     let (put, slices) = finish(state, stores, &mut in_flight, QUARTER_MIB);
     assert!(matches!(put.unwrap().did, Did::Put(_)));
     assert!(slices > 2, "{slices}");
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     let log = staging.log();
     assert_eq!(log.opens, 1);
     assert_eq!(log.reads, 0);
@@ -201,7 +201,7 @@ fn a_file_replaced_under_a_send_that_holds_it_open_goes_up_as_it_was_opened() {
     put_bytes(&staging.inner, key(1), &big_file_for(1, 77));
     let (put, _) = finish(state, stores, &mut in_flight, QUARTER_MIB);
     assert!(matches!(put.unwrap().did, Did::Put(_)));
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     assert_eq!(remote.log().aborts, 0);
     assert_eq!(staging.log().opens, 1);
 }
@@ -228,7 +228,7 @@ fn a_retry_after_a_failed_read_of_a_file_held_open_opens_it_again() {
     assert!(matches!(put.unwrap().did, Did::Put(_)));
     assert_eq!(staging.log().opens, 2);
     assert_eq!(staging.log().reads, 0);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 /// A file a store could not open for a send is staging's failure, before anything is begun.
@@ -274,8 +274,8 @@ fn a_failed_slice_leaves_nothing_in_flight_and_the_retry_starts_at_the_first_byt
         2,
         "read again from the first byte"
     );
-    assert_eq!(remote.log().begins, [key(1), key(1)]);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(remote.log().begins, [rkey(1), rkey(1)]);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 /// A send is of the planned file, as witnessed. When the plan moves on (or there is nothing
@@ -293,7 +293,7 @@ fn a_send_of_a_file_the_plan_no_longer_names_is_ended() {
     let (second, _) = step(after_one, stores, &mut in_flight, QUARTER_MIB);
     assert_eq!(second, Ok(None));
     assert_eq!(remote.log().aborts, 1);
-    assert_eq!(remote.log().begins, [key(1), key(2)]);
+    assert_eq!(remote.log().begins, [rkey(1), rkey(2)]);
     assert_eq!(in_flight.sent(), Some(QUARTER_MIB));
     let after_two = UploadState::At(Some(txid(2)));
     let (idle, _) = step(after_two, stores, &mut in_flight, QUARTER_MIB);
@@ -340,7 +340,7 @@ fn no_staged_file_at_or_past_the_one_in_flight_may_be_deleted_until_the_send_is_
 fn a_torn_object_under_the_key_is_replaced_a_slice_a_step() {
     let (staging, bytes) = staged_big();
     let remote = Probe::default();
-    put_bytes(&remote.inner, key(1), b"torn");
+    put_bytes(&remote.inner, rkey(1), b"torn");
     let stores = (&staging, &remote);
     let state = UploadState::At(None);
     let mut in_flight = InFlight::default();
@@ -356,7 +356,7 @@ fn a_torn_object_under_the_key_is_replaced_a_slice_a_step() {
     assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
     assert_eq!(restarts, 1, "the refusal started the file again, once");
     assert_eq!(remote.log().modes, [WriteMode::New, WriteMode::Replace]);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 /// A send begun create-only before the store said it cannot make create-only writes (a merge's
@@ -384,7 +384,7 @@ fn a_create_only_send_begun_before_the_refusal_is_sent_again_by_replacing() {
     assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
     assert_eq!(remote.log().modes, [WriteMode::New, WriteMode::Replace]);
     assert_eq!(remote.log().aborts, 1, "the create-only send is aborted");
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 #[test]
@@ -437,7 +437,7 @@ fn a_send_not_begun_when_the_guard_turns_begins_as_a_replace_where_it_stands() {
     assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
     assert_eq!(remote.log().modes, [WriteMode::Replace]);
     assert_eq!(remote.log().aborts, 0);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 /// A send that held its file open reads on from what it holds, whether or not its upload is
 /// begun, so a staged file removed between two steps does not stop it (`Opened` follows the
@@ -462,6 +462,6 @@ fn a_send_not_begun_when_its_staged_file_is_removed_goes_on_from_the_file_it_hol
         }
     };
     assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     assert_eq!(staging.log().opens, 1);
 }

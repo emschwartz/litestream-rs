@@ -14,19 +14,20 @@ fn lists_at(rig: &Rig, from: usize, level: u8) -> usize {
         .unwrap_or_default()
 }
 
-/// A first start lists each level above the top once, at boot, not once per whole listing.
-/// The snapshot is planned from the boot's listing
-/// (`docs/decisions/D287.md`), so only two whole listings remain, the boot's and the one after
-/// the snapshot: the levels it lists (0 to 3 and 9) twice.
+/// A first start lists each level once, at boot: the initial `[1, 1]` base goes straight to
+/// level 9 (Go v0.5.21 #1514), so maintenance needs no second listing for a first snapshot.
+/// After a commit past transaction 1, a whole maintenance pass still skips levels 4 to 8.
 #[test]
 fn a_first_start_lists_the_levels_above_the_top_once() {
     let mut rig = super::first_start::quiet();
     let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
     assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
-    for level in [0, 1, 2, 3, 9] {
-        assert_eq!(lists_at(&rig, 0, level), 2, "level {level}");
+    for level in 0..=9 {
+        assert_eq!(lists_at(&rig, 0, level), 1, "level {level}");
     }
+    rig.commit(2);
+    rig.settle(&mut actor, T0 + 120_000);
     for level in 4..=8 {
         assert_eq!(lists_at(&rig, 0, level), 1, "level {level}");
     }
@@ -39,9 +40,9 @@ fn a_level_above_the_top_that_holds_a_file_is_listed_by_every_whole_listing() {
     let mut rig = super::first_start::quiet();
     let mut actor = Actor::new(cfg());
     rig.settle(&mut actor, T0);
-    let zero = Rig::files(&rig.remote, Level::ZERO);
-    let [first] = zero.as_slice() else {
-        panic!("one level-0 file expected: {zero:?}");
+    let snap = Rig::files(&rig.remote, Level::SNAPSHOT);
+    let [first] = snap.as_slice() else {
+        panic!("one level-9 file expected: {snap:?}");
     };
     let bytes = super::second_writer::read_whole(&rig.remote.inner, &first.key);
     let stray = FileKey::new(Level::new(5).unwrap(), first.key.range());

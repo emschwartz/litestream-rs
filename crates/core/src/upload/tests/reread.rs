@@ -39,7 +39,7 @@ fn a_store_that_reads_the_staged_file_again_publishes_what_the_send_verified() {
         let remote = Rereads::reading_at(when);
         let put = next_with(UploadState::At(None), &staging, &remote, 1).unwrap();
         assert!(matches!(put.did, Did::Put(_)), "{when:?}");
-        assert_eq!(read_all(&remote.inner, &key(1)), bytes, "{when:?}");
+        assert_eq!(read_all(&remote.inner, &rkey(1)), bytes, "{when:?}");
         // Every chunk once to verify it and once more for the store, each through a file
         // held open: the send's, and the one reader the store asked for.
         assert_eq!(staging.log().held_reads, 2 * chunks(&bytes), "{when:?}");
@@ -166,7 +166,10 @@ fn a_second_read_is_one_bounded_read_that_must_be_what_was_seen() {
     };
     let mut reader = block_on(again.open()).unwrap();
     let was = Seen::of(&bytes[..1000]);
-    assert_eq!(block_on(reader.read(0, &was)).unwrap(), bytes[..1000]);
+    assert_eq!(
+        block_on(reader.read(0, &was)).unwrap().as_slice(),
+        &bytes[..1000]
+    );
     assert!(!notes.gave(&Unread::Changed.error()), "nothing refused yet");
 
     // The same count from another offset is other bytes.

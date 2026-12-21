@@ -831,11 +831,13 @@ fn a_new_meta_directory_over_a_resized_database_stops_for_the_page_size() {
     );
 }
 
-/// Copies the replica's first file, the whole database at 1, from `from` to `to`.
+/// Copies the replica's first file, the whole database at 1, from `from` to `to` as a staged
+/// level-0 file.
 pub(super) fn copy_first_file(from: &MemStore, to: &MemStore) {
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
-    let bytes = block_on(from.read(&key, 0, ReadLen::CHUNK)).unwrap();
-    put_level_zero(to, key, &bytes);
+    let remote_key = FileKey::snapshot(Txid::MIN);
+    let staged_key = FileKey::staged(Txid::MIN);
+    let bytes = block_on(from.read(&remote_key, 0, ReadLen::CHUNK)).unwrap();
+    put_level_zero(to, staged_key, &bytes);
 }
 
 fn put_level_zero(store: &MemStore, key: FileKey, bytes: &[u8]) {

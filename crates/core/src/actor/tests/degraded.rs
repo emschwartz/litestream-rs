@@ -32,10 +32,7 @@ fn caught_up_cfg() -> (Rig, Actor) {
 }
 
 fn newest_replica_file(rig: &Rig) -> Option<u64> {
-    Rig::files(&rig.remote, Level::ZERO)
-        .iter()
-        .map(|f| f.key.range().max().get())
-        .max()
+    ranges(&rig.remote).iter().map(|(_, max)| *max).max()
 }
 
 /// The counterpart of `stop_is_terminal`: the

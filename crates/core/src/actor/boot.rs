@@ -205,7 +205,14 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
                 .level(Level::ZERO)
                 .iter()
                 .map(|info| info.key.range().max())
-                .max(),
+                .max()
+                .or_else(|| {
+                    inventory
+                        .level(Level::SNAPSHOT)
+                        .iter()
+                        .any(|info| info.key == FileKey::snapshot(Txid::MIN))
+                        .then_some(Txid::MIN)
+                }),
         },
         empty,
         inventory,

@@ -57,9 +57,10 @@ fn misplace_staged_tail(rig: &Rig) {
     put_l0(&rig.staging.inner, 3, &relabelled(&two, 3));
 }
 
-/// Whether the replica's level-0 object for `n` is `bytes`.
+/// Whether the replica's object for `n` (level 9 for transaction 1, level 0 otherwise) is
+/// `bytes`.
 fn replica_holds(rig: &Rig, n: u64, bytes: &[u8]) -> bool {
-    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(n).unwrap()));
+    let key = crate::upload::remote_key(FileKey::staged(Txid::new(n).unwrap()));
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     block_on(rig.remote.inner.read(&key, 0, all)).is_ok_and(|held| held == bytes)
 }
@@ -144,7 +145,7 @@ fn a_boot_after_a_confirmed_upload_reads_each_pending_staged_file_once() {
     stage_held(&mut rig, &mut actor, &[2, 3], T0 + 1);
     let staged = Rig::files(&rig.staging, Level::ZERO);
     assert_eq!(staged.len(), 2);
-    let tail = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(1).unwrap()));
+    let tail = FileKey::snapshot(Txid::MIN);
     let tail_reads = rig.remote.reads_of(&tail);
     let reads: Vec<usize> = staged
         .iter()

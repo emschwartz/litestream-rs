@@ -23,7 +23,7 @@ fn newest_staged_file_key() -> FileKey {
 fn with_staging_gone_boot_continues_from_the_replicas_newest_staged_file() {
     let (mut rig, mut actor) = wiped();
     // Under one read's length, so the newest staged file's one read is the whole object.
-    let size = Rig::files(&rig.remote, Level::ZERO)[1].size;
+    let size = Rig::files(&rig.remote, Level::ZERO)[0].size;
     assert!(size < 1 << 20, "{size}");
     let before = rig.remote.calls();
     let reads_before = rig.remote.reads_of(&newest_staged_file_key());
@@ -48,12 +48,19 @@ fn with_staging_gone_boot_continues_from_the_replicas_newest_staged_file() {
 
 #[test]
 fn with_staging_gone_and_level_zero_retained_away_boot_is_a_first_sync() {
-    let (mut rig, _) = caught_up();
-    // The snapshot holds transaction 1 (level 1 starts above it); the replica's level-0 copy
-    // is gone.
-    assert_eq!(level_one_max(&rig), None);
-    let newest_staged = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
-    block_on(rig.remote.inner.delete(&[newest_staged])).unwrap();
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    // Advance past a snapshot window so a maintenance level-9 snapshot (with no WAL origin)
+    // covers transaction 2, then delete level 0 as retention does.
+    let later = T0 + 86_400_000 + 10;
+    rig.settle(&mut actor, later);
+    assert!(
+        Rig::files(&rig.remote, Level::SNAPSHOT)
+            .iter()
+            .any(|f| f.key.range().max().get() == 2)
+    );
+    let two = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
+    block_on(rig.remote.inner.delete(&[two])).unwrap();
     rig.staging = Counting::default();
     rig.wal.force_restart();
     // No level-0 file for the WAL to vouch for, and the database is not the
@@ -62,14 +69,14 @@ fn with_staging_gone_and_level_zero_retained_away_boot_is_a_first_sync() {
     rig.db.write_page(pg(1), &empty_schema_page(PS));
     let mut actor = Actor::new(cfg());
     assert_eq!(
-        rig.tick(&mut actor, T0 + 2),
+        rig.tick(&mut actor, later + 2),
         Tick::Stopped(StopCause::OtherWriter)
     );
-    assert_eq!(actor.refused_through(), Some(Txid::MIN));
+    assert_eq!(actor.refused_through(), Some(Txid::new(2).unwrap()));
     // An operator's takeover through the replica's newest lets it snapshot.
     let mut actor = Actor::new(cfg());
-    actor.remember_takeover(crate::TakeoverRecord::through(Txid::MIN));
-    let boot = rig.tick(&mut actor, T0 + 3);
+    actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(2).unwrap()));
+    let boot = rig.tick(&mut actor, later + 3);
     assert_eq!(
         event(&boot),
         Some(&Event::Booted {
@@ -106,7 +113,7 @@ fn with_staging_gone_a_replica_newest_staged_file_naming_another_transaction_sto
     // The newest staged file whose header names transaction 1 under key 2. The upload task's
     // read-back judges the newest key first, as it did before the newest staged file was read.
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let one = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
+    let one = FileKey::snapshot(Txid::MIN);
     let bytes = block_on(rig.remote.inner.read(&one, 0, all)).unwrap();
     block_on(async {
         let mut up = rig
@@ -152,14 +159,15 @@ fn with_a_staged_file_a_replica_newest_staged_file_that_reads_badly_at_boot_does
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     // Staging holds transaction 1 alone: its copy of the replica's first file.
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
-    let one = FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN));
-    let bytes = block_on(rig.remote.inner.read(&one, 0, all)).unwrap();
+    let one_remote = FileKey::snapshot(Txid::MIN);
+    let one_staged = FileKey::staged(Txid::MIN);
+    let bytes = block_on(rig.remote.inner.read(&one_remote, 0, all)).unwrap();
     block_on(rig.staging.inner.delete(&[newest_staged_file_key()])).unwrap();
     block_on(async {
         let mut up = rig
             .staging
             .inner
-            .begin_upload(&one, ts(T0), WriteMode::Replace)
+            .begin_upload(&one_staged, ts(T0), WriteMode::Replace)
             .await
             .unwrap();
         up.write(&bytes).await.unwrap();

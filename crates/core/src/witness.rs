@@ -119,9 +119,15 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
                 return Ok(scan);
             }
             if let (true, false, Some(tip), Some(remote)) = (pending, linked, confirmed, remote) {
-                prev = walk(remote, FileKey::staged(tip), S::fault, |_| Ok(()))
-                    .await?
-                    .and_then(|header| link_of(&header));
+                let header = match walk(remote, FileKey::staged(tip), S::fault, |_| Ok(())).await? {
+                    Some(header) => Some(header),
+                    // An initial [1, 1] base lives at level 9 (Go v0.5.21 #1514).
+                    None if tip == Txid::MIN => {
+                        walk(remote, FileKey::snapshot(Txid::MIN), S::fault, |_| Ok(())).await?
+                    }
+                    None => None,
+                };
+                prev = header.and_then(|header| link_of(&header));
                 linked = true;
             }
             let borrowed = wal.as_mut().map(BootWal::reborrow);

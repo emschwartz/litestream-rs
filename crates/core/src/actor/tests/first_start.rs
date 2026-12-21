@@ -89,14 +89,14 @@ fn the_first_start_reads_each_page_once() {
         u64::from(PAGES - 1),
         "pages the file supplied (page 1 is in the WAL): one read each"
     );
-    let uploaded = bytes_at(&rig, Level::ZERO) + bytes_at(&rig, Level::SNAPSHOT);
+    let uploaded = bytes_at(&rig, Level::SNAPSHOT);
     let held: u64 = Rig::files(&rig.remote, Level::ZERO)
         .iter()
         .chain(&level_9)
         .map(|f| f.size)
         .sum();
     assert_eq!(uploaded, held);
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 1);
+    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 0);
 }
 
 /// A first start reads nothing of the snapshot's key before it writes it, as Go reads nothing:
@@ -225,16 +225,15 @@ fn the_first_snapshot_starts_as_the_first_level_zero_file_is_confirmed() {
     let mut now = T0;
     for _ in 0..400 {
         rig.tick(&mut actor, now);
-        if !Rig::files(&rig.remote, Level::ZERO).is_empty() {
+        if !Rig::files(&rig.remote, Level::SNAPSHOT).is_empty() {
             break;
         }
         now += SLICE_MILLIS;
     }
-    assert!(!Rig::files(&rig.remote, Level::ZERO).is_empty());
-    rig.settle(&mut actor, now);
+    assert!(Rig::files(&rig.remote, Level::ZERO).is_empty());
     assert!(
         !Rig::files(&rig.remote, Level::SNAPSHOT).is_empty(),
-        "no snapshot at the instant level 0 was confirmed"
+        "the first base goes straight to level 9"
     );
 }
 
@@ -307,7 +306,7 @@ fn a_first_start_after_a_restore_does_not_hold_the_levels_or_write_another_snaps
     let mut actor = Actor::new(slow());
     let mut now = T0;
     let first = written(&mut rig, &mut actor, &mut now, i64::MAX, &mut |_| {});
-    assert_eq!(first, vec![0, 9], "the replica the restore starts from");
+    assert_eq!(first, vec![9], "the replica the restore starts from");
     rig.staging = Counting::default();
     let pages: Vec<_> = (2..=4000).map(|n| (pg(n), noisy(n))).collect();
     rig.wal.append_tx(&pages, nz(4000));
@@ -339,6 +338,25 @@ fn a_refused_first_snapshot_lets_the_levels_run_and_is_retried() {
     let mut rig = big();
     let mut actor = Actor::new(slow());
     let mut now = T0;
+    // Establish txid 1 and move the initial [1, 1] base to level 0 (as pre-v0.5.21 replicas
+    // hold it) so maintenance must write the first level-9 snapshot.
+    written(&mut rig, &mut actor, &mut now, i64::MAX, &mut |_| {});
+    let snap = FileKey::snapshot(Txid::MIN);
+    let l0 = FileKey::staged(Txid::MIN);
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let bytes = block_on(rig.remote.inner.read(&snap, 0, all)).unwrap();
+    block_on(rig.remote.inner.delete(&[snap])).unwrap();
+    block_on(async {
+        let mut up = rig
+            .remote
+            .inner
+            .begin_upload(&l0, ts(T0), crate::store::WriteMode::Replace)
+            .await
+            .unwrap();
+        up.write(&bytes).await.unwrap();
+        up.commit().await.unwrap();
+    });
+    let mut actor = Actor::new(slow());
     let mut refused = false;
     let order = written(&mut rig, &mut actor, &mut now, i64::MAX, &mut |rig| {
         if !refused && !Rig::files(&rig.remote, Level::ZERO).is_empty() {
@@ -348,7 +366,7 @@ fn a_refused_first_snapshot_lets_the_levels_run_and_is_retried() {
             refused = true;
         }
     });
-    assert_eq!(order, vec![0, 1, 2, 3, 9]);
+    assert_eq!(order, vec![1, 2, 3, 9]);
     let snapshots = Rig::files(&rig.remote, Level::SNAPSHOT);
     let [snapshot] = snapshots.as_slice() else {
         panic!("one snapshot expected: {snapshots:?}");
@@ -392,7 +410,7 @@ fn the_snapshot_of_a_first_start_restores_the_database() {
     rig.settle(&mut actor, T0);
     rig.wal.append_tx(&[(pg(1), page_bytes(1, 2))], nz(PAGES));
     rig.follow(&mut actor, T0 + 1000, 20);
-    let first = Rig::files(&rig.remote, Level::ZERO)
+    let first = Rig::files(&rig.remote, Level::SNAPSHOT)
         .into_iter()
         .find(|f| f.key.range().max().get() == 1)
         .unwrap();

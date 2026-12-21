@@ -116,11 +116,10 @@ fn after_the_boot_a_steady_writer_never_lists_the_empty_levels_above_the_top() {
     let mark = rig.remote.requests_made();
     drive(&mut rig, &mut actor, start + 20, start + 480_000);
     let bill = bill(&rig, mark);
-    // The boot's own listing is before the mark: what follows is one whole listing per snapshot
-    // window, and none of them reads a level above the top.
+    // The boot's own listing is before the mark: what follows is at most one whole listing per
+    // snapshot window, and none of them reads a level above the top.
     assert!(
-        bill.get(&(Request::List, 9))
-            .is_some_and(|n| (1..=2).contains(n)),
+        bill.get(&(Request::List, 9)).copied().unwrap_or(0) <= 2,
         "{bill:?}"
     );
     for level in 4..=8 {
@@ -186,7 +185,7 @@ fn a_commit_inside_the_interval_waits_for_it_and_the_tick_names_the_wake() {
     let due = rig.settle(&mut actor, at + 1_000);
     assert_eq!(synced(&due), 1, "{due:?}");
     // The file is on the replica, and nothing is held any longer.
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 3);
+    assert_eq!(ranges(&rig.remote).len(), 3);
     assert_ne!(due.last().and_then(next_of), Some(Next::At(ts(at + 1_000))));
 }
 
@@ -244,7 +243,7 @@ fn a_due_checkpoint_syncs_inside_the_interval() {
         "{seen:?}"
     );
     // The third commit's file and the one the checkpoint staged after it.
-    assert_eq!(Rig::files(&rig.remote, Level::ZERO).len(), 4, "{seen:?}");
+    assert_eq!(ranges(&rig.remote).len(), 4, "{seen:?}");
 }
 
 /// A drain stages what is left at once: a stop does not wait out the interval.
@@ -414,9 +413,10 @@ fn a_first_start_lists_the_replica_at_boot_and_after_its_first_snapshot_only() {
     drive(&mut rig, &mut actor, start, start + 5_000);
     assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
     let bill = bill(&rig, 0);
-    // Level 5 is listed by the boot alone.
+    // Level 5 is listed by the boot alone; with the initial `[1, 1]` base uploaded straight to
+    // level 9, no second whole listing is owed for a first snapshot.
     assert_eq!(bill.get(&(Request::List, 5)), Some(&1), "{bill:?}");
-    assert_eq!(count(&bill, Request::List), 15, "{bill:?}");
+    assert_eq!(count(&bill, Request::List), 10, "{bill:?}");
 }
 
 /// A boot that finds files on the replica plans maintenance from a listing, as before: what

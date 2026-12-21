@@ -889,6 +889,48 @@ impl Seen {
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Verifies `bytes` against this tally, returning them as [`SeenBytes`] when they match.
+    #[must_use]
+    pub fn verify(&self, bytes: Vec<u8>) -> Option<SeenBytes> {
+        SeenBytes::check(bytes, self)
+    }
+}
+
+/// Bytes verified against a [`Seen`] on the read that produced them ([`Again::read`]).
+///
+/// The fields are private and [`Self::check`] is the only constructor, so a value proves its
+/// bytes match [`Self::seen`] without hashing them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenBytes {
+    bytes: Vec<u8>,
+    seen: Seen,
+}
+
+impl SeenBytes {
+    /// Checks that `bytes` match `was`, returning them paired with that [`Seen`].
+    #[must_use]
+    pub fn check(bytes: Vec<u8>, was: &Seen) -> Option<Self> {
+        (Seen::of(&bytes) == *was).then_some(Self { bytes, seen: *was })
+    }
+
+    /// The [`Seen`] these bytes were verified against.
+    #[must_use]
+    pub const fn seen(&self) -> Seen {
+        self.seen
+    }
+
+    /// The verified bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The verified bytes, owned.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 /// A [`Seen`] being taken over bytes as they pass.
@@ -976,7 +1018,7 @@ pub trait Again: Send {
         &'a mut self,
         offset: u64,
         was: &'a Seen,
-    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>>;
+    ) -> BoxFuture<'a, Result<SeenBytes, StoreError>>;
 }
 
 /// Where the parts an upload has started are ([`Upload::flight`]).

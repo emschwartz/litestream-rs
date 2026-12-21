@@ -19,6 +19,25 @@ pub(super) fn before_first_snapshot() -> (Rig, Actor) {
 /// [`before_first_snapshot`] under `config`.
 pub(super) fn before_first_snapshot_with(config: ActorConfig) -> (Rig, Actor) {
     let mut rig = Rig::new();
+    let mut actor = Actor::new(config.clone());
+    // Establish txid 1 and move the initial [1, 1] base to level 0 (as pre-v0.5.21 replicas
+    // hold it) so the engine has no level-9 snapshot yet.
+    rig.settle(&mut actor, T0);
+    let snap_key = FileKey::snapshot(Txid::MIN);
+    let l0_key = FileKey::staged(Txid::MIN);
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let bytes = block_on(rig.remote.inner.read(&snap_key, 0, all)).unwrap();
+    block_on(rig.remote.inner.delete(&[snap_key])).unwrap();
+    block_on(async {
+        let mut up = rig
+            .remote
+            .inner
+            .begin_upload(&l0_key, ts(T0), crate::store::WriteMode::Replace)
+            .await
+            .unwrap();
+        up.write(&bytes).await.unwrap();
+        up.commit().await.unwrap();
+    });
     let mut actor = Actor::new(config);
     let top = Level::new(cfg().maintenance.top().get()).unwrap();
     // The first snapshot goes before any level, so this state (every level compacted, no
@@ -26,7 +45,7 @@ pub(super) fn before_first_snapshot_with(config: ActorConfig) -> (Rig, Actor) {
     // backs the snapshot off while the levels run.
     let mut refused = false;
     for _ in 0..20 {
-        if !refused && !Rig::files(&rig.remote, Level::ZERO).is_empty() {
+        if !refused && actor.booted() {
             rig.remote
                 .inner
                 .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));

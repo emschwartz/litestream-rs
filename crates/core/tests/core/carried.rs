@@ -389,6 +389,36 @@ impl Rig {
             }
             assert!(i < 100_000, "the first file never reached the replica");
         }
+        // Move the initial [1, 1] base from level 9 to level 0 (as pre-v0.5.21 replicas hold it)
+        // so maintenance runs the first level-9 snapshot whose heap this gate measures.
+        let snap = FileKey::new(
+            Level::SNAPSHOT,
+            lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+        );
+        let l0 = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN));
+        let mut bytes = Vec::new();
+        let mut off = 0_u64;
+        loop {
+            let chunk = block_on(self.remote.read(&snap, off, ReadLen::CHUNK)).unwrap();
+            let len = chunk.len();
+            bytes.extend_from_slice(&chunk);
+            off = off.saturating_add(u64::try_from(len).unwrap());
+            if u64::try_from(len).unwrap() < ReadLen::CHUNK.get() {
+                break;
+            }
+        }
+        block_on(self.remote.delete(&[snap])).unwrap();
+        block_on(async {
+            let mut up = self
+                .remote
+                .begin_upload(&l0, at(now), lsr_core::WriteMode::Replace)
+                .await
+                .unwrap();
+            up.write(&bytes).await.unwrap();
+            up.commit().await.unwrap();
+        });
+        self.actor = self.actor.rebuilt();
+        self.tick(now);
         self.cut(shape.refuse_seed);
         let mut refused = !shape.refuse_seed;
         let mut jobs = Vec::new();

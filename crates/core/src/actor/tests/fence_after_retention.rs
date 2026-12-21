@@ -138,10 +138,9 @@ fn cut_off_past_retention(cut: Cut) -> Failover {
     }
     no_stop(&seen_b);
     assert_eq!(host_b.engine.reach.confirmed().map(Txid::get), Some(6));
-    // Retention ran: B's level-0 files 3 to 5 are gone, covered by level 1. What stays is B's
-    // newest file, 6, the fence, and A's first file at 1, which no level-1 file will cover.
-    //X
-    assert_eq!(ranges_at(&b.remote, 0), vec![(1, 1), (6, 6)]);
+    // Retention ran: B's level-0 files 3 to 5 are gone, covered by level 1. What stays at
+    // level 0 is B's newest file, 6, the fence; A's first base at 1 lives at level 9.
+    assert_eq!(ranges_at(&b.remote, 0), vec![(6, 6)]);
     assert_eq!(
         ranges_at(&b.remote, 1),
         vec![(2, 3), (4, 4), (5, 5), (6, 6)]
@@ -249,7 +248,7 @@ fn a_writer_cut_off_past_retention_that_lists_first_stops() {
     let from = a_returns(&mut fo);
     assert_eq!(puts_from(&fo.a.remote, from), 0, "A listed before any put");
     assert_eq!(fo.host_a.engine.reach.confirmed().map(Txid::get), Some(2));
-    assert_eq!(ranges_at(&fo.b.remote, 0), vec![(1, 1), (6, 6)]);
+    assert_eq!(ranges_at(&fo.b.remote, 0), vec![(6, 6)]);
     assert_eq!(the_replica_is_bs(&fo.b, 103), B_STATES);
     b_goes_on(&mut fo);
 }
@@ -274,7 +273,7 @@ fn a_writer_cut_off_past_retention_that_puts_first_stops() {
     );
     assert_eq!(
         ranges_at(&fo.b.remote, 0),
-        vec![(1, 1), (3, 3), (4, 4), (5, 5), (6, 6)]
+        vec![(3, 3), (4, 4), (5, 5), (6, 6)]
     );
     let left: Vec<u8> = (3..=5).map(|n| page_one_at(&fo.b.remote, n)).collect();
     assert_eq!(left, vec![50, 51, 52], "A's backlog under B's ids");
@@ -283,7 +282,7 @@ fn a_writer_cut_off_past_retention_that_puts_first_stops() {
     b_goes_on(&mut fo);
     assert_eq!(
         ranges_at(&fo.b.remote, 0),
-        vec![(1, 1), (7, 7)],
+        vec![(7, 7)],
         "B's retention removed what A left, and 6 once 7 stood after it"
     );
 }

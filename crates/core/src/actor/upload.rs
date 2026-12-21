@@ -179,7 +179,7 @@ impl Actor {
             && (matches!(failed.state, UploadState::ListFirst { .. })
                 || failed.fault == Fault::UploadChecksumMismatch)
         {
-            self.engine.known.in_doubt(key);
+            self.engine.known.in_doubt(crate::upload::remote_key(key));
         }
         // One failed read says nothing about the staged bytes: the
         // file is dropped only when a read on a later tick fails too.

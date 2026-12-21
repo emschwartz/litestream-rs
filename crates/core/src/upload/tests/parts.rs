@@ -51,7 +51,7 @@ fn a_step_whose_upload_has_no_room_reads_nothing_and_keeps_its_bytes() {
     let (ended, _) = finish(state, stores, &mut in_flight, WHOLE);
     assert!(matches!(ended.unwrap().did, Did::Put(_)));
     assert!(!in_flight.waits());
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     // Asked before every read but the first, and once at the end.
     let rests = remote.asked().rests.clone();
     assert_eq!(rests.last(), Some(&Rest::None));
@@ -90,7 +90,7 @@ fn a_file_read_to_its_end_is_committed_only_when_every_part_is_answered() {
     }
     let (ended, _) = step(state, stores, &mut in_flight, WHOLE);
     assert!(matches!(ended.unwrap().unwrap().did, Did::Put(_)));
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     assert_eq!(in_flight.sent(), None);
     let rests = remote.asked().rests.clone();
     assert_eq!(rests.len(), before_reads + 3);
@@ -174,7 +174,7 @@ fn a_staging_store_that_holds_nothing_open_hands_the_upload_its_bytes() {
     let mut in_flight = InFlight::default();
     let (ended, _) = finish(UploadState::At(None), stores, &mut in_flight, QUARTER_MIB);
     assert!(matches!(ended.unwrap().did, Did::Put(_)));
-    assert_eq!(read_all(&remote.inner, &key(1)), bytes);
+    assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
     assert_eq!(staging.log().opens, 0);
     assert_eq!(staging.log().held_reads, 0);
     // Asked about its parts all the same.

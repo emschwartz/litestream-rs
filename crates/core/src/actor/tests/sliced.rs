@@ -70,10 +70,7 @@ fn in_flight(rig: &mut Rig, actor: &mut Actor, n: u8, now: i64) {
 }
 
 fn newest_replica_file(rig: &Rig) -> Option<u64> {
-    Rig::files(&rig.remote, Level::ZERO)
-        .iter()
-        .map(|f| f.key.range().max().get())
-        .max()
+    ranges(&rig.remote).iter().map(|(_, max)| *max).max()
 }
 
 fn sent(actor: &Actor) -> Option<u64> {

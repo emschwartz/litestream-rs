@@ -5,9 +5,9 @@ use super::*;
 use crate::verify::{Compared, verify_against};
 
 fn newest_on_replica(rig: &Rig) -> Option<Txid> {
-    Rig::files(&rig.remote, Level::ZERO)
+    ranges(&rig.remote)
         .iter()
-        .map(|f| f.key.range().max())
+        .filter_map(|(_, max)| Txid::new(*max))
         .max()
 }
 

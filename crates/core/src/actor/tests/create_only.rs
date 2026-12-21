@@ -6,10 +6,7 @@ use super::*;
 use crate::actor::parts::CreateOnly;
 
 fn newest_on_replica(rig: &Rig) -> Option<u64> {
-    Rig::files(&rig.remote, Level::ZERO)
-        .iter()
-        .map(|f| f.key.range().max().get())
-        .max()
+    ranges(&rig.remote).iter().map(|(_, max)| *max).max()
 }
 
 fn cause(actor: &Actor) -> Option<DegradedCause> {
