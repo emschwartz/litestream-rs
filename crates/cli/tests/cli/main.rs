@@ -22,6 +22,6 @@ mod s3;
 #[cfg(test)]
 mod sidecar;
 #[cfg(test)]
-mod soak_tigris;
+mod soak;
 #[cfg(test)]
 mod tigris;

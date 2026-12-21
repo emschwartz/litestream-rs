@@ -557,13 +557,27 @@ tigris-restore:
     ./scripts/build-go-litestream.sh v0.5.18
     env -u AWS_CA_BUNDLE ./scripts/tigris.sh cargo nextest run --release -p lsr-cli --test cli -E 'test(/^tigris::/)' --run-ignored only --no-capture --locked
 
-# The long soak of `lsr replicate` against the Tigris bucket:
-# a synthetic writer for the given hours, a restore at Latest and at a random sampled transaction
-# compared with recorded page hashes every hour (LSR_SOAK_CHECK_SECS), resources and log warnings
-# printed as HOUR lines. Never part of check or CI. Afterwards, check that the run prefix lists
-# empty, multipart uploads included.
-soak-tigris hours:
-    LSR_SOAK_HOURS={{hours}} ./scripts/tigris.sh cargo nextest run --release -p lsr-cli --test cli -E 'test(/^soak_tigris::/)' --run-ignored only --no-capture --locked
+# Multi-provider soak of `lsr replicate` against a real bucket (tigris, aws or r2):
+# a synthetic writer for the given hours, periodic SIGTERM/SIGKILL and fresh-meta-dir restarts
+# (LSR_SOAK_RESTART_SECS, LSR_SOAK_FRESH_META_EVERY), out-of-band `lsr restore` and Go
+# `litestream restore` checks every LSR_SOAK_CHECK_SECS, and a structured SUMMARY line.
+# Never part of check or CI. scripts/provider.sh deletes the run prefix afterwards and fails
+# if it does not list empty, multipart uploads included.
+soak-provider provider hours="72":
+    LSR_SOAK_HOURS={{hours}} ./scripts/provider.sh {{provider}} cargo nextest run --release -p lsr-cli --test cli -E 'test(=soak::lsr_replicate_soaks_against_provider)' --run-ignored only --no-capture --locked
+
+# Provider-specific soak entry points.
+soak-tigris hours="72": (soak-provider "tigris" hours)
+
+soak-s3 hours="72": (soak-provider "aws" hours)
+
+soak-r2 hours="72": (soak-provider "r2" hours)
+
+# Fast local directory dry-run of the soak harness without cloud credentials: exercises SIGTERM,
+# SIGKILL, fresh-meta-dir restarts, compressed compaction/snapshot intervals, and out-of-band
+# lsr (and Go, when built) restore verification.
+soak-fs secs="30":
+    LSR_SOAK_PROVIDER=fs LSR_SOAK_SECS={{secs}} LSR_SOAK_CHECK_SECS=10 LSR_SOAK_RESTART_SECS=8 LSR_SOAK_FRESH_META_EVERY=2 LSR_SOAK_FAST_INTERVALS=1 cargo nextest run --release -p lsr-cli --test cli -E 'test(=soak::lsr_replicate_soaks_against_provider)' --run-ignored only --no-capture --locked
 
 # The pinned Go commit has one source, scripts/go-pin.sh (the compat fixtures' commit directory):
 # no script, recipe or workflow names a Go build by hash, so they cannot disagree.

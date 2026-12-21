@@ -44,7 +44,7 @@ prefix="provider-runs/$provider/$(date -u +%F)-$(openssl rand -hex 4)"
 export LSR_PROVIDER="$provider" LSR_PROVIDER_ENDPOINT="$endpoint" \
     LSR_PROVIDER_BUCKET="$bucket" LSR_PROVIDER_PREFIX="$prefix"
 if [ "$provider" = tigris ]; then
-    # The Tigris-only tests (crates/cli/tests/cli/tigris.rs, soak_tigris.rs) read these.
+    # The Tigris-only test (crates/cli/tests/cli/tigris.rs) reads these.
     export LSR_TIGRIS_BUCKET="$bucket" LSR_TIGRIS_PREFIX="$prefix"
 fi
 # The AWS bucket's name carries the account id, so it is never printed.
