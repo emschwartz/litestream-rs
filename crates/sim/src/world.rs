@@ -1289,10 +1289,29 @@ impl World {
     ///
     /// # Errors
     /// The store's error when it cannot list.
+    /// Level-0 files on the replica, plus the initial level-9 `[1, 1]` base when no level-0
+    /// `[1, 1]` exists (Go v0.5.21 #1514).
     pub fn remote_level_zero(&self) -> Result<Vec<FileInfo>, StoreError> {
         use lsr_core::Level;
-        let listing = block_on(crate::store::list_whole(&self.remote_raw, Level::ZERO))?;
-        Ok(listing.files)
+        let mut files = block_on(crate::store::list_whole(&self.remote_raw, Level::ZERO))?.files;
+        let has_one = files
+            .first()
+            .is_some_and(|info| info.key.range().min() == lsr_ltx::Txid::MIN);
+        if !has_one {
+            let initial = FileKey::new(
+                Level::SNAPSHOT,
+                lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+            );
+            if let Some(info) =
+                block_on(crate::store::list_whole(&self.remote_raw, Level::SNAPSHOT))?
+                    .files
+                    .into_iter()
+                    .find(|info| info.key == initial)
+            {
+                files.insert(0, info);
+            }
+        }
+        Ok(files)
     }
 
     /// Deletes every replica file, at every level, that ends at the newest
@@ -1588,8 +1607,26 @@ impl World {
             Err(StoreError::NotFound { .. }) => Ok(None),
             Err(other) => Err(other),
         };
-        let staged = found(read_all(&self.staging_raw, &key))?;
-        let remote = found(read_all(&self.remote_raw, &key))?;
+        let staged = found(read_all(
+            &self.staging_raw,
+            &crate::store::staged_key_of(key),
+        ))?;
+        let remote = match found(read_all(&self.remote_raw, &key))? {
+            Some(bytes) => Some(bytes),
+            None if key
+                == FileKey::new(
+                    lsr_core::Level::ZERO,
+                    lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+                ) =>
+            {
+                let snap = FileKey::new(
+                    lsr_core::Level::SNAPSHOT,
+                    lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+                );
+                found(read_all(&self.remote_raw, &snap))?
+            }
+            None => None,
+        };
         Ok(match (staged, remote) {
             (Some(staged), Some(remote)) => staged != remote,
             (None, Some(_)) => true,
@@ -1610,8 +1647,26 @@ impl World {
             Err(StoreError::NotFound { .. }) => Ok(None),
             Err(other) => Err(other),
         };
-        let staged = found(read_all(&self.staging_raw, &key))?;
-        let remote = found(read_all(&self.remote_raw, &key))?;
+        let staged = found(read_all(
+            &self.staging_raw,
+            &crate::store::staged_key_of(key),
+        ))?;
+        let remote = match found(read_all(&self.remote_raw, &key))? {
+            Some(bytes) => Some(bytes),
+            None if key
+                == FileKey::new(
+                    lsr_core::Level::ZERO,
+                    lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+                ) =>
+            {
+                let snap = FileKey::new(
+                    lsr_core::Level::SNAPSHOT,
+                    lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+                );
+                found(read_all(&self.remote_raw, &snap))?
+            }
+            None => None,
+        };
         Ok(match (staged, remote) {
             (Some(staged), Some(remote)) => {
                 staged.len() != remote.len() && decoded(&staged).is_some()

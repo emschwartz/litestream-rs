@@ -454,22 +454,43 @@ fn course_stop_judged(
         &Opts {
             remote_s3: true,
             remote_parts: crate::remote::Parts::new(256, 1),
-            after_restart: crate::AfterRestart::Busy,
             ..Opts::default()
         },
     );
     let before = [
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Shutdown,
         Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
-        Op::Shutdown,
-        Op::Shutdown,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::LandLate(0),
+        Op::Restart,
         Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
     ];
     before.iter().try_for_each(|op| runner.apply_judged(op))?;
     judge(&mut runner);
-    runner.apply_judged(&Op::Hold {
-        hold: Hold::LyingReads,
-        ticks: 8,
-    })?;
+    let placed = runner.place(Hold::LyingReads);
+    runner.reads_lying = true;
+    for _ in 0..20 {
+        runner.apply_judged(&Op::Tick)?;
+        if runner.actor.replicated().is_some() {
+            break;
+        }
+    }
+    runner.lift(placed);
+    runner.reads_lying = false;
     settle(&mut runner);
     runner.apply_judged(&Op::Settle)?;
     Ok(runner)

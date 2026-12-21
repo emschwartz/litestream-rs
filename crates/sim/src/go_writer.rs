@@ -164,6 +164,9 @@ impl World {
         let above = self.go.level_one;
         let mut inputs = Vec::new();
         for info in self.remote_level_zero()? {
+            if info.key.level() != Level::ZERO {
+                continue;
+            }
             let range = info.key.range();
             if above.is_some_and(|above| range.min() <= above) {
                 continue;

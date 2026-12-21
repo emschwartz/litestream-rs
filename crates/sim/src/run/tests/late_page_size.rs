@@ -32,7 +32,13 @@ fn landed(seed: u64) -> Runner {
     let [(staged, new), (held, old)] = sizes.as_slice() else {
         panic!("one file staged and one on the replica: {sizes:?}");
     };
-    assert_eq!((staged, held.range().max()), (held, Txid::MIN));
+    assert_eq!(
+        (staged.range(), held.range()),
+        (
+            lsr_ltx::TxidRange::single(Txid::MIN),
+            lsr_ltx::TxidRange::single(Txid::MIN)
+        )
+    );
     assert_ne!(new, old);
     r
 }
@@ -132,6 +138,10 @@ fn level_zero(id: u64) -> FileKey {
     )
 }
 
+fn remote_first() -> FileKey {
+    FileKey::new(Level::SNAPSHOT, lsr_ltx::TxidRange::single(Txid::MIN))
+}
+
 /// Without any one of the conditions the two sizes fail the run.
 #[test]
 fn two_page_sizes_fail_the_run_without_each_condition() {
@@ -149,8 +159,8 @@ fn two_page_sizes_fail_the_run_without_each_condition() {
             },
         ),
         ("other bytes on the replica", |r, other| {
-            let file = bytes(&other.w.remote_raw, level_zero(1));
-            put(&r.w.remote_raw, level_zero(1), &file);
+            let file = bytes(&other.w.remote_raw, remote_first());
+            put(&r.w.remote_raw, remote_first(), &file);
         }),
         ("a file beside it", |r, _| {
             let file = bytes(&r.w.staging_raw, level_zero(1));
@@ -164,20 +174,20 @@ fn two_page_sizes_fail_the_run_without_each_condition() {
         ("a copy of its key that a backup put back", |r, _| {
             let (copy, old) = (
                 bytes(&r.w.staging_raw, level_zero(1)),
-                bytes(&r.w.remote_raw, level_zero(1)),
+                bytes(&r.w.remote_raw, remote_first()),
             );
             put(&r.w.staging, level_zero(2), &copy);
             let damaged: Vec<u8> = old.iter().copied().chain([0]).collect();
             put(&r.w.staging_raw, level_zero(1), &damaged);
         }),
         ("staged files of two sizes", |r, _| {
-            let file = bytes(&r.w.remote_raw, level_zero(1));
+            let file = bytes(&r.w.remote_raw, remote_first());
             put(&r.w.staging, level_zero(2), &file);
         }),
         ("a file that is not the first", |r, _| {
             let (copy, file) = (
                 bytes(&r.w.staging_raw, level_zero(1)),
-                bytes(&r.w.remote_raw, level_zero(1)),
+                bytes(&r.w.remote_raw, remote_first()),
             );
             put(&r.w.staging, level_zero(2), &copy);
             put(&r.w.remote_raw, level_zero(2), &file);
@@ -186,7 +196,7 @@ fn two_page_sizes_fail_the_run_without_each_condition() {
             }
             lsr_core::conformance::block_on(async {
                 r.w.staging_raw.delete(&[level_zero(1)]).await.unwrap();
-                r.w.remote_raw.delete(&[level_zero(1)]).await.unwrap();
+                r.w.remote_raw.delete(&[remote_first()]).await.unwrap();
             });
         }),
     ];
@@ -218,9 +228,9 @@ fn a_late_put_over_a_published_file_is_not_excused() {
     );
     apply(&mut r, &lose_and_resize());
     apply(&mut r, &[COMMIT, Op::UntilPublished]);
-    let published = bytes(&r.w.remote_raw, level_zero(1));
+    let published = bytes(&r.w.remote_raw, remote_first());
     apply(&mut r, &[Op::LandLate(0)]);
-    assert_ne!(bytes(&r.w.remote_raw, level_zero(1)), published);
+    assert_ne!(bytes(&r.w.remote_raw, remote_first()), published);
     assert_eq!(r.w.remote_raw.stored().len(), 1);
     assert!(r.w.staged_digest(&level_zero(1)).is_some());
     assert_eq!(r.late_unseen.len(), 1);

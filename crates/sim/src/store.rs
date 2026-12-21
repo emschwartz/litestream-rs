@@ -34,6 +34,21 @@ use lsr_core::{
 use lsr_core::{Clock, CreatedAt, FakeClock};
 use lsr_ltx::{HEADER_LEN, Header, Timestamp, Txid, TxidRange, WalOrigin};
 
+/// Whether `key` is a single-transaction file uploaded from staging: any level-0 file, or the
+/// initial `[1, 1]` base uploaded straight to level 9 (Go v0.5.21 #1514).
+pub(crate) fn is_uploaded_tx(key: FileKey) -> bool {
+    key.level() == Level::ZERO || key == FileKey::new(Level::SNAPSHOT, TxidRange::single(Txid::MIN))
+}
+
+/// The key in the staging store corresponding to an uploaded transaction `key`.
+pub(crate) fn staged_key_of(key: FileKey) -> FileKey {
+    if key == FileKey::new(Level::SNAPSHOT, TxidRange::single(Txid::MIN)) {
+        FileKey::new(Level::ZERO, TxidRange::single(Txid::MIN))
+    } else {
+        key
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // No guarded section panics, so poison carries no half-written state.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1152,7 +1167,7 @@ impl<U: Upload> FaultsUpload<U> {
                     truncate(raw, &info).await?;
                     let held = raw.landed()(&info.key);
                     let mut state = lock(&self.state);
-                    let kept = self.key.level() == Level::ZERO;
+                    let kept = is_uploaded_tx(self.key);
                     if kept {
                         state.spoiled.push((info.key, held));
                     } else {
@@ -1733,7 +1748,7 @@ impl TapState {
         digest: u64,
         bytes: impl FnOnce() -> Option<Arc<Vec<u8>>>,
     ) {
-        if key.level() == Level::ZERO
+        if is_uploaded_tx(key)
             && let Some(bytes) = bytes()
         {
             self.bodies.insert((key, digest), bytes);
@@ -1840,7 +1855,7 @@ impl RecorderLog {
         let newest = keys.iter().map(|key| key.range().max()).max();
         self.with(|s| {
             let past = |key: &&FileKey| {
-                key.level() == Level::ZERO && newest.is_some_and(|end| end < key.range().min())
+                is_uploaded_tx(**key) && newest.is_some_and(|end| end < key.range().min())
             };
             let stranded: Vec<FileKey> = s.doubted_pages.keys().filter(past).copied().collect();
             let before = if booted {
@@ -2349,7 +2364,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
         self.log.with(|s| {
             // A merge reads its inputs after it begins, over as many ticks as it slices: the
             // send in doubt is judged against the inputs as they stood then (`docs/decisions/D448.md`).
-            if key.level() != Level::ZERO {
+            if !is_uploaded_tx(*key) {
                 begun_inputs = s
                     .inputs
                     .as_ref()
@@ -2357,7 +2372,7 @@ impl<S: ObjectStore + 'static> ObjectStore for Recorder<S> {
             }
             bump(&mut s.counts.begins);
             begun = s.times().0;
-            if key.level() == Level::ZERO {
+            if is_uploaded_tx(*key) {
                 s.begun_level_zero.push(key.range().max());
             }
         });
@@ -2535,17 +2550,18 @@ impl Again for WatchedReader {
         &'a mut self,
         offset: u64,
         was: &'a Seen,
-    ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+    ) -> BoxFuture<'a, Result<lsr_core::SeenBytes, StoreError>> {
         Box::pin(async move {
             let out = self.inner.read(offset, was).await;
             let same = out.as_ref().ok().map(|bytes| {
                 let first = lock(&self.first);
+                let slice = bytes.as_slice();
                 let held = usize::try_from(offset)
                     .ok()
                     .and_then(|start| first.get(start..))
-                    .and_then(|rest| rest.get(..bytes.len()));
-                let whole = u64::try_from(bytes.len()).is_ok_and(|len| len == was.len());
-                whole && held == Some(bytes.as_slice())
+                    .and_then(|rest| rest.get(..slice.len()));
+                let whole = u64::try_from(slice.len()).is_ok_and(|len| len == was.len());
+                whole && held == Some(slice)
             });
             self.log.with(|s| match same {
                 Some(true) => bump(&mut s.counts.rereads_given),
@@ -2735,7 +2751,7 @@ impl<S: ObjectStore> TapUpload<S> {
         } = self;
         let header = parse_header(&head);
         let pages = pages_digest(&body);
-        let kept = (key.level() == Level::ZERO).then(|| Arc::new(body));
+        let kept = is_uploaded_tx(key).then(|| Arc::new(body));
         let open_id = open.id;
         drop((first, open));
         let late_before = lock(&log.state).late.as_ref().map(|late| late());
@@ -2743,7 +2759,7 @@ impl<S: ObjectStore> TapUpload<S> {
         log.with(|s| {
             bump(&mut s.counts.commits);
             let taken = matches!(outcome, Err(StoreError::AlreadyExists { .. }));
-            if key.level() == Level::ZERO || !taken {
+            if is_uploaded_tx(key) || !taken {
                 s.last_committed.insert(key, s.events.len());
             }
             // A put answered with a failure may still land, any time, unless the store's own word
@@ -2755,7 +2771,7 @@ impl<S: ObjectStore> TapUpload<S> {
                 let inputs = s.inputs.as_ref().map(|inputs| inputs(&key));
                 InputsAt::of(s.events.len(), &key, &inputs.unwrap_or_default())
             };
-            let merged = key.level() != Level::ZERO;
+            let merged = !is_uploaded_tx(key);
             // What the bucket says of a failed put, when there is one to ask.
             let held_late = outcome.is_err() && s.late.as_ref().map(|late| late()) > late_before;
             let beneath = match (&outcome, &s.landed) {

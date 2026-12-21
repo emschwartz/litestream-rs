@@ -91,7 +91,11 @@ fn torn_tip(
     damaged: &[FileKey],
     torn: impl Fn(&FileKey) -> bool,
 ) -> Option<FileKey> {
-    let tail = FileKey::staged(tip);
+    let tail = if tip == Txid::MIN && !stored.contains(&FileKey::staged(tip)) {
+        FileKey::snapshot(tip)
+    } else {
+        FileKey::staged(tip)
+    };
     (stored.contains(&tail) && damaged.contains(&tail) && torn(&tail)).then_some(tail)
 }
 
@@ -2296,7 +2300,8 @@ impl Runner {
     /// an upload that stays degraded then is stuck (docs/decisions/D478.md, D579).
     fn tip_damaged(&self) -> bool {
         self.damaged_tip_key().is_some_and(|key| {
-            !self.w.staged_level_zero().contains(&key) || self.staged_copy_torn(&key)
+            let staged = crate::store::staged_key_of(key);
+            !self.w.staged_level_zero().contains(&staged) || self.staged_copy_torn(&staged)
         })
     }
 
@@ -2327,7 +2332,9 @@ impl Runner {
         self.damaged_tip_key().is_some_and(|key| {
             let tip = key.range().max();
             self.w.remote_raw.stored().iter().any(|info| {
-                info.key.level() != lsr_core::Level::ZERO && info.key.range().contains(tip)
+                info.key != key
+                    && info.key.level() != lsr_core::Level::ZERO
+                    && info.key.range().contains(tip)
             })
         })
     }
@@ -2458,7 +2465,9 @@ impl Runner {
                     if !owed.is_empty() {
                         self.report.reach.bump("drain.damaged_tip");
                     }
-                    if (self.damaged_tip_key()).is_some_and(|key| self.staged_copy_torn(&key)) {
+                    if (self.damaged_tip_key())
+                        .is_some_and(|key| self.staged_copy_torn(&crate::store::staged_key_of(key)))
+                    {
                         self.report.reach.bump("drain.damaged_tip_torn_copy");
                     }
                     if self.tip_damaged_under_held_file() {
@@ -2924,7 +2933,7 @@ impl Runner {
     /// (`docs/decisions/D718.md`).
     fn replaced_input(&self, key: FileKey) -> Result<bool, Violation> {
         let follows = |previous: &FileKey| {
-            previous.level() == lsr_core::Level::ZERO
+            crate::store::is_uploaded_tx(*previous)
                 && previous.range().max().next() == Some(key.range().min())
         };
         let Some(previous) = self.corrupt_previous.filter(follows) else {
@@ -3207,7 +3216,7 @@ impl Runner {
                 .iter()
                 .skip(*at)
                 .any(|event| match event {
-                    crate::RecorderEvent::Put { key, .. } => key.level() != lsr_core::Level::ZERO,
+                    crate::RecorderEvent::Put { key, .. } => !crate::store::is_uploaded_tx(*key),
                     crate::RecorderEvent::Delete { .. } => true,
                 });
         let cut_short = shown.failed && !maintained;
@@ -3266,7 +3275,7 @@ impl Runner {
                 return None;
             }
             let past =
-                info.key.level() == lsr_core::Level::ZERO && ours < Some(info.key.range().max());
+                crate::store::is_uploaded_tx(info.key) && ours < Some(info.key.range().max());
             let over = !uploaders
                 && self
                     .engine_known
@@ -3480,9 +3489,12 @@ impl Runner {
             RemoteOp::RemoveUnrecognized => {
                 let w = &self.w;
                 w.remote_level_zero().and_then(|files| {
-                    files.last().map_or(Ok(false), |newest| {
-                        w.remote_delete(&[newest.key]).map(|()| true)
-                    })
+                    files
+                        .iter()
+                        .rfind(|info| info.key.level() == lsr_core::Level::ZERO)
+                        .map_or(Ok(false), |newest| {
+                            w.remote_delete(&[newest.key]).map(|()| true)
+                        })
                 })
             }
             RemoteOp::RollBack => self.w.remote_roll_back(self.booted).map(|from| {
@@ -3939,8 +3951,25 @@ impl Runner {
         {
             // Only a key whose put was sent and may still land is excused later: a deletion with
             // nothing in flight leaves no doubt to excuse (docs/decisions/D435.md).
-            if self.w.remote_recorder.doubted().contains(&key) {
-                self.w.staged_deleted.push(key);
+            let doubted = self.w.remote_recorder.doubted();
+            let first_l9 = FileKey::new(
+                lsr_core::Level::SNAPSHOT,
+                lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+            );
+            let remote_key = if key
+                == FileKey::new(
+                    lsr_core::Level::ZERO,
+                    lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+                )
+                && !doubted.contains(&key)
+                && doubted.contains(&first_l9)
+            {
+                first_l9
+            } else {
+                key
+            };
+            if doubted.contains(&remote_key) {
+                self.w.staged_deleted.push(remote_key);
                 self.report.reach.bump("outside_delete.in_doubt");
             } else {
                 self.report.reach.bump("outside_delete.nothing_in_flight");
@@ -5045,16 +5074,15 @@ fn task_of_failure(
     key: Option<FileKey>,
 ) -> Option<Task> {
     use crate::generate::Target;
-    use lsr_core::StoreOp;
-    if !key.is_some_and(|key| key.level() == lsr_core::Level::ZERO) {
-        return None;
-    }
+    use lsr_core::{Level, StoreOp};
+    let key = key?;
     match (store, op) {
-        (Target::Staging, StoreOp::Upload) => Some(Task::Sync),
-        (Target::Staging | Target::Remote, StoreOp::Read) | (Target::Remote, StoreOp::Upload) => {
+        (Target::Staging, StoreOp::Upload) if key.level() == Level::ZERO => Some(Task::Sync),
+        (Target::Staging, StoreOp::Read) if key.level() == Level::ZERO => Some(Task::Upload),
+        (Target::Remote, StoreOp::Upload | StoreOp::Read) if crate::store::is_uploaded_tx(key) => {
             Some(Task::Upload)
         }
-        (Target::Staging | Target::Remote, StoreOp::List | StoreOp::Delete) => None,
+        (Target::Staging | Target::Remote, _) => None,
     }
 }
 

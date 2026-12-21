@@ -152,20 +152,35 @@ fn an_as_of_restore_across_the_accepted_overwrite_gives_no_later_commit() {
 /// and reads the key after.
 fn in_doubt(seed: u64) -> RunReport {
     let ops = [
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Shutdown,
         Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
-        Op::Shutdown,
-        Op::Shutdown,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::LandLate(0),
+        Op::Restart,
         Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
         Op::Hold {
             hold: Hold::LyingReads,
-            ticks: 15,
+            ticks: 60,
         },
     ];
     let opts = Opts {
         remote_s3: true,
-        // The held put goes out in parts, so its answer is still owed when the hand deletes.
+        // The held put goes out in one request, so its answer is still owed when the hand deletes.
         remote_parts: lsr_sim::remote::Parts::new(256, 1),
-        after_restart: AfterRestart::Busy,
         restore_polls: 2,
         ..Opts::default()
     };
@@ -200,20 +215,35 @@ fn a_restore_across_the_overwrite_of_a_key_deleted_in_doubt_is_judged_with_the_f
 #[test]
 fn a_stop_after_the_reads_stop_lying_before_the_replace_is_excused() {
     let ops = [
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Shutdown,
         Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
-        Op::Shutdown,
-        Op::Shutdown,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::LandLate(0),
+        Op::Restart,
         Op::StagingDamage(MetaOp::DeleteNewest),
+        Op::Commit {
+            pages: 3,
+            grow: true,
+        },
         Op::Hold {
             hold: Hold::LyingReads,
-            ticks: 8,
+            ticks: 11,
         },
         Op::Settle,
     ];
     let opts = Opts {
         remote_s3: true,
         remote_parts: lsr_sim::remote::Parts::new(256, 1),
-        after_restart: AfterRestart::Busy,
         ..Opts::default()
     };
     let report = run_ops(Seed::new(0), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));

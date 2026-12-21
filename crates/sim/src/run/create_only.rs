@@ -27,7 +27,7 @@ use super::{Runner, Step};
 use crate::oracle::Violation;
 use crate::oracle::bug_fault;
 use crate::sqlite::CrashKind;
-use crate::store::{KeyCall, RecorderEvent, Saw, SentAgain};
+use crate::store::{KeyCall, RecorderEvent, Saw, SentAgain, is_uploaded_tx, staged_key_of};
 
 /// One request kept to land late, as the runner saw it when it was sent.
 #[derive(Clone, Debug)]
@@ -133,7 +133,7 @@ fn excuse_sent_again(
     let mut excused = Excused::default();
     let mut used = vec![false; merged.map_or(0, |(again, _)| again.len())];
     for key in sent {
-        if key.level() == Level::ZERO && resent.contains(key) && !crowded.contains(key) {
+        if is_uploaded_tx(*key) && resent.contains(key) && !crowded.contains(key) {
             excused.level_zero = excused.level_zero.saturating_add(1);
             continue;
         }
@@ -147,7 +147,7 @@ fn excuse_sent_again(
                 inputs_replaced(sent, foreign)
             })
         });
-        if key.level() == Level::ZERO || !foreign {
+        if is_uploaded_tx(*key) || !foreign {
             return Err(Violation::KeySentWithOtherPages {
                 key: key.to_string(),
             });
@@ -216,7 +216,20 @@ impl Runner {
         let staged = self.w.staging_recorder.events().len();
         let seen = self.w.remote_faults.seen().len();
         for key in keys.iter().filter(|key| key.level() == Level::ZERO) {
-            let Some(held) = landed(key) else { continue };
+            let remote_key = if *key
+                == FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN))
+                && landed(key).is_none()
+            {
+                FileKey::new(
+                    Level::SNAPSHOT,
+                    lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+                )
+            } else {
+                *key
+            };
+            let Some(held) = landed(&remote_key) else {
+                continue;
+            };
             let last_put = events
                 .iter()
                 .enumerate()
@@ -224,21 +237,21 @@ impl Runner {
                 .find_map(|(at, event)| match event {
                     RecorderEvent::Put {
                         key: put, digest, ..
-                    } if put == key => Some((at, *digest)),
+                    } if *put == remote_key => Some((at, *digest)),
                     RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
                 });
             let own = last_put.is_some_and(|(at, digest)| {
                 digest == held
-                    && !self.w.go.holds(key, held)
+                    && !self.w.go.holds(&remote_key, held)
                     && !self
                         .w
                         .foreign
                         .iter()
-                        .any(|(len, foreign)| foreign == key && *len > at)
+                        .any(|(len, foreign)| *foreign == remote_key && *len > at)
             });
             if own {
                 self.staged_gone.push(StagedGone {
-                    key: *key,
+                    key: remote_key,
                     held,
                     events: events.len(),
                     staged,
@@ -319,10 +332,11 @@ impl Runner {
                     .foreign
                     .iter()
                     .any(|(len, foreign)| foreign == key && *len >= gone.events);
+            let staged_key = crate::store::staged_key_of(*key);
             let since = staging.get(gone.staged..).unwrap_or_default();
             let staged = since.iter().any(|event| {
                 matches!(event, RecorderEvent::Put { key: put, digest: d, .. }
-                    if put == key && d == digest)
+                    if *put == staged_key && d == digest)
             });
             let lied = torn_twice_before(&seen, gone.seen, *key, at);
             let excused = first
@@ -442,7 +456,7 @@ impl Runner {
     /// cause, and the bytes it staged (docs/decisions/D399.md, D407.md).
     pub(super) fn late_from_earlier_stands(&self) -> bool {
         self.late_from_earlier.iter().any(|key| {
-            self.w.staged_level_zero().contains(key)
+            self.w.staged_level_zero().contains(&staged_key_of(*key))
                 && self.w.staging_departs_from_remote(*key).unwrap_or(false)
         })
     }
@@ -454,7 +468,7 @@ impl Runner {
         self.late_unseen.retain_mut(|late| match late.stager {
             Stager::Ended(_) => true,
             Stager::Running => w
-                .staged_digest(&late.key)
+                .staged_digest(&staged_key_of(late.key))
                 .map(|digest| late.stager = Stager::Ended(digest))
                 .is_some(),
         });
@@ -480,11 +494,18 @@ impl Runner {
             return false;
         };
         let key = only.key;
-        let first = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN));
+        let first = FileKey::new(
+            Level::SNAPSHOT,
+            lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+        );
+        let staged_key = staged_key_of(key);
         let copy_size = staged
             .iter()
-            .find_map(|(at, size)| (*at == key).then_some(size));
-        let (now, copy) = (self.w.remote_raw.landed()(&key), self.w.staged_digest(&key));
+            .find_map(|(at, size)| (*at == staged_key).then_some(size));
+        let (now, copy) = (
+            self.w.remote_raw.landed()(&key),
+            self.w.staged_digest(&staged_key),
+        );
         let events = self.w.remote_recorder.events();
         let puts = events
             .iter()
@@ -540,7 +561,7 @@ impl Runner {
                 None => {
                     key.range().min() == lsr_ltx::Txid::MIN
                         && late.copies_lost
-                        && !staged.contains(key)
+                        && !staged.contains(&staged_key_of(*key))
                         && held.iter().all(|info| info.key == *key)
                 }
             };
@@ -594,10 +615,21 @@ impl Runner {
         {
             return Ok(step);
         }
-        let Some(next) = self.actor.replicated().and_then(lsr_ltx::Txid::next) else {
+        let Some(next) = self
+            .actor
+            .replicated()
+            .map_or(Some(lsr_ltx::Txid::MIN), lsr_ltx::Txid::next)
+        else {
             return Ok(step);
         };
-        let key = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(next));
+        let key = if next == lsr_ltx::Txid::MIN {
+            FileKey::new(
+                Level::SNAPSHOT,
+                lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+            )
+        } else {
+            FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(next))
+        };
         let Some(at) = self.staged_gone.iter().rposition(|gone| gone.key == key) else {
             return Ok(step);
         };
@@ -620,11 +652,14 @@ impl Runner {
                 .is_some_and(|call| call.key == key && call.what == Saw::Begin && call.life == life)
         });
         let lied = begun.is_some_and(|begun| torn_just_before(&seen, gone.seen, key, begun));
+        let staged_key = crate::store::staged_key_of(key);
         let staged = (self.w.staging_recorder.events().get(gone.staged..))
             .unwrap_or_default()
             .iter()
-            .any(|event| matches!(event, RecorderEvent::Put { key: put, .. } if *put == key))
-            && self.w.staged_level_zero().contains(&key);
+            .any(
+                |event| matches!(event, RecorderEvent::Put { key: put, .. } if *put == staged_key),
+            )
+            && self.w.staged_level_zero().contains(&staged_key);
         let departs = self
             .w
             .staging_departs_from_remote(key)
@@ -722,11 +757,11 @@ impl Runner {
             self.own_late
                 .extend(events.get(from..).unwrap_or_default().iter().filter_map(
                     |event| match event {
-                        RecorderEvent::Put { key, digest, .. } if key.level() == Level::ZERO => {
+                        RecorderEvent::Put { key, digest, .. } if is_uploaded_tx(*key) => {
                             Some(OwnLate {
                                 key: *key,
                                 digest: *digest,
-                                copies_lost: taken.contains(key),
+                                copies_lost: taken.contains(&staged_key_of(*key)),
                             })
                         }
                         RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
@@ -742,7 +777,7 @@ impl Runner {
                 let landed = events.get(from..).unwrap_or_default();
                 self.late_from_earlier
                     .extend(landed.iter().filter_map(|event| match event {
-                        RecorderEvent::Put { key, .. } if key.level() == Level::ZERO => Some(*key),
+                        RecorderEvent::Put { key, .. } if is_uploaded_tx(*key) => Some(*key),
                         RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
                     }));
             }
@@ -773,9 +808,11 @@ impl Runner {
             let stager = if booted {
                 Some(Stager::Running)
             } else {
-                self.w.staged_digest(key).map(Stager::Ended)
+                self.w
+                    .staged_digest(&staged_key_of(*key))
+                    .map(Stager::Ended)
             };
-            if let Some(stager) = stager.filter(|_| key.level() == Level::ZERO) {
+            if let Some(stager) = stager.filter(|_| is_uploaded_tx(*key)) {
                 self.late_unseen.push(LateUnseen {
                     key: *key,
                     digest: *digest,
@@ -831,7 +868,7 @@ impl Runner {
 fn replaced(event: &RecorderEvent) -> Option<FileKey> {
     match event {
         RecorderEvent::Put { key, mode, .. }
-            if *mode == WriteMode::Replace && key.level() == Level::ZERO =>
+            if *mode == WriteMode::Replace && is_uploaded_tx(*key) =>
         {
             Some(*key)
         }

@@ -155,6 +155,10 @@ fn a_store_that_hangs_every_upload_is_reported_degraded() {
 fn a_slow_staging_disk_slows_the_clock_and_breaks_nothing() {
     let end = |factor: u16| {
         let mut ops = warm();
+        ops.push(Op::Commit {
+            pages: 2,
+            grow: false,
+        });
         ops.push(Op::Hold {
             hold: Hold::SlowStaging(factor),
             ticks: 8,
@@ -170,6 +174,7 @@ fn a_slow_staging_disk_slows_the_clock_and_breaks_nothing() {
         report
             .seen
             .iter()
+            .take_while(|seen| !matches!(seen, lsr_sim::run::Seen::Oracle))
             .filter_map(|seen| {
                 if let lsr_sim::run::Seen::Tick { at, .. } = seen {
                     Some(*at)

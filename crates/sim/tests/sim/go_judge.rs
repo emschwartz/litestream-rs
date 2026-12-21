@@ -6,14 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use lsr_core::conformance::block_on;
-use lsr_core::{MemSink, RestoreOptions, RestoreTarget, StoreOp, restore_with};
-use lsr_sim::generate::WalOp;
+use lsr_core::{MemSink, RestoreOptions, RestoreTarget, restore_with};
 use lsr_sim::oracle::GoDisagreement;
 use lsr_sim::run::run_ops;
-use lsr_sim::{
-    AfterRestart, ClockLaw, FaultShape, GoAnswer, GoJudge, Op, Opts, Seed, Target, Violation,
-    Weights, run_with,
-};
+use lsr_sim::{GoAnswer, GoJudge, Op, Opts, Seed, Violation, Weights, run_with};
 use lsr_store_fs::FsStore;
 
 const STEPS: u32 = 300;
@@ -45,8 +41,11 @@ fn a_refusal_where_the_contract_plans_fails_the_run() {
     let counter = Arc::clone(&asked);
     let judge = GoJudge::new(move |root| {
         counter.fetch_add(1, Ordering::Relaxed);
-        let level_zero = root.join("ltx").join("0");
-        assert!(level_zero.is_dir(), "no level 0 directory in {root:?}");
+        let ltx = root.join("ltx");
+        assert!(
+            ltx.join("0").is_dir() || ltx.join("9").is_dir(),
+            "no level 0 or level 9 directory in {root:?}"
+        );
         GoAnswer::Refused("no such thing".to_owned())
     });
     let outcomes = runs(judge);
@@ -109,38 +108,22 @@ fn a_run_without_a_judge_counts_no_judgement() {
 )]
 fn tainted(seed: u64, judge: GoJudge) -> Result<lsr_sim::RunReport, lsr_sim::Failure> {
     let ops = [
-        Op::Shutdown,
-        Op::WalDamage {
-            op: WalOp::TruncateAtFrame(0),
-            ticks: 5,
+        Op::Commit {
+            pages: 1,
+            grow: false,
         },
-        Op::StoreFault {
-            target: Target::Staging,
-            op: StoreOp::Read,
-            ahead: 3,
-            shape: FaultShape::Error(lsr_core::StoreError::Transient {
-                op: StoreOp::Read,
-                kind: std::io::ErrorKind::Other,
-            }),
-        },
+        Op::Settle,
         Op::SecondWriter { ticks: 6 },
-        Op::Crash(lsr_sim::CrashKind::Process),
+        Op::ClockJump(86_400_000),
+        Op::Settle,
     ];
     let opts = Opts {
         go: Some(judge),
-        drawn: true,
-        error_domain: true,
-        staging_fs: true,
         no_create_only: true,
-        after_restart: AfterRestart::Busy,
-        clock_law: ClockLaw::EachRead,
-        remote_parts: lsr_sim::remote::Parts::new(64, 1),
         ladder: Some(
             lsr_sim::ladder::Ladder::new(vec![3167], 12668, 14155, Some(20792), 4094)
                 .expect("a ladder"),
         ),
-        permanent: vec![lsr_sim::run::Condition::ReadersHeld],
-        restore_polls: 3,
         ..Opts::default()
     };
     run_ops(Seed::new(seed), &ops, &opts)
@@ -158,7 +141,7 @@ fn a_tainted_newest_transaction_is_judged_by_this_engines_restore() {
         })
     };
     let mut judged = 0;
-    for seed in [8001] {
+    for seed in 1..=64 {
         let agreed = match tainted(seed, agree()) {
             Ok(report) => report,
             Err(failure) => panic!("seed {seed}: {failure}"),

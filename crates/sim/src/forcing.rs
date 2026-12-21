@@ -458,7 +458,12 @@ impl Forcings {
         let took = self.take_remote(remote);
         // A key the bucket refused because it already held it (a commit whose answer was
         // lost, confirmed by a read-back) leaves no put in the recorder: the replica holds it.
-        self.uploaded.extend(world.replica_level_zero());
+        self.uploaded.extend(
+            world
+                .replica_level_zero()
+                .into_iter()
+                .map(crate::store::staged_key_of),
+        );
         // The replica holds everything staging does only once no staged file is one it never
         // took: a file left behind it (a backup put back, a file damaged in place) is still to be
         // dropped, and the fault that left it must be in the window when it is.
@@ -516,14 +521,14 @@ impl Forcings {
         Ok(())
     }
 
-    /// The newest transaction of the level-0 files the replica took, if any.
+    /// The newest transaction of the uploaded transaction files the replica took, if any.
     fn take_remote(&mut self, remote: &[RecorderEvent]) -> Option<u64> {
         let mut took = None;
         for event in remote.iter().skip(self.remote_seen) {
             if let RecorderEvent::Put { key, .. } = event
-                && key.level().get() == 0
+                && crate::store::is_uploaded_tx(*key)
             {
-                self.uploaded.insert(*key);
+                self.uploaded.insert(crate::store::staged_key_of(*key));
                 took = took.max(Some(key.range().max().get()));
             }
         }

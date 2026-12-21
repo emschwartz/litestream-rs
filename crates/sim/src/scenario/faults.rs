@@ -1927,11 +1927,11 @@ fn covered_by_the_next_snapshot() -> Vec<Op> {
     ops
 }
 
-/// Ticks after the clock jump before level 1's compaction publishes: the checkpoint, the upload
-/// of what it staged and the listing that plans the job.
-const L1_PRE_TICKS: usize = 3;
-/// The same for level 2, which goes after level 1's compaction and one more tick.
-const L2_PRE_TICKS: usize = 5;
+/// Ticks after the clock jump before level 1's compaction publishes: the checkpoint and the upload
+/// of what it staged.
+const L1_PRE_TICKS: usize = 2;
+/// The same for level 2, which goes after level 1's compaction.
+const L2_PRE_TICKS: usize = 3;
 
 /// The operations that end just before the next compaction at `level` publishes: the first
 /// snapshot (the levels start above it), a second commit that reaches the replica, then a
@@ -1939,7 +1939,7 @@ const L2_PRE_TICKS: usize = 5;
 fn level_window(pre_ticks: usize) -> Vec<Op> {
     let mut ops = live();
     ops.push(commit(2, false));
-    ops.extend(ticks(3));
+    ops.extend(ticks(4));
     ops.push(Op::ClockJump(60_000));
     ops.extend(ticks(pre_ticks));
     ops
@@ -1993,16 +1993,20 @@ pub fn corrupt_l9_publish_then_power_loss() -> Scenario {
     snapshot_window("corrupt_l9_publish_then_power_loss")
 }
 
-/// The first snapshot rots in the window. Three ticks boot, sync and upload, so the next
-/// upload to the replica is level 9's (the first snapshot goes before any level).
-/// The snapshot job deletes what the store rejected; that delete fails, and
-/// power is lost before the retry.
+/// A maintenance snapshot rots in the window. The first transaction uploads straight to level 9
+/// (`docs/decisions/D749.md`), so a second commit and a jump past the snapshot interval make the
+/// next upload to the replica a maintenance snapshot. The snapshot job deletes what the store
+/// rejected; that delete fails, and power is lost before the retry.
 fn snapshot_window(name: &'static str) -> Scenario {
     let mut s = build(
         name,
         vec![
             vec![commit(3, false)],
             ticks(3),
+            vec![commit(2, false)],
+            ticks(2),
+            vec![Op::ClockJump(86_400_000)],
+            ticks(7),
             vec![
                 remote_fault(StoreOp::Upload, 0, FaultShape::CorruptPublish),
                 remote_fault(

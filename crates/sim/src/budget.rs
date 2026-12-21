@@ -253,11 +253,20 @@ fn level_bytes(
 ) -> Result<(), Violation> {
     let mut bytes = [0_u64; 10];
     let mut files = [0_u64; 10];
+    let first_l0 = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(Txid::MIN));
+    let first_l9 = FileKey::new(Level::SNAPSHOT, lsr_ltx::TxidRange::single(Txid::MIN));
+    let first_at_l9 = !sized.contains_key(&first_l0);
     for (key, size) in sized
         .iter()
         .filter(|(key, _)| counted(key, sized, lost, rebuilt))
     {
-        let level = usize::from(key.level().get());
+        // On an empty replica the first transaction uploads directly to level 9 and is read by
+        // level 1 as its base input (docs/decisions/D749.md).
+        let level = if first_at_l9 && *key == first_l9 {
+            0
+        } else {
+            usize::from(key.level().get())
+        };
         if let (Some(b), Some(f)) = (bytes.get_mut(level), files.get_mut(level)) {
             *b = b.saturating_add(*size);
             *f = f.saturating_add(1);

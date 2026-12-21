@@ -128,8 +128,9 @@ fn commits_between_slices_are_staged_and_checkpointed_while_the_file_goes_up() {
     // With one count of slices ahead of the WAL step for every kind of slice
     // (docs/decisions/D264.md), a tick that publishes a file counted as one, and the merges of the
     // run's end opening about an input a tick at this slice (docs/decisions/D386.md), the run
-    // judges 79 turns, none excused.
-    assert_eq!(report.reach.get("send.turns.judged"), 79);
+    // judges 78 turns, none excused (one fewer than before `docs/decisions/D749.md` removed the
+    // redundant first maintenance snapshot).
+    assert_eq!(report.reach.get("send.turns.judged"), 78);
     assert_eq!(report.reach.get("send.turns.excused"), 0);
 }
 
@@ -222,10 +223,10 @@ fn a_staged_file_damaged_after_its_last_read_is_published_whole_and_costs_a_snap
         pages: 3,
         grow: true,
     }];
-    // The first file goes up in five ticks, the snapshot merged from it in five more, and the
-    // checkpoint the idle engine runs stages the second file, beside the first. The sixteenth
-    // tick reads it.
-    ops.extend(ticks(16));
+    // The first file goes straight to level 9 in five ticks (`docs/decisions/D749.md`), then
+    // maintenance waits, an idle tick passes, and the checkpoint stages the second file beside the
+    // first. The eleventh tick reads it.
+    ops.extend(ticks(11));
     ops.push(Op::Meta(MetaOp::FlipNewestByte));
     // The publish. The process ends before anything prunes the staged file.
     ops.extend([Op::Tick, Op::Restart]);
@@ -233,15 +234,15 @@ fn a_staged_file_damaged_after_its_last_read_is_published_whole_and_costs_a_snap
     ops.push(Op::Restore);
     let report = run_with(&ops, second, false);
     let all = events(&report);
-    assert_eq!(all[15], &Event::Sending { bytes: second }, "{all:?}");
+    assert_eq!(all[10], &Event::Sending { bytes: second }, "{all:?}");
     assert!(
-        matches!(all[16], Event::Uploaded(Did::Put(info)) if info.size == second),
+        matches!(all[11], Event::Uploaded(Did::Put(info)) if info.size == second),
         "{all:?}"
     );
     // The send met no damage; the boot after it did, twice, and snapshots.
     assert!(
         matches!(
-            all[17],
+            all[12],
             Event::Retrying {
                 fault: Fault::StagedLost,
                 ..
@@ -252,7 +253,7 @@ fn a_staged_file_damaged_after_its_last_read_is_published_whole_and_costs_a_snap
     let snapshot = Event::Booted {
         cause: Some(SnapshotCause::NewestStagedFileUnreadable),
     };
-    assert!(all[18..].contains(&&snapshot), "{all:?}");
+    assert!(all[13..].contains(&&snapshot), "{all:?}");
     assert_eq!(
         report
             .reach

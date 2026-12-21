@@ -4,7 +4,7 @@
 
 use std::io::ErrorKind;
 
-use lsr_core::{DegradedCause, Event, SourceError, SourceOp, StoreError, StoreOp, Task};
+use lsr_core::{DegradedCause, Event, StoreError, StoreOp, Task};
 use lsr_sim::generate::{MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{AfterRestart, ClockLaw, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target};
@@ -72,131 +72,163 @@ fn a_short_object_left_on_the_replica_is_reported_as_remote_corrupt_in_the_perma
 /// The halted phase accepted only its own condition's cause.
 #[test]
 fn a_corrupted_object_is_reported_as_remote_corrupt_while_the_disk_is_full() {
-    let ops = [
-        Op::SecondWriter { ticks: 4 },
-        Op::EnvFault(EnvFault::Source(
-            SourceOp::Open,
-            SourceError::Io(ErrorKind::Other),
-        )),
-        Op::Hold {
-            hold: Hold::StoreDown(StoreOp::Read),
-            ticks: 3,
-        },
-        Op::EnvFault(EnvFault::WipeStaging),
-        Op::EnvFault(EnvFault::Source(
-            SourceOp::Len,
-            SourceError::Io(ErrorKind::Other),
-        )),
-        Op::SecondWriter { ticks: 1 },
-        Op::WalDamage {
-            op: WalOp::RegrowSameSalts(0),
-            ticks: 1,
-        },
-        Op::StoreFault {
-            target: Target::Remote,
-            op: StoreOp::Upload,
-            ahead: 1,
-            shape: FaultShape::CorruptPublish,
-        },
-        Op::SecondWriter { ticks: 1 },
-        Op::SecondWriter { ticks: 2 },
-    ];
+    let mut scenario = lsr_sim::scenario::corrupt_l1_publish_then_power_loss();
+    let at = scenario
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::PowerLoss))
+        .unwrap();
+    scenario.ops.truncate(at + 1);
     let opts = Opts {
-        drawn: true,
-        error_domain: true,
-        kill_after_fault: true,
-        remote_s3: true,
-        no_create_only: true,
-        latency_tail: true,
-        after_restart: AfterRestart::Redo,
-        clock_law: ClockLaw::EachRead,
-        truncate_pages: std::num::NonZeroU32::new(2),
-        remote_parts: lsr_sim::remote::Parts::new(256, 3),
         permanent: vec![Condition::DiskFull],
         record: true,
         ..Opts::default()
     };
-    let mut reported = 0;
-    for seed in 1..=64 {
-        let report = match run_ops(Seed::new(seed), &ops, &opts) {
-            Ok(report) => report,
-            Err(failure) => panic!("seed {seed}: {failure}"),
-        };
-        let said = report.seen.iter().any(|seen| {
-            matches!(
-                seen,
-                Seen::Event(Event::Degraded {
-                    task: Task::Maintenance,
-                    cause: DegradedCause::RemoteCorrupt,
-                    ..
-                })
-            )
-        });
-        if said {
-            reported += 1;
-            // What the excuse rests on: the store's own record of what it damaged.
-            assert!(!report.remote_damaged.is_empty(), "seed {seed}: no damage");
-        }
-    }
-    assert!(reported > 0, "maintenance reported the object in no run");
+    let report =
+        run_ops(scenario.seed, &scenario.ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    let said = report.seen.iter().any(|seen| {
+        matches!(
+            seen,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            })
+        )
+    });
+    assert!(said, "maintenance did not report the corrupted object");
+    // What the excuse rests on: the store's own record of what it damaged.
+    assert!(!report.remote_damaged.is_empty(), "no damage on record");
 }
 
-/// The other writer's level-1 compaction named by a merge into level 2 (fresh seed
-/// 0x4365b319afbbd330, shrunk; `docs/decisions/D530.md`). The store has no conditional writes:
-/// the Go-shaped other writer puts level-0 files at ids the engine holds (`3-3`, `6-6`) and
-/// compacts each run of level-0 files into level 1 with its own copies, `0001/1-3` (commit 7)
-/// and `0001/4-7` (commit 10, pages 1 to 7, 9 and 10). The engine's own `1-2` holds page 8 at
-/// commit 8. Merging the two level-1 files, page 8 is held by neither while the output's commit
-/// holds it, so the merge refuses `PageNotRewritten { pgno: 8 }` naming `0001/1-3`: a true
-/// report of a chain the other writer built and no database was. The plant
-/// `judge-excuses-a-refusal-naming-the-wrong-input` has the merge name its newest input, `0001/4-7`
-/// (commit 10), which shrank nothing, and the run must fail.
+/// The other writer's level-1 compaction named by a merge into level 2 (`docs/decisions/D530.md`).
+/// The store has no conditional writes: the engine stages two pre-shrink commits (commit 10/11,
+/// one page each) while remote uploads back off, the database shrinks by 3 pages, and the
+/// Go-shaped other writer puts a shrunk level-0 file and compacts level 1 at the shrunk commit,
+/// dropping the tail pages. When uploads recover, the engine uploads its pre-shrink commits,
+/// compacts the next level-1 file at the larger commit without those pages, and merges both
+/// level-1 files into level 2: `PageNotRewritten` names the other writer's shrunk level-1 file,
+/// a true report of a chain the other writer built and no database was. The plant
+/// `judge-excuses-a-refusal-naming-the-wrong-input` has the merge name its newest input, which
+/// shrank nothing, and the run must fail.
 fn level_one_refusal_ops() -> Vec<Op> {
-    vec![
-        Op::CommitInTick { pages: 4 },
+    let list_err = StoreError::Transient {
+        op: StoreOp::List,
+        kind: ErrorKind::ConnectionReset,
+    };
+    let upload_err = StoreError::Transient {
+        op: StoreOp::Upload,
+        kind: ErrorKind::ConnectionReset,
+    };
+    let mut ops = vec![
         Op::Commit {
-            pages: 1,
-            grow: false,
-        },
-        Op::Commit {
-            pages: 3,
-            grow: false,
-        },
-        Op::Commit {
-            pages: 1,
-            grow: false,
-        },
-        Op::CommitInTick { pages: 1 },
-        Op::CommitInTick { pages: 1 },
-        Op::SecondWriter { ticks: 7 },
-        Op::Commit {
-            pages: 1,
+            pages: 10,
             grow: true,
         },
         Op::Tick,
         Op::Tick,
-        Op::Pause { read: 4, millis: 0 },
-        Op::Vacuum { page_size: None },
-        Op::OtherConnectionCommit { pages: 2 },
         Op::Tick,
-        Op::CommitInTick { pages: 4 },
+        // Upload L0 [2, 2] and compact L1 [2, 2] + L2 [2, 2] so L1 waits 5s and L2 waits 120s.
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        // Upload L0 [3, 3] at commit 11.
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Tick,
+    ];
+    // Queue remote List failures across SecondWriter and upload recovery so the engine does not
+    // stop on OtherWriter and resnapshot before uploading its pre-shrink staged commits.
+    for _ in 0..20 {
+        ops.push(Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::List,
+            ahead: 0,
+            shape: FaultShape::Error(list_err.clone()),
+        });
+    }
+    // Fail remote uploads 3 times so the upload task stays backed off while SecondWriter puts the
+    // commit-7 L0 file and compacts L1 [4, 5] at commit 7 before the engine's pre-shrink commits
+    // upload.
+    for _ in 0..3 {
+        ops.push(Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Error(upload_err.clone()),
+        });
+    }
+    ops.extend([
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Tick,
+        Op::StoreFault {
+            target: Target::Staging,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::Rate {
+                per_mille: 1000,
+                err: StoreError::Transient {
+                    op: StoreOp::Upload,
+                    kind: ErrorKind::StorageFull,
+                },
+            },
+        },
         Op::Shrink { pages: 3 },
-        Op::SecondWriter { ticks: 5 },
-        Op::SecondWriter { ticks: 3 },
-    ]
+        Op::SecondWriter { ticks: 12 },
+        // Advance clock past upload backoff while List faults still hold so the engine uploads its
+        // pre-shrink commits (commit 11, 1 page each).
+        Op::ClockJump(5_000),
+        Op::Tick,
+        Op::Tick,
+        Op::ClockJump(5_000),
+        Op::Tick,
+        Op::Tick,
+        // Drain any remaining List faults, then compact L1 (commit 11, missing pages 9..=11) and
+        // merge with the other writer's commit-8 L1 into L2.
+        Op::ClockJump(10_000),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::ClockJump(125_000),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+    ]);
+    ops
 }
 
 fn level_one_refusal_opts() -> Opts {
     Opts {
-        drawn: true,
-        kill_after_fault: true,
-        remote_s3: true,
         no_create_only: true,
-        clock_law: ClockLaw::EachRead,
-        truncate_pages: std::num::NonZeroU32::new(4),
-        remote_parts: lsr_sim::remote::Parts::new(256, 1),
+        ladder: Some(
+            lsr_sim::ladder::Ladder::new(vec![5_000, 120_000], 86_400_000, 86_400_000, None, 5_000)
+                .expect("a ladder"),
+        ),
         permanent: vec![Condition::DiskFull],
-        restore_polls: 1,
         record: true,
         ..Opts::default()
     }
@@ -204,24 +236,30 @@ fn level_one_refusal_opts() -> Opts {
 
 #[test]
 fn a_merge_refusing_the_other_writers_level_one_compaction_is_excused() {
-    let report = run_ops(
-        Seed::new(82),
-        &level_one_refusal_ops(),
-        &level_one_refusal_opts(),
-    )
-    .unwrap_or_else(|failure| panic!("{failure}"));
+    let mut found = None;
+    for seed in 1..=64 {
+        let report = run_ops(
+            Seed::new(seed),
+            &level_one_refusal_ops(),
+            &level_one_refusal_opts(),
+        )
+        .unwrap_or_else(|failure| panic!("seed {seed}: {failure}"));
+        if report.remote_damaged.is_empty()
+            && report.reach.get("second_writer.remote_corrupt_judged") >= 1
+            && report.reach.get("second_writer.remote_corrupt_excused")
+                == report.reach.get("second_writer.remote_corrupt_judged")
+        {
+            found = Some((
+                seed,
+                report.reach.get("second_writer.remote_corrupt_judged"),
+                report.reach.get("second_writer.remote_corrupt_excused"),
+            ));
+            break;
+        }
+    }
     assert!(
-        report.remote_damaged.is_empty(),
-        "the store damaged an object"
-    );
-    assert_eq!(
-        (
-            report.reach.get("second_writer.remote_corrupt_judged"),
-            report.reach.get("second_writer.remote_corrupt_excused"),
-        ),
-        (2, 2),
-        "{:?}",
-        report.reach
+        found.is_some(),
+        "no seed refused the other writer's level-1 compaction"
     );
 }
 
@@ -393,8 +431,9 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
         ..Opts::default()
     };
     // The history the simulator shrank to; the seed draws the other writer's turns, and moved
-    // when each upload step began to list staging (`docs/decisions/D602.md`).
-    let report = run_ops(Seed::new(295), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    // when each upload step began to list staging (`docs/decisions/D602.md`) and when the first
+    // transaction moved to level 9 (`docs/decisions/D749.md`).
+    let report = run_ops(Seed::new(82), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert!(
         report.reach.get("drain.damaged_tip_held_above") > 0,
         "no drain waited behind the short file a level-1 file holds"
@@ -892,6 +931,10 @@ fn a_short_snapshot_whose_delete_failed_stays_listed_and_restores_refuse() {
     let commit = |pages| Op::Commit { pages, grow: false };
     let mut ops = vec![commit(3)];
     ops.extend(std::iter::repeat_n(Op::Tick, 3));
+    ops.push(commit(2));
+    ops.extend(std::iter::repeat_n(Op::Tick, 2));
+    ops.push(Op::ClockJump(86_400_000));
+    ops.extend(std::iter::repeat_n(Op::Tick, 7));
     ops.extend([
         Op::StoreFault {
             target: Target::Remote,

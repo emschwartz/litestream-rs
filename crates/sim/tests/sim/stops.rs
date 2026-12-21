@@ -479,9 +479,10 @@ fn whole_copies(report: &RunReport, commits: u64) -> (usize, Vec<i64>) {
     (whole, days)
 }
 
-/// One whole level-0 file, and no two snapshots in one day.
+/// No whole level-0 copy (the initial `[1, 1]` base goes straight to level 9), and no two
+/// snapshots in one day.
 fn assert_uploaded_once((whole, days): &(usize, Vec<i64>), at: &str) {
-    assert_eq!(*whole, 1, "{at}");
+    assert_eq!(*whole, 0, "{at}");
     assert!(!days.is_empty(), "{at}: no snapshot");
     assert!(days.is_sorted_by(|a, b| a < b), "{at}: {days:?}");
 }

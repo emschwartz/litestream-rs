@@ -123,6 +123,12 @@ fn a_part_refused_for_an_upload_the_engine_ended_is_not_owed() {
 fn a_part_refused_in_another_tasks_step_is_reported_at_the_next_poll() {
     let ops = [
         Op::Shutdown,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Shutdown,
+        Op::ClockJump(86_400_000),
         Op::Tick,
         Op::AppInTick {
             at: AppAt::Call(0),
@@ -197,6 +203,12 @@ fn a_part_refused_in_another_tasks_step_is_reported_at_the_next_poll() {
 fn a_part_refused_in_another_tasks_step_is_reported_before_a_clean_restart() {
     let ops = [
         Op::Shutdown,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Shutdown,
+        Op::ClockJump(86_400_000),
         Op::Tick,
         Op::AppInTick {
             at: AppAt::Call(0),
@@ -268,6 +280,12 @@ fn a_part_refused_in_another_tasks_step_is_reported_before_a_clean_restart() {
 fn a_refused_snapshot_part_is_not_judged_against_a_level_zero_publish() {
     let ops = [
         Op::Shutdown,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Shutdown,
+        Op::ClockJump(86_400_000),
         Op::Tick,
         Op::AppInTick {
             at: AppAt::Call(0),

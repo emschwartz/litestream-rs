@@ -341,7 +341,8 @@ fn a_failed_request_is_its_tasks_by_key() {
     };
     let l0 = Some(FileKey::new(lsr_core::Level::ZERO, range(3, 3)));
     let l1 = Some(FileKey::new(lsr_core::Level::new(1).unwrap(), range(1, 3)));
-    let snapshot = Some(FileKey::snapshot(lsr_ltx::Txid::MIN));
+    let first_snapshot = Some(FileKey::snapshot(lsr_ltx::Txid::MIN));
+    let snapshot = Some(FileKey::snapshot(lsr_ltx::Txid::new(3).unwrap()));
     assert_eq!(
         task_of_failure(Target::Staging, StoreOp::Upload, l0),
         Some(Task::Sync)
@@ -353,6 +354,19 @@ fn a_failed_request_is_its_tasks_by_key() {
     assert_eq!(
         task_of_failure(Target::Remote, StoreOp::Upload, l0),
         Some(Task::Upload)
+    );
+    // Transaction 1 is staged at level 0 and uploaded directly to level 9 (D749).
+    assert_eq!(
+        task_of_failure(Target::Remote, StoreOp::Upload, first_snapshot),
+        Some(Task::Upload)
+    );
+    assert_eq!(
+        task_of_failure(Target::Remote, StoreOp::Read, first_snapshot),
+        Some(Task::Upload)
+    );
+    assert_eq!(
+        task_of_failure(Target::Staging, StoreOp::Upload, first_snapshot),
+        None
     );
     for key in [l1, snapshot, None] {
         for store in [Target::Staging, Target::Remote] {
@@ -474,6 +488,7 @@ fn a_removal_that_took_nothing_excuses_no_regression() {
         .judge_history(crate::history::Ask::default())
         .unwrap();
     let level_zero: Vec<_> = (runner.w.remote_level_zero().unwrap().iter())
+        .filter(|info| info.key.level() == lsr_core::Level::ZERO)
         .map(|info| info.key)
         .collect();
     runner.w.remote_delete(&level_zero).unwrap();

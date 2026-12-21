@@ -841,7 +841,7 @@ impl Runner {
             return false;
         };
         let missed = |key: &FileKey| {
-            key.level() == Level::ZERO
+            crate::store::is_uploaded_tx(*key)
                 && match outcome {
                     PlanOutcome::Gap {
                         have_through,
@@ -900,7 +900,7 @@ impl Runner {
             else {
                 continue;
             };
-            if key.level() != Level::ZERO {
+            if !crate::store::is_uploaded_tx(key) {
                 continue;
             }
             let txid = key.range().max();

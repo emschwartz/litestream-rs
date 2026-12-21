@@ -233,14 +233,21 @@ fn a_late_put_after_retention_at_a_reused_id_is_the_accepted_limit() {
             lsr_sim::ladder::Ladder::new(
                 vec![2858, 8574, 34296],
                 102_888,
-                118_275,
+                1_300_000,
                 Some(20147),
                 2441,
             )
             .expect("a drawn ladder"),
         ),
         permanent: vec![lsr_sim::run::Condition::RequestsFail(83)],
-        restore_polls: 1,
+        restore_polls: 0,
+        restore_script: Some(lsr_sim::run::ScriptedRestore {
+            after_txid: 6,
+            wait_ticks: 0,
+            as_of_txid: 2,
+            plus_millis: -62_000,
+            polls: 1,
+        }),
         ..Opts::default()
     };
     let report = run_ops(Seed::new(0x0000_126d_6ded_42c2), &ops, &opts)

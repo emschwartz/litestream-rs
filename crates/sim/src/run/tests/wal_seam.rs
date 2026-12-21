@@ -405,11 +405,31 @@ fn replaced_before_the_first_snapshot(new_wal: bool) -> Runner {
     let ladder =
         crate::ladder::Ladder::new(vec![2525, 26_090], 277_039, 400_000, Some(16_256), 1000);
     let mut r = runner(1, true, ladder);
-    let mut ops = vec![
-        commit(),
-        Op::UntilPublished,
-        Op::OtherProcessReader { begin: true },
-    ];
+    apply(&mut r, &[commit(), Op::UntilPublished]);
+    // Move the initial [1, 1] base to level 0 (pre-v0.5.21 shape) so no level-9 snapshot
+    // exists yet when the old put of 2 lands, exercising D205's merge-from-level-0 path.
+    let snap = FileKey::new(
+        Level::SNAPSHOT,
+        lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN),
+    );
+    let l0 = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN));
+    let raw = crate::world::read_all(&r.w.remote_raw, &snap).unwrap();
+    lsr_core::conformance::block_on(async {
+        use lsr_core::{ObjectStore, Upload};
+        r.w.remote_raw.delete(&[snap]).await.unwrap();
+        let mut up =
+            r.w.remote_raw
+                .begin_upload(
+                    &l0,
+                    lsr_ltx::Timestamp::from_unix_millis(1),
+                    lsr_core::WriteMode::Replace,
+                )
+                .await
+                .unwrap();
+        up.write(&raw).await.unwrap();
+        up.commit().await.unwrap();
+    });
+    let mut ops = vec![Op::OtherProcessReader { begin: true }];
     ops.extend(reused());
     ops.extend([Op::UntilPublished, Op::OtherProcessReader { begin: false }]);
     if new_wal {
@@ -441,7 +461,10 @@ fn first_snapshot(r: &mut Runner) -> FileKey {
             ],
         );
         let files = crate::oracle::replica_files(&r.w.remote_raw);
-        if let Some(file) = files.iter().find(|f| f.key.level().is_snapshot()) {
+        if let Some(file) = files
+            .iter()
+            .find(|f| f.key.level().is_snapshot() && f.key.range().max().get() > 1)
+        {
             return file.key;
         }
     }
