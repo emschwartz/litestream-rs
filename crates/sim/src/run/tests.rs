@@ -9,6 +9,7 @@ mod late_landing;
 mod late_page_size;
 mod lost_again;
 mod newer_landing;
+mod put_over;
 mod torn_replace;
 mod wal_backlog;
 mod wal_seam;
