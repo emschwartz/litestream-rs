@@ -54,7 +54,7 @@ fn three_days() -> Vec<RecorderEvent> {
 fn after(deleted: RecorderEvent, exempt: &[FileKey]) -> Result<DeletesJudged, Violation> {
     let mut events = three_days();
     events.push(deleted);
-    deletes(events, WINDOWS, exempt)
+    deletes(events, WINDOWS, exempt, &[])
 }
 
 /// The checker can fail. At hour 60 the oldest kept snapshot ends at 30 and the one before it at
@@ -94,7 +94,7 @@ fn inside_the_window_of_the_first_snapshot_no_file_may_go() {
     let mut events = vec![put(9, 1, 10, 0), put(1, 2, 5, 0)];
     events.push(delete(&[fkey(1, 2, 5)], 20));
     assert_eq!(
-        deletes(events, WINDOWS, &[]),
+        deletes(events, WINDOWS, &[], &[]),
         Err(Violation::RetentionCutsRestores {
             key: fkey(1, 2, 5),
             unpromised: None,
@@ -110,9 +110,9 @@ fn a_deleted_snapshot_frees_only_what_lies_below_its_end() {
     let mut events = three_days();
     events.push(delete(&gone, 60));
     events.push(delete(&[fkey(1, 16, 20)], 60));
-    deletes(events.clone(), WINDOWS, &[]).unwrap();
+    deletes(events.clone(), WINDOWS, &[], &[]).unwrap();
     events.push(delete(&[fkey(1, 21, 25)], 60));
-    deletes(events, WINDOWS, &[]).unwrap_err();
+    deletes(events, WINDOWS, &[], &[]).unwrap_err();
     let together = [gone[0], gone[1], fkey(1, 21, 25)];
     after(delete(&together, 60), &[]).unwrap_err();
 }
@@ -154,7 +154,7 @@ fn a_file_created_in_the_second_the_window_ends_may_go() {
             at: Timestamp::from_unix_millis(high),
             high: Timestamp::from_unix_millis(high),
         };
-        deletes(vec![snapshot(created_at), delete], WINDOWS, &[])
+        deletes(vec![snapshot(created_at), delete], WINDOWS, &[], &[])
     };
     let boundary = high - window;
     assert_eq!(
@@ -204,7 +204,7 @@ fn judged_at(put: RecorderEvent, high: i64, windows: Windows) -> Result<DeletesJ
         at: Timestamp::from_unix_millis(high),
         high: Timestamp::from_unix_millis(high),
     };
-    deletes(vec![put, delete], windows, &[])
+    deletes(vec![put, delete], windows, &[], &[])
 }
 
 /// An engine whose clock stepped back stamps its files with the newest time it read, ahead of
@@ -246,6 +246,49 @@ fn a_file_that_lands_on_a_clock_set_back_is_aged_by_its_landing() {
         judged_at(landed(0, 68_000, 68_000, 88_000), told, windows),
         Err(Violation::RetentionTooEager { .. })
     ));
+}
+
+/// Another writer that puts over a level-0 file on a clock set back dates the object by its own
+/// put, and the engine ages what the bucket lists. A file landed at 396.253 s and put over at
+/// 349 s goes under a 22.39 s window when the engine was last told 410.061 s. Put over inside
+/// the window it may not go, nor when only another key was put over, nor when the engine's own
+/// file landed after the other writer's.
+#[test]
+fn a_file_put_over_by_another_writer_is_aged_by_that_put() {
+    let windows = Windows {
+        snapshots: Duration::from_secs(3_600),
+        level_zero: Some(Duration::from_millis(22_390)),
+    };
+    let own = landed(0, 395_998, 396_253, 396_253);
+    let key = fkey(0, 1, 5);
+    let told = Timestamp::from_unix_millis(410_061);
+    let events = [
+        own,
+        RecorderEvent::Delete {
+            keys: vec![key],
+            at: told,
+            high: told,
+        },
+    ];
+    let judged = |place, key, at| {
+        let over = PutOver {
+            place,
+            key,
+            at: Timestamp::from_unix_millis(at),
+        };
+        deletes(events.clone(), windows, &[], &[over])
+    };
+    assert_eq!(judged(1, key, 349_000).unwrap().aged, 1);
+    for (place, key, at) in [
+        (1, key, 396_000),
+        (1, fkey(0, 77, 77), 349_000),
+        (0, key, 349_000),
+    ] {
+        assert!(matches!(
+            judged(place, key, at),
+            Err(Violation::RetentionTooEager { .. })
+        ));
+    }
 }
 
 /// S3 dates a multipart object from the request that began it, which can come just before the
@@ -302,6 +345,6 @@ fn a_snapshot_deleted_in_the_second_the_window_ends_frees_the_files_below_it() {
             high: Timestamp::from_unix_millis(high),
         },
     ];
-    let judged = deletes(events, WINDOWS, &[]).unwrap();
+    let judged = deletes(events, WINDOWS, &[], &[]).unwrap();
     assert_eq!((judged.aged, judged.compacted), (1, 1));
 }

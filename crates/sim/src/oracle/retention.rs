@@ -10,7 +10,8 @@
 //! stamped, and any other object when it lands, which is the earliest of the three when the clock
 //! stepped back during the upload (`docs/decisions/D704.md`). An engine whose clock stepped back
 //! stamps its files with the newest time it read, ahead of the bucket's clock
-//! (`docs/decisions/D624.md`). So a file whose earliest listed time is within a
+//! (`docs/decisions/D624.md`). Another writer that puts over the file dates it again
+//! (`docs/decisions/D751.md`). So a file whose earliest listed time is within a
 //! window of that latest time is within the window of the anchor too, and retention keeps it: a snapshot created less
 //! than the snapshot retention before it (every snapshot from the first one
 //! not created before `anchor - retention` is kept), and a level-0 file
@@ -68,6 +69,19 @@ fn before(high: Timestamp, window: Duration) -> Timestamp {
     Timestamp::from_unix_millis(high.unix_millis().saturating_sub(millis))
 }
 
+/// A put another hand made at a key around the engine: the recorder never holds it, but the
+/// bucket lists the object by it from then on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PutOver {
+    /// How many events the replica's recorder held then.
+    pub place: usize,
+    /// The key.
+    pub key: FileKey,
+    /// The earliest time a listing can give the object: the earlier of its created-at time and
+    /// the clock at the put.
+    pub at: Timestamp,
+}
+
 /// How many deleted keys were judged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeletesJudged {
@@ -98,7 +112,9 @@ impl Snapshots {
     }
 }
 
-/// Judges every delete the replica took.
+/// Judges every delete the replica took. `over` is each put another hand made, in order: an
+/// engine file put over is aged by the earlier of the two puts, since the delete may have been
+/// planned from a listing on either side of the second.
 ///
 /// # Errors
 /// [`Violation::RetentionTooEager`] for the first key deleted inside its
@@ -109,12 +125,19 @@ pub fn deletes(
     remote: impl IntoIterator<Item = RecorderEvent>,
     windows: Windows,
     exempt: &[FileKey],
+    over: &[PutOver],
 ) -> Result<DeletesJudged, Violation> {
     // Each file's created-at time, and the earliest time a listing can give it.
     let mut created: BTreeMap<FileKey, (Timestamp, Timestamp)> = BTreeMap::new();
     let mut snapshots = Snapshots::default();
     let mut judged = DeletesJudged::default();
-    for event in remote {
+    let mut over = over.iter().peekable();
+    for (place, event) in remote.into_iter().enumerate() {
+        while let Some(put) = over.next_if(|put| put.place <= place) {
+            if let Some((_, listed)) = created.get_mut(&put.key) {
+                *listed = (*listed).min(listed_floor(put.at, put.at, put.at));
+            }
+        }
         match event {
             RecorderEvent::Put {
                 key,
