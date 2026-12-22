@@ -993,6 +993,24 @@ fn exec_defaults_to_hold_start_and_refuses_child_start() {
     );
 }
 
+/// A database that is missing and could not be restored does not start the `-exec` child, which
+/// would create an empty one in its place: the run ends with exit 1 before it, as Go's does.
+#[test]
+fn exec_child_does_not_start_after_a_failed_restore() {
+    let setup = setup("", "    restore-if-db-not-exists: true\n");
+    // A snapshot that is no LTX file: the restore plans it and fails to read it.
+    let level = setup.replica.join("ltx/9");
+    std::fs::create_dir_all(&level).unwrap();
+    let snapshot = level.join("0000000000000001-0000000000000001.ltx");
+    std::fs::write(snapshot, [0_u8; 512]).unwrap();
+
+    let (exit, out) = Daemon::spawn(with_child(&setup, "exit", 0)).finish();
+    index(&out, "msg=\"restore failed\"");
+    assert!(!out.iter().any(|l| l.contains("child: ")), "{out:#?}");
+    assert_eq!(exit.code(), Some(1), "{out:#?}");
+    assert!(!setup.db.exists());
+}
+
 /// How many LTX files are under `dir`, at any depth.
 fn ltx_files(dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
