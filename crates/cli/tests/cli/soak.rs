@@ -1419,6 +1419,17 @@ fn fs_soak_dry_run_exercises_restarts_fresh_meta_and_restores() {
     assert_eq!(written["cleanup_left"], 0);
 }
 
+/// nextest gives a test the first override that names it, and the `soak::` one for the simulator
+/// kills a run after 30 minutes: this harness's own must name it, and stand first.
+#[test]
+fn the_provider_soak_has_its_own_time_limit() {
+    let config = include_str!("../../../../.config/nextest.toml");
+    let own = config.find("test(=soak::lsr_replicate_soaks_against_provider)");
+    let shared = config.find("|soak|");
+    assert!(own.is_some() && shared.is_some(), "{own:?} {shared:?}");
+    assert!(own < shared, "the 30-minute limit comes first");
+}
+
 #[test]
 fn provider_configs_render_expected_s3_and_fs_settings() {
     let db = Path::new("/tmp/app.db");
