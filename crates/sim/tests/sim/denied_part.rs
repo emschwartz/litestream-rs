@@ -90,12 +90,12 @@ fn a_part_refused_in_flight_is_overtaken_by_a_stop_not_misreported() {
     assert!(overtaken > 0, "no stop overtook a refused part");
 }
 
-/// A restart leaves an upload of the old file in flight; the next tick plans another file and the
-/// engine ends the send it had (`take_for`), publishing the new one. A part of the ended upload
-/// meeting the refusal in that tick is nothing the engine owes a report of
-/// (`docs/decisions/D357.md`).
+/// The snapshot due a day on is being sent when a commit publishes a level-0 file in a tick that
+/// refuses one of the snapshot's parts. The snapshot's upload goes on past that publish, so the
+/// refusal is still owed, and the engine reports it when maintenance next polls the job
+/// (`docs/decisions/D752.md`).
 #[test]
-fn a_part_refused_for_an_upload_the_engine_ended_is_not_owed() {
+fn a_refused_snapshot_part_is_owed_past_a_level_zero_publish() {
     let ops = [
         Op::Shutdown,
         Op::Commit {
@@ -129,17 +129,26 @@ fn a_part_refused_for_an_upload_the_engine_ended_is_not_owed() {
         ..Opts::default()
     };
     let mut failed = Vec::new();
-    let mut ended = 0;
+    let mut carried_seeds = 0;
     for n in 1..=64 {
         match run_ops(Seed::new(n), &ops, &opts) {
-            Ok(report) => ended += report.reach.get("http_fault.denial_ended_upload"),
+            Ok(report) => {
+                let reach = |key| report.reach.get(key);
+                if reach("http_fault.denial_in_flight.past_publish") == 0 {
+                    continue;
+                }
+                carried_seeds += 1;
+                if reach("http_fault.denial_reported_later") == 0 {
+                    failed.push(format!("seed {n}: the snapshot's refusal went unreported"));
+                }
+            }
             Err(failure) => failed.push(format!("seed {n}: {failure}")),
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
     assert!(
-        ended > 0,
-        "no refused part belonged to an upload the engine ended"
+        carried_seeds > 0,
+        "no seed published a level-0 file past a refused snapshot part"
     );
 }
 
