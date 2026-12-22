@@ -646,9 +646,15 @@ fn two_deployments_on_one_empty_bucket_still_stop() {
 /// on the replica with nothing at level 0 for its last transaction (upstream Go #1567: Go
 /// numbered the next publisher's files from level 0 alone, below such a snapshot).
 fn put_foreign_snapshot(rig: &Rig, end: u64) -> FileKey {
+    put_foreign_file(rig, Level::SNAPSHOT.get(), 1, end)
+}
+
+/// A valid file of transactions `min` to `max` at `level` that this engine never wrote, holding
+/// every page of the database.
+fn put_foreign_file(rig: &Rig, level: u8, min: u64, max: u64) -> FileKey {
     let key = FileKey::new(
-        Level::SNAPSHOT,
-        TxidRange::new(Txid::new(1).unwrap(), Txid::new(end).unwrap()).unwrap(),
+        Level::new(level).unwrap(),
+        TxidRange::new(Txid::new(min).unwrap(), Txid::new(max).unwrap()).unwrap(),
     );
     let header = Header::new(HeaderFields {
         tracked: false,
@@ -725,4 +731,53 @@ fn a_snapshot_above_level_zero_and_staging_is_another_writer() {
         .collect();
     assert!(!newest.is_empty(), "{seen:?}");
     assert!(newest.iter().all(|n| *n > end), "{newest:?} {snapshot:?}");
+}
+
+/// Staging is gone and the replica's newest transaction is only in a compacted file, as when a
+/// bucket rule expires level 0 (upstream Go #1747: Go looks for the newest at levels 0 and 9
+/// alone, numbers the next files below the compacted end, and a restore never reaches them). The
+/// boot stops for another writer and names the compacted end; after a takeover through it, every
+/// file is numbered above it and the new commit restores.
+fn a_compacted_end_is_the_replicas_newest(files: &[(u8, u64, u64)], end: u64) {
+    let mut rig = Rig::new();
+    for &(level, min, max) in files {
+        put_foreign_file(&rig, level, min, max);
+    }
+    // A database with no counter table is not the replica's: nothing local vouches for its files.
+    let schema = crate::identity::counter::build::empty_schema_page(PS);
+    rig.wal.append_tx(&[(pg(1), schema)], nz(3));
+    let mut refused = go_like_actor();
+    let seen = rig.follow(&mut refused, T0, 20);
+    assert_eq!(
+        seen.last(),
+        Some(&Tick::Stopped(StopCause::OtherWriter)),
+        "{seen:?}"
+    );
+    assert_eq!(puts(&seen), vec![], "nothing uploaded");
+    assert_eq!(refused.refused_through().map(Txid::get), Some(end));
+
+    let takeover = crate::TakeoverRecord::through(Txid::new(end).unwrap());
+    rig.takeover = Some(takeover);
+    let mut trusted = go_like_actor();
+    trusted.remember_takeover(takeover);
+    rig.commit(7);
+    let seen = rig.follow(&mut trusted, T0 + 10, 50);
+    no_stop(&seen);
+    let put = puts(&seen);
+    assert!(!put.is_empty(), "{seen:?}");
+    assert!(
+        put.iter().all(|key| key.range().min().get() > end),
+        "{put:?}"
+    );
+    assert_eq!(restored(&rig), 7);
+}
+
+#[test]
+fn a_level_one_end_with_level_zero_empty_is_the_replicas_newest() {
+    a_compacted_end_is_the_replicas_newest(&[(9, 1, 1), (1, 2, 4)], 4);
+}
+
+#[test]
+fn a_level_two_end_above_a_stale_level_zero_file_is_the_replicas_newest() {
+    a_compacted_end_is_the_replicas_newest(&[(9, 1, 1), (0, 2, 2), (2, 2, 10)], 10);
 }
