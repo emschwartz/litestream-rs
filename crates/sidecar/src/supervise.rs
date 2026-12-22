@@ -4,7 +4,8 @@
 //!
 //! **With `-exec`**, the child starts once [`Daemon::start`] has returned, so every database
 //! that exists has its read lock held (a signal that came during the start means no child at all,
-//! as Go cancels its start). Then, as Go's `runUntilStopped` (`replicate.go:74-143`):
+//! as Go cancels its start; so does a database that could not be restored,
+//! [`Daemon::unrestored`], and the run then ends). Then, as Go's `runUntilStopped` (`replicate.go:74-143`):
 //! - the child exiting begins the drain, with the whole shutdown deadline from that moment;
 //! - the first signal is forwarded to the child, and the drain waits for the child to exit,
 //!   within the shutdown deadline begun at the signal; a child still running at the deadline
@@ -85,6 +86,14 @@ enum ChildProcess {
 }
 
 fn spawn(daemon: &Daemon, control: &Control, command: &ExecCommand) -> ChildProcess {
+    if let Some(path) = daemon.unrestored() {
+        let fields = [("path", path.as_path().into())];
+        daemon.log().error(
+            "exec command not started: database was not restored",
+            &fields,
+        );
+        return ChildProcess::DidNotStart;
+    }
     match Child::spawn(command, control.wake.clone()) {
         Ok(child) => {
             *lock(&control.child) = Some(child.clone());
