@@ -363,6 +363,9 @@ pub struct World {
     /// Objects another writer put over a key the engine had written, and their sizes
     /// ([`Self::remote_put_over_below_newest`]): one stands while the key is listed at that size.
     pub put_over: Vec<(FileKey, u64)>,
+    /// Every put another hand made at the replica around the recorder, as the retention judge
+    /// dates it (`docs/decisions/D751.md`).
+    pub(crate) dated_over: Vec<crate::oracle::PutOver>,
     /// The replica's store has no conditional writes: every create-only commit is refused
     /// ([`lsr_core::MemStore::refuse_create_only`], D79).
     pub no_create_only: bool,
@@ -550,6 +553,7 @@ impl World {
             go: crate::go_writer::GoWriter::default(),
             taint: crate::taint::Taint::default(),
             put_over: Vec::new(),
+            dated_over: Vec::new(),
             no_create_only: false,
             crash_entropy: SeededEntropy::new(seed.stream(5)),
             in_tick: None,
@@ -1577,6 +1581,7 @@ impl World {
         )?;
         block_on(lsr_core::Upload::write(&mut up, &bytes))?;
         block_on(lsr_core::Upload::commit(up))?;
+        self.date_over(newest.key, at);
         self.put_over
             .push((newest.key, u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
         Ok(true)
@@ -2006,6 +2011,7 @@ impl World {
             staging: Some(&self.staging_recorder),
             retention,
             exempt: &exempt,
+            over: &self.dated_over,
             lost: &self.lost,
             still_lost: &still_lost,
             taint: Some(&self.taint),
@@ -2031,7 +2037,22 @@ impl World {
     /// # Errors
     /// The first [`Violation`].
     pub fn check_deletes(&self, retention: Windows) -> Result<DeletesJudged, Violation> {
-        deletes(self.remote_recorder.events(), retention, &self.deletable())
+        deletes(
+            self.remote_recorder.events(),
+            retention,
+            &self.deletable(),
+            &self.dated_over,
+        )
+    }
+
+    /// Notes a put of `key` created at `created_at` that the recorder does not see, for the
+    /// retention judge.
+    pub(crate) fn date_over(&mut self, key: FileKey, created_at: Timestamp) {
+        self.dated_over.push(crate::oracle::PutOver {
+            place: self.remote_recorder.len(),
+            key,
+            at: created_at.min(lsr_core::Clock::now(self.clock.as_ref())),
+        });
     }
 
     /// The level-0 keys excused for two contents ([`Self::resent_keys`]), each with the

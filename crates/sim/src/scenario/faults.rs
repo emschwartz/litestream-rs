@@ -1092,8 +1092,8 @@ pub fn bucket_rolled_back() -> Scenario {
 }
 
 /// The replica loses its newest file while the engine is idle, after its upload and before
-/// the maintenance listing that follows it. The settling ticks first give the engine a whole
-/// listing, so the listing that follows is a short pass, whose own check reports it (a whole
+/// the maintenance listing that follows it. The minute lets maintenance run before the
+/// rollback, so the listing that follows it is a short pass, whose own check reports it (a whole
 /// listing is checked separately, and would report it first on a fresh engine): the listing ends below what the engine confirmed,
 /// the regression is reported and, as configured, replication goes on: the staged copy of the lost
 /// file is sent again as it is (`docs/decisions/D602.md`), and a restore finds the replica whole.
@@ -1104,6 +1104,8 @@ pub fn bucket_rolled_back_while_idle() -> Scenario {
         vec![
             live(),
             ticks(SETTLE),
+            vec![Op::ClockJump(60_000)],
+            ticks(SETTLE + 2),
             vec![
                 commit(2, false),
                 Op::Tick,

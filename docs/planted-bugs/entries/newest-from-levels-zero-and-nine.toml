@@ -1,0 +1,11 @@
+# The boot looks for the replica's newest transaction at levels 0 and 9 alone, as Go v0.5.21 does
+# (upstream #1747): over a replica that reaches further in a compacted file, it numbers the next
+# files below that end, and a restore returns the older state.
+name = "newest-from-levels-zero-and-nine"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "a_level_one_end_with_level_zero_empty_is_the_replicas_newest",
+    "a_level_two_end_above_a_stale_level_zero_file_is_the_replicas_newest",
+]
+unaided_miss = "It needs a replica whose level-0 files were removed from outside below a compacted end; retention always keeps the newest level-0 file, and no operation of the swarm expires one level."

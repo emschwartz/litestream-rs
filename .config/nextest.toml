@@ -40,6 +40,13 @@ fail-fast = false
 filter = "binary_id(lsr-compat::compat)"
 slow-timeout = { period = "120s", terminate-after = 10, grace-period = "10s" }
 
+# `just soak-provider <provider> <hours>`: days by design (docs/release-bar.md R10 runs 14), a
+# manual run, never in CI. 1 h * 360 = 15 days. The first override that matches a test wins, so it
+# stands before the 30-minute one below, whose `soak::` matches this test too.
+[[profile.default.overrides]]
+filter = "binary_id(lsr-cli::cli) & test(=soak::lsr_replicate_soaks_against_provider)"
+slow-timeout = { period = "3600s", terminate-after = 360, grace-period = "10s" }
+
 # Recipe-only cases that run for minutes by design: `just sqlite-big`, `just plan-exhaustive`,
 # `just sim-soak`, `just sim-nightly`, `just sim-replay` and `just sim-shrink` (a long soak's 5000-step seed replays for minutes), (900 s by default, 45-minute job), `just mem-big`, `just test-tigris`,
 # `just tigris-restore`, `just journal-model`, and the history judge's long runs (`unaided::` in
@@ -59,8 +66,3 @@ inherits = "default"
 [[profile.long.overrides]]
 filter = "test(/^soak::/)"
 slow-timeout = { period = "600s", terminate-after = 12, grace-period = "10s" }
-
-# `just soak-tigris <hours>`: hours by design, a manual run, never in CI. 1 h * 48.
-[[profile.default.overrides]]
-filter = "test(/^soak_tigris::/)"
-slow-timeout = { period = "3600s", terminate-after = 48, grace-period = "10s" }

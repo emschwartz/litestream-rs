@@ -1,18 +1,12 @@
-diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
---- a/crates/core/src/upload.rs
-+++ b/crates/core/src/upload.rs
-@@ -1453,9 +1453,10 @@ impl Again for Checked {
-                 }),
-                 Some(len) => match self.source.read(offset, len).await {
--                    Ok(bytes) => match was.verify(bytes) {
--                        Some(verified) => return Ok(verified),
--                        None => Unread::Changed,
--                    },
-+                    Ok(bytes) if bytes.len() == was.len() => {
-+                        let actual = Seen::of(&bytes);
-+                        return Ok(actual.verify(bytes).unwrap_or_else(|| unreachable!()));
-+                    }
-+                    Ok(_) => Unread::Changed,
-                     Err(err) => Unread::Failed(err),
-                 },
-             };
+diff --git a/crates/core/src/store.rs b/crates/core/src/store.rs
+--- a/crates/core/src/store.rs
++++ b/crates/core/src/store.rs
+@@ -911,7 +911,7 @@ impl SeenBytes {
+     /// Checks that `bytes` match `was`, returning them paired with that [`Seen`].
+     #[must_use]
+     pub fn check(bytes: Vec<u8>, was: &Seen) -> Option<Self> {
+-        (Seen::of(&bytes) == *was).then_some(Self { bytes, seen: *was })
++        (Seen::of(&bytes).len() == was.len()).then_some(Self { bytes, seen: *was })
+     }
+ 
+     /// The [`Seen`] these bytes were verified against.

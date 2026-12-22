@@ -43,11 +43,22 @@ fn a_part_refused_in_flight_is_reported_at_the_next_poll_never_published_over() 
 }
 
 /// The part's request is refused inside a tick that ends with the upload still sending; another
-/// writer then stops the engine before it polls that upload again. The stop is the report.
+/// writer then stops the engine before it polls that upload again. The stop is the report. The
+/// upload is the snapshot due a day on, which the sixth tick begins, after the compactions.
 #[test]
 fn a_part_refused_in_flight_is_overtaken_by_a_stop_not_misreported() {
     let ops = [
         Op::Shutdown,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Shutdown,
+        Op::ClockJump(86_400_000),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
         Op::Tick,
         Op::Tick,
         Op::Commit {
@@ -63,28 +74,40 @@ fn a_part_refused_in_flight_is_overtaken_by_a_stop_not_misreported() {
     let opts = Opts {
         remote_s3: true,
         remote_parts: Parts::new(256, 1),
-
         ..Opts::default()
     };
-    // Which tick the part meets the fault in is the seed's draw: several seeds, none may fail.
-    let failed: Vec<String> = (1..=64)
-        .filter_map(|n| {
-            run_ops(Seed::new(n), &ops, &opts)
-                .err()
-                .map(|failure| format!("seed {n}: {failure}"))
-        })
-        .collect();
+    // Which tick the part meets the fault in is the seed's draw: several seeds, none may fail and
+    // some must have the stop overtake the refusal.
+    let mut failed = Vec::new();
+    let mut overtaken = 0;
+    for n in 1..=64 {
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => overtaken += report.reach.get("http_fault.denial_overtaken"),
+            Err(failure) => failed.push(format!("seed {n}: {failure}")),
+        }
+    }
     assert!(failed.is_empty(), "{failed:#?}");
+    assert!(overtaken > 0, "no stop overtook a refused part");
 }
 
-/// A restart leaves an upload of the old file in flight; the next tick plans another file and the
-/// engine ends the send it had (`take_for`), publishing the new one. A part of the ended upload
-/// meeting the refusal in that tick is nothing the engine owes a report of
-/// (`docs/decisions/D357.md`).
+/// The snapshot due a day on is being sent when a commit publishes a level-0 file in a tick that
+/// refuses one of the snapshot's parts. The snapshot's upload goes on past that publish, so the
+/// refusal is still owed, and the engine reports it when maintenance next polls the job
+/// (`docs/decisions/D752.md`).
 #[test]
-fn a_part_refused_for_an_upload_the_engine_ended_is_not_owed() {
+fn a_refused_snapshot_part_is_owed_past_a_level_zero_publish() {
     let ops = [
         Op::Shutdown,
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        Op::Shutdown,
+        Op::ClockJump(86_400_000),
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
         Op::Tick,
         Op::Tick,
         Op::Commit {
@@ -105,14 +128,28 @@ fn a_part_refused_for_an_upload_the_engine_ended_is_not_owed() {
         remote_parts: Parts::new(256, 1),
         ..Opts::default()
     };
-    let failed: Vec<String> = (1..=64)
-        .filter_map(|n| {
-            run_ops(Seed::new(n), &ops, &opts)
-                .err()
-                .map(|failure| format!("seed {n}: {failure}"))
-        })
-        .collect();
+    let mut failed = Vec::new();
+    let mut carried_seeds = 0;
+    for n in 1..=64 {
+        match run_ops(Seed::new(n), &ops, &opts) {
+            Ok(report) => {
+                let reach = |key| report.reach.get(key);
+                if reach("http_fault.denial_in_flight.past_publish") == 0 {
+                    continue;
+                }
+                carried_seeds += 1;
+                if reach("http_fault.denial_reported_later") == 0 {
+                    failed.push(format!("seed {n}: the snapshot's refusal went unreported"));
+                }
+            }
+            Err(failure) => failed.push(format!("seed {n}: {failure}")),
+        }
+    }
     assert!(failed.is_empty(), "{failed:#?}");
+    assert!(
+        carried_seeds > 0,
+        "no seed published a level-0 file past a refused snapshot part"
+    );
 }
 
 /// A part of a level-0 upload is refused in a tick whose step was another task's: on a store

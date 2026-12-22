@@ -26,8 +26,12 @@ fn a_first_start_lists_the_levels_above_the_top_once() {
     for level in 0..=9 {
         assert_eq!(lists_at(&rig, 0, level), 1, "level {level}");
     }
-    rig.commit(2);
-    rig.settle(&mut actor, T0 + 120_000);
+    // The first job is still planned from what this engine put; the passes after it list.
+    for day in 1..=2_u8 {
+        rig.commit(day + 1);
+        rig.settle(&mut actor, T0 + i64::from(day) * 86_400_000);
+    }
+    assert!(lists_at(&rig, 0, 9) >= 2, "no listing after the boot");
     for level in 4..=8 {
         assert_eq!(lists_at(&rig, 0, level), 1, "level {level}");
     }

@@ -1153,6 +1153,9 @@ pub struct Ground<'a> {
     /// Keys the engine may delete whatever their age: commits the store
     /// reported failed or wrong.
     pub exempt: &'a [FileKey],
+    /// The puts another hand made at the replica's keys, in order, which date an engine file
+    /// put over again.
+    pub over: &'a [PutOver],
     /// Transactions taken from the replica for good from outside (a bucket
     /// rollback): an id the engine may give new content.
     pub lost: &'a BTreeSet<Txid>,
@@ -1194,6 +1197,7 @@ impl Default for Ground<'_> {
             staging: None,
             retention: None,
             exempt: &[],
+            over: &[],
             lost: &NONE_LOST,
             still_lost: &NONE_LOST,
             taint: None,
@@ -1296,7 +1300,7 @@ pub fn check_with(
         out.stamps = as_of::stamps(recorder, staging, span)?;
     }
     if let Some(windows) = ground.retention {
-        out.deletes = retention::deletes(recorder.events(), windows, ground.exempt)?;
+        out.deletes = retention::deletes(recorder.events(), windows, ground.exempt, ground.over)?;
     }
     judge.all(latest, &mut out)?;
     judge.paths(latest, &mut out)?;
@@ -1330,7 +1334,7 @@ mod witness;
 
 pub use levels::{LevelPut, judge_level_put, judge_level_put_own};
 pub use reread::{SecondReads, judge_rereads};
-pub use retention::{DeletesJudged, Windows, deletes};
+pub use retention::{DeletesJudged, PutOver, Windows, deletes};
 pub use witness::{Judged, judge_put};
 
 #[cfg(test)]

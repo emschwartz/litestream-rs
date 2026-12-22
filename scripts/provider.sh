@@ -54,23 +54,29 @@ echo "provider: $provider bucket $shown_bucket prefix $prefix" >&2
 
 # The aws CLI's newer default checksums are not accepted by every provider's DeleteObjects.
 export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
-s3api() { aws "${endpoint_args[@]}" s3api "$@"; }
-leftovers() { # objects or uploads still under the prefix, one per line
-    s3api list-objects-v2 --bucket "$bucket" --prefix "$prefix/" --query 'Contents[].Key' --output text
-    s3api list-multipart-uploads --bucket "$bucket" --prefix "$prefix/" --query 'Uploads[].Key' --output text
+# macOS's bash 3.2 calls an empty array unbound under `set -u`, hence the `+` form.
+aws_cli() { aws ${endpoint_args[@]+"${endpoint_args[@]}"} "$@"; }
+s3api() { aws_cli s3api "$@"; }
+leftovers() { # objects or uploads still under the prefix, one per line; fails if a listing does
+    s3api list-objects-v2 --bucket "$bucket" --prefix "$prefix/" --query 'Contents[].Key' --output text &&
+        s3api list-multipart-uploads --bucket "$bucket" --prefix "$prefix/" --query 'Uploads[].Key' --output text
 }
 cleanup() {
     command -v aws >/dev/null || { echo "provider: the aws CLI is missing; the prefix was not cleaned" >&2; return 1; }
     local deleted
-    deleted=$(aws "${endpoint_args[@]}" s3 rm "s3://$bucket/$prefix/" --recursive 2>&1 | grep -c '^delete:' || true)
+    deleted=$(aws_cli s3 rm "s3://$bucket/$prefix/" --recursive 2>&1 | grep -c '^delete:' || true)
     local aborted=0 key id
     while read -r key id; do
         [ -n "$key" ] && [ "$key" != None ] || continue
         s3api abort-multipart-upload --bucket "$bucket" --key "$key" --upload-id "$id" >/dev/null && aborted=$((aborted + 1))
     done < <(s3api list-multipart-uploads --bucket "$bucket" --prefix "$prefix/" --query 'Uploads[].[Key,UploadId]' --output text)
     local left
-    left=$(leftovers | grep -v '^None$' | grep -v '^$' || true)
     echo "provider: cleanup deleted $deleted objects and aborted $aborted uploads" >&2
+    if ! left=$(leftovers); then
+        echo "provider: the prefix could not be listed, so it may NOT be empty" >&2
+        return 1
+    fi
+    left=$(echo "$left" | grep -v '^None$' | grep -v '^$' || true)
     if [ -n "$left" ]; then
         echo "provider: the prefix is NOT empty: $(echo "$left" | wc -l | tr -d ' ') entries left" >&2
         return 1

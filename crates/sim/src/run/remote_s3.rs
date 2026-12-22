@@ -361,21 +361,29 @@ impl Runner {
         // in `upload.rs`), so a tick that publishes a file while a part of another upload was
         // refused has no refusal to report: the refused upload was over before its answer
         // mattered, and the next upload of that size meets the refusal afresh. What the judge
-        // saw is that every part request of the tick belonged to another file than the one
-        // published.
+        // saw is that every refused part of the tick belonged to another file than the one
+        // published. That holds for the upload task's own sends: a maintenance job's upload goes
+        // on past a level-0 publish, so its refused parts stay owed (docs/decisions/D752.md).
         if owed.parts_only
             && !failed
             && let TickEnd::Done(Tick::Ran {
                 event: Event::Uploaded(lsr_core::Did::Put(info)),
                 ..
             }) = ended
-            && !owed.part_paths.is_empty()
-            && owed
-                .part_paths
-                .iter()
-                .all(|path| !path.ends_with(&info.key.to_string()))
+            && !owed.refused_parts.is_empty()
+            && owed.refused_parts.iter().all(|part| !part.names(&info.key))
         {
-            self.report.reach.bump("http_fault.denial_ended_upload");
+            let live: Vec<CarriedPart> = owed
+                .refused_parts
+                .into_iter()
+                .filter(|part| part.owner() == Task::Maintenance)
+                .collect();
+            self.report.reach.bump(if live.is_empty() {
+                "http_fault.denial_ended_upload"
+            } else {
+                "http_fault.denial_in_flight.past_publish"
+            });
+            self.denial_in_flight.extend(live);
             return Ok(());
         }
         // A stop that ends the tick while the part was in flight is the report: the engine took
