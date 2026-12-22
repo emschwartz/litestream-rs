@@ -114,8 +114,38 @@ fn the_first_start_sends_no_read_ahead_of_the_snapshot() {
     assert_eq!(rig.remote.reads_of(&snapshot.key), 0);
 }
 
-/// A first start moves the database twice, to level 0 and to level 9: the levels between hold
-/// nothing (they start above the snapshot), and the only download is the snapshot's own check.
+/// A replica whose first transaction is at level 0 with no snapshot (every engine before
+/// docs/decisions/D749.md left one between its first upload and its first snapshot) gets its
+/// snapshot from that file: no database page is read, and nothing asks for the snapshot's key
+/// before it is written.
+#[test]
+fn a_first_snapshot_over_a_level_zero_base_reads_neither_the_database_nor_its_key() {
+    let mut rig = quiet();
+    let mut actor = Actor::new(cfg());
+    rig.settle(&mut actor, T0);
+    let snap = FileKey::snapshot(Txid::MIN);
+    let bytes = super::second_writer::read_whole(&rig.remote.inner, &snap);
+    block_on(rig.remote.inner.delete(&[snap])).unwrap();
+    super::second_writer::put_whole(&rig.remote.inner, &FileKey::staged(Txid::MIN), &bytes);
+    let mut actor = Actor::new(cfg());
+    let (pages, asked) = (rig.db.reads(), rig.remote.reads_of(&snap));
+    rig.settle(&mut actor, T0 + 1_000);
+    let snapshots = Rig::files(&rig.remote, Level::SNAPSHOT);
+    assert_eq!(snapshots.iter().map(|f| f.key).collect::<Vec<_>>(), [snap]);
+    for level in [1, 2, 3] {
+        let files = Rig::files(&rig.remote, Level::new(level).unwrap());
+        assert!(files.is_empty(), "level {level} holds {files:?}");
+    }
+    assert_eq!(rig.db.reads(), pages, "database pages read");
+    assert_eq!(
+        rig.remote.reads_of(&snap),
+        asked,
+        "reads of the snapshot's key"
+    );
+}
+
+/// A first start moves the database to level 0 or level 9 only: the levels between hold nothing
+/// (they start above the snapshot), and the only download is the snapshot's own check.
 #[test]
 fn the_first_start_uploads_the_database_twice_and_downloads_none() {
     let mut rig = quiet();

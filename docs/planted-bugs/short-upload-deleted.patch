@@ -9,7 +9,7 @@ index 2202ab14f..94f12271f 100644
 -        outcome => settle_put(state, file.key, outcome).map(Some),
 +        outcome => {
 +            if matches!(outcome, Err(PutError::Commit(Fault::UploadAmbiguous))) {
-+                drop(remote.delete(&[file.key]).await);
++                drop(remote.delete(&[remote_key(file.key)]).await);
 +            }
 +            settle_put(state, file.key, outcome).map(Some)
 +        }

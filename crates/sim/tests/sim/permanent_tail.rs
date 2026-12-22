@@ -150,7 +150,7 @@ fn a_clean_attempt_whose_put_waits_for_its_parts_is_judged_where_the_put_ends() 
         ..Opts::default()
     };
     let (mut sending, mut published) = (0, 0);
-    for seed in 1..=2 {
+    for seed in 1..=8 {
         let report = run(
             &[Condition::RequestsFail(100), Condition::ReadersHeld],
             seed,

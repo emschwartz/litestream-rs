@@ -3,4 +3,4 @@ fix = "617c183"
 package = "lsr-sim"
 test_bin = "sim"
 tests = ["a_restart_after_a_lapsed_read_lock_loses_no_commit"]
-unaided = 292
+unaided_miss = "Needs the read lock to lapse and another connection to restart the WAL before the next read. The swarm found it within 73 seeds under some earlier generators and not under others; at b5fde92d8 it finds it in none of 300 seeds and nothing was bisected, so only its named test reaches it today."

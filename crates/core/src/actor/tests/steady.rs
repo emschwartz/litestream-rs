@@ -106,7 +106,9 @@ fn a_steady_writer_reads_no_level_zero_file_back() {
 fn after_the_boot_a_steady_writer_never_lists_the_empty_levels_above_the_top() {
     let mut rig = Rig::new();
     let mut actor = Actor::new(paced());
-    let start = 600_000_000;
+    // Four minutes before midnight, so a snapshot window opens in the run and owes a whole
+    // listing.
+    let start = 7 * 86_400_000 - 240_000;
     rig.commit(1);
     let booted = rig.tick(&mut actor, start);
     assert!(
@@ -116,10 +118,12 @@ fn after_the_boot_a_steady_writer_never_lists_the_empty_levels_above_the_top() {
     let mark = rig.remote.requests_made();
     drive(&mut rig, &mut actor, start + 20, start + 480_000);
     let bill = bill(&rig, mark);
-    // The boot's own listing is before the mark: what follows is at most one whole listing per
-    // snapshot window, and none of them reads a level above the top.
+    // The boot's own listing is before the mark. Level 9 is listed by the whole listing a snapshot
+    // owes and by the short passes of an open snapshot window, a few times and not once a pass;
+    // none of those listings reads a level above the top.
     assert!(
-        bill.get(&(Request::List, 9)).copied().unwrap_or(0) <= 2,
+        bill.get(&(Request::List, 9))
+            .is_some_and(|n| (1..=5).contains(n)),
         "{bill:?}"
     );
     for level in 4..=8 {

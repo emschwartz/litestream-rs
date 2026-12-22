@@ -1,5 +1,5 @@
 name = "first-snapshot-reads-the-database"
 fix = "plant"
 package = "lsr-core"
-tests = ["the_first_start_reads_each_page_once"]
+tests = ["a_first_snapshot_over_a_level_zero_base_reads_neither_the_database_nor_its_key"]
 unaided_miss = "Its decision (boot judgment, read verdict, identity or counter rule, metric) needs one precise read fault or history at one decision point; the swarm's random faults do not line up on it within its seeds, and a core unit test sets the input directly."
