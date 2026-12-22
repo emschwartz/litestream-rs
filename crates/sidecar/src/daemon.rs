@@ -571,6 +571,19 @@ impl Daemon {
             .collect()
     }
 
+    /// A database that was to be restored first, did not start, and still has no file. The
+    /// `-exec` child would create an empty one in its place, which the next start would take for
+    /// the database and not restore, so it does not run: Go returns before it starts anything.
+    /// A replica that holds no backup is no failure: that database waits for the child's file.
+    pub(crate) fn unrestored(&self) -> Option<PathBuf> {
+        lock(&self.slots)
+            .iter()
+            .filter(|slot| slot.restore && matches!(slot.state, Entry::Failed))
+            .map(|slot| slot.plan.path())
+            .find(|path| !exists(path))
+            .map(Path::to_owned)
+    }
+
     #[must_use]
     pub(crate) fn now(&self) -> lsr_ltx::Timestamp {
         self.clock.now()
