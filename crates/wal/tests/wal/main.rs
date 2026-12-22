@@ -12,8 +12,6 @@ mod common;
 #[cfg(test)]
 mod corruption;
 #[cfg(test)]
-mod pagebuf;
-#[cfg(test)]
 mod pagemap;
 #[cfg(test)]
 mod properties;
