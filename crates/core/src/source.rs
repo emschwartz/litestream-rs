@@ -13,7 +13,7 @@
 use std::io::{self, Read, Seek};
 
 use lsr_ltx::{DbPages, PageNo, Timestamp};
-use lsr_wal::{CommittedEnd, OpenError, Salts, WalReader};
+use lsr_wal::{CommittedEnd, Salts};
 use thiserror::Error;
 
 use crate::position::{ReadLockHold, WalFileLen};
@@ -137,9 +137,6 @@ impl CommittedRead {
     }
 }
 
-/// Result of opening a WAL file and reading its header.
-pub type OpenedWal<R> = Result<WalReader<R>, OpenError>;
-
 /// The WAL file and the wal-index beside it.
 #[expect(
     clippy::len_without_is_empty,
@@ -154,19 +151,6 @@ pub trait WalSource {
     /// # Errors
     /// [`SourceError`] when the file exists and cannot be opened.
     fn open(&mut self) -> Result<Option<Self::Wal>, SourceError>;
-
-    /// Opens the WAL and reads its header; `None` means there is no WAL file.
-    ///
-    /// The default wraps [`Self::open`] in [`WalReader::open`] (seek plus read). Implementations
-    /// backed by an OS file override this with [`WalReader::open_file`] so positional reads use
-    /// `pread` (`FileExt::read_at` on Unix) without a separate seek syscall.
-    ///
-    /// # Errors
-    /// [`SourceError`] when opening the file fails; the inner [`OpenError`] when reading or
-    /// decoding the WAL header fails.
-    fn open_reader(&mut self) -> Result<Option<OpenedWal<Self::Wal>>, SourceError> {
-        Ok(self.open()?.map(WalReader::open))
-    }
 
     /// The WAL file's length on disk; `None` when there is no file.
     ///
