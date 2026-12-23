@@ -30,8 +30,7 @@ use lsr_ltx::{
     Timestamp, Trailer, Txid, TxidRange, WalOrigin,
 };
 use lsr_wal::{
-    FrameCursor, FrameRef, PageBuffer, PageMap, ReadPageError, ScanLimit, TxOutcome, WalError,
-    WalReader,
+    FrameCursor, FrameRef, PageMap, ReadPageError, ScanLimit, TxOutcome, WalError, WalReader,
 };
 use std::io::{Read, Seek};
 
@@ -48,12 +47,6 @@ const DEFAULT_CAP: u64 = 64 << 20;
 
 /// How many encoded bytes are held before they go to the store.
 pub(crate) const FLUSH_AT: usize = 256 * 1024;
-
-/// Maximum verified WAL page bytes buffered in memory during an incremental scan so `fill`
-/// writes them straight to the encoder without re-reading the WAL file
-/// (`docs/decisions/D745.md`). Syncs that exceed this cap drop the buffer and fall back to
-/// reading pages from the WAL.
-const SCAN_PAGE_BUFFER_CAP: usize = 8 * 1024 * 1024;
 
 /// What a step may do beyond the WAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -449,7 +442,6 @@ fn page_fault<R: Read + Seek>(wal: &mut WalReader<R>, err: ReadPageError) -> Fau
 
 struct Scanned {
     map: PageMap,
-    pages: Option<PageBuffer>,
     cursor: FrameCursor,
     last_frame: Option<FrameRef>,
     limited: bool,
@@ -462,26 +454,22 @@ fn scan<R: Read + Seek>(
     committed: CommittedRead,
     cap: Option<NonZeroU64>,
 ) -> Result<Scanned, Fault> {
-    let page_size = wal.header().page_size();
-    let mut map = PageMap::new(page_size);
-    let mut buffer =
-        (!start.is_snapshot()).then(|| PageBuffer::new(page_size, SCAN_PAGE_BUFFER_CAP));
+    let mut map = PageMap::new(wal.header().page_size());
     let mut cursor = start.cursor;
     let mut last_frame = None;
     let mut limited = false;
     let mut txs = 0_u32;
-    // A run reads frames ahead under the committed end. Incremental scans retain the winning
-    // verified page bytes up to `SCAN_PAGE_BUFFER_CAP` so `fill` encodes them without a second
-    // pass over the WAL; snapshots and syncs that exceed the cap drop the buffer and fall back
-    // to reading each winning frame from the WAL and checking its digest again.
+    // A run reads the frames ahead, so a frame changed after this loop read it is not seen
+    // by its later calls. Nothing here depends on that: the loop does nothing between calls
+    // but apply to the map, the committed end bounds it, and the page fill reads every frame
+    // it reports again from the file and refuses a page that differs from the digest taken
+    // here (a read on mark 0 holds no lock, so that second read is what stands guard).
     let mut run = wal.tx_run();
     loop {
-        let outcome = match buffer.as_mut() {
-            Some(buf) => run.next_tx_buffered(&cursor, ScanLimit::Committed(committed.end()), buf),
-            None => run.next_tx(&cursor, ScanLimit::Committed(committed.end())),
-        }
-        .map_err(|err| scan_fault(run.wal(), err))?;
-        match outcome {
+        match run
+            .next_tx(&cursor, ScanLimit::Committed(committed.end()))
+            .map_err(|err| scan_fault(run.wal(), err))?
+        {
             TxOutcome::End { .. } => break,
             TxOutcome::Tx(tx) => {
                 map.apply(&tx).map_err(Fault::from_page_map)?;
@@ -496,10 +484,8 @@ fn scan<R: Read + Seek>(
             }
         }
     }
-    let pages = buffer.filter(|buf| !buf.overflowed());
     Ok(Scanned {
         map,
-        pages,
         cursor,
         last_frame,
         limited,
@@ -522,7 +508,6 @@ fn unscanned<R: Read + Seek>(wal: &mut WalReader<R>, start: &Start) -> Result<Sc
     }
     Ok(Scanned {
         map: PageMap::new(wal.header().page_size()),
-        pages: None,
         cursor: start.cursor,
         last_frame: None,
         limited: false,
@@ -547,13 +532,12 @@ async fn fill<R: Read + Seek, P: PageSource, U: FileSink>(
     header: Header,
     plan: &Plan<'_>,
     wal: &mut WalReader<R>,
-    pages: Option<&PageBuffer>,
     db: &mut P,
     map_store: fn(&StoreError) -> Fault,
 ) -> Result<Option<LastPage>, Fault> {
     let mut filling = Filling::new(header, plan)?;
     while !filling.whole() {
-        filling.encode(plan, wal, pages, db)?;
+        filling.encode(plan, wal, db)?;
         let out = filling.out();
         // A file not yet whole has bytes waiting after every step, and the buffer handed over is
         // the one `whole` reads: either failing would spin this loop forever.
@@ -663,46 +647,34 @@ impl Filling {
         &mut self,
         plan: &Plan<'_>,
         wal: &mut WalReader<R>,
-        pages: Option<&PageBuffer>,
         db: &mut P,
     ) -> Result<(), Fault> {
         let Some(encoder) = self.buf.encoder() else {
             return Ok(());
         };
         if self.next != u32::MAX {
-            let mut buf = Vec::new();
+            let mut buf = vec![0_u8; plan.page_size.bytes()];
             let plan = plan.starting_at(self.next);
             let mut listed = plan.iter().peekable();
             // One run per call, so a window never serves a byte older than the call.
             let mut run = wal.page_run();
             while let Some(page) = listed.next() {
-                let (data, checksum) = match page {
-                    PageFrom::Wal(frame) => {
-                        if let Some(buffered) = pages.and_then(|p| p.get(&frame)) {
-                            (buffered, Some(frame.digest()))
-                        } else {
-                            if buf.is_empty() {
-                                buf.resize(plan.page_size.bytes(), 0);
-                            }
-                            run.read_page(&frame, &mut buf)
-                                .map_err(|err| page_fault(run.wal(), err))?;
-                            (buf.as_slice(), Some(frame.digest()))
-                        }
-                    }
+                match page {
+                    PageFrom::Wal(frame) => run
+                        .read_page(&frame, &mut buf)
+                        .map_err(|err| page_fault(run.wal(), err))?,
                     PageFrom::Db(pgno) => {
-                        if buf.is_empty() {
-                            buf.resize(plan.page_size.bytes(), 0);
-                        }
                         db.read_page(pgno, &mut buf).map_err(Fault::from_source)?;
-                        (buf.as_slice(), None)
                     }
-                };
+                }
                 encoder
-                    .write_page(page.pgno(), data)
+                    .write_page(page.pgno(), &buf)
                     .map_err(|_err| BugSite::Encode.hit())?;
                 if listed.peek().is_none() {
-                    let digest = checksum.unwrap_or_else(|| PageChecksum::of(page.pgno(), data));
-                    self.last = Some(LastPage::new(page.pgno(), digest));
+                    self.last = Some(LastPage::new(
+                        page.pgno(),
+                        PageChecksum::of(page.pgno(), &buf),
+                    ));
                 }
                 self.next = page.pgno().get().saturating_add(1);
                 if encoder.writer_mut().len() >= FLUSH_AT {
@@ -739,7 +711,6 @@ pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Role>(
     header: Header,
     plan: &Plan<'_>,
     wal: &mut WalReader<R>,
-    pages: Option<&PageBuffer>,
     db: &mut P,
 ) -> Result<(FileInfo, Option<LastPage>), Fault> {
     let map_store: fn(&StoreError) -> Fault = L::fault;
@@ -754,7 +725,7 @@ pub(crate) async fn stage<R: Read + Seek, P: PageSource, L: Role>(
     )
     .await
     .map_err(|err| map_store(&err))?;
-    match fill(&mut upload, header, plan, wal, pages, db, map_store).await {
+    match fill(&mut upload, header, plan, wal, db, map_store).await {
         Ok(last) => {
             let file = upload
                 .commit()
@@ -855,16 +826,7 @@ async fn run<R: Read + Seek, P: PageSource, L: Role>(
     let plan = Plan::new(&scanned.map, start.prev_commit(), commit, page_size);
     let header = created_at(&start, &scanned, wal, commit, now)?;
     let key = FileKey::new(Level::ZERO, header.txids());
-    let (file, last_written) = stage(
-        staging,
-        &key,
-        header,
-        &plan,
-        wal,
-        scanned.pages.as_ref(),
-        db,
-    )
-    .await?;
+    let (file, last_written) = stage(staging, &key, header, &plan, wal, db).await?;
     let last_page = match (scanned.last_frame, last_written) {
         (Some(frame), _) => LastPage::of_frame(&frame),
         (None, Some(page)) => page,

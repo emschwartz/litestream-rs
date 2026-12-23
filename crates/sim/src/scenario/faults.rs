@@ -1468,17 +1468,12 @@ pub fn shm_end_inside_tx() -> Scenario {
 }
 
 /// A frame is overwritten after the scan verified it and before its page is
-/// read (on an unbuffered snapshot step, since small incremental syncs serve
-/// winning pages directly from the scan buffer; see docs/decisions/D745.md).
+/// read.
 #[must_use]
 pub fn frame_overwritten_between_scan_and_read() -> Scenario {
     injected(
         "frame_overwritten_between_scan_and_read",
-        vec![
-            commit(3, false),
-            Op::RequestSnapshot,
-            Op::EnvFault(EnvFault::OverwriteLastFrame),
-        ],
+        vec![commit(3, false), Op::EnvFault(EnvFault::OverwriteLastFrame)],
         vec![retries(FaultKind::WalChangedUnderRead)],
     )
 }
