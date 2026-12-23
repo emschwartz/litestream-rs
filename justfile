@@ -561,10 +561,10 @@ tigris-restore:
 # a synthetic writer for the given hours, periodic SIGTERM/SIGKILL and fresh-meta-dir restarts
 # (LSR_SOAK_RESTART_SECS, LSR_SOAK_FRESH_META_EVERY), out-of-band `lsr restore` and Go
 # `litestream restore` checks every LSR_SOAK_CHECK_SECS, and a structured SUMMARY line.
-# Never part of check or CI. scripts/provider.sh deletes the run prefix afterwards and fails
-# if it does not list empty, multipart uploads included.
+# Never part of check or CI. After a run that passes, scripts/provider.sh deletes the run prefix
+# and fails if it does not list empty, multipart uploads included; a run that fails keeps it.
 soak-provider provider hours="72":
-    LSR_SOAK_HOURS={{hours}} ./scripts/provider.sh {{provider}} cargo nextest run --release -p lsr-cli --test cli -E 'test(=soak::lsr_replicate_soaks_against_provider)' --run-ignored only --no-capture --locked
+    LSR_SOAK_HOURS={{hours}} LSR_PROVIDER_KEEP_ON_FAILURE=1 ./scripts/provider.sh {{provider}} cargo nextest run --release -p lsr-cli --test cli -E 'test(=soak::lsr_replicate_soaks_against_provider)' --run-ignored only --no-capture --locked
 
 # Provider-specific soak entry points.
 soak-tigris hours="72": (soak-provider "tigris" hours)
