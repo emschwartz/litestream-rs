@@ -239,9 +239,9 @@ pub enum CorruptCause {
         /// Bytes the store reports holding.
         stored: u64,
         /// Whether nothing was left under the key, as when a directory store refuses
-        /// its scratch file before the rename. An engine commit (`publish.rs`, as
-        /// [`crate::Retrying`]) deletes nothing, so its answer is `false`. The
-        /// caller must not trust a listing of this key on `false`.
+        /// its scratch file before the rename. An engine commit (`publish.rs`) deletes
+        /// nothing, so its answer is `false`. The caller must not trust a listing of
+        /// this key on `false`.
         removed: bool,
     },
     /// The store acknowledged bytes whose digest is not the one sent. `None`
