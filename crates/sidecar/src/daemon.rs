@@ -858,6 +858,45 @@ mod tests {
         }
     }
 
+    /// A replica that answered empty is not asked again while its database waits to be made:
+    /// Go restores once, before it builds the databases.
+    #[test]
+    fn a_waiting_database_is_restored_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = Lines::default();
+        let text = format!(
+            "dbs:\n  - path: {root}/app.db\n    restore-if-db-not-exists: true\n    replica:\n      \
+             path: {root}/replica\n",
+            root = dir.path().display()
+        );
+        let loaded = GoConfig::parse(&text, Expand::Off, &ProcessEnv).unwrap();
+        let plan = lsr_config::plan(&loaded.config, &ProcessEnv).unwrap();
+        let log = Arc::new(Logger::to(
+            lsr_config::LogLevel::Info,
+            lsr_config::LogFormat::Text,
+            Runtime::system().clock,
+            Box::new(lines.clone()),
+        ));
+        let daemon = Daemon::start(
+            &plan,
+            false,
+            log,
+            Started::default(),
+            Board::default(),
+            Mode::Serving,
+            IfReplicationStops::Report,
+        );
+        // The first restore is done: any listing from here on is a retry's.
+        let store = lsr_core::MemStore::new();
+        lock(&daemon.slots).first_mut().unwrap().store = Some(Arc::new(store.clone()));
+        for _ in 0..3 {
+            assert!(daemon.retry_waiting(), "no file yet: still waiting");
+        }
+        assert_eq!(store.list_calls(), 0, "a retry listed the replica");
+        let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(out.matches("no backup found").count(), 1, "{out}");
+    }
+
     /// An S3 replica logs the most memory one buffered upload may hold, so a large part size
     /// or concurrency is visible when the daemon starts (`docs/decisions/D309.md`).
     #[test]
