@@ -25,15 +25,18 @@ fn ticks(n: usize) -> impl Iterator<Item = Op> {
 
 #[test]
 fn level_one_files_that_share_a_window_all_reach_level_two() {
-    let mut ops = vec![commit()];
-    // The first sync, the first files of every level, and then an idle five minutes (60 ticks of
-    // five seconds): the first window of level 2 opens and closes, so what follows is the
-    // engine's steady state, whose maintenance passes list only what each one decides from
+    // The simulator's day ends 6400 seconds into a run, and an idle engine wakes exactly
+    // there: a snapshot it takes then is stamped at its window's first instant. Start two
+    // hours later, which moves no level's window, and stay idle for less than that day, so no
+    // snapshot window opens before the files this is about are written.
+    let mut ops = vec![Op::ClockJump(7_200_000), commit()];
+    // The first sync, the first files of every level, and then an idle stretch (a tick goes to
+    // the engine's next wake): the first window of level 2 opens and closes, so what follows is
+    // the engine's steady state, whose maintenance passes list only what each one decides from
     // and plan from a listing carried over from the pass before.
-    ops.extend(ticks(72));
-    // The run starts 100 seconds before a five-minute boundary (Go's default level 2) and
-    // the idle engine has reached second 360: the next commit's ticks end at second 400,
-    // where the windows of levels 1 and 2 both open.
+    ops.extend(ticks(12));
+    // The next commit's ticks reach a boundary where the windows of levels 1 and 2 (30 seconds
+    // and five minutes) both open.
     ops.push(Op::ClockJump(30_000));
     ops.push(commit());
     ops.extend(ticks(3));
@@ -76,16 +79,18 @@ fn level_one_files_that_share_a_window_all_reach_level_two() {
             RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
         })
         .collect();
-    // first snapshot, at 2), those of the boundary after the idle five minutes, and the level-1
-    // file of second 375; then, at second 400, one level-1 file of every file behind it (73,
-    // fewer than one compaction takes, `MAX_INPUTS`) and one more, a level-1 file written after
-    // the last compaction, and one level-2 file over everything level 1 holds above it.
+    // Levels 1 and 2 start above the first snapshot, at transaction 2. Then come the files of
+    // the boundary after the idle stretch and of the commits that follow it; then, at second
+    // 400, one level-1 file of every file behind the last (73, fewer than one compaction takes,
+    // `MAX_INPUTS`), one more written after that compaction, and one level-2 file over
+    // everything level 1 holds above its own.
     let expected = [
         (1, 2, 2),
         (2, 2, 2),
         (1, 3, 5),
         (2, 3, 5),
-        (1, 6, 8),
+        (1, 6, 6),
+        (1, 7, 8),
         (2, 6, 8),
         (1, 9, 81),
         (1, 82, 82),
