@@ -3,7 +3,7 @@
 //!
 //! A synthetic SQLite writer (the compat workload: inserts, updates, deletes, overflow blobs, a
 //! scratch table filled, dropped and VACUUMed, and outside TRUNCATE checkpoints) commits beside
-//! `lsr replicate -config`. After each commit the harness waits until the newest level-0 object
+//! `lsr replicate -config`. After each commit the harness waits until the newest uploaded object
 //! in the store ends at the live WAL's committed end, measures replication lag, and records a
 //! digest of the live database's pages (copied under a read transaction, then checkpointed).
 //!
@@ -14,10 +14,16 @@
 //!   exercise `_litestream_seq` counter recovery without local metadata;
 //! - runs out-of-band restore verification at Latest and at a random compacted/snapshot boundary
 //!   inside the retention window, using `lsr restore` and (when a pinned Go binary is built) Go
-//!   `litestream restore`, checking page-hash equality and `PRAGMA integrity_check`.
+//!   `litestream restore`, checking page-hash equality and `PRAGMA integrity_check`. A Latest
+//!   pair the replicator committed during (its checkpoints write `_litestream_seq`) is retaken;
+//! - holds the replicator to the maintenance its config asks for (each compaction level gains,
+//!   snapshots appear and expire) and to bounded memory, threads and open files (`upkeep`).
 //!
-//! Findings are collected and asserted only after `lsr` stops, the run prefix is cleaned up, and
-//! the structured JSON summary (`SUMMARY {...}`) is emitted.
+//! Each finding is printed as it is recorded (`FINDING ...`) and asserted after `lsr` stops and the
+//! structured JSON summary (`SUMMARY {...}`) is emitted. A run that passes deletes its replica
+//! prefix and work directory. One that ends in a finding or a panic keeps both and prints where
+//! they are and the command that deletes the prefix (the soak recipe also tells
+//! `scripts/provider.sh` to keep it).
 //!
 //! Environment configuration:
 //! - `LSR_SOAK_PROVIDER`: `aws`, `r2`, `tigris`, or `fs` (defaults to `LSR_PROVIDER`).
@@ -38,34 +44,36 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lsr_compat::{
     GoVersion, PageDigest, SplitMix, Step, Workload, go_binary, hash_pages, integrity_check,
+    workspace_root,
 };
 use lsr_core::needs::{RealBucket, real_bucket};
-use lsr_core::{FileInfo, Level, ObjectStore, PageLimit, ReadLen};
-use lsr_ltx::{HEADER_LEN, Header};
+use lsr_core::{FileInfo, Level, ListedTime, Listing, ObjectStore, PageLimit, ReadLen};
+use lsr_ltx::{HEADER_LEN, Header, TxidRange};
 use lsr_store_fs::FsStore;
 use lsr_store_s3::{ReqwestTransport, S3Credentials, S3Store, SecretString};
 use serde_json::json;
+use tempfile::TempDir;
 
-/// Runs `future` over a runtime of its own, as `lsr` runs its commands.
-fn block_on<F: std::future::Future + Send>(future: F) -> F::Output
-where
-    F::Output: Send,
-{
-    lsr_replica::block_on(future).expect("a runtime")
-}
+mod upkeep;
+use upkeep::{Gain, Resources, Snapshot};
 
 /// The longest one commit may take to reach the store before the soak gives up.
 const CATCH_UP: Duration = Duration::from_secs(600);
-/// The snapshot retention in production config; a sampled target is picked an hour inside it.
-const RETENTION_HOURS: u64 = 6;
+/// How often a Latest check is retaken because the replicator committed during its restores.
+const RETAKES: u64 = 5;
+/// How often the harness tries a store call of its own before it gives up on that check.
+const STORE_TRIES: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloudProvider {
@@ -171,7 +179,7 @@ struct SoakConfig {
     fresh_meta_every: u64,
     go_verify: GoVerify,
     go_verify_every: u64,
-    fast_intervals: bool,
+    schedule: Schedule,
     seed: u64,
     summary_json: Option<PathBuf>,
     min_commits: u64,
@@ -219,7 +227,11 @@ impl SoakConfig {
             GoVerify::parse(&s).unwrap_or_else(|e| panic!("{e}"))
         });
         let go_verify_every = env_u64("LSR_SOAK_GO_VERIFY_EVERY", 1).max(1);
-        let fast_intervals = env_bool("LSR_SOAK_FAST_INTERVALS", false);
+        let schedule = if env_bool("LSR_SOAK_FAST_INTERVALS", false) {
+            Schedule::FAST
+        } else {
+            Schedule::PRODUCTION
+        };
         let seed = env_u64("LSR_SOAK_SEED", 0x50a6_7e57);
         let summary_json = std::env::var_os("LSR_SOAK_SUMMARY_JSON").map(PathBuf::from);
         let min_commits = env_u64("LSR_SOAK_MIN_COMMITS", 0);
@@ -230,11 +242,67 @@ impl SoakConfig {
             fresh_meta_every,
             go_verify,
             go_verify_every,
-            fast_intervals,
+            schedule,
             seed,
             summary_json,
             min_commits,
         }
+    }
+}
+
+/// The cadence the harness writes into `lsr`'s config, and holds its maintenance to.
+#[derive(Debug, Clone, Copy)]
+struct Schedule {
+    levels: [Duration; 3],
+    snapshot: Duration,
+    retention: Duration,
+    l0_retention: Duration,
+    l0_check: Duration,
+    monitor: Duration,
+    checkpoint: Duration,
+    sync: Duration,
+}
+
+impl Schedule {
+    /// A production-like config.
+    const PRODUCTION: Self = Self {
+        levels: [
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+            Duration::from_secs(1800),
+        ],
+        snapshot: Duration::from_secs(3600),
+        retention: Duration::from_secs(6 * 3600),
+        l0_retention: Duration::from_secs(300),
+        l0_check: Duration::from_secs(30),
+        monitor: Duration::from_secs(1),
+        checkpoint: Duration::from_secs(60),
+        sync: Duration::from_secs(1),
+    };
+    /// Compressed, so a run of seconds compacts, snapshots and checkpoints
+    /// (`LSR_SOAK_FAST_INTERVALS`).
+    const FAST: Self = Self {
+        levels: [
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+            Duration::from_secs(10),
+        ],
+        snapshot: Duration::from_secs(15),
+        retention: Duration::from_secs(6 * 3600),
+        l0_retention: Duration::from_secs(10),
+        l0_check: Duration::from_secs(2),
+        monitor: Duration::from_millis(100),
+        checkpoint: Duration::from_secs(5),
+        sync: Duration::from_millis(100),
+    };
+}
+
+/// `d` as the config writes a duration.
+fn yaml_duration(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
     }
 }
 
@@ -413,31 +481,15 @@ impl Target {
         }
     }
 
-    fn render_config(&self, db: &Path, fast_intervals: bool) -> String {
-        let (levels, snap_interval, l0_ret, l0_check, monitor, checkpoint, sync) = if fast_intervals
-        {
-            (
-                "  - interval: 1s\n  - interval: 3s\n  - interval: 10s",
-                "15s",
-                "10s",
-                "2s",
-                "100ms",
-                "5s",
-                "100ms",
-            )
-        } else {
-            (
-                "  - interval: 30s\n  - interval: 5m\n  - interval: 30m",
-                "1h",
-                "5m",
-                "30s",
-                "1s",
-                "1m",
-                "1s",
-            )
-        };
+    fn render_config(&self, db: &Path, schedule: &Schedule) -> String {
+        let levels: String = schedule
+            .levels
+            .iter()
+            .map(|&every| format!("  - interval: {}\n", yaml_duration(every)))
+            .collect();
+        let sync = yaml_duration(schedule.sync);
         let replica = match self {
-            Self::Cloud(b) => b.replica_yaml(sync),
+            Self::Cloud(b) => b.replica_yaml(&sync),
             Self::Fs { root } => format!(
                 "      type: file
       path: {root}
@@ -447,11 +499,10 @@ impl Target {
         };
         format!(
             "levels:
-{levels}
-snapshot:
-  interval: {snap_interval}
-  retention: {RETENTION_HOURS}h
-l0-retention: {l0_ret}
+{levels}snapshot:
+  interval: {snapshot}
+  retention: {retention}
+l0-retention: {l0_retention}
 l0-retention-check-interval: {l0_check}
 dbs:
   - path: {db}
@@ -460,13 +511,40 @@ dbs:
     replica:
 {replica}
 ",
+            snapshot = yaml_duration(schedule.snapshot),
+            retention = yaml_duration(schedule.retention),
+            l0_retention = yaml_duration(schedule.l0_retention),
+            l0_check = yaml_duration(schedule.l0_check),
+            monitor = yaml_duration(schedule.monitor),
+            checkpoint = yaml_duration(schedule.checkpoint),
             db = db.display(),
         )
     }
 
-    fn write_config(&self, config: &Path, db: &Path, fast_intervals: bool) {
-        let text = self.render_config(db, fast_intervals);
+    fn write_config(&self, config: &Path, db: &Path, schedule: &Schedule) {
+        let text = self.render_config(db, schedule);
         fs::write(config, text).expect("write the config");
+    }
+
+    /// Where the replica is. A cloud bucket is named by its provider only: the AWS one's name
+    /// carries the account id.
+    fn location(&self) -> String {
+        match self {
+            Self::Cloud(b) => format!("prefix {}/ of the {} bucket", b.path, b.provider.as_str()),
+            Self::Fs { root } => root.display().to_string(),
+        }
+    }
+
+    /// The one command that deletes the replica, run from the repository's root.
+    fn delete_command(&self) -> String {
+        match self {
+            Self::Cloud(b) => format!(
+                "./scripts/provider.sh {} sh -c 'aws s3 rm --recursive \"s3://$LSR_PROVIDER_BUCKET/{}/\" --endpoint-url \"$LSR_PROVIDER_ENDPOINT\"'",
+                b.provider.as_str(),
+                b.path
+            ),
+            Self::Fs { root } => format!("rm -rf '{}'", root.display()),
+        }
     }
 
     fn apply_env(&self, cmd: &mut Command) {
@@ -476,15 +554,25 @@ dbs:
         }
     }
 
-    /// Runs `lsr restore -config <config> -o <out> [-txid <hex>] <db>`.
-    fn restore_lsr(
+    /// Runs `lsr restore`, or Go `litestream restore`, of `db` into `out` at `txid` (Latest
+    /// when `None`).
+    fn restore(
         &self,
+        by: Restorer<'_>,
         config: &Path,
         db: &Path,
         out: &Path,
         txid: Option<u64>,
     ) -> (i32, String) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lsr"));
+        let mut cmd = match by {
+            Restorer::Lsr => Command::new(env!("CARGO_BIN_EXE_lsr")),
+            Restorer::Go(bin) => {
+                let mut cmd = Command::new(bin);
+                // Go's AWS SDK refuses AWS_CA_BUNDLE with litestream's HTTP client.
+                cmd.env_remove("AWS_CA_BUNDLE");
+                cmd
+            }
+        };
         cmd.arg("restore")
             .arg("-config")
             .arg(config)
@@ -495,37 +583,50 @@ dbs:
         }
         cmd.arg(db);
         self.apply_env(&mut cmd);
-        let run = cmd.output().expect("run lsr restore");
+        let run = cmd.output().expect("run a restore");
         let code = run.status.code().unwrap_or(-1);
         (code, String::from_utf8_lossy(&run.stderr).into_owned())
     }
+}
 
-    /// Runs Go `litestream restore -config <config> -o <out> [-txid <hex>] <db>`.
-    fn restore_go(
-        &self,
-        go_bin: &Path,
-        config: &Path,
-        db: &Path,
-        out: &Path,
-        txid: Option<u64>,
-    ) -> (i32, String) {
-        let mut cmd = Command::new(go_bin);
-        cmd.arg("restore")
-            .arg("-config")
-            .arg(config)
-            .arg("-o")
-            .arg(out);
-        if let Some(txid) = txid {
-            cmd.args(["-txid", &format!("{txid:016x}")]);
+/// Who restores in a check.
+#[derive(Debug, Clone, Copy)]
+enum Restorer<'a> {
+    Lsr,
+    /// Go, with the binary to run.
+    Go(&'a Path),
+}
+
+impl Restorer<'_> {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Lsr => "lsr",
+            Self::Go(_) => "go",
         }
-        cmd.arg(db);
-        // Go's AWS SDK refuses AWS_CA_BUNDLE with litestream's HTTP client.
-        cmd.env_remove("AWS_CA_BUNDLE");
-        self.apply_env(&mut cmd);
-        let run = cmd.output().expect("run go litestream restore");
-        let code = run.status.code().unwrap_or(-1);
-        (code, String::from_utf8_lossy(&run.stderr).into_owned())
     }
+}
+
+/// `lsr`, then Go when this check runs it.
+fn restorers(go: Option<&Path>) -> impl Iterator<Item = Restorer<'_>> {
+    std::iter::once(Restorer::Lsr).chain(go.map(Restorer::Go))
+}
+
+/// What one restore gave.
+#[derive(Debug)]
+enum Restored {
+    /// The pages recorded for the transaction, this many of them.
+    Same(u32),
+    /// A sound database with other pages, this many of them.
+    Differ(u32),
+    /// No sound database: the restore failed, or what it wrote did.
+    Failed(String),
+}
+
+/// One restore a check made; `Soak::judge` says what it counts for.
+struct Attempt<'a> {
+    by: Restorer<'a>,
+    got: Restored,
+    took: Duration,
 }
 
 enum Store {
@@ -533,38 +634,110 @@ enum Store {
     Fs(FsStore),
 }
 
-impl Store {
-    fn list(&self, level: Level, after: Option<lsr_ltx::TxidRange>) -> lsr_core::Listing {
-        match self {
-            Self::S3(s) => block_on(s.list(level, after, PageLimit::MAX)).expect("list"),
-            Self::Fs(s) => block_on(s.list(level, after, PageLimit::MAX)).expect("list"),
-        }
+/// Runs one store call on a runtime of its own, as `lsr` runs its commands.
+fn call<T: Send, E: Display + Send>(
+    future: impl Future<Output = Result<T, E>> + Send,
+) -> Result<T, String> {
+    match lsr_replica::block_on(future) {
+        Ok(done) => done.map_err(|e| e.to_string()),
+        Err(e) => Err(format!("no runtime: {e}")),
     }
+}
 
-    fn try_list(
-        &self,
-        level: Level,
-        after: Option<lsr_ltx::TxidRange>,
-    ) -> Option<lsr_core::Listing> {
+impl Store {
+    fn page(&self, level: Level, after: Option<TxidRange>) -> Result<Listing, String> {
         match self {
-            Self::S3(s) => block_on(s.list(level, after, PageLimit::MAX)).ok(),
-            Self::Fs(s) => block_on(s.list(level, after, PageLimit::MAX)).ok(),
+            Self::S3(s) => call(s.list(level, after, PageLimit::MAX)),
+            Self::Fs(s) => call(s.list(level, after, PageLimit::MAX)),
         }
     }
 
     fn try_read(&self, key: &lsr_core::FileKey, offset: u64, len: ReadLen) -> Option<Vec<u8>> {
-        match self {
-            Self::S3(s) => block_on(s.read(key, offset, len)).ok(),
-            Self::Fs(s) => block_on(s.read(key, offset, len)).ok(),
-        }
+        let read = match self {
+            Self::S3(s) => call(s.read(key, offset, len)),
+            Self::Fs(s) => call(s.read(key, offset, len)),
+        };
+        read.ok()
     }
 
-    fn delete(&self, keys: &[lsr_core::FileKey]) {
+    fn delete(&self, keys: &[lsr_core::FileKey]) -> Result<(), String> {
         match self {
-            Self::S3(s) => block_on(s.delete(keys)).expect("delete"),
-            Self::Fs(s) => block_on(s.delete(keys)).expect("delete"),
+            Self::S3(s) => call(s.delete(keys)),
+            Self::Fs(s) => call(s.delete(keys)),
         }
     }
+}
+
+/// `op` tried up to `STORE_TRIES` times, the wait doubling from `pause`; `None`, with a note,
+/// when the last try fails too. The harness's own calls never panic: one failed request must not
+/// throw away a run of days.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a failed store call waits before its next try"
+)]
+fn retried<T>(what: &str, pause: Duration, mut op: impl FnMut() -> Result<T, String>) -> Option<T> {
+    let mut wait = pause;
+    for left in (0..STORE_TRIES).rev() {
+        match op() {
+            Ok(done) => return Some(done),
+            Err(e) if left == 0 => eprintln!("STORE {what} failed {STORE_TRIES} times: {e}"),
+            Err(_) => {
+                std::thread::sleep(wait);
+                wait = wait.saturating_mul(2);
+            }
+        }
+    }
+    None
+}
+
+/// Every object of one level, and how many names there are not LTX files; `None` when a page of
+/// the listing kept failing.
+fn list_level(store: &Store, level: Level, pause: Duration) -> Option<(Vec<FileInfo>, usize)> {
+    let what = format!("list level {level}");
+    let (mut files, mut skipped, mut after) = (Vec::new(), 0, None);
+    loop {
+        let page = retried(&what, pause, || store.page(level, after))?;
+        files.extend(page.files);
+        skipped += page.skipped;
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Some((files, skipped)),
+        }
+    }
+}
+
+/// The last transaction any of `files` holds, 0 when there are none.
+fn last_txid(files: &[FileInfo]) -> u64 {
+    files
+        .iter()
+        .map(|f| f.key.range().max().get())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The newest transaction the replica holds on any level; `None` when a level could not be listed.
+fn newest_txid(store: &Store, pause: Duration) -> Option<u64> {
+    Level::ALL.into_iter().try_fold(0, |newest, level| {
+        let (files, _) = list_level(store, level, pause)?;
+        Some(last_txid(&files).max(newest))
+    })
+}
+
+/// How long ago the listing says `file` was written.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a listed object's age is against the real clock"
+)]
+fn age(file: &FileInfo) -> Duration {
+    let written = match file.listed {
+        ListedTime::Created(created) => created.at(),
+        ListedTime::LastModified(at) => at,
+    };
+    let written = Duration::from_millis(u64::try_from(written.unix_millis()).unwrap_or(0));
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(written)
 }
 
 fn resolve_go_binary(mode: GoVerify) -> Option<PathBuf> {
@@ -581,11 +754,13 @@ fn resolve_go_binary(mode: GoVerify) -> Option<PathBuf> {
         }
 }
 
-fn newest_l0(store: &Store) -> Option<FileInfo> {
+/// The newest file of one level; `None` when it has none, or could not be listed.
+fn newest_on(store: &Store, level: Level) -> Option<FileInfo> {
     let mut newest: Option<FileInfo> = None;
     let mut after = None;
     loop {
-        let page = store.try_list(Level::ZERO, after)?;
+        // One try: the caller polls until its own deadline.
+        let page = store.page(level, after).ok()?;
         for f in page.files {
             if newest
                 .as_ref()
@@ -601,29 +776,26 @@ fn newest_l0(store: &Store) -> Option<FileInfo> {
     }
 }
 
-/// The transaction the store reached when its newest level-0 object ends at the live WAL's
-/// committed end, in the same WAL generation; `None` while it has not.
-fn caught_up(store: &Store, wl: &Workload, db: &Path) -> Option<u64> {
-    let newest = newest_l0(store)?;
+/// The live WAL's salts and committed frame count: a replicator commit changes them.
+type WalMark = ((u32, u32), u64);
+
+/// The transaction the store reached when its newest uploaded object ends at the live WAL's
+/// committed end, in the same WAL generation, with the WAL mark it matched; `None` while it has
+/// not. A new replica's first transaction goes straight to the snapshot level, as Go's does, so
+/// that level is read while level 0 is empty.
+fn caught_up(store: &Store, wl: &Workload, db: &Path) -> Option<(u64, WalMark)> {
+    let newest = newest_on(store, Level::ZERO).or_else(|| newest_on(store, Level::SNAPSHOT))?;
     let len = ReadLen::new(u32::try_from(HEADER_LEN).ok()?)?;
     let bytes = store.try_read(&newest.key, 0, len)?;
     if bytes.len() < HEADER_LEN {
         return None;
     }
     let header = Header::decode(bytes[..HEADER_LEN].try_into().unwrap()).ok()?;
-    let mut head = [0u8; 32];
-    fs::File::open(db.with_extension("db-wal"))
-        .and_then(|mut f| f.read_exact(&mut head))
-        .ok()?;
-    let salts = (
-        u32::from_be_bytes(head[16..20].try_into().unwrap()),
-        u32::from_be_bytes(head[20..24].try_into().unwrap()),
-    );
-    let frame = u64::from(wl.page_size()) + 24;
-    let end = wl.wal_frames().ok()? * frame + 32;
+    let mark @ (salts, frames) = wal_mark(wl, db)?;
+    let end = frames * (u64::from(wl.page_size()) + 24) + 32;
     let wal = header.fields().wal?;
     (wal.salts() == salts && wal.offset() + wal.size() == end)
-        .then(|| newest.key.range().max().get())
+        .then(|| (newest.key.range().max().get(), mark))
 }
 
 /// The pages SQLite would read now: a copy of the database and its WAL taken under a
@@ -680,8 +852,7 @@ fn digest(pages: &PageDigest) -> u64 {
     h.finish()
 }
 
-/// The live WAL's salts and committed frame count: a replicator commit changes them.
-fn wal_mark(wl: &Workload, db: &Path) -> Option<((u32, u32), u64)> {
+fn wal_mark(wl: &Workload, db: &Path) -> Option<WalMark> {
     let mut head = [0u8; 32];
     fs::File::open(db.with_extension("db-wal"))
         .and_then(|mut f| f.read_exact(&mut head))
@@ -693,38 +864,29 @@ fn wal_mark(wl: &Workload, db: &Path) -> Option<((u32, u32), u64)> {
     Some((salts, wl.wal_frames().ok()?))
 }
 
-/// Resident memory (KiB), threads and open files of one process, from ps and lsof.
-fn resources(pid: u32) -> String {
+/// Resident memory, threads and open files of one process, from ps and lsof.
+fn resources(pid: u32) -> Resources {
     let pid = pid.to_string();
-    let run = |cmd: &str, args: &[&str]| {
-        Command::new(cmd)
-            .args(args)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default()
+    let count = |cmd: &str, args: &[&str]| {
+        let out = Command::new(cmd).args(args).output().ok()?;
+        // A live process has each of these, so a zero is a tool that could not look.
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
     };
-    let rss = run("ps", &["-o", "rss=", "-p", &pid]);
     let threads = if Path::new("/proc").exists() {
-        run("sh", &["-c", &format!("ls /proc/{pid}/task | wc -l")])
+        format!("ls /proc/{pid}/task | wc -l")
     } else {
-        run(
-            "sh",
-            &["-c", &format!("ps -M -p {pid} | tail -n +2 | wc -l")],
-        )
+        format!("ps -M -p {pid} | tail -n +2 | wc -l")
     };
-    let files = run(
-        "sh",
-        &[
-            "-c",
-            &format!("lsof -p {pid} 2>/dev/null | tail -n +2 | wc -l"),
-        ],
-    );
-    format!(
-        "rss_kib {} threads {} files {}",
-        rss.trim(),
-        threads.trim(),
-        files.trim()
-    )
+    let files = format!("lsof -p {pid} 2>/dev/null | tail -n +2 | wc -l");
+    Resources {
+        rss_kib: count("ps", &["-o", "rss=", "-p", &pid]),
+        threads: count("sh", &["-c", &threads]),
+        files: count("sh", &["-c", &files]),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -738,6 +900,7 @@ struct Stats {
     lsr_restores_passed: u64,
     go_restores: u64,
     go_restores_passed: u64,
+    retakes: u64,
     lag_samples: u64,
     lag_total_ms: u64,
     lag_max_ms: u64,
@@ -764,7 +927,10 @@ struct Summary {
     stats: Stats,
     go_binary: Option<String>,
     log_warnings: usize,
-    cleanup_left: usize,
+    /// Objects left under the prefix; `None` when it was kept, or could not be listed.
+    cleanup_left: Option<usize>,
+    /// The work directory, when it was kept.
+    kept: Option<String>,
     findings: Vec<String>,
 }
 
@@ -788,6 +954,7 @@ impl Summary {
                 "go_total": self.stats.go_restores,
                 "go_passed": self.stats.go_restores_passed,
                 "go_binary": self.go_binary,
+                "retaken": self.stats.retakes,
             },
             "lag_ms": {
                 "samples": self.stats.lag_samples,
@@ -796,12 +963,15 @@ impl Summary {
             },
             "log_warnings": self.log_warnings,
             "cleanup_left": self.cleanup_left,
+            "kept_work_dir": self.kept,
             "findings": self.findings,
         })
     }
 }
 
-struct Soak {
+struct Soak<'a> {
+    /// Kept, not deleted, when the run ends in a finding or a panic.
+    work: &'a mut TempDir,
     target: Target,
     store: Store,
     cfg: SoakConfig,
@@ -815,13 +985,27 @@ struct Soak {
     child: Child,
     rng: SplitMix,
     stats: Stats,
+    began: Instant,
     last: u64,
     /// Every acknowledged transaction inside the retention window, by TXID.
     acked: BTreeMap<u64, Acked>,
     findings: Vec<String>,
     /// Warning lines of the log already printed.
     warned: usize,
-    cleaned: Option<usize>,
+    /// When each compaction level last gained a file.
+    gains: [Option<Gain>; 3],
+    /// The first reading of `lsr`'s memory, threads and open files.
+    first: Resources,
+    ended: Option<Ending>,
+}
+
+/// How a soak left its replica and work directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// After a finding or a panic: both kept, and their places printed.
+    Kept,
+    /// The run prefix was deleted: the objects left, or `None` when it could not be listed.
+    Cleaned(Option<usize>),
 }
 
 fn spawn_lsr(target: &Target, config: &Path, log: &Path) -> Child {
@@ -839,7 +1023,14 @@ fn spawn_lsr(target: &Target, config: &Path, log: &Path) -> Child {
     cmd.spawn().expect("start lsr replicate")
 }
 
-impl Soak {
+impl Soak<'_> {
+    /// Records a finding and prints it at once: a run of days is read while it runs.
+    fn finding(&mut self, message: String) {
+        let message = message.replace('\n', " | ");
+        eprintln!("FINDING {message}");
+        self.findings.push(message);
+    }
+
     /// Applies one workload step to SQLite without waiting for catch-up.
     fn write_only(&mut self, step: Option<Step>) {
         match step {
@@ -855,20 +1046,21 @@ impl Soak {
         self.record();
     }
 
-    /// Waits until the store holds everything the WAL has committed and records the
-    /// transaction it reached.
+    /// Waits until the store holds everything the WAL has committed, records the transaction it
+    /// reached and returns the WAL mark it matched.
     #[expect(
         clippy::disallowed_methods,
         reason = "a commit's catch-up has a deadline and lag measurement"
     )]
-    fn acknowledge(&mut self) {
+    fn acknowledge(&mut self) -> WalMark {
         let started = Instant::now();
         let deadline = started + CATCH_UP;
         let poll = self.target.poll_interval();
-        self.last = loop {
-            if let Some(txid) = caught_up(&self.store, &self.wl, &self.db) {
+        loop {
+            if let Some((txid, mark)) = caught_up(&self.store, &self.wl, &self.db) {
                 self.stats.record_lag(started.elapsed());
-                break txid;
+                self.last = txid;
+                return mark;
             }
             if let Ok(Some(status)) = self.child.try_wait() {
                 panic!("lsr replicate exited: {status}: {}", tail(&self.log));
@@ -879,21 +1071,20 @@ impl Soak {
                 tail(&self.log)
             );
             std::thread::sleep(poll);
-        };
+        }
     }
 
-    /// Acknowledges the head and records its pages. Retakes the copy if a replicator commit
-    /// moved the WAL during the read transaction.
+    /// Acknowledges the head and records its pages. Retakes the copy if the WAL is no longer the
+    /// one the store was matched against: a replicator commit moved it.
     #[expect(
         clippy::disallowed_methods,
         reason = "an entry's age bounds the window"
     )]
     fn record(&mut self) {
         loop {
-            self.acknowledge();
-            let before = wal_mark(&self.wl, &self.db);
+            let matched = self.acknowledge();
             let pages = live_pages(&self.db, &self.scratch);
-            if before.is_some() && wal_mark(&self.wl, &self.db) == before {
+            if wal_mark(&self.wl, &self.db) == Some(matched) {
                 self.acked.insert(
                     self.last,
                     Acked {
@@ -909,6 +1100,14 @@ impl Soak {
                 self.last
             );
         }
+    }
+
+    /// The page digest and count recorded for `txid`.
+    fn acked_pages(&self, txid: u64) -> (u64, u32) {
+        self.acked
+            .get(&txid)
+            .map(|a| (a.digest, a.pages))
+            .expect("an acknowledged transaction")
     }
 
     /// Creates `scratch` again after a cycle dropped it, so the next cycle can fill it.
@@ -960,7 +1159,7 @@ impl Soak {
         }
         let status = self.child.wait().expect("wait for restarted lsr");
         if signal == RestartSignal::Term && !status.success() {
-            self.findings.push(format!(
+            self.finding(format!(
                 "restart #{index} (SIGTERM): non-zero exit {status}: {}",
                 tail(&self.log)
             ));
@@ -986,180 +1185,287 @@ impl Soak {
         self.commit(None);
     }
 
-    /// Restores at `txid` (Latest when `None`) with `lsr restore` and compares with `want`.
+    /// Restores at `txid` (Latest when `None`) and compares with the pages of digest `want`.
     #[expect(
         clippy::disallowed_methods,
         reason = "the soak measures real restore time"
     )]
-    fn compare_lsr(&mut self, label: &str, txid: Option<u64>, want: (u64, u32)) -> Duration {
-        let out = self.scratch.join("restored-lsr.db");
+    fn restore<'r>(&self, by: Restorer<'r>, txid: Option<u64>, want: u64) -> Attempt<'r> {
+        let out = self.scratch.join(format!("restored-{}.db", by.name()));
         remove(&out);
         let started = Instant::now();
         let (code, stderr) = self
             .target
-            .restore_lsr(&self.config_path, &self.db, &out, txid);
+            .restore(by, &self.config_path, &self.db, &out, txid);
         let took = started.elapsed();
-        self.stats.lsr_restores += 1;
-        let got = (code == 0)
-            .then(|| hash_pages(&out).ok())
-            .flatten()
-            .filter(|_| integrity_check(&out).is_ok());
-        match got {
-            Some(got) if digest(&got) == want.0 => {
-                self.stats.lsr_restores_passed += 1;
-                eprintln!(
-                    "CHECK {label} (lsr): same pages ({} pages) in {:.2} s",
-                    got.page_count,
-                    took.as_secs_f64()
-                );
+        let got = if code == 0 {
+            match integrity_check(&out).and_then(|()| hash_pages(&out)) {
+                Ok(pages) if digest(&pages) == want => Restored::Same(pages.page_count),
+                Ok(pages) => Restored::Differ(pages.page_count),
+                Err(e) => Restored::Failed(format!("restored database: {e}")),
             }
-            Some(got) => self.findings.push(format!(
-                "{label} (lsr): {} pages restored, {} expected, pages differ",
-                got.page_count, want.1
-            )),
-            None => self.findings.push(format!(
-                "{label} (lsr): restore exit {code}: {}",
-                stderr.trim()
-            )),
-        }
+        } else {
+            Restored::Failed(format!("restore exit {code}: {}", stderr.trim()))
+        };
         remove(&out);
-        took
+        Attempt { by, got, took }
     }
 
-    /// Restores at `txid` with Go `litestream restore` and compares with `want`.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the soak measures real restore time"
-    )]
-    fn compare_go(
-        &mut self,
-        go_bin: &Path,
-        label: &str,
-        txid: Option<u64>,
-        want: (u64, u32),
-    ) -> Duration {
-        let out = self.scratch.join("restored-go.db");
-        remove(&out);
-        let started = Instant::now();
-        let (code, stderr) =
-            self.target
-                .restore_go(go_bin, &self.config_path, &self.db, &out, txid);
-        let took = started.elapsed();
-        self.stats.go_restores += 1;
-        let got = (code == 0)
-            .then(|| hash_pages(&out).ok())
-            .flatten()
-            .filter(|_| integrity_check(&out).is_ok());
-        match got {
-            Some(got) if digest(&got) == want.0 => {
-                self.stats.go_restores_passed += 1;
+    /// Counts one restore and records its finding. `head` is the replica's head when the restore
+    /// was judged, listed for a mismatch.
+    fn judge(&mut self, label: &str, attempt: &Attempt<'_>, want_pages: u32, head: Option<u64>) {
+        let name = attempt.by.name();
+        let (total, passed) = match attempt.by {
+            Restorer::Lsr => (
+                &mut self.stats.lsr_restores,
+                &mut self.stats.lsr_restores_passed,
+            ),
+            Restorer::Go(_) => (
+                &mut self.stats.go_restores,
+                &mut self.stats.go_restores_passed,
+            ),
+        };
+        *total += 1;
+        match &attempt.got {
+            Restored::Same(pages) => {
+                *passed += 1;
                 eprintln!(
-                    "CHECK {label} (go): same pages ({} pages) in {:.2} s",
-                    got.page_count,
-                    took.as_secs_f64()
+                    "CHECK {label} ({name}): same pages ({pages} pages) in {:.2} s",
+                    attempt.took.as_secs_f64()
                 );
             }
-            Some(got) => self.findings.push(format!(
-                "{label} (go): {} pages restored, {} expected, pages differ",
-                got.page_count, want.1
-            )),
-            None => self.findings.push(format!(
-                "{label} (go): restore exit {code}: {}",
-                stderr.trim()
-            )),
+            Restored::Differ(pages) => {
+                let head = head.map_or_else(|| "unlisted".to_owned(), |h| format!("{h:x}"));
+                self.finding(format!(
+                    "{label} ({name}): {pages} pages restored, {want_pages} expected, pages differ (the replica's head was {head} when judged)"
+                ));
+            }
+            Restored::Failed(why) => self.finding(format!("{label} ({name}): {why}")),
         }
-        remove(&out);
+    }
+
+    /// Restores Latest with `lsr`, then Go, and compares both with the head just recorded. The
+    /// replicator keeps committing on its own (a timed checkpoint writes `_litestream_seq`), so a
+    /// restore can see a later transaction than the one recorded. Transactions only rise: a head
+    /// unchanged after both restores means both saw the recorded one; otherwise it is recorded and
+    /// restored again. `between` runs between the record and the restores, for a test's commit.
+    fn check_latest(
+        &mut self,
+        check_num: u64,
+        go: Option<&Path>,
+        mut between: impl FnMut(&mut Self),
+    ) -> Option<Duration> {
+        for take in 0..=RETAKES {
+            if take > 0 {
+                self.stats.retakes += 1;
+                eprintln!("CHECK retaken: the replicator committed during the restores");
+            }
+            self.record();
+            let head = self.last;
+            let (want, pages) = self.acked_pages(head);
+            between(self);
+            let attempts: Vec<_> = restorers(go)
+                .map(|by| self.restore(by, None, want))
+                .collect();
+            let took = attempts.first().map(|a| a.took);
+            let now = newest_txid(&self.store, self.target.poll_interval());
+            let label = format!("check {check_num} latest {head:x}");
+            for attempt in &attempts {
+                // A restore that failed is a finding whatever the head did.
+                if now == Some(head) || matches!(attempt.got, Restored::Failed(_)) {
+                    self.judge(&label, attempt, pages, now);
+                } else {
+                    let name = attempt.by.name();
+                    eprintln!("CHECK {label} ({name}): not judged: {:?}", attempt.got);
+                }
+            }
+            match now {
+                Some(now) if now == head => return took,
+                Some(now) => eprintln!("CHECK {label}: the replica's head is now {now:x}"),
+                None => {
+                    eprintln!("CHECK {label}: skipped, the replica's head could not be listed");
+                    return took;
+                }
+            }
+        }
+        self.finding(format!(
+            "check {check_num} latest: the replica's head never held still over {RETAKES} retakes"
+        ));
+        None
+    }
+
+    /// Restores a random compacted-file or snapshot end the soak acknowledged inside the
+    /// retention window.
+    fn check_boundary(&mut self, check_num: u64, go: Option<&Path>) -> Option<Duration> {
+        let an_hour_inside = Duration::from_secs(3600);
+        let window = self.cfg.schedule.retention.saturating_sub(an_hour_inside);
+        self.acked.retain(|_, a| a.at.elapsed() < window);
+        let Some(ends) = self.boundaries() else {
+            eprintln!("CHECK {check_num}: no boundary restore, the replica could not be listed");
+            return None;
+        };
+        let pool: Vec<u64> = ends
+            .into_iter()
+            .filter(|t| self.acked.contains_key(t) && *t != self.last)
+            .collect();
+        let Some(len) = u64::try_from(pool.len()).ok().filter(|&n| n > 0) else {
+            eprintln!("CHECK {check_num}: no compacted boundary acknowledged yet");
+            return None;
+        };
+        let txid = pool[usize::try_from(self.rng.below(len)).unwrap()];
+        let (want, pages) = self.acked_pages(txid);
+        let label = format!("check {check_num} txid {txid:x} of {len}");
+        let mut took = None;
+        for by in restorers(go) {
+            let attempt = self.restore(by, Some(txid), want);
+            let head = matches!(attempt.got, Restored::Differ(_))
+                .then(|| newest_txid(&self.store, self.target.poll_interval()))
+                .flatten();
+            self.judge(&label, &attempt, pages, head);
+            took.get_or_insert(attempt.took);
+        }
         took
     }
 
     /// TXIDs a replica promises to restore exactly: the ends of files on compacted levels
-    /// and snapshots, as listed now.
-    fn boundaries(&self) -> Vec<u64> {
+    /// and snapshots, as listed now; `None` when a level could not be listed.
+    fn boundaries(&self) -> Option<Vec<u64>> {
         let mut ends = Vec::new();
         for level in Level::ALL.into_iter().filter(|&l| l != Level::ZERO) {
-            let mut after = None;
-            loop {
-                let page = self.store.list(level, after);
-                ends.extend(page.files.iter().map(|f| f.key.range().max().get()));
-                match page.next {
-                    Some(next) => after = Some(next),
-                    None => break,
-                }
-            }
+            let (files, _) = list_level(&self.store, level, self.target.poll_interval())?;
+            ends.extend(files.iter().map(|f| f.key.range().max().get()));
         }
-        ends
+        Some(ends)
     }
 
-    fn check(&mut self, check_num: u64) {
-        self.record();
-        let latest = self
-            .acked
-            .get(&self.last)
-            .map(|a| (a.digest, a.pages))
-            .expect("the head");
-        let latest_label = format!("check {check_num} latest {:x}", self.last);
-        let latest_took = self.compare_lsr(&latest_label, None, latest);
-        let run_go = self
-            .go_bin
-            .clone()
-            .filter(|_| check_num.is_multiple_of(self.cfg.go_verify_every));
-        if let Some(ref go_bin) = run_go {
-            let _ = self.compare_go(go_bin, &latest_label, None, latest);
-        }
-        let window = Duration::from_secs((RETENTION_HOURS - 1) * 3600);
-        self.acked.retain(|_, a| a.at.elapsed() < window);
-        let pool: Vec<u64> = self
-            .boundaries()
-            .into_iter()
-            .filter(|t| self.acked.contains_key(t) && *t != self.last)
-            .collect();
-        let mut target_took = None;
-        if let Some(len) = u64::try_from(pool.len()).ok().filter(|&n| n > 0) {
-            let txid = pool[usize::try_from(self.rng.below(len)).unwrap()];
-            let want = self
-                .acked
-                .get(&txid)
-                .map(|a| (a.digest, a.pages))
-                .expect("acked");
-            let label = format!("check {check_num} txid {txid:x} of {len}");
-            target_took = Some(self.compare_lsr(&label, Some(txid), want));
-            if let Some(ref go_bin) = run_go {
-                let _ = self.compare_go(go_bin, &label, Some(txid), want);
+    /// Holds the replicator to the maintenance its config asks for, from what the replica lists.
+    /// Snapshots are judged from the second check on.
+    fn check_upkeep(&mut self, check_num: u64) {
+        let schedule = self.cfg.schedule;
+        let pause = self.target.poll_interval();
+        let at = self.began.elapsed();
+        let mut findings = Vec::new();
+        let levels = Level::ALL.into_iter().skip(1).zip(schedule.levels);
+        for ((level, every), gain) in levels.zip(&mut self.gains) {
+            match list_level(&self.store, level, pause) {
+                Some((files, _)) => findings.extend(upkeep::level(
+                    gain,
+                    level,
+                    every,
+                    at,
+                    self.last,
+                    last_txid(&files),
+                )),
+                None => eprintln!("CHECK {check_num}: level {level} not judged, unlisted"),
             }
-        } else {
-            eprintln!("CHECK {check_num}: no compacted boundary acknowledged yet");
         }
+        if check_num > 1 {
+            match list_level(&self.store, Level::SNAPSHOT, pause) {
+                Some((files, _)) => {
+                    let listed: Vec<_> = files
+                        .iter()
+                        .map(|f| Snapshot {
+                            txid: f.key.range().max().get(),
+                            age: age(f),
+                        })
+                        .collect();
+                    let (every, retention) = (schedule.snapshot, schedule.retention);
+                    findings.extend(upkeep::snapshots(every, retention, at, &listed));
+                }
+                None => eprintln!("CHECK {check_num}: snapshots not judged, unlisted"),
+            }
+        }
+        for finding in findings {
+            self.finding(finding);
+        }
+    }
+
+    /// Reads `lsr`'s memory, threads and open files and holds them to the first reading.
+    fn check_resources(&mut self) -> Resources {
+        let now = resources(self.child.id());
+        for finding in now.outgrown(self.first) {
+            self.finding(finding);
+        }
+        self.first = self.first.or(now);
+        now
+    }
+
+    /// Prints the log's new warning lines, at most 20, and returns how many there are in all.
+    fn print_warnings(&mut self) -> usize {
         let log = fs::read_to_string(&self.log).unwrap_or_default();
         let warned: Vec<&str> = log
             .lines()
             .filter(|l| l.contains("WARN") || l.contains("ERROR") || l.contains("degraded"))
             .collect();
-        let warnings = warned.len();
         for line in warned.iter().skip(self.warned).take(20) {
             eprintln!("LSR {line}");
         }
-        self.warned = warnings;
+        self.warned = warned.len();
+        self.warned
+    }
+
+    fn check(&mut self, check_num: u64) {
+        let go = self
+            .go_bin
+            .clone()
+            .filter(|_| check_num.is_multiple_of(self.cfg.go_verify_every));
+        let latest = self.check_latest(check_num, go.as_deref(), |_| {});
+        let target = self.check_boundary(check_num, go.as_deref());
+        self.check_upkeep(check_num);
+        let warnings = self.print_warnings();
+        let resources = self.check_resources();
+        let seconds = |took: Option<Duration>| {
+            took.map_or_else(
+                || "none".to_owned(),
+                |t| format!("{:.2} s", t.as_secs_f64()),
+            )
+        };
         eprintln!(
-            "CHECK {check_num}: commits {} restarts {} head {:x} acked {} | restore latest {:.2} s target {} | lsr {} | log warnings {warnings} | findings {}",
+            "CHECK {check_num}: commits {} restarts {} head {:x} acked {} | restore latest {} target {} | lsr {resources} | log warnings {warnings} | findings {}",
             self.stats.commits,
             self.stats.restarts,
             self.last,
             self.acked.len(),
-            latest_took.as_secs_f64(),
-            target_took.map_or_else(
-                || "none".to_owned(),
-                |t| format!("{:.2} s", t.as_secs_f64())
-            ),
-            resources(self.child.id()),
+            seconds(latest),
+            seconds(target),
             self.findings.len()
         );
     }
 
-    /// Stops `lsr`, deletes the run prefix, and returns the count of objects left behind.
-    fn stop_and_cleanup(&mut self) -> usize {
-        if let Some(left) = self.cleaned {
-            return left;
+    /// Stops `lsr`, then deletes the run prefix, or, after a finding or a panic, keeps it and the
+    /// work directory and prints where they are. It runs in `Drop`, during an unwind too, so
+    /// nothing here panics.
+    fn finish(&mut self) -> Ending {
+        if let Some(ended) = self.ended {
+            return ended;
         }
+        self.stop_lsr();
+        let ended = if std::thread::panicking() || !self.findings.is_empty() {
+            self.work.disable_cleanup(true);
+            eprintln!(
+                "EVIDENCE kept: the database, meta directory and lsr.log in {}",
+                self.work.path().display()
+            );
+            eprintln!("EVIDENCE kept: the replica at {}", self.target.location());
+            eprintln!(
+                "EVIDENCE delete the replica with: {}",
+                self.target.delete_command()
+            );
+            Ending::Kept
+        } else {
+            let left = delete_all(&self.store, self.target.poll_interval());
+            eprintln!(
+                "CLEANUP {} objects left under {}",
+                left.map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string()),
+                self.target.display_prefix()
+            );
+            Ending::Cleaned(left)
+        };
+        self.ended = Some(ended);
+        ended
+    }
+
+    fn stop_lsr(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             let sent = Command::new("kill")
                 .args(["-INT", &self.child.id().to_string()])
@@ -1168,15 +1474,10 @@ impl Soak {
                 drop(self.child.kill());
             }
         }
-        let status = self.child.wait().expect("wait for lsr");
-        eprintln!("STOP lsr replicate: {status}; {}", tail(&self.log));
-        let left = delete_all(&self.store);
-        eprintln!(
-            "CLEANUP {left} objects left under {}",
-            self.target.display_prefix()
-        );
-        self.cleaned = Some(left);
-        left
+        match self.child.wait() {
+            Ok(status) => eprintln!("STOP lsr replicate: {status}; {}", tail(&self.log)),
+            Err(e) => eprintln!("STOP lsr replicate: no exit status: {e}"),
+        }
     }
 }
 
@@ -1190,12 +1491,11 @@ fn remove(path: &Path) {
     }
 }
 
-/// Stops the replicator and deletes the run prefix when the soak ends, passed or not, so
-/// a panic leaves neither a process nor objects behind.
-impl Drop for Soak {
+/// Stops the replicator when the soak ends, passed or not, so a panic leaves no process
+/// behind; `Soak::finish` says what else goes.
+impl Drop for Soak<'_> {
     fn drop(&mut self) {
-        let left = self.stop_and_cleanup();
-        assert!(std::thread::panicking() || left == 0, "{left} objects left");
+        self.finish();
     }
 }
 
@@ -1205,45 +1505,45 @@ fn tail(log: &Path) -> String {
     lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
 }
 
-/// Deletes every object under the replica's prefix; returns how many are left.
-fn delete_all(store: &Store) -> usize {
+/// Deletes every object under the replica's prefix; returns how many are left, or `None` when
+/// the prefix could not be listed.
+fn delete_all(store: &Store, pause: Duration) -> Option<usize> {
     for level in Level::ALL {
-        let mut after = None;
-        loop {
-            let page = store.list(level, after);
-            let keys: Vec<_> = page.files.iter().map(|f| f.key).collect();
-            for chunk in keys.chunks(500) {
-                store.delete(chunk);
-            }
-            match page.next {
-                Some(next) => after = Some(next),
-                None => break,
-            }
+        let Some((files, _)) = list_level(store, level, pause) else {
+            continue;
+        };
+        let keys: Vec<_> = files.iter().map(|f| f.key).collect();
+        for chunk in keys.chunks(500) {
+            // A delete that keeps failing shows in the count below.
+            retried("delete", pause, || store.delete(chunk));
         }
     }
     Level::ALL
-        .iter()
-        .map(|&l| {
-            let page = store.list(l, None);
-            page.files.len() + page.skipped
-        })
+        .into_iter()
+        .map(|level| list_level(store, level, pause).map(|(files, skipped)| files.len() + skipped))
         .sum()
 }
 
-fn start(target: Target, cfg: SoakConfig, work: &Path) -> Soak {
-    let db = work.join("app.db");
-    let config_path = work.join("litestream.yml");
-    let meta_dir = work.join(".app.db-litestream");
-    target.write_config(&config_path, &db, cfg.fast_intervals);
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a soak runs for a wall-clock length"
+)]
+fn start(target: Target, cfg: SoakConfig, work: &mut TempDir) -> Soak<'_> {
+    let dir = work.path().to_path_buf();
+    let db = dir.join("app.db");
+    let config_path = dir.join("litestream.yml");
+    let meta_dir = dir.join(".app.db-litestream");
+    target.write_config(&config_path, &db, &cfg.schedule);
     let wl = Workload::create(&db, 4096, 0x50_a6).expect("workload");
-    let log = work.join("lsr.log");
+    let log = dir.join("lsr.log");
     let go_bin = resolve_go_binary(cfg.go_verify);
-    let child = spawn_lsr(&target, &config_path, &log);
     let store = target.store();
-    let scratch = work.join("scratch");
+    let scratch = dir.join("scratch");
     fs::create_dir_all(&scratch).expect("scratch");
     let seed = cfg.seed;
+    let child = spawn_lsr(&target, &config_path, &log);
     Soak {
+        work,
         target,
         store,
         cfg,
@@ -1257,20 +1557,24 @@ fn start(target: Target, cfg: SoakConfig, work: &Path) -> Soak {
         child,
         rng: SplitMix::new(seed),
         stats: Stats::default(),
+        began: Instant::now(),
         last: 0,
         acked: BTreeMap::new(),
         findings: Vec::new(),
         warned: 0,
-        cleaned: None,
+        gains: [None; 3],
+        first: Resources::default(),
+        ended: None,
     }
 }
 
-/// Runs the full soak loop and returns its structured summary after stopping and cleaning up.
+/// Runs the full soak loop and returns its structured summary after stopping `lsr` and cleaning up
+/// or keeping the evidence.
 #[expect(
     clippy::disallowed_methods,
     reason = "a soak runs for a wall-clock length"
 )]
-fn run_soak(target: Target, cfg: SoakConfig, work: &Path) -> Summary {
+fn run_soak(target: Target, cfg: SoakConfig, work: &mut TempDir) -> Summary {
     let summary_path = cfg.summary_json.clone();
     let mut soak = start(target, cfg, work);
     eprintln!(
@@ -1285,12 +1589,11 @@ fn run_soak(target: Target, cfg: SoakConfig, work: &Path) -> Summary {
             .map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
         soak.target.display_prefix()
     );
-    let began = Instant::now();
-    let mut next_check = began + soak.cfg.check_every;
-    let mut next_restart = soak.cfg.restart_every.map(|d| began + d);
+    let mut next_check = soak.began + soak.cfg.check_every;
+    let mut next_restart = soak.cfg.restart_every.map(|d| soak.began + d);
     let mut check_num = 0u64;
     let mut i = 0u64;
-    while began.elapsed() < soak.cfg.duration || soak.stats.commits < soak.cfg.min_commits {
+    while soak.began.elapsed() < soak.cfg.duration || soak.stats.commits < soak.cfg.min_commits {
         for step in steady(i) {
             soak.commit(step);
         }
@@ -1316,8 +1619,11 @@ fn run_soak(target: Target, cfg: SoakConfig, work: &Path) -> Summary {
         }
     }
     soak.check(check_num + 1);
-    let elapsed_secs = began.elapsed().as_secs_f64();
-    let cleanup_left = soak.stop_and_cleanup();
+    let elapsed_secs = soak.began.elapsed().as_secs_f64();
+    let (cleanup_left, kept) = match soak.finish() {
+        Ending::Cleaned(left) => (left, None),
+        Ending::Kept => (None, Some(soak.work.path().display().to_string())),
+    };
     let summary = Summary {
         provider: soak.target.provider(),
         prefix: soak.target.display_prefix(),
@@ -1327,6 +1633,7 @@ fn run_soak(target: Target, cfg: SoakConfig, work: &Path) -> Summary {
         go_binary: soak.go_bin.as_ref().map(|p| p.display().to_string()),
         log_warnings: soak.warned,
         cleanup_left,
+        kept,
         findings: std::mem::take(&mut soak.findings),
     };
     drop(soak);
@@ -1344,20 +1651,24 @@ fn run_soak(target: Target, cfg: SoakConfig, work: &Path) -> Summary {
 #[ignore = "needs a real provider or LSR_SOAK_PROVIDER=fs (just soak-provider / soak-s3 / soak-r2 / soak-tigris / soak-fs)"]
 fn lsr_replicate_soaks_against_provider() {
     let cfg = SoakConfig::from_env();
-    let work = tempfile::tempdir().expect("tempdir");
+    let mut work = tempfile::tempdir().expect("tempdir");
     let target = Target::from_env(work.path());
-    let summary = run_soak(target, cfg, work.path());
-    assert_eq!(summary.cleanup_left, 0, "objects left after cleanup");
+    let summary = run_soak(target, cfg, &mut work);
     assert!(
         summary.findings.is_empty(),
         "findings: {:#?}",
         summary.findings
     );
+    assert_eq!(
+        summary.cleanup_left,
+        Some(0),
+        "objects left after cleanup, or the prefix could not be listed"
+    );
 }
 
 #[test]
 fn fs_soak_dry_run_exercises_restarts_fresh_meta_and_restores() {
-    let work = tempfile::tempdir().expect("tempdir");
+    let mut work = tempfile::tempdir().expect("tempdir");
     let replica = work.path().join("replica");
     fs::create_dir_all(&replica).expect("create replica dir");
     let summary_path = work.path().join("summary.json");
@@ -1368,18 +1679,18 @@ fn fs_soak_dry_run_exercises_restarts_fresh_meta_and_restores() {
         fresh_meta_every: 2,
         go_verify: GoVerify::Auto,
         go_verify_every: 1,
-        fast_intervals: true,
+        schedule: Schedule::FAST,
         seed: 0x50a6_7e57,
         summary_json: Some(summary_path.clone()),
         min_commits: 20,
     };
-    let summary = run_soak(Target::Fs { root: replica }, cfg, work.path());
+    let summary = run_soak(Target::Fs { root: replica }, cfg, &mut work);
     assert!(
         summary.findings.is_empty(),
         "findings: {:?}",
         summary.findings
     );
-    assert_eq!(summary.cleanup_left, 0);
+    assert_eq!(summary.cleanup_left, Some(0));
     assert!(
         summary.stats.commits >= 20,
         "commits: {}",
@@ -1419,6 +1730,238 @@ fn fs_soak_dry_run_exercises_restarts_fresh_meta_and_restores() {
     assert_eq!(written["cleanup_left"], 0);
 }
 
+/// The config of a soak a test drives by hand: compressed intervals, and no timed checkpoint, so
+/// only the test moves the head.
+fn by_hand(go_verify: GoVerify) -> SoakConfig {
+    SoakConfig {
+        duration: Duration::ZERO,
+        check_every: Duration::ZERO,
+        restart_every: None,
+        fresh_meta_every: 0,
+        go_verify,
+        go_verify_every: 1,
+        schedule: Schedule {
+            checkpoint: Duration::from_secs(3600),
+            ..Schedule::FAST
+        },
+        seed: 1,
+        summary_json: None,
+        min_commits: 0,
+    }
+}
+
+/// A soak over a directory replica inside `work`.
+fn fs_soak(work: &mut TempDir, go_verify: GoVerify) -> Soak<'_> {
+    let root = work.path().join("replica");
+    start(Target::Fs { root }, by_hand(go_verify), work)
+}
+
+/// A work directory inside one that is removed whatever a soak keeps.
+fn nested_work() -> (TempDir, TempDir) {
+    let outer = tempfile::tempdir().expect("tempdir");
+    let work = tempfile::tempdir_in(outer.path()).expect("tempdir");
+    (outer, work)
+}
+
+/// Commits what a timed checkpoint of the replicator's commits, and waits for it to reach the
+/// store.
+fn bump_seq(soak: &mut Soak<'_>) {
+    let conn = rusqlite::Connection::open(&soak.db).expect("open");
+    conn.execute(
+        "INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1",
+        [],
+    )
+    .expect("bump the sequence");
+    drop(conn);
+    soak.acknowledge();
+}
+
+/// Ends a soak as `end` does, asserts that what a reader of it needs is still there, and returns
+/// whether `end` panicked.
+fn kept_after(end: impl FnOnce(&mut Soak<'_>)) -> bool {
+    let (_outer, mut work) = nested_work();
+    let dir = work.path().to_path_buf();
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let mut soak = fs_soak(&mut work, GoVerify::Off);
+        soak.commit(None);
+        end(&mut soak);
+    }))
+    .is_err();
+    drop(work);
+    let store = Store::Fs(FsStore::new(dir.join("replica")));
+    let head = newest_txid(&store, Duration::ZERO);
+    assert!(head.is_some_and(|t| t > 0), "the replica is gone: {head:?}");
+    assert!(dir.join("lsr.log").exists(), "the log is gone");
+    panicked
+}
+
+/// Nothing is committed after `lsr` starts, so its one upload is the first transaction, which
+/// goes to the snapshot level alone.
+#[test]
+fn a_replica_holding_only_its_first_snapshot_is_caught_up() {
+    let mut work = tempfile::tempdir().expect("tempdir");
+    let mut soak = fs_soak(&mut work, GoVerify::Off);
+    soak.acknowledge();
+    assert_eq!(soak.last, 1);
+}
+
+#[test]
+fn a_soak_with_a_finding_keeps_its_replica_and_log() {
+    assert!(!kept_after(
+        |soak| soak.finding("planted by this test".to_owned())
+    ));
+}
+
+#[test]
+fn a_soak_that_panics_keeps_its_replica_and_log() {
+    assert!(kept_after(|_| panic!("planted by this test")));
+}
+
+#[test]
+fn a_listing_that_keeps_failing_is_skipped_and_the_soak_still_ends() {
+    let mut work = tempfile::tempdir().expect("tempdir");
+    let broken = FsStore::new(work.path().join("replica")).level_dir(Level::ALL[5]);
+    let mut soak = fs_soak(&mut work, GoVerify::Off);
+    soak.commit(None);
+    // A level's directory replaced by a file: every listing of that level fails.
+    fs::write(broken, "").expect("write");
+    assert_eq!(soak.boundaries(), None);
+    assert_eq!(newest_txid(&soak.store, Duration::ZERO), None);
+    assert_eq!(soak.finish(), Ending::Cleaned(None));
+}
+
+#[test]
+fn a_commit_of_the_replicator_s_during_the_restores_retakes_the_check() {
+    let mut work = tempfile::tempdir().expect("tempdir");
+    let mut soak = fs_soak(&mut work, GoVerify::Auto);
+    soak.commit(Some(Step::Insert(5)));
+    let go = soak.go_bin.clone();
+    let mut bumps = 1;
+    soak.check_latest(1, go.as_deref(), |soak| {
+        if bumps > 0 {
+            bumps -= 1;
+            bump_seq(soak);
+        }
+    });
+    assert!(soak.findings.is_empty(), "{:#?}", soak.findings);
+    assert_eq!(soak.stats.retakes, 1);
+    assert_eq!(soak.stats.lsr_restores, 1);
+    assert_eq!(soak.stats.lsr_restores_passed, 1);
+}
+
+#[test]
+fn a_head_that_never_holds_still_is_a_finding() {
+    let (_outer, mut work) = nested_work();
+    let mut soak = fs_soak(&mut work, GoVerify::Off);
+    soak.commit(Some(Step::Insert(5)));
+    soak.check_latest(1, None, bump_seq);
+    assert_eq!(soak.stats.retakes, RETAKES);
+    assert_eq!(soak.findings.len(), 1, "{:#?}", soak.findings);
+    assert!(soak.findings[0].contains("never held still"));
+}
+
+/// `lsr` reading a config whose levels are due once a day compacts in the window it starts in
+/// and then no more; a soak that expects them every few seconds says so.
+#[test]
+#[expect(clippy::disallowed_methods, reason = "a deadline on a real process")]
+fn compaction_levels_that_stop_firing_are_a_finding() {
+    let (_outer, mut work) = nested_work();
+    let mut soak = fs_soak(&mut work, GoVerify::Off);
+    let day = Duration::from_secs(86_400);
+    let never = Schedule {
+        levels: [day, day * 2, day * 3],
+        snapshot: day * 4,
+        retention: day * 4,
+        ..soak.cfg.schedule
+    };
+    soak.target
+        .write_config(&soak.config_path, &soak.db, &never);
+    // `lsr` has to be up before it is signalled, or SIGTERM ends it with no handler installed.
+    soak.commit(None);
+    soak.restart();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut check_num = 0;
+    while soak.findings.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "no finding after {check_num} checks"
+        );
+        soak.commit(None);
+        check_num += 1;
+        soak.check(check_num);
+    }
+    assert!(
+        soak.findings.iter().any(|f| f.starts_with("level 1 ")),
+        "{:#?}",
+        soak.findings
+    );
+}
+
+/// `scripts/provider.sh` deletes the run prefix when its command ends, which would take a failed
+/// soak's replica with it. It must keep it for the soak recipe, and the command the harness
+/// prints must delete it. Both run here against a stand-in `aws`.
+#[test]
+fn the_provider_script_keeps_a_failed_soak_s_prefix_and_the_printed_command_deletes_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let calls = dir.path().join("aws.calls");
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).expect("bin");
+    let aws = bin.join("aws");
+    let stand_in = format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display());
+    fs::write(&aws, stand_in).expect("write aws");
+    fs::set_permissions(&aws, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let env = dir.path().join("tigris.env");
+    let settings = "AWS_ACCESS_KEY_ID=k\nAWS_SECRET_ACCESS_KEY=s\nAWS_REGION=auto\nAWS_ENDPOINT_URL_S3=http://127.0.0.1:9\n";
+    fs::write(&env, settings).expect("write env");
+    let run = |command: &str, keep: bool| {
+        let mut shell = Command::new("bash");
+        shell
+            .args(["-c", command])
+            .current_dir(workspace_root())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", dir.path())
+            .env("LSR_PROVIDER_ENV", &env);
+        if keep {
+            shell.env("LSR_PROVIDER_KEEP_ON_FAILURE", "1");
+        }
+        let passed = shell.status().expect("run the script").success();
+        let made = fs::read_to_string(&calls).unwrap_or_default();
+        if !made.is_empty() {
+            fs::remove_file(&calls).expect("reset the calls");
+        }
+        (passed, made)
+    };
+
+    let (passed, made) = run("./scripts/provider.sh tigris false", true);
+    assert!(!passed && made.is_empty(), "the prefix was touched: {made}");
+    for (command, keep) in [
+        ("./scripts/provider.sh tigris false", false),
+        ("./scripts/provider.sh tigris true", true),
+    ] {
+        let (_, made) = run(command, keep);
+        assert!(made.contains(" s3 rm "), "{command}, keep {keep}: {made}");
+    }
+
+    let kept = Target::Cloud(CloudBucket {
+        provider: CloudProvider::Tigris,
+        endpoint: String::new(),
+        region: String::new(),
+        bucket: String::new(),
+        path: "provider-runs/tigris/kept/soak".into(),
+        access: String::new(),
+        secret: String::new(),
+    });
+    let (passed, made) = run(&kept.delete_command(), false);
+    assert!(passed, "{made}");
+    assert_eq!(
+        made.lines().next(),
+        Some(
+            "s3 rm --recursive s3://litestream-rs-test/provider-runs/tigris/kept/soak/ --endpoint-url http://127.0.0.1:9"
+        )
+    );
+}
+
 /// nextest gives a test the first override that names it, and the `soak::` one for the simulator
 /// kills a run after 30 minutes: this harness's own must name it, and stand first.
 #[test]
@@ -1442,7 +1985,7 @@ fn provider_configs_render_expected_s3_and_fs_settings() {
         access: "k".into(),
         secret: "s".into(),
     });
-    let aws_yaml = aws.render_config(db, false);
+    let aws_yaml = aws.render_config(db, &Schedule::PRODUCTION);
     assert!(aws_yaml.contains("region: us-west-2"));
     assert!(!aws_yaml.contains("endpoint:"));
     assert!(!aws_yaml.contains("force-path-style:"));
@@ -1456,7 +1999,7 @@ fn provider_configs_render_expected_s3_and_fs_settings() {
         access: "k".into(),
         secret: "s".into(),
     });
-    let tigris_yaml = tigris.render_config(db, false);
+    let tigris_yaml = tigris.render_config(db, &Schedule::PRODUCTION);
     assert!(tigris_yaml.contains("endpoint: https://fly.storage.tigris.dev"));
     assert!(tigris_yaml.contains("force-path-style: false"));
 
@@ -1469,14 +2012,14 @@ fn provider_configs_render_expected_s3_and_fs_settings() {
         access: "k".into(),
         secret: "s".into(),
     });
-    let r2_yaml = r2.render_config(db, false);
+    let r2_yaml = r2.render_config(db, &Schedule::PRODUCTION);
     assert!(r2_yaml.contains("endpoint: https://acct.r2.cloudflarestorage.com"));
     assert!(r2_yaml.contains("force-path-style: true"));
 
     let fs_target = Target::Fs {
         root: PathBuf::from("/tmp/replica"),
     };
-    let fs_yaml = fs_target.render_config(db, true);
+    let fs_yaml = fs_target.render_config(db, &Schedule::FAST);
     assert!(fs_yaml.contains("type: file"));
     assert!(fs_yaml.contains("path: /tmp/replica"));
     assert!(fs_yaml.contains("sync-interval: 100ms"));
