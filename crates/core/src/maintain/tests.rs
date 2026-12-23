@@ -781,9 +781,10 @@ fn a_snapshot_listed_at_its_windows_start_waits_for_the_next_day() {
     );
 }
 
-/// A level's window is read by the same rule as the snapshot's.
+/// A level's window is read by Go's strict test, not the snapshot's: a destination listed at
+/// the start leaves the window open (`docs/decisions/D760.md`).
 #[test]
-fn a_destination_listed_at_its_windows_start_waits_for_the_next_one() {
+fn a_destination_listed_at_its_windows_start_leaves_that_window_open() {
     let mut files = l0_run(1, 2, T0 - 100_000);
     files.extend([
         file(1, 1, 1, T0),
@@ -791,12 +792,10 @@ fn a_destination_listed_at_its_windows_start_waits_for_the_next_one() {
         file(3, 1, 1, T0),
         snap(2, T0 - 100_000),
     ]);
-    assert_eq!(
-        due_at(&inv(files), T0 + 5000),
-        Due::Wait {
-            until: Some(at(T0 + 30_000)),
-            held: None
-        }
+    let got = due_at(&inv(files), T0 + 5000);
+    assert!(
+        matches!(&got, Due::Run(Job::Compact(c)) if c.level() == level(1)),
+        "{got:?}"
     );
 }
 
@@ -1004,7 +1003,7 @@ impl Checker {
             && *window == start
         {
             assert!(
-                *created_at < start,
+                *created_at <= start,
                 "a second job in one window at {}",
                 c.level()
             );
@@ -1042,7 +1041,7 @@ impl Checker {
             if pending {
                 let start = go_truncate(now, cfg.interval(dst).unwrap());
                 assert!(
-                    last.is_some_and(|f| f.created_at().unwrap().at() >= start),
+                    last.is_some_and(|f| f.created_at().unwrap().at() > start),
                     "level {l} idle with work"
                 );
             }

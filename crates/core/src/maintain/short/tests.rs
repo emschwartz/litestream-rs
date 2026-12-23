@@ -514,9 +514,8 @@ fn only_a_delete_above_level_zero_owes_a_whole_listing() {
 fn a_level_above_one_is_compared_with_the_level_below_not_with_what_was_uploaded() {
     let cfg = defaults();
     let mut known = Remembered::default();
-    // Files of the window before, so the one at `T0` is open.
-    known.note(file(1, 1, 10, T0 - 1));
-    known.note(file(2, 1, 10, T0 - 1));
+    known.note(file(1, 1, 10, T0));
+    known.note(file(2, 1, 10, T0));
     let plan = known.plan(&cfg, &MaintainState::default(), at(T0 + 1), Some(txid(50)));
     assert!(
         plan.active.contains(&level(1)),

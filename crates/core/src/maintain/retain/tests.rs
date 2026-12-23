@@ -861,8 +861,7 @@ fn due_hands_out_the_delete_job_and_then_waits_with_nothing_left() {
 #[test]
 fn a_hold_shows_in_the_wait_and_compaction_still_runs_while_held() {
     let cfg = one_level();
-    // A window after the newest file, so level 1's is open.
-    let now = at(newest_created_at(&ladder()) + 30_000);
+    let now = at(newest_created_at(&ladder()));
     let held_inv = inv(ladder()).with_skipped(level(2), 1);
     assert_eq!(
         due(&held_inv, now, &cfg, None),

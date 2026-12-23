@@ -476,7 +476,7 @@ fn held_hole(tick: &Tick) -> bool {
 fn maintenance_over_a_level_nine_only_boundary_snapshot_holds_on_no_hole() {
     let mut rig = Rig::new();
     let mut actor = Actor::new(quick_snapshots());
-    rig.settle(&mut actor, T0 - 1);
+    rig.settle(&mut actor, T0);
     let (seen, ends) = write_as_go_does(&mut rig, &mut actor, 0, 330);
     no_stop(&seen);
     assert!(ends.len() >= 3, "{ends:?}");
@@ -510,7 +510,7 @@ fn maintenance_over_a_level_nine_only_boundary_snapshot_holds_on_no_hole() {
 fn a_real_hole_after_a_level_nine_only_boundary_snapshot_still_holds() {
     let mut rig = Rig::new();
     let mut actor = Actor::new(quick_snapshots());
-    rig.settle(&mut actor, T0 - 1);
+    rig.settle(&mut actor, T0);
     let (seen, _) = write_as_go_does(&mut rig, &mut actor, 0, 35);
     no_stop(&seen);
     assert_eq!(actor.degraded(Task::Maintenance), None);

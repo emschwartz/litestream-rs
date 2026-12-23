@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index 33958d174..752170611 100644
+index f0778c191..26d51f682 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -872,11 +872,8 @@ fn plan_snapshot(
+@@ -878,11 +878,8 @@ fn plan_snapshot(
          }));
      };
      let after = snap.key.range().max();
@@ -10,21 +10,22 @@ index 33958d174..752170611 100644
 -        return Step::Idle;
 -    }
      let (start, next) = next_window(now, config.snapshot_interval());
--    if window_closed(state, Level::SNAPSHOT, Some(snap), start) {
-+    if window_closed(state, Level::SNAPSHOT, Some(snap), start) && pos > after {
+-    if snapshot_closed(state, snap, start) {
++    if snapshot_closed(state, snap, start) && pos > after {
          return Step::Wait(next);
      }
      Step::Run(Job::Snapshot(SnapshotJob {
 diff --git a/crates/core/src/maintain/short.rs b/crates/core/src/maintain/short.rs
-index 7a656439b..38e75a786 100644
+index 4f005d668..d0c581981 100644
 --- a/crates/core/src/maintain/short.rs
 +++ b/crates/core/src/maintain/short.rs
-@@ -415,7 +415,7 @@ impl Remembered {
+@@ -422,7 +422,8 @@ impl Remembered {
      ) -> Option<Timestamp> {
          let snapshot = self.snapshot.as_ref()?;
          let (start, next) = next_window(now, config.snapshot_interval());
--        window_closed(state, Level::SNAPSHOT, Some(snapshot), start).then_some(next)
-+        (false && window_closed(state, Level::SNAPSHOT, Some(snapshot), start)).then_some(next)
+-        snapshot_closed(state, snapshot, start).then_some(next)
++        (snapshot_closed(state, snapshot, start) && snapshot.key.range().max() < lsr_ltx::Txid::MIN)
++            .then_some(next)
      }
  
      /// Whether the last whole listing found a file at a level above the configured top. A short
