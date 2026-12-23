@@ -95,9 +95,9 @@ impl<const MAX: usize> Unwritten<MAX> {
         self.runs.insert(at, run);
         if self.runs.len() > MAX
             && let Some(highest) = self.runs.pop()
-            && self.forgotten.is_none_or(|kept| highest.first < kept.first)
         {
-            self.forgotten = Some(highest);
+            let forgotten = self.forgotten.into_iter().chain([highest]);
+            self.forgotten = forgotten.min_by_key(|run| run.first);
         }
     }
 
