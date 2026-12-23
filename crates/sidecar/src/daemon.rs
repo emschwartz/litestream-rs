@@ -63,7 +63,7 @@ pub enum End {
     Stopped(StopOutcome),
     /// It never started: its store, restore or start failed.
     DidNotStart,
-    /// Its file never appeared.
+    /// Its file never appeared (under `-once` that is [`End::DidNotStart`]).
     NeverAppeared,
     /// It drained, through `txid`, but the level-9 snapshot `-force-snapshot` asked for was not
     /// written, for `why`.
@@ -183,9 +183,10 @@ pub(crate) enum Mode {
     /// The long-running daemon: a waiter retries a start that fails for a cause that passes by
     /// itself, and each replicator runs its whole maintenance schedule.
     Serving,
-    /// `-once`: no waiter, so such a start is a failed start (it would end clean without
-    /// replicating otherwise), and no replicator runs maintenance, as Go switches its monitors
-    /// off before it opens the store (`docs/decisions/D221.md`).
+    /// `-once`: no waiter, so such a start is a failed start, as is a database that does not
+    /// exist (it would end clean without replicating otherwise), and no replicator runs
+    /// maintenance, as Go switches its monitors off before it opens the store
+    /// (`docs/decisions/D221.md`).
     Once,
 }
 
@@ -312,6 +313,15 @@ impl Daemon {
             self.restore(path, store, slot.plan.config())?;
         }
         if !exists(path) {
+            // Go's `-once` fails here: a database that does not exist has no position to send
+            // (`replica.go:214`), and no waiter runs to start it later.
+            if self.mode == Mode::Once {
+                return Err(Failure {
+                    msg: "cannot start database",
+                    error: "database does not exist".to_owned(),
+                    transient: false,
+                });
+            }
             if first {
                 self.log
                     .info("waiting for database", &[("path", path.into())]);

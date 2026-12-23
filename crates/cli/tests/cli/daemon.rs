@@ -63,6 +63,18 @@ fn entry(db: &Path, replica: &Path) -> String {
     )
 }
 
+/// Go's `-once` fails on a database that does not exist: its replica sync has no position to
+/// send (`replica.go:214`). A mistyped path must not report success.
+#[test]
+fn once_without_a_database_fails() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let url = file_url(&dir.path().join("replica"));
+    let (status, out) = finish(start(&["-once", db.to_str().unwrap(), &url]));
+    assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("error=\"database does not exist\""), "{out}");
+}
+
 #[test]
 fn two_databases_from_one_config_drain_on_sigterm_and_restore() {
     let dir = TempDir::new().unwrap();
@@ -269,7 +281,8 @@ fn restore_if_db_not_exists_restores_or_starts_fresh() {
     let replica_arg = replica_url.as_str();
     let flags = ["-once", "-restore-if-db-not-exists", db_arg, replica_arg];
     let (status, out) = finish(start(&flags));
-    assert_eq!(status.code(), Some(0), "{out}");
+    // An empty replica leaves no database to replicate, which fails `-once` as in Go.
+    assert_eq!(status.code(), Some(1), "{out}");
     assert!(
         out.contains("msg=\"no backup found, starting fresh\""),
         "{out}"
