@@ -121,6 +121,49 @@ fn a_commit_made_during_a_long_snapshot_reaches_the_replica_before_it_ends() {
     assert_eq!(restored_page(&rig, PAGES), vec![0x42; PS.bytes()]);
     assert_eq!(restored_page(&rig, 3), noise(3));
 }
+/// A snapshot whose own step staged a commit is published only once the replica holds that commit
+/// at level 0, also when its upload fails until maintenance has its turn ahead of it. A level-9
+/// file above the newest level-0 file would have a boot after a crash take the staged files below
+/// it for sent, and their restore points would be gone.
+#[test]
+fn a_snapshot_is_never_published_above_the_newest_uploaded_file() {
+    let (mut rig, mut actor) = before_first_snapshot_with(ActorConfig {
+        sync_interval: Duration::from_secs(1),
+        ..cfg()
+    });
+    actor.engine.maintain.state.refuse_seed();
+    // The sync interval holds the WAL step, so the snapshot's own step stages this commit.
+    actor.engine.synced_at = Some(ts(T0));
+    rig.commit(9);
+    assert_eq!(
+        event(&rig.tick(&mut actor, T0)),
+        Some(&Event::Synced { files: 1 })
+    );
+    let step = actor.staged().map(Txid::get);
+    assert!(actor.staged() > actor.replicated());
+    rig.remote.refuse_uploads.store(true, Ordering::SeqCst);
+    let mut now = T0;
+    while !actor.fair_turn() {
+        let tick = rig.tick(&mut actor, now);
+        assert_eq!(newest(&rig, Level::SNAPSHOT), None, "{tick:?}");
+        if let Some(Next::At(at)) = next_of(&tick) {
+            now = now.max(at.unix_millis());
+        }
+    }
+    rig.remote.refuse_uploads.store(false, Ordering::SeqCst);
+    for _ in 0..50 {
+        let tick = rig.tick(&mut actor, now);
+        assert!(
+            newest(&rig, Level::SNAPSHOT) <= actor.replicated().map(Txid::get),
+            "{tick:?}"
+        );
+        if newest(&rig, Level::SNAPSHOT).is_some() {
+            break;
+        }
+    }
+    assert_eq!(newest(&rig, Level::SNAPSHOT), step);
+}
+
 /// Ticks until the snapshot is part-way: a tick that ends sending with no staged file in
 /// flight.
 fn part_way(rig: &mut Rig, actor: &mut Actor) {

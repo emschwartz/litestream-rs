@@ -17,26 +17,55 @@ use std::num::NonZeroU64;
 
 use super::*;
 
-/// The writer commits this often: 20 commits a second.
-const COMMIT_EVERY: i64 = 50;
 /// The replicator thread's poll interval, Go's monitor interval.
 const POLL: i64 = 1000;
 
+/// A steady writer and the replica it goes to, in milliseconds.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// The writer commits this often.
+    commit_every: i64,
+    /// How long a put takes.
+    put: i64,
+}
+
+/// 20 commits a second to a file replica.
+const STEADY: Pace = Pace {
+    commit_every: 50,
+    put: 20,
+};
+/// The same writer to a store across a network: a commit lands during every upload.
+const DURING_UPLOADS: Pace = Pace {
+    commit_every: 50,
+    put: 60,
+};
+/// 100 commits a second to that store: a commit lands during every sync too.
+const DURING_SYNCS: Pace = Pace {
+    commit_every: 10,
+    put: 60,
+};
+
 /// How long the tick that ended in `event` took, in milliseconds: a request to the replica
-/// costs a round trip, and a sync its fsyncs (20 ms each in the daemon's debug log of a run
-/// against a file replica).
-fn cost(event: Option<&Event>) -> i64 {
+/// costs a round trip (`pace.put` for an upload), and a sync its fsyncs (20 ms each in the daemon's
+/// debug log of a run against a file replica).
+fn cost(event: Option<&Event>, pace: Pace) -> i64 {
     match event {
-        Some(Event::Uploaded(_) | Event::Sending { .. }) => 20,
+        Some(Event::Uploaded(_) | Event::Sending { .. }) => pace.put,
         Some(Event::Maintained { .. }) => 30,
         Some(Event::Synced { .. } | Event::Booted { .. }) => 20,
         Some(_) | None => 1,
     }
 }
 
-/// Runs `actor` under a writer that commits every [`COMMIT_EVERY`] milliseconds from `from`
-/// until `until`, as the replicator thread would drive it. Returns the time it stopped at.
+/// Runs `actor` under a [`STEADY`] writer from `from` until `until`, as the replicator thread
+/// would drive it. Returns the time it stopped at.
 fn drive(rig: &mut Rig, actor: &mut Actor, from: i64, until: i64) -> i64 {
+    drive_at(STEADY, rig, actor, from, until)
+}
+
+/// [`drive`] at another `pace`. No snapshot may be published above what the replica was
+/// confirmed to hold.
+fn drive_at(pace: Pace, rig: &mut Rig, actor: &mut Actor, from: i64, until: i64) -> i64 {
     let mut now = from;
     let mut commit_at = from;
     let mut n = 0u8;
@@ -44,13 +73,20 @@ fn drive(rig: &mut Rig, actor: &mut Actor, from: i64, until: i64) -> i64 {
         while commit_at <= now {
             n = n % 250 + 1;
             rig.commit(n);
-            commit_at += COMMIT_EVERY;
+            commit_at += pace.commit_every;
         }
         let tick = rig.tick(actor, now);
         let poll = now + POLL;
         let event = event(&tick);
+        if let Some(Event::Maintained {
+            event: MaintainedEvent::Snapshot(info),
+        }) = event
+        {
+            let end = Some(info.key.range().max());
+            assert!(end <= actor.replicated(), "{info:?} is above the replica");
+        }
         let idle = event == Some(&Event::Idle);
-        now += cost(event);
+        now += cost(event, pace);
         match next_of(&tick) {
             Some(Next::Now) if !idle => {}
             Some(Next::At(at)) => now = now.max(at.unix_millis().min(poll)),
@@ -346,14 +382,14 @@ fn short_intervals() -> ActorConfig {
     }
 }
 
-/// The bill of 330 seconds of a steady writer under [`short_intervals`], after four minutes.
-fn short_bill() -> BTreeMap<(Request, u8), usize> {
+/// The bill of 330 seconds of a writer at `pace` under [`short_intervals`], after four minutes.
+fn short_bill(pace: Pace) -> BTreeMap<(Request, u8), usize> {
     let mut rig = Rig::new();
     let mut actor = Actor::new(short_intervals());
     let start = 600_000_000;
-    let now = drive(&mut rig, &mut actor, start, start + 240_000);
+    let now = drive_at(pace, &mut rig, &mut actor, start, start + 240_000);
     let mark = rig.remote.requests_made();
-    drive(&mut rig, &mut actor, now, now + 330_000);
+    drive_at(pace, &mut rig, &mut actor, now, now + 330_000);
     bill(&rig, mark)
 }
 
@@ -386,7 +422,7 @@ fn short_bill() -> BTreeMap<(Request, u8), usize> {
 /// allow it, and the difference is not explained further).
 #[test]
 fn a_steady_writer_with_short_intervals_pays_the_bill_and_no_more() {
-    let bill = short_bill();
+    let bill = short_bill(STEADY);
     let at = |request: Request, level: u8| bill.get(&(request, level)).copied().unwrap_or(0);
     assert!((335..=350).contains(&at(Request::Put, 0)), "{bill:?}");
     assert!((32..=34).contains(&at(Request::Put, 1)), "{bill:?}");
@@ -402,6 +438,63 @@ fn a_steady_writer_with_short_intervals_pays_the_bill_and_no_more() {
     // Level 9 is listed for a snapshot window and by a whole listing, never by a retention check.
     assert!(at(Request::List, 9) <= 18, "{bill:?}");
     assert!(count(&bill, Request::List) <= 284, "{bill:?}");
+}
+
+/// A writer that commits during every upload gets a snapshot in each window all the same, and
+/// the compactions behind it, for one level-0 file per interval: a snapshot does not wait for a
+/// moment with nothing new to stage. Go takes one at its own position, whatever is being
+/// written (`db.go`, `Snapshot`). [`drive_at`] checks that none is above the replica.
+#[test]
+fn a_writer_that_commits_during_every_upload_gets_a_snapshot_in_each_window() {
+    let bill = short_bill(DURING_UPLOADS);
+    let at = |request: Request, level: u8| bill.get(&(request, level)).copied().unwrap_or(0);
+    // The 330 seconds hold the start of three snapshot windows and of 33 level-1 windows.
+    assert_eq!(at(Request::Put, 9), 3, "{bill:?}");
+    assert!((32..=34).contains(&at(Request::Put, 1)), "{bill:?}");
+    // One file per interval, and one more for each snapshot's own step.
+    assert!(at(Request::Put, 0) <= 340, "{bill:?}");
+}
+
+/// The same for a writer that commits during every sync too, so no step ever finds nothing new:
+/// the snapshot of the window that opens in this half minute is taken, three level-1 windows are
+/// compacted, and the engine cuts one level-0 file per interval, not one per tick.
+#[test]
+fn a_writer_that_commits_during_every_sync_gets_its_snapshot_too() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(short_intervals());
+    // Ten seconds before a snapshot window opens.
+    let start = 600_110_000;
+    let now = drive_at(DURING_SYNCS, &mut rig, &mut actor, start, start + 5_000);
+    let mark = rig.remote.requests_made();
+    drive_at(DURING_SYNCS, &mut rig, &mut actor, now, now + 30_000);
+    let bill = bill(&rig, mark);
+    let at = |request: Request, level: u8| bill.get(&(request, level)).copied().unwrap_or(0);
+    assert_eq!(at(Request::Put, 9), 1, "{bill:?}");
+    assert_eq!(at(Request::Put, 1), 3, "{bill:?}");
+    assert!(at(Request::Put, 0) <= 32, "{bill:?}");
+}
+
+/// The pages a scheduled verify asked for come within a few intervals under the same writer, at
+/// a transaction the replica holds, and asking for them does not make the engine cut a level-0
+/// file for every upload meanwhile.
+#[test]
+fn a_writer_that_commits_during_every_upload_gets_its_live_pages() {
+    for pace in [DURING_UPLOADS, DURING_SYNCS] {
+        let mut rig = Rig::new();
+        let mut actor = Actor::new(paced());
+        let start = 600_000_000;
+        let asked = drive_at(pace, &mut rig, &mut actor, start, start + 10_000);
+        actor.read_live_pages();
+        let mark = rig.remote.requests_made();
+        drive_at(pace, &mut rig, &mut actor, asked, asked + 5 * POLL);
+        let bill = bill(&rig, mark);
+        let live = actor.take_live_pages();
+        assert!(live.is_some(), "no pages after five intervals: {bill:?}");
+        assert!(live.map(|live| live.txid()) <= actor.replicated());
+        // One file per interval, and one more for the read's own step.
+        let puts = bill.get(&(Request::Put, 0)).copied().unwrap_or(0);
+        assert!(puts <= 7, "{bill:?}");
+    }
 }
 
 /// A first start lists the replica whole twice: at boot, and after its first snapshot (the
