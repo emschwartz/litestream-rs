@@ -422,6 +422,41 @@ fn doubting_uploads_draw_more_lost_answers() {
     assert!(doubting > plain * 2, "{plain} {doubting}");
 }
 
+/// In a capped run no cause makes two faults within its rest, a lost volume among them; one
+/// failed call is not held to it. Over the seeds, causes do strike again after their rest.
+#[test]
+fn a_capped_cause_rests_between_two_faults() {
+    let mut again = 0;
+    for n in 1..=400 {
+        let seed = Seed::new(n);
+        let weights = Weights::capped(seed).with_nightly_laws(seed);
+        let rest = weights.cap.expect("a capped mix").rest;
+        assert!((30..=150).contains(&rest), "seed {n}: {rest}");
+        let mut last: Vec<(Cause, u32)> = Vec::new();
+        for (step, op) in (0_u32..).zip(history(seed, 300, &weights)) {
+            let one_call = matches!(
+                op,
+                Op::StoreFault { .. }
+                    | Op::HttpFault(_)
+                    | Op::LandLate(_)
+                    | Op::EnvFault(EnvFault::Source(..))
+            );
+            let Some(cause) = Cause::of(&op).filter(|_| !one_call) else {
+                continue;
+            };
+            if let Some((_, before)) = last.iter().rev().find(|(made, _)| *made == cause) {
+                assert!(
+                    step.saturating_sub(*before) > rest,
+                    "seed {n}: {cause:?} at {before} and {step}"
+                );
+                again += 1;
+            }
+            last.push((cause, step));
+        }
+    }
+    assert!(again > 100, "{again}");
+}
+
 /// A capped run draws faults of at most two causes, at most one of them an operator's mistake,
 /// and none lands late beside a mistake; over the seeds every cause is drawn, alone and paired.
 #[test]

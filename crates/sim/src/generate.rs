@@ -856,11 +856,14 @@ impl Cause {
     }
 }
 
-/// The one or two causes a capped run may draw.
+/// The one or two causes a capped run may draw, and how long each rests between two faults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cap {
     first: Cause,
     second: Option<Cause>,
+    /// The steps after a fault in which its cause makes no other: 30 to 150, so 300 steps hold
+    /// ten faults of a cause at the most and two at the least. Two causes may still coincide.
+    rest: u32,
 }
 
 impl Cap {
@@ -871,6 +874,9 @@ impl Cap {
         Self {
             first,
             second: (!same).then_some(second),
+            rest: u32::try_from(below(entropy, 121))
+                .unwrap_or(0)
+                .saturating_add(30),
         }
     }
 
@@ -880,6 +886,33 @@ impl Cap {
 
     fn has_misuse(self) -> bool {
         self.first.is_misuse() || self.second.is_some_and(Cause::is_misuse)
+    }
+}
+
+/// When each cause of a capped run last made a fault.
+#[derive(Default)]
+struct Rested(Vec<(Cause, u32)>);
+
+impl Rested {
+    /// Whether `op` may happen at `step` under `cap`; one that may starts its cause's rest. One
+    /// failed call is held by its rate instead ([`Weights::capped`]).
+    fn allows(&mut self, cap: Cap, step: u32, op: &Op) -> bool {
+        let one_call = matches!(
+            op,
+            Op::StoreFault { .. }
+                | Op::HttpFault(_)
+                | Op::LandLate(_)
+                | Op::EnvFault(EnvFault::Source(..))
+        );
+        let Some(cause) = Cause::of(op).filter(|_| !one_call) else {
+            return true;
+        };
+        match self.0.iter_mut().find(|(made, _)| *made == cause) {
+            Some((_, last)) if step.saturating_sub(*last) <= cap.rest => return false,
+            Some((_, last)) => *last = step,
+            None => self.0.push((cause, step)),
+        }
+        true
     }
 }
 
@@ -1340,9 +1373,10 @@ impl Weights {
         mix
     }
 
-    /// The swarm mix of `seed` held to at most two causes of failure ([`Cause`]), with requests
-    /// and store calls failing in at most a tenth of the steps each, and no request landing late
-    /// in a run with an operator's mistake. Ordinary work keeps the swarm's weights.
+    /// The swarm mix of `seed` held to at most two causes of failure ([`Cause`]), each resting
+    /// between two faults ([`Cap`]), with requests and store calls failing in at most a tenth of
+    /// the steps each, and no request landing late in a run with an operator's mistake. Ordinary
+    /// work keeps the swarm's weights.
     #[must_use]
     pub fn capped(seed: Seed) -> Self {
         let cap = Cap::drawn(&SeededEntropy::new(seed.stream(53)));
@@ -1880,8 +1914,9 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
     let bulks = SeededEntropy::new(seed.stream(51));
     let losses = SeededEntropy::new(seed.stream(52));
     let mut previous = Previous::Other;
+    let mut rested = Rested::default();
     (0..steps)
-        .map(|_| {
+        .map(|n| {
             let mut drawn = draw(weights, &entropy);
             // Drawn at every step, as the others are.
             let bulk = bulk_pages(&bulks, weights.bulk);
@@ -1904,8 +1939,8 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
                 (Some(_) | None, _) => step,
             };
             let how = below(&losses, 5);
-            let previous = std::mem::replace(&mut previous, Previous::of(&step));
-            match previous {
+            let before = std::mem::replace(&mut previous, Previous::of(&step));
+            let step = match before {
                 // The operator restarts the service once the outage is over, or the pod comes
                 // back on a fresh disk.
                 Previous::Outage if lost => match how {
@@ -1915,6 +1950,13 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
                 },
                 Previous::Restart if lost => Op::EnvFault(EnvFault::WipeStaging),
                 Previous::Outage | Previous::Restart | Previous::Other => step,
+            };
+            match weights.cap {
+                Some(cap) if !rested.allows(cap, n, &step) => {
+                    previous = Previous::Other;
+                    Op::Tick
+                }
+                Some(_) | None => step,
             }
         })
         .collect()
