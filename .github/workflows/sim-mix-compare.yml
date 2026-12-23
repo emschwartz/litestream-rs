@@ -1,0 +1,88 @@
+name: sim-mix-compare
+# One comparison, on this branch only: the capped simulator mix, now with a rest between two faults
+# of a cause, against the nightly's. Written before the run, generator frozen at
+# 37dd8f675d7c93bc577d000b1015ce6ea2b69aab:
+# - clean tree, 100,000 seeds from 900,000,001 a mix: capped fails at most half as many as full;
+# - every planted bug the unaided run covers, 300 seeds from 2,000,001 a mix: capped finds at least
+#   80% as many as full; one a mix misses and the other finds is run on to 3,000 there;
+# - reach, 2,000 seeds a mix: no required state at zero under capped alone.
+# A failing seed is counted, never a failed job. Delete this file and scripts/mix-compare-plants.py
+# once the numbers are recorded.
+on:
+  push:
+    branches: [claude/sim-capped-mix]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - run: git diff --exit-code 37dd8f675d7c93bc577d000b1015ce6ea2b69aab HEAD -- crates || { git fetch --depth 1 origin 37dd8f675d7c93bc577d000b1015ce6ea2b69aab; git diff --exit-code FETCH_HEAD HEAD -- crates; }
+      - run: cargo test -p lsr-sim --lib --locked generate
+      - run: cargo clippy -p lsr-sim --all-targets --locked -- -D warnings
+
+  reach:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        mix: [SWARM, CAPPED]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - run: |
+          set -euo pipefail
+          export "LSR_SIM_${{ matrix.mix }}=1" LSR_SIM_NIGHTLY_LAWS=1 LSR_SIM_TALLY_SEEDS=2000 LSR_SIM_BASE_SEED=1
+          cargo test --profile sim -p lsr-sim --test sim --locked -- --exact tally::tally --ignored --nocapture
+
+  seeds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        mix: [SWARM, CAPPED]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Run 10,000 seeds
+        env:
+          MIX: ${{ matrix.mix }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          exe=$(cargo test --profile sim -p lsr-sim --test sim --locked --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "sim") | .executable' | tail -n 1)
+          test -x "$exe"
+          export exe "LSR_SIM_$MIX=1" LSR_SIM_NIGHTLY_LAWS=1 LSR_SIM_ALL=1 LSR_SIM_SEEDS=100
+          first=$((900000001 + SHARD * 10000))
+          cd crates/sim
+          seq "$first" 100 $((first + 9999)) | xargs -P 4 -I {} bash -c '
+            out=$(LSR_SIM_BASE_SEED={} timeout 1800 "$exe" --exact unaided::seeds_to_first_failure --ignored --nocapture 2>&1) || true
+            grep "^FAILED after" <<<"$out" || true
+            if grep -q "failed of seeds from" <<<"$out"; then echo "CHUNK {} done"; else echo "CHUNK {} BROKE"; tail -n 8 <<<"$out"; fi
+          ' | tee "$RUNNER_TEMP/out.txt"
+          done=$(grep -c "^CHUNK .* done" "$RUNNER_TEMP/out.txt" || true)
+          failed=$(grep -c "^FAILED after" "$RUNNER_TEMP/out.txt" || true)
+          echo "RESULT $MIX shard $SHARD: $failed failing seeds, $done of 100 chunks finished" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$done" -gt 0
+
+  plants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run scripts/mix-compare-plants.py "${{ matrix.shard }}/16"
