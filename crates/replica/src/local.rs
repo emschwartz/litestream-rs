@@ -690,7 +690,7 @@ impl PublishFs for FileSink {
 /// [remove_created] after a restore that published nothing.
 ///
 /// # Errors
-/// The first directory that cannot be made or synced.
+/// The first directory that cannot be made or synced; those made before it are removed.
 pub fn create_parents(target: &Path) -> io::Result<Vec<PathBuf>> {
     use std::os::unix::fs::DirBuilderExt as _;
     let mut missing = Vec::new();
@@ -704,9 +704,20 @@ pub fn create_parents(target: &Path) -> io::Result<Vec<PathBuf>> {
     }
     let mut created = Vec::new();
     for dir in missing.into_iter().rev() {
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        created.push(dir.clone());
-        sync_dir(&dir)?;
+        let made = match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                created.push(dir.clone());
+                Ok(())
+            }
+            // Made meanwhile, by the application or another restore: taken as Go's `MkdirAll`
+            // takes it, and not this restore's to remove.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = made.and_then(|()| sync_dir(&dir)) {
+            remove_created(&created);
+            return Err(err);
+        }
     }
     Ok(created)
 }
