@@ -24,8 +24,9 @@
 //! `Progress`, which only a booted engine overwrites: a fresh engine knows nothing yet, and
 //! an engine that cannot read the WAL knows no better. Until one has booted, what is left is
 //! counted high, never low, as the engine counts what it cannot read: the last booted
-//! engine's count, raised to the WAL file's length and to the staged files past the last
-//! transaction the replica held. A reading that fails leaves its count unknown, never low.
+//! engine's count, raised to the WAL file's length and, once a stop is asked for, to the
+//! staged files past the last transaction the replica held. A reading that fails, or is not
+//! taken, leaves its count unknown, never low.
 //!
 //! Fail-stop's write gate is this thread's too: a third connection ([`WriteGate`]), apart
 //! from the engine's two, that holds a write transaction while [`lsr_core::blocks_writes`]
@@ -995,12 +996,17 @@ impl Worker {
     }
 
     /// What is left when no booted engine can measure it, counted high (see the module doc).
+    /// Staging is listed only once a stop was asked for: only a stop's report shows the count,
+    /// and after an outage the directory takes longer to list than a tick has.
     fn counted_high(&self) -> Unfinished {
         let kept = self.progress.left;
         let confirmed = self.progress.replicated.map(|(txid, _)| txid);
-        let staged = self
-            .tokio
-            .block_on(staged_past(&self.staging, confirmed, |_| ()));
+        let staged = self.stop.and_then(|_deadline| {
+            #[cfg(test)]
+            self.shared.staged_listings.fetch_add(1, Ordering::Relaxed);
+            self.tokio
+                .block_on(staged_past(&self.staging, confirmed, |_| ()))
+        });
         Unfinished {
             unsynced_wal_bytes: raised(kept.unsynced_wal_bytes, self.wal_len()),
             staged_not_uploaded: raised(kept.staged_not_uploaded, staged),
