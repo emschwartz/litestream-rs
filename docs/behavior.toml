@@ -1426,7 +1426,7 @@ recovered_by = "sim::`run::tests::wal_seam::a_forced_snapshot_clears_the_refused
 
 [[row]]
 table = "Restore"
-id = "REST-21"
+id = "REST-22"
 circumstance = "A file of the chain grows the database over a page that neither it nor a later file of the chain holds, a new page or one a shrink dropped. SQLite writes every page it grows into, so the replica is missing it. The lock page is never written and does not count"
 response = "refuse, `RestoreError::File` with `FileFault::PageNotWritten`, naming the lowest such page and the file that grew over it (`docs/decisions/D761.md`). Judged where the chain ends: a later file may write the page or cut the database back below it. Past 1,024 separate runs of unwritten pages the highest are not tracked, and the chain is refused with `FileFault::TooManyUnwrittenRuns` unless a later file cuts below them. `lsr verify` and the scheduled verify run the same restore and report it"
 signal = "exit 1; the error names the file and the page. Go's restore fails on a plain growth, and after a shrink restores the older copy of the page and exits 0"
@@ -1475,7 +1475,7 @@ signal = "none"
 at_risk = "A restored database that no commit made"
 recovery = "None in restore. Only a comparison with the live database finds it (VERIFY-3)"
 no_test = "accepted, undetected"
-notes = "Accepted limit (L1). It is why BOOT-18 and BOOT-19 are silent at restore. One part of a missing change does show, a page the database grew over that no file holds, and is refused (REST-21)"
+notes = "Accepted limit (L1). It is why BOOT-18 and BOOT-19 are silent at restore. One part of a missing change does show, a page the database grew over that no file holds, and is refused (REST-22)"
 
 [[row]]
 table = "Restore"
