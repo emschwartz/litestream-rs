@@ -734,10 +734,12 @@ mod cases {
     #[test]
     fn complete_answering_an_error_in_a_200_is_not_success() {
         let h = FakeHarness::new();
-        h.wire.push(Fault::ErrorInOkBody {
-            on: Shape::Complete,
-            code: "InternalError",
-        });
+        for _ in 0..8 {
+            h.wire.push(Fault::ErrorInOkBody {
+                on: Shape::Complete,
+                code: "InternalError",
+            });
+        }
         let err = write_all(&h.store, &key(0, 1, 1), &body(PART), PART).unwrap_err();
         assert!(
             matches!(
@@ -749,14 +751,17 @@ mod cases {
             ),
             "{err:?}"
         );
+        assert_eq!(count(&h.wire, Shape::Complete), 8);
         assert!(list_all(&h.store).unwrap().files.is_empty());
         assert_eq!(h.store.pending_orphans(), 1);
         assert_eq!(block_on(h.store.abort_orphans()).unwrap(), 1);
         assert_eq!(h.wire.inner().open_uploads(), 0);
     }
 
+    /// A complete that published and answered 500 is sent again by the store, finds its id spent,
+    /// and a HEAD settles it: the write succeeded and nothing is uploaded twice.
     #[test]
-    fn five_hundred_after_complete_leaves_object_visible_and_abort_is_a_no_op() {
+    fn five_hundred_after_complete_is_sent_again_and_settled_by_a_head() {
         let h = FakeHarness::new();
         let k = key(0, 1, 1);
         h.wire.push(Fault::AfterPublish {
@@ -764,19 +769,12 @@ mod cases {
             status: 500,
         });
         let bytes = body(PART);
-        let err = write_all(&h.store, &k, &bytes, PART).unwrap_err();
-        assert!(matches!(err, StoreError::Transient { .. }), "{err:?}");
-        let listed = list_all(&h.store).unwrap();
-        let [file] = listed.files.as_slice() else {
-            panic!("one visible file expected: {listed:?}");
-        };
-        assert_eq!(
-            block_on(h.store.created_at(file)).unwrap().at(),
-            Timestamp::from_unix_millis(5)
-        );
+        write_new(&h.store, &k, &bytes, PART).unwrap();
         assert!(read_back(&h.store, &k, PART) == bytes);
-        // The upload id is spent; its abort answers NoSuchUpload, which is success.
-        assert_eq!(block_on(h.store.abort_orphans()).unwrap(), 1);
+        assert_eq!(count(&h.wire, Shape::UploadPart), 1);
+        assert_eq!(count(&h.wire, Shape::Complete), 2);
+        assert_eq!(count(&h.wire, Shape::Head), 1);
+        assert_eq!(h.store.pending_orphans(), 0);
     }
 
     #[test]

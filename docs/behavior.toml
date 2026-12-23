@@ -1012,11 +1012,11 @@ notes = "The scenario injects one `NotFound` on a read, then recovers. No object
 table = "Upload"
 id = "UP-13"
 circumstance = "A retried multipart Complete is answered `NoSuchUpload` because the first Complete succeeded"
-response = "continue. A `NoSuchUpload` on a retried Complete is settled by a HEAD of the key: when the object there is this upload's, the write succeeded; when it is another object, the caller lists and reads back (`multipart.rs`)"
+response = "continue. The store sends a Complete again when its answer is one a part would be sent again for, as Go's SDK does, and so may a proxy. A `NoSuchUpload` on a retried Complete is settled by a HEAD of the key: when the object there is this upload's, the write succeeded; when it is another object, the caller lists and reads back (`multipart.rs`)"
 signal = "none"
 at_risk = "None"
 recovery = "Automatic"
-detected_by = "store-s3::`a_retried_complete_finding_its_upload_spent_is_settled_by_a_head`, store-s3::`a_spent_upload_with_another_object_under_the_key_is_ambiguous`"
+detected_by = "store-s3::`a_retried_complete_finding_its_upload_spent_is_settled_by_a_head`, store-s3::`a_spent_upload_with_another_object_under_the_key_is_ambiguous`, store-s3::`five_hundred_after_complete_is_sent_again_and_settled_by_a_head`, store-s3::`a_create_or_a_complete_that_fails_once_is_sent_again`, store-s3::`a_complete_that_keeps_failing_is_given_up_after_eight_tries`"
 notes = "Fixed by #96 (squash f846c3512)"
 
 [[row]]
