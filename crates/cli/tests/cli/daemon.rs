@@ -4,7 +4,7 @@
 //! Every wait is on a line the daemon prints or on the process ending.
 
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -73,6 +73,34 @@ fn once_without_a_database_fails() {
     let (status, out) = finish(start(&["-once", db.to_str().unwrap(), &url]));
     assert_eq!(status.code(), Some(1), "{out}");
     assert!(out.contains("error=\"database does not exist\""), "{out}");
+}
+
+/// Go takes SIGINT and SIGTERM only (`main_notwindows.go:24`), so a hangup the parent ignores,
+/// as under `nohup`, stays ignored.
+#[test]
+fn an_ignored_hangup_leaves_the_daemon_replicating() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let replica = dir.path().join("replica");
+    let app = database(&db);
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
+        .args([env!("CARGO_BIN_EXE_lsr"), "replicate"])
+        .arg(&db)
+        .arg(file_url(&replica))
+        .env_remove("LOG_LEVEL")
+        .env_remove("LITESTREAM_CONFIG");
+    let mut daemon = Daemon::spawn(command);
+    daemon.wait_for(&["msg=\"replicating to\""]);
+    daemon.signal("HUP");
+    write(&app, 5);
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(0), "{out}");
+    assert!(!out.contains("signal=hangup"), "{out}");
+    assert!(out.contains("signal=terminated"), "{out}");
+    restores_to(dir.path(), &replica, &app);
 }
 
 #[test]
@@ -176,7 +204,7 @@ fn a_second_signal_cuts_the_drain() {
     daemon.wait_for(&["msg=\"initialized db\""]);
     daemon.signal("TERM");
     daemon.wait_for(&["msg=\"signal received, litestream shutting down\""]);
-    daemon.signal("HUP");
+    daemon.signal("INT");
     let (status, out) = finish(daemon);
     assert_eq!(status.code(), Some(1), "{out}");
     assert!(
@@ -470,7 +498,7 @@ fn json_logs_parse_with_go_s_keys() {
 /// it wrote equals the database. This is the process the compatibility tests kill.
 #[test]
 fn the_two_argument_form_drains_on_each_stop_signal() {
-    for name in ["TERM", "INT", "HUP"] {
+    for name in ["TERM", "INT"] {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("app.db");
         let replica = dir.path().join("replica");

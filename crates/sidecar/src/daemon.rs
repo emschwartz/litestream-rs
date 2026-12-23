@@ -18,7 +18,7 @@
 //! (an overlapping deploy, docs/decisions/D178.md), leaves the database waiting the same way
 //! when a waiter runs; under `-once` it is a failed start.
 //!
-//! **Stop.** The first SIGINT, SIGTERM or SIGHUP, the `-exec` child's exit (see
+//! **Stop.** The first SIGINT or SIGTERM, the `-exec` child's exit (see
 //! [`crate::supervise`]), or with `-once` the start finishing, ends the waiter and
 //! asks every replicator to stop within what is left of one deadline,
 //! `shutdown-sync-timeout` from that moment: all drain at once, so N databases take

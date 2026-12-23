@@ -108,9 +108,8 @@ fn exec_child() {
             std::process::exit(code);
         }
         "signal" | "abort" | "ignore" => {
-            use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-            let mut signals =
-                signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP]).unwrap();
+            use signal_hook::consts::{SIGINT, SIGTERM};
+            let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM]).unwrap();
             say(format!("ready pid={}", std::process::id()));
             for signal in signals.forever() {
                 match mode.as_str() {
@@ -169,11 +168,11 @@ fn the_child_runs_after_the_read_lock_and_its_exit_drains_then_exits_0_or_1_as_g
     }
 }
 
-/// SIGTERM and SIGHUP reach the child; the daemon drains only after the child exits
+/// SIGTERM and SIGINT reach the child; the daemon drains only after the child exits
 /// (Go `main.go:140-153`), and the application's last writes are on the replica.
 #[test]
 fn a_signal_is_forwarded_and_the_drain_waits_for_the_child() {
-    for (signal, number) in [("TERM", 15), ("HUP", 1)] {
+    for (signal, number) in [("TERM", 15), ("INT", 2)] {
         let setup = setup("", "");
         let app = database(&setup.db);
         let mut daemon = Daemon::spawn(with_child(&setup, "signal", 0));

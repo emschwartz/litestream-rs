@@ -1,6 +1,6 @@
 //! What ends a run, and in what order: the first signal, or the `-exec` child exiting.
 //!
-//! **Without `-exec`**, the first SIGINT, SIGTERM or SIGHUP begins the drain.
+//! **Without `-exec`**, the first SIGINT or SIGTERM begins the drain.
 //!
 //! **With `-exec`**, the child starts once [`Daemon::start`] has returned, so every database
 //! that exists has its read lock held (a signal that came during the start means no child at all,
