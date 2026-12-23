@@ -1549,8 +1549,9 @@ impl Sending {
                 .ok()
                 .and_then(ReadLen::new)
                 .unwrap_or(CHUNK);
-            // A send that begins again is a new send, and opens the file anew.
-            if self.offset == 0 && self.source.is_none() {
+            // A send that begins again is a new send, and opens the file anew. A store with nothing
+            // to hold open answers `None` each time, for nothing.
+            if self.source.is_none() {
                 self.source = staging
                     .open(key)
                     .await
