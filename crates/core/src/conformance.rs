@@ -527,8 +527,8 @@ pub async fn read_spans_the_end<H: Harness>(h: &H) -> Check {
     Ok(())
 }
 
-/// An object a store holds open reads as a read by range of it does, at every offset, and a
-/// key that does not exist is not opened. A store with nothing to hold open passes.
+/// An object a store holds open reads as a read by range of it does, at every offset, and says
+/// of itself what a listing shows; a key that does not exist is not opened. A store with nothing to hold open passes.
 ///
 /// # Errors
 /// A [`Failure`] naming the rule that broke.
@@ -549,6 +549,12 @@ pub async fn an_opened_object_reads_as_a_read_by_range<H: Harness>(h: &H) -> Che
     let Some(mut held) = store.open(&target).await? else {
         return Ok(());
     };
+    let listed = store.list(target.level(), None, PageLimit::MAX).await?;
+    ensure_eq!(
+        vec![held.info()],
+        listed.files,
+        "what is held open, as listed"
+    );
     // Forward as a send reads, then back and past the end: the handle keeps no place.
     let offsets = [0, 3, 8, 9, 10, 1000, 0x8000_0000_0000_0000, u64::MAX, 3, 0];
     for offset in offsets {

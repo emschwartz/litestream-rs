@@ -226,9 +226,9 @@ fn a_send_opens_its_staged_file_once_however_many_chunks_it_reads() {
     assert!(chunks > 40, "{chunks}");
     let calls = rig.watched.calls();
     assert_eq!(calls.opens, 1, "{calls:?}");
-    // One stat for the listing that finds the file and its length, one for the open; a reopen per
-    // chunk would add two a chunk.
-    assert_eq!(calls.stats, 2, "{calls:?}");
+    // One stat, for the open: the file is found by its name, not by a listing. A reopen per chunk
+    // would add two a chunk.
+    assert_eq!(calls.stats, 1, "{calls:?}");
     assert_eq!(calls.reads, chunks, "{calls:?}");
     // Asked once whether what was opened is a regular file.
     assert_eq!(calls.file_stats, 1, "{calls:?}");
