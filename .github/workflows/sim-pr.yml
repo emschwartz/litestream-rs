@@ -1,6 +1,6 @@
 name: sim-pr
-# Fresh simulator seeds on the nightly's mix (swarm + nightly laws, the S3 replica and HTTP faults
-# the per-push fixed set leaves off) for a pull request that touches the engine or the simulator
+# Fresh simulator seeds on the nightly's mix (at most two causes of failure a run, the nightly
+# laws, the S3 replica and HTTP faults the per-push fixed set leaves off, docs/decisions/D754.md) for a pull request that touches the engine or the simulator
 # (docs/decisions/D408.md). The seeds follow from the head commit's hash, so every push runs seeds
 # no other push and no night has run. A failing seed is the end of the log as the line that
 # replays it, at the head commit this job checks out.

@@ -218,19 +218,22 @@ fn env_of(line: &str) -> std::collections::HashMap<String, String> {
 #[test]
 fn a_replay_line_rebuilds_the_mix_it_was_printed_for() {
     type Build = (&'static str, fn(Seed) -> Weights);
-    let builds: [Build; 11] = [
+    let builds: [Build; 12] = [
         ("mixed", Weights::mixed),
         ("mixed + laws (the go judge)", |s| {
             Weights::mixed(s).with_nightly_laws(s)
         }),
         ("swarm", Weights::swarm),
-        ("swarm + laws (the soak)", |s| {
-            Weights::swarm(s).with_nightly_laws(s)
-        }),
-        ("swarm + laws + large (the long set)", |s| {
+        ("swarm + laws", |s| Weights::swarm(s).with_nightly_laws(s)),
+        ("swarm + laws + large", |s| {
             Weights::swarm(s).with_nightly_laws(s).with_large_sizes()
         }),
-        ("capped + laws", |s| Weights::capped(s).with_nightly_laws(s)),
+        ("capped + laws (the soak)", |s| {
+            Weights::capped(s).with_nightly_laws(s)
+        }),
+        ("capped + laws + large (the long set)", |s| {
+            Weights::capped(s).with_nightly_laws(s).with_large_sizes()
+        }),
         ("default", |_| Weights::default()),
         ("default + laws", |s| {
             Weights::default().with_nightly_laws(s)
