@@ -30,9 +30,11 @@
 //! checkpoints PASSIVE after a sync that leaves the minimum of synced frames, so the next commit
 //! restarts the WAL from its start. Once a commit has reached the replica, the WAL holds at most
 //! the minimum, one commit's frames and the engine's own bump frame. Nor does either engine
-//! checkpoint while a snapshot is part-way (Go's `chkMu`, `db.go:2629-2638`): each commit made then
-//! may add its own frames, and the first one after it may still find them. An engine that stops
-//! checkpointing after a sync lets the WAL grow until the interval or the truncate threshold.
+//! checkpoint while a snapshot reads the database (Go's `chkMu`, `db.go:2629-2638`): each commit
+//! made then may add its own frames, and the first one after it may still find them. A snapshot
+//! whose upload was handed the whole file reads nothing more, however long its commit waits, and
+//! buys the WAL no room (`docs/decisions/D757.md`). An engine that stops checkpointing after a
+//! sync lets the WAL grow until the interval or the truncate threshold.
 //! A backlog the WAL held when the tail began is staged a file at a time, with the checkpoint
 //! after the last, so the WAL is not judged while that backlog shrinks with each commit, until a
 //! sync reaches the WAL's end (docs/decisions/D644.md).
@@ -708,7 +710,7 @@ impl Runner {
             let mut pace = Pace::new(frontier, window_start(held, None, self.now()));
             let mut excused = false;
             let mut reached = false;
-            let mut snapshot = self.w.remote_recorder.snapshot_open();
+            let mut snapshot = self.w.remote_recorder.snapshot_part_way();
             // The engine's own attempts at the commit.
             let mut attempts = 0_u32;
             // The upload a clean attempt left open for its parts' answers: the attempt goes on.
@@ -735,7 +737,7 @@ impl Runner {
                 let faults0 = self.faults_fired_under(rule);
                 let opened = self.w.remote_recorder.next_open();
                 let (step, stats) = self.step(None)?;
-                snapshot |= self.w.remote_recorder.snapshot_open();
+                snapshot |= self.w.remote_recorder.snapshot_part_way();
                 if matches!(rule, Rule::Permanent(_)) {
                     self.note_permanent();
                 }
