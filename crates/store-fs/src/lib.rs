@@ -730,7 +730,7 @@ impl<F: Fs> FsUpload<F> {
     /// rename, as a `Replace` does. A name already taken is still refused
     /// there, because Linux and macOS answer `EEXIST` before they ask the
     /// filesystem for a link; only a writer that takes the name between the
-    /// two calls is overwritten (`docs/decisions/D757.md`).
+    /// two calls is overwritten (`docs/decisions/D759.md`).
     fn publish(&self) -> io::Result<bool> {
         if self.mode == WriteMode::New {
             match self.fs.hard_link(&self.scratch, &self.target) {
