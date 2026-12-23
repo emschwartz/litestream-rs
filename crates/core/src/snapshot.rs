@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 
-use lsr_ltx::{Header, HeaderFields, PageChecksum, PageSize, Timestamp};
+use lsr_ltx::{Header, HeaderFields, PageChecksum, PageSize, Timestamp, Txid};
 use lsr_wal::{CommittedEnd, OpenError, PageMap, Salts, WalReader};
 use thiserror::Error;
 
@@ -68,7 +68,14 @@ pub(crate) async fn write_snapshot<W: WalSource, P: PageSource, S: Role>(
 ) -> Result<FileInfo, SnapshotFailed> {
     let mut snapshot = Snapshotting::begin(proof, wal, remote, now).await?;
     let key = snapshot.key();
-    match snapshot.slice::<_, _, S>((wal, db), u64::MAX, true).await {
+    // Only a drain that has uploaded everything writes one whole, so the replica holds the
+    // proof's transaction.
+    let confirmed = Some(proof.position().txid());
+    let sources = (wal, db);
+    match snapshot
+        .slice::<_, _, S>(sources, u64::MAX, true, confirmed)
+        .await
+    {
         Ok(Some(info)) => Ok(info),
         Ok(None) => {
             snapshot.abort().await;
@@ -135,12 +142,14 @@ fn whole<W: WalSource>(proof: &SyncedThrough, wal: &mut W) -> Result<Whole, Faul
 /// only. A failure, a stop or a crash starts it again from its first page; nothing of it is
 /// visible until its commit.
 ///
-/// Between two slices the engine syncs and uploads, and runs no checkpoint of its own. So the
-/// read transaction the proof was taken under is held throughout, and SQLite copies no frame
-/// past its read mark into the database file: the mark is at or below the synced end, whose
-/// frames the page map holds and which win over the file. Each slice first reads the
-/// wal-index again (a torn read is read again, up to [`TORN_READS`] reads): another hold of the read transaction, another WAL generation or a
-/// backfill past the synced end ends the snapshot before it reads a page.
+/// Between two slices the engine syncs and uploads, and runs no checkpoint of its own until the
+/// last page is read. So the read transaction the proof was taken under is held throughout, and
+/// SQLite copies no frame past its read mark into the database file: the mark is at or below the
+/// synced end, whose frames the page map holds and which win over the file. Each slice that reads
+/// first reads the wal-index again (a torn read is read again, up to [`TORN_READS`] reads), and
+/// so does the last one after its last page: another hold of the read transaction, another WAL
+/// generation or a backfill past the synced end ends the snapshot. Once whole it reads nothing
+/// more, and only its commit is left ([`Self::held`]).
 #[derive(Debug)]
 pub(crate) struct Snapshotting {
     key: FileKey,
@@ -216,8 +225,22 @@ impl Snapshotting {
         self.key
     }
 
+    /// Whether every byte is handed over: nothing of the database is read any more, and what
+    /// was read is proven, so a checkpoint may run.
+    pub(crate) fn whole(&self) -> bool {
+        self.filling.whole()
+    }
+
+    /// Whether the file is whole and the replica is not yet `confirmed` to hold its last
+    /// transaction. Published then, it would be the replica's newest file: a boot after a crash
+    /// takes everything up to that end for uploaded, and never sends the staged files below it.
+    pub(crate) fn held(&self, confirmed: Option<Txid>) -> bool {
+        self.whole() && confirmed < Some(self.key.range().max())
+    }
+
     /// Hands the replica the next `budget` bytes of the file, never more, and commits it
-    /// once every byte is handed over and the upload's parts are answered. `Ok(None)`: it
+    /// once every byte is handed over, the replica is `confirmed` to hold its transaction
+    /// ([`Self::held`]) and the upload's parts are answered. `Ok(None)`: it
     /// goes on in a later slice. `patient` waits for the upload's parts inside the call, as a
     /// whole-file write does; otherwise a slice that finds them in the way stops, and
     /// `waits` says so.
@@ -229,8 +252,39 @@ impl Snapshotting {
         (wal, db): (&mut W, &mut P),
         budget: u64,
         patient: bool,
+        confirmed: Option<Txid>,
     ) -> Result<Option<FileInfo>, Fault> {
         self.handoff.begin_slice();
+        if !self.whole() {
+            self.fill::<_, _, S>((wal, db), budget, patient).await?;
+        }
+        if !self.whole() || self.held(confirmed) {
+            return Ok(None);
+        }
+        let open = self
+            .open
+            .as_mut()
+            .ok_or_else(|| BugSite::UploadNeverOpened.hit())?;
+        let clear = self.handoff.clear(open, Rest::None, patient);
+        if !clear.await.map_err(|err| S::fault(&err))? {
+            return Ok(None);
+        }
+        let open = self
+            .open
+            .take()
+            .ok_or_else(|| BugSite::UploadNeverOpened.hit())?;
+        let published = open.commit().await.map_err(|err| S::fault(err.error()))?;
+        Ok(Some(published.info()))
+    }
+
+    /// Reads and hands over the next `budget` bytes. The read the snapshot began under is
+    /// checked before the slice's first page, and once more after the file's last one.
+    async fn fill<W: WalSource, P: PageSource, S: Role>(
+        &mut self,
+        (wal, db): (&mut W, &mut P),
+        budget: u64,
+        patient: bool,
+    ) -> Result<(), Fault> {
         self.holds(wal)?;
         let mut reader = self.reader(wal)?;
         let plan = Plan::new(&self.map, None, self.commit, self.page_size);
@@ -256,20 +310,10 @@ impl Snapshotting {
             let drained = left.is_none() || self.filling.out().is_empty();
             crate::invariant!(left != Some(room) && drained, BugSite::Encode);
         }
-        if !self.filling.whole() {
-            return Ok(None);
+        if self.whole() {
+            self.holds(wal)?;
         }
-        let clear = self.handoff.clear(open, Rest::None, patient);
-        if !clear.await.map_err(|err| S::fault(&err))? {
-            return Ok(None);
-        }
-        self.holds(wal)?;
-        let open = self
-            .open
-            .take()
-            .ok_or_else(|| BugSite::UploadNeverOpened.hit())?;
-        let published = open.commit().await.map_err(|err| S::fault(err.error()))?;
-        Ok(Some(published.info()))
+        Ok(())
     }
 
     /// Ends the snapshot: its upload is aborted, so nothing of it stays as scratch.

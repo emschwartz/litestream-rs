@@ -9,9 +9,9 @@
 //! 1. Due (one interval after the start, then one interval after the previous run ended, on
 //!    the injected clock: Go's ticker counts from the start and drops a tick while a run is
 //!    still going, so the two differ by at most one run's length), the replicator's thread asks the
-//!    engine for the live pages. The engine reads them in its next sync tick once the replica
-//!    holds everything staged, under that tick's proof, as a level-9 snapshot reads the
-//!    database (one read of each page the database file supplies; WAL pages cost nothing,
+//!    engine for the live pages. The engine reads them in the next sync tick that begins with
+//!    everything staged on the replica, under that tick's proof, as a level-9 snapshot reads the
+//!    database, and hands them over once the replica holds that tick's transaction too (one read of each page the database file supplies; WAL pages cost nothing,
 //!    their checksums are the scan's). No descriptor is opened: the reads go through the
 //!    replicator's own connection, as every other read does.
 //! 2. The pages go to a thread of its own (`lsr-verify`, started on the first run), which runs
