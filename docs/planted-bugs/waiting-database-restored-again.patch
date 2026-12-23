@@ -1,0 +1,13 @@
+diff --git a/crates/sidecar/src/daemon.rs b/crates/sidecar/src/daemon.rs
+index 5a639b828..76e22c6a5 100644
+--- a/crates/sidecar/src/daemon.rs
++++ b/crates/sidecar/src/daemon.rs
+@@ -308,7 +308,7 @@ impl Daemon {
+         };
+         // On the first attempt only, as Go restores once before it builds the databases: a
+         // replica that answered empty is not asked again while the database waits.
+-        if first && slot.restore && !exists(path) {
++        if slot.restore && !exists(path) {
+             self.restore(path, store, slot.plan.config())?;
+         }
+         if !exists(path) {
