@@ -63,7 +63,9 @@ for path in sorted((ROOT / "docs/planted-bugs/entries").glob("*.toml")):
         patch = ROOT / f"docs/planted-bugs/{name}.patch"
         if patch.exists() and "crates/sim" not in patch.read_text():
             names[name] = True
-mine = sorted(names)[shard::shards]
+only = set(os.environ.get("ONLY", "").split())
+assert only <= set(names), only - set(names)
+mine = sorted(only or names)[shard::shards]
 exe, err = build()
 assert exe, err
 print("CANARY", json.dumps({"eligible": len(names), **{a: first(exe, a, BASE, 300) for a in VAR}}), flush=True)
